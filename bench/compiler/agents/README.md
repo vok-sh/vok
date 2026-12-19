@@ -1,5 +1,18 @@
 # Agent study
 
+## First response without prior examples
+
+Run `bin/vok bench/compiler/agents/run.vok --first --self-test` to check the judge.
+Run `bin/vok bench/compiler/agents/run.vok --first ts` (or `vok`) to print 20 JSON lines.
+Give only the prompt of each line to a new session. Disable tools, retrieval and previous
+messages. Record the model version, sampling settings and first raw response for each ID.
+Write the responses as `ID.ts` or `ID.vok` in an answer directory. Do not repair answers.
+In an isolated disposable environment without credentials or network access, run
+`bin/vok bench/compiler/agents/run.vok --first ts DIR`. It builds and executes submitted
+code. Time limits do not sandbox code. Both cases must pass. Missing answers count as
+failures. Report passed / 20 separately for each language. HTTP tasks cover request
+and URL processing. They do not measure external services or server deployment.
+
 The [claim](../../../README.md#the-claim) is that agents that change existing code break less in
 Vok than in TypeScript. This harness tests it.
 [RESEARCH.md](RESEARCH.md) holds the cost model and the hypotheses. This file holds the studies and their results.

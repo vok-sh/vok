@@ -1,5 +1,13 @@
 # Language performance against Rust and Bun
 
+Run `bin/vok bench/compiler/perf/run.vok --parser` on Linux with Rust, Go, Node 24 and Bun on PATH.
+Set BUN to the Bun executable if it is outside ~/.bun/bin. Add `--smoke` to check outputs only.
+The parser sums comma-separated decimal fields 50,000 times, alternating the first digit.
+Vok uses a value record. Vok TS, Bun and Node run the same class source.
+Each row gives the executable size, the best of five fresh process times for zero iterations
+and the best of five including the parser. These include launch and output. They are not
+in-process warm timings. Record the machine, commit and compiler versions with results.
+
 Small programs in Vok, C, Rust and TypeScript (`*.vok`, `*.c`, `*.rs`, `*.ts`). This README owns
 these results; [BENCHMARKS](../../../docs/operations/benchmarks.md) owns the method and rules.
 

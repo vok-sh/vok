@@ -44,7 +44,8 @@ Commands:
   report.
 - `source <(vok completion bash)` loads the bash completion.
 - `vok doc NAME` prints the docs of a module, a declaration or a command, for example `vok doc Json.get`.
-- `vok doc --compact` prints the app guide. `vok doc Pages.People --json` returns the matching declaration.
+- `vok doc --llm` prints the language guide in `llms.txt`. `vok doc --compact` prints the app guide.
+  `vok doc Pages.People --json` returns the matching declaration.
   Use `vok doc --json` without a name for the full reference.
 
 ## Make a project
