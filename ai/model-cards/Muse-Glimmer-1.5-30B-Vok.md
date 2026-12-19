@@ -25,11 +25,11 @@ Run Meta’s 30B text decoder and its DFlash-2 assistant on a single 32 GB RTX 5
 | Choose a workload | Result on one RTX 5090 |
 |---|---:|
 | New code, one KV8 slot, three additional HTTP prompts | 224–253 tokens/s |
-| 32 simultaneous requests, default suite prompts | 1,398.7 tokens/s aggregate |
+| 32 simultaneous requests, default suite prompts | 2,029.2 tokens/s aggregate |
 | 512 simultaneous coding requests, 512-token cap | 4,584.6 tokens/s aggregate |
-| Prefill, 19,215 fresh tokens | 11,624.3 input tokens/s |
+| Prefill, 19,215 fresh tokens | 13,197.1 input tokens/s |
 
-The last three figures are medians of three trials each. The profiles use different settings. See the tables below for client latency and the commands to reproduce each test.
+The 32-way and prefill figures are single runs with Vok 3cd591101 and KV8. The 512-way result is a median of three earlier trials. The profiles use different settings. See the tables below for client latency and the commands to reproduce each test.
 
 This is a **text-only** [Vok package](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format).
 It includes the chat template, tokenizer and tool-call format. It omits the vision tower and projector.
@@ -51,7 +51,7 @@ The main benefit is a **ready-to-load text package**. You get the target and ass
 
 We repeated the conversion from the pinned BF16 target and assistant on this machine. Both converted weight files matched the published SHA-256 digests byte for byte. The package avoids repeating that conversion. We did not run a resident BF16 model on 32 GB or measure a decode speedup against it.
 
-**Weight comparison in Vok.** On the same RTX 5090, the median single-stream code result was **218.6 vs 200.7 tokens/s** (+8.9%) compared with importing Meta NVFP4 into Vok. The ranges overlap. At 32 concurrent requests the rates were effectively tied. The Meta NVFP4 import led on JSON and 16-way throughput. Choose by workload and precision needs.
+**Earlier weight comparison in Vok.** On one RTX 5090, the median single-stream code result was **218.6 vs 200.7 tokens/s** (+8.9%) compared with importing Meta NVFP4 into Vok. The ranges overlap. At 32 concurrent requests the rates were effectively tied. The Meta NVFP4 import led on JSON and 16-way throughput. Choose by workload and precision needs.
 
 ## Start a local server
 
@@ -86,7 +86,52 @@ Slots share a KV pool. A context setting is a limit per request. It does not res
 If you see frequent restores, reduce concurrent long prompts or shorten the context.
 Keep the same prompt, sampler and output length when you compare settings.
 
-## Inference engines on one RTX 5090 with DFlash-2
+## Vok and vLLM on the same RTX 5090
+
+This run compares both engines on one 600 W RTX 5090. We also ran the previous Vok server on this GPU to isolate the effect of the runtime update with the same package. The earlier three-engine comparison below used a different host.
+
+We used the [official VokBench 0.2.0 client](https://github.com/vok-sh/vokbench/commit/a68fde95145e7fdd8ef939df53d52966563c7d29) on the GPU host. Each column is one full suite over loopback HTTP, with systems prompts, no thinking, no prefix reuse, a limit of 32,768 tokens per request and 32 slots. The servers passed arithmetic, JSON schema and long-context retrieval. All rows had zero request errors. Generated text and token counts can vary.
+
+Each cell shows **tokens/s / time to first token in ms**. Prefill uses input tokens/s. Concurrent tests use aggregate output tokens/s and median first-token latency. The linked results are community submissions. These measurements compare the specific serving configurations below.
+
+**On this host**, Vok KV8 returned the first token sooner than vLLM on all 11 workloads. It led vLLM on eight rates. The 32-way test produced 8,192 tokens on both servers. Vok finished in 4.04 s and vLLM in 7.69 s. vLLM led on single-stream code. The two agent rates differed by 0.3%. Agent requests started 250 ms apart and had variable output lengths.
+
+| Workload | Vok KV8 | Vok KV16 | vLLM FP8 KV | Previous Vok KV8 |
+|---|---:|---:|---:|---:|
+| solo-conv | [149.5](https://bench.vok.sh/runs/run-01a28fa33bc348083bb8) / 23 | [123.2](https://bench.vok.sh/runs/run-01a28fa404c745876b81) / 23 | [128.7](https://bench.vok.sh/runs/run-01a28f83e1bed6731cc1) / 45 | 97.9 / 25 |
+| solo-prose | [175.3](https://bench.vok.sh/runs/run-01a28fa33bc411e72cb5) / 20 | [136.9](https://bench.vok.sh/runs/run-01a28fa404c8cbb93452) / 18 | [141.5](https://bench.vok.sh/runs/run-01a28f83e1c008cf3336) / 47 | 112.6 / 19 |
+| solo-code | [370.8](https://bench.vok.sh/runs/run-01a28fa33bc56ecb2b14) / 20 | [409.2](https://bench.vok.sh/runs/run-01a28fa404c915524e86) / 19 | [483.6](https://bench.vok.sh/runs/run-01a28f83e1c1fcabd236) / 47 | 257.4 / 19 |
+| solo-json | [461.4](https://bench.vok.sh/runs/run-01a28fa33bc65824254b) / 23 | [540.2](https://bench.vok.sh/runs/run-01a28fa404ca7f0fc3bb) / 23 | [537.9](https://bench.vok.sh/runs/run-01a28f83e1c2af69ef70) / 47 | 382.6 / 25 |
+| prefill-2k | [15,372](https://bench.vok.sh/runs/run-01a28fa33bc705bb85e2) / 164 | [15,466.3](https://bench.vok.sh/runs/run-01a28fa404cc6b20cd80) / 163 | [10,087.6](https://bench.vok.sh/runs/run-01a28f83e1c32cf7becf) / 251 | 15,372 / 164 |
+| prefill-16k | [13,197.1](https://bench.vok.sh/runs/run-01a28fa33bc8984549d1) / 1,456 | [12,930.7](https://bench.vok.sh/runs/run-01a28fa404cd7b94aa78) / 1,486 | [9,690.5](https://bench.vok.sh/runs/run-01a28f83e1c4351037f6) / 1,984 | 13,224.4 / 1,453 |
+| parallel-4x | [556.8](https://bench.vok.sh/runs/run-01a28fa33bc940a5258b) / 50 | [501.7](https://bench.vok.sh/runs/run-01a28fa404ce3f237a15) / 49 | [546.1](https://bench.vok.sh/runs/run-01a28f83e1c56274d596) / 118 | 395.4 / 49 |
+| parallel-8x | [949](https://bench.vok.sh/runs/run-01a28fa33bcaac0b6c2d) / 58 | [909.8](https://bench.vok.sh/runs/run-01a28fa404cfe72ca8a7) / 57 | [735.4](https://bench.vok.sh/runs/run-01a28f83e1c719f2cea8) / 180 | 711.4 / 57 |
+| parallel-16x | [1,349.1](https://bench.vok.sh/runs/run-01a28fa33bcbfff796bc) / 121 | [1,336.8](https://bench.vok.sh/runs/run-01a28fa404d0d6b49a9d) / 122 | [938.8](https://bench.vok.sh/runs/run-01a28f83e1c8d3706b1d) / 321 | 1,119.4 / 123 |
+| parallel-32x | [2,029.2](https://bench.vok.sh/runs/run-01a28fa33bccd76af1fd) / 190 | [1,807.6](https://bench.vok.sh/runs/run-01a28fa404d1db0bcbae) / 194 | [1,064.7](https://bench.vok.sh/runs/run-01a28f83e1c80ae8c9af) / 589 | 1,459.7 / 185 |
+| agents-32x | [754.5](https://bench.vok.sh/runs/run-01a28fa33bcde13d576e) / 45 | [736.5](https://bench.vok.sh/runs/run-01a28fa404d29cd5ed39) / 51 | [756.8](https://bench.vok.sh/runs/run-01a28f83e1ca3ed7b342) / 104 | 381 / 135 |
+
+**Reproduction.** AMD Ryzen 9 9950X, Ubuntu 24.04.1, NVIDIA driver 620.85.02, 32,607 MiB VRAM. Measured 19 December 2026 UTC. Use the client command below. Server startup is excluded. VokBench lists these submissions as unverified.
+
+- [Vok 3cd591101](https://github.com/vok-sh/vok/commit/3cd591101d5704ec94e7f6bfa890680275daeaa6) used these weights with `--slots 32 --context 32768 --rows 1024 --prefix off --draft block`. KV8 used `--kv 8 --drafts 127`. KV16 used `--kv 16 --drafts 15 --recall 0`. Their KV pools held 455,200 and 244,896 positions. Both cache precision and recall policy changed.
+- vLLM used the same 0.35.0 build with PR 75696, Meta NVFP4 weights, DFlash-2, FP8 KV and direct-answer template described below. It reported 559,124 KV positions and 583.85 s of engine initialization including first-use compilation. This package and Meta’s NVFP4 checkpoint use different weights.
+- The control used Vok `82df42c55` with the same KV8 options and package. It was a local run. The older results later on this page use a different host.
+
+**What changed.** Vok compensates for the target head’s scale before scoring draft candidates. It uses the full vocabulary when the selector has room and projects only the rows needed for verification or tuning. On the code prompt, diagnostic runs rose from 3.17 to 5.19 output tokens per step after the selector and sampling changes, then to 6.51 with the full vocabulary. These runs timed individual kernels with graph replay off. Output text varied.
+
+**Numerical limits.** The three service checks do not measure model quality. In an eight-request greedy replay with mixed English and Korean prompts from the benchmark’s `prompts.json` and a 48-token cap, the GPU benchmark compared each token with the same weights on its emitted history, with drafting off for the reference. A gap above 1% of the largest absolute logit in that row exceeded tolerance.
+
+| Vok mode | Tokens checked | Different from target argmax | Outside tolerance |
+|---|---:|---:|---:|
+| Previous KV8 | 348 | 4 | 3 |
+| KV8 | 348 | 7 | 6 |
+| KV16 without recall | 340 | 7 | 5 |
+| KV8 with `--exact` | 342 | 0 | 0 |
+
+The fast modes failed this numerical check. Even a KV8 run with drafting disabled had one out-of-tolerance token in 342. The exact mode used the same converted weights. Its throughput is excluded from the speed table. This check does not establish equivalence to the BF16 source.
+
+## Earlier comparison with llama.cpp and vLLM
+
+This table preserves the earlier measurements on an EPYC 7R13 host. VokBench updated the vLLM run pages in place on the second host. The vLLM cells here show the original snapshot without live links.
 
 We ran the [official VokBench 0.2.0 client](https://github.com/vok-sh/vokbench/commit/a68fde95145e7fdd8ef939df53d52966563c7d29) on the GPU host, over loopback HTTP. One full suite per configuration on 19 December 2026 UTC. We used the same 600 W RTX 5090, systems prompts, output limits, 32 slots and a 32,768-token per-request limit. Prefix reuse was off. Each server passed arithmetic, JSON schema and long-context retrieval. All 33 measurements reported zero request errors. These checks cover basic functionality only.
 
@@ -94,17 +139,17 @@ Each cell shows **tokens/s / time to first token in ms**. The two prefill rows r
 
 | VokBench workload | Vok | llama.cpp | vLLM |
 |---|---:|---:|---:|
-| solo-conv | [72.2](https://bench.vok.sh/runs/run-01a28f6fe92f9ce41c5f) / 22 | [201.4](https://bench.vok.sh/runs/run-01a28f6cb2f7698cab89) / 80 | [123.4](https://bench.vok.sh/runs/run-01a28f83e1bed6731cc1) / 54 |
-| solo-prose | [125.2](https://bench.vok.sh/runs/run-01a28f6fe9307a13e409) / 22 | [125.3](https://bench.vok.sh/runs/run-01a28f6cb2f9703f796c) / 76 | [135.7](https://bench.vok.sh/runs/run-01a28f83e1c008cf3336) / 54 |
-| solo-code | [220.4](https://bench.vok.sh/runs/run-01a28f6fe931ce4f77d1) / 22 | [373.7](https://bench.vok.sh/runs/run-01a28f6cb2faa88e1829) / 76 | [463.7](https://bench.vok.sh/runs/run-01a28f83e1c1fcabd236) / 54 |
-| solo-json | [330.2](https://bench.vok.sh/runs/run-01a28f6fe9320763e948) / 22 | [478.8](https://bench.vok.sh/runs/run-01a28f6cb2fc9ea91fe2) / 82 | [515.5](https://bench.vok.sh/runs/run-01a28f83e1c2af69ef70) / 55 |
-| prefill-2k | [14,162.9](https://bench.vok.sh/runs/run-01a28f6fe93206b0d9fe) / 178 | [3,756.7](https://bench.vok.sh/runs/run-01a28f6cb2fd254531c1) / 674 | [9,274.7](https://bench.vok.sh/runs/run-01a28f83e1c32cf7becf) / 273 |
-| prefill-16k | [11,986.9](https://bench.vok.sh/runs/run-01a28f6fe933f4d47690) / 1,603 | [4,136.4](https://bench.vok.sh/runs/run-01a28f6cb2febc508721) / 4,648 | [9,030.5](https://bench.vok.sh/runs/run-01a28f83e1c4351037f6) / 2,129 |
-| parallel-4x | [361.1](https://bench.vok.sh/runs/run-01a28f6fe934310df8ad) / 55 | [299.2](https://bench.vok.sh/runs/run-01a28f6cb2fef594226c) / 250 | [428.2](https://bench.vok.sh/runs/run-01a28f83e1c56274d596) / 134 |
-| parallel-8x | [566.2](https://bench.vok.sh/runs/run-01a28f6fe945fd8877c3) / 66 | [372](https://bench.vok.sh/runs/run-01a28f6cb2ffea8d6ead) / 381 | [704.3](https://bench.vok.sh/runs/run-01a28f83e1c719f2cea8) / 208 |
-| parallel-16x | [837.8](https://bench.vok.sh/runs/run-01a28f6fe948d71d735b) / 143 | [406.2](https://bench.vok.sh/runs/run-01a28f6cb30000b6361d) / 753 | [872](https://bench.vok.sh/runs/run-01a28f83e1c8d3706b1d) / 347 |
-| parallel-32x | [1,343.6](https://bench.vok.sh/runs/run-01a28f6fe949252ad747) / 225 | [424.8](https://bench.vok.sh/runs/run-01a28f6cb301119a9dc4) / 1,551 | [1,020.8](https://bench.vok.sh/runs/run-01a28f83e1c80ae8c9af) / 673 |
-| agents-32x | [260.7](https://bench.vok.sh/runs/run-01a28f6fe94a89b4c453) / 232 | [381.7](https://bench.vok.sh/runs/run-01a28f6cb302153afc10) / 651 | [739.2](https://bench.vok.sh/runs/run-01a28f83e1ca3ed7b342) / 109 |
+| solo-conv | [72.2](https://bench.vok.sh/runs/run-01a28f6fe92f9ce41c5f) / 22 | [201.4](https://bench.vok.sh/runs/run-01a28f6cb2f7698cab89) / 80 | 123.4 / 54 |
+| solo-prose | [125.2](https://bench.vok.sh/runs/run-01a28f6fe9307a13e409) / 22 | [125.3](https://bench.vok.sh/runs/run-01a28f6cb2f9703f796c) / 76 | 135.7 / 54 |
+| solo-code | [220.4](https://bench.vok.sh/runs/run-01a28f6fe931ce4f77d1) / 22 | [373.7](https://bench.vok.sh/runs/run-01a28f6cb2faa88e1829) / 76 | 463.7 / 54 |
+| solo-json | [330.2](https://bench.vok.sh/runs/run-01a28f6fe9320763e948) / 22 | [478.8](https://bench.vok.sh/runs/run-01a28f6cb2fc9ea91fe2) / 82 | 515.5 / 55 |
+| prefill-2k | [14,162.9](https://bench.vok.sh/runs/run-01a28f6fe93206b0d9fe) / 178 | [3,756.7](https://bench.vok.sh/runs/run-01a28f6cb2fd254531c1) / 674 | 9,274.7 / 273 |
+| prefill-16k | [11,986.9](https://bench.vok.sh/runs/run-01a28f6fe933f4d47690) / 1,603 | [4,136.4](https://bench.vok.sh/runs/run-01a28f6cb2febc508721) / 4,648 | 9,030.5 / 2,129 |
+| parallel-4x | [361.1](https://bench.vok.sh/runs/run-01a28f6fe934310df8ad) / 55 | [299.2](https://bench.vok.sh/runs/run-01a28f6cb2fef594226c) / 250 | 428.2 / 134 |
+| parallel-8x | [566.2](https://bench.vok.sh/runs/run-01a28f6fe945fd8877c3) / 66 | [372](https://bench.vok.sh/runs/run-01a28f6cb2ffea8d6ead) / 381 | 704.3 / 208 |
+| parallel-16x | [837.8](https://bench.vok.sh/runs/run-01a28f6fe948d71d735b) / 143 | [406.2](https://bench.vok.sh/runs/run-01a28f6cb30000b6361d) / 753 | 872 / 347 |
+| parallel-32x | [1,343.6](https://bench.vok.sh/runs/run-01a28f6fe949252ad747) / 225 | [424.8](https://bench.vok.sh/runs/run-01a28f6cb301119a9dc4) / 1,551 | 1,020.8 / 673 |
+| agents-32x | [260.7](https://bench.vok.sh/runs/run-01a28f6fe94a89b4c453) / 232 | [381.7](https://bench.vok.sh/runs/run-01a28f6cb302153afc10) / 651 | 739.2 / 109 |
 
 **Where each configuration led.** Vok had the highest prefill rates and the shortest first-token latency on the single-stream tests. On 32 simultaneous requests, Vok delivered 31.6% more aggregate output tokens/s than vLLM and 3.16× the rate of llama.cpp. With staggered agent requests, vLLM led at 739.2 tokens/s. Peak active requests were 31 for Vok and 32 for the other two. vLLM also led on single-stream code at 463.7 tokens/s. Each server generated 384 code tokens. llama.cpp led on single-stream chat.
 
