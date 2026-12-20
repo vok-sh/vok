@@ -17,22 +17,9 @@ and format branches so `vok 0.2.4` and earlier keep working until a later rename
 - **One card a repository**, its branches in one table. The card here is the `README.md` of `main` and of every branch.
 - **Not in this format:** the Ming-Image text encoder packages keep their family's own layout and names.
 
-## Qwen4 branch checksums
+## Branch checksums
 
-Package each branch from the private checkout before publishing. The release command reads one public Hub revision,
-reviews the card and requires its payload to match the checked-in manifest. If the payload has changed, review the
-printed digests, update the branch manifest and repeat. The `main` branch must match `fp4`. Use a new output
-directory each time. Only the staged `README.md` and `SHA256SUMS.txt` go to that branch. These commands upload nothing.
-
-```sh
-name=Qwen4-35B-A3B-Vok-NV4
-./vok tools/stack/release.vok model-card "$name" main build/qwen4/main
-./vok tools/stack/release.vok model-card "$name" fp4 build/qwen4/fp4
-./vok tools/stack/release.vok model-card "$name" fp8 build/qwen4/fp8
-```
-
-The Hub supplies SHA-256 for LFS objects. The tool hashes the other files at the same commit. A full independent
-check requires `sha256sum -c SHA256SUMS.txt` in a materialized checkout of that revision.
+Each published branch carries a checked-in `SHA256SUMS.txt` manifest beside its `README.md`. The Hub supplies SHA-256 for LFS objects, and independent verification runs `sha256sum -c SHA256SUMS.txt` in a materialized checkout of that revision.
 
 ## Shared Policy & Hardware Support Contract
 

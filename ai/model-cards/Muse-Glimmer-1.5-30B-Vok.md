@@ -139,7 +139,7 @@ vokbench run --url http://127.0.0.1:8000 --suite swarm --prompt-set polyglot --c
 
 The runtime now checks for a reliable match before replacing neural drafts with copied text. It resets acceptance estimates between independent batches and keeps GPU timing data. The final partial block uses a verification width that fits the remaining context.
 
-
+**Numerical limits.** The service checks do not measure model quality. In an eight-request greedy replay with mixed English and Korean prompts from the benchmark's `prompts.json` and a 48-token cap, the GPU benchmark compared each token against a target-only reference with drafting disabled on the same converted weights and emitted history. Any difference above 1% of the largest absolute logit in that row exceeded tolerance.
 
 | Vok mode | Tokens checked | Different from target argmax | Outside tolerance |
 |---|---:|---:|---:|
@@ -315,7 +315,7 @@ Prefill used synthetic tokens. The engine checked that it read the full input ea
 | 32768 | 2655.1 | 12341.5 |
 | 131072 | 17292.3 | 7579.8 |
 
-The first length used the 512-slot batch run. The other lengths used one slot. Use the `llmrun` speed benchmark from that revision with `speed FOLDER 1 8 16 32 64 128 256 512 --prompt-tokens=2048 --tokens=64 --drafts=0 --kv=8 --prefix=off --fuse=nv`. For the longer inputs, keep only batch 1, use `--tokens=32` and change `--prompt-tokens`.
+The first length used the 512-slot batch run. The other lengths used one slot. Reproduce from a Vok source checkout with `bin/vok run --release bench/ai/llm/run.vok speed FOLDER 1 8 16 32 64 128 256 512 --prompt-tokens=2048 --tokens=64 --drafts=0 --kv=8 --prefix=off --fuse=nv`. For the longer inputs, keep only batch 1, use `--tokens=32` and change `--prompt-tokens`.
 
 ### Device measurements
 

@@ -100,13 +100,6 @@ fails when the code reads a variable that the table does not have.
 | `VOK_KV_SPILL_GB` | Maximum host RAM / disk spill budget in GiB for KV cache entries. | serve |
 | `VOK_CLUSTER_NEXT` | Next peer address (`host:port`) in a multi-node pipeline-parallel inference ring. | serve |
 | `VOK_TIER_DISK` | Directory path for tiered weight and KV cache disk offloading. | serve |
-| `VOK_DESKTOP_ADAPTER` | Desktop automation adapter selector for remote computer sessions. | remote, program |
-| `VOK_BROWSE_CHROME` | Path to an external Chromium/Chrome binary for workspace browser automation. | desk, program |
-| `VOK_DOCUMENT_OCR` | Optional OCR engine command or path used for extracting text from scanned documents. | desk, program |
-| `VOK_RELAY_URL` | Relay server URL for `vok remote` outbound tunnel sessions. | remote, program |
-| `VOK_RELAY_NODE` | Node identifier advertised by `vok remote` when connecting to a relay (default: host name). | remote, program |
-| `VOK_RELAY_TOKEN` | Bearer token authenticating a `vok remote` node to its relay server. | remote, program |
-| `VOK_REMOTE_PIN` | Optional PIN protecting remote access to a running Vok workspace instance. | desk, program |
 | `VOK_PROGRESS` | Set to plain to show work in progress (a build, a download, a conversion) as one line when it begins, one each 10 s while it advances, and one when it ends; unset, a terminal shows it as one line that redraws, and a log gets the lines. |  |
 | `VOK_CPU` | x86-64, v3 or v4: the x86-64 level that vector code runs at. The default is the highest that the CPU has. | program |
 | `VOK_DEVICE` | cpu, cuda, hip or metal: the device of tensors and kernels. | program |
@@ -163,15 +156,12 @@ fails when the code reads a variable that the table does not have.
 
 | Variable | Effect | Read by |
 | --- | --- | --- |
-| `VOK_TELEGRAM_BOT_TOKEN` | Optional Telegram bot token for forwarding workspace approval notifications. | desk, program |
-| `VOK_TELEGRAM_CHAT_ID` | Optional Telegram chat ID receiving workspace approval prompts. | desk, program |
 | `VOK_ASSETS_API` | Base URL of the unified asset database API (default: `https://vok.sh/api/assets`). | assets, program |
 | `VOK_ASSETS_FILES` | Base URL serving store asset thumbnails (default: https://studio.vok.sh/files/). | assets, program |
 | `VOKCLOUD_TOKEN` | A VokCloud token for CI, used instead of the sign-in of `vok login`. Unset: that sign-in. | ai, api, deploy, ssh-proxy |
 | `VOKCLOUD_URL` | The VokCloud address for deploy, api, ssh-proxy and the AI gateway. Unset: https://vok.sh. | ai, api, deploy, ssh-proxy |
 | `VOK_CONFIG` | The file that keeps the sign-in of `vok login`. Unset: ~/.config/vok/credentials.json. | login, logout, api, deploy, ssh-proxy |
 | `VOK_ORG` | The team, by id or slug, of the Vok Computer that ssh-proxy reaches. Unset: your personal team. | ssh-proxy |
-| `VOK_ORGANIZATION` | The organization to work in. | auth |
 
 ## Packages and releases
 
@@ -182,7 +172,6 @@ fails when the code reads a variable that the table does not have.
 | `VOK_INSTALL_PROFILE` | Default component install profile: minimal, dev, or full (default: minimal). | component |
 | `VOK_YES` | 1 approves on-demand component downloads without interactive [y/N] prompting (for CI/scripts). | component |
 | `VOK_OFFLINE` | 1 refuses all outbound network downloads and requires local cached artifacts. | component, get |
-| `VOK_LICENSE_PATH` | Path of the DeskAct license file, in place of license.json in its settings folder. | program |
 | `VOK_SIGNING_KEY` | 64-hex Ed25519 seed (or path to seed file) used by `vok publish` to sign packages. | publish |
 | `VOK_HOST_LLVM` | Folder of host LLVM tools (clang, ld64.lld) for a macOS release built on Linux; unset, the release's own LLVM folder is used, and Linux targets ignore it. | build |
 | `VOK_REGISTRY` | Package registry, as a folder or an HTTP or HTTPS URL; by default it is https://vok.sh/packages. | get, publish |
