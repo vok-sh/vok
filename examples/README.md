@@ -23,7 +23,7 @@ builds with no warning. Run the commands from the root of a checkout.
 | Memory: values, Refs, limits | [systems/memory.vok](systems/memory.vok) | `vok examples/systems/memory.vok` | `vok/memory` |
 | A live web app (native Vok) | [apps/todo-vok](apps/todo-vok/main.vok) | `vok live examples/apps/todo-vok/main.vok` | `pages/` routing, `.tables`, VokApp (`--template todo`) |
 | A live web app (TypeScript) | [apps/todo](apps/todo/app.ts) | `vok live examples/apps/todo/app.ts` | VokApp on TypeScript/Node/Bun/Deno (`--template todo-ts`), the [Todo lab](../docs/labs/todo-app.md) |
-| Rich-client islands & local state | [apps/islands](apps/islands/main.vok) | `vok examples/apps/islands/main.vok` | `Server.enhancement`, `data-props`, `data-on` rollback, `data-own`, declarative routes |
+| Rich-client islands & local state | [apps/islands](apps/islands/main.vok) | `vok live examples/apps/islands/main.vok` | `Pages.appOn`, `.enhanceText`, `data-props`, `data-on` rollback, `data-own`, `.actions` |
 
 ## Complete sample application
 
