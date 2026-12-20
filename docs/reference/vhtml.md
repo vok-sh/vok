@@ -480,7 +480,7 @@ the `.vok` framework, which `vok publish --npm` generates as ES modules. `vok ap
 ```
 app.ts          import { app } from "@vok/app"; import { Todo } from "./model.ts"; app({ tables: [Todo] }).listen(8080);
 model.ts        export const Todo = schema<Todo>("todos", { id: key(), text: text({ min: 1, max: 80 }), done: flag() });
-package.json    { "type": "module", "dependencies": { "vokapp": "*" } }
+package.json    { "type": "module", "dependencies": { "@vok/app": "*" } }
 pages/          the site of §7: _layout.vhtml, index.vhtml, [slug].vhtml, about.md, 404.vhtml, api/[id].ts, …
 components/     Card.vhtml and the other components of the app
 ```
@@ -520,7 +520,7 @@ script is TypeScript, and these forms differ from Vok's:
   at the line of its `.vhtml` file, until a save fixes it. A saved `.ts` file needs a new process
   (`node --watch app.ts`). In production a page goes out compressed (brotli or gzip), and the kernel and the style
   sheet at an address of their content, kept for a year.
-- `listen` first compiles the `.vhtml` files and the routes of `pages/` with the VHTML compiler, which the `vokapp`
+- `listen` first compiles the `.vhtml` files and the routes of `pages/` with the VHTML compiler, which the `@vok/app`
   package carries as JavaScript, to modules in `.vokapp/` beside the app; an app's `.gitignore` holds `.vokapp/`.
 - `app({ tables, admin, owner })` takes the tables, the address of the admin screens and the owner who signs in with a
   password ([Accounts and sign-in](../guides/auth.md#configure-an-owner)). The Gate, the agent tools and the catalogs are the same on every runtime: the

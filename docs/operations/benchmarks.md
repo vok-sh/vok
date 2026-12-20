@@ -108,7 +108,6 @@ An installed toolchain ([Quickstart](../quickstart.md)) includes the suites that
 | Suite | Compared with | Needs |
 | --- | --- | --- |
 | `tools/firstrun`, `compiler/live` | — | nothing |
-| `app/todos` | nextrs (Rust, React SSR) | `NEXTRS`: a nextrs checkout with `examples/react-todos` built |
 | `app/http` | nginx, Caddy | `NGINX`, `CADDY`, `WRK` |
 | `app/httparena` | actix, Bun, dusty | `HTTPARENA_WORK` ([README](https://github.com/vok-sh/vok/blob/main/bench/app/httparena/README.md)); network namespaces |
 | `app/frameworks` | Node, Bun, Deno | `node`, `bun`, `npm`, `git`, PostgreSQL 16, `WRK`, `JSRT_DENO`; network namespaces; `VOK_LOCAL=1` |

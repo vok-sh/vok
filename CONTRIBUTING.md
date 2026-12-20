@@ -21,7 +21,7 @@ Use `git commit -s` for the [DCO sign-off](#license-headers-reuse-and-dco-sign-o
 Read [docs/internals/platform.md](docs/internals/platform.md) for cross-stack shared concepts and [docs/internals/repository.md](docs/internals/repository.md) for the package dependency graph (`structure/packages`), single-owner concepts (`structure/concepts`), and code ownership (`structure/owners`). Every package directory has its own `README.md`:
 
 - Core toolchain: [compiler](compiler/README.md), [runtime](runtime/README.md), [sdk](sdk/README.md), [tools](tools/README.md)
-- Data & hardware: [model](model/README.md), [hw](hw/README.md)
+- AI, data & hardware: [ai](ai/README.md), [db](db/README.md), [fs](fs/README.md), [storage](storage/README.md), [model](model/README.md), [hw](hw/README.md)
 - Web, UI & polyglot VM: [app](app/README.md), [browser](browser/README.md), [vm](vm/README.md)
 
 ## Build and test
@@ -46,7 +46,7 @@ bin/vok structure                  # verify package imports, concepts, duplicate
 bin/vok test language              # run the language specification test suite
 ```
 
-`bin/vok` bootstraps `build/vok` and `tools/cli` on first run and caches artifacts in `~/.cache/vok` by content SHA-256. See [How the toolchain fits together](docs/internals/tools.md#how-the-toolchain-fits-together) for build caching and ThinLTO unit splitting details.
+`bin/vok` bootstraps `build/vok` and `tools/cli` on first run and caches artifacts in `~/.cache/vok` by content SHA-256. The first host runtime build downloads pinned `libuv` (verified by SHA-256); for offline builds, point `VOK_LIBUV_ARCHIVE` to a local tarball. See [How the toolchain fits together](docs/internals/tools.md#how-the-toolchain-fits-together) for build caching and ThinLTO unit splitting details.
 
 When running VokApp pages that render charts, terminals or remote desktops from a fresh source checkout, build the optional browser UI bundles once:
 

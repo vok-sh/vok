@@ -2,6 +2,11 @@
 
 VokDB (`db/` and `db/ml/`): the transactional, analytical, vector, and in-database machine learning engine of Vok, with native PostgreSQL and Redis/KV wire compatibility and the `vok db` server plugin.
 
+```sh
+vok db serve --port 5432 --password secret   # start PostgreSQL-16-wire + columnar SQL server
+psql postgres://vok:secret@127.0.0.1:5432/vok -c "SELECT 1;"
+```
+
 ```ts
 import * as Model from "@vok/model/model";
 import * as Store from "@vok/model/store";
@@ -12,7 +17,7 @@ import {open, connection} from "@vok/db";
 
 - `db/core/`: transactional storage engine (`engine.vok`), MVCC snapshot isolation, write-ahead log (`log.vok`) and change feed (`journal.vok`), tables and columnar segments (`table.vok`, `segment.vok`), HNSW/IVF vector indexes (`vector.vok`), and online backup (`backup.vok`).
 - `db/sql/`: SQL binder (`bind.vok`), cost-based planner (`plan.vok`), vectorized and JIT-compiled query execution (`exec/`), DDL/DML engines (`ddl.vok`, `select.vok`), system catalogs (`catalog/`), and built-in scalar/aggregate/window/JSON functions (`functions/`).
-- `db/kv/`: Redis-compatible key-value engine (`local.vok`, `server.vok`, `json.vok`, `search.vok`, `streams.vok`) with embedded Lua 5.1 scripting (`vokvm/lua`).
+- `db/kv/`: Redis-compatible key-value engine (`local.vok`, `server.vok`, `json.vok`, `search.vok`, `streams.vok`) with embedded Lua 5.1 scripting (`@vok/vm/lua`).
 - `db/pg/` and `db/server/`: PostgreSQL v3 wire protocol (`wire.vok`), connection router and cluster manager (`cluster.vok`), HTTP/gRPC/Elasticsearch-compatible endpoints (`server.vok`, `elastic.vok`), and logical replication.
 - `db/ingest/`: bulk ingestion and migration connectors (`migrate.vok`, `stripe.vok`, `starrocks.vok`, `otlp.vok`).
 - `db/ml/` (`package: db-ml`): PostgresML-compatible in-database machine learning (`CREATE EXTENSION pgml`), SQL model training, text chunking (`chunk.vok`), embeddings (`embed.vok`), and LLM generation on `@vok/ai`.

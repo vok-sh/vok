@@ -113,7 +113,7 @@ replies. Thus a stop of the process at any time loses no confirmed commit.
 
 | Option | Meaning |
 | --- | --- |
-| `--dir DIR` | The database folder. The default is `data`. |
+| `--dir DIR` | The database folder. The default is `$XDG_DATA_HOME/vokdb`, else `~/.local/share/vokdb`. |
 | `--port N` | The TCP port. The default is 5432. |
 | `--bind ADDRESS` | The listen address. The default is 127.0.0.1. |
 | `--password SECRET` | The superuser password. `VOKDB_PASSWORD` is the same, and keeps the password out of the process list. Without a password, the server serves only this host: on another `--bind` address it does not start, unless `--trust-all yes` (every client is accepted; the server prints a warning). |

@@ -296,7 +296,7 @@ function main(): void {
 3.5
 18446744073709551615
 true
-Vok has 7 characters
+Vok has 3 characters
 3
 2 6
 ```
@@ -799,9 +799,9 @@ vok test geometry.test.vok
 
 ## Packages
 
-A package is a folder with a `package.json` that names its entry and its modules. Inside a package, a module imports
-another by its manifest name (`"geometry"`). To make a package, add dependencies, pin them and publish, read the
-[package guide](packages.md).
+A Vok package is a folder with a `vok.json` manifest (or `package.json` for TypeScript/Node interop templates) that
+names its entry and its modules. Inside a package, a module imports another by its manifest name (`"geometry"`). To make
+a package, add dependencies, pin them and publish, read the [package guide](packages.md).
 
 ## Tasks and channels
 
@@ -892,11 +892,12 @@ Fault 2 is division by zero.
 
 ## Files and the network
 
-A program gets access to the outside world through one value: `main()`. Library code cannot reach files, the network, the clock or the environment unless the program gives it the `System` value or a value made from it.
-A helper takes the narrowest value it needs, such as a `Dir` for files, and only `main` holds the `System`.
+OS authority lives on `System` (`sys`, the current world's `System` value) and scoped capability handles derived from
+it. A helper that takes a `Dir` can open only paths below that folder (`..` and absolute paths are rejected), so pass
+the narrowest handle a helper needs.
 
 ```typescript vok
-import {System, Dir, IoError} from "vok/system";
+import {Dir, IoError} from "vok/system";
 
 function saveAndCount(dir: Dir, name: string): i64 throws IoError {
     dir.writeFile(name, utf8("line one\nline two\n"));
@@ -938,7 +939,7 @@ io error: no such file or directory
 A TCP server and a client in one program:
 
 ```typescript vok
-import {System, IoError} from "vok/system";
+import {IoError} from "vok/system";
 import * as Task from "vok/task";
 
 function ping(port: i64): void {
@@ -1040,7 +1041,7 @@ function main(): void {
 - Markup has no spread, `&&`, `? :` or `.map`. Use the directives `if={cond}` and `each={x of xs}`, and `raw(trustedText)`.
 - `page.text()` gives the HTML text.
 
-To serve pages, routes and static files, use VokApp (`vokapp`). Refer to the [VokApp guide](app.md).
+To serve pages, routes and static files, use VokApp (`@vok/app`). Refer to the [VokApp guide](app.md).
 
 ## What differs from TypeScript
 

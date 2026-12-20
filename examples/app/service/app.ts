@@ -1,9 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
-// Goal: the minimal API service: one handler over SQL. It runs with no build on vok, Node and Bun. The visits live in
-// SQLite, in data/visits.db; DATABASE_URL names another database (PostgreSQL or a VokDB server).
-// First: examples/data/objects.vok. Run: `vok live app.ts` (or `node app.ts` / `bun app.ts` in this folder), then
-// open http://127.0.0.1:8080. `vok init --template visits` copies it. Next: examples/app/http/main.vok
+// Goal: the minimal native API service in TypeScript syntax over SQLite or PostgreSQL/VokDB (`DATABASE_URL`).
+// First: examples/data/objects.vok. Run: `vok live app.ts` (or `vok run app.ts`), then open http://127.0.0.1:8080.
+// `vok init --template visits` copies it. Next: examples/app/http/main.vok
 import { serve, text, type Request } from "vok/http";
 import { open } from "vok/sql";
 import {bind} from "@vok/app/server";

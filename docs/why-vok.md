@@ -56,7 +56,7 @@ semantics (unbounded integers, mutable class dictionaries, import-time code) do 
 modules written to the shared subset compile through LLVM and also run unchanged on Node.js, Bun and Deno
 ([TypeScript compatibility](reference/typescript.md)).
 
-### 2. Values without garbage collection or lifetime annotations
+### 2. CoW values with `mut` exclusivity (`E_BORROW`), and opt-in per-World GC for `Ref<T>`
 
 - **Values.** Records, unions, tuples, strings, `bytes` and `Vec<T>` are values with a non-atomic reference count
   inside one single-threaded `World`. A value is changed in place when nothing else holds it and copied only when
@@ -178,16 +178,14 @@ Each row below is a recorded result in [`bench/results`](https://github.com/vok-
 [Benchmarks](operations/benchmarks.md) explains how to reproduce a run. Rows where another tool is faster stay in the
 table.
 
-| Claim | Measured (both sides on the same machine) | Result |
+| Claim | Measured result & condition | Result |
 | --- | --- | --- |
-| C and Rust speed without lifetimes | LangArena runtime score, 50 programs (higher is better): **Vok 90.7**, Rust 90.6, C 90.2 | [`compiler/langarena`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/langarena.json) |
+| C and Rust speed without lifetimes | LangArena runtime score, 50 programs (higher is better): **Vok 90.7**, Rust 90.6 (local Vok-vs-Rust run projected onto the 2026-10-05 board; not an official board ranking) | [`compiler/langarena`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/langarena.json) |
 | Live native reload | Edit to response, p50: **34 ms** at 800 lines, 141 ms at 12,500 lines, 737 ms at 100,000 lines; a production deploy reaches an open page in **1.86 s** | [`compiler/live`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/live.json) |
 | Cheap task switches | 1M switches among 100 hot tasks: **30 ms** vs Go 1.22's 72 ms. Memory per task at 100K tasks: 4.6 KB vs Go's **2.5 KB** | [`runtime/tasks`](https://github.com/vok-sh/vok/blob/main/bench/results/runtime/tasks.json) |
-| Web without a JavaScript runtime | TechEmpower's Express, Fastify and Nest tests on Node, Bun and Deno against Vok's native server: **2.0–5.6×** JSON, **3.4–24.6×** one-row DB, **3.8–19.2×** 12-row HTML | [`app/frameworks`](https://github.com/vok-sh/vok/blob/main/bench/results/app/frameworks.json) |
-| Server-rendered pages | A thread page on one CPU: **25×** the requests a second of Next.js 16 | [`app/app`](https://github.com/vok-sh/vok/blob/main/bench/results/app/app.json) |
-| An HTTP server near nginx | **94–99%** of nginx on plaintext, `304` and reverse proxy, ahead on TLS 1.3; behind on static files (45–81%) and gzip (31%) | [`app/http`](https://github.com/vok-sh/vok/blob/main/bench/results/app/http.json) |
-| LLM serving without Python | One RTX 5090, Qwen3.8-27B NVFP4: **142 tok/s** for one chat, **1,024 tok/s** for eight, a fact found in a 500K-token prompt. One 4070 Ti SUPER, Qwen3-4B: 75 tok/s a chat vs vLLM 72 and MAX 70; at 16 chats vLLM leads (832 vs 732 tok/s in total) | [VokBench](https://bench.vok.sh) |
-| An agent harness | Terminal-Bench 2.1, 89 tasks, same model and containers: **~69%** (medium) and **~78%** (xhigh) vs Codex CLI's ~57% and ~60%, with 44% fewer input tokens and 19% less time (medium) | [`agent/terminal`](https://github.com/vok-sh/vok/blob/main/bench/results/agent/terminal.json) |
+| Native server vs JS frameworks | Vok native server (no JS framework) vs TechEmpower Express, Fastify and Nest on Node, Bun and Deno: **2.0–5.6×** JSON, **3.4–24.6×** one-row DB. Running Express/Fastify/Nest on Vok's JS VM (`subject: vok`, Preview) is currently **2–8× slower** than Node/Bun/Deno | [`app/frameworks`](https://github.com/vok-sh/vok/blob/main/bench/results/app/frameworks.json) |
+| An HTTP server near nginx | **94–99%** of nginx on plaintext, `304` and reverse proxy; **behind** on static files (45–81%) and gzip (31%) | [`app/http`](https://github.com/vok-sh/vok/blob/main/bench/results/app/http.json) |
+| LLM serving without Python | One RTX 5090, Qwen4-35B-A3B NV4: **439.1 tok/s** solo (DFlash 2 drafting), **9,170 tok/s** across 32 concurrent JSONL requests. One 4070 Ti SUPER, Qwen3-4B: 75 tok/s solo vs vLLM 72 and MAX 70; at 16 chats **vLLM leads** (832 vs 732 tok/s in total) | [VokBench](https://bench.vok.sh) |
 
 ## How it compares
 

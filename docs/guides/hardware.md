@@ -8,19 +8,37 @@ separate: seeing a GPU or NPU does not prove that a model can execute on it.
 
 ## Inspect the machine
 
-Start with `vok doctor`. It reports the toolchain, system requirements, available GPUs and setup problems.
+Start with `vok doctor` and `vok llm devices`. `vok doctor` checks the toolchain, system libraries, and visible GPUs; `vok llm devices` lists each GPU backend, architecture, and VRAM/GTT capacity available for compute and inference.
 [`examples/systems/devices.vok`](https://github.com/vok-sh/vok/blob/main/examples/systems/devices.vok) reads the platform and the hardware-monitor sensors
 that the operating system shows: `vok examples/systems/devices.vok`. Its output depends on the host. Containers may expose no sensors.
 An empty list is not a claim that the host has no devices.
+
+## GPU backends (`@vok/hw/gpu`, `@vok/hw/kernel`)
+
+Vok ships an Apache-2.0 GPU kernel compiler and driver loader with three backends from one kernel IR (`@vok/hw/kernel`):
+
+| Backend | Hardware | Driver / OS requirements | Status |
+| --- | --- | --- | --- |
+| **NVIDIA CUDA (PTX)** | Ampere (`sm_80`/`sm_86`), Ada (`sm_89`), Hopper (`sm_90`), Blackwell (`sm_100`–`sm_121`) | NVIDIA driver (`libcuda.so.1` / `nvcuda.dll`); glibc on Linux | Production on Linux x86-64; preview on Windows x64 and Linux ARM64 |
+| **AMD ROCm / HIP** | RDNA 3/4 (including Strix Halo `gfx1151`), CDNA 2/3/4 | ROCm 7.x (`libamdhip64.so`) on Linux x86-64 | Verified on Strix Halo UMA; discrete RDNA/CDNA in preview |
+| **Apple Metal** | Apple Silicon (`arm64`, M1–M4) | macOS 11+ (built-in Metal framework) | Preview |
+
+```typescript vok sketch
+import * as Gpu from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+
+// Discover devices, allocate buffers, compile portable kernel IR for CUDA / ROCm / Metal, and launch:
+const gpu = Gpu.open(0)!; // selects first available GPU backend
+```
 
 ## Choose an API
 
 | Task | Owner | Next step |
 | --- | --- | --- |
 | CPU features, caches and memory nodes | `vok/machine` | [System internals](../internals/system.md) |
-| Discover devices, sensors and board readings | `@vok/hw/device` | [Hardware guide](hardware.md) |
-| Allocate device memory and execute compute kernels | `@vok/hw/gpu`, `@vok/hw/kernel` | [Device checks](#check-support-and-diagnose-a-failure) |
-| Cameras, audio, video codecs, input, TPM and RDMA | The corresponding `@vok/hw` module | [Hardware guide](hardware.md) |
+| Discover devices, sensors and board readings | `@vok/hw/device` | [`examples/systems/devices.vok`](https://github.com/vok-sh/vok/blob/main/examples/systems/devices.vok) |
+| Allocate device memory and execute compute kernels | `@vok/hw/gpu`, `@vok/hw/kernel` | [GPU backends](#gpu-backends-vokhwgpu-vokhwkernel) |
+| Cameras, audio, video codecs, input, TPM and RDMA | `@vok/hw` modules | [`hw/README.md`](https://github.com/vok-sh/vok/blob/main/hw/README.md) |
 | File, socket or process I/O | `vok/system` | [Language guide](language.md#files-and-the-network) |
 
 Device nodes and drivers have operating-system permissions. Pass the required `System` or opened device to the

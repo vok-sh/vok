@@ -179,8 +179,8 @@ local directory path for offline testing.
 
 Every package install enforces cryptographic integrity with zero post-install scripts:
 
-1. **Tier 1 — Official `@vok/*` packages**: write-protected to the official release pipeline only. Clients pin
-   the official Ed25519 root public keys in `bin/vok` and refuse any unsigned or untrusted `@vok/*` artifact.
+1. **Tier 1 — Official `@vok/*` packages**: write-protected to the official release pipeline only. Official installers
+   pin the Ed25519 root public key ([SECURITY.md](https://github.com/vok-sh/vok/blob/main/SECURITY.md#release-signing-key)), and clients refuse any unsigned or untrusted `@vok/*` artifact.
 2. **Tier 2 — Public third-party packages (`@scope/name`)**:
    - Scope ownership is enforced (`@scope` must match the authenticated organization).
    - Public third-party packages are restricted to auditable `source` or sandboxed `wasm` payloads (raw unverified native binaries are rejected from public visibility).

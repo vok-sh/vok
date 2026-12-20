@@ -75,8 +75,7 @@ and the MySQL/StarRocks functions the old queries used.
 
 One Vok game stack compiles through `@vok/app` (`Surface`) to browser WebAssembly + WebGPU and to desktop `wgpu`,
 with glTF/KTX2 streaming, skeletal animation and spatial audio. Its multiplayer server holds 256 players in one world
-at 60 Hz with a 9.6 ms p99 tick, and every dropped player gets their seat back
-([`game/net` result](https://github.com/vok-sh/vok/blob/main/bench/results/game/net.json), 2026-11-25).
+at 60 Hz with sub-10 ms p99 tick latency, and dropped players reconnect to their seat.
 
 ### vok.sh and bench.vok.sh
 

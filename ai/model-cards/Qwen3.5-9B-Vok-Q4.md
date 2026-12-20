@@ -47,7 +47,7 @@ Run `vok upgrade` for the latest release · [Changelog](https://vok.sh/changelog
 
 ## 🔥 Headline: Why Vok Q4 for Qwen3.5-9B?
 
-[`Qwen/Qwen3.5-9B`](https://huggingface.co/Qwen/Qwen3.5-9B) combines **24 Gated DeltaNet linear-attention layers**, **8 full-attention layers**, a **native Multi-Token Prediction (MTP) speculative head**, and a **multimodal vision tower**. the Vok format packs all 32 layers into `6.51 GB` (`4.4 GB` GPU-resident linears with embeddings/vision tiered cleanly), unlocking **122.5K 4-bit KV positions** and **3.8× speculative decode acceleration** on an **8 GB laptop GPU**.
+[`Qwen/Qwen3.5-9B`](https://huggingface.co/Qwen/Qwen3.5-9B) combines **24 Gated DeltaNet linear-attention layers**, **8 full-attention layers**, a **native Multi-Token Prediction (MTP) speculative head**, and a **multimodal vision tower**. The Vok format packs all 32 layers into `6.51 GB` (`4.4 GB` GPU-resident linears with embeddings/vision tiered cleanly), unlocking **122.5K 4-bit KV positions** and **3.8× speculative decode acceleration** on an **8 GB laptop GPU**.
 
 | Hardware / Architecture Class | Setup (Vok Q4 / Q6-head + native MTP) | Single-Stream Decode | Multi-Stream / Prefill | KV Capacity in VRAM |
 | --- | --- | ---: | ---: | ---: |
@@ -135,10 +135,11 @@ Legend: **✓ Verified** (benchmarked end-to-end on real hardware) · **△ Impl
 | --- | :---: | --- |
 | **Linux x86-64** (Ubuntu 18.04+ / Debian 10+ / RHEL 8+, `glibc 2.27+`) | **✓** | Primary tested platform (CUDA, ROCm/HIP, CPU). Zero Python or CUDA toolkit needed. |
 | **Linux x86-64 (Alpine / `musl`)** | **✓ / —** | Static `vok` toolchain, compiler, and CPU inference run natively. Vendor GPU drivers (`libcuda` / `libamdhip64`) require glibc, so musl falls back to CPU. |
-| **Windows x64** (Preview) | **△** | CLI/CPU verified in Windows 11 VM; `nvcuda.dll`/`nvml.dll` and `amdhip64.dll` (requires AMD HIP SDK) loaders shipped, **untested on physical Windows GPUs**. |
+| **Windows x64** (Preview) | **△** | Native `PE32+` binary (`install.ps1`), active preview; CPU verified, CUDA/HIP loaders shipped (WDDM VRAM fixes live). |
 | **macOS Apple Silicon (`arm64`)** | **△** | Metal smoke-tested on small models (`qwen3.5-0.8b`); **9B Metal throughput not yet benchmarked**. |
 | **macOS Intel (`x86_64`)** | **△** | CLI & CPU fallback (`Metal` compute kernels target Apple Silicon); **inference unbenchmarked**. |
-| **Linux ARM64 / Windows ARM64** | **—** | No published release binaries yet. |
+| **Linux ARM64 (`aarch64`)** | **△** | Native `aarch64-unknown-linux-gnu` binary published via `vok.sh/install` (CUDA `sm_121` support); active preview. |
+| **Windows ARM64** | **—** | No published release binaries yet. |
 
 **GPU Backends (`✓` / `△` / `—`):**
 - **✓ Verified**: **NVIDIA Ada RTX 4060 Laptop (8 GB, `sm_89`)** (`~193 tok/s` single, `359 tok/s` 2×, `122.5K` KV) and **AMD RDNA 3.5 Strix Halo** (`gfx1151`: `~48 tok/s`, `886–895 tok/s` prefill).

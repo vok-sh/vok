@@ -26,14 +26,12 @@ Choose an entry file and model declaration. The page parser accepts both URL and
 
 ```vok sketch
 // main.vok — native Vok app entry (pages/ directory routing, .tables, SQLite at data/app.db)
-import * as Pages from "@vok/app/pages";
-import * as Sql from "vok/sql";
+import {app} from "@vok/app/pages";
 import {tables} from "./.tables";
 import {site} from "./pages/.routes";
 
 function main(): i64 {
-    const store = Sql.open(sys.environment("DATABASE_URL") ?? "data/app.db")!;
-    return Pages.appOn(site, tables(), "data", store, undefined).listen(8080);
+    return app({ site, tables: tables() }).listen(8080);
 }
 ```
 
@@ -94,8 +92,8 @@ Use `pool=N` in the URL to limit connections per process. Budget for every repli
 - [Sessions and access policies](app-access.md)
 - [Testing and deployment](app-deploy.md)
 
-Start with `vok new notes --template todo` for native Vok or `vok new notes --template todo-ts`
-for TypeScript. Both use the same templates as `vok init` and start on SQLite (`data/app.db`). The first build
+Start with `vok init notes --template todo` for native Vok or `vok init notes --template todo-ts`
+for TypeScript. Both start on SQLite (`data/app.db`). The first build
 compiles the libraries once and caches them. For embedded VokDB, use the native project and
 replace the SQLite setup with `DbApp.app(site, tables()).threads(2).listen(8080)`
 from `import * as DbApp from "@vok/db/app";`. Use a VokDB folder as `DATABASE_URL` and
@@ -119,8 +117,8 @@ Use `@vok/app` for web applications and `vok/NAME` for standard modules.
 | `vok/tls` | HTTPS with your certificate |
 | `vok/test` | vitest's `test` and `expect` for `X.test.vok` files (also as `vitest`) |
 
-Pages and screens are `.vhtml` files ([VHTML](../reference/vhtml.md)). Markup in a `.vok` expression has the same
-syntax as TSX; its descriptive name is GSX. Both compile to the writes of `vok/html`.
+Pages and screens are `.vhtml` files ([VHTML](../reference/vhtml.md)). Inline markup in a `.vok` expression uses TSX
+syntax. Both compile to the writes of `vok/html`.
 
 - A lowercase tag writes HTML.
 - A capitalized tag calls a typed component function.

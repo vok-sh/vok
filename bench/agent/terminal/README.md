@@ -2,7 +2,7 @@
 
 `suite.vok` compares two agent harnesses on the same model, containers, tasks and time limits: the agent loop of
 Vok (`@vok/ai/agent`, in `bench/agent/tbench.vok`) and Codex CLI (`codex exec`, run in the same container). The
-published table is in [docs/operations/benchmarks.md](../../../../vok/docs/operations/benchmarks.md).
+published table is in [docs/operations/benchmarks.md](../../../docs/operations/benchmarks.md).
 
 A run takes hours on a Docker host, so the suite does not start one: `measure` reads the `results.jsonl` that the runner
 wrote. Each run is one folder, and each measured value names its folder in an environment variable.

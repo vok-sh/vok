@@ -23,8 +23,16 @@ irm https://vok.sh/install.ps1 | iex
 
 **Direct binary install (no `curl | sh`).** In air-gapped, enterprise, or sandboxed environments where piping a remote
 shell script is disallowed, fetch the signed release catalog (`https://vok.sh/api/releases`, Ed25519 signature at
-`/api/releases.sig`) and download your OS/arch archive directly by SHA-256 from
-`https://vok.sh/objects/sha256/<digest>`.
+`/api/releases.sig`, pinned public key `77070aaa6d17e80f1609c7316476b2af2b732734df966bf02da2991b8521cc13` — also listed
+in [SECURITY.md](https://github.com/vok-sh/vok/blob/main/SECURITY.md#release-signing-key)), check the installer's SHA-256 against the catalog or the GitHub
+release `SHA256SUMS`, and run the verified binary directly:
+
+```sh
+curl -fsSLO https://github.com/vok-sh/vok/releases/latest/download/SHA256SUMS
+# Download your target installer from https://vok.sh/api/releases (e.g. objects/sha256/<digest>)
+# and verify its digest before running:
+sha256sum -c --ignore-missing SHA256SUMS
+```
 
 **Non-interactive CI / agent setup.** Set `VOK_YES=1` (or pass `--yes` / `-y`) so modular components install without
 prompting, and `VOK_OFFLINE=1` to refuse network access after setup:
@@ -43,7 +51,7 @@ hosted apps linking `@vok/*` domain libraries place only the reachable runtime `
 
 ### Platforms
 
-Releases are published for Linux x86-64, macOS (Apple Silicon and Intel, 11 or later), and Windows x64. On Linux the
+Releases are published for Linux x86-64 and ARM64 (`aarch64`), macOS (Apple Silicon and Intel, 11 or later), and Windows x64. On Linux the
 toolchain, its compiler (LLVM) and the programs it builds are static: they run on any distribution, glibc or musl
 (Alpine). The GPU drivers (NVIDIA's, AMD's ROCm) are glibc libraries, so on a musl system models run on the CPU.
 macOS uses Apple's Command Line Tools to compile and link programs. A program built for Linux x86-64 or ARM64 is
@@ -121,8 +129,9 @@ is running finishes on the code that it started with.
 ```sh
 vok check main.vok       # the errors, with their source lines, and no run
 vok fmt main.vok         # lay out the file
-vok build main.vok -o hello
+vok build --release main.vok -o hello
 ./hello
+file hello && ldd hello && ls -lh hello  # Linux: static-pie ELF ("not a dynamic executable"), ~1.2 MB
 ```
 
 The result is a native executable that holds the runtime: copy it to a machine without the toolchain and it runs.

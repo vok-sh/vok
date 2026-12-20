@@ -5,7 +5,7 @@
   <img src="docs/images/vok-logo-light.svg" alt="Vok" width="270">
 </picture>
 
-**TypeScript syntax compiled through LLVM to ~1.2 MB static native binaries (no glibc), `E_BORROW` without lifetime annotations, and 34 ms stateful live reload.**
+**TypeScript syntax compiled through LLVM to ~1.2 MB static native binaries (no glibc), CoW values with `mut` aliasing checks (`E_BORROW`), and 34 ms stateful live reload.**
 
 [Why Vok](docs/why-vok.md) · [In Production](docs/production.md) · [Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [Examples](examples/README.md) · [Learn](docs/learning.md) · [llms.txt](llms.txt) · [Discussions](https://github.com/vok-sh/vok/discussions)
 
@@ -14,19 +14,24 @@
 
 </div>
 
-Vok compiles TypeScript (`.ts`) and Vok (`.vok`) through LLVM to standalone native binaries with its own freestanding C library (`runtime/libc/`), cooperative `World` tasks, live web views (`.vhtml`), an open GPU kernel compiler (CUDA PTX, AMD ROCm, Apple Metal), local LLM/media inference (`ai/`), and an embedded/server database (`db/`). Everything in this repository is **Apache-2.0** and bootstraps from source with no cloud account (`bin/vok bootstrap`).
+Vok compiles TypeScript (`.ts`) and Vok (`.vok`) through LLVM to standalone native binaries with its own freestanding C library (`runtime/libc/`), cooperative `World` tasks, live web views (`.vhtml`), an open GPU kernel compiler (CUDA PTX, AMD ROCm, Apple Metal), local LLM/media inference (`ai/`), and a PostgreSQL-wire database (`db/`). Everything in this repository is **Apache-2.0** and bootstraps from source with no cloud account (`bin/vok bootstrap`).
 
-Start with an unmodified `.ts` file using standard `node:*` and Web APIs, or use `.vok` for explicit `mut` aliasing checks, typed errors (`T throws E`), live web apps, and GPU kernels:
+Values (`type`, `string`, `bytes`, `Vec<T>`) are copy-on-write with zero GC pauses and call-site `mut` aliasing rejection (`E_BORROW`), while opt-in `class` (`Ref<T>`) handles shared mutable graphs in a thread-isolated per-World GC:
 
-```typescript vok error=E_BORROW
-function appendFrom(dst: mut Vec<i64>, src: Vec<i64>): i64 {
-    dst.push(src.length);
-    return dst.length;
+```typescript vok
+// hello.vok — typed native HTTP server compiled to a static binary (no glibc, no runtime)
+import * as Http from "vok/http";
+
+type Counter = { hits: i64; };
+
+function bump(c: mut Counter): i64 {
+    c.hits += 1;
+    return c.hits;
 }
 
 function main(): void {
-    let items: Vec<i64> = [1, 2, 3];
-    console.log(string(appendFrom(items, items))); // E_BORROW: `items` aliased as mut and read
+    let state: Counter = { hits: 0 };
+    console.log(`hits=${string(bump(state))}`); // passing (state, state) to a mut + read parameter fails with E_BORROW
 }
 ```
 
@@ -41,45 +46,56 @@ curl -fsSL https://vok.sh/install | sh
 irm https://vok.sh/install.ps1 | iex
 ```
 
-Prefer not to pipe to `sh`? Download a signed binary directly with Ed25519 verification ([Quickstart](docs/quickstart.md)) or [build from source](#build-from-source) (`bin/vok bootstrap`).
+Prefer not to pipe to `sh`? Download a release archive directly and verify its **Ed25519 signature** ([Quickstart](docs/quickstart.md#1-install), pinned public key in [SECURITY.md](SECURITY.md#release-signing-key)), or [build from source](#build-from-source) (`bin/vok bootstrap`).
 
-Start a live native `.vok` web app (`main.vok`, `pages/`, and `vok.json`). The first run fetches the compiler and native tools (on Linux x64, ~100 MiB download, ~320 MiB on disk; check with `vok component list`):
+### 1. Build and verify a static native binary
+
+The first run fetches the compiler and native tools (on Linux x64, ~100 MiB download, ~347 MiB on disk; check with `vok component list`):
+
+```sh
+vok init hello && cd hello
+vok run main.vok
+vok build --release main.vok -o hello
+file hello && ldd hello && ls -lh hello   # static-pie ELF, "not a dynamic executable", ~1.2 MB
+```
+
+### 2. Start a live native web app (`vok live`)
 
 ```sh
 vok init my-app --template todo && cd my-app
-vok live main.vok              # live web app on http://127.0.0.1:8080
-vok run main.vok               # run natively (or: vok build --release main.vok -o my-app)
+vok live main.vok              # live web app on http://127.0.0.1:8080 (reloads in ~34 ms, keeps state)
 ```
 
-Or start a standalone `.vok` CLI project (`vok init hello && cd hello && vok run main.vok`), or compile a standard TypeScript app (runs identically on Node 24, Bun, and `vok`):
+Open `http://127.0.0.1:8080` in two tabs and edit a todo: the other tab updates at once ([Todo lab](docs/labs/todo-app.md)).
+Or start with the TypeScript template (`vok init my-ts-app --template todo-ts && cd my-ts-app && vok live app.ts`).
+
+**Coming from TypeScript / Node / Next.js?**
+- **`.ts` vs `.vok`:** Use `.ts` for standard TypeScript (`node:*` / Web APIs); use `.vok` for `mut` aliasing checks, `T throws E`, `.vhtml` pages, and GPU kernels ([TypeScript differences](docs/reference/typescript.md)).
+- **Client UI:** Server-rendered `.vhtml` patched over one WebSocket (`/_s`) with zero React hydration; drop into client islands (`data-own`, Web Components, or compiled Wasm) where needed.
+- **npm interop:** Third-party Node/npm packages run in-process via `@vok/vm` (**Preview**; native Vok code compiles to LLVM).
+- **Databases:** SQLite out of the box, PostgreSQL, or embedded/server VokDB (`vok db`).
+
+### 3. Run local LLM inference or VokDB
 
 ```sh
-vok init my-ts-app --template todo-ts && cd my-ts-app
-vok live app.ts
-```
-
-Or run a language model locally behind an OpenAI- and Anthropic-compatible API and web console:
-
-```sh
-vok serve qwen3.5-0.8b
+vok serve qwen3.5-0.8b         # local LLM over OpenAI / Anthropic / MCP API + /monitor (no Python, no license key)
+vok db serve --port 5432       # VokDB PostgreSQL-16-wire + columnar SQL + Redis-KV server
 ```
 
 Using a coding agent? Point it at [`llms.txt`](llms.txt) (1-page cheat sheet for `.ts` + `node:*` APIs and Vok differences).
-
-Open `http://127.0.0.1:8080` in two tabs and edit a todo: the other tab updates at once ([Todo lab](docs/labs/todo-app.md)).
-For a complete open-source sample application, see [vok-sh/vokbench](https://github.com/vok-sh/vokbench) (the native CLI and live web leaderboard behind [bench.vok.sh](https://bench.vok.sh)).
+For a complete open-source sample app, see [vok-sh/vokbench](https://github.com/vok-sh/vokbench) ([bench.vok.sh](https://bench.vok.sh)).
 
 ## Benchmarks
 
-Every row below matches its recorded result in [`bench/results/`](bench/results/), including rows where another tool wins. Reproduce locally with `bin/vok bench` ([Benchmarks](docs/operations/benchmarks.md)).
+Every row below matches its recorded result in [`bench/results/`](bench/results/) or [VokBench](https://bench.vok.sh), including rows where another tool wins. Reproduce runnable suites locally with `bin/vok bench` ([Benchmarks](docs/operations/benchmarks.md)).
 
-| Area | Measured on the same machine | Source |
+| Area | Measured result & condition | Source |
 | --- | --- | --- |
-| Native compute (LangArena, 50 programs) | **Vok 90.7**, Rust 90.6, C 90.2 (higher is better) | [`compiler/langarena.json`](bench/results/compiler/langarena.json) |
 | Live native reload (p50 edit to response) | **34 ms** at 800 lines, 141 ms at 12,500 lines, 737 ms at 100,000 lines; **1.86 s** production deploy | [`compiler/live.json`](bench/results/compiler/live.json) |
-| Server-rendered thread page (1 CPU) | **5,501 req/s** vs Next.js 16's 217 req/s (**25×**); 13.8 KB vs 99.7 KB HTML | [`app/app.json`](bench/results/app/app.json) |
-| HTTP server vs nginx | **94–99%** of nginx on plaintext, `304`, reverse proxy; ahead on TLS 1.3; **behind** on static files (45–81%) and gzip (31%) | [`app/http.json`](bench/results/app/http.json) |
+| Native compute (LangArena, 50 programs) | **Vok 90.7**, Rust 90.6 (local Vok-vs-Rust run projected onto the 2026-10-05 board; not an official board ranking) | [`compiler/langarena.json`](bench/results/compiler/langarena.json) |
+| HTTP server vs nginx | **94–99%** of nginx on plaintext, `304`, reverse proxy; **behind** on static files (45–81%) and gzip (31%) | [`app/http.json`](bench/results/app/http.json) |
 | Cooperative tasks vs Go 1.22 | 1M switches: **30 ms** vs Go's 72 ms; memory at 100K tasks: 4.6 KB vs Go's **2.5 KB** | [`runtime/tasks.json`](bench/results/runtime/tasks.json) |
+| Local LLM serving (RTX 5090, Qwen4-35B-A3B NV4) | **439.1 tok/s** solo (DFlash 2 drafting), **9,170 tok/s** at 32 concurrent JSONL requests; 16-chat Qwen3-4B on 4070 TiS: vLLM leads (832 vs 732 tok/s) | [VokBench](https://bench.vok.sh) |
 
 ## Maturity (Developer Preview `0.y.z`)
 
@@ -107,7 +123,7 @@ Giz Inc. runs [giz.ai](https://giz.ai) on Vok every day (17-GPU inference fleet,
 | Run and operate the VokDB server | [VokDB server guide](docs/guides/vokdb-server.md) |
 | Use GPUs, sensors, and freestanding targets | [Hardware](docs/guides/hardware.md) · [Freestanding CPUs](docs/guides/hardware.md#freestanding-cpus) |
 | Use JavaScript, Python, C or C++ | [Language interop](docs/guides/javascript-python.md) · [C and C++](docs/guides/c-cpp.md) |
-| Run language models or browse docs on vok.sh | [Vok Inference](https://vok.sh/inference) · [VokCloud docs](https://vok.sh/docs) |
+| Run language models or browse docs on vok.sh | [Vok Inference](https://vok.sh/inference) · [Vok docs](https://vok.sh/docs) |
 | Browse examples or a complete sample app | [Examples](examples/README.md) · [Labs](docs/labs/) · [vok-sh/vokbench](https://github.com/vok-sh/vokbench) |
 
 Exact rules live in the [Reference](docs/reference/README.md); implementation details in
@@ -122,8 +138,8 @@ Everything in this repository is Apache-2.0 and builds and runs with no external
 | --- | --- | --- |
 | Language and runtime | [`compiler`](compiler/README.md) · [`runtime`](runtime/README.md) · [`sdk`](sdk/README.md) | Native LLVM compilation, fixed-width values, `T throws E` typed errors, tasks, effects, freestanding C library and live code updates |
 | Development tools | [`tools`](tools/README.md) | `vok init`, `run`, `live`, `check`, `test`, `fmt`, `build`, `structure`, profiler, DWARF/DAP debugger, LSP and release packaging |
-| AI inference | [`ai`](ai/README.md) | Local LLM serving (`vok llm serve`, OpenAI/Anthropic/MCP APIs), diffusion image/video/audio/3D inference, agent harness and ML utilities |
-| Database, FS and storage | [`db`](db/README.md) · [`fs`](fs/README.md) · [`storage`](storage/) · [`model`](model/README.md) | VokDB (PostgreSQL 16 wire protocol, MVCC, SIMD columnar SQL), VokFS, object/block storage, typed schemas and row/field policies |
+| AI inference | [`ai`](ai/README.md) | Local LLM serving (`vok serve`, OpenAI/Anthropic/MCP APIs), diffusion image/video/audio/3D inference, agent harness and ML utilities |
+| Database, FS and storage | [`db`](db/README.md) · [`fs`](fs/README.md) · [`storage`](storage/README.md) · [`model`](model/README.md) | VokDB (PostgreSQL 16 wire protocol, MVCC, SIMD columnar SQL), VokFS, object/block storage, typed schemas and row/field policies |
 | VokApp and browser | [`app`](app/README.md) · [`browser`](browser/README.md) | `.vhtml` server-rendered pages, typed routes, forms, actions, passkey/OAuth authentication, live views, terminal and window front ends, and HTML5/CSS engine |
 | VokHW | [`hw`](hw/README.md) | Cross-vendor CPU/GPU discovery, GPU kernel compiler and driver loader (CUDA PTX, AMD ROCm, Apple Metal), video codecs and hardware telemetry |
 | Polyglot VM | [`vm`](vm/README.md) | JavaScript/TypeScript, Python 3 (`libvokpython`), WebAssembly SIMD, Lua 5.1 and Node-API (`libvoknapi`) coroutine bridges |

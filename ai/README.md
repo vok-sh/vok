@@ -8,11 +8,11 @@ import * as Tensor from "@vok/ai/tensor/core";
 import * as Llm from "@vok/ai/llm/model";
 ```
 
-- `@vok/ai/NAME` is `ai/NAME.vok`. Packaged into modular `@vok/*` components: `@vok/ai-core` (lean GPU compute/tensor/tokenizer core), `@vok/llm` (LLM inference/serve/chat, zero `fs`/`model`/multimodal deps), `@vok/ai-ml` (classical ML/ONNX/autograd), `@vok/ai-agent` (agent tools/MCP/A2A), `@vok/ai-train` (pretraining/written memory), and `@vok/ai` (diffusion/vision/video/3D).
+- `@vok/ai/NAME` is `ai/NAME.vok`. Packaged into modular `@vok/*` components: `@vok/ai-core` (lean GPU compute/tensor/tokenizer core), `@vok/llm` (LLM inference/serve/chat, zero `fs`/`model`/multimodal deps), `@vok/ai-ml` (classical ML/ONNX/autograd), `@vok/ai-agent` (agent tools/MCP/A2A), `@vok/ai-train` (pretraining/written memory), and `@vok/ai-media` (diffusion/vision/video/3D).
 - The layout:
   - `ai/*.vok`: weight formats (`quant`), autograd (`grad`, `nn`), tokenizers and the local model API (`ai`).
     `catalog` owns model names and artifacts. `chat` owns admission and token output. `host` runs worker services
-    and `serve` exposes the OpenAI API. Desk owns Studio.
+    and `serve` exposes the OpenAI API.
   - `ai/tensor/`: tensors (the Tensor and its CPU math, random tensors, fused chains, GPU kernels, matrix-core
     products, GPU reductions).
   - `ai/netops/`: network operations (rows, linears, attention, convolutions). `ai/tile/`: tile kernels (the IR,
@@ -38,10 +38,10 @@ import * as Llm from "@vok/ai/llm/model";
     `Transcriber`), image classification (`Classifier`, and the one made of an ONNX graph), the video jobs
     that need no model (`enhance`: RTX Video and frame interpolation) and BFL's
     prompt upsampler. `ai/agent/`: MCP, A2A, connection protocols, web research and isolated
-    code execution. Hosts supply network admission, credentials and VM paths; product state stays in Desk or its host.
+    code execution. Hosts supply network admission, credentials and VM paths; application state stays in the calling host.
     `ai/ml/`: classical ML.
 - A folder of modules has no entry module: import the module that owns a name (`@vok/ai/llm/model`, `@vok/ai/tile/ir`).
-- Compute depends on `vokhw` and the SDK. The application-facing agent and model packages declare their own
+- Compute depends on `@vok/hw` and the SDK. The application-facing agent and model packages declare their own
   dependencies in [PACKAGES](../structure/packages).
 
 ## Add a model family
@@ -61,7 +61,7 @@ import * as Llm from "@vok/ai/llm/model";
 
 2. Run `vok ai registry` in the repository. It writes `ai/models/registry.vok` again; commit it with the folder.
 
-No other file names a model: `vok ai models`, `pull`, `image`, `serve`, `worker` and Studio find it in the registry.
+No other file names a model: `vok ai models`, `pull`, `image`, `serve`, and `worker` find it in the registry.
 - ML model discovery is `@vok/ai/ml/catalog` (executable task/name pairs, not SQL enum labels).
   The independent experiment selector and leakage-conscious preprocessing/artifacts are
   `@vok/ai/ml/experiment` and `@vok/ai/ml/preprocess`; both reuse `@vok/ai/ml/classify`.
@@ -69,5 +69,5 @@ No other file names a model: `vok ai models`, `pull`, `image`, `serve`, `worker`
   `@vok/ai/ml/classify` trains, and `@vok/ai/ml/bytes` serializes. It never needs VokDB.
   See [machine learning](https://vok.sh/docs/platform/ml) and `examples/ai/train.vok`.
 - `vok ai worker video-processing --state DIR` serves `enhance-video` and `interpolate-video` on an NVIDIA GPU.
-  The H3 worker includes the same service. The service allocates device buffers when a job runs.
+  The service allocates device buffers when a job runs.
 - Docs: [compute guide](https://vok.sh/docs/platform/compute), [language models](https://vok.sh/docs/platform/llm), [Hugging Face model cards](model-cards/README.md). Library rules: [PACKAGES](../structure/packages).

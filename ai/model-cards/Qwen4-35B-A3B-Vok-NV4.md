@@ -59,7 +59,7 @@ Qwen4-35B-A3B (35B parameters, 3B active per token) as a Vok package (`fp4` on `
 | `cb3` | `20.3 GB`: 3-bit codebook experts + FP4 backbone + F8 head + Q2_0 n-grams (6.4 GB), for 12–16 GB GPUs & 16–24 GB RAM | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4:cb3` |
 | `fp8` | `49.79 GB`: FP8 E4M3 linears and head, for 48–96 GB GPUs (RTX PRO 6000, H100/H200, L40S, multi-GPU) | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4:fp8` |
 
-Both branches share the same `drafter/` (DFlash 2), `mtp/`, `ngrams.safetensors` (Q4_0) and `visual.safetensors`; only `model.safetensors` and `mtp/model.safetensors` differ.
+All three branches share the same `drafter/` (DFlash 2), `mtp/`, and `visual.safetensors`; `fp4` and `fp8` share Q4_0 `ngrams.safetensors`, while `cb3` packs Q2_0 n-grams (`6.4 GB`) alongside 3-bit experts.
 
 ---
 
@@ -178,8 +178,7 @@ Convert custom Qwen4 Hugging Face safetensors checkpoints or GGUF finetunes and 
 ```sh
 vok llm convert /path/to/Qwen4-Finetune ./Qwen4-Finetune-NV4 --weights nv4 --head f8 --ngrams 4
 vok llm convert /path/to/Qwen4-Finetune.gguf ./Qwen4-GGUF-NV4
-cp -r ~/.local/share/vok/models/vok-sh/Qwen4-35B-A3B-Vok-NV4/drafter ./Qwen4-Finetune-NV4/drafter
-vok serve ./Qwen4-Finetune-NV4
+vok serve ./Qwen4-Finetune-NV4 --drafter vok-sh/Qwen4-35B-A3B-Vok-NV4
 ```
 
 ---

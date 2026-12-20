@@ -140,7 +140,7 @@ can be regenerated after a crash. User data retains durable publication by defau
 | C compiler and linker | the system `clang` | `libexec/llvm` (`clang`, `ld.lld` and a few LLVM tools, inside `@vok/native`) |
 | Runtime and SDK archives | built from `runtime/` and `sdk/` | `lib/vok/TARGET` (sysroot and runtime in `@vok/native`) |
 | Reference and editor | generated from the sources | `share/vok` (`reference.json`, VS Code extension in `@vok/ide`) |
-| Integrity | git | Ed25519-signed profiles and release manifests, pinned root public keys in `bin/vok`, and append-only SHA-256 `sum.log` ([Packages and components](../guides/packages.md)) |
+| Integrity | git | Ed25519-signed profiles and release manifests (pinned public key in [SECURITY.md](https://github.com/vok-sh/vok/blob/main/SECURITY.md#release-signing-key) and embedded in the official installer), plus append-only SHA-256 `sum.log` ([Packages and components](../guides/packages.md)) |
 
 `bin/vok` stores what it builds in `$VOK_CACHE` (default `~/.cache/vok`), which every checkout on the machine
 shares:

@@ -44,7 +44,6 @@ curl -fsSL https://vok.sh/install | sh -s -- --profile ai
 On Windows, use PowerShell.
 
 ```powershell
-$env:VOK_INSTALL_PROFILE = 'ai'
 $env:VOK_INSTALL_PROFILE='ai'; irm https://vok.sh/install.ps1 | iex
 ```
 

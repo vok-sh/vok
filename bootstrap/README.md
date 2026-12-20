@@ -8,9 +8,11 @@ updates it together with the compressed files.
 ```sh
 (cd bootstrap && sha256sum -c SHA256SUMS)  # macOS: shasum -a 256 -c SHA256SUMS
 xz -t bootstrap/*.ll.xz
-xz -dc bootstrap/compiler.ll.xz | less
-xz -dc bootstrap/runtime.ll.xz | less
 ```
+
+The compressed seeds decompress to ~43.5 MiB (`compiler.ll`) and ~30.9 MiB (`runtime.ll`) of textual LLVM IR, so human
+line-by-line review of the seeds is not practical; use `--verify-with` below for diverse double-compiling against an
+independent compiler build.
 
 Run `bin/vok bootstrap`. The launcher links the seed compiler with the host section of the
 runtime seed. The seed compiles the source in `compiler/`. That compiler rebuilds itself and
