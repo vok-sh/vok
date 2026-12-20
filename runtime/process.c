@@ -61,7 +61,7 @@ char **vok_process_environment(void) { return environ; }
  * constructors, before any reads a setting. */
 __attribute__((constructor(101))) static void old_settings(void) {
     static const char *const named[][2]={{"GIZ_STORE","VOK_PACKAGE_STORE"},{"GIZ_PROFILE","VOK_INSTALL_PROFILE"}, /* rename: keep */
-        {"GIZ_ENV","VOK_APP_ENV"},{"GIZLANG_ENV","VOK_SETTINGS_READ"},{"GIZSTACK_GIZDB","VOKCLOUD_VOKDB"}}; /* rename: keep */
+        {"GIZ_ENV","VOK_APP_ENV"},{"GIZLANG_ENV","VOK_SETTINGS_READ"}}; /* rename: keep */
     char **env=vok_process_environment(); if(!env)return;
     size_t count=0; while(env[count])count++;
     char **old=malloc((count+1)*sizeof *old); if(!old)return;
@@ -74,7 +74,6 @@ __attribute__((constructor(101))) static void old_settings(void) {
         for(size_t k=0;k<sizeof named/sizeof named[0];k++) if(strcmp(entry,named[k][0])==0) snprintf(name,sizeof name,"%s",named[k][1]);
         if(!name[0]){
             if(strncmp(entry,"GIZLANG_",8)==0) snprintf(name,sizeof name,"VOK_%s",entry+8); /* rename: keep */
-            else if(strncmp(entry,"GIZSTACK",8)==0) snprintf(name,sizeof name,"VOKCLOUD%s",entry+8); /* rename: keep */
             else snprintf(name,sizeof name,"VOK%s",entry+3);
         }
         if(!getenv(name)){

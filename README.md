@@ -182,5 +182,5 @@ This repository is [Apache-2.0](LICENSE) — including `ai/`, `db/`, `fs/`, and 
 
 ## Migrating from Gizlang
 
-Gizlang is now **Vok**: `giz` → `vok`, `.giz` → `.vok`, `@giz/*` → `@vok/*`, and `gizstack.com` → [vok.sh](https://vok.sh).
+Gizlang is now **Vok**: `giz` → `vok`, `.giz` → `.vok`, and `@giz/*` → `@vok/*` ([vok.sh](https://vok.sh)).
 To upgrade an existing `~/.giz` install and keep your apps, models, and caches, run the Vok installer (`curl -fsSL https://vok.sh/install | sh` on Linux/macOS, or `irm https://vok.sh/install.ps1 | iex` on Windows), or `giz upgrade`. See [What changed](https://vok.sh/renamed).

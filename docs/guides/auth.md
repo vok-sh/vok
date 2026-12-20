@@ -271,7 +271,7 @@ The sign-in page then links to `PREFIX/sso`, which asks for the work email and s
 the team that holds its domain. A team's managers set it up at `PREFIX/teams/TEAM/sso`.
 
 - **Domains.** `Teams.claimDomain` gives a token. The team proves the domain with a TXT record
-  `gizstack-verify=TOKEN` at `_gizstack.DOMAIN`, and `Teams.verifyDomain` checks it. A domain belongs to one
+  `vok-verify=TOKEN` at `_vok.DOMAIN`, and `Teams.verifyDomain` checks it. A domain belongs to one
   team. A claim that is not verified never blocks the domain's owner, who takes it over. `Auth.Site.texts`
   answers for DNS in a test; otherwise `sys.texts` reads it.
 - **The issuer.** `Teams.setSso` saves the issuer, its endpoints and the client. A public client (PKCE alone) is the
