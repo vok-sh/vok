@@ -188,9 +188,10 @@ Each element enhances a table that the server wrote; without its module the tabl
   stops the playing and fires `stop` (the page's `halt()`). Its decisions are plain functions in the same
   file, which `tests/app/components/voice.test.mjs` covers.
 
-To build, run `pnpm install --frozen-lockfile && pnpm build` in this folder. It writes `dist/chart.js`, `dist/desktop.js`,
-`dist/terminal.js`, `dist/terminal.css`, `dist/voice.js` and `dist/manifest.json` (checked by `tests/app/run.vok`), and
-the per-component modules (`@vok/app/components/chart`, `desktop`, `terminal`, `voice`) export `element(): Element`.
+The per-component modules (`@vok/app/components/chart`, `desktop`, `terminal`, `voice`) export `element(): Element`.
+`vok` builds `dist/chart.js`, `dist/desktop.js`, `dist/terminal.js`, `dist/terminal.css` and `dist/voice.js` on demand
+from `src/`, `package.json` and `pnpm-lock.yaml`, content-cached in `$VOK_CACHE/components/<sha256>/` so `dist/` is
+never committed to git. You can also run `pnpm install --frozen-lockfile && pnpm build` locally to inspect the bundles.
 An app links only the components it uses via `app.enhanceElement(Terminal.element())` or
 `Server.enhanceElement(shell, Terminal.element())` (or `Server.enhancement(shell, tag, script, style)` for custom
 elements). The kernel loads an element only on a page or patch that holds its tag.
