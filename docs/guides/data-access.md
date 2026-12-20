@@ -246,7 +246,7 @@ function main(): void {
   that receives an external change stream keeps its own feed (`@vok/model/relay`, `Relay.ingest` after the source
   commits) and passes it to `Data.connect`. Inside a transaction that such a server holds itself,
   `Data.inside(tx)` is the `Db` of that transaction.
-- A VokApp page follows its reads for you; see [VokApp live updates](app-live.md#live-updates).
+- A VokApp page follows its reads for you; see [VokApp live updates](app-live.md#live-views-in-pages).
 
 ## Other databases
 

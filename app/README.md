@@ -26,7 +26,7 @@ separate package or import name. A web server does not build or load the rendere
 - [Offline apps](#offline-apps)
 - [Terminal and window apps](#terminal-and-window-apps)
 - [Node, Bun, Deno and vok](#node-bun-deno-and-vok)
-- [The reference app](#the-reference-app)
+- [The reference apps](#the-reference-apps)
 
 ## Modules
 

@@ -244,7 +244,7 @@ records remain refused.
 ## Show the data
 
 VokApp renders the rows of a Shape into HTML. A filter is a GET form, so it works without
-JavaScript. Refer to [VokApp live updates](app-live.md#live-updates) for DOM patches and
+JavaScript. Refer to [VokApp live updates](app-live.md#live-views-in-pages) for DOM patches and
 [Data access live subscriptions](data-access.md#live-changes)
 for how the DAL delivers committed changes.
 

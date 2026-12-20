@@ -182,7 +182,7 @@ const thread = Server.path<Thread>("GET", "/t/{target}/{page}");
 export function buildHost(): Server.Compiled<Site> throws string {
     return Server.routes<Site>()
         .get("/health", (_site, _req, _p) => Http.text(Http.STATUS_OK, "ok"))
-        .add(Server.typed(thread, (_site, _req, p: Thread): Http.Response => {
+        .add(Server.typed<Site, Thread>(thread, (_site, _req, p): Http.Response => {
             return Http.text(Http.STATUS_OK, `${p.target} ${p.page}`);
         }))
         .build({ compress: true, protectOrigin: true });
