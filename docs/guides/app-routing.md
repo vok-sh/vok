@@ -45,133 +45,50 @@ Both rows show valid `.vhtml` syntax for either entry file. The examples follow 
 
 In standalone `.vok` API endpoints (`pages/api/*.vok`), `table` is not a keyword and `props.context` has no `.table` method; import `* as Table from "@vok/app/table"` and call `Table.table<Todo>(props.context, "id desc")`.
 
-## Declare routes and read parameters
+### Wire `pages/` and `.tables` in `main.vok`
 
-A route is `Http.Route(METHOD, PATTERN, TARGET)`. `TARGET` is any value. Usually it is a union
-of endpoints.
+Import `{site}` from `./pages/.routes` and `{tables}` from `./.tables`, then pass them to `Pages.appOn` (SQLite at `data/app.db` or `DATABASE_URL`) or `DbApp.app` (`@vok/db/app` for embedded VokDB):
 
-| Pattern part | Meaning |
-| --- | --- |
-| `/users` | A literal segment |
-| `/users/{id}` | `{id}` captures one segment |
-| `/files/*path` | `*path` captures the rest of the path, with its slashes |
+```vok sketch
+import * as Pages from "@vok/app/pages";
+import * as Sql from "vok/sql";
+import {tables} from "./.tables";
+import {site} from "./pages/.routes";
 
-- A literal segment has priority over a capture. A capture has priority over a rest capture.
-  The order of the declarations has no effect.
-- Two equal routes are refused when you call `Http.router`.
-- Each captured value is decoded one time. A bad escape such as `%ZZ` gets `400`.
-- `found.params.get(name)` gives the text. `found.params.integer(name)` gives an `Option<i64>`.
-- `route.href(Http.Params(names, values))` makes a URL from a declaration. It escapes
-  each segment. A missing parameter is an error.
-- `Http.query(request)` decodes the query one time to `Params`. `get(name)` gives the first value,
-  or `""`. A malformed query is an error with status 400 ([Serve HTTPS](app-deploy.md#serve-https) has an example).
-
-The how-to examples are in a folder `howto`, next to the app. Run them from the same folder as
-the tutorial.
-
-`howto/routes.vok`:
-
-```typescript vok
-import * as Http from "vok/http";
-
-type Endpoint = | { kind: "readme"; } | { kind: "file"; } | { kind: "user"; };
-function fileRoute(): Http.Route<Endpoint> { return Http.Route("GET", "/files/*path", Endpoint.file()); }
 function main(): i64 {
-    const routes = Http.router([
-        Http.Route("GET", "/files/readme", Endpoint.readme()),   // a literal segment wins over a capture
-        fileRoute(),                                             // *path captures the rest of the path
-        Http.Route("GET", "/users/{id}", Endpoint.user()),       // {id} captures one segment
-    ])!;
-    console.log(fileRoute().href(Http.Params(["path"], ["docs/a b.txt"]))!);
-    const listener = sys.listen("127.0.0.1", 61102)!;
-    Http.serve(listener, (request: Http.Request): Http.Response => {
-        try {
-            const found = routes.resolve(request);
-            match (found.target) {
-                Endpoint.readme() => { return Http.text(200, "the readme"); }
-                Endpoint.file() => { return Http.text(200, "file " + found.params.get("path")); }
-                Endpoint.user() => { return Http.text(200, "user " + found.params.get("id")); }
-            }
-        } catch (response) {
-            return response;   // 404, 405 with Allow, or 400 for a bad escape
-        }
-    })!;
-    return 0;
+    const store = Sql.open(sys.environment("DATABASE_URL") ?? "data/app.db")!;
+    return Pages.appOn(site, tables(), "data", store, undefined).listen(8080);
 }
 ```
 
-```sh
-vok howto/routes.vok
-```
+### Layouts (`_layout.vhtml`), middleware (`_middleware.vok`), and endpoints
 
-It prints the URL that `href` made, and then serves requests:
+- **Nested layouts (`_layout.vhtml`)**: Place `_layout.vhtml` in `pages/` or a subfolder (or a route group like `pages/(admin)/_layout.vhtml`). Child pages render at `<slot/>` inside every enclosing layout, outermost first. A page's `<title>` sets the document title (falling back to the first `<h1>` when `<title>` is absent), and its `<meta>`/`<link>` tags override outer layouts.
+- **Route middleware (`_middleware.vok`)**: Export `before(props: Pages.Props): Option<Http.Response>`. Middleware runs before every page and `.vok` endpoint under its folder (outer folders first) and short-circuits the request when it returns a response such as a redirect or `403`.
+- **API endpoints (`pages/api/*.vok`)**: Lower-case `.vok` files inside `pages/` export `handle(props: Pages.Props): Http.Response`. Capitalized `.vok` files (such as `pages/api/Shared.vok`) are helper modules and produce no route.
 
-```text
-/files/docs/a%20b.txt
-```
-
-```sh
-curl http://127.0.0.1:61102/files/readme
-curl http://127.0.0.1:61102/files/docs/a%20b.txt
-curl http://127.0.0.1:61102/users/kim%2Fx
-curl -i http://127.0.0.1:61102/users/%ZZ
-curl -i -X DELETE http://127.0.0.1:61102/users/1
-```
-
-```text
-the readme
-file docs/a b.txt
-user kim/x
-
-HTTP/1.1 400 Bad Request
-content-type: text/plain; charset=utf-8
-date: Wed, 14 Oct 2026 02:01:14 GMT
-content-length: 28
-
-Invalid path escape or UTF-8
-
-HTTP/1.1 405 Method Not Allowed
-content-type: text/plain; charset=utf-8
-allow: GET, HEAD
-date: Wed, 14 Oct 2026 02:01:14 GMT
-content-length: 18
-
-method not allowed
-```
-
-`%2F` in `{id}` stays in the one segment: the value is `kim/x`.
-
-Parameters are text. Convert them with `params.integer` or your own check. With VokApp, a route
-target is a typed record, so `{id}` is an `i64`, converted when the request comes.
-
-## Name the parameters of a route in a record
-
-A parameter named in a pattern is text that a handler reads by name, and a misspelled name is found when the route runs.
-`Server.path<P>(method, pattern)` takes the parameters from a record `P` instead. The names in the pattern are
-exactly the field names of `P`. The program stops at start-up, not at the first request, when they differ:
-
-```typescript vok
+```vok sketch
+// pages/api/[id].vok
 import * as Http from "vok/http";
-import * as Server from "@vok/app/server";
+import * as Pages from "@vok/app/pages";
 
-type Site = { name: string; };
-type Thread = { target: string; page: i64; };
-
-/** The route of a page of a thread. */
-export function threadRoute(): Http.Route<Server.Handle<Site>> {
-    const thread = Server.path<Thread>("GET", "/t/{target}/{page}");
-    console.log(Server.link(thread, { target: "abc", page: 3 })!);   // /t/abc/3
-    return Server.typed(thread, (site: Site, request: Http.Request, p: Thread): Http.Response => {
-        return Http.text(Http.STATUS_OK, p.target + " " + string(p.page));
-    });
+export function handle(props: Pages.Props): Http.Response {
+    return Http.json(200, JSON.stringify({ method: props.request.method, id: props.params.get("id") }));
 }
 ```
 
-- A field type is checked and converted like a form field: `page` is a number, and `/t/abc/x`, whose
-  parameter does not convert, answers `404`.
-- `Server.link(path, params)` makes the URL and escapes each segment. A misspelled field is a compile error
-  (`E_FIELD`), and a link cannot name a parameter the route does not have.
-- Use the same `path` value for the route and for its links.
+### Typed links and query records in `pages/`
+
+Keep query state in the URL with `let q = "" @url`, or build and parse typed query records with `Pages.href(path, query)` (which omits fields matching `none`) and `Pages.queried<T>(query, initial)`:
+
+```html
+<script>
+import * as Pages from "@vok/app/pages";
+type Filter = { q: string; page: i64; };
+const state = Pages.queried<Filter>(Http.query(request).valueOr(Http.Params([], [])), { q: "", page: 1 });
+</script>
+<a href={Pages.href("/notes", { q: state.q, page: state.page + 1 })}>Next page</a>
+```
 
 ## Compose an app of features
 
@@ -184,7 +101,7 @@ const notes: Pages.Feature = {
     name: "notes", shapes: [Model.shape<Note>()], actions: () => [share().any],
     upgrades: [{ id: "notes.titles", run: (app: Pages.Application): Vec<string> throws string => [] }]
 };
-const app = Local.app(site, [], "data").use([notes]);
+const app = DbApp.app(site, tables(), "data").use([notes]);
 ```
 
 An action is declared once (`Model.action`, or `Model.tool` for one whose run throws a reason) and serves pages, the
@@ -192,104 +109,86 @@ JSON API and agents alike; its input may be any record, list or option.
 
 ## Make layouts and components
 
-A component is a function. It takes a props record, and, if it has children, an `Html` value.
-It returns `Html`.
+Components are `.vhtml` files whose names start with a capital letter (`components/Card.vhtml`, or beside a page).
+They are auto-imported by tag name with no `import` statement needed:
 
-```typescript vok
-import {Html} from "vok/html";
+```html
+<!-- components/Card.vhtml -->
+<script>
+prop title: string;
+prop tone: string = "neutral";
+</script>
 
-type LayoutProps = { title: string; };
-export function Layout(p: LayoutProps, children: Html): Html {
-    return <html lang="en">
-        <head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>{p.title}</title></head>
-        <body><header><a href="/">Notes</a></header><main>{children}</main></body>
-    </html>;
-}
+<section class={`ui-card tone-${tone}`}>
+  <header>
+    <h2>{title}</h2>
+    <slot name="actions"/>
+  </header>
+  <div><slot/></div>
+</section>
 ```
 
-- Call it as `<Layout title="Notes">…</Layout>`. A props value in braces is a typed expression:
-  `<Counter start={3}/>`.
-- A nested layout is a component that calls another component.
-- Lists: `<li each={n of items}>{n.title}</li>`.
+Call it in any page or layout as `<Card title="Notes"><button slot="actions">New</button><p>Body</p></Card>`:
+
+- Props in braces take typed expressions (`<Counter start={3}/>`). Defaulted props are optional at the call site.
+- Named slots (`<slot name="actions"/>`) receive children carrying `slot="actions"`; `<slot/>` receives the rest.
+- Lists: `<li each={n of items} key={n.id}>{n.title}</li>`.
 - Conditions: `<p if={condition}>…</p>`, then `else-if` and `else` on the next elements.
-- A component has no state and no lifecycle. It runs on the server for each request.
-- Text that you trust as HTML goes in with `raw(text)` from `vok/html`. Do not use it for
-  user input.
+- A component keeps no state, table, or lifecycle; it runs on the server for each request.
+- Text trusted as HTML goes in with `<template html={expr}/>` or `raw(text)` from `vok/html`. Never use it for user input.
 
 ## Use Web Components
 
 Use a Web Component when a part of the page needs browser behavior. The `Shadow` component of
-`vok/html` writes a declarative shadow root. The browser makes the shadow DOM from the HTML,
-before scripts run. Keep the meaningful content in light DOM, and show it through a `<slot>`.
+`vok/html` writes a declarative shadow root, so the browser builds the shadow DOM from the HTML before scripts run.
+Keep meaningful content in light DOM and project it through `<slot/>`:
 
-`howto/components.vok`:
+```html
+<!-- components/Counter.vhtml -->
+<script>
+import {Shadow} from "vok/html";
+prop start: i64 = 0;
+</script>
+
+<note-counter>
+  <Shadow delegatesFocus={false}>
+    <button type="button">+1</button> <output>{start}</output> <slot/>
+  </Shadow>
+  <slot/>
+</note-counter>
+```
+
+Register an island Web Component once on the shell with `app.enhanceText(tag, script, style)` (or `Server.enhancement(shell, tag, script, style)` on a low-level host):
+the kernel loads its module and style only on pages or patches that contain that tag. Pass typed JSON state via
+`data-props`, map `CustomEvent`s to server actions via `data-on="event:action"` (optimistic UI with automatic server
+rollback on refusal), and mark client-owned subtrees with `data-own` so live morphs preserve them. See
+[`examples/apps/islands/main.vok`](https://github.com/vok-sh/vok/blob/main/examples/apps/islands/main.vok).
+Browser code can also be Vok: `<script client>` compiles to browser JavaScript or WebAssembly, and a live update replaces it in place.
+
+## Low-level routing below VokApp
+
+When building a proxy or standalone HTTP host below VokApp, compose routes with `Server.routes<C>()` (`.get`, `.post`,
+`.put`, `.patch`, `.del`, `.nest`, `.merge`) and finish with `.build(config)`:
 
 ```typescript vok
 import * as Http from "vok/http";
-import {Html, Shadow} from "vok/html";
+import * as Server from "@vok/app/server";
 
-type CounterProps = { start: i64; };
-/** A Web Component rendered on the server: the shadow root is in the HTML. */
-function Counter(p: CounterProps, children: Html): Html {
-    return <note-counter>
-        <Shadow delegatesFocus={false}><button type="button">+1</button> <output>{p.start}</output> <slot/></Shadow>
-        {children}
-    </note-counter>;
-}
-type Endpoint = | { kind: "home"; } | { kind: "asset"; };
-function main(): i64 {
-    const routes = Http.router([Http.Route("GET", "/", Endpoint.home()), Http.Route("GET", "/static/*path", Endpoint.asset())])!;
-    const listener = sys.listen("127.0.0.1", 61104)!;
-    Http.serve(listener, (request: Http.Request): Http.Response => {
-        try {
-            const found = routes.resolve(request);
-            match (found.target) {
-                Endpoint.home() => {
-                    const view = <html lang="en"><head><meta charset="utf-8"/><title>Counter</title>
-                        <script type="module" src="/static/counter.js"></script></head>
-                        <body><Counter start={3}><span>clicks</span></Counter></body></html>;
-                    return Http.Response(200, [Http.Header("content-type", "text/html; charset=utf-8")], b"<!doctype html>" + view.markup);
-                }
-                Endpoint.asset() => {
-                    const dir = sys.directory("howto/public")!;
-                    const response = Http.file(dir, request, found.params.get("path"), sys.time());
-                    dir.dispose();
-                    return response;
-                }
-            }
-        } catch (refusal) {
-            return refusal;
-        }
-    })!;
-    return 0;
+type Site = { name: string; };
+type Thread = { target: string; page: i64; };
+
+const thread = Server.path<Thread>("GET", "/t/{target}/{page}");
+
+export function buildHost(): Server.Compiled<Site> throws string {
+    return Server.routes<Site>()
+        .get("/health", (_site, _req, _p) => Http.text(Http.STATUS_OK, "ok"))
+        .add(Server.typed(thread, (_site, _req, p: Thread): Http.Response => {
+            return Http.text(Http.STATUS_OK, `${p.target} ${p.page}`);
+        }))
+        .build({ compress: true, protectOrigin: true });
 }
 ```
 
-`howto/public/counter.js` is a plain JavaScript module in a static folder:
-
-```js
-// Upgrades the server-rendered <note-counter>. The shadow root already exists.
-customElements.define("note-counter", class extends HTMLElement {
-  connectedCallback() {
-    const output = this.shadowRoot.querySelector("output");
-    this.shadowRoot.querySelector("button").addEventListener("click", () => { output.value = String(Number(output.value) + 1); });
-  }
-});
-```
-
-Run `vok howto/components.vok`, and open <http://127.0.0.1:61104/>. The server sends:
-
-```text
-<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Counter</title><script type="module" src="/static/counter.js"></script></head><body><note-counter><template shadowrootmode="open" shadowrootclonable><button type="button">+1</button> <output>3</output> <slot></slot></template><span>clicks</span></note-counter></body></html>
-```
-
-In a Chromium browser, the element had its shadow root from the HTML. After two clicks, the output showed
-`5`, and the light DOM `<span>` still said `clicks`.
-
-- The script does not make the DOM again. It only adds behavior to the DOM that the server sent.
-- With VokApp, register an island Web Component once on the shell with `Server.enhancement(shell, tag, script, style)`:
-  the kernel loads its module and style only on pages or patches that contain that tag. Pass typed JSON state via
-  `data-props`, map `CustomEvent`s to server actions via `data-on="event:action"` (optimistic UI with automatic server
-  rollback on refusal), and mark client-owned subtrees with `data-own` so live morphs preserve them. See
-  [`examples/apps/islands/main.vok`](https://github.com/vok-sh/vok/blob/main/examples/apps/islands/main.vok).
-- Browser code can also be Vok: `client` compiles it to WebAssembly, and a live update replaces it in place.
+- `Server.path<P>(method, pattern)` checks at start-up that the pattern captures match the fields of record `P`, and
+  `Server.link(path, params)` builds escaped URLs with compile-time field checking.
+- Dispatch incoming requests via `compiled.handle(ctx, request)`, which handles 404, 405 with `Allow`, `HEAD`, compression, and security headers.

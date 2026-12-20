@@ -253,7 +253,7 @@ function main(): void {
 | Database | Verified by tests | Notes |
 | --- | --- | --- |
 | PostgreSQL | reads, writes, schemas, feed watch | TLS: `sslmode=require`, `verify-ca`, `verify-full`; `sslrootcert=FILE`. `&pool=N` sets the pool |
-| SQLite | reads, writes, attached schemas, feed watch | A `DATABASE_URL` that ends in `.db` is a SQLite file, for VokApp's `Local.app` too |
+| SQLite | reads, writes, attached schemas, feed watch | A `DATABASE_URL` that ends in `.db` is a SQLite file, for VokApp's `DbApp.app` too |
 | MySQL, MariaDB, other ODBC | typed reads | Needs the system driver manager and the driver. Writes use PostgreSQL syntax (`ON CONFLICT`); test them on your driver |
 
 What an engine lacks is refused with a message, never approximated. Never write a password into source or logs.

@@ -17,11 +17,12 @@ builds with no warning. Run the commands from the root of a checkout.
 | Channels and replies | [runtime/channel.vok](runtime/channel.vok) | `vok examples/runtime/channel.vok` | `Task.channel`, `Task.Reply` |
 | Cancellation and time limits | [runtime/cancel.vok](runtime/cancel.vok) | `vok examples/runtime/cancel.vok` | `Task.cancel`, `Task.within` |
 | An API service | [app/service](app/service) | `vok examples/app/service/app.ts` | One handler over SQL (`--template visits`) |
-| HTTP below VokApp | [app/http](app/http) | `vok examples/app/http/main.vok` | `Server.service` (`.get`/`.post`, `protectOrigin`), markup, `formBody` |
+| HTTP below VokApp | [app/http](app/http) | `vok examples/app/http/main.vok` | `Server.routes` (`.get`/`.post`, `protectOrigin`, `.build`), markup, `formBody` |
 | Devices and sensors | [systems/devices.vok](systems/devices.vok) | `vok examples/systems/devices.vok` | `@vok/hw` |
 | Calling C | [systems/ffi.vok](systems/ffi.vok) | `vok examples/systems/ffi.vok` | `declare function` |
 | Memory: values, Refs, limits | [systems/memory.vok](systems/memory.vok) | `vok examples/systems/memory.vok` | `vok/memory` |
-| A live web app | [apps/todo](apps/todo/app.ts) | `vok live examples/apps/todo/app.ts` | VokApp (`--template todo`), the [Todo lab](../docs/labs/todo-app.md) |
+| A live web app (native Vok) | [apps/todo-vok](apps/todo-vok/main.vok) | `vok live examples/apps/todo-vok/main.vok` | `pages/` routing, `.tables`, VokApp (`--template todo`) |
+| A live web app (TypeScript) | [apps/todo](apps/todo/app.ts) | `vok live examples/apps/todo/app.ts` | VokApp on TypeScript/Node/Bun/Deno (`--template todo-ts`), the [Todo lab](../docs/labs/todo-app.md) |
 | Rich-client islands & local state | [apps/islands](apps/islands/main.vok) | `vok examples/apps/islands/main.vok` | `Server.enhancement`, `data-props`, `data-on` rollback, `data-own`, declarative routes |
 
 ## Complete sample application
@@ -34,7 +35,7 @@ Looking for a full, production-deployed codebase written end-to-end in Vok beyon
 
 - **Run:** `vok FILE` builds the file fast (-O0, cached) and runs it; `vok run --release FILE` runs the optimized
   program.
-- **Live:** `vok live examples/apps/todo/app.ts` serves the app and loads each saved edit into the running process
+- **Live:** `vok live examples/apps/todo-vok/main.vok` (or `examples/apps/todo/app.ts`) serves the app and loads each saved edit into the running process
   (with LLVM's JIT on Linux); an open tab shows the change. `vok live examples/start/main.vok` reruns a program.
 - **Check:** `vok check examples/language/types.vok` gives the errors and warnings in seconds, then runs the tests the edit
   affects.

@@ -46,18 +46,19 @@ curl -fsSL https://vok.sh/install | sh
 irm https://vok.sh/install.ps1 | iex
 ```
 
-Compile and run a standard TypeScript file natively (no rewrite; runs identically on Node 24, Bun, and `vok`). The first run fetches the compiler and native tools (on Linux x64, ~100 MiB download, ~320 MiB on disk; check with `vok component list`):
+Start a live native `.vok` web app (`main.vok`, `pages/`, and `vok.json`; recommended). The first run fetches the compiler and native tools (on Linux x64, ~100 MiB download, ~320 MiB on disk; check with `vok component list`):
 
 ```sh
-vok init my-app --template todo-ts && cd my-app
-vok run app.ts                 # run natively (or: vok build --release app.ts -o app)
-vok live app.ts                # live web app on http://127.0.0.1:8080
+vok init my-app --template todo && cd my-app
+vok live main.vok              # live web app on http://127.0.0.1:8080
+vok run main.vok               # run natively (or: vok build --release main.vok -o my-app)
 ```
 
-Or start a native `.vok` project (`main.vok` and `vok.json`):
+Or start a standalone `.vok` CLI project (`vok init hello && cd hello && vok run main.vok`), or compile a standard TypeScript app (runs identically on Node 24, Bun, and `vok`):
 
 ```sh
-vok init hello && cd hello && vok run main.vok
+vok init my-ts-app --template todo-ts && cd my-ts-app
+vok live app.ts
 ```
 
 Using a coding agent? Point it at [`llms.txt`](llms.txt) (1-page cheat sheet for `.ts` + `node:*` APIs and Vok differences).

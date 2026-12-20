@@ -123,7 +123,7 @@ import {site} from "./pages/.routes";
 /** The site on port 8080, in the default theme with the brand's tokens over it. */
 function main(): i64 {
     const theme = Tokens.css(Web.uiTheme().concat([{ name: "", json: brand }]), false)!;
-    return Pages.appOn(site, [], "data", Sql.open("sqlite:app.db")!, undefined).theme(theme).listen(8080);
+    return Pages.appOn(site, [], "data", Sql.open("data/app.db")!, undefined).theme(theme).listen(8080);
 }
 ```
 

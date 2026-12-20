@@ -5,81 +5,79 @@ description: Sessions and access policies in a VokApp application.
 
 [Build web apps with VokApp](app.md)
 
-## Sessions and sign-in
+## Sign in and sessions in `pages/`
 
-For accounts, teams, API tokens and sign-in with a provider, use [Accounts and sign-in](auth.md). The `Auth`
-module keeps sessions as rows, and it still reads the signed token below until that token is 30 days old.
+VokApp keeps sessions as rows in the app's database via `Auth`, and enforces table reads and writes through the Gate for the current visitor (`me`). See [Accounts and sign-in](auth.md) for the full account, passkey, OAuth, and team model.
 
-`vok/http` reads and writes cookies. `vok/security` signs a session token with HMAC-SHA256.
-In `howto/server.vok` above:
+- **Single owner (`.owned`)**: configure one owner who signs in with a password at `/auth/sign-in` (no sign-in mail required):
 
-- `POST /login` makes a token for `kim` with `Security.token(secret, principal, issuedMs)`. It
-  sets it with `Http.setCookie`. The cookie has `Path=/`, `HttpOnly` and
-  `SameSite=Lax`, and `Secure` when you pass `secure`; `vok doc Http.setCookie` gives the rules.
-- `GET /me` reads the cookie with `Http.cookie`, and checks it with `Security.verified`. A token
-  is valid for 30 days (`Security.SESSION_LIFE`). For typed claim payloads (such as custom passes or API tickets),
-  `Security.signClaims<T>(key, claims)` and `Security.verifyClaims<T>(key, token)` encode and decode any Vok
-  record `T` in the same wire format.
+  ```vok sketch
+  const app = Pages.appOn(site, tables(), "data", store, undefined).owned({
+      email: "owner@example.com",
+      name: "Owner",
+      password: sys.environment("APP_PASSWORD")!,
+      secret: sys.environment("APP_SESSION_SECRET")!,
+      title: "Notes",
+      origin: sys.environment("APP_ORIGIN") ?? "http://127.0.0.1:8080"
+  });
+  ```
 
-```sh
-curl -i http://127.0.0.1:61103/me
-curl -i -c jar.txt -X POST http://127.0.0.1:61103/login
-curl -b jar.txt http://127.0.0.1:61103/me
-curl -b 'session=kim.1.00' http://127.0.0.1:61103/me
+- **Multi-user accounts (`.signIn`)**: call `app.signIn(Pages.People(title, origin, password, secret, owner, mail))` to serve `/auth/sign-in`, `/auth/link`, and `/auth/sign-out`, with each page running as the signed-in principal (or `"public"` when unauthenticated).
+- **Default-deny Gate**: enabling `.owned` or `.signIn` activates default-deny policies on every table. Mark public catalog tables with `@Model.PublicRead` (or `publicRead: true` in TypeScript `schema()`), or grant roles explicitly with `Policy.grant`.
+
+## Protect `pages/` folders with `_middleware.vok`
+
+Add `_middleware.vok` inside any folder (or route group such as `pages/(admin)/_middleware.vok`) to guard every page and `.vok` endpoint under it. Outer middleware runs first and short-circuits when `before(props)` returns `Option.some(response)`:
+
+```typescript vok
+// pages/(admin)/_middleware.vok
+import * as Http from "vok/http";
+import * as Pages from "@vok/app/pages";
+import * as Security from "vok/security";
+
+export function before(props: Pages.Props): Option<Http.Response> {
+    const redirect = Pages.requireSignIn(props);
+    if (redirect !== undefined) { return redirect; }
+    const orders: Security.ResourceRef = { space: "app", type: "table", key: "orders" };
+    if (!Pages.hasRole(props, orders, Security.Role.manager())) {
+        return Http.text(Http.STATUS_FORBIDDEN, "Manager role required.");
+    }
+    return undefined;
+}
 ```
 
-```text
-HTTP/1.1 401 Unauthorized
-content-type: text/plain; charset=utf-8
-date: Wed, 14 Oct 2026 02:01:14 GMT
-content-length: 13
+- `Pages.isSignedIn(props)` checks whether the request has an authenticated user (not `"public"`).
+- `Pages.requireSignIn(props)` redirects browsers (`GET`/`HEAD`) to `/auth/sign-in?next=...` and returns `401` to API/POST callers.
+- `Pages.hasRole(props, resource, needed)` checks the Gate for `props.context.me` against a `Security.ResourceRef`.
+- Inside an individual page or `.vok` endpoint, call `Pages.answer(props, response)` to return `404`, `403`, or a redirect in place of the page and its layouts.
 
-Sign in first
-
-HTTP/1.1 303 See Other
-location: /me
-content-type: text/plain; charset=utf-8
-set-cookie: session=kim.1791805408905.8eb182c76ef99f65fc43c57dc879fc23f6c509eca36cead8ed57ce9b2d33a1f1; Path=/; HttpOnly; SameSite=Lax
-date: Wed, 14 Oct 2026 02:01:14 GMT
-content-length: 3
-
-/me
-
-Signed in as kim
-
-Sign in first
-```
-
-- The example makes a new random secret at each start. Thus a restart signs out all users. In a
-  real app, keep the secret in your database or in a protected file.
-- The example signs in without a password, to show the cookie flow only. Use
-  `Crypto.argon2id` from `vok/crypto` if you store passwords (or the `@vok/app` auth module, which
-  does it for you), or deploy to VokCloud and use its sign-in.
-- Add the `Secure` attribute to the cookie when you serve HTTPS.
-
-## Protect routes with one policy
+## Low-level policy composition below VokApp
 
 :::status{of="vokapp"}
 :::
 
-Compose routes top-down with `Server.routes<C>()` (`.get`, `.post`, `.put`, `.patch`, `.del`, `.nest`, `.merge`) and attach policies once (`before`, `wrap`, `protectOrigin`, `cors`, `limit`, `cached`). Pass the route tree into `Server.service<C>(config)` where `compress` (default `true`), `security` (`Server.SecurityHeaders`), `origin`, and `protectOrigin` live as server-wide config instead of per-route wrappers. Decode inputs with `Server.jsonBody<T>`, `Server.formBody`, and `Server.queryOf`, encode JSON answers with `Server.jsonReply`, and handle requests with `compiled.handle(context, request)`:
+For standalone HTTP hosts below VokApp, compose routes top-down with `Server.routes<C>()` (`.get`, `.post`, `.put`, `.patch`, `.del`, `.nest`, `.merge`), attach policies once (`.before`, `.wrap`, `.protectOrigin`, `.cors`, `.limit`, `.cached`), and compile with `.build(config)` where `compress` (default `true`), `security` (`Server.SecurityHeaders`), `origin`, and `protectOrigin` apply once at the server edge. Decode inputs with `Server.jsonBody<T>`, `Server.formBody`, and `Server.queryOf`, encode JSON answers with `Server.jsonReply`, and handle requests with `compiled.handle(context, request)`:
 
 ```typescript vok
 import {Option} from "vok/core";
 import * as Http from "vok/http";
+import * as Security from "vok/security";
 import * as Server from "@vok/app/server";
 
 type Site = { secret: bytes; version: i64; };
 type NoteInput = { title: string; };
+type Ticket = { sub: string; exp: i64; };
 
-function signedIn(site: Site, request: Http.Request, _params: Http.Params): Option<Http.Response> {
-    match (Server.principal(site.secret, request, sys.time())) {
-        Option.some(_name) => { return Option.none(); }
-        Option.none() => { return Option.some(Http.redirect(Http.STATUS_SEE_OTHER, "/login")); }
+function bearerClaims(site: Site, request: Http.Request, _params: Http.Params): Option<Http.Response> {
+    const auth = Http.header(request.headers, "authorization") ?? "";
+    if (auth.startsWith("Bearer ")) {
+        const claims = Security.verifyClaims<Ticket>(site.secret, auth.byteSlice(7, auth.byteLength));
+        if (claims !== undefined && claims!.exp > sys.time()) { return Option.none(); }
     }
+    return Option.some(Http.text(Http.STATUS_UNAUTHORIZED, "Sign in first"));
 }
 
-export function buildService(): Server.Compiled<Site> {
+export function buildHost(): Server.Compiled<Site> throws string {
     const cache = Server.renderCache<Site>((site) => site.version);
     const publicPages = Server.routes<Site>()
         .get("/", (_site, _req, _p) => Http.text(Http.STATUS_OK, "home"))
@@ -109,7 +107,7 @@ export function buildService(): Server.Compiled<Site> {
                 return err;
             }
         })
-        .before(signedIn)
+        .before(bearerClaims)
         .protectOrigin();
     return Server.routes<Site>()
         .merge(publicPages)
@@ -119,13 +117,13 @@ export function buildService(): Server.Compiled<Site> {
             const res = next(site, req, params);
             return Http.Response(res.status, res.headers.concat([Http.Header("x-app", "1")]), res.body);
         })
-        .service({ compress: true, security: { denyFrame: true } })
-        .build()!;
+        .build({ compress: true, security: { denyFrame: true } });
 }
 ```
 
 A GET handler that throws a `Model.Rejection` with status 401 sends a browser to `/login` through `Server.respond`.
-A feature flag and a maintenance page are written the same way. For a rate limit see [Limit requests from one client](#limit-requests-from-one-client).
+For typed API tickets or short-lived claim payloads, use `Security.signClaims<T>(key, claims)` and `Security.verifyClaims<T>(key, token)` from `vok/security`.
+For rate limiting, see [Limit requests from one client](#limit-requests-from-one-client).
 
 ## Limit requests from one client
 
@@ -146,7 +144,7 @@ export function routes(): Server.Routes<Site> {
 }
 ```
 
-To limit a whole server, make a limiter once with `Server.limiter(limit, windowMs, proxies)` and call
+To limit a whole server, make a limiter once with `Http.limiter(limit, windowMs, proxies)` from `vok/http` and call
 `limiter.admits(request)` at the start of the handler. It gives `Option.some(response)` for a client over its limit.
 The counts live in memory. To keep them over a restart, save `limiter.counted(wallMs, atLeast)` (the clients with at least `atLeast` requests in the window) and give them back with `limiter.restore(counts, wallMs)` at start.
 

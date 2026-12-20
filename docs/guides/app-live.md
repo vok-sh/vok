@@ -5,174 +5,19 @@ description: Live views and responses in a VokApp application.
 
 [Build web apps with VokApp](app.md)
 
-## Serve HTML without hydration
-
-Each page in this guide is complete HTML from the server. The pages in the tutorial have no
-`<script>` element. There is no client component tree, no serialized props and no hydration
-step.
-
-- A link is a normal `<a href>`. A form is a normal `<form>`. The tutorial pages contain no
-  script, thus they work the same with JavaScript disabled.
-- Add browser behavior only where it is necessary, as a Web Component
-  ([Use Web Components](app-routing.md#use-web-components)).
-- Static content is static bytes. A component does not go to the browser.
-
-## Stream a response
-
-A handler can return `Http.progressive(render, release)` in place of a `Response`. The server sends the
-head and each piece when you write it. Use it to send the start of a page before slow work ends.
-
-`howto/server.vok` (this file is also used for static files and sessions below):
-
-```typescript vok
-import {Option} from "vok/core";
-import * as Http from "vok/http";
-import * as Task from "vok/task";
-import * as Security from "vok/security";
-
-type Endpoint = | { kind: "asset"; } | { kind: "login"; } | { kind: "me"; } | { kind: "clock"; };
-type Site = { routes: Http.Router<Endpoint>; secret: bytes; };
-
-function handle(site: Site, request: Http.Request): Http.ReplyPlan {
-    try {
-        return serve(site, request, site.routes.resolve(request));
-    } catch (response) {
-        return response.plan();
-    }
-}
-function serve(site: Site, request: Http.Request, found: Http.Routed<Endpoint>): Http.ReplyPlan {
-    match (found.target) {
-        // Static files: ETag, Last-Modified, ranges and HEAD come from Http.file.
-        Endpoint.asset() => {
-            const dir = sys.directory("howto/public")!;
-            const response = Http.file(dir, request, found.params.get("path"), sys.time());
-            dir.dispose();
-            return Http.withHeader(response, "cache-control", "public, max-age=3600").plan();
-        }
-        // Sessions: a signed token in an HttpOnly cookie.
-        Endpoint.login() => {
-            const token = Security.token(site.secret, "kim", sys.time());
-            return Http.withHeader(Http.redirect(Http.STATUS_SEE_OTHER, "/me"), "set-cookie", Http.setCookie("session", token, Option.none<i64>(), false)!).plan();
-        }
-        Endpoint.me() => {
-            match (Security.verified(site.secret, Http.cookie(request, "session") ?? "", sys.time())) {
-                Option.some(signed) => { return Http.text(200, "Signed in as " + signed.who).plan(); }
-                Option.none() => { return Http.text(401, "Sign in first").plan(); }
-            }
-        }
-        // Streaming: the head and each piece go to the client when they are written.
-        Endpoint.clock() => {
-            return Http.progressive((exchange: mut Http.Exchange): bool throws Http.HttpError => {
-                exchange.respond(200, [Http.Header("content-type", "text/html; charset=utf-8")], Http.UNKNOWN_LENGTH);
-                exchange.write(<p>Loading…</p>.markup);
-                for (const n of range(1, 4)) {
-                    Task.sleep(500);
-                    exchange.write(<p>Tick {n}</p>.markup);
-                }
-                return exchange.finish();
-            });
-        }
-    }
-}
-function main(): i64 {
-    const routes = Http.router([Http.Route("GET", "/static/*path", Endpoint.asset()), Http.Route("POST", "/login", Endpoint.login()),
-        Http.Route("GET", "/me", Endpoint.me()), Http.Route("GET", "/clock", Endpoint.clock())])!;
-    const site: Site = { routes: routes, secret: sys.randomBytes(32)! };
-    const listener = sys.listen("127.0.0.1", 61103)!;
-    Http.serve(listener, (request: Http.Request): Http.ReplyPlan => { return handle(site, request); })!;
-    return 0;
-}
-```
-
-Run `vok howto/server.vok`. `Http.serve` accepts a handler that returns `Response` or `ReplyPlan`. A
-buffered response becomes a plan with `.plan()`.
-
-```sh
-curl -N --trace-time --trace-ascii - -o /dev/null http://127.0.0.1:61103/clock
-```
-
-```text
-0000: HTTP/1.1 200 OK
-0000: content-type: text/html; charset=utf-8
-0000: date: Wed, 14 Oct 2026 02:01:14 GMT
-0000: transfer-encoding: chunked
-20:43:38.793436 <= Recv data, 17 bytes (0x11)
-0000: <p>Loading...</p>
-20:43:39.294065 <= Recv data, 13 bytes (0xd)
-0000: <p>Tick 1</p>
-20:43:39.794659 <= Recv data, 13 bytes (0xd)
-0000: <p>Tick 2</p>
-20:43:40.295156 <= Recv data, 13 bytes (0xd)
-0000: <p>Tick 3</p>
-```
-
-The pieces arrive 500 ms apart. (`curl --trace-ascii` shows the non-ASCII `…` as `...`.)
-
-- Make all decisions that change the status or the headers before `respond`. After `respond`,
-  the status is sent.
-- Call `exchange.finish()` to end the response.
-
-## Live updates
+## Live views in `pages/`
 
 :::status{of="vokapp"}
 :::
 
-A VokApp page follows the rows that it shows. When a row commits, the server sends keyed DOM
-patches for the changed elements only, and the page keeps typed text and focus.
+A VokApp `pages/` view renders complete HTML on the server and follows the table rows it reads. When a row commits, the server sends keyed DOM patches over `/_s` for only the changed elements, keeping typed text, focus, and scroll position:
 
-A Pages app does this for each table read of a page: it follows the rows before it reads them, and the page kernel
-takes the patches of the changed rows at `/_s`.
+- **No hydration**: a link is a normal `<a href>`, and a form is a normal `<form>`. Pages work without JavaScript, and the kernel only opens a live watch when a browser runs scripts.
+- **Automatic table tracking**: `const todos = table<Todo>("id desc");` registers the page's queries (`rows()`, `where(...)`, `count(...)`). The compiler wraps each table-reading region (`<!--g:ID-->`) so only changed regions or keyed `each` rows re-render and morph.
+- **Page state**: declare state in `<script>` with `let filter = "all" @url;` (URL query), `let tab = "a" @local;` (browser storage), or `let theme = "light" @cookie;` (cookie read on the server).
+- **Rich client boundaries**: when part of a page needs client-owned state or drag-and-drop, use a Web Component ([Use Web Components](app-routing.md#use-web-components)) or `data-own`.
 
-See [Data access live changes](data-access.md#live-changes)
-for SQL change feeds and their limitations.
-With `vok/http` alone, use a streamed response ([Stream a response](#stream-a-response)) for a page
-that changes while it is open.
-
-## Serve static files
-
-`Http.file(dir, request, path, nowMs)` serves a file below a directory, as nginx serves `root`.
-In `howto/server.vok` above, the route `GET /static/*path` serves the folder `howto/public`. For
-this example, `howto/public/site.css` contains `body { font-family: system-ui; }`.
-
-```sh
-curl -i http://127.0.0.1:61103/static/site.css
-curl -i -H 'If-None-Match: "6accc7c7-21"' http://127.0.0.1:61103/static/site.css
-curl -i http://127.0.0.1:61103/static/%2e%2e/routes.vok
-```
-
-```text
-HTTP/1.1 200 OK
-content-type: text/css; charset=utf-8
-last-modified: Mon, 12 Oct 2026 11:43:03 GMT
-etag: "6accc7c7-21"
-accept-ranges: bytes
-cache-control: public, max-age=3600
-date: Wed, 14 Oct 2026 02:01:14 GMT
-content-length: 33
-
-body { font-family: system-ui; }
-
-HTTP/1.1 304 Not Modified
-content-type: text/css; charset=utf-8
-last-modified: Mon, 12 Oct 2026 11:43:03 GMT
-etag: "6accc7c7-21"
-accept-ranges: bytes
-cache-control: public, max-age=3600
-date: Wed, 14 Oct 2026 02:01:14 GMT
-
-HTTP/1.1 400 Bad Request
-content-type: text/plain; charset=utf-8
-date: Wed, 14 Oct 2026 02:01:14 GMT
-content-length: 22
-
-Forbidden path segment
-```
-
-- `Http.file` sets the media type, `ETag` and `Last-Modified`. It answers conditional requests,
-  `HEAD` and one byte range.
-- A path cannot leave the directory or follow a link.
-- `Http.withHeader` adds a header, for example `cache-control`.
-- `Http.asset` gives a file a content-hashed name, so it can be cached for a year.
+See [Data access live changes](data-access.md#live-changes) for SQL change feeds and their limitations.
 
 ## Pictures and fonts
 
@@ -192,6 +37,48 @@ const shell = Server.media(Server.shell("en", handlers, style), [hero], [inter])
 
 The `<img>` has the picture's width and height, so the page does not move as it loads.
 It loads when it nears the view; `eager` loads the first picture a person sees at once.
+
+## Stream responses and static files below VokApp
+
+In a VokApp `pages/` app, use `app.mount(m)` when a route needs to stream unbounded request or response bodies beside your pages. Below VokApp, a `Server.routes<C>()...build(config)` host can serve static files via `Http.file` or stream progressive responses via `Http.progressive` (`Http.serve` accepts handlers returning `Http.Response` or `Http.ReplyPlan`; a buffered response becomes a plan with `.plan()`):
+
+```typescript vok
+import * as Http from "vok/http";
+import * as Task from "vok/task";
+import * as Server from "@vok/app/server";
+
+type Host = { root: string; };
+
+function main(): i64 {
+    const app = Server.routes<Host>()
+        .get("/static/*path", (host: Host, request: Http.Request, params: Http.Params): Http.Response => {
+            const dir = sys.directory(host.root)!;
+            const response = Http.file(dir, request, params.get("path"), sys.time());
+            dir.dispose();
+            return Http.withHeader(response, "cache-control", "public, max-age=3600");
+        })
+        .build({ compress: true })!;
+    const listener = sys.listen("127.0.0.1", 61103)!;
+    Http.serve(listener, (request: Http.Request): Http.ReplyPlan => {
+        if (Http.pathOf(request) === "/clock") {
+            return Http.progressive((exchange: mut Http.Exchange): bool throws Http.HttpError => {
+                exchange.respond(200, [Http.Header("content-type", "text/html; charset=utf-8")], Http.UNKNOWN_LENGTH);
+                exchange.write(<p>Loading…</p>.markup);
+                for (const n of range(1, 4)) {
+                    Task.sleep(500);
+                    exchange.write(<p>Tick {n}</p>.markup);
+                }
+                return exchange.finish();
+            });
+        }
+        return app.handle({ root: "public" }, request).plan();
+    })!;
+    return 0;
+}
+```
+
+- Make all decisions that change status or headers before `exchange.respond`, and call `exchange.finish()` at the end.
+- `Http.file(dir, request, path, nowMs)` sets `ETag`, `Last-Modified`, conditional `304 Not Modified`, `HEAD`, and byte ranges, and refuses `..` traversal or symlinks (`400`). `Http.asset` gives a file a content-hashed path for long-lived caching.
 
 ## Build static pages
 
@@ -215,13 +102,9 @@ function main(): void {
 - `/about` becomes `about/index.html` and `/` becomes `index.html`. A path with a file extension keeps its name.
 - A path that does not answer `200` stops the build with the path and the status in the error. A page that is
   missing never goes to production by chance.
-- The result is the list of the names written.
-- Serve the folder with `Http.fileReply` ([Serve static files](#serve-static-files)). No route handler runs and
-  no context is needed. The pages have the bytes of the live pages.
+- Serve the folder with `Http.file`: no route handler runs and no context is needed.
 - Only static pages belong here. A page that depends on the person who asks (the session, the query) is
   served by its route.
-- VokCloud does this for the content pages of its own site: it writes `Content.staticPaths` after each deploy and
-  answers those paths from the files with `public, no-cache`.
 
 ## Scaling live views and feed polling
 

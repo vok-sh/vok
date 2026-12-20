@@ -7,28 +7,32 @@ description: Forms, actions and search in a VokApp application.
 
 ## Handle forms and validate input
 
-VokApp derives the whole pattern from one record type ([Todo lab](../labs/todo-app.md#bind-the-page-to-the-table)):
-the form, its parser and its validation. Without a model, the pattern is:
+In a `pages/` app, forms bind directly to your `@Model.Table` records and custom `Model.action` handlers without wiring routes by hand ([Todo lab](../labs/todo-app.md#bind-the-page-to-the-table)):
 
-1. A native `<form method="post" action={…}>`, with its URL from a route declaration.
-2. A `POST` route. Its handler reads the fields from `request.body`.
-3. Validation on the server. On failure, `422` and the same form, with the typed values and an
-   error message. On success, `303` to the result page.
+1. **Table inserts (`<form create={table}>`)**: binds named inputs directly to the table's `add_T` handler. Model annotations (`@Model.Required`, `@Model.Trim`, `@Model.MaxLength`) validate every submit on the server; refusals answer `422` and show the reason in `<Field>` or `<output role="alert">{error}</output>`.
+2. **Custom actions (`<form action={myAction}>`)**: posts the form's named controls to a `Model.action` registered via `app.actions(() => [...])`. The compiler checks each control's name and kind against the action's input record at build time.
+3. **Bound row controls**: `value={row.field}` and `checked={row.done}` update a single field on change through the Gate and answer `409` if another user changed the row meanwhile.
 
-`examples/app/http` is a complete app of this kind.
+```html
+<!-- pages/index.vhtml -->
+<script>
+import {Field, controlId, describedBy} from "@vok/app";
+import {Todo} from "../model.vok";
+const todos = table<Todo>("id desc");
+</script>
 
-- `Http.decode(text, true)` decodes one form value (`+` is a space). It gives none for a bad
-  escape.
-- `vok/http` limits a request body to `Http.MOST_BODY` bytes (16 MiB).
-- A body may come compressed (`Content-Encoding: gzip`, `deflate` or `zstd`). `Http.content(request)` undoes it
-  and `Http.contentText(request)` gives its UTF-8 text; every VokApp reader of a form, JSON or file body
-  (`Server.inputs`, `Server.fields`, the tools, views and sign-in) reads through them. An unknown coding is 415.
-  A streamed body takes `Http.decoding(headers)`: `feed` each piece, then `finish`. A handler that stores the
-  bytes as sent (S3, a relay) does not call them and keeps the header.
-- `Forms.form(shape, fields)` writes the form of a Shape, and `Server.inputs(request, shape)` reads and
-  checks it. A file field (`@File`) makes the form multipart ([Take files in a form](#take-files-in-a-form)).
+<form create={todos}>
+  <Field name="text" label="Add a task" hint="">
+    <input id={controlId("text")} name="text" placeholder="What needs your attention?" aria-describedby={describedBy("text", false)}/>
+  </Field>
+  <button class="ui-button pri">Add</button>
+</form>
+<output if={error !== ""} role="alert">{error}</output>
+```
 
-For routes that change data, protect them with `.protectOrigin()` on `Server.routes<C>()` (or `protectOrigin: true` on `Server.service<C>(...)`) so cross-site `POST`, `PUT`, `PATCH`, and `DELETE` requests are refused (`403`) before handlers run, and parse URL-encoded form fields with `Server.formBody(request)`. Cookies from `Http.setCookie` are `SameSite=Lax`, so other sites do not send them with a cross-site `POST`.
+For low-level HTTP hosts below VokApp (`Server.routes<C>()...build({ protectOrigin: true })`), decode URL-encoded form fields with `Server.formBody(request)` or model-validated forms with `Server.inputs(request, shape)` and `Forms.form(shape, fields)`. `protectOrigin: true` (or `.protectOrigin()`) refuses cross-site `POST`, `PUT`, `PATCH`, and `DELETE` requests (`403`) before handlers run (`examples/app/http` shows this low-level pattern).
+
+- `vok/http` limits a request body to `Http.MOST_BODY` bytes (16 MiB) and decodes `Content-Encoding: gzip`, `deflate`, or `zstd` automatically through `Server.inputs`, `Server.fields`, `Server.formBody`, and `Server.jsonBody<T>`.
 
 ## Take files in a form
 

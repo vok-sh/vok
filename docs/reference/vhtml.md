@@ -277,7 +277,7 @@ cannot be told (the notice was lost, or a read failed) is fetched again.
 `Pages.hosted(db, space, shapes, actor)` takes any `Data` database. Without one (`Pages.standalone`) a
 table is empty and a write is refused.
 
-`Local.app(site, shapes)` is one person's app: every page asks as its owner. `app.signIn(Pages.People(title, origin, password,
+`DbApp.app(site, shapes)` (`@vok/db/app`) is one person's app: every page asks as its owner. `app.signIn(Pages.People(title, origin, password,
 secret, owner, mail))` gives it many people: vokapp Auth signs them in at `/auth/sign-in` (its tables in schema `auth`), each page then
 asks as the person of the session and the Gate judges each read and write, and a visitor who is not signed in is the public.
 `mail(served)` makes, on each serving thread, the `Pages.Mailing` whose `send(to, link)` mails a sign-in link (with
@@ -296,7 +296,7 @@ table whose cells of the fields that are not the key are bound controls, as `val
 field through the Gate, and a field that another person changed meanwhile is a conflict. Without script the editable grid is a form;
 with the `vok-grid` element, which every Pages app serves ([components](https://github.com/vok-sh/vok/blob/main/app/components/README.md#library-elements)),
 the table is a view (`/_view/NAME`, app/view.vok): the database sorts, filters, groups, pivots and charts every row, and an edit, a
-paste or a fill is one transaction of the view (the Atlas reference app `examples/apps/atlas` provides a full runnable showcase). A page with a design writes its own markup.
+paste or a fill is one transaction of the view (see `tests/app/components/vok-grid.test.mjs` and `tests/app/pages`). A page with a design writes its own markup.
 
 A page follows its tables only for a client that runs the kernel (a browser: `Sec-Fetch-Mode` or `x-giz` on the request). A crawler, a
 `curl` or a link preview gets the page without a watch, so it holds nothing in the database. An engine watch is a cursor of one reader.
@@ -315,7 +315,7 @@ A refused write keeps its own status: 422 for what the model refuses, 409 for a 
 that the database failed is not an empty list: the request answers 500 with the table and the reason. `server-timing` on each page answer
 gives the time to render and the reads and writes it made, for the network panel of the browser. The live channel of a page tells a person of the
 changes of rows that the person may read and of the removal of rows, and of nothing else (a row that the person may not read is never sent); it needs the tables of the host
-(the `shapes` of `Local.app` or `Pages.hosted`).
+(the `shapes` of `Pages.appOn`, `DbApp.app`, or `Pages.hosted`).
 
 **Tools for an agent.** The tables of the host are also actions: `GET /_tools` lists `list_T`, `get_T`, `add_T`, `update_T` and `remove_T` for each
 table `T`, each with a JSON Schema of its input from the same Shape (so a limit of a field is the same limit), and `POST /_a/NAME` with a JSON
@@ -410,7 +410,7 @@ import {site} from "./pages/.routes";
 import {tables} from "./.tables";
 
 function main(): i64 {
-    return Pages.appOn(site, tables(), "data", Sql.open("sqlite:app.db")!, undefined).listen(8080);
+    return Pages.appOn(site, tables(), "data", Sql.open("data/app.db")!, undefined).listen(8080);
 }
 ```
 
@@ -456,7 +456,7 @@ A route folder establishes file-system routing:
 | `raw.html` | `/raw` | Static HTML served as written |
 | `Card.vhtml` | (none) | Component; imported automatically by capitalized name |
 
-A folder's `_middleware.vok` exports `before(props): Option<Http.Response>`, which runs before each route below the folder (outer folders first) and answers in its place when it gives a response (a redirect or 403 status). A page is the body of the page shell (`listen` gives the design tokens, the kernel, ETags and HTTPS); the title is its first `<h1>`, and the scoped styles of the page and its layouts come first. A page that starts with `<!doctype` is sent as it is. Two files with one address, or a folder without a page, stop the build with a message that names the files. A name that starts with `.` or `_` (except `_layout.vhtml`), a capital letter first, and other file types are not pages.
+A folder's `_middleware.vok` exports `before(props): Option<Http.Response>`, which runs before each route below the folder (outer folders first) and answers in its place when it gives a response (a redirect or 403 status). A page is the body of the page shell (`listen` gives the design tokens, the kernel, ETags and HTTPS); the title is its `<title>`, else its first `<h1>`, and the scoped styles of the page and its layouts come first. A page that starts with `<!doctype` is sent as it is. Two files with one address, or a folder without a page, stop the build with a message that names the files. A name that starts with `.` or `_` (except `_layout.vhtml`), a capital letter first, and other file types are not pages.
 
 ## 8. Compiled by the CLI
 
@@ -540,7 +540,7 @@ script is TypeScript, and these forms differ from Vok's:
 - `listen` first compiles the `.vhtml` files and the routes of `pages/` with the VHTML compiler, which the `vokapp`
   package carries as JavaScript, to modules in `.vokapp/` beside the app; an app's `.gitignore` holds `.vokapp/`.
 - `app({ tables, admin, owner })` takes the tables, the address of the admin screens and the owner who signs in with a
-  password (`examples/apps/atlas`). The Gate, the agent tools and the catalogs are the same on every runtime: the
+  password ([Accounts and sign-in](../guides/auth.md#configure-an-owner)). The Gate, the agent tools and the catalogs are the same on every runtime: the
   framework is one source.
 
 On vok, `vok app.ts` compiles the same files to native code (`vok build --release app.ts` for a binary). VokApp is

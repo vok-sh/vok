@@ -35,10 +35,10 @@ separate package or import name. A web server does not build or load the rendere
 | `html.vok` | HTML written into bytes, escaped by default (`vok/html` escape). Forms derived from a Shape. Patches for keyed elements (`data-k`). Pages are written as markup (TSX), compiled to `Html` of `vok/html`: the same bytes as the writer written by hand, with no manual escapes. |
 | `kernel.vok` | All the JavaScript of the page: one delegated submit listener (forms post to `/_a/ID` with their handler id), and one live channel (a WebSocket at `/_s`) that carries every subscribed element of the page and applies the patches. No hydration: the HTML of the server is the state. |
 | `app.vok` | What the handler of every application shares: the page shell (`Shell`: lang, version, style, kernel) and ETag, buffered and progressive pages (`page`, `html`, with out-of-order regions: `slot`, `fill`), HMAC-signed `__Host-s` session cookies and Bearer tokens, the cross-site rule (`sameOrigin`, `crossSite`) of the serving loop, inputs from forms or JSON, action and subscription answers, `listen` (default gzip + security headers via `Serving`, the port that it got); `enhancement` (Web Components, [components/](components/README.md)), `client` (a Wasm client), `offline` (below). |
-| `router.vok` | Declarative HTTP routing and fluent service composition for `@vok/app/server`: `Handle`, `route`, `Routes`/`routes` (`.get`, `.post`, `.put`, `.patch`, `.del`, `.nest`, `.merge`, `.before`, `.wrap`, `.protectOrigin`, `.cors`, `.limit`, `.cached`), `Service`/`service` (`ServiceConfig`: `compress`, `security`, `origin`, `protectOrigin`; `Compiled.handle`), `SecurityHeaders`/`securityHeaders`/`applySecurity`, versioned `RenderCache` (`renderCache`, `route`, `invalidate` with pre-compression), and typed request/response extractors (`jsonBody<T>`, `jsonReply<T>`, `formBody`, `queryOf`). |
+| `router.vok` | Declarative HTTP routing and fluent route composition for `@vok/app/server` below VokApp: `Handle`, `route`, `Routes`/`routes` (`.get`, `.post`, `.put`, `.patch`, `.del`, `.nest`, `.merge`, `.before`, `.wrap`, `.protectOrigin`, `.cors`, `.limit`, `.cached`, `.build(config)` with `compress`, `security`, `origin`, `protectOrigin`; `Compiled.handle`), `SecurityHeaders`/`securityHeaders`/`applySecurity`, versioned `RenderCache` (`renderCache`, `route`, `invalidate` with pre-compression), and typed request/response extractors (`jsonBody<T>`, `jsonReply<T>`, `formBody`, `queryOf`). |
 | `markdown.vok` | Markdown (CommonMark blocks and inlines, GFM tables, task lists, strikethrough, autolinks, fenced code) to escaped HTML. Also the patches that bring a page from one rendering of a growing text to the next: a streamed answer renders only its last block again. `parse` is the one parse of a content page: frontmatter, GitHub alerts, `:::name{key="value"}` blocks and `{{path}}` values through `Hooks`, and a `Document` with the title, headings with unique ids, plain text, links, fences, blocks, values and problems. |
 | `content.vok` | File collections checked by a model Shape. A site gives navigation, bindings, blocks, labels and a layout. `load` parses entries; `check` checks links through the program's router and reads bindings. `routes` and `handle` serve pages, resolved Markdown, llms.txt, llms-full.txt and sitemap.xml. Built-in blocks use the UI components. |
-| `admin.vok` | The default app of stored Shapes: list, detail and create screens, made from the Shape values when the app runs (nothing is generated). Their forms post to the host's tools `add_T`, `update_T` and `remove_T`. Each screen is a slot that `override` replaces; `list`, `detail` and `create` are the defaults to call. A Pages app adds them with `Application.admin` (`examples/apps/atlas`). |
+| `admin.vok` | The default app of stored Shapes: list, detail and create screens, made from the Shape values when the app runs (nothing is generated). Their forms post to the host's tools `add_T`, `update_T` and `remove_T`. Each screen is a slot that `override` replaces; `list`, `detail` and `create` are the defaults to call. A Pages app adds them with `Application.admin` / `Application.adminWith` (tested in `tests/app/dx_upgrades.test.vok`). |
 | `assets.vok` | The source graph: scripts (real imports, import map, lazy modules, minifier), style sheets (`@import`, layers, CSS modules, `var()` checks, source maps), content-named files, and the disclosure audit. `Web.sources` links a graph into a shell. Text modules (`import {text} from "./x.css"`) hold any file as a string. |
 | `surface.vok`, `components/Surface.vhtml`, `components/src/surface.js` | Reusable Canvas hosting, explicit WebGPU/WebGL/Canvas2D selection, device/context lifecycle, size and resolution, input batches, audio and the existing Wasm loader. No game state or simulation lives here. |
 | `play.vok` | `vokapp/play`: the same surface program in a window of the desktop, natively: its exports get the page's JSON and give the same packets, which `vok/webgpu` runs on the machine's GPU. No game state or simulation lives here. |
@@ -62,9 +62,9 @@ The record model, the store and the feed are the data layer, in `model/`: `model
 
 ## Custom APIs, composable views and rich client islands
 
-Apps that step outside CRUD rails stay declarative without dropping down to raw `if (path === ...)` loops or hand-built JSON:
+Apps use `pages/` directory routing (`_layout.vhtml`, `_middleware.vok`, `.vok` endpoints, `<form action>`, `create={table}`) via `@vok/app/pages`. Low-level hosts below VokApp that step outside `pages/` stay declarative without dropping down to raw `if (path === ...)` loops or hand-built JSON:
 
-- **Declarative routing & server config (`@vok/app/server`)**: compose fluent `Server.routes<C>()` (`.get` / `.post` / `.put` / `.patch` / `.del`, `.nest("/api/v1", ...)`, `.before`, `.wrap`, `.protectOrigin`, `.cors(config)`, `.limit`, `.cached(cache, seconds, tags)`) into `Server.service<C>({ compress, security, origin, protectOrigin }).build()` and handle requests via `compiled.handle(ctx, request)`. Gzip compression and security headers (`Server.SecurityHeaders`) are transport-level server defaults (`compress` defaults to `true`), applied once at the edge without route wrappers.
+- **Declarative routing & server config (`@vok/app/server`)**: compose fluent `Server.routes<C>()` (`.get` / `.post` / `.put` / `.patch` / `.del`, `.nest("/api/v1", ...)`, `.before`, `.wrap`, `.protectOrigin`, `.cors(config)`, `.limit`, `.cached(cache, seconds, tags)`) and finish with `.build({ compress, security, origin, protectOrigin })` to handle requests via `compiled.handle(ctx, request)`. Gzip compression and security headers (`Server.SecurityHeaders`) are transport-level server defaults (`compress` defaults to `true`), applied once at the edge without route wrappers.
 - **Typed extractors & compiler-native JSON**: `Server.jsonBody<T>(req)`, `Server.jsonReply(value, status)`, `Server.formBody(req)`, `Server.queryOf(req)`, `JSON.stringify(value)` / `Json.decode<T>(text)`, and `Security.signClaims<T>` / `Security.verifyClaims<T>` eliminate manual `Json.object(...)` assembly.
 - **Modular `.vhtml` composition**: split large UIs across `.vhtml` modules with `<template fn="name(...)" export>` and `import * as Explorer from "./explorer.vhtml"`.
 - **Rich local interactivity beyond server morphing**: mark client-owned DOM subtrees with `data-own`; mount interactive Web Component / React / Vue / Svelte islands via `Server.enhancement` (`data-props` JSON + `data-on="event:action"` with automatic rollback on server refusal); or attach a compiled Vok Wasm client (`Server.client`, `data-wasm`) whose `act` / `resume` handles zero-latency optimistic & offline interactions locally.
@@ -256,10 +256,9 @@ reference app, and [tests/app/hosts](../tests/app/hosts/run.vok) runs it on each
   JavaScript: `app/node/index.js` is its `app`, whose `listen` compiles the pages folder to `.vokapp/`
   (`tools/cli/vhtml.vok` `javascriptSite`) and serves its site.
 
-## The reference app
+## The reference apps
 
-Atlas (`examples/apps/atlas`) is the complete app on VokApp: pages, live reads, an Action of its own, sign-in and
-per-deal grants through the Gate. `tests/app/run.vok` drives it end to end as a built server.
+`examples/apps/todo-vok` (native Vok) and `examples/apps/todo` (TypeScript) are the live VokApp reference apps with `pages/` routing, live table updates, typed model validation and forms (`tests/app/run.vok` drives `examples/apps/todo/app.ts` end to end as a built server). `tests/app/pages` and `tests/app/pages.test.vok` cover nested layouts, route groups, `_middleware.vok`, dynamic parameters and `.vok` endpoints.
 
 ## Terminal and window apps
 
@@ -270,13 +269,13 @@ the program's `main` joins the two.
 import * as Host from "@vok/app/host";
 import * as Tui from "@vok/app/tui";
 import * as Pages from "@vok/app/pages";
-import * as Local from "@vok/db/app";
+import * as DbApp from "@vok/db/app";
 
 function pages(): Pages.Site {
     return Pages.site([Pages.markdown("/", "# Notes")], [], []);
 }
 export function main(): i64 {
-    return Host.run(() => Local.app(pages, [], "data"), "notes", "/", (at: Host.Site): i64 => Tui.show(at));
+    return Host.run(() => DbApp.app(pages, [], "data"), "notes", "/", (at: Host.Site): i64 => Tui.show(at));
 }
 ```
 

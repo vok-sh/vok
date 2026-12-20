@@ -20,9 +20,22 @@ Choose an entry file and model declaration. The page parser accepts both URL and
 
 | Mode | Entry file | Model & `.vhtml` syntax | Best for |
 | --- | --- | --- | --- |
-| **Native Vok** (recommended) | `main.vok` | `@Model.Table` + `Pages.appOn(...)`; `.vhtml` uses `let q = "" @url;` and `table<T>("id desc")` | Production apps, embedded VokDB, Gate RBAC, custom actions, webhooks |
-| **TypeScript** | `app.ts` | `schema<T>(name, { ... }, opts)` + `app(...)`; `.vhtml` uses `let q: string = url("");` and `table(Todo, "id desc")` | Quick TypeScript prototypes, Node/Bun/Deno interop |
-| **Low-level HTTP** | `main.vok` | `Server.routes<C>()` + `Server.service<C>(config)` | Custom JSON APIs, proxies, streaming servers |
+| **Native Vok** (recommended) | `main.vok` | `@Model.Table`, `.tables`, `pages/` + `Pages.appOn(...)`; `.vhtml` uses `let q = "" @url;` and `table<T>("id desc")` | Production apps, embedded VokDB, Gate RBAC, custom actions, webhooks |
+| **TypeScript** | `app.ts` | `schema<T>(name, { ... }, opts)`, `pages/` + `app(...)`; `.vhtml` uses `let q: string = url("");` and `table(Todo, "id desc")` | Quick TypeScript prototypes, Node/Bun/Deno interop |
+| **Low-level HTTP** (below VokApp) | `main.vok` | `Server.routes<C>()...build(config)` | Custom proxies, raw HTTP/streaming hosts |
+
+```vok sketch
+// main.vok — native Vok app entry (pages/ directory routing, .tables, SQLite at data/app.db)
+import * as Pages from "@vok/app/pages";
+import * as Sql from "vok/sql";
+import {tables} from "./.tables";
+import {site} from "./pages/.routes";
+
+function main(): i64 {
+    const store = Sql.open(sys.environment("DATABASE_URL") ?? "data/app.db")!;
+    return Pages.appOn(site, tables(), "data", store, undefined).listen(8080);
+}
+```
 
 ### Thread-safe custom actions (`app.actions`)
 
@@ -50,11 +63,11 @@ Then replace `Sql.open(...)` + `Pages.appOn(...)` with `DbApp.app(...)` from `@v
 
 ```vok sketch
 import * as DbApp from "@vok/db/app";
-import * as Model from "@vok/model/model";
+import {tables} from "./.tables";
 import {site} from "./pages/.routes";
 
 function main(): i64 {
-    const app = DbApp.app(site, [Model.shape<Item>()], "./data");
+    const app = DbApp.app(site, tables(), "data");
     return app.listen(8080); // honors PORT and LISTEN/HOST environment variables
 }
 ```
@@ -82,9 +95,9 @@ Use `pool=N` in the URL to limit connections per process. Budget for every repli
 - [Testing and deployment](app-deploy.md)
 
 Start with `vok new notes --template todo` for native Vok or `vok new notes --template todo-ts`
-for TypeScript. Both use the same templates as `vok init` and start on SQLite. The first build
+for TypeScript. Both use the same templates as `vok init` and start on SQLite (`data/app.db`). The first build
 compiles the libraries once and caches them. For embedded VokDB, use the native project and
-replace the SQLite setup with `DbApp.app(site, [Model.shape<Todo>()]).threads(2).listen(8080)`
+replace the SQLite setup with `DbApp.app(site, tables()).threads(2).listen(8080)`
 from `import * as DbApp from "@vok/db/app";`. Use a VokDB folder as `DATABASE_URL` and
 remove the SQLite seed script if you start with an empty database.
 
@@ -97,7 +110,7 @@ Use `@vok/app` for web applications and `vok/NAME` for standard modules.
 | `vok/http` | The HTTP server (`serve`), `Request`, `Response`, headers, streamed replies; routes (`router`, `Route`, `resolve`, `href`), CORS (`Cors`, `corsHeaders`, `withCorsHeaders`, `corsPreflight`), same-origin (`sameOrigin`, `crossSite`), extractors (`jsonReply<T>`, `jsonBody<T>`, `formBody`, `queryOf`), redirects, cookies, static files, URL encoding, gzip |
 | `vok/html` | The `Html` type that markup compiles to, `each`, `when`, `Shadow` (declarative shadow DOM) |
 | `@vok/app` | VokApp: what an app is written with: pages (`Pages`), components, forms, actions, live views, content and data views |
-| `@vok/app/server` | The server under an app: the shell, fluent routes (`Server.routes<C>()`: `.get`/`.post`/`.put`/`.patch`/`.del`, `.nest`, `.merge`, `.before`, `.wrap`, `.protectOrigin`, `.cors`, `.limit`, `.cached`), server pipeline (`Server.service<C>(config)` with `compress`, `security`, `origin`, `protectOrigin`; `Compiled.handle`), `Server.SecurityHeaders`, `Server.renderCache`, extractors (`Server.jsonBody<T>`, `Server.jsonReply`, `Server.formBody`, `Server.queryOf`), static pages (`Server.prerender`), listening (`Serving.compress`, `Serving.security`) and sessions |
+| `@vok/app/server` | Low-level host below VokApp: the shell, fluent routes (`Server.routes<C>()`: `.get`/`.post`/`.put`/`.patch`/`.del`, `.nest`, `.merge`, `.before`, `.wrap`, `.protectOrigin`, `.cors`, `.limit`, `.cached`, `.build(config)` with `compress`, `security`, `origin`, `protectOrigin`; `Compiled.handle`), `Server.SecurityHeaders`, `Server.renderCache`, extractors (`Server.jsonBody<T>`, `Server.jsonReply`, `Server.formBody`, `Server.queryOf`), static pages (`Server.prerender`) and listening (`Server.listen`) |
 | `@vok/model/model` | The record model: annotations, `Shape`, input checks, `Rejection`, DDL and JSON ([Model your data](model.md)) |
 | `@vok/model/data` | The app's database: `Data.open` gives a `Db` with every verb; `Engine` ([Data access](data-access.md)) |
 | `@vok/model/query` | Typed reads: `Query.from<R>()` gives a `Query<R>` ([Data access](data-access.md#query-what-to-read)) |
@@ -132,19 +145,14 @@ The cost is that a page does not change in the browser without a new request, a 
 own script. VokApp keeps the authoritative state on the server, and the browser keeps only
 local interaction state.
 
-### Routes are data, and their targets are typed
+### Routes come from `pages/` files
 
-A Next.js route is a file path. A Remix route is a module in a route config. A VokApp route
-is a value: method, pattern and a typed target. The router compiles all declarations one time,
-and refuses ambiguity. Thus:
+A Next.js route is a file path, and VokApp apps follow the same convention via the `pages/` directory (`./pages/.routes` and `./.tables`), compiled into one native router at build time without manual route registration:
 
-- With `Http.Router<Endpoint>`, the compiler checks that `match (found.target)` handles each endpoint. With
-  `Server.routes<C>()` and `Server.service<C>(config)`, routes compose fluently (`.get`/`.post`/`.put`/`.patch`/`.del`, `.nest`, `.merge`) around `Server.Handle<C>`.
-- Links come from the same declaration (`route.href(params)` or `Server.link`), so a changed pattern changes each link.
-- Policies, origin checks, CORS, rate limits, and render caching attach cleanly (`.before`, `.wrap`, `.protectOrigin`, `.cors`, `.limit`, `.cached`), while compression (`compress`) and security headers (`security`) apply once at the server edge (`Server.service` / `Server.Serving`).
-- Extractors decode inputs and replies directly into typed records (`Server.jsonBody<T>`, `Server.jsonReply`,
-  `Server.formBody`, `Server.queryOf`).
-- 404, 405 with `Allow`, `OPTIONS` preflight, CORS on 404/405, and `HEAD` come from `Compiled.handle`, not from each handler.
+- `pages/index.vhtml`, `pages/blog/[slug].vhtml`, `pages/[...path].vhtml`, and `pages/404.vhtml` map directly to URLs, wrapped by nested `pages/_layout.vhtml` files.
+- `pages/_middleware.vok` protects route subtrees, and `pages/api/*.vok` handles custom HTTP endpoints (`export function handle(props: Pages.Props): Http.Response`).
+- Typed links use `Pages.href(path, query)` and `Pages.queried<T>(query, initial)`.
+- For low-level hosts below VokApp (proxies, standalone API servers), `Server.routes<C>()` composes `.get`/`.post`/`.put`/`.patch`/`.del`, `.nest`, `.merge`, `.before`, `.wrap`, `.protectOrigin`, `.cors`, `.limit`, and `.cached`, then compiles with `.build(config)` (`compress`, `security`, `origin`, `protectOrigin`) into `Compiled.handle(ctx, request)`. Extractors decode inputs and replies into typed records (`Server.jsonBody<T>`, `Server.jsonReply`, `Server.formBody`, `Server.queryOf`), and 404, 405 with `Allow`, `OPTIONS` preflight, CORS on 404/405, and `HEAD` come from `Compiled.handle`.
 
 ### Actions are ordinary typed functions
 
@@ -172,4 +180,4 @@ separate bundler.
 - [VokApp](https://vok.sh/vokapp): models, Actions, live views and the CMS.
 - [Model your data](model.md): record declarations, validation, migrations and access policy.
 - [Data access](data-access.md): the DAL, typed queries, external databases, transactions and live feeds.
-- The official examples ([the examples index](https://github.com/vok-sh/vok/blob/main/examples/README.md)): `examples/apps/todo` (live app), `examples/apps/islands` (Web Component islands), and `examples/app/http` (HTTP routes and forms without a model).
+- The official examples ([the examples index](https://github.com/vok-sh/vok/blob/main/examples/README.md)): `examples/apps/todo-vok` (native `pages/` app), `examples/apps/todo` (TypeScript `pages/` app), `examples/app/service` (API over SQL), and `examples/app/http` (low-level HTTP below VokApp).
