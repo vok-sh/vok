@@ -1,0 +1,382 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/serve/http: HTTP CORS/auth checks, JSON request parsing, sampling/model selection, and error formatting.
+import {Option} from "vok/core";
+import * as Math from "vok/math";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import {parseI64} from "vok/text";
+import * as Json from "vok/json";
+import {Json as JsonValue} from "vok/json";
+import * as Http from "vok/http";
+import {equal} from "vok/crypto";
+import * as OpenAi from "@vok/ai/netops/openai";
+import * as Hosting from "../host.vok";
+import * as Grammar from "../llm/grammar.vok";
+import {Model} from "../llm/state.vok";
+import {Sampling, TokenBias, checkedSampling} from "../llm/sample.vok";
+import * as Telemetry from "../llm/telemetry.vok";
+import {Console} from "../llm/Console.vhtml";
+import {Piece, failedStatus} from "../chat.vok";
+import {
+    Menu, ChatOption, ModelCaps, ModelModalities, ModelEntry, ServeGate, ServeCtx, MOST_TEXTS
+} from "./types.vok";
+
+/** Whether only programs of this computer reach `place`. */
+export function loopbackPlace(place: Hosting.Place): bool { return ["127.0.0.1", "localhost", "::1"].includes(place.host); }
+
+/** Whether `origin` is a page that this computer serves, or an app of it (tauri://, vscode-webview://). */
+export function localPage(origin: string): bool {
+    const low = origin.trim().toLowerCase();
+    const at = low.indexOf("://");
+    if (at < 1) { return false; }
+    const scheme = low.slice(0, at);
+    if (scheme !== "http" && scheme !== "https") { return true; }
+    const spot = low.slice(at + 3, low.length);
+    if (spot === "[::1]" || spot.startsWith("[::1]:")) { return true; }
+    const host = spot.split(":")[0];
+    return host === "127.0.0.1" || host === "localhost" || host.endsWith(".localhost");
+}
+
+export function corsOriginOf(place: Hosting.Place, request: Http.Request): string {
+    const explicit = (place.corsOrigin ?? "").trim();
+    if (explicit !== "") { return explicit; }
+    const origin = Http.header(request.headers, "origin") ?? "";
+    return loopbackPlace(place) && localPage(origin) ? origin : "";
+}
+
+export function fromForeignSite(place: Hosting.Place, request: Http.Request): bool {
+    const origin = Http.header(request.headers, "origin") ?? "";
+    const explicit = (place.corsOrigin ?? "").trim();
+    return origin !== "" && loopbackPlace(place) && explicit !== "*" && origin !== explicit && !localPage(origin);
+}
+
+export function sseHeadersOf(origin: string, span: Option<Telemetry.Span> = undefined): Vec<Http.Header> {
+    let h: Vec<Http.Header> = [{ name: "content-type", value: "text/event-stream" }, { name: "cache-control", value: "no-store" }];
+    if (origin !== "") { h.push({ name: "access-control-allow-origin", value: origin }); }
+    if (span !== undefined) { h.push(Telemetry.traceHeader(span!)); }
+    return h;
+}
+
+export function corsPolicy(origin: string): Http.Cors {
+    return {
+        origin,
+        methods: "GET, POST, DELETE, OPTIONS",
+        headers: "Authorization, Content-Type, X-API-Key, anthropic-version",
+        maxAge: 86400
+    };
+}
+
+export function finalizeResponse(request: Http.Request, response: Http.Response, gzip: bool, origin: string): Http.Response {
+    let res = gzip ? Http.compressed(request, response) : response;
+    if (origin === "") { return res; }
+    if (origin !== "*") { res.headers.push({ name: "vary", value: "Origin" }); }
+    return Http.withCorsHeaders(res, corsPolicy(origin));
+}
+
+export function jsonAnswer(status: i64, body: bytes): Http.ReplyPlan {
+    return Http.json(status, body).plan();
+}
+
+export function failed(p: Piece): Http.ReplyPlan {
+    const status = failedStatus(p);
+    Telemetry.recordHttpError(status);
+    let r = Http.json(status, utf8(OpenAi.errorBody("", status, p.text)));
+    if (status === 503) { r.headers.push({ name: "retry-after", value: "30" }); }
+    return r.plan();
+}
+
+export function apiError(status: i64, message: string): Http.ReplyPlan {
+    Telemetry.recordHttpError(status);
+    return jsonAnswer(status, utf8(OpenAi.errorBody("", status, message)));
+}
+
+export function apiErrorResponse(status: i64, message: string): Http.Response {
+    Telemetry.recordHttpError(status);
+    return Http.json(status, utf8(OpenAi.errorBody("", status, message)));
+}
+
+export function jsonBody<T>(request: Http.Request): T throws Http.Response {
+    let text = "";
+    try { text = Http.contentText(request); }
+    catch (e) { throw apiErrorResponse(e.status > 0 ? e.status : Http.STATUS_BAD_REQUEST, e.message); }
+    try { return Json.decode<T>(text); }
+    catch (e) { throw apiErrorResponse(Http.STATUS_BAD_REQUEST, `Invalid JSON body: ${e.message}`); }
+}
+
+/** Whether `request` gives API key `key` as a bearer token, `x-api-key`, or `?api_key=` when allowed. */
+export function keyed(request: Http.Request, key: string, allowQuery: bool = false): bool {
+    const given = Http.header(request.headers, "authorization") ?? "";
+    if (equal(utf8(given), utf8(`Bearer ${key}`))) { return true; }
+    const xkey = Http.header(request.headers, "x-api-key") ?? "";
+    if (equal(utf8(xkey), utf8(key))) { return true; }
+    if (allowQuery) {
+        const params = Http.query(request).maybe();
+        if (params !== undefined) {
+            for (const i of range(0, params!.names.length)) {
+                if (params!.names[i] === "api_key" && equal(utf8(params!.values[i]), utf8(key))) { return true; }
+            }
+        }
+    }
+    return false;
+}
+
+export function modelEntryOf(id: string, kind: string, context: i64, m: Option<Model>): ModelEntry {
+    let caps: Option<ModelCaps> = undefined;
+    let mods: Option<ModelModalities> = undefined;
+    if (m !== undefined) {
+        const model = m!;
+        const vision = model.vision !== undefined;
+        const video = vision && model.vision!.form.video !== "";
+        caps = { vision, video, tool_calling: model.call !== "", reasoning: model.thought.close !== "", pointing: vision ? model.vision!.form.pointing : "" };
+        mods = { vision, video, audio: false };
+    }
+    return {
+        id,
+        object: "model",
+        owned_by: "vok",
+        kind,
+        max_model_len: context > 0 ? Option.some(context) : undefined,
+        capabilities: caps,
+        modalities: mods
+    };
+}
+
+export function consoleResponse(request: Http.Request, menu: Menu, tab: string): Http.Response {
+    const modelName = menu.chats.length > 0 ? menu.chats[0].name : "No model loaded";
+    const modelSlots = menu.chats.length > 0 ? menu.chats[0].slots : 4;
+    const page = Console({ title: `Vok · ${modelName}`, model: modelName, slots: modelSlots, tab });
+    const body = b"<!doctype html>" + page.markup;
+    const tag = `"${body.hash()}-${body.length}"`;
+    const headers: Vec<Http.Header> = [
+        { name: "content-type", value: "text/html; charset=utf-8" },
+        { name: "etag", value: tag }
+    ];
+    if (Http.notModified(request, tag)) {
+        return { status: Http.STATUS_NOT_MODIFIED, headers, body: b"" };
+    }
+    return { status: Http.STATUS_OK, headers, body };
+}
+
+export function gateCheck(ctx: ServeCtx, request: Http.Request, gate: ServeGate): Option<Http.Response> {
+    if (gate === "public") { return undefined; }
+    if (request.method === "POST" && ctx.stopping.load() !== 0) {
+        let leaving = Http.json(503, utf8(OpenAi.errorBody("", 503, "The server restarts. Retry later.")));
+        leaving.headers.push({ name: "retry-after", value: "30" });
+        return leaving;
+    }
+    const activeKey = Memory.load(ctx.apiKey);
+    const allowQuery = Http.pathOf(request) === "/monitor/stream";
+    if (activeKey !== "" && !keyed(request, activeKey, allowQuery)) {
+        return apiErrorResponse(401, "The request needs the server's API key: Authorization: Bearer KEY.");
+    }
+    if (gate === "inference" && request.method === "POST" && !ctx.accepting) {
+        return apiErrorResponse(Http.STATUS_SERVICE_UNAVAILABLE, "Worker intake is closed.");
+    }
+    return undefined;
+}
+
+/** The texts of an `input` or `documents` field: one string, or a list of strings (or of objects with a `text`). */
+export function textsOf(v: JsonValue, what: string): Vec<string> throws string {
+    if (v.kind === "string") { return [v.text()]; }
+    if (v.kind !== "array" || v.list().length === 0) {
+        throw `${what} must be a string or a list of strings.`;
+    }
+    if (v.list().length > MOST_TEXTS) { throw `${what} holds at most ${MOST_TEXTS} texts.`; }
+    let out: Vec<string> = [];
+    for (const x of v.list()) {
+        if (x.kind === "string") { out.push(x.text()); continue; }
+        if (x.kind === "object" && x.field("text").kind === "string") { out.push(x.field("text").text()); continue; }
+        throw `${what} must be a string or a list of strings (token lists are not read).`;
+    }
+    return out;
+}
+
+const ASIDE_BODY: i64 = 65_536;
+type ParsedBody = { value: JsonValue; error: string; };
+
+export function limitOf(j: JsonValue, names: Vec<string>, otherwise: i64): i64 throws string {
+    for (const name of names) {
+        const given = j.field(name);
+        if (given.kind === "null") { continue; }
+        const n = given.integerOr(-2);
+        if (n < -1 || given.numberOr(0.5) !== f64(n)) { throw `${name} is a whole number of tokens.`; }
+        return Math.maxI64(n, 0);
+    }
+    return otherwise;
+}
+
+export function bodyOf(request: Http.Request): JsonValue throws string {
+    const raw = request.body;
+    if (raw.length < ASIDE_BODY) {
+        return Json.parseBytes(raw).mapErr(e => `The body is not JSON: ${e.message}`);
+    }
+    let got: Option<ParsedBody> = undefined;
+    try {
+        const done = Task.blocking((): ParsedBody => {
+            try { return { value: Json.parseBytes(raw), error: "" }; } catch (e) {
+                return { value: { kind: "null" }, error: `The body is not JSON: ${e.message}` };
+            }
+        });
+        got = done;
+    } catch (f) { throw `The body could not be read: fault ${f.code}`; }
+    if (got!.error !== "") { throw got!.error; }
+    return got!.value;
+}
+
+export function unserved(kind: string, asked: string): Http.ReplyPlan {
+    if (asked === "") { return apiError(404, `This server serves no ${kind} model.`); }
+    return apiError(404, `This server does not serve the ${kind} model ${asked}.`);
+}
+
+export function samplingOf(m: Model, j: JsonValue, chat: bool, n: i64): Sampling throws string {
+    let s = m.sampling;
+    s.temperature = j.field("temperature").numberOr(s.temperature);
+    s.topP = j.field("top_p").numberOr(s.topP);
+    s.topK = j.field("top_k").integerOr(s.topK);
+    s.minP = j.field("min_p").numberOr(s.minP ?? 0.0);
+    checkedSampling(s);
+    const seed = j.field("seed").integerOr(sys.time() * 1000 + n);
+    if (seed < 0) { throw "seed is 0 or more."; }
+    s.seed = u64(seed);
+    if (j.field("seed").kind === "number") { s.seeded = true; }
+    const presence = j.field("presence_penalty").numberOr(0.0);
+    const frequency = j.field("frequency_penalty").numberOr(0.0);
+    if (presence < -2.0 || presence > 2.0 || frequency < -2.0 || frequency > 2.0) {
+        throw "presence_penalty and frequency_penalty are between -2 and 2.";
+    }
+    if (presence !== 0.0) { s.presence = presence; }
+    if (frequency !== 0.0) { s.frequency = frequency; }
+    const repetition = j.field("repetition_penalty").numberOr(1.0);
+    if (repetition <= 0.0) { throw "repetition_penalty is above 0."; }
+    if (repetition !== 1.0) { s.repetition = repetition; }
+    const bias = j.field("logit_bias");
+    if (bias.kind === "object") {
+        let out: Vec<TokenBias> = [];
+        for (const k of bias.keys()) {
+            const token = parseI64(k).valueOr(-1); const value = bias.field(k).numberOr(0.0);
+            if (token < 0 || token >= m.arch.vocab) { throw `logit_bias names token ${k}, which the model does not have.`; }
+            if (value < -100.0 || value > 100.0) { throw "logit_bias values are between -100 and 100."; }
+            out.push({ token: token, value: value });
+        }
+        if (out.length > 0) { s.bias = out; }
+    }
+    const fewest = j.field("min_tokens").integerOr(0);
+    if (fewest < 0) { throw "min_tokens is 0 or more."; }
+    if (fewest > 0) { s.minTokens = fewest; }
+    const ids = j.field("stop_token_ids").list().map(x => x.integerOr(-1));
+    if (ids.some(t => t < 0 || t >= m.arch.vocab)) { throw "stop_token_ids names a token the model does not have."; }
+    if (ids.length > 0) { s.stopTokens = ids; }
+    if (j.field("ignore_eos").booleanOr(false)) { s.ignoreEos = true; }
+    const guarded = j.field("script_guard");
+    if (guarded.kind === "boolean") { s.script = guarded.boolean(); }
+    const top = chat ? j.field("top_logprobs").integerOr(0) : j.field("logprobs").integerOr(0);
+    if (top < 0 || top > 20) { throw "A request asks for 0 to 20 top log probabilities."; }
+    if (chat ? j.field("logprobs").boolean() : j.field("logprobs").kind === "number") { s.logprobs = top; }
+    const format = j.field("response_format");
+    const kind = format.field("type").text();
+    if (kind === "json_object") { s.grammar = Grammar.anyObject(); }
+    else if (kind === "json_schema") {
+        const schema = format.field("json_schema").field("schema");
+        try {
+            const grammar = Grammar.fromSchema(schema.kind === "null" ? Json.parse("{}")! : schema);
+            s.grammar = grammar;
+        } catch (e) { throw `response_format: ${e}`; }
+    } else if (kind !== "" && kind !== "text") { throw `response_format ${kind} is not known.`; }
+    return s;
+}
+
+export function toolNumberForms(body: bytes): Vec<Vec<bool>> {
+    let r = Json.reader(string(body));
+    let forms: Vec<Vec<bool>> = [];
+    if (r.object()) {
+        while (r.key()) {
+            if (r.keyIs("tools") && r.array()) {
+                forms = [];
+                while (r.item()) { forms.push(r.numberForms()); }
+            }
+        }
+    }
+    return forms;
+}
+
+export function mustCall(j: JsonValue, tools: Vec<JsonValue>): Vec<string> throws string {
+    const choice = j.field("tool_choice");
+    const kind = choice.kind === "string" ? choice.text() : choice.field("type").text();
+    const names = tools.map(t => t.field("function").field("name").text());
+    if (kind === "required" || kind === "any") {
+        if (names.length === 0) { throw "tool_choice asks for a call, and the request has no tools."; }
+        return names;
+    }
+    if (kind !== "function" && kind !== "tool") { return []; }
+    const inner = choice.field("function").field("name").text();
+    const name = inner !== "" ? inner : choice.field("name").text();
+    if (!names.includes(name)) { throw `tool_choice names "${name}", which is not among the tools.`; }
+    return [name];
+}
+
+export function chosen(names: Vec<string>, asked: string): i64 {
+    if (names.length === 0) { return -1; }
+    if (asked === "" || asked === "default") { return 0; }
+    const parts = asked.split("/"); const last = parts[parts.length - 1];
+    let found = -1;
+    for (const [at, name] of names.entries()) {
+        const each = name.split(",");
+        if (each.includes(asked)) { return at; }
+        if (found < 0 && each.includes(last)) { found = at; }
+    }
+    return found;
+}
+
+export function pickChat(menu: Menu, asked: string, explicitAdapter: string = ""): { at: i64; adapter: string; } {
+    let at = chosen(menu.chats.map(m => m.name), asked); let adapter = "";
+    if (at >= 0 && explicitAdapter !== "") {
+        const named = chosen(menu.chats[at].loras, explicitAdapter);
+        if (named >= 0) { adapter = menu.chats[at].loras[named]; }
+        else { return { at: -1, adapter: "" }; }
+        return { at, adapter };
+    }
+    if (at < 0 && asked !== "") {
+        const colon = asked.byteLastIndexOf(":");
+        if (colon > 0 && colon + 1 < asked.byteLength) {
+            const base = asked.byteSlice(0, colon);
+            const sub = asked.byteSlice(colon + 1, asked.byteLength);
+            const baseAt = chosen(menu.chats.map(m => m.name), base);
+            if (baseAt >= 0) {
+                const named = chosen(menu.chats[baseAt].loras, sub);
+                if (named >= 0) { return { at: baseAt, adapter: menu.chats[baseAt].loras[named] }; }
+            }
+        }
+    }
+    for (const i of range(0, menu.chats.length)) {
+        if (at >= 0 || asked === "") { break; }
+        const loras = menu.chats[i].loras;
+        const named = chosen(loras, asked);
+        if (named >= 0) { at = i; adapter = loras[named]; }
+    }
+    return { at, adapter };
+}
+
+export function callerOf(request: Http.Request): string {
+    for (const name of ["x-claude-code-session-id", "x-opencode-session-id", "x-session-id", "x-request-id"]) {
+        const v = Http.header(request.headers, name);
+        if (v !== undefined && v !== "") { return v.slice(0, 64); }
+    }
+    return "";
+}
+
+const QUEUE_QUICK: i64 = 4096;
+const QUEUE_RETRY: i64 = 5;
+
+export function queueBusy(selected: ChatOption, waiting: Ref<Vec<i64>>, at: i64, tokens: i64, name: string): Option<Http.ReplyPlan> {
+    const queued = Memory.load(waiting);
+    const waitingNow = at < queued.length ? queued[at] : 0;
+    if (selected.waits > 0 && tokens > QUEUE_QUICK && waitingNow >= selected.waits) {
+        Telemetry.recordHttpError(429);
+        let busy = Http.json(429, utf8(OpenAi.errorBody("", 429, `${name} is busy: ${selected.waits} requests wait. Retry later.`)));
+        busy.headers.push({ name: "retry-after", value: `${QUEUE_RETRY}` });
+        return Option.some(busy.plan());
+    }
+    return undefined;
+}

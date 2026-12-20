@@ -1,0 +1,456 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/serve/metrics: Prometheus 0.0.4 metrics, multi-GPU VRAM snapshots, and live /monitor streaming.
+import {Option} from "vok/core";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import {hexEncode, parseI64} from "vok/text";
+import {sha256} from "vok/crypto";
+import * as Json from "vok/json";
+import * as Http from "vok/http";
+import {Gpu, DeviceMemory} from "@vok/hw/gpu";
+import {GpuBoards, GpuReading} from "@vok/hw/device";
+import * as LlmEngine from "../llm/engine.vok";
+import {Engine, headOf, looksUp} from "../llm/state.vok";
+import * as Telemetry from "../llm/telemetry.vok";
+import * as KvSpill from "../llm/kvspill.vok";
+import {Live, clipPreview} from "../chat.vok";
+import {ActiveChat, ModelRate, Monitor, SwapStatus, jsonFinite} from "./types.vok";
+import {sseHeadersOf} from "./http.vok";
+
+/** Count the pages a slot or a kept chat holds. */
+export function occupancy(e: Engine): { running: i64; usedPages: i64; } {
+    let running: i64 = 0; let usedPages: i64 = 0;
+    for (const t of e.queue.turns) { if (t.id >= 0) { running += 1; } }
+    for (const r of e.device.refs) { if (r > 0) { usedPages += 1; } }
+    return { running, usedPages };
+}
+
+/** Identifies the primary live runtime bottleneck of an engine from its counters. */
+export function bottleneckOf(e: Engine, running: i64, usedPages: i64, sleeping: bool): string {
+    if (sleeping) { return "sleeping"; }
+    const totalPages = usedPages + e.device.free.length;
+    if (totalPages > 0 && e.device.free.length * 10 < totalPages && e.queue.waiting.length > 0) { return "kv_cache_full"; }
+    if (e.device.stateCap < e.slots && running >= e.device.stateCap && e.queue.waiting.length > 0) { return "state_pool_cap"; }
+    if (e.flash.misses > 0 && e.flash.readNs > 50_000_000) { return "expert_ssd_io"; }
+    if (e.flash.cpuExpertCalls > 0) { return "hybrid_cpu_experts"; }
+    if (e.queue.waiting.length > 0) { return "queue_wait"; }
+    return "compute_ok";
+}
+
+export function expertTraffic(e: Engine): bytes {
+    const f = e.flash;
+    return utf8(`,\"expert_prefill_hits\":${f.promptHits},\"expert_prefill_misses\":${f.promptMisses},\"expert_prefill_bytes\":${f.promptBytes},\"expert_prefill_ms\":${f.promptNs / 1000000},\"expert_decode_hits\":${f.hits - f.promptHits},\"expert_decode_misses\":${f.misses - f.promptMisses},\"expert_decode_bytes\":${f.readBytes - f.promptBytes},\"expert_decode_ms\":${(f.readNs - f.promptNs) / 1000000},\"expert_predicted\":${f.predicted},\"expert_prediction_hits\":${f.useful}`);
+}
+
+export function draftModeOf(e: Engine): string {
+    if (e.draft.depth <= 0) { return "AR"; }
+    if (headOf(e).dspark !== undefined) { return "DSpark"; }
+    if (looksUp(e)) { return "Lookup"; }
+    if (e.draft.selfDraft) { return "Self-Spec"; }
+    if (e.model.drafter !== undefined) { return "DFlash 2"; }
+    if (e.model.mtp !== undefined) { return "MTP"; }
+    return "Draft";
+}
+
+export function nvmlIndexOf(ordinal: i64): i64 {
+    const raw = (sys.environment("CUDA_VISIBLE_DEVICES") ?? "").trim();
+    if (raw === "") { return ordinal; }
+    const parts = raw.split(",");
+    if (ordinal < 0 || ordinal >= parts.length) { return ordinal; }
+    return parseI64(parts[ordinal].trim()).valueOr(ordinal);
+}
+
+export function readHw(nvml: GpuBoards): Vec<GpuReading> {
+    let out: Vec<GpuReading> = [];
+    for (const i of range(0, nvml.count)) {
+        const got = nvml.state(i).maybe();
+        if (got !== undefined) { out.push(got!); }
+    }
+    return out;
+}
+
+/** GET /metrics in Prometheus 0.0.4 text format with escaped labels, `# HELP`/`# TYPE` headers, and latency histograms. */
+export function metricsOf(chats: Vec<ActiveChat>, requests: i64): string {
+    let out = "# HELP gizai_requests_total Total inference HTTP requests received.\n" +
+        `# TYPE gizai_requests_total counter\ngizai_requests_total ${requests}\n`;
+    const rows: Vec<{ name: string; kind: string; help: string; }> = [
+        { name: "requests_running", kind: "gauge", help: "Currently active chat requests in engine slots." },
+        { name: "requests_waiting", kind: "gauge", help: "Queued chat requests waiting for an engine slot." },
+        { name: "kv_pages_free", kind: "gauge", help: "Free KV cache pages in the device pool." },
+        { name: "kv_pages_used", kind: "gauge", help: "Used KV cache pages in the device pool." },
+        { name: "steps_total", kind: "counter", help: "Total engine forward steps executed." },
+        { name: "generated_tokens_total", kind: "counter", help: "Total output tokens generated." },
+        { name: "prompt_tokens_total", kind: "counter", help: "Total prompt tokens processed." },
+        { name: "draft_tokens_total", kind: "counter", help: "Total speculative draft tokens proposed." },
+        { name: "draft_tokens_kept_total", kind: "counter", help: "Draft tokens accepted before stops and output limits." },
+        { name: "draft_tokens_emitted_total", kind: "counter", help: "Accepted draft tokens returned by the engine after stops and output limits." },
+        { name: "gpu_bytes_held", kind: "gauge", help: "Device bytes allocated and held by this engine." },
+        { name: "gpu_bytes_card", kind: "gauge", help: "Total device bytes currently used on the GPU." },
+        { name: "kv_restores_total", kind: "counter", help: "Total KV prefix restores from disk files." },
+        { name: "kv_restore_ns_total", kind: "counter", help: "Cumulative nanoseconds spent restoring KV prefixes." },
+        { name: "kv_restore_room_ns_total", kind: "counter", help: "Cumulative nanoseconds spent reclaiming pool room during KV restore." },
+        { name: "kv_restore_open_ns_total", kind: "counter", help: "Cumulative nanoseconds spent opening KV prefix files." },
+        { name: "kv_taken_tokens_total", kind: "counter", help: "Total prompt tokens eligible for prefix caching." },
+        { name: "kv_shared_tokens_total", kind: "counter", help: "Total prompt tokens served from prefix cache." },
+        { name: "loras_loaded", kind: "gauge", help: "Number of currently loaded live LoRA adapters." },
+        { name: "step_rows", kind: "gauge", help: "Planned maximum rows per step." },
+        { name: "prefill_steps_total", kind: "counter", help: "Steps that processed prompt rows." },
+        { name: "prefill_full_steps_total", kind: "counter", help: "Steps filled entirely with prompt rows." },
+        { name: "kv_pool_marks_total", kind: "counter", help: "Recurrent snapshots saved in KV pages." },
+        { name: "kv_host_marks_total", kind: "counter", help: "Recurrent snapshots saved on the host." },
+        { name: "graph_hits_total", kind: "counter", help: "Reuses of previously recorded GPU graphs." }
+    ];
+    const values = chats.map((chat: ActiveChat): Vec<i64> => {
+        const e = chat.engine;
+        const usage = occupancy(e);
+        let held: i64 = 0; let card: i64 = 0;
+        if (e.model.gpu !== undefined) {
+            const g = e.model.gpu!; held = g.taken();
+            let memory: Option<DeviceMemory> = g.memory().maybe();
+            if (memory !== undefined) { const m = memory; card = m.total - m.free; }
+        }
+        return [
+            usage.running, e.queue.waiting.length, e.device.free.length, usage.usedPages,
+            e.queue.steps, e.queue.made, e.queue.read, e.draft.drafts, e.draft.kept, e.draft.emitted, held, card,
+            e.queue.restores, e.queue.restoreNs, e.queue.restoreRoomNs, e.queue.restoreOpenNs, e.queue.taken, e.queue.shared,
+            e.lora.names.length, e.rows, e.queue.promptSteps, e.queue.fullPrompts,
+            e.queue.poolMarks, e.queue.hostMarks, e.queue.graphHits
+        ];
+    });
+    const escapedNames = chats.map((chat: ActiveChat): string => Telemetry.escapeLabel(chat.name));
+    for (const i of range(0, rows.length)) {
+        const r = rows[i];
+        out += `# HELP gizai_${r.name} ${r.help}\n# TYPE gizai_${r.name} ${r.kind}\n`;
+        for (const at of range(0, chats.length)) { out += `gizai_${r.name}{model="${escapedNames[at]}"} ${values[at][i]}\n`; }
+    }
+    if (chats.length > 0) {
+        out += appendChatDetailMetrics(chats, escapedNames, values);
+    }
+    out += Telemetry.httpErrorLines();
+    return out;
+}
+
+function appendChatDetailMetrics(chats: Vec<ActiveChat>, escapedNames: Vec<string>, values: Vec<Vec<i64>>): string {
+    let out = "";
+    for (const metric of ["steps", "kept", "ns"]) {
+        const name = `gizai_copy_${metric}_total`;
+        out += `# HELP ${name} Single-sequence copy verification ${metric} by width and context class.\n# TYPE ${name} counter\n`;
+        for (const at of range(0, chats.length)) {
+            const stats = chats[at].engine.draft.copyStats;
+            const widths = LlmEngine.COPY_WIDTHS;
+            for (const i of range(0, stats.length)) {
+                const v = stats[i];
+                if (v.steps === 0) { continue; }
+                const count = metric === "steps" ? v.steps : metric === "kept" ? v.kept : v.ns;
+                out += `${name}{model="${escapedNames[at]}",drafts="${widths[i % widths.length]}",context_class="${i / widths.length}"} ${count}\n`;
+            }
+        }
+    }
+    out += "# HELP gizai_kv_cache_utilization_ratio Fraction of total KV pool pages currently in use.\n# TYPE gizai_kv_cache_utilization_ratio gauge\n";
+    for (const at of range(0, chats.length)) {
+        const totalPages = chats[at].engine.device.refs.length;
+        const util = totalPages > 0 ? f64(values[at][3]) / f64(totalPages) : 0.0;
+        out += `gizai_kv_cache_utilization_ratio{model="${escapedNames[at]}"} ${Telemetry.finiteValue(util)}\n`;
+    }
+    out += "# HELP gizai_prefix_cache_hit_ratio Ratio of prompt tokens served from prefix cache.\n# TYPE gizai_prefix_cache_hit_ratio gauge\n";
+    for (const at of range(0, chats.length)) {
+        const q = chats[at].engine.queue;
+        const ratio = q.taken > 0 ? f64(q.shared) / f64(q.taken) : 0.0;
+        out += `gizai_prefix_cache_hit_ratio{model="${escapedNames[at]}"} ${Telemetry.finiteValue(ratio)}\n`;
+    }
+    out += "# HELP gizai_kv_spill_pages Active KV pages currently spilled to host RAM.\n# TYPE gizai_kv_spill_pages gauge\n";
+    for (const at of range(0, chats.length)) {
+        out += `gizai_kv_spill_pages{model="${escapedNames[at]}"} ${KvSpill.spillStats(chats[at].engine.device.spill).pages}\n`;
+    }
+    out += "# HELP gizai_kv_spill_bytes Bytes currently occupied in the host-RAM KV spill tier.\n# TYPE gizai_kv_spill_bytes gauge\n";
+    for (const at of range(0, chats.length)) {
+        out += `gizai_kv_spill_bytes{model="${escapedNames[at]}"} ${KvSpill.spillStats(chats[at].engine.device.spill).bytes}\n`;
+    }
+    out += "# HELP gizai_kv_spills_total Total active KV pages spilled from GPU VRAM to host RAM.\n# TYPE gizai_kv_spills_total counter\n";
+    for (const at of range(0, chats.length)) {
+        out += `gizai_kv_spills_total{model="${escapedNames[at]}"} ${KvSpill.spillStats(chats[at].engine.device.spill).spillsTotal}\n`;
+    }
+    out += "# HELP gizai_kv_spill_restores_total Total spilled KV pages restored from host RAM to GPU VRAM.\n# TYPE gizai_kv_spill_restores_total counter\n";
+    for (const at of range(0, chats.length)) {
+        out += `gizai_kv_spill_restores_total{model="${escapedNames[at]}"} ${KvSpill.spillStats(chats[at].engine.device.spill).restoresTotal}\n`;
+    }
+    out += "# HELP gizai_ttft_seconds Time to first token latency in seconds.\n# TYPE gizai_ttft_seconds histogram\n";
+    for (const chat of chats) { Telemetry.appendHistogram(out, "ttft_seconds", chat.name, chat.latency.ttft); }
+    out += "# HELP gizai_tpot_seconds Mean time per output token (inter-token latency) in seconds.\n# TYPE gizai_tpot_seconds histogram\n";
+    for (const chat of chats) { Telemetry.appendHistogram(out, "tpot_seconds", chat.name, chat.latency.tpot); }
+    out += "# HELP gizai_queue_wait_seconds Request queue wait time before slot admission in seconds.\n# TYPE gizai_queue_wait_seconds histogram\n";
+    for (const chat of chats) { Telemetry.appendHistogram(out, "queue_wait_seconds", chat.name, chat.latency.queue); }
+    out += "# HELP gizai_request_duration_seconds End-to-end request duration in seconds.\n# TYPE gizai_request_duration_seconds histogram\n";
+    for (const chat of chats) { Telemetry.appendHistogram(out, "request_duration_seconds", chat.name, chat.latency.dur); }
+    let anyLora = false;
+    for (const chat of chats) { if (chat.latency.loraRequests.size > 0) { anyLora = true; break; } }
+    if (anyLora) {
+        out += "# HELP gizai_lora_requests_total Total requests routed to each LoRA adapter.\n# TYPE gizai_lora_requests_total counter\n";
+        for (const at of range(0, chats.length)) {
+            for (const [adapter, cnt] of chats[at].latency.loraRequests) {
+                out += `gizai_lora_requests_total{model="${escapedNames[at]}",adapter="${Telemetry.escapeLabel(adapter)}"} ${cnt}\n`;
+            }
+        }
+    }
+    return out;
+}
+
+/** Live multi-GPU VRAM, placement, and bottleneck telemetry JSON for GET/POST /v1/vram, /v1/sleep, and /v1/wake. */
+export function vramSnapshot(
+    chats: Vec<ActiveChat>, sleeping: bool, released: i64 = 0, note: string = "", fallbackGpus: Vec<Gpu> = [],
+    cpuReleased: i64 = 0
+): bytes {
+    let total: i64 = 0; let free: i64 = 0; let taken: i64 = 0; let used: i64 = 0;
+    let pooled: i64 = 0; let pageable: i64 = 0;
+    let gpus: Vec<Gpu> = [];
+    let seenKeys: Vec<string> = [];
+    const addGpu = (g: Option<Gpu>): void => {
+        if (g === undefined) { return; }
+        const dev = g!;
+        const key = `${dev.kind}:${dev.ordinal()}`;
+        if (seenKeys.includes(key)) { return; }
+        seenKeys.push(key);
+        gpus.push(dev);
+    };
+    for (const chat of chats) {
+        addGpu(chat.engine.model.gpu);
+        for (const st of chat.engine.stages) { addGpu(st.model.gpu); }
+        for (const pr of chat.engine.peers) { addGpu(pr.model.gpu); }
+    }
+    if (gpus.length === 0) {
+        for (const fg of fallbackGpus) { addGpu(fg); }
+    }
+    let gpuJson: bytes = b"[";
+    for (const i of range(0, gpus.length)) {
+        if (i > 0) { gpuJson.push(44u); }
+        const g = gpus[i];
+        const gTaken = g.taken(); const gUsed = g.used(); const gPooled = g.pooled(); const gPage = g.pageable();
+        const mem = g.memory().maybe();
+        const gTotal = mem !== undefined ? mem!.total : 0;
+        const gFree = mem !== undefined ? mem!.free : 0;
+        total += gTotal; free += gFree; taken += gTaken; used += gUsed; pooled += gPooled; pageable += gPage;
+        let peers: i64 = 0;
+        for (const j of range(0, gpus.length)) {
+            if (j !== i && g.canPeer(gpus[j])) { peers += 1; }
+        }
+        gpuJson += utf8(`{"ordinal":${g.ordinal()},"name":`);
+        Json.writeString(gpuJson, g.name);
+        gpuJson += b",\"kind\":"; Json.writeString(gpuJson, g.kind);
+        gpuJson += b",\"arch\":"; Json.writeString(gpuJson, g.arch);
+        gpuJson += utf8(
+            `,\"total_bytes\":${gTotal},\"free_bytes\":${gFree},\"taken_bytes\":${gTaken},\"used_bytes\":${gUsed},\"pooled_bytes\":${gPooled},\"pageable_bytes\":${gPage},\"p2p_peers\":${peers}}`
+        );
+    }
+    gpuJson.push(93u);
+    const rssBytes = sys.processUsage().residentBytes;
+    const hostTotalBytes = sys.memoryInfo().total;
+    const deviceMode = gpus.length > 0 ? "gpu" : "cpu";
+    let out = utf8(
+        `{"sleeping":${sleeping},"device_mode":"${deviceMode}","released_bytes":${released},"cpu_released_bytes":${cpuReleased},"resident_bytes":${Memory.residentBytes()},"process_rss_bytes":${rssBytes},"host_ram_used_bytes":${rssBytes},"host_ram_total_bytes":${hostTotalBytes},"total_bytes":${total},"free_bytes":${free},"taken_bytes":${taken},"used_bytes":${used},"pooled_bytes":${pooled},"pageable_bytes":${pageable},"gpus":`
+    );
+    out += gpuJson;
+    if (note !== "") { out += b",\"note\":"; Json.writeString(out, note); }
+    out += b",\"models\":[";
+    for (const i of range(0, chats.length)) {
+        if (i > 0) { out.push(44u); }
+        const e = chats[i].engine;
+        const { running, usedPages } = occupancy(e);
+        const bn = bottleneckOf(e, running, usedPages, sleeping);
+        const isCpu = e.model.gpu === undefined;
+        let cpuKvUsed: i64 = 0;
+        if (isCpu) {
+            for (const s of range(0, e.slots)) {
+                if (e.queue.turns[s].id >= 0) { cpuKvUsed += e.lengths[s]; }
+            }
+        }
+        const kvUsedPos = isCpu ? cpuKvUsed : usedPages * LlmEngine.PAGE;
+        const kvCapPos = isCpu ? e.slots * e.context : (usedPages + e.device.free.length) * LlmEngine.PAGE;
+        const lastDecodeTps = e.queue.decodeTime > 0
+            ? f64(e.queue.decoded) * 1.0e9 / f64(e.queue.decodeTime) : 0.0;
+        out += b"{\"id\":";
+        Json.writeString(out, chats[i].name);
+        out += utf8(
+            `,\"device_mode\":\"${isCpu ? "cpu" : "gpu"}\",\"stages\":${1 + e.stages.length + e.peers.length},\"fit_tier\":`
+        );
+        Json.writeString(out, isCpu ? "cpu" : e.fit.tier);
+        out += b",\"bottleneck\":";
+        Json.writeString(out, bn);
+        out += utf8(`,\"decode_tokens\":${e.queue.decoded},\"decode_ns\":${e.queue.decodeTime},\"draft_mode\":`);
+        Json.writeString(out, draftModeOf(e));
+        out += expertTraffic(e);
+        out += utf8(
+            `,\"cpu_expert_ratio\":${e.fit.cpuExpertRatio},\"cpu_expert_calls\":${e.flash.cpuExpertCalls},\"expert_cache_hits\":${e.flash.hits},\"expert_cache_misses\":${e.flash.misses},\"expert_read_ms\":${e.flash.readNs / 1_000_000},\"expert_read_bytes\":${e.flash.readBytes},\"kv_restores\":${e.queue.restores},\"kv_restore_ms\":${e.queue.restoreNs / 1_000_000},\"read_step_ms\":${i64(e.queue.readNs / 1.0e6)},\"gen_step_ms\":${i64(e.queue.madeNs / 1.0e6)},\"last_decode_tps\":${jsonFinite(lastDecodeTps)},\"slots_total\":${e.slots},\"state_cap\":${e.device.stateCap},\"slots_running\":${running},\"requests_waiting\":${e.queue.waiting.length},\"kv_pages_free\":${e.device.free.length},\"kv_pages_used\":${usedPages},\"kv_used_pos\":${kvUsedPos},\"kv_capacity_pos\":${kvCapPos},\"steps\":${e.queue.steps},\"generated_tokens\":${e.queue.made},\"prompt_tokens\":${e.queue.read},\"draft_tokens\":${e.draft.drafts},\"draft_kept\":${e.draft.kept},\"draft_emitted\":${e.draft.emitted}}`
+        );
+    }
+    out += b"]}";
+    return out;
+}
+
+function updateRate(r: mut ModelRate, e: Engine, now: i64, running: i64, waiting: i64, prefilling: i64): void {
+    const made = e.queue.made; const read = e.queue.read; const readTime = e.queue.readTime; const steps = e.queue.steps;
+    if (r.prevNs > 0 && now > r.prevNs) {
+        const dt = f64(now - r.prevNs) / 1.0e9;
+        const dMade = made - r.prevMade; const dSteps = steps - r.prevSteps;
+        if (dMade > 0) {
+            const instGen = f64(dMade) / dt;
+            r.liveGenTps = r.liveGenTps > 1.0 ? 0.6 * instGen + 0.4 * r.liveGenTps : instGen;
+            if (r.liveGenTps > r.peakGenTps) { r.peakGenTps = r.liveGenTps; }
+        } else {
+            r.liveGenTps *= 0.7;
+        }
+        if (dSteps > 0) { r.stepMs = dt * 1000.0 / f64(dSteps); }
+    }
+    if (readTime > r.fromReadTime && read > r.fromRead) {
+        r.livePromptTps = f64(read - r.fromRead) * 1.0e9 / f64(readTime - r.fromReadTime);
+    }
+    if (readTime - r.fromReadTime > 2_000_000_000) { r.fromRead = (r.fromRead + read) / 2; r.fromReadTime = (r.fromReadTime + readTime) / 2; }
+    if (waiting === 0) {
+        if (prefilling === 0 || running === 0) { r.livePromptTps = 0.0; r.fromRead = read; r.fromReadTime = readTime; }
+        if (running === 0) { r.liveGenTps = 0.0; r.stepMs = 0.0; }
+    }
+    r.prevNs = now; r.prevMade = made; r.prevSteps = steps;
+}
+
+function writeSlotsJson(out: mut bytes, chat: ActiveChat, now: i64): void {
+    const e = chat.engine;
+    const shown = Math.minI64(e.slots, 64);
+    out.push(91u);
+    for (const s of range(0, shown)) {
+        if (s > 0) { out.push(44u); }
+        const turn = e.queue.turns[s];
+        if (turn.id < 0) {
+            out += utf8(`{"slot":${s},"state":"idle"}`);
+            continue;
+        }
+        let found: Option<Live> = undefined;
+        for (const l of chat.live) { if (l.id === turn.id) { found = l; break; } }
+        if (found === undefined) {
+            out += utf8(`{"slot":${s},"state":"idle"}`);
+            continue;
+        }
+        const l = found!;
+        const state = l.tokens.length > 0 ? "decode" : "prefill";
+        const ttft = l.first > 0 ? (l.first - l.begun) / 1_000_000 : 0;
+        const tps = l.first > 0 && now > l.first && l.tokens.length > 1
+            ? f64(l.tokens.length - 1) * 1.0e9 / f64(now - l.first) : 0.0;
+        const cached = l.cached < 0 ? turn.cached : l.cached;
+        const read = (l.first > 0 ? l.job.chat.tokens.length : e.queue.held[s].length) - cached;
+        const elapsed = (l.first > 0 ? l.first : now) - l.begun;
+        const prefill = elapsed > 0 && read > 0 ? f64(read) * 1.0e9 / f64(elapsed) : 0.0;
+        out += utf8(`{"slot":${s},"state":"${state}","req":${l.job.n},"prompt":`);
+        Json.writeString(out, clipPreview(l.job.asked ?? "", 96));
+        out += b",\"tail\":";
+        const tailMax = chat.live.length <= 4 ? 4096 : 360;
+        const tailShown = l.tail.length > tailMax ? l.tail.slice(l.tail.length - tailMax, l.tail.length) : l.tail;
+        Json.writeString(out, tailShown);
+        out += utf8(
+            `,\"prompt_tokens\":${l.job.chat.tokens.length},\"cached_tokens\":${cached},\"gen_tokens\":${l.tokens.length},\"limit\":${l.job.limit},\"ttft_ms\":${ttft},\"tps\":${jsonFinite(tps)},\"prefill_tps\":${jsonFinite(prefill)}}`
+        );
+    }
+    out.push(93u);
+}
+
+/** Real-time telemetry JSON for GET /monitor/data and SSE /monitor/stream (model-agnostic). */
+export function monitorSnapshot(
+    chats: mut Vec<ActiveChat>, hw: Vec<GpuReading>, totalReqs: i64, sleeping: bool,
+    swap: SwapStatus, now: i64
+): Monitor {
+    let start: i64 = 0; let end: i64 = 0;
+    let gpus: Vec<Gpu> = []; let seenKeys: Vec<string> = [];
+    const addGpu = (g: Option<Gpu>): void => {
+        if (g === undefined) { return; }
+        const dev = g!; const key = `${dev.kind}:${dev.ordinal()}`;
+        if (seenKeys.includes(key)) { return; }
+        seenKeys.push(key); gpus.push(dev);
+    };
+    for (const chat of chats) {
+        addGpu(chat.engine.model.gpu);
+        for (const st of chat.engine.stages) { addGpu(st.model.gpu); }
+        for (const pr of chat.engine.peers) { addGpu(pr.model.gpu); }
+    }
+    let hostOs = "unknown"; let hostArch = "";
+    try {
+        const info = sys.osInfo();
+        hostOs = info.sysname === "Windows_NT" ? "Windows" : (info.sysname === "Darwin" ? "macOS" : info.sysname);
+        hostArch = info.machine;
+    } catch { /* osInfo unavailable: keep unknown fallback */ }
+    let out = utf8(`{"sleeping":${sleeping},"ts":${now / 1_000_000},"os":`);
+    Json.writeString(out, hostOs);
+    out += b",\"cpu_arch\":"; Json.writeString(out, hostArch);
+    let machine = ""; try { machine = hexEncode(sha256(utf8(sys.hostname()))).byteSlice(0, 16); } catch {}
+    out += b",\"machine\":"; Json.writeString(out, machine);
+    out += b",\"gpus\":[";
+    for (const i of range(0, gpus.length)) {
+        if (i > 0) { out.push(44u); }
+        const g = gpus[i]; const mem = g.memory().maybe();
+        const gTotal = mem !== undefined ? mem!.total : 0;
+        const gFree = mem !== undefined ? mem!.free : 0;
+        let pwr = 0.0; let pLim = 0.0; let temp: i64 = 0; let util: i64 = -1; let smMhz: i64 = 0;
+        const phys = nvmlIndexOf(g.ordinal());
+        if (phys >= 0 && phys < hw.length) {
+            const h = hw[phys];
+            pwr = h.power; pLim = h.powerLimit; temp = h.temperature; util = h.utilization; smMhz = h.smClock;
+        }
+        out += utf8(`{"ordinal":${g.ordinal()},"name":`); Json.writeString(out, g.name);
+        out += b",\"kind\":"; Json.writeString(out, g.kind);
+        out += b",\"arch\":"; Json.writeString(out, g.arch);
+        out += utf8(
+            `,\"total_bytes\":${gTotal},\"free_bytes\":${gFree},\"taken_bytes\":${g.taken()},\"power_w\":${jsonFinite(pwr)},\"power_limit_w\":${jsonFinite(pLim)},\"temp_c\":${temp},\"util_pct\":${util},\"sm_mhz\":${smMhz}}`
+        );
+    }
+    out += b"],\"models\":[";
+    for (const i of range(0, chats.length)) {
+        if (i > 0) { out.push(44u); }
+        const e = chats[i].engine;
+        const { running, usedPages } = occupancy(e);
+        const waiting = e.queue.waiting.length;
+        const prefilling = chats[i].live.filter(l => l.tokens.length === 0).length;
+        updateRate(chats[i].rate, e, now, running, waiting, prefilling);
+        const rate = chats[i].rate;
+        const bn = bottleneckOf(e, running, usedPages, sleeping);
+        const done = Math.maxI64(0, totalReqs - running - waiting);
+        out += b"{\"id\":"; Json.writeString(out, chats[i].name);
+        out += utf8(`,\"layers\":${e.model.arch.layers},\"context\":${e.context},\"draft_mode\":`);
+        Json.writeString(out, draftModeOf(e));
+        out += expertTraffic(e);
+        out += b",\"fit_tier\":"; Json.writeString(out, e.fit.tier);
+        out += b",\"bottleneck\":"; Json.writeString(out, bn);
+        out += utf8(
+            `,\"slots_total\":${e.slots},\"slots_running\":${running},\"requests_waiting\":${waiting},\"completed_requests\":${done},\"kv_pages_free\":${e.device.free.length},\"kv_pages_used\":${usedPages},\"kv_shared_tokens\":${e.queue.shared},\"kv_restores\":${e.queue.restores},\"kv_restore_ms\":${e.queue.restoreNs / 1_000_000},\"steps\":${e.queue.steps},\"generated_tokens\":${e.queue.made},\"prompt_tokens\":${e.queue.read},\"draft_tokens\":${e.draft.drafts},\"draft_kept\":${e.draft.kept},\"draft_emitted\":${e.draft.emitted},\"expert_hits\":${e.flash.hits},\"expert_misses\":${e.flash.misses},\"expert_swaps\":${e.flash.swaps},\"expert_read_bytes\":${e.flash.readBytes},\"expert_read_ms\":${e.flash.readNs / 1_000_000},\"live_gen_tps\":${jsonFinite(rate.liveGenTps)},\"peak_gen_tps\":${jsonFinite(rate.peakGenTps)},\"live_prompt_tps\":${jsonFinite(rate.livePromptTps)},\"step_ms\":${jsonFinite(rate.stepMs)},\"slots\":`
+        );
+        if (i === 0) { start = out.length; }
+        writeSlotsJson(out, chats[i], now);
+        if (i === 0) { end = out.length; }
+        out.push(125u);
+    }
+    out += utf8(`],"swap":{"busy":${swap.busy},"pct":${swap.pct},"model":`);
+    Json.writeString(out, swap.model);
+    out += b",\"stage\":"; Json.writeString(out, swap.stage);
+    out += b",\"detail\":"; Json.writeString(out, swap.detail);
+    out += b",\"error\":"; Json.writeString(out, swap.error);
+    out += b"}}";
+    return { data: out, start, end };
+}
+
+/** Server-Sent Events stream for the built-in real-time monitor UI (GET /monitor/stream). */
+export function monitorStream(monitorData: Ref<Monitor>, stopping: Task.Cell<i64>, corsOrigin: string): Http.ReplyPlan {
+    return Http.progressive((exchange: mut Http.Exchange): bool throws Http.HttpError => {
+        exchange.respond(Http.STATUS_OK, sseHeadersOf(corsOrigin), Http.UNKNOWN_LENGTH);
+        let last: bytes = b"";
+        let quiet: i64 = 0;
+        while (stopping.load() === 0) {
+            const snap = Memory.load(monitorData).data;
+            if (snap !== last || quiet >= 15) {
+                exchange.write(b"data: " + snap + b"\n\n");
+                last = snap;
+                quiet = 0;
+            } else {
+                quiet += 1;
+            }
+            Task.sleep(100);
+        }
+        return true;
+    });
+}
