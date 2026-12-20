@@ -14,7 +14,7 @@
 
 </div>
 
-Vok compiles TypeScript (`.ts`) and Vok (`.vok`) through LLVM to standalone native binaries with its own freestanding C library (`runtime/libc/`), cooperative `World` tasks, live web views (`.vhtml`), an open GPU kernel compiler (CUDA PTX, AMD ROCm, Apple Metal), local LLM/media inference (`ai/`), and a PostgreSQL-wire database (`db/`). Everything in this repository is **Apache-2.0** and bootstraps from source with no cloud account (`bin/vok bootstrap`).
+Vok compiles TypeScript (`.ts`) and Vok (`.vok`) through LLVM to standalone native binaries with its own freestanding C library (`runtime/libc/`), cooperative `World` tasks, and stateful live web reload (`.vhtml`). The same Apache-2.0 repository also includes modular packages for GPU kernels (`hw/`), local LLM/media inference (`ai/`), and a PostgreSQL-wire database (`db/`), all bootstrapping from source with no cloud account (`bin/vok bootstrap`).
 
 Values (`type`, `string`, `bytes`, `Vec<T>`) are copy-on-write with zero GC pauses and call-site `mut` aliasing rejection (`E_BORROW`), while opt-in `class` (`Ref<T>`) handles shared mutable graphs in a thread-isolated per-World GC:
 
@@ -85,7 +85,7 @@ vok serve qwen3.5-0.8b                      # local LLM over OpenAI / Anthropic 
 vok db serve --port 5432 --kv-port 6379     # VokDB PostgreSQL-16-wire + columnar SQL + Redis-KV server
 ```
 
-Using a coding agent? Point it at [`llms.txt`](llms.txt) (1-page cheat sheet for `.ts` + `node:*` APIs and Vok differences).
+Using a coding agent? Point it at [`llms.txt`](llms.txt) (2 KB cheat sheet) or [vok.sh/llms-compact.txt](https://vok.sh/llms-compact.txt) (4 KB compact API spec; full docs at [vok.sh/llms.txt](https://vok.sh/llms.txt)).
 For a complete open-source sample app, see [vok-sh/vokbench](https://github.com/vok-sh/vokbench) ([bench.vok.sh](https://bench.vok.sh)).
 
 ## Benchmarks
@@ -181,7 +181,7 @@ Ask questions in [Discussions](https://github.com/vok-sh/vok/discussions), repor
 in a public issue. See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a change, [GOVERNANCE.md](GOVERNANCE.md) for
 who decides and how releases are made, and the [changelog](https://vok.sh/changelog) for release notes.
 
-This repository is [Apache-2.0](LICENSE) — including `ai/`, `db/`, `fs/`, and `storage/`, with no license keys or GPU limits. Check [NOTICE](NOTICE) and [REUSE.toml](REUSE.toml) for third-party terms.
+This repository is [Apache-2.0](LICENSE) — including `ai/`, `db/`, `fs/`, and `storage/`, with no license keys or GPU limits. Three optional commercial add-on packages in the registry (`@vok/compute`, `@vok/desk`, `@vok/license`) carry `LicenseRef-Vok` and are hidden by default in `vok component list` (pass `--all` to view them). Check [NOTICE](NOTICE) and [REUSE.toml](REUSE.toml) for third-party terms.
 
 ## Migrating from Gizlang
 
