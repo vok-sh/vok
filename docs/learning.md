@@ -12,14 +12,14 @@ complete the labs. Each step links to the page that owns its subject.
 | --- | --- | --- |
 | New to Vok | [Quickstart](quickstart.md) → [Examples](#examples) → [Language guide](guides/language.md) | A typed native program |
 | A TypeScript developer | [Quickstart](quickstart.md) → [TypeScript differences](reference/typescript.md) → [Language guide](guides/language.md) | Familiar syntax with native builds |
-| Building an application | [Quickstart](quickstart.md) → [Models](guides/model.md) → [Data access](guides/data-access.md) → [VokApp](guides/app.md) → [Todo lab](labs/todo-app.md) | A tested web application |
+| Building an application | [Quickstart](quickstart.md) → [Models](guides/model.md) → [Data access](guides/data-access.md) → [VokApp](guides/app.md) → [Desktop & TUI](guides/desktop-and-tui.md) → [Todo lab](labs/todo-app.md) | A web, terminal, or desktop application |
 | Using GPUs and devices | [Quickstart](quickstart.md) → [Hardware](guides/hardware.md) → [Performance](guides/performance.md) | A program on the GPU, measured |
 | Contributing to the runtime | [Language reference](reference/language.md) → [Compiler internals](internals/compiler.md) → [Runtime internals](internals/runtime.md) → [Performance](guides/performance.md) | A source-level change with proof |
 
 ## Volumes
 
-- Volume 1, language and tooling: [language reference](reference/language.md), [language guide](guides/language.md), [command-line guide](guides/command-line.md), [editors](guides/editors.md), [debugging](guides/debugging.md), [compiler internals](internals/compiler.md), [tools internals](internals/tools.md).
-- Volume 2, application engineering: [models](guides/model.md), [data access](guides/data-access.md), [VokApp](guides/app.md), [real-time Todo lab](labs/todo-app.md).
+- Volume 1, language and tooling: [language reference](reference/language.md), [language guide](guides/language.md), [command-line guide](guides/command-line.md), [formats and protocols](guides/formats-and-protocols.md), [editors](guides/editors.md), [debugging](guides/debugging.md), [compiler internals](internals/compiler.md), [tools internals](internals/tools.md).
+- Volume 2, application engineering: [models](guides/model.md), [data access](guides/data-access.md), [VokApp](guides/app.md), [desktop and terminal UIs](guides/desktop-and-tui.md), [real-time Todo lab](labs/todo-app.md).
 - Volume 3, hardware: [hardware](guides/hardware.md), [freestanding CPUs](guides/hardware.md#freestanding-cpus).
 - Volume 4, systems and platform: [runtime](internals/runtime.md), [system](internals/system.md), [memory](internals/memory.md), [VM](internals/vm.md), [localization](internals/localization.md).
 - Volume 5, operations and benchmark proof: [performance guide](guides/performance.md), [benchmarks](operations/benchmarks.md), [release history](https://vok.sh/changelog).

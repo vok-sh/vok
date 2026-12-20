@@ -488,7 +488,7 @@ Hello from wasm.
 
 ## Live updates
 
-`vok live FILE` runs `main`. When a `.vok` file or `package.json` in the folder of FILE
+`vok live --port PORT FILE` sets `PORT` on the live process. `vok live FILE` runs `main`. When a `.vok` file or `package.json` in the folder of FILE
 changes, the command builds a new generation. It publishes that code when the code checks. With
 `--tests`, it also runs the tests first, also the `X.test.vok` files, and publishes the code only
 when they pass. The generation itself holds those tests: the command links no separate test
@@ -626,7 +626,7 @@ vok> vok> vok> 50
 vok>
 ```
 
-In a terminal, type the same lines after the `vok>` prompt.
+In a terminal, type the same lines after the `vok>` prompt. `vok repl` is provided by the `@vok/ide` component (`vok component add ide` installs it ahead of time in non-interactive or CI environments).
 
 | Command | Effect |
 | --- | --- |
@@ -635,6 +635,21 @@ In a terminal, type the same lines after the `vok>` prompt.
 | `:quit` | Stops the REPL. |
 
 An entry continues on the next line while a bracket or a string is open.
+
+## Generate JSON codecs
+
+`vok codec FILE TYPE...` reads compiler outline metadata for the named record types in `FILE` and prints standalone, zero-reflection JSON functions to paste into your module:
+
+```sh
+vok codec user.vok User
+```
+
+For each record `T` (and nested records it references), `vok codec` generates:
+
+- `encodeT(value: T): string` and `writeT(out: mut Json.Writer, value: T): void`
+- `decodeT(text: string): T throws JsonError` and `readT(reader: mut Json.Reader): T throws JsonError`
+
+Integers preserve exact range checks, `Option` fields accept absent or `null` values, unknown keys are skipped cleanly, and any later field change in `T` fails compilation loudly until regenerated.
 
 ## Environment variables
 

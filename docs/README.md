@@ -28,6 +28,8 @@ Each lab is a complete walkthrough that you can run.
 | --- | --- |
 | Write and develop native programs | [Language](guides/language.md), [command line](guides/command-line.md), [editors](guides/editors.md), [debugging](guides/debugging.md), [packages](guides/packages.md) |
 | Build a web application | [VokApp](guides/app.md), [routing](guides/app-routing.md), [forms](guides/app-forms.md), [live views](guides/app-live.md), [access](guides/app-access.md), [deploy](guides/app-deploy.md), [design screens](guides/design.md), [accounts and sign-in](guides/auth.md) |
+| Build desktop windows and terminal UIs | [Desktop and TUI](guides/desktop-and-tui.md) |
+| Use built-in formats, 3D & protocols | [Formats and protocols](guides/formats-and-protocols.md) |
 | Model and access application data | [Models and policies](guides/model.md), [data access and external databases](guides/data-access.md) |
 | Run and operate the VokDB server | [VokDB server guide](guides/vokdb-server.md) |
 | Use GPUs, sensors and other devices | [Hardware and devices](guides/hardware.md) |
