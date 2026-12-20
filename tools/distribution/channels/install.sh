@@ -291,6 +291,8 @@ main() {
 	fi
 	# The installer's own report is for a direct run; here the one summary line below says it.
 	report=$("$installer" --root "$root") || { printf '%s\n' "$report" >&2; fail "the installer failed; the previous version, if any, stays active"; }
+	# When the Vok installer moved ~/.giz to ~/.vok (former.vok), follow the new root for PATH and summary.
+	if [ "$root" = "$HOME/.giz" ] && [ -e "$HOME/$home/bin/$command" ]; then root="$HOME/$home"; fi
 	# A release from before the Vok rename names its command giz.
 	if [ ! -e "$root/bin/$command" ] && [ -e "$root/bin/giz" ]; then command=giz; fi
 
