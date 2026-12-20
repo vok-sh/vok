@@ -425,17 +425,20 @@ A route folder establishes file-system routing:
 | --- | --- | --- |
 | `index.vhtml` | `/` | The root page of the directory |
 | `[slug].vhtml` | `/{slug}` | Dynamic route parameter; read via `params.get("slug")` |
-| `[...path].vhtml` | `/{path...}` | Catch-all route; `docs/[...path].vhtml` matches `/docs/a/b/c` |
-| `(group)/` | (none) | Route group; scopes `_layout.vhtml` without affecting URL path |
+| `[...path].vhtml` | `/{path...}` | Catch-all route; `docs/[...path].vhtml` matches `/docs/a/b/c` and `/docs` (`""`) |
+| `(group)/` | (none) | Route group; scopes `_layout.vhtml` and `_error.vhtml` without affecting URL path |
 | `_layout.vhtml` | (none) | Layout wrapping child pages; child renders at `<slot/>` |
+| `_error.vhtml` | (none) | Custom 500 error page scoped to its folder prefix (nearest folder wins; reads `error`) |
 | `_middleware.vok` | (none) | Route middleware; exports `before(props): Option<Http.Response>` |
-| `api/[id].vok` | `/api/{id}` | Endpoint handling any method: `export function handle(props)` |
-| `404.vhtml` | (none) | Custom not-found error page (status 404) |
+| `api/[id].vok` | `/api/{id}` | Endpoint exporting `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, or `handle(props)` (405 with `Allow` otherwise) |
+| `404.vhtml` / `404.vok` / `404.ts` | (none) | Custom not-found handler scoped to its folder prefix (nearest folder wins, root fallback) |
 | `about.md` | `/about` | Markdown document rendered within layouts |
 | `raw.html` | `/raw` | Static HTML served as written |
 | `Card.vhtml` | (none) | Component; imported automatically by capitalized name |
 
-A folder's `_middleware.vok` exports `before(props): Option<Http.Response>`, which runs before each route below the folder (outer folders first) and answers in its place when it gives a response (a redirect or 403 status). A page is the body of the page shell (`listen` gives the design tokens, the kernel, ETags and HTTPS); the title is its `<title>`, else its first `<h1>`, and the scoped styles of the page and its layouts come first. A page that starts with `<!doctype` is sent as it is. Two files with one address, or a folder without a page, stop the build with a message that names the files. A name that starts with `.` or `_` (except `_layout.vhtml`), a capital letter first, and other file types are not pages.
+Files in `public/` beside `pages/` are served at their root path with MIME types, `ETag`, `Cache-Control` (long `immutable` for content-hashed filenames, short otherwise), and strict path/symlink confinement (no `..`, no symlink escape). A `.vhtml` route `<script>` or `.vok`/`.ts` endpoint may declare `export const cache = { seconds: 60, tags: ["catalog"] };` to cache shareable anonymous `GET`/`HEAD` 200 responses (pre-compressed, auto-invalidated on table writes, or cleared via `Pages.invalidate(context, tag)` / `app.invalidate(tag)`). `pages/.routes` exports typed `href` helpers (`export const href = { ... }`) with typed parameter records for dynamic routes so misspelled routes or missing params are compile errors.
+
+A folder's `_middleware.vok` exports `before(props): Option<Http.Response>`, which runs before each route below the folder (outer folders first) and answers in its place when it gives a response (a redirect or 403 status). A page is the body of the page shell (`listen` gives the design tokens, the kernel, ETags and HTTPS); the title is its `<title>`, else its first `<h1>`, and the scoped styles of the page and its layouts come first. A page that starts with `<!doctype` is sent as it is. Two files with one address, or a folder without a page, stop the build with a message that names the files. A name that starts with `.` or `_` (except `_layout.vhtml`, `_error.vhtml`, `_middleware.vok`, `_middleware.ts`), a capital letter first (for all extensions, including `.md` and `.html`), and other file types are not pages. Every route segment uses lowercase letters, digits, hyphens, underscores, `[param]` / `[...slug]`, or `(group)`.
 
 ## 8. Compiled by the CLI
 
@@ -490,7 +493,7 @@ script is TypeScript, and these forms differ from Vok's:
 | `let n = 0;` | `let n: number = 0;` (the type of a state is that of its value) |
 | `const todos = table<Todo>("id desc");` | `const todos = table(Todo, "id desc");`: `Todo` is the schema value of `model.ts` |
 | a `@Model.Table` type | `schema<T>(name, fields)` of `key()`, `text({ min, max, label, trim, search, multiline })`, `flag(label)`, `number({ min, max })` |
-| `api/[id].vok`, `export function handle(props)` | `api/[id].ts`, `export async function GET(props)` (or `POST`, …, or `handle`): a `Promise<Response>` |
+| `api/[id].vok`, `export function GET(props)` / `POST` / … or `handle(props)` | `api/[id].ts`, `export async function GET(props)` (or `POST`, …, or `handle`): a `Promise<Response>` |
 | `_middleware.vok`, `before(props): Option<Http.Response>` | `_middleware.ts`, `async before(props): Promise<Response \| undefined>` |
 | `prop size: string = "m";` | the same; a prop needs a type or a literal default (`prop size = "m";`), and the file exports the props as `$Props` |
 

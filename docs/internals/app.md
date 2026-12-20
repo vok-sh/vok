@@ -295,8 +295,8 @@ Application code declares routes. It does not test request paths in order.
 ### Typed parameters
 
 - A route's parameters are the `Params` of its match: names from the pattern, decoded string values.
-- A typed link is a small function of the app around the declaration (`Server.link(path, params)`). The compiler has no generic record construction, so parameter records are not
-  generated from a pattern. Do not claim compile-time parameter checks.
+- With low-level `Server.path<P>`, `path` verifies at runtime that `{name}` and `*name` in the pattern match `P`'s fields (stopping if they differ), while `Server.link<P>` and `Server.typed<C, P>` check parameter values against `P` at compile time.
+- With directory routing (`pages/`), `pages/.routes` generates typed `href` helpers (`export const href = { ... }`) with typed parameter records for dynamic routes, so misspelled route names or missing parameters are compile errors.
 
 ### One source for each route
 
