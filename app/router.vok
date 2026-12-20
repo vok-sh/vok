@@ -18,15 +18,42 @@ export function route<C>(
     return Http.Route(method, pattern, Handle<C>(run));
 }
 
+type Flight = { id: i64; gate: Task.Channel<bool>; waiters: i64; };
+type CompletedFlight = { res: Option<Http.Response>; canKeep: bool; left: i64; };
+type FlightState = {
+    nextId: i64;
+    active: Map<string, Flight>;
+    completed: Map<i64, CompletedFlight>;
+};
+
 /** An app's render cache: the answers of its routes, each good for its seconds while
  * the data version stays and none of its tags is cleared (`invalidate`). */
-export type RenderCache<C> = { store: Cache.Store<Http.Response>; version: (context: C) => i64; compress: bool; };
+export type RenderCache<C> = {
+    store: Cache.Store<Http.Response>;
+    version: (context: C) => i64;
+    compress: bool;
+    flights: Task.Channel<FlightState>;
+};
 
 /** Creates a render cache backed by an in-memory store with BUDGET bytes, data VERSION selector, and compression setting. */
 export function renderCache<C>(
     version: (context: C) => i64, budget: i64 = Cache.BUDGET, compress: bool = true
 ): RenderCache<C> {
-    return RenderCache<C>(Cache.store<Http.Response>(budget), version, compress);
+    const flights = Task.crossing<FlightState>(1);
+    Task.send(flights, {
+        nextId: 1,
+        active: new Map<string, Flight>(),
+        completed: new Map<i64, CompletedFlight>()
+    });
+    return RenderCache<C>(Cache.store<Http.Response>(budget), version, compress, flights);
+}
+
+function replyFor(request: Http.Request, fresh: Http.Response, canKeep: bool): Http.Response {
+    const freshTag = Http.header(fresh.headers, "etag") ?? "";
+    if (canKeep && freshTag !== "" && Http.notModified(request, freshTag)) {
+        return { status: Http.STATUS_NOT_MODIFIED, headers: fresh.headers, body: b"" };
+    }
+    return request.method === "HEAD" ? { status: fresh.status, headers: fresh.headers, body: b"" } : fresh;
 }
 
 /** ROUTE answering a GET (or HEAD) from the cache for SECONDS after it rendered.
@@ -41,10 +68,16 @@ export function RenderCache.route<C>(
         context: C, request: Http.Request, params: Http.Params
     ): Http.Response => {
         if (request.method !== "GET" && request.method !== "HEAD") { return run(context, request, params); }
+        if (
+            Http.header(request.headers, "cookie") !== undefined
+                || Http.header(request.headers, "authorization") !== undefined
+        ) {
+            return replyFor(request, run(context, request, params), false);
+        }
         const version = self.version(context);
-        if (version < 0) { return run(context, request, params); }
+        if (version < 0) { return replyFor(request, run(context, request, params), false); }
         let varies: Vec<string> = [];
-        for (const name of ["cookie", "authorization", "accept-language", "accept-encoding"]) {
+        for (const name of ["accept-language", "accept-encoding"]) {
             varies.push(Http.header(request.headers, name) ?? "");
         }
         let headers: Vec<Http.Header> = [];
@@ -57,32 +90,91 @@ export function RenderCache.route<C>(
         const generation = self.store.generation();
         const hit = self.store.get(key, version, now);
         if (hit !== undefined) {
-            const kept = hit!;
-            const tag = Http.header(kept.headers, "etag") ?? "";
-            if (tag !== "" && Http.notModified(request, tag)) {
-                return Http.Response(Http.STATUS_NOT_MODIFIED, kept.headers, b"");
+            return replyFor(request, hit!, true);
+        }
+        // Single-flight cache miss deduplication per cache key, version, and invalidation generation.
+        const flightKey = `${key}\n${version}\n${generation}`;
+        let leaderId: i64 = 0;
+        let leaderGate: Option<Task.Channel<bool>> = undefined;
+        let followId: i64 = 0;
+        let followGate: Option<Task.Channel<bool>> = undefined;
+        let state = Task.receive(self.flights)!;
+        try {
+            const active = state.active.get(flightKey);
+            if (active !== undefined) {
+                const f = active!;
+                followId = f.id;
+                followGate = Option.some(f.gate);
+                state.active.set(flightKey, { id: f.id, gate: f.gate, waiters: f.waiters + 1 });
+            } else {
+                const gate = Task.crossing<bool>(1);
+                leaderId = state.nextId;
+                state.nextId += 1;
+                leaderGate = Option.some(gate);
+                state.active.set(flightKey, { id: leaderId, gate, waiters: 0 });
             }
-            return request.method === "HEAD" ? Http.Response(kept.status, kept.headers, b"") : kept;
+        } finally { Task.send(self.flights, state); }
+        if (followId > 0) {
+            void Task.receive(followGate!);
+            let doneRes: Option<Http.Response> = undefined;
+            let doneCanKeep = false;
+            let after = Task.receive(self.flights)!;
+            try {
+                const done = after.completed.get(followId);
+                if (done !== undefined) {
+                    const d = done!;
+                    doneRes = d.res;
+                    doneCanKeep = d.canKeep;
+                    if (d.left <= 1) {
+                        after.completed.delete(followId);
+                    } else {
+                        after.completed.set(followId, { res: d.res, canKeep: d.canKeep, left: d.left - 1 });
+                    }
+                }
+            } finally { Task.send(self.flights, after); }
+            if (doneRes !== undefined) {
+                return replyFor(request, doneRes!, doneCanKeep);
+            }
+            return run(context, request, params);
         }
-        // Cache the GET representation, never a conditional or bodyless HEAD answer.
-        let fresh = run(context, { ...request, method: "GET", headers, body: b"" }, params);
-        const canKeep = keepable(fresh);
-        if (canKeep && compress) {
-            fresh = Http.compressed(request, fresh);
+        let finished: Option<Http.Response> = undefined;
+        let canKeep = false;
+        try {
+            const rehit = self.store.get(key, version, now);
+            if (rehit !== undefined) {
+                finished = Option.some(rehit!);
+                canKeep = true;
+            } else {
+                // Cache the GET representation, never a conditional or bodyless HEAD answer.
+                let fresh = run(context, { ...request, method: "GET", headers, body: b"" }, params);
+                canKeep = keepable(fresh);
+                if (canKeep && compress) {
+                    fresh = Http.compressed(request, fresh);
+                }
+                if (canKeep && fresh.status === Http.STATUS_OK) {
+                    // The version before the render: a write during it makes the answer old at once rather than kept as new.
+                    self.store.put(
+                        Cache.Entry<Http.Response>(
+                            key, tags, now + seconds * 1000, version, fresh.body.length + 256, fresh
+                        ),
+                        now,
+                        generation
+                    );
+                }
+                finished = Option.some(fresh);
+            }
+        } finally {
+            let after = Task.receive(self.flights)!;
+            try {
+                const cur = after.active.get(flightKey);
+                after.active.delete(flightKey);
+                if (cur !== undefined && cur!.waiters > 0) {
+                    after.completed.set(leaderId, { res: finished, canKeep, left: cur!.waiters });
+                }
+            } finally { Task.send(self.flights, after); }
+            void Task.close(leaderGate!);
         }
-        if (canKeep && fresh.status === Http.STATUS_OK) {
-            // The version before the render: a write during it makes the answer old at once rather than kept as new.
-            self.store.put(
-                Cache.Entry<Http.Response>(key, tags, now + seconds * 1000, version, fresh.body.length + 256, fresh),
-                now,
-                generation
-            );
-        }
-        const freshTag = Http.header(fresh.headers, "etag") ?? "";
-        if (canKeep && freshTag !== "" && Http.notModified(request, freshTag)) {
-            return Http.Response(Http.STATUS_NOT_MODIFIED, fresh.headers, b"");
-        }
-        return request.method === "HEAD" ? Http.Response(fresh.status, fresh.headers, b"") : fresh;
+        return replyFor(request, finished!, canKeep);
     }));
 }
 
@@ -98,7 +190,7 @@ function keepable(r: Http.Response): bool {
         if (key === "vary") {
             for (const v of h.value.toLowerCase().split(",")) {
                 const name = v.trim();
-                if (name !== "" && !["cookie", "authorization", "accept-language", "accept-encoding", "host"].includes(name)) {
+                if (name !== "" && !["accept-language", "accept-encoding", "host"].includes(name)) {
                     return false;
                 }
             }
@@ -157,7 +249,11 @@ export function securityHeaders(config: SecurityHeaders): Vec<Http.Header> {
 
 /** Attaches default security headers from `config` to `response` without overwriting explicit headers. */
 export function applySecurity(response: Http.Response, config: SecurityHeaders): Http.Response {
-    return Http.Response(response.status, Http.withDefaults(response.headers, securityHeaders(config)), response.body);
+    return {
+        status: response.status,
+        headers: Http.withDefaults(response.headers, securityHeaders(config)),
+        body: response.body
+    };
 }
 
 // ---- fluent route builder and server pipeline ------------------------------
@@ -384,7 +480,7 @@ function matchingCorsRules(rules: Vec<CorsRule>, path: string): Vec<CorsRule> {
         if (corsMatches(r.prefix, path)) { matched.push(r); }
     }
     if (matched.length > 1) {
-        return matched.toSorted((a: CorsRule, b: CorsRule): bool => a.prefix.byteLength > b.prefix.byteLength);
+        return matched.toSorted((a, b): bool => a.prefix.byteLength > b.prefix.byteLength);
     }
     return matched;
 }
