@@ -5,7 +5,7 @@
   <img src="docs/images/vok-logo-light.svg" alt="Vok" width="270">
 </picture>
 
-**Build native command-line tools and live web apps with TypeScript syntax.**
+**TypeScript syntax compiled through LLVM to ~1.2 MB static native binaries (no glibc), `E_BORROW` without lifetime annotations, and 34 ms stateful live reload.**
 
 [Why Vok](docs/why-vok.md) · [In Production](docs/production.md) · [Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [Examples](examples/README.md) · [Learn](docs/learning.md) · [llms.txt](llms.txt) · [Discussions](https://github.com/vok-sh/vok/discussions)
 
@@ -14,30 +14,25 @@
 
 </div>
 
-> **Gizlang is now Vok.** The `giz` command is `vok`, `.giz` files are `.vok`, `@giz/*` packages are `@vok/*`, and
-> gizstack.com is [vok.sh](https://vok.sh). An install from before keeps working: when the first Vok release is out,
-> `giz upgrade` moves `~/.giz` to `~/.vok` with its apps, models and settings. [What changed](https://vok.sh/renamed)
+Vok compiles TypeScript (`.ts`) and Vok (`.vok`) through LLVM to standalone native binaries with its own freestanding C library (`runtime/libc/`), cooperative `World` tasks, live web views (`.vhtml`), an open GPU kernel compiler (CUDA PTX, AMD ROCm, Apple Metal), local LLM/media inference (`ai/`), and an embedded/server database (`db/`). Everything in this repository is **Apache-2.0** and bootstraps from source with no cloud account (`bin/vok bootstrap`).
 
-Vok compiles TypeScript (`.ts`) and Vok (`.vok`) programs through LLVM to standalone native binaries (~1.2 MB, sub-millisecond startup). The name comes from *invoke*: one command, `vok`, invokes every step, from check and test to build, deploy and serve.
-Start with an unmodified `.ts` file using standard `node:*` and Web APIs, then grow into `.vok` systems code, live web apps, and GPU kernels with the same CLI.
+Start with an unmodified `.ts` file using standard `node:*` and Web APIs, or use `.vok` for explicit `mut` aliasing checks, typed errors (`T throws E`), live web apps, and GPU kernels:
 
-- **One language from the web page to the GPU.** Pages, storage, services and kernels share one type checker and one
-  profiler, so neither you nor a coding agent has to cross a Python, C++ or JavaScript boundary to change them.
-- **Compiler checks for generated code.** The compiler rejects aliasing bugs and effect violations
-  without lifetime annotations.
-- **Fast where it is measured.** Every benchmark we publish has its recorded result, date and machine in this
-  repository, including the rows where another tool wins ([Benchmarks](https://vok.sh/docs/operations/benchmarks)).
+```typescript vok error=E_BORROW
+function appendFrom(dst: mut Vec<i64>, src: Vec<i64>): i64 {
+    dst.push(src.length);
+    return dst.length;
+}
 
-Giz Inc. runs [giz.ai](https://giz.ai) on it every day: its GPU inference fleet, its analytics warehouse and its game
-servers ([Vok in Production](docs/production.md)).
-
-> [!IMPORTANT]
-> **Developer Preview (`0.y.z`).** The language, ABI and libraries still change before `1.0`.
-> Read [Vok in Production](docs/production.md#maturity-and-risk) before you depend on it.
+function main(): void {
+    let items: Vec<i64> = [1, 2, 3];
+    console.log(string(appendFrom(items, items))); // E_BORROW: `items` aliased as mut and read
+}
+```
 
 ## Quick start
 
-Install the `vok` CLI (Linux x86-64, macOS on Apple silicon and Intel, Windows x64; no Python, no account):
+Install the `vok` CLI (Linux x86-64 and ARM64, macOS Apple silicon and Intel, Windows x64; no Python, no account):
 
 ```sh
 # Linux / macOS
@@ -46,7 +41,9 @@ curl -fsSL https://vok.sh/install | sh
 irm https://vok.sh/install.ps1 | iex
 ```
 
-Start a live native `.vok` web app (`main.vok`, `pages/`, and `vok.json`; recommended). The first run fetches the compiler and native tools (on Linux x64, ~100 MiB download, ~320 MiB on disk; check with `vok component list`):
+Prefer not to pipe to `sh`? Download a signed binary directly with Ed25519 verification ([Quickstart](docs/quickstart.md)) or [build from source](#build-from-source) (`bin/vok bootstrap`).
+
+Start a live native `.vok` web app (`main.vok`, `pages/`, and `vok.json`). The first run fetches the compiler and native tools (on Linux x64, ~100 MiB download, ~320 MiB on disk; check with `vok component list`):
 
 ```sh
 vok init my-app --template todo && cd my-app
@@ -61,21 +58,40 @@ vok init my-ts-app --template todo-ts && cd my-ts-app
 vok live app.ts
 ```
 
-Using a coding agent? Point it at [`llms.txt`](llms.txt) (1-page cheat sheet for `.ts` + `node:*` APIs and Vok differences).
-
-Open `http://127.0.0.1:8080` in two tabs and edit a todo: the other tab updates at once ([Todo lab](docs/labs/todo-app.md)).
-For more code, browse [examples/](examples/README.md) or explore a complete open-source sample application in
-[vok-sh/vokbench](https://github.com/vok-sh/vokbench) (the native benchmark CLI and live web leaderboard behind
-[bench.vok.sh](https://bench.vok.sh), written end-to-end in Vok).
-
-Or run a language model on your own machine, behind an OpenAI- and Anthropic-compatible API and a web console:
+Or run a language model locally behind an OpenAI- and Anthropic-compatible API and web console:
 
 ```sh
 vok serve qwen3.5-0.8b
 ```
 
-`vok` loads larger parts, such as the compiler's native inputs or the model server, the first time a command needs
-them. See [installation and platforms](docs/quickstart.md) and [Packages and components](docs/guides/packages.md).
+Using a coding agent? Point it at [`llms.txt`](llms.txt) (1-page cheat sheet for `.ts` + `node:*` APIs and Vok differences).
+
+Open `http://127.0.0.1:8080` in two tabs and edit a todo: the other tab updates at once ([Todo lab](docs/labs/todo-app.md)).
+For a complete open-source sample application, see [vok-sh/vokbench](https://github.com/vok-sh/vokbench) (the native CLI and live web leaderboard behind [bench.vok.sh](https://bench.vok.sh)).
+
+## Benchmarks
+
+Every row below matches its recorded result in [`bench/results/`](bench/results/), including rows where another tool wins. Reproduce locally with `bin/vok bench` ([Benchmarks](docs/operations/benchmarks.md)).
+
+| Area | Measured on the same machine | Source |
+| --- | --- | --- |
+| Native compute (LangArena, 50 programs) | **Vok 90.7**, Rust 90.6, C 90.2 (higher is better) | [`compiler/langarena.json`](bench/results/compiler/langarena.json) |
+| Live native reload (p50 edit to response) | **34 ms** at 800 lines, 141 ms at 12,500 lines, 737 ms at 100,000 lines; **1.86 s** production deploy | [`compiler/live.json`](bench/results/compiler/live.json) |
+| Server-rendered thread page (1 CPU) | **5,501 req/s** vs Next.js 16's 217 req/s (**25×**); 13.8 KB vs 99.7 KB HTML | [`app/app.json`](bench/results/app/app.json) |
+| HTTP server vs nginx | **94–99%** of nginx on plaintext, `304`, reverse proxy; ahead on TLS 1.3; **behind** on static files (45–81%) and gzip (31%) | [`app/http.json`](bench/results/app/http.json) |
+| Cooperative tasks vs Go 1.22 | 1M switches: **30 ms** vs Go's 72 ms; memory at 100K tasks: 4.6 KB vs Go's **2.5 KB** | [`runtime/tasks.json`](bench/results/runtime/tasks.json) |
+
+## Maturity (Developer Preview `0.y.z`)
+
+Giz Inc. runs [giz.ai](https://giz.ai) on Vok every day (17-GPU inference fleet, 85M+-row VokDB warehouse, game servers, [vok.sh](https://vok.sh)). Syntax, ABI, and library names still change before `1.0` ([Vok in Production](docs/production.md#maturity-and-risk)).
+
+| Subsystem | Status | Notes |
+| --- | --- | --- |
+| Compiler, LLVM codegen, runtime, SDK (`compiler/`, `runtime/`, `sdk/`) | **In daily production use** | Two-stage self-hosted LLVM bootstrap; pin exact `0.y.z` versions in CI |
+| GPU kernels, local LLM & media inference (`hw/`, `ai/`) | **In daily production use** | NVIDIA Ampere/Ada/Blackwell in production; AMD ROCm and Apple Metal supported |
+| VokDB, VokFS, storage (`db/`, `fs/`, `storage/`, `model/`) | **In daily production use** | PostgreSQL 16 wire protocol + columnar analytics (`85M+` rows on giz.ai) |
+| Live web apps & WebGPU surfaces (`app/`) | **In daily production use** | Powers `vok.sh`, `bench.vok.sh`, and `giz.ai/ai-game/` |
+| Browser engine & polyglot VM (`browser/`, `vm/`) | **Preview** | Test target sites and third-party Node/Python packages before rollout |
 
 ## Choose a path
 
@@ -89,12 +105,10 @@ them. See [installation and platforms](docs/quickstart.md) and [Packages and com
 | Build a web application | [VokApp guide](docs/guides/app.md) · [Routing](docs/guides/app-routing.md) · [Forms](docs/guides/app-forms.md) · [Live views](docs/guides/app-live.md) · [Access](docs/guides/app-access.md) · [Deploy](docs/guides/app-deploy.md) · [Design screens](docs/guides/design.md) · [Accounts and sign-in](docs/guides/auth.md) · [VHTML reference](docs/reference/vhtml.md) |
 | Model and access application data | [Model your data](docs/guides/model.md) · [Data access](docs/guides/data-access.md) |
 | Run and operate the VokDB server | [VokDB server guide](docs/guides/vokdb-server.md) |
-| Use GPUs, sensors and other devices | [Hardware](docs/guides/hardware.md) |
-| Emit freestanding / bare-metal code | [Freestanding CPUs](docs/guides/hardware.md#freestanding-cpus) |
+| Use GPUs, sensors, and freestanding targets | [Hardware](docs/guides/hardware.md) · [Freestanding CPUs](docs/guides/hardware.md#freestanding-cpus) |
 | Use JavaScript, Python, C or C++ | [Language interop](docs/guides/javascript-python.md) · [C and C++](docs/guides/c-cpp.md) |
-| Use Vok cloud services and Inference plugins | [VokCloud docs](https://vok.sh/docs) |
-| Browse examples or a complete sample app | [Examples](examples/README.md) · [Labs](docs/labs/) · [vok-sh/vokbench](https://github.com/vok-sh/vokbench) (complete CLI + live web app) |
-| Run language models, or use VokCloud products | [Vok Inference](https://vok.sh/inference) · [VokCloud docs](https://vok.sh/docs) |
+| Run language models or browse docs on vok.sh | [Vok Inference](https://vok.sh/inference) · [VokCloud docs](https://vok.sh/docs) |
+| Browse examples or a complete sample app | [Examples](examples/README.md) · [Labs](docs/labs/) · [vok-sh/vokbench](https://github.com/vok-sh/vokbench) |
 
 Exact rules live in the [Reference](docs/reference/README.md); implementation details in
 [Platform architecture](docs/internals/platform.md), [Repository structure](docs/internals/repository.md) and
@@ -102,19 +116,19 @@ Exact rules live in the [Reference](docs/reference/README.md); implementation de
 
 ## What is included
 
-Everything in this repository is Apache-2.0 and builds and runs with no other component or cloud account.
+Everything in this repository is Apache-2.0 and builds and runs with no external runtime or cloud account.
 
 | Area | Packages | Provides |
 | --- | --- | --- |
 | Language and runtime | [`compiler`](compiler/README.md) · [`runtime`](runtime/README.md) · [`sdk`](sdk/README.md) | Native LLVM compilation, fixed-width values, `T throws E` typed errors, tasks, effects, freestanding C library and live code updates |
 | Development tools | [`tools`](tools/README.md) | `vok init`, `run`, `live`, `check`, `test`, `fmt`, `build`, `structure`, profiler, DWARF/DAP debugger, LSP and release packaging |
-| Data model | [`model`](model/README.md) | Typed schemas, policies, multi-dialect SQL parsing/rendering and typed data access over `vok/sql` |
+| AI inference | [`ai`](ai/README.md) | Local LLM serving (`vok llm serve`, OpenAI/Anthropic/MCP APIs), diffusion image/video/audio/3D inference, agent harness and ML utilities |
+| Database, FS and storage | [`db`](db/README.md) · [`fs`](fs/README.md) · [`storage`](storage/) · [`model`](model/README.md) | VokDB (PostgreSQL 16 wire protocol, MVCC, SIMD columnar SQL), VokFS, object/block storage, typed schemas and row/field policies |
 | VokApp and browser | [`app`](app/README.md) · [`browser`](browser/README.md) | `.vhtml` server-rendered pages, typed routes, forms, actions, passkey/OAuth authentication, live views, terminal and window front ends, and HTML5/CSS engine |
 | VokHW | [`hw`](hw/README.md) | Cross-vendor CPU/GPU discovery, GPU kernel compiler and driver loader (CUDA PTX, AMD ROCm, Apple Metal), video codecs and hardware telemetry |
 | Polyglot VM | [`vm`](vm/README.md) | JavaScript/TypeScript, Python 3 (`libvokpython`), WebAssembly SIMD, Lua 5.1 and Node-API (`libvoknapi`) coroutine bridges |
 
-The toolchain and its packages, including the AI, database, file system and storage packages, are open source under Apache-2.0. Prebuilt binaries of them are distributed from [vok.sh/packages](https://vok.sh/packages). Nothing in this
-repository depends on them.
+Prebuilt modular binaries for all targets are distributed from [vok.sh/packages](https://vok.sh/packages).
 
 ## Build from source
 
@@ -145,5 +159,9 @@ Ask questions in [Discussions](https://github.com/vok-sh/vok/discussions), repor
 in a public issue. See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a change, [GOVERNANCE.md](GOVERNANCE.md) for
 who decides and how releases are made, and the [changelog](https://vok.sh/changelog) for release notes.
 
-This repository is [Apache-2.0](LICENSE). The AI, database, file system and storage packages, including `@vok/llm` and `@vok/ai-media`, are open source under the same license. Their prebuilt binaries come from [vok.sh/packages](https://vok.sh/packages).
-Check [NOTICE](NOTICE) and [REUSE.toml](REUSE.toml) for third-party terms.
+This repository is [Apache-2.0](LICENSE) — including `ai/`, `db/`, `fs/`, and `storage/`, with no license keys or GPU limits. Check [NOTICE](NOTICE) and [REUSE.toml](REUSE.toml) for third-party terms.
+
+## Migrating from Gizlang
+
+Gizlang is now **Vok**: `giz` → `vok`, `.giz` → `.vok`, `@giz/*` → `@vok/*`, and `gizstack.com` → [vok.sh](https://vok.sh).
+To upgrade an existing `~/.giz` install and keep your apps, models, and caches, run the Vok installer (`curl -fsSL https://vok.sh/install | sh` on Linux/macOS, or `irm https://vok.sh/install.ps1 | iex` on Windows), or `giz upgrade`. See [What changed](https://vok.sh/renamed).

@@ -181,8 +181,8 @@ table.
 | Claim | Measured (both sides on the same machine) | Result |
 | --- | --- | --- |
 | C and Rust speed without lifetimes | LangArena runtime score, 50 programs (higher is better): **Vok 90.7**, Rust 90.6, C 90.2 | [`compiler/langarena`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/langarena.json) |
-| Live native reload | Edit to response, p50: **53 ms** at 800 lines, 436 ms at 100,000 lines; a production deploy reaches an open page in **1.86 s** | [`compiler/live`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/live.json) |
-| Cheap task switches | 1M switches among 100 hot tasks: **18 ms** vs Go 1.22's 73 ms. Memory per task at 100K tasks: 4.4 KB vs Go's **2.5 KB** | [`runtime/tasks`](https://github.com/vok-sh/vok/blob/main/bench/results/runtime/tasks.json) |
+| Live native reload | Edit to response, p50: **34 ms** at 800 lines, 141 ms at 12,500 lines, 737 ms at 100,000 lines; a production deploy reaches an open page in **1.86 s** | [`compiler/live`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/live.json) |
+| Cheap task switches | 1M switches among 100 hot tasks: **30 ms** vs Go 1.22's 72 ms. Memory per task at 100K tasks: 4.6 KB vs Go's **2.5 KB** | [`runtime/tasks`](https://github.com/vok-sh/vok/blob/main/bench/results/runtime/tasks.json) |
 | Web without a JavaScript runtime | TechEmpower's Express, Fastify and Nest tests on Node, Bun and Deno against Vok's native server: **2.0–5.6×** JSON, **3.4–24.6×** one-row DB, **3.8–19.2×** 12-row HTML | [`app/frameworks`](https://github.com/vok-sh/vok/blob/main/bench/results/app/frameworks.json) |
 | Server-rendered pages | A thread page on one CPU: **25×** the requests a second of Next.js 16 | [`app/app`](https://github.com/vok-sh/vok/blob/main/bench/results/app/app.json) |
 | An HTTP server near nginx | **94–99%** of nginx on plaintext, `304` and reverse proxy, ahead on TLS 1.3; behind on static files (45–81%) and gzip (31%) | [`app/http`](https://github.com/vok-sh/vok/blob/main/bench/results/app/http.json) |
