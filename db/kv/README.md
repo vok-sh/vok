@@ -20,7 +20,7 @@ shares no storage with the SQL engine, and SQL reads its keys through the server
 
 ```sh
 vok db kv --port 6379 --dir data --appendfsync everysec
-vokdb pg --kv-port 6379                     # the same server inside a SQL server, in DIR/kv
+vok db serve --kv-port 6379                 # the same server inside a SQL server, in DIR/kv
 ```
 
 `vok db kv` takes the arguments as `redis-server` spells them: `--port`, `--bind`, `--databases`, `--requirepass`,

@@ -1268,6 +1268,9 @@ function newServer(
         kafkaGroups: KafkaGroup.groups(),
         kafkaExpiry: 0,
         listeners: listeners,
+        tls: undefined,
+        tlsLoaded: 0,
+        tlsStamp: "",
         directory: directory,
         archiveDirectory: undefined,
         policy: policy,
@@ -1322,7 +1325,8 @@ function newServer(
                 granted: 0,
                 due: 0,
                 peers: options.peers,
-                changed: -1
+                changed: -1,
+                termStart: 0
             }
         ),
         backendRegistry: undefined,
@@ -1352,6 +1356,7 @@ function closeServer(s: mut Server): bool throws string {
     for (const listener of s.listeners) {
         if (!listener.dispose()) { closeFailure(failure, "actor listener close failed"); }
     }
+    if (s.tls !== undefined) { s.tls = undefined; }
     // The accepting threads (admit) wait in accept: the stop, then one connection to each, ends them and closes their
     // listeners. Left running, an embedded server's socket still answered after Database.dispose.
     if (s.role === ENGINE && s.options.threads > 1) {
@@ -2458,6 +2463,7 @@ function startElection(s: mut Server): void {
     let h: Option<History> = undefined;
     h = readHistory(s.e.dir).valueOr(h);
     if (h !== undefined && h.lastTerm() > term) { term = h.lastTerm(); }
+    if (h !== undefined && h.terms.length > 0) { el.termStart = h.terms[h.terms.length - 1].lsn; }
     el.hand.term.store(term); el.hand.contact.store(Task.now()); el.timeout = electionWait(s);
     Memory.store(s.election, el);
 }
@@ -2586,8 +2592,9 @@ function stepDown(s: mut Server, term: i64, why: string): void {
     s.e.standby = true;
     receipts(s);
     s.replicationError.store(`${why}: this node takes no writes; restart it to rejoin as a standby`);
-    // Wake any standbys parked on REPLICATION LOG so they switch to the new leader immediately instead of waiting WAIT ms.
+    // Wake any standbys parked on REPLICATION LOG and any 2PC clients parked on intent confirmation.
     wake(s);
+    wakeRemote(s);
     console.log(`vokdb: stepped down: ${why}`);
 }
 /** A standby follows the leader SEEN, whose log extends its own (follows): its slot is the same, a record of the one log. */
@@ -2604,6 +2611,21 @@ function switchTo(s: mut Server, h: History, seen: Seen): void {
         { const why = s.e.failed; storageFailed(s, why); }
         return;
     }
+    // Rewind any partial multi-chunk frame received from the deposed leader before switching upstream.
+    if (s.e.log.received > s.e.log.end && s.e.log.end >= s.e.log.start) {
+        try {
+            const cut = s.e.log.end - s.e.log.start;
+            const length = s.e.log.file.truncate(cut);
+            if (length === cut) {
+                s.e.log.received = s.e.log.end;
+                s.e.log.allocated = length;
+            }
+        } catch (e) {
+            s.e.stop(`truncate partial replication frame: ${e.message()}`);
+            { const why = s.e.failed; storageFailed(s, why); }
+            return;
+        }
+    }
     s.history = seen.branch; s.e.history = seen.branch; Memory.load(s.election).hand.contact.store(Task.now());
     raiseTerm(s, seen.term);
     Memory.load(s.election).hand.upstream.store(`${seen.peer} ${seen.branch}`);
@@ -2614,7 +2636,12 @@ function switchTo(s: mut Server, h: History, seen: Seen): void {
 export function lead(s: mut Server, term: i64): bool throws DbError {
     promote(s, term);
     wakeFollow(s);
-    Memory.load(s.election).hand.term.store(currentTerm(s));
+    {
+        let el = Memory.take(s.election);
+        el.termStart = s.e.log.end;
+        el.hand.term.store(currentTerm(s));
+        Memory.store(s.election, el);
+    }
     if (peersOf(s).length === 0) { return true; }
     let tx = s.e.begin(); tx.admitted = true;
     s.e.setObject(tx, "term", "current", `${Memory.load(s.election).hand.term.load()}`);
@@ -2716,7 +2743,8 @@ function quorumConfirmed(s: Server): i64 { return confirmedBy(s, syncQuorumOf(s)
 /** The peers that confirm a commit: --sync-quorum, 1 on a node that became a voter without one (REPLICATION ADD), and all
  * of them when the voters are fewer (one removed). */
 function syncQuorumOf(s: Server): i64 {
-    const n = peersOf(s).length; const k = s.options.syncQuorum > 0 ? s.options.syncQuorum : 1;
+    const n = peersOf(s).length;
+    const k = s.options.syncQuorum > 0 ? s.options.syncQuorum : (n + 1) / 2;
     return k < n ? k : n;
 }
 /** The highest LSN that K of the peers' slots have confirmed, -1 when fewer have confirmed one. */
@@ -2735,9 +2763,13 @@ function confirmedBy(s: Server, k: i64): i64 {
  * log. */
 function commitPoint(s: Server): i64 {
     if (peersOf(s).length === 0) { return s.e.syncedEnd; }
-    if (s.e.standby) { return Memory.load(s.election).hand.committed.load(); }
+    const el = Memory.load(s.election);
+    if (s.e.standby) { return el.hand.committed.load(); }
     const held = confirmedBy(s, (peersOf(s).length + 1) / 2);
-    return held < s.e.syncedEnd ? held : s.e.syncedEnd;
+    const reached = held < s.e.syncedEnd ? held : s.e.syncedEnd;
+    // Raft §5.4.2 (Figure 8): only advance commitPoint once an entry from the leader's current term is replicated.
+    if (el.termStart > 0 && reached <= el.termStart) { return el.hand.committed.load(); }
+    return reached;
 }
 /** Release only replies covered by this process's fresh, matching-history ACK. A voter that stepped down confirms no commit:
  * a standby still in the old term could hold one that the later term's leader, elected without it, cuts away. */
@@ -3002,6 +3034,11 @@ function shutdownCheckpoint(s: mut Server): bool throws string {
 function intentDecided(s: mut Server, i: i64): bool {
     const lsn = s.clients[i].conn.intent;
     if (s.e.failed === "") {
+        // A deposed primary must abort pending 2PC intents immediately instead of allowing them to prepare.
+        if (s.e.standby && peersOf(s).length > 0) {
+            s.clients[i].conn.intent = -1; s.clients[i].awaitCommit = false;
+            return true;
+        }
         if (s.e.syncedEnd < lsn) { return false; }
         if (peersOf(s).length > 0 && quorumConfirmed(s) < lsn) {
             if (s.clients[i].conn.intentUntil === 0) { s.clients[i].conn.intentUntil = Task.now() + s.options.syncTimeout; }

@@ -1,6 +1,6 @@
 # @vok/db
 
-VokDB (`db/` and `db/ml/`): the transactional, analytical, vector, and in-database machine learning engine of Vok, with native PostgreSQL and Redis/KV wire compatibility and the in-process `vok db` (`vokdb`) server plugin.
+VokDB (`db/` and `db/ml/`): the transactional, analytical, vector, and in-database machine learning engine of Vok, with native PostgreSQL and Redis/KV wire compatibility and the `vok db` server plugin.
 
 ```ts
 import * as Model from "@vok/model/model";
@@ -19,7 +19,7 @@ import {open, connection} from "@vok/db";
 
 ## Architectural Rules
 
-- `@vok/db/PATH` resolves to `db/PATH.vok` (`@vok/db` resolves to `db/main.vok`). Distributed as the modular `@vok/db` component (`libvok_db.so`, `libvok_db-ml.so`, and `libvok_tool_db.so` plugin invoked via `vok db` or the thin `vokdb` wrapper).
+- `@vok/db/PATH` resolves to `db/PATH.vok` (`@vok/db` resolves to `db/main.vok`). Distributed as the modular `@vok/db` component (`libvok_db.so`, `libvok_db-ml.so`, and `libvok_tool_db.so` plugin invoked via `vok db`).
 - `db` never imports `ai` or `hw` directly; all `pgml` AI/ML integration lives in the `db-ml` package (`db/ml/` and `db/pg/main.vok`) so applications using embedded SQL do not link GPU/model runtimes unless requested.
 
 ## Documentation
