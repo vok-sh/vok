@@ -120,7 +120,7 @@ Giz Inc. runs [giz.ai](https://giz.ai) on Vok every day (17-GPU inference fleet,
 | Check maturity, risks, and what runs on it in production | [Vok in Production](docs/production.md) |
 | Install Vok and run a first program | [Quickstart](docs/quickstart.md) |
 | Learn the platform in order | [Learn](docs/learning.md) |
-| Build a native program | [Language guide](docs/guides/language.md) · [Command line](docs/guides/command-line.md) · [Editors](docs/guides/editors.md) · [Debugging](docs/guides/debugging.md) · [Packages](docs/guides/packages.md) · [Performance](docs/guides/performance.md) |
+| Build a native program | [Language guide](docs/guides/language.md) · [Command line](docs/guides/command-line.md) · [Declarative CLIs](docs/guides/cli.md) · [Editors](docs/guides/editors.md) · [Debugging](docs/guides/debugging.md) · [Packages](docs/guides/packages.md) · [Performance](docs/guides/performance.md) |
 | Build a web application | [VokApp guide](docs/guides/app.md) · [Routing](docs/guides/app-routing.md) · [Forms](docs/guides/app-forms.md) · [Live views](docs/guides/app-live.md) · [Access](docs/guides/app-access.md) · [Deploy](docs/guides/app-deploy.md) · [Design screens](docs/guides/design.md) · [Accounts and sign-in](docs/guides/auth.md) · [VHTML reference](docs/reference/vhtml.md) |
 | Run apps as native GUI windows or terminal TUIs | [Desktop windows and terminal UIs](docs/guides/desktop-and-tui.md) |
 | Use built-in PDF, XLSX, glTF, QUIC, WebRTC, and codecs | [Formats and protocols](docs/guides/formats-and-protocols.md) · [`vok codec`](docs/guides/command-line.md#generate-json-codecs) |
