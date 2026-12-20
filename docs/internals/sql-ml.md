@@ -9,7 +9,8 @@ The CPU classical ML implementation under `ai/ml/` does not depend on `db/`.
 preprocessing, registry and deployment layer in `db/ml/` calls that same engine.
 `db/ml/` is the package `db-ml` (structure/packages): the `vokdb` program links it
 (`Server.Options.pgml`, `ServerPgml`), and a program that embeds VokDB does not, so
-it builds and loads no gizai. There `CREATE EXTENSION pgml` fails with 0A000.
+it builds and loads no `@vok/ai`. There `CREATE EXTENSION pgml` fails with 0A000 (use `vok db serve`, or attach `Conn.pgml` in an embedded program).
+`pgml.generate`, `pgml.tune`, and Hugging Face `pgml.load_dataset` sources are not yet available in VokDB (built-in `load_dataset` supports `diabetes`, `digits`, `iris`, `linnerud`, `wine`, and `breast_cancer`).
 See the [standalone ML guide](https://vok.sh/docs/platform/ml) for programs with no SQL, database
 process or DB schema.
 
@@ -342,7 +343,7 @@ the same code:
   order. kwargs: `top_k` (all by default), `return_documents` (false: `text` is NULL), `batch_size` and `device` as
   for `embed`. The model must have one label.
 - `transform(task, args, inputs)`: `task` is `'text-generation'` or `'conversational'`, or JSON
-  `{"task": ..., "model": ...}`. The model is the task's `model`, else `$AI_MODEL`. text-generation sends each input
+  `{"task": ..., "model": ...}`. The model is the task's `model`, else `$VOK_AI_MODEL` (or `$AI_MODEL`). text-generation sends each input
   as a user message and gives a JSON array of the generated text of each input (the text that follows the prompt).
   conversational reads the inputs as JSON messages (`{"role": ..., "content": ...}`) of one conversation and gives
   an array of one reply. args: `max_new_tokens` (or `max_tokens`, `max_length`), `temperature`, `top_p`, `seed`,
@@ -351,8 +352,7 @@ the same code:
   order. Its input is one text (or a conversation's array of messages).
 - `transform` picks its model this way. A model that the models folder holds (its `config.json` is there; no
   download) runs in the server on `@vok/ai/llm/*`: the first use converts `config.json`, `tokenizer.json` and
-  `model.safetensors` (or the shards of `model.safetensors.index.json`) to 8-bit codes in the folder's
-  `.gizlang-llm/REPO`, with the chat template of `tokenizer_config.json` (rendered by `vok/jinja`; none: the
+  `model.safetensors` (or the shards of `model.safetensors.index.json`) to 8-bit codes in the hub's converted model cache, with the chat template of `tokenizer_config.json` (rendered by `vok/jinja`; none: the
   messages' contents, one a line) and the `eos_token_id` of
   `generation_config.json`. The session keeps the model's engine, on the server's GPU when it has one. Any other model goes
   to the model API.

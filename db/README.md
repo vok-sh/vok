@@ -27,6 +27,22 @@ import {open, connection} from "@vok/db";
 - `@vok/db/PATH` resolves to `db/PATH.vok` (`@vok/db` resolves to `db/main.vok`). Distributed as the modular `@vok/db` component (`libvok_db.so`, `libvok_db-ml.so`, and `libvok_tool_db.so` plugin invoked via `vok db`).
 - `db` never imports `ai` or `hw` directly; all `pgml` AI/ML integration lives in the `db-ml` package (`db/ml/` and `db/pg/main.vok`) so applications using embedded SQL do not link GPU/model runtimes unless requested.
 
+## In-Database ML (`pgml`)
+
+`vok db serve` links `pgml` automatically. When using `@vok/db` embedded in your own Vok program, attach `pgml` to the `Conn` before running `CREATE EXTENSION pgml`:
+
+```ts
+import {open, connection} from "@vok/db";
+import {pgml} from "@vok/db/ml/pgml";
+import {modelsFolder, serverModels} from "@vok/db/ml/embed";
+
+let c = connection("postgres");
+c.pgml = pgml(serverModels(modelsFolder()), undefined);
+```
+
+- **Models & Environment**: Download local embedding/LLM models with `vok pull <repo>`. The models folder defaults to `$VOK_MODELS` (or the shared user models folder) and can be overridden or disabled via `$VOKDB_MODELS` (`VOKDB_MODELS=none` disables local models). Remote/local `pgml.transform` generation falls back to `$VOK_AI_MODEL` (or `$AI_MODEL` with `$AI_URL` / `$AI_API_KEY`).
+- **Scope**: Classical ML (`pgml.train`, `predict`, `export_onnx`, `import_onnx`, `mlflow_model`), chunking, embeddings, ranking, and `pgml.transform` are implemented; `pgml.generate`, `pgml.tune`, and Hugging Face `pgml.load_dataset` sources are not yet available (built-in `load_dataset` supports `diabetes`, `digits`, `iris`, `linnerud`, `wine`, and `breast_cancer`).
+
 ## Documentation
 
 - Guides: [data guide](https://vok.sh/docs/platform/data), [vector search](https://vok.sh/docs/platform/vector), [server](https://vok.sh/docs/guides/vokdb-server), [machine learning](https://vok.sh/docs/platform/ml)
