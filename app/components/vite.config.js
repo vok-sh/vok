@@ -17,6 +17,6 @@ export default defineConfig({
     lib: { entry: `src/${entry}.js`, formats: ["es"], fileName: () => `${entry}.js`, cssFileName: entry },
     target: "es2022",
     // One file: the shell serves a single module, so lazy chunks go inline.
-    rollupOptions: { output: { inlineDynamicImports: true } },
+    rollupOptions: { output: { codeSplitting: false } },
   },
 });
