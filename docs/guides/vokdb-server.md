@@ -106,7 +106,7 @@ replies. Thus a stop of the process at any time loses no confirmed commit.
 
 ### Server options
 
-`vok db --help` lists every option.
+`vok db` runs `vok db serve` by default. With `@vok/db` installed, `vok db --help` lists every option (without it, `vok db --help` prints quick usage without downloading).
 
 | Option | Meaning |
 | --- | --- |
@@ -123,7 +123,7 @@ replies. Thus a stop of the process at any time loses no confirmed commit.
 
 ### Other server settings
 
-`vok db --help` is the reference for the installed binary. Beyond the settings above:
+`vok db --help` on an installed server binary is the reference. Beyond the settings above:
 
 | Option | Purpose |
 | --- | --- |
@@ -554,11 +554,10 @@ server before configuring dashboards:
 ```sql
 SELECT vector_searches FROM pg_stat_vokdb;
 SELECT pid, usename, state FROM pg_stat_activity;
-SELECT relname, rows, segments, runs, next_join FROM pg_stat_vokdb_tables;
+SELECT relname, rows, delta_rows, segments, runs, next_join FROM pg_stat_vokdb_tables;
 ```
 
-`pg_stat_vokdb_tables` has a row a table: its rows, segment files, key runs and the join its next checkpoint makes
-(empty when it has none to make). A count of runs that only grows means that checkpoints do not run.
+`pg_stat_vokdb_tables` has a row per table: its total stored rows (`rows`, including uncheckpointed `delta_rows` in memory), segment files, key runs and the join its next checkpoint makes (empty when it has none to make). A count of runs that only grows means that checkpoints do not run.
 
 `pg_stat_vokdb_memory` says where the memory of the server is, a line a row (`SELECT line FROM pg_stat_vokdb_memory`):
 the blocks by size (`block COUNT BYTES SIZE`), the first bytes of some blocks of the largest sizes (`sample HEX`) and
@@ -607,10 +606,7 @@ id,title
 
 ### Client and export compatibility
 
-`pg_dump` is **not a supported backup method**. A checked installation failed
-`pg_dump --schema-only` with `schema with OID 13258 does not exist`; another build may fail
-at a different catalog query. Use `BACKUP TO` and the WAL archive for recovery and `\copy`
-for portable CSV data. PostgreSQL wire support does not imply full catalog/extension support.
+`pg_dump` is **not a supported backup method**. PostgreSQL wire support does not imply full catalog/extension support; `pg_dump --schema-only` fails on unsupported system-catalog queries (such as built-in ACL formatting). Use `BACKUP TO` and the WAL archive for recovery and `\copy` for portable CSV data.
 
 Parquet data export is implemented as `COPY ... TO STDOUT (FORMAT parquet)` and
 `COPY ... TO FILE (FORMAT parquet)` for supported schemas. See
@@ -628,7 +624,7 @@ Parquet files do not replace a full backup of data, schema and roles.
 | Slow or timed-out SQL | `SHOW statement_timeout`, `EXPLAIN`, index usage | Fix the plan or change the timeout deliberately. |
 | `pg_dump` or an ORM fails | Unsupported catalogs and SQL functions | Use VokDB backup; validate ORM-generated migrations. |
 | Missing or empty statistics | View columns, executable and source revision | Align the deployed binary before relying on these views. |
-| Change feed returns `GZ001` | WAL position no longer retained | Resnapshot and resubscribe from a current position. |
+| Change feed returns SQLSTATE `GZ001` (`trimmed`) | WAL position no longer retained | Resnapshot and resubscribe from a current position. |
 | TLS is unavailable | Certificate pair, `--tls-require`, client driver | Enable TLS on the server and configure certificate verification in the client. See [Data access](data-access.md#other-databases). |
 | Restore/verify refuses data | The database folder is locked | Stop its owning process, never force a second engine into the directory. |
 
