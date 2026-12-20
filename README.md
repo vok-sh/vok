@@ -14,7 +14,7 @@
 
 </div>
 
-Vok compiles TypeScript (`.ts`) and Vok (`.vok`) through LLVM to standalone native binaries with its own freestanding C library (`runtime/libc/`), cooperative `World` tasks, and stateful live web reload (`.vhtml`). The same Apache-2.0 repository also includes modular packages for GPU kernels (`hw/`), local LLM/media inference (`ai/`), and a PostgreSQL-wire database (`db/`), all bootstrapping from source with no cloud account (`bin/vok bootstrap`).
+Vok compiles TypeScript (`.ts`) and Vok (`.vok`) through LLVM to standalone native binaries with its own freestanding C library (`runtime/libc/`), cooperative `World` tasks, and stateful live web reload (`.vhtml`). The same **Apache-2.0** repository also includes modular packages for GPU kernels (`hw/`), local LLM/media inference (`ai/`), and a PostgreSQL-wire database (`db/`), all bootstrapping from source with no cloud account (`bin/vok bootstrap`). Three optional commercial add-on packages in the registry (`@vok/compute`, `@vok/desk`, `@vok/license`) use `LicenseRef-Vok` and are hidden by default in `vok component list`.
 
 Values (`type`, `string`, `bytes`, `Vec<T>`) are copy-on-write with zero GC pauses and call-site `mut` aliasing rejection (`E_BORROW`), while opt-in `class` (`Ref<T>`) handles shared mutable graphs in a thread-isolated per-World GC:
 
