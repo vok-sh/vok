@@ -277,8 +277,8 @@ cannot be told (the notice was lost, or a read failed) is fetched again.
 `Pages.hosted(db, space, shapes, actor)` takes any `Data` database. Without one (`Pages.standalone`) a
 table is empty and a write is refused.
 
-`DbApp.app(site, shapes)` (`@vok/db/app`) is one person's app: every page asks as its owner. `app.signIn(Pages.People(title, origin, password,
-secret, owner, mail))` gives it many people: vokapp Auth signs them in at `/auth/sign-in` (its tables in schema `auth`), each page then
+`DbApp.app(site, shapes)` (`@vok/db/app`) is one person's app: every page asks as its owner. `app.signIn({ title, origin,
+secret, owner, password, mail })` gives it many people: vokapp Auth signs them in at `/auth/sign-in` (its tables in schema `auth`), each page then
 asks as the person of the session and the Gate judges each read and write, and a visitor who is not signed in is the public.
 `mail(served)` makes, on each serving thread, the `Pages.Mailing` whose `send(to, link)` mails a sign-in link (with
 `vok/mail`, for example).
@@ -404,7 +404,7 @@ no import and no Node module (`tools/cli/browserscript.vok`). VokApp's page clie
 | --- | --- |
 | `.theme(css)` | A sheet of tokens over the default theme (§6, [Design screens](../guides/design.md)) |
 | `.admin("/admin")` | The list, detail and create screens of each table, for the owner (`@vok/app/admin`); pass `.admin(prefix, customize, allowNonOwner)` for widgets, detail slots, overrides, and delegated admins |
-| `.signIn(Pages.People(…))` | Many people, signed in by vokapp Auth (§5); `app.account(email, name, password)` makes the owner's account |
+| `.signIn(people)` | Many people, signed in by vokapp Auth (§5); omit `password` and `mail` for OAuth-only; `app.account(email, name, password)` makes a password account |
 | `.owned(owner)` | One owner who signs in with a password (`Pages.Owner`: address, name, password, secret); no link is mailed |
 | `.actions(made)` | The app's own actions (`Model.action`, `Pages.remote`), beside the five tools of each table and the ones added before; `made` makes them on each thread |
 | `.mount(m)` | Answers that stream beside the pages (§5) |

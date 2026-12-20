@@ -115,7 +115,7 @@ Use `@vok/app` for web applications and `vok/NAME` for standard modules.
 | `@vok/model/data` | The app's database: `Data.open` gives a `Db` with every verb; `Engine` ([Data access](data-access.md)) |
 | `@vok/model/query` | Typed reads: `Query.from<R>()` gives a `Query<R>` ([Data access](data-access.md#query-what-to-read)) |
 | `vok/sql/sqlite` | An embedded SQLite database |
-| `vok/security` | Signed session tokens and typed claim tokens (`Security.signClaims<T>`, `Security.verifyClaims<T>`) |
+| `vok/security` | Signed claim tokens (`Security.signClaims<T>`, `Security.verifyClaims<T>`) and password hashing |
 | `vok/tls` | HTTPS with your certificate |
 | `vok/test` | vitest's `test` and `expect` for `X.test.vok` files (also as `vitest`) |
 

@@ -245,9 +245,11 @@ OpenID nonce.
   account. The link is kept, so a person can sign in with several providers.
 
 The provider's endpoints and client are the app's configuration. `OAuth.Provider` holds them: `OAuth.google(client,
-secret)` and `OAuth.github(client, secret)` make the two known ones, and `OAuth.oidc(name, issuer, authorize, token,
+secret)` and `OAuth.github(client, secret, scopes?)` make the two known ones (pass `["read:user"]` to `OAuth.github`
+when you do not request `user:email`), and `OAuth.oidc(name, issuer, authorize, token,
 client, secret)` a company's single sign-on (Okta, Entra ID, Keycloak: any OpenID Connect issuer). `Auth.Site.providers`
-(or `Pages.People`'s last field) lists the ones the sign-in page offers.
+(or `Pages.People.providers`) lists the ones the sign-in page offers. For OAuth-only apps in `Pages`, omit `password`
+and `mail` on `Pages.People` and set `device: true` to enable CLI device-code login (`/auth/device`).
 
 An enterprise SSO connection is a provider of its own, named `Auth.ssoProvider(connection)`
 (`sso:` and the connection id). The directory's sync calls `Auth.linkSso(db, connection,

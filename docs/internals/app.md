@@ -170,7 +170,7 @@ pages by hand, its own shell, its own listening or sessions imports `vokapp/serv
 | Pages and streaming | `page` (a buffered document), `pageIn` (one with markup for its head), `html` (a progressive document), `slot`, `fill`, `FILL` (the script that fills a slot), `Later`, `MOST_REGIONS` (its out-of-order regions) | `app/app.vok` |
 | Serving and events | `bind`, `listen`, `listenOn`, `listenOnSecure`, `Serving`, `serving`, `Event`, `Attr`, `Record`, `served` (the answer for an asset or the service worker of a `finished` shell), `finished` | `app/app.vok` |
 | `Routes` | `Handle` (a route's handler of the app context `C`), `route`, `routes`/`Routes` (fluent `.get`, `.post`, `.put`, `.patch`, `.del`, `.add`, `.merge`, `.nest` under a prefix, `.before`, `.wrap`, `.protectOrigin`, `.cors`, `.limit`, `.cached`, `.notFound`, `.methodNotAllowed`, `.compile`, `.build`), `CorsRule`, `ServiceConfig` (compress, security, origin, protectOrigin), `Compiled` (`.handle`: dispatches and applies edge CORS on 404/405, security headers, and gzip), `Path`, `path`, `typed`, `link`, `prerender` (the answers of a function for a list of GET paths, written to a folder for `Http.files`), `RenderCache`, `renderCache`, `RenderCache.route`, `RenderCache.invalidate` (the render cache with pre-compression, §6), `serve`; `TOOLS`, `SUBSCRIPTIONS` | `app/router.vok`, `app/app.vok`, `app/kernel.vok` |
-| Sessions and origin | `Signed`, `signed`, `principal`, `sessionCookie`, `crossSite` (the refusal the serving loop answers), `SecurityHeaders`, `securityHeaders`, `applySecurity`, `secured` (the security headers every answer gets: nosniff, frame policy, an origin-only referrer, optional HSTS), `referer` (a same-site Referer path), `secret` (the session secret kept in the store) | `app/router.vok`, `app/app.vok` |
+| Sessions and origin | `crossSite` (the refusal the serving loop answers), `SecurityHeaders`, `securityHeaders`, `applySecurity`, `secured` (the security headers every answer gets: nosniff, frame policy, an origin-only referrer, optional HSTS), `referer` (a same-site Referer path), `secret` (the session secret kept in the store) | `app/router.vok`, `app/app.vok` |
 | Form cookie | `KEPT` (the cookie that brings a rejected plain form back to its page) | `app/app.vok` |
 | Inputs and answers | `fields` (a request's text fields), `validatedInputs` and `ValidatedInputs` (typed values and checked files from one multipart parse), `inputs` (the typed row of a Shape), `uploads` (the checked files of its @File fields), `rejected`, `wantsPage` (a browser asks for a page, so an app can show a refusal in its own layout), `answer`, `act`, `respond`, `changes`; live: `live` (the element attributes), `refresh` (the page again), `channel` (the page's live channel: one WebSocket at `/_s`) | `app/app.vok` |
 | The app's secret | `secret` | `app/app.vok` |
@@ -211,7 +211,7 @@ These stay private. Do not export them, and do not document them as API:
 - `kernel` (the page client, `app/client/kernel.vok`, linked for a browser and minified: `app/kernel.vok`). The shell serves it as an asset.
 - A second HTML writer. GSX markup compiles to the writer of `vok/html`; code that writes bytes
   uses its `escape` and `attribute`.
-- A session token is `Security.token` of `vok/security`. The framework adds no second name.
+- Sessions and API tokens live in `Auth` (`app/auth/`). The framework keeps one DB-backed session model.
 - A server reads its own arguments (`sys.arguments()`) and gives `listen` the port.
 - `listen` serves on `Serving.threads` threads of one process (default `Task.cores()`, `serveThreads` of `vok/system`). Each thread calls
   `start(own)` with its own System and gets its own handler; the threads share one port. Every thread starts (its
@@ -846,7 +846,7 @@ A Vok App is an application that VokCloud hosts. It is an ordinary VokApp progra
 | Server loop, compression, assets, request limit and events | `listen`, `listenOn`, `Serving`, `Event` | A second `serve` loop, gzip wrapper, handler timeout, request log or analytics script |
 | Anonymous visitors | `Event.visitor` | A visitor cookie |
 | Store selection from `DATABASE_URL` | `store` | A second store opener or SQLite-only DDL |
-| Signed cookies and sessions | `Security.token`, `sessionCookie`, `signed`, `principal`, `setCookie` | A second HMAC cookie or session table format |
+| Sessions and cookies | `Auth.startSession`, `Auth.current`, `Auth.COOKIE`, `Http.setCookie` | A second HMAC cookie or session table format |
 | Routing | `router`, `Route` | Path tests in order (`path ===`, `under`) |
 | Responses and pages | `page`, `html`, `Http.json`, `Http.text`, `redirect`, `Response` | A second `Response`, `page` or `redirect`; a JSON answer whose headers are written by hand |
 | Escaping | `vok/html`, GSX | A second escape function |

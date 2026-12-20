@@ -22,7 +22,7 @@ VokApp keeps sessions as rows in the app's database via `Auth`, and enforces tab
   });
   ```
 
-- **Multi-user accounts (`.signIn`)**: call `app.signIn(Pages.People(title, origin, password, secret, owner, mail))` to serve `/auth/sign-in`, `/auth/link`, and `/auth/sign-out`, with each page running as the signed-in principal (or `"public"` when unauthenticated).
+- **Multi-user accounts (`.signIn`)**: call `app.signIn({ title, origin, secret, owner, password, mail, providers })` (omit `password` and `mail` for OAuth-only apps) to serve `/auth/sign-in`, `/auth/link`, and `/auth/sign-out`, with each page running as the signed-in principal (or `"public"` when unauthenticated). API Bearer tokens from `Pages.newApiToken` and `Auth.newApiToken` authenticate automatically on every route.
 - **Default-deny Gate**: enabling `.owned` or `.signIn` activates default-deny policies on every table. Mark public catalog tables with `@Model.PublicRead` (or `publicRead: true` in TypeScript `schema()`), or grant roles explicitly with `Policy.grant`.
 
 ## Protect `pages/` folders with `_middleware.vok`
