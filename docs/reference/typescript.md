@@ -385,8 +385,8 @@ names in a `.ts` file.
 
 | Capability | Native Vok (`.vok`) | TypeScript (`@vok/app` `schema<T>()`) |
 | --- | --- | --- |
-| Primary key / identity | `@Model.Key`, `@Model.Identity` | `key()`, `identity()` |
-| Concurrency version | `@Model.Version` | `version()` |
+| Primary key / identity | `@Model.Key`, `@Model.Identity` | `key()`, `autoId()` |
+| Concurrency version | `@Model.Version` | `rowVersion()` |
 | Scalar types | `string`, `i64`, `f64`, `bool`, `Option<T>` | `text()`, `integer()`, `number()`, `flag()`, `{ optional: true }` |
 | Enum / state machine | `"a" \| "b"`, `@Model.Transition("a", "b")` | `choice(["a", "b"], { transitions: [{ from: "a", to: "b" }] })` |
 | Validation & search | `@Model.Min`, `@Model.Max`, `@Model.MaxLength`, `@Model.Pattern`, `@Model.Search`, `@Model.Trim` | `text({ min, max, maxLength, pattern, search, trim })` |

@@ -30,9 +30,9 @@ const todos = table<Todo>("id desc");
 <output if={error !== ""} role="alert">{error}</output>
 ```
 
-For low-level HTTP hosts below VokApp (`Server.routes<C>()...build({ protectOrigin: true })`), decode URL-encoded form fields with `Server.formBody(request)` or model-validated forms with `Server.inputs(request, shape)` and `Forms.form(shape, fields)`. `protectOrigin: true` (or `.protectOrigin()`) refuses cross-site `POST`, `PUT`, `PATCH`, and `DELETE` requests (`403`) before handlers run (`examples/app/http` shows this low-level pattern).
+For low-level HTTP hosts below VokApp (`Server.routes<C>()...build({ protectOrigin: true })`), decode URL-encoded form fields with `Http.formBody(request)` or model-validated forms with `Server.inputs(request, shape)` and `Forms.form(shape, fields)`. `protectOrigin: true` (or `.protectOrigin()`) refuses cross-site `POST`, `PUT`, `PATCH`, and `DELETE` requests (`403`) before handlers run (`examples/app/http` shows this low-level pattern).
 
-- `vok/http` limits a request body to `Http.MOST_BODY` bytes (16 MiB) and decodes `Content-Encoding: gzip`, `deflate`, or `zstd` automatically through `Server.inputs`, `Server.fields`, `Server.formBody`, and `Server.jsonBody<T>`.
+- `vok/http` limits a request body to `Http.MOST_BODY` bytes (16 MiB) and decodes `Content-Encoding: gzip`, `deflate`, or `zstd` automatically through `Http.formBody`, `Http.jsonBody<T>`, `Server.inputs`, and `Server.fields`.
 
 ## Take files in a form
 

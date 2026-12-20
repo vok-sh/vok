@@ -201,8 +201,8 @@ The workspace example, in dark mode and at 390 px in light mode:
 
 ## Tokens
 
-The tokens are DTCG JSON in `app/theme/base.json`, with a `dark.json` overlay. Each group is a Tailwind v4 theme
-namespace, so `color.accent` is `--color-accent` and, under Tailwind, `bg-accent`.
+The tokens are DTCG JSON in `app/theme/base.json`, with a `dark.json` overlay. Each group maps to CSS custom properties
+such as `color.accent` -> `--color-accent`.
 
 | Group | Tokens | Use |
 | --- | --- | --- |
@@ -226,7 +226,7 @@ Write a value as its token, and a tint as a mix of tokens:
 
 ## Themes
 
-`Tokens.css(themes, tailwind)` writes the CSS of a list of themes. The first is the base. Each later theme
+`Tokens.css(themes)` writes the CSS of a list of themes. The first is the base. Each later theme
 names only the tokens it changes, and a token that the base does not have is an error that names the theme and
 the token.
 Text must read in every theme a page can show: the base after its brands, and each overlay over it. A text color on
@@ -254,10 +254,6 @@ export function theme(brand: string, brandDark: string): string throws string {
 Give the result to `app.theme(theme)`. The parts follow it, so one file of a few tokens changes every screen.
 An app shell of its own takes the same sheet: `App.shell(lang, handlers, theme + Web.uiComponents())`.
 
-**With Tailwind.** Write the tokens as Tailwind's `@theme` (`Tokens.css(…, true)`) and give them to
-`Tailwind.stylesheet`; its sheet goes to `app.theme(css)`. A utility then reads the same tokens:
-`class="text-muted rounded-lg"`. See [VHTML §6](../reference/vhtml.md#6-style).
-
 ## The cascade
 
 VokApp's parts are in the cascade layer `components`, after `base`:
@@ -271,7 +267,6 @@ VokApp's parts are in the cascade layer `components`, after `base`:
 | --- | --- | --- |
 | `@layer base` | nothing | The app's element defaults: `a`, `svg`, `button`. |
 | `@layer components` | `base` | VokApp's parts. |
-| Tailwind utilities | `components` | One-off changes on one element. |
 | A rule outside a layer, a scoped `<style>` | all layers, whatever their specificity | The screen's own layout. |
 
 So a screen never raises a selector or writes `!important` to restyle a part. A plain `.cols .ui-card { box-shadow: none }`
@@ -345,7 +340,7 @@ When no part fits, add one to VokApp, not to your app.
 ## Where to go next
 
 - [VokApp guide](app.md): routes, actions, forms and live updates.
-- [VHTML](../reference/vhtml.md): the markup language, scoped style and Tailwind.
+- [VHTML](../reference/vhtml.md): the markup language and scoped style.
 - [Components reference](https://github.com/vok-sh/vok/blob/main/app/components/README.md): props and markup of each component, data states and Web
   Components.
 - [Web architecture](../internals/app.md): how the shell, the kernel and the parts fit together.

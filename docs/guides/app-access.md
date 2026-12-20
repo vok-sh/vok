@@ -56,7 +56,7 @@ export function before(props: Pages.Props): Option<Http.Response> {
 :::status{of="vokapp"}
 :::
 
-For standalone HTTP hosts below VokApp, compose routes top-down with `Server.routes<C>()` (`.get`, `.post`, `.put`, `.patch`, `.del`, `.nest`, `.merge`), attach policies once (`.before`, `.wrap`, `.protectOrigin`, `.cors`, `.limit`, `.cached`), and compile with `.build(config)` where `compress` (default `true`), `security` (`Server.SecurityHeaders`), `origin`, and `protectOrigin` apply once at the server edge. Decode inputs with `Server.jsonBody<T>`, `Server.formBody`, and `Server.queryOf`, encode JSON answers with `Server.jsonReply`, and handle requests with `compiled.handle(context, request)`:
+For standalone HTTP hosts below VokApp, compose routes top-down with `Server.routes<C>()` (`.get`, `.post`, `.put`, `.patch`, `.del`, `.nest`, `.merge`), attach policies once (`.before`, `.wrap`, `.protectOrigin`, `.cors`, `.limit`, `.cached`), and compile with `.build(config)` where `compress` (default `true`), `security` (`Server.SecurityHeaders`), `origin`, and `protectOrigin` apply once at the server edge. Decode inputs with `Http.jsonBody<T>`, `Http.formBody`, and `Http.queryOf`, encode JSON answers with `Http.jsonReply`, and handle requests with `compiled.handle(context, request)`:
 
 ```typescript vok
 import {Option} from "vok/core";
@@ -85,13 +85,13 @@ export function buildHost(): Server.Compiled<Site> throws string {
         .cached(cache, 60, ["pages"]);
     const api = Server.routes<Site>()
         .get("/search", (_site, req, _p) => {
-            const q = Server.queryOf(req);
-            return Server.jsonReply({ query: q.get("q") });
+            const q = Http.queryOf(req);
+            return Http.jsonReply({ query: q.get("q") });
         })
         .post("/notes", (_site, req, _p) => {
             try {
-                const body = Server.jsonBody<NoteInput>(req);
-                return Server.jsonReply({ title: body.title }, Http.STATUS_CREATED);
+                const body = Http.jsonBody<NoteInput>(req);
+                return Http.jsonReply({ title: body.title }, Http.STATUS_CREATED);
             } catch (err: Http.Response) {
                 return err;
             }
@@ -101,7 +101,7 @@ export function buildHost(): Server.Compiled<Site> throws string {
         .get("/account", (_site, _req, _p) => Http.text(Http.STATUS_OK, "account"))
         .post("/settings", (_site, req, _p) => {
             try {
-                const form = Server.formBody(req);
+                const form = Http.formBody(req);
                 return Http.text(Http.STATUS_OK, form.get("theme"));
             } catch (err: Http.Response) {
                 return err;

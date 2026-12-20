@@ -341,35 +341,6 @@ that a component writes does not get the class, so a rule reaches it with `:glob
 A scoped rule whose tag, class or id no word of the file names reaches no element. It is an error, so `vok check` shows a
 renamed class, or an element of a child written without `:global`.
 
-**Tailwind v4.** `app/tailwind.vok` runs the official standalone compiler (no Node) over the files of the site and writes the style sheet of only the
-classes they use. The version is pinned in the module with the SHA-256 of each platform's executable: it is fetched once into
-`$VOK_CACHE/tools/tailwind-v4.3.3/`, checked, and run from there (`VOK_TAILWIND` names an executable of your own). The sheet is kept
-(vok/kept) by the content of the files, the tokens and the version, so an unchanged site never starts the compiler.
-
-```typescript vok
-import * as Web from "@vok/app";
-import * as Pages from "@vok/app/pages";
-import * as Sql from "vok/sql";
-import * as Tailwind from "@vok/app/tailwind";
-import * as Tokens from "@vok/app/tokens";
-
-/** The pages of the site. Each server thread makes its own. */
-function site(): Pages.Site { return Pages.site([Pages.markdown("/", "# Home")], [], []); }
-
-/** Serves the site on port 8080, with the style sheet of the Tailwind classes that its files use. */
-export function serve(brand: string): i64 {
-    const tokens = Tokens.css(Web.uiTheme().concat([{ name: "", json: brand }]), true)!;   // the default theme and the brand: @theme
-    const css = Tailwind.stylesheet(["pages"], tokens, "")!;
-    return Pages.appOn(site, [], "data", Sql.open("sqlite:app.db")!, undefined).theme(css).listen(8080);
-}
-```
-
-- `class="p-4 text-brand-500"` and `class:font-bold={bold}` both work: the compiler cannot see a `class:` directive, so the module lists the names after
-  `class:` in the `.vhtml` files as `@source inline(…)`.
-- `app.theme(css)` puts the built-in design system in the `components` layer, so a utility on an element beats a component's default, and the scoped
-  `<style>` of a component beats a utility. Without `.theme`, an app has the design system alone.
-- `dark:` follows the colour scheme of the browser, and `data-theme="dark"` or `"light"` on the root forces it.
-
 **On a terminal.** The same pages run on a terminal (`@vok/app/tui`, a front end of `@vok/app/host` `run`): the engine lays them out on a grid
 of cells of 8 x 16 CSS pixels, where every text is one cell high and a border one cell thick, and `@media (grid)` holds, so a
 page gives its terminal layout there (`1ch`, `1lh`). A box with a border is a frame of box-drawing characters, a picture is
@@ -424,7 +395,7 @@ no import and no Node module (`tools/cli/browserscript.vok`). VokApp's page clie
 | Step | What it adds |
 | --- | --- |
 | `.theme(css)` | A sheet of tokens over the default theme (§6, [Design screens](../guides/design.md)) |
-| `.admin("/admin")` | The list, detail and create screens of each table, for the owner (`@vok/app/admin`); use `.adminWith(prefix, customize, allowNonOwner)` for widgets, detail slots, overrides, and delegated admins |
+| `.admin("/admin")` | The list, detail and create screens of each table, for the owner (`@vok/app/admin`); pass `.admin(prefix, customize, allowNonOwner)` for widgets, detail slots, overrides, and delegated admins |
 | `.signIn(Pages.People(…))` | Many people, signed in by vokapp Auth (§5); `app.account(email, name, password)` makes the owner's account |
 | `.owned(owner)` | One owner who signs in with a password (`Pages.Owner`: address, name, password, secret); no link is mailed |
 | `.actions(made)` | The app's own actions (`Model.action`, `Pages.remote`), beside the five tools of each table and the ones added before; `made` makes them on each thread |
