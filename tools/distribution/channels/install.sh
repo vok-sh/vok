@@ -255,7 +255,8 @@ main() {
 		*) fail "$variable must be an absolute path: $root" ;;
 	esac
 	case "$root" in
-		*[\"\$\`\\]*) fail "$variable cannot contain quotes, \$, backquotes or backslashes: $root" ;;
+		*[\"\$\`\\]* | *'
+'* | *''*) fail "$variable cannot contain quotes, \$, backquotes, backslashes or newlines: $root" ;;
 	esac
 
 	detect_target

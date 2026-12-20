@@ -88,6 +88,16 @@ static const long refused[] = {
     SYS_setuid, SYS_setgid, SYS_setreuid, SYS_setregid, SYS_setresuid, SYS_setresgid,
     SYS_setgroups, SYS_capset, __NR_io_uring_setup, __NR_io_uring_enter, __NR_io_uring_register,
     __NR_fsopen, __NR_fsmount, __NR_move_mount, __NR_open_tree, __NR_mount_setattr, SYS_memfd_create, SYS_pkey_mprotect,
+    SYS_shmget, SYS_shmat, SYS_shmctl,
+#ifdef SYS_pidfd_open
+    SYS_pidfd_open,
+#endif
+#ifdef SYS_pidfd_getfd
+    SYS_pidfd_getfd,
+#endif
+#ifdef __NR_memfd_secret
+    __NR_memfd_secret,
+#endif
 };
 
 /* TENANT adds the rules of an isolated tenant: sockets other than unix and IPv4, and new machine code, are refused. A
@@ -117,13 +127,12 @@ static int filter(int tenant, int offline) {
         program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
     }
     if (offline && !tenant) {
-        /* socket(AF_INET or AF_INET6, ...) fails with EACCES; every other family, and every other call, goes on. */
-        program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 0, 5);
+        /* Allow only AF_UNIX sockets when offline; refuse IPv4, IPv6, VSOCK, PACKET, NETLINK, etc. with EACCES. */
+        program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 0, 4);
         program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
-        program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 2, 0);
-        program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 1, 0);
-        program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+        program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 1, 0);
         program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EACCES & SECCOMP_RET_DATA));
+        program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
     }
     /* Only pathname unix sockets can add a capability after confinement.
      * Handed TCP listeners and their accepted sockets need no socket call. IPv4
@@ -300,8 +309,8 @@ void vok_isolate_if_asked(const char *code, int input, int output) {
     const char *asked = getenv("VOK_ISOLATE");
     if (!asked || strcmp(asked, "1")) return;
 #if defined(__linux__)
-    /* Only a folder below the working directory: an absolute or upward CODE would make outside files executable. */
-    if (code && (!code[0] || code[0] == '/' || strchr(code, '/') || strstr(code, ".."))) { fprintf(stderr, "vok: the isolated code folder must be a name under the working directory\n"); exit(71); }
+    /* Only a folder below the working directory: an absolute, dot, or upward CODE would make outside files executable. */
+    if (code && (!code[0] || strcmp(code, ".") == 0 || code[0] == '/' || strchr(code, '/') || strstr(code, ".."))) { fprintf(stderr, "vok: the isolated code folder must be a name under the working directory\n"); exit(71); }
     if (confine(code, input, output) == 0) { unsetenv("VOK_ISOLATE"); unsetenv("VOK_ISOLATE_CODE"); return; }
     fprintf(stderr, "vok: cannot isolate this process: %s\n", strerror(errno));
 #else
