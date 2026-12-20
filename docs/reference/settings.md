@@ -34,7 +34,6 @@ fails when the code reads a variable that the table does not have.
 | `VOK_BUILD` | Build folder of the checkout; unset, it is build/ in the checkout root. | build, check, run, test, live |
 | `VOK_BUILD_LEVEL` | Optimization level of builds: -O0, -O1, -O2, -Os, or -Oz; unset, build uses -O2, run uses -O0, and --fast uses -O0. | build, run, test |
 | `VOK_LTO` | Link-time optimization mode for size builds (`thin` enables -flto=thin). | build |
-| `VOK_TRUSTED_KEYS` | Comma-separated 64-hex Ed25519 public keys appended to the pinned official root keys when verifying @vok/* packages and signed profiles. | packages |
 | `VOK_MACOS_ARM64_RUNTIME` | Path to the prebuilt macOS arm64 runtime archive used when cross-linking an Apple Silicon executable on a Mac. | build |
 | `VOK_MACOS_X64_RUNTIME` | Path to the prebuilt macOS x86_64 runtime archive used when linking a standalone Intel macOS executable on a Mac. | build |
 | `VOK_NO_SEED` | 1 skips automatic execution of project `seed.vok` during `vok live` and `vok verify`. | live, verify |
@@ -50,12 +49,12 @@ fails when the code reads a variable that the table does not have.
 | `VOK_NODE_LIB` | The folder of Node's lib/ for the VM, instead of the copy in the cache. | program |
 | `VOK_NOTICES` | Set to off to hide the tool's progress lines, such as waits and SDK builds; by default the lines are shown. | build, test |
 | `VOK_SHARED_CACHE` | Folder of units and executables that other machines built, used when their signature is trusted; unset, there is no shared store. | build, check, run, test, live |
-| `VOK_SIGNING_KEY` | File with a 32-byte Ed25519 seed; the machine signs what it builds for a shared store, and deploy signs with it. | build, check, run, test, live |
+| `VOK_SIGNING_KEY` | 64-hex Ed25519 seed or 32-byte seed file used to sign published packages, deployments, and shared build-store artifacts. | build, check, run, test, live, publish, deploy |
 | `VOK_STORE` | Build store that machines share, as ssh://HOST/PATH or a folder; off means none. Unset: no store. A machine saves it with vok env -w. | build, check, run, test, live |
 | `VOK_STORE_GB` | Size of the build store in GB, past which the least recently used entries go; by default 150. | build, check, run, test, live |
 | `VOK_STORE_WAIT` | Set to 1 to wait until a compiler is sent to the build store before the command goes on; by default the send runs in the background. | build, check, run, test, live |
 | `VOK_TAILWIND` | Path of a Tailwind executable to run instead of the pinned compiler that the cache fetches. | program |
-| `VOK_TRUSTED_KEYS` | Comma-separated hex Ed25519 public keys whose signatures a shared cache file must carry. Unset: no shared file is used. | build, check, run, test, live |
+| `VOK_TRUSTED_KEYS` | Comma-separated 64-hex Ed25519 public keys trusted for shared build-cache artifacts and appended to pinned root keys for @vok/* packages. | build, check, run, test, live, packages |
 | `VOK_WINDOWS_RUNTIME` | For a Windows build: the x86_64-pc-windows-gnu folder of the payload (tools/native/payload.vok build) with the runtime and libraries. Both Windows variables are needed, or the build fails with exit 2. | build |
 | `VOK_WINDOWS_TOOLS` | For a Windows build: the work folder of tools/native/payload.vok that holds llvm-mingw. Both Windows variables are needed, or the build fails with exit 2. | build |
 | `VOK_WINDOWS_SUBSYSTEM` | Windows executable subsystem (`windows` links with `-Wl,--subsystem,windows` for console-free GUI applications; unset uses `console`). | build |
@@ -169,10 +168,9 @@ fails when the code reads a variable that the table does not have.
 | --- | --- | --- |
 | `VOK_HOME` | Root directory of the modular Vok installation and global CAS store (default: ~/.vok). | component, get, publish |
 | `VOK_PACKAGE_STORE` | Global content-addressed package store directory (default: $VOK_HOME/store). | component, get |
-| `VOK_INSTALL_PROFILE` | Default component install profile: minimal, dev, or full (default: minimal). | component |
+| `VOK_INSTALL_PROFILE` | Default component install profile: minimal, dev, ai, ml, or full (default: minimal). | component |
 | `VOK_YES` | 1 approves on-demand component downloads without interactive [y/N] prompting (for CI/scripts). | component |
 | `VOK_OFFLINE` | 1 refuses all outbound network downloads and requires local cached artifacts. | component, get |
-| `VOK_SIGNING_KEY` | 64-hex Ed25519 seed (or path to seed file) used by `vok publish` to sign packages. | publish |
 | `VOK_HOST_LLVM` | Folder of host LLVM tools (clang, ld64.lld) for a macOS release built on Linux; unset, the release's own LLVM folder is used, and Linux targets ignore it. | build |
 | `VOK_REGISTRY` | Package registry, as a folder or an HTTP or HTTPS URL; by default it is https://vok.sh/packages. | get, publish |
 | `VOK_REGISTRY_ORG` | Organization that a publish to an HTTPS registry is made for; publish requires it. | publish |
@@ -238,6 +236,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_TESTDATA_RESTORED` | Set to the tree's path once its test data is restored, so that nested test runs do not restore it again. | test |
 | `VOK_TEST_JOBS` | The job tokens of a test run, as FOLDER:N: a test of a test file and an item of a suite each hold one while it runs; the test runner sets it. | test |
 | `VOK_TEST_ALONE` | 1 runs each test of a file in a process of its own, so one test's GPU context does not stay for the next; the test runner sets it for a GPU test file. | test |
+| `VOK_UPDATE_NOTICED` | Set to 1 by the launcher after checking for updates so child invocations do not repeat the check. | upgrade |
 | `VOK_WORKER` | Set to 1 by the runtime in each worker process, so a worker starts no workers and shares the listening port. | program |
 | `VOKPYTHONLIB` | The CPython standard library folder that a Python program loads; the CLI sets it for an installed release. Unset: the path set at build time. | program |
 | `VOK_INSTALLER` | Set by the install script: the path of the signed installer, which vok upgrade runs. | upgrade |

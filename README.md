@@ -157,7 +157,8 @@ Read [the contributor guide](CONTRIBUTING.md#build-and-test) for prerequisites, 
 The shortest source checkout loop is:
 
 ```sh
-# Ubuntu 24.04 / Debian 12+ prerequisites:
+# Ubuntu 24.04 / Debian 13+ prerequisites (LLVM 15+ required, 18+ recommended;
+# on Debian 12 install clang-18 lld-18 from apt.llvm.org and set VOK_CLANG=clang-18):
 sudo apt install clang lld cmake xz-utils zstd curl libssl-dev libsqlite3-dev
 
 bin/vok bootstrap

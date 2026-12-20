@@ -26,7 +26,7 @@ Read [docs/internals/platform.md](docs/internals/platform.md) for cross-stack sh
 
 ## Build and test
 
-On Ubuntu 24.04 or Debian 12+, install the host build prerequisites:
+On Ubuntu 24.04 or Debian 13+ (LLVM 15+ required, 18+ recommended; on Debian 12 install `clang-18 lld-18` from `apt.llvm.org` and set `VOK_CLANG=clang-18`), install the host build prerequisites:
 
 ```sh
 sudo apt install clang lld cmake xz-utils zstd curl libssl-dev libsqlite3-dev
@@ -42,7 +42,7 @@ bin/vok check FILE.vok             # type-check FILE.vok without running it
 bin/vok test FILE.test.vok         # run a single test file
 bin/vok test NAME                  # run all cases and scenario suites under tests/NAME
 bin/vok fmt FILE.vok               # apply canonical formatting and semantics-checked modernizations
-bin/vok structure                  # verify package imports, concepts, duplicates, and generated docs (0 violations)
+bin/vok structure                  # verify package imports, concepts, duplicates, and generated docs (0 new violations)
 bin/vok test language              # run the language specification test suite
 ```
 
