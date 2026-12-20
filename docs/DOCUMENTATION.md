@@ -28,14 +28,14 @@ The same rule is never copied between roles. A page may explain a concept briefl
 | Pre-1.0 maturity, production deployments and adopter support | [`production.md`](production.md) | [`operations/benchmarks.md`](operations/benchmarks.md) |
 | Language meaning and diagnostics | [`reference/language.md`](reference/language.md) | [`guides/language.md`](guides/language.md), [`internals/compiler.md`](internals/compiler.md) |
 | CLI workflow | [`guides/command-line.md`](guides/command-line.md) | [`internals/tools.md`](internals/tools.md) |
-| Building CLI tools (`vok/cli`) | [`guides/cli.md`](guides/cli.md) | [`guides/command-line.md`](guides/command-line.md), [`sdk/README.md`](../sdk/README.md) |
+| Building CLI tools (`vok/cli`) | [`guides/cli.md`](guides/cli.md) | [`guides/command-line.md`](guides/command-line.md), [`sdk/README.md`](https://github.com/vok-sh/vok/blob/main/sdk/README.md) |
 | Editors and the language server | [`guides/editors.md`](guides/editors.md) | [`internals/tools.md`](internals/tools.md), `tools/vscode/README.md` (the extension's store page) |
 | Debugging | [`guides/debugging.md`](guides/debugging.md) | [`internals/tools.md`](internals/tools.md#debugger) |
 | Packages and registries | [`guides/packages.md`](guides/packages.md) | [`reference/settings.md`](reference/settings.md) |
 | VHTML syntax | [`reference/vhtml.md`](reference/vhtml.md) | [`guides/app.md`](guides/app.md), [`internals/app.md`](internals/app.md) |
 | Web application workflow | [`guides/app.md`](guides/app.md) | [`internals/app.md`](internals/app.md) |
 | Desktop windows and terminal UIs | [`guides/desktop-and-tui.md`](guides/desktop-and-tui.md) | [`guides/app.md`](guides/app.md), [`internals/system.md`](internals/system.md) |
-| Built-in formats, 3D and network protocols | [`guides/formats-and-protocols.md`](guides/formats-and-protocols.md) | [`sdk/README.md`](../sdk/README.md), [`guides/command-line.md`](guides/command-line.md) |
+| Built-in formats, 3D and network protocols | [`guides/formats-and-protocols.md`](guides/formats-and-protocols.md) | [`sdk/README.md`](https://github.com/vok-sh/vok/blob/main/sdk/README.md), [`guides/command-line.md`](guides/command-line.md) |
 | Localization of pages | [`guides/app.md`](guides/app.md) (procedure), [`reference/vhtml.md`](reference/vhtml.md) (syntax) | [`internals/localization.md`](internals/localization.md) |
 | Screen design: parts, tokens, themes | [`guides/design.md`](guides/design.md) | [`app/components/README.md`](https://github.com/vok-sh/vok/blob/main/app/components/README.md), [`reference/vhtml.md`](reference/vhtml.md) |
 | Data model and policy | [`guides/model.md`](guides/model.md) | [`guides/data-access.md`](guides/data-access.md) |

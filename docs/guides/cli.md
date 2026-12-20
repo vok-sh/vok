@@ -26,7 +26,7 @@ const myApp = Cli.app("greet", "Print a greeting.", {
     run: (ctx: Cli.Context): i64 => {
         const who = ctx.text("name");
         const count = ctx.int("repeat");
-        const msg = ctx.flag("upper") ? `HELLO ${who}!`.toUpper() : `Hello ${who}!`;
+        const msg = ctx.flag("upper") ? `HELLO ${who}!`.toUpperCase() : `Hello ${who}!`;
         if (ctx.json) {
             ctx.ok(msg);
             return 0;
@@ -73,6 +73,15 @@ Option constraints are declared next to the option via `OptSpec`:
 Declare positional arguments with `Cli.arg(name, help, spec?)` and trailing variadic arguments with `Cli.rest(name, help, spec?)`:
 
 ```vok
+import * as Cli from "vok/cli";
+
+function configureLogging(verbose: bool): Option<i64> {
+    if (verbose) { console.error("verbose logging on"); }
+    return undefined;
+}
+function startServer(port: i64): i64 { console.log(`serving on ${port}`); return 0; }
+function restoreFrom(source: string): i64 { console.log(`restoring ${source}`); return 0; }
+
 const admin = Cli.app("dbctl", "Manage database instances.", {
     options: [
         Cli.flag("verbose", "Verbose logging.", { short: "v", global: true })
@@ -113,7 +122,13 @@ const admin = Cli.app("dbctl", "Manage database instances.", {
 Use `app.exec(args, env?, tty?)` to invoke any declared command in-process and assert on exit status, captured standard output, and captured error output:
 
 ```vok
-const res = myApp.exec(["--name", "Ada", "--json"]);
-assert(res.exit == 0);
-assert(res.out.contains("\"ok\":true"));
+import * as Cli from "vok/cli";
+
+const pingApp = Cli.app("ping", "Check health.", {
+    json: true,
+    run: (ctx: Cli.Context): i64 => { ctx.ok("pong"); return 0; }
+});
+const res = pingApp.exec(["--json"]);
+assert(res.code === 0);
+assert(res.out.includes("\"ok\":true"));
 ```

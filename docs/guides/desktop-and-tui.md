@@ -57,7 +57,7 @@ import * as Win from "vok/window";
 function openMainWindow(): void throws string {
     const win = Win.open((name): Option<string> => sys.environment(name), "Vok App", "dev.example.vokapp", 960, 640);
     // Draw into win.canvas(), call win.present(), and read input via win.next(16).
-    console.log(`opened ${win.title()}`);
+    win.title("Vok App — Ready");
 }
 ```
 

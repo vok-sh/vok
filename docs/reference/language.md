@@ -1313,12 +1313,11 @@ to bytes. Thus you can serialize a typed record field by field.
 as a string of its digits. Use it where a browser reads the JSON: a JavaScript number is a double.
 `parseLines(text)` reads JSON lines: one value per line, blank lines skipped. A `JsonError` names the line.
 
-### `vok/flags`
+### `vok/cli`
 
-`parse(words, valued, switches, others)` reads a command line by one rule for every tool. A flag in `valued` is
-`--name value` or `--name=value`, one in `switches` is `--name`, and a flag may repeat. An unknown flag throws, unless
-`others`: then it stays among the words for a later parse. `Flags.has`, `text`, `all`, `whole` and `real` read the
-flags; `whole` and `real` throw on a value that is not a number.
+Declarative command definitions (`cmd`, `flag`, `text`, `int`, `num`, `choice`, `list`, `size`, `duration`, `path`,
+`arg`, `rest`), strict parsing with environment fallbacks, typed `Context` accessors (`has`, `text`, `whole`, `real`,
+`list`, `rest`), help/completion/schema generation, and testable execution (`exec`) ([CLI guide](../guides/cli.md)).
 
 ### `vok/keys`
 
