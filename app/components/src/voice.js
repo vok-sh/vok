@@ -11,7 +11,7 @@
 // the button calls instead: the microphone streams to a full-duplex model as 16-bit PCM at its rate and its frames play
 // as they come, so it listens while it speaks; data-character (JSON) is who it plays, and its words show in the live
 // line. What to do when is the plain functions below, which `node --test` (or `vok run`) covers without a browser or a
-// microphone (voice.test.js). The page serves this one file as it is: no imports, no build.
+// microphone (voice.test.js). Vite builds this module to dist/voice.js and @vok/app/components/voice exports it.
 
 export const LOUD = 0.015; // the RMS level a voice passes, of 1 (works with browser AGC + noiseSuppression)
 export const START_MS = 120; // loud for this long: the person speaks

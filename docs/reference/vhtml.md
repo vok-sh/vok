@@ -429,7 +429,7 @@ no import and no Node module (`tools/cli/browserscript.vok`). VokApp's page clie
 | `.owned(owner)` | One owner who signs in with a password (`Pages.Owner`: address, name, password, secret); no link is mailed |
 | `.actions(made)` | The app's own actions (`Model.action`, `Pages.remote`), beside the five tools of each table and the ones added before; `made` makes them on each thread |
 | `.mount(m)` | Answers that stream beside the pages (§5) |
-| `.view(name, views)`, `.built(dist, names)`, `.components(names)`, `.protectFiles()` | Data views, built Web Components (`components` finds app/components' build), owner-only files |
+| `.view(name, views)`, `.enhance(tag, script, style)`, `.enhanceElement(element)`, `.protectFiles()` | Data views, Web Components (`@vok/app/components/*`), owner-only files |
 | `.listening(run)` | `run` once the port listens, before the first request: a program that opens a window on its own server |
 | `.at(path)` | Serves on the Unix socket PATH instead of a port: a program's own front end reaches it there and no other program sees a port (`@vok/app/host`) |
 

@@ -1,4 +1,4 @@
-//#region src/terminal/ui.js
+// src/terminal/ui.js
 function e(e, t = {}, ...n) {
 	let [r, ...i] = e.split("."), a = document.createElement(r || "div");
 	i.length && (a.className = i.join(" "));
@@ -111,8 +111,7 @@ function a(t, r) {
 		}
 	}, t.icon ? n(t.icon) : e("span.gt-i"), e("span.gt-label", { text: t.label }), t.hint ? e("kbd", { text: t.hint }) : null, t.checked ? n("check") : null)));
 }
-//#endregion
-//#region src/terminal/link.js
+// src/terminal/link.js
 var o = (e) => new Promise((t) => setTimeout(t, e));
 async function s(e, t, n) {
 	if (n) return await n() || {};
@@ -218,7 +217,7 @@ var u = class extends EventTarget {
 		}, t.onclose = () => {
 			this.open = !1, this.ws === t && (this.ws = null);
 			for (let e of this.waiting.values()) e.reject(/* @__PURE__ */ Error("the connection to the Computer closed"));
-			this.waiting.clear(), !this.stopped && (this.dispatchEvent(new CustomEvent("state", { detail: n || this.failures < 3 ? "down" : "unavailable" })), this.retry());
+			this.waiting.clear(), this.stopped || (this.dispatchEvent(new CustomEvent("state", { detail: n || this.failures < 3 ? "down" : "unavailable" })), this.retry());
 		};
 	}
 	async retry() {
@@ -309,8 +308,7 @@ async function p(e, t, n, r, i, a) {
 	}));
 	return s.binaryType = "arraybuffer", s;
 }
-//#endregion
-//#region node_modules/.pnpm/@xterm+xterm@6.0.0/node_modules/@xterm/xterm/lib/xterm.mjs
+// node_modules/.pnpm/@xterm+xterm@6.0.0/node_modules/@xterm/xterm/lib/xterm.mjs
 var m = Object.defineProperty, h = Object.getOwnPropertyDescriptor, g = (e, t) => {
 	for (var n in t) m(e, n, {
 		get: t[n],
@@ -3141,7 +3139,7 @@ var Cr = class extends O {
 	_computeScore(e, t) {
 		if (Math.abs(e.deltaX) > 0 && Math.abs(e.deltaY) > 0) return 1;
 		let n = .5;
-		if ((!this._isAlmostInt(e.deltaX) || !this._isAlmostInt(e.deltaY)) && (n += .25), t) {
+		if (this._isAlmostInt(e.deltaX) && this._isAlmostInt(e.deltaY) || (n += .25), t) {
 			let r = Math.abs(e.deltaX), i = Math.abs(e.deltaY), a = Math.abs(t.deltaX), o = Math.abs(t.deltaY), s = Math.max(Math.min(r, a), 1), c = Math.max(Math.min(i, o), 1), l = Math.max(r, a), u = Math.max(i, o);
 			l % s === 0 && u % c === 0 && (n -= .5);
 		}
@@ -3518,7 +3516,7 @@ var Br = class {
 		})), this._register(this._bufferService.onScroll(() => {
 			this._lastKnownBufferLength !== this._bufferService.buffers.normal.lines.length && (this._refreshDrawHeightConstants(), this._refreshColorZonePadding());
 		})), this._register(this._renderService.onRender(() => {
-			(!this._containerHeight || this._containerHeight !== this._screenElement.clientHeight) && (this._queueRefresh(!0), this._containerHeight = this._screenElement.clientHeight);
+			this._containerHeight && this._containerHeight === this._screenElement.clientHeight || (this._queueRefresh(!0), this._containerHeight = this._screenElement.clientHeight);
 		})), this._register(this._coreBrowserService.onDprChange(() => this._queueRefresh(!0))), this._register(this._optionsService.onSpecificOptionChange("overviewRuler", () => this._queueRefresh(!0))), this._register(this._themeService.onChangeColors(() => this._queueRefresh())), this._queueRefresh(!0);
 	}
 	get _width() {
@@ -4899,7 +4897,7 @@ var ma = 50, ha = 15, ga = 50, _a = 500, va = /* @__PURE__ */ RegExp("\xA0", "g"
 			let e = n.lines.get(this._model.selectionEnd[1]);
 			e && e.hasWidth(this._model.selectionEnd[0]) === 0 && this._model.selectionEnd[0] < this._bufferService.cols && this._model.selectionEnd[0]++;
 		}
-		(!t || t[0] !== this._model.selectionEnd[0] || t[1] !== this._model.selectionEnd[1]) && this.refresh(!0);
+		t && t[0] === this._model.selectionEnd[0] && t[1] === this._model.selectionEnd[1] || this.refresh(!0);
 	}
 	_dragScroll() {
 		if (this._model.selectionEnd && this._model.selectionStart && this._dragScrollAmount) {
@@ -4925,7 +4923,7 @@ var ma = 50, ha = 15, ga = 50, _a = 500, va = /* @__PURE__ */ RegExp("\xA0", "g"
 	}
 	_fireEventIfSelectionChanged() {
 		let e = this._model.finalSelectionStart, t = this._model.finalSelectionEnd, n = !!e && !!t && (e[0] !== t[0] || e[1] !== t[1]);
-		n ? !e || !t || (!this._oldSelectionStart || !this._oldSelectionEnd || e[0] !== this._oldSelectionStart[0] || e[1] !== this._oldSelectionStart[1] || t[0] !== this._oldSelectionEnd[0] || t[1] !== this._oldSelectionEnd[1]) && this._fireOnSelectionChange(e, t, n) : this._oldHasSelection && this._fireOnSelectionChange(e, t, n);
+		n ? !e || !t || this._oldSelectionStart && this._oldSelectionEnd && e[0] === this._oldSelectionStart[0] && e[1] === this._oldSelectionStart[1] && t[0] === this._oldSelectionEnd[0] && t[1] === this._oldSelectionEnd[1] || this._fireOnSelectionChange(e, t, n) : this._oldHasSelection && this._fireOnSelectionChange(e, t, n);
 	}
 	_fireOnSelectionChange(e, t, n) {
 		this._oldSelectionStart = e, this._oldSelectionEnd = t, this._oldHasSelection = n, this._onSelectionChange.fire();
@@ -5976,7 +5974,7 @@ var qa = 4294967295, Ja = class {
 	}
 	scroll(e, t = !1) {
 		let n = this.buffer, r;
-		r = this._cachedBlankLine, (!r || r.length !== this.cols || r.getFg(0) !== e.fg || r.getBg(0) !== e.bg) && (r = n.getBlankLine(e, t), this._cachedBlankLine = r), r.isWrapped = t;
+		r = this._cachedBlankLine, r && r.length === this.cols && r.getFg(0) === e.fg && r.getBg(0) === e.bg || (r = n.getBlankLine(e, t), this._cachedBlankLine = r), r.isWrapped = t;
 		let i = n.ybase + n.scrollTop, a = n.ybase + n.scrollBottom;
 		if (n.scrollTop === 0) {
 			let e = n.lines.isFull;
@@ -8619,13 +8617,13 @@ var fs = class extends O {
 			if (t.classList.contains("xterm")) break;
 			if (t.classList.contains("xterm-hover")) return;
 		}
-		(!this._lastBufferCell || t.x !== this._lastBufferCell.x || t.y !== this._lastBufferCell.y) && (this._handleHover(t), this._lastBufferCell = t);
+		this._lastBufferCell && t.x === this._lastBufferCell.x && t.y === this._lastBufferCell.y || (this._handleHover(t), this._lastBufferCell = t);
 	}
 	_handleHover(e) {
 		this._activeLine !== e.y || this._wasResized ? (this._clearCurrentLink(), this._askForLink(e, !1), this._wasResized = !1) : this._currentLink && this._linkAtPosition(this._currentLink.link, e) || (this._clearCurrentLink(), this._askForLink(e, !0));
 	}
 	_askForLink(e, t) {
-		(!this._activeProviderReplies || !t) && (this._activeProviderReplies?.forEach((e) => {
+		this._activeProviderReplies && t || (this._activeProviderReplies?.forEach((e) => {
 			e?.forEach((e) => {
 				e.link.dispose && e.link.dispose();
 			});
@@ -9039,7 +9037,7 @@ var ms = class extends es {
 		if (this._keyDownHandled = !1, this._keyDownSeen = !0, this._customKeyEventHandler && this._customKeyEventHandler(e) === !1) return !1;
 		let t = this.browser.isMac && this.options.macOptionIsMeta && e.altKey;
 		if (!t && !this._compositionHelper.keydown(e)) return this.options.scrollOnUserInput && this.buffer.ybase !== this.buffer.ydisp && this.scrollToBottom(!0), !1;
-		!t && (e.key === "Dead" || e.key === "AltGraph") && (this._unprocessedDeadKey = !0);
+		t || e.key !== "Dead" && e.key !== "AltGraph" || (this._unprocessedDeadKey = !0);
 		let n = ns(e, this.coreService.decPrivateModes.applicationCursorKeys, this.browser.isMac, this.options.macOptionIsMeta);
 		if (this.updateCursorStyle(e), n.type === 3 || n.type === 2) {
 			let t = this.rows - 1;
@@ -15219,8 +15217,7 @@ function np(e, t) {
 function rp(e = Math.random) {
 	return `t-${Array.from({ length: 8 }, () => Math.floor(e() * 36).toString(36)).join("")}`;
 }
-//#endregion
-//#region src/terminal/theme.js
+// src/terminal/theme.js
 var ip = {
 	background: "#fbfbfc",
 	foreground: "#1f2328",
@@ -15310,8 +15307,7 @@ function cp(e, t) {
 		s[e] = a[t], s[`bright${e[0].toUpperCase()}${e.slice(1)}`] = sp(t === 0 ? sp(a[0]) : a[t]);
 	}), s;
 }
-//#endregion
-//#region src/webcap.js
+// src/webcap.js
 function lp(e) {
 	let t = document.createElement("textarea");
 	t.value = e, t.setAttribute("readonly", ""), t.style.cssText = "position:fixed;opacity:0;left:-9999px", document.body.appendChild(t), t.select();
@@ -15329,8 +15325,7 @@ function up(e) {
 function dp() {
 	return !navigator.clipboard?.readText || !window.isSecureContext ? Promise.reject(/* @__PURE__ */ Error("Clipboard paste requires HTTPS or localhost.")) : navigator.clipboard.readText();
 }
-//#endregion
-//#region src/terminal/pane.js
+// src/terminal/pane.js
 var fp = 25e3, pp = class extends EventTarget {
 	constructor(e, t) {
 		super(), this.ctx = e, this.session = t, this.state = "connecting", this.note = "", this.ws = null, this.queue = "", this.failures = 0, this.disposed = !1, this.timer = null, this.ping = null, this.gone = !1, this.cols = 0, this.rows = 0, this.output = 0, this.closedAt = 0, this.el = document.createElement("div"), this.el.className = "gt-pane", this.el.dataset.session = t, this.el.hidden = !0, this.screen = document.createElement("div"), this.screen.className = "gt-screen", this.el.append(this.screen), e.root.append(this.el);
@@ -15399,7 +15394,7 @@ var fp = 25e3, pp = class extends EventTarget {
 			} catch {}
 			else this.output += e.data.byteLength, this.term.write(new Uint8Array(e.data)), this.dispatchEvent(new Event("output"));
 		}, e.onclose = (t) => {
-			clearInterval(this.ping), this.ws === e && (this.ws = null, !this.disposed && (this.closedAt = Date.now(), this.dispatchEvent(new CustomEvent("ended", { detail: t.code })), this.lost(this.state === "closed" && this.note ? this.note : "Disconnected.", !1)));
+			clearInterval(this.ping), this.ws === e && (this.ws = null, this.disposed || (this.closedAt = Date.now(), this.dispatchEvent(new CustomEvent("ended", { detail: t.code })), this.lost(this.state === "closed" && this.note ? this.note : "Disconnected.", !1)));
 		}, e.onerror = () => {});
 	}
 	lost(e, t) {
@@ -15433,7 +15428,7 @@ var fp = 25e3, pp = class extends EventTarget {
 	}
 	input(e) {
 		let t = e;
-		e.length === 1 && this.ctx.mods.any() && (t = Kf(e, this.ctx.mods.take())), !this.ctx.intercept?.(this, t) && (this.send(t), this.dispatchEvent(new Event("typed")));
+		e.length === 1 && this.ctx.mods.any() && (t = Kf(e, this.ctx.mods.take())), this.ctx.intercept?.(this, t) || (this.send(t), this.dispatchEvent(new Event("typed")));
 	}
 	send(e) {
 		return this.ws?.readyState === 1 ? (this.ws.send(new TextEncoder().encode(e)), !0) : (this.queue = (this.queue + e).slice(-4096), !1);
@@ -15805,8 +15800,7 @@ function Dp(e, t) {
 		e.removeEventListener("pointerdown", o), e.removeEventListener("pointermove", s), e.removeEventListener("pointerup", c), e.removeEventListener("pointercancel", l);
 	};
 }
-//#endregion
-//#region src/terminal.js
+// src/terminal.js
 var Op = 6, kp = [
 	"bash",
 	"zsh",
@@ -16008,7 +16002,7 @@ var Op = 6, kp = [
 		}), e(this.stage, "dragover", (e) => {
 			this.drop.hidden || e.preventDefault();
 		}), e(this.stage, "dragleave", (e) => {
-			(e.target === this.drop || !this.stage.contains(e.relatedTarget)) && (this.drop.hidden = !0);
+			e.target !== this.drop && this.stage.contains(e.relatedTarget) || (this.drop.hidden = !0);
 		}), e(this.stage, "drop", (e) => {
 			this.drop.hidden || (e.preventDefault(), this.drop.hidden = !0, this.upload([...e.dataTransfer.files]));
 		}), e(this.stage, "paste", (e) => {
@@ -16765,4 +16759,3 @@ var Op = 6, kp = [
 	}
 };
 customElements.define("vok-terminal", Ip);
-//#endregion
