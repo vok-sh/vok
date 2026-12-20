@@ -1163,7 +1163,11 @@ int vok_test_main(int argc,char **argv,const Vok_Test *tests,int32_t count) {
     /* No fork: the tests run here, one after another, each in its own World. A macOS child forked without exec
      * cannot reach system services (XPC), so Metal could not compile a kernel there. */
     /* The verdicts go to a copy of stdout: run_test points descriptor 1 at the caught output while a test runs. */
+#ifdef _WIN32
     FILE *scratch=tmpfile();int verdict=scratch?dup(1):-1;FILE *verdicts=verdict>=0?fdopen(verdict,"w"):NULL;
+#else
+    FILE *scratch=tmpfile();int verdict=scratch?fcntl(1,F_DUPFD_CLOEXEC,0):-1;FILE *verdicts=verdict>=0?fdopen(verdict,"w"):NULL;
+#endif
     if(!verdicts){perror("tests");return 2;}
     int failed=0;
     for(int32_t k=0;k<picked;k++){failed+=run_test(verdicts,fileno(scratch),&tests[chosen[k]]);fflush(verdicts);}
