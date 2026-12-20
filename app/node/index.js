@@ -19,14 +19,27 @@ globalThis.sys = ambient();
 
 /** The app of OPTIONS over the pages folder beside the program. */
 export function app(options = undefined, site = undefined) {
-    return {
+    const cfg = { ...(options || {}) };
+    const built = {
+        cors(prefix, config = {}) {
+            cfg.cors = [...(cfg.cors || []), { prefix, cors: config }];
+            return built;
+        },
+        throttle(prefix, max, windowMs, proxies = []) {
+            cfg.throttles = [...(cfg.throttles || []), { prefix, max, windowMs, proxies }];
+            return built;
+        },
+        threads(count) { cfg.threads = count; return built; },
+        origin(value) { cfg.origin = value; return built; },
+        public(dir) { cfg.publicDir = dir; return built; },
         async listen(port = 8080) {
-            if (site !== undefined) return Start.App$listen(Start.app(options, site), port);
+            if (site !== undefined) return Start.App$listen(Start.app(cfg, site), port);
             const folder = path.dirname(path.resolve(process.argv[1]));
             const routes = await javascriptSite(folder);
-            if (routes === "") { return Start.App$listen(Start.app(options), port); }
+            if (routes === "") { return Start.App$listen(Start.app(cfg), port); }
             const found = await import(pathToFileURL(routes).href);
-            return Start.App$listen(Start.app(options, found.site), port);
+            return Start.App$listen(Start.app(cfg, found.site), port);
         },
     };
+    return built;
 }
