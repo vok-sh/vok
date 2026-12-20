@@ -175,7 +175,6 @@ pages by hand, its own shell, its own listening or sessions imports `vokapp/serv
 | Inputs and answers | `fields` (a request's text fields), `validatedInputs` and `ValidatedInputs` (typed values and checked files from one multipart parse), `inputs` (the typed row of a Shape), `uploads` (the checked files of its @File fields), `rejected`, `wantsPage` (a browser asks for a page, so an app can show a refusal in its own layout), `answer`, `act`, `respond`, `changes`; live: `live` (the element attributes), `refresh` (the page again), `channel` (the page's live channel: one WebSocket at `/_s`) | `app/app.vok` |
 | The app's secret | `secret` | `app/app.vok` |
 | Signed webhooks | `webhook`, `verifyWebhook`, `WebhookOptions`, `WebhookEvent`, `webhookIdempotency` (the deliveries that came before, kept in the database: `WebhookDelivery`, `WebhookSeen`) | `app/app.vok` |
-| Events between the parts of a server | `Events` (`EventBus`, `BusEvent`) | `app/events.vok` |
 
 `Http.progressive(render, release)` owns a streamed response. HTTP/1, multiplexed replies and `Http.play` release
 the plan after use, including when an earlier pipelined write fails before `render` starts. An adapter that refuses
