@@ -75,8 +75,8 @@ Build the bench once, copy it to the GPU host, and run it there:
 
 ```sh
 bin/vok build bench/ai/llm/run.vok -o $S/llmrun
-bin/vok build tools/ai/main.vok -o $S/gizai
-scp $S/llmrun $S/gizai gpu-host:/tmp/vok/llm/
+bin/vok build tools/ai/main.vok -o $S/vok-ai
+scp $S/llmrun $S/vok-ai gpu-host:/tmp/vok/llm/
 ssh gpu-host 'cd /tmp/vok/llm && CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 ./llmrun speed models/q27-4 1 4'
 ```
 

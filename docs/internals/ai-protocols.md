@@ -31,7 +31,7 @@ description: "The model files and APIs of Vok AI: the hub, weights, OpenAI and A
 ### `vok/signin`
 
 - The giz.ai sign-in that `giz auth login` saves: `credentials(base, rejected)` gives a bearer token,
-  `@vok/ai/netops/gateway` supplies `vokcloudApi(pool)` for VokCloud's AI Gateway with the account's token (`VOKCLOUD_TOKEN` or `GIZ_TOKEN` first), and
+  `@vok/ai/netops/gateway` supplies `vokcloudApi(pool)` for VokCloud's AI Gateway with the account's token (`VOKCLOUD_TOKEN` first), and
   `signedIn()` whether there is one. `deviceStart(base)` and `deviceFinish(base, device)` sign in with a code the
   person enters on any device, as `giz auth login --device` does (it waits for them); `deviceAsk(base, device)` asks
   once, for a page's button.
