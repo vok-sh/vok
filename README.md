@@ -49,7 +49,7 @@ Prefer not to pipe to `sh`? Download a release archive directly and verify its *
 
 ### 1. Build and verify a static native binary
 
-The first run fetches the compiler and native tools (on Linux x64, ~100 MiB download, ~347 MiB on disk; check with `vok component list`):
+The first run fetches the compiler and native tools (on Linux x64, ~100 MiB download, ~347 MiB on disk; check with `vok component list`). Cold first builds take ~5–15 s while compiling and caching SDK units; subsequent builds finish in ~1 s:
 
 ```sh
 vok init hello && cd hello
@@ -71,9 +71,11 @@ Open `http://127.0.0.1:8080` in two tabs and edit a todo: the other tab updates 
 Or start with the TypeScript template (`vok init my-ts-app --template todo-ts && cd my-ts-app && vok live app.ts`, walked through in the [Todo lab](docs/labs/todo-app.md)).
 
 **Coming from TypeScript / Node / Next.js?**
-- **`.ts` vs `.vok`:** Use `.ts` for standard TypeScript (`node:*` / Web APIs); use `.vok` for `mut` aliasing checks, `T throws E`, `.vhtml` pages, and GPU kernels ([TypeScript differences](docs/reference/typescript.md)).
-- **Client UI:** Server-rendered `.vhtml` patched over one WebSocket (`/_s`) with zero React hydration; drop into client islands (`data-own`, Web Components, or compiled Wasm) where needed.
-- **npm interop:** Third-party Node/npm packages run in-process via `@vok/vm` (**Preview**; native Vok code compiles to LLVM).
+- **`.ts` vs `.vok` (and `.vhtml`):**
+  - **`.vok`** → compiled natively through LLVM (`~1.2 MB` static binary) with `mut` aliasing checks (`E_BORROW`), `T throws E`, and GPU kernels.
+  - **`.ts` (with `"vok"` in `package.json`, no npm imports)** → compiled natively through LLVM (`~1.2 MB` static binary); use `node:*` / Web APIs ([TypeScript differences](docs/reference/typescript.md)).
+  - **`.ts` importing third-party npm packages** → runs in-process via `@vok/vm` (**Preview**).
+  - **`.vhtml` live pages** → work in **both** native `.vok` (`--template todo`) and TypeScript (`--template todo-ts`) projects: server-rendered and patched over one WebSocket (`/_s`) with zero React hydration (use `data-own`, Web Components, or Wasm for client islands).
 - **Databases:** SQLite out of the box, PostgreSQL, or embedded/server VokDB (`vok db`).
 
 ### 3. Run local LLM inference or VokDB

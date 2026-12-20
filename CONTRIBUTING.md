@@ -38,7 +38,7 @@ Shallow clones bootstrap from the checked-out SDK. Full clones can reuse the SDK
 
 ```sh
 bin/vok bootstrap                  # build the compiler to a two-stage fixed point (once, and after editing compiler/)
-bin/vok check FILE.vok             # type-check FILE.vok and run impacted tests
+bin/vok check FILE.vok             # type-check FILE.vok without running it
 bin/vok test FILE.test.vok         # run a single test file
 bin/vok test NAME                  # run all cases and scenario suites under tests/NAME
 bin/vok fmt FILE.vok               # apply canonical formatting and semantics-checked modernizations

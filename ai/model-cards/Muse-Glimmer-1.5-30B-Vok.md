@@ -59,10 +59,10 @@ We repeated the conversion from the pinned BF16 target and assistant on this mac
 ## Start a local server
 
 [Install Vok](https://vok.sh/docs/quickstart). Use [Vok 82df42c55](https://github.com/vok-sh/vok/commit/82df42c554deefc0b4d5be2989e33c5be7817139) or a later build for tool calls and package files.
-Use `vok llm serve --help` to check the options in your build.
+Use `vok serve --help` to check the options in your build.
 
 ```sh
-vok llm serve glimmer=vok-sh/Muse-Glimmer-1.5-30B-Vok --device gpu:0 --port 8000 --slots 1 --context 32768 --kv 8 --draft block --drafts 127
+vok serve glimmer=vok-sh/Muse-Glimmer-1.5-30B-Vok --device gpu:0 --port 8000 --slots 1 --context 32768 --kv 8 --draft block --drafts 127
 ```
 
 The first start downloads the weights, compiles kernels and tunes the GPU. Later starts reuse local files.
@@ -339,7 +339,7 @@ For the published package, run the following commands. For the other column, cha
 
 ```sh
 vok llm pull vok-sh/Muse-Glimmer-1.5-30B-Vok@c1cc898ad64f557ef240d21a2088a77f253ab174
-vok llm serve glimmer=/path/from/pull --device gpu:0 --port 8000 \
+vok serve glimmer=/path/from/pull --device gpu:0 --port 8000 \
   --context 32768 --slots 32 --rows 1024 --kv 8 --prefix off \
   --draft block --drafts 127
 ```

@@ -6,9 +6,9 @@ Apache-2.0 disk, ordered-record, and S3-compatible object storage primitives sha
 
 | File | Role |
 | --- | --- |
-| `disk.vok` | Direct/buffered disk I/O, space/IO resource policies (`hostPolicy`, `diskOf`), and crash-safe fsync primitives |
+| `disk.vok` | Buffered disk I/O (`vok/system`), space/IO resource policies (`hostPolicy`, `diskOf`), crash-safe fsync, and fault injection |
 | `store.vok` | Append-only WAL segments, checksummed frames, checkpoints, and crash recovery |
-| `ordered.vok` | Ordered key-value LSM/B-tree index with range scans, compaction, and snapshots |
+| `ordered.vok` | Copy-on-write B+tree index with ordered range scans, checkpoints, and point-in-time snapshots |
 | `object.vok` | Content-addressed object store, multipart uploads, range reads, and garbage collection |
 | `catalog.vok` | Bucket, object metadata, and prefix-listing catalog |
 | `s3.vok` | S3-compatible HTTP gateway, SigV4 verification, presigned URLs, and XML/range responses |

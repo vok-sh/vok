@@ -227,7 +227,7 @@ Hitting an issue on any **△** combination? Open an issue at [github.com/vok-sh
 | OS / Platform | Status | Notes |
 | --- | :---: | --- |
 | **Linux x86-64** (Ubuntu 18.04+ / Debian 10+ / RHEL 8+, `glibc 2.27+`) | **✓** | Primary verified platform (CUDA, ROCm/HIP, CPU). |
-| **macOS Apple Silicon (`arm64`)** | **✓** | Verified on M4 Pro (48 GB) with `Qwen4-35B-A3B` via Metal. |
+| **macOS Apple Silicon (`arm64`)** | **△** | Active preview; verified on M4 Pro (48 GB) with `Qwen4-35B-A3B` via Metal. |
 | **Windows x64** (Preview) | **△** | Native binary (`install.ps1`), active preview with WDDM VRAM limit, iGPU selection, and VRAM unload fixes; AMD HIP loader awaits physical GPU verification. |
 | **Linux x86-64 (Alpine / `musl`)** | **△** | Static toolchain and CPU inference run; vendor GPU drivers require `glibc`, so `musl` runs CPU-only. |
 | **macOS Intel (`x86_64`)** | **△** | CLI & CPU fallback (Metal compute targets Apple Silicon); unbenchmarked. |
@@ -244,7 +244,7 @@ Hitting an issue on any **△** combination? Open an issue at [github.com/vok-sh
 | **NVIDIA CUDA** (Linux) | **Turing / older** (`sm_75` and below) | **△** | Scalar fallback without Tensor Cores (community GTX 1080 Ti run on VokBench). |
 | **AMD ROCm/HIP** (Linux) | **RDNA 3 / 3.5** (`gfx11xx`: Strix Halo, RX 7900) | **✓ / △** | **✓** Strix Halo (`gfx1151`, including 512 MB BIOS carveout UMA). **△** Discrete RX 7900 in preview. |
 | **AMD ROCm/HIP** (Linux) | **RDNA 4 (`gfx12xx`) / CDNA (`gfx90a`+) / RDNA 2** | **△** | Kernels shipped; community RX 6800 & 9070 XT runs on VokBench. |
-| **Apple Metal** (macOS) | **Apple Silicon (`arm64`)** | **✓** | **✓** M4 Pro (48 GB) verified; Windows NVIDIA/AMD in active preview above. |
+| **Apple Metal** (macOS) | **Apple Silicon (`arm64`)** | **△** | **△** Active preview; M4 Pro (48 GB) verified; Windows NVIDIA/AMD in active preview above. |
 | **Multi-GPU (single node) & CPU** | Pipeline (`--device gpu:0,1`) / Replica (`--gpus`) / CPU | **✓ / △** | **✓** 2-GPU pipelining verified on 2× RTX 4070 Ti SUPER; multi-replica & CPU fallback shipped. |
 | **Intel Arc / Vulkan / SYCL / WebGPU** | — | **—** | Not supported. |
 
@@ -252,7 +252,7 @@ Hitting an issue on any **△** combination? Open an issue at [github.com/vok-sh
 
 ## 🎯 Quantization & Technical Notes
 
-- **Precision & KV cache:** NVFP4 linears, FP8 LM head, 8-bit router/indexer, BF16/FP32 norms/embeddings, and Q4_0 hashed n-grams (`11.52 GB` in host RAM vs `41 GB` BF16). Supports `--kv 16|8|4|2|nv4` (`--kv nv4` is NVIDIA Blackwell only; on RTX 4090 with NVFP4 weights, `--kv 2` measures perplexity `5.942` vs `5.733` at `--kv 16`). Pass `--exact` for strict FP32 accumulation (independent BF16-vs-NVFP4 MMLU/PPL suite not yet published).
+- **Precision & KV cache:** NVFP4 linears, FP8 LM head, 8-bit router/indexer, BF16/FP32 norms/embeddings, and Q4_0 hashed n-grams (`11.52 GB` in host RAM vs `41 GB` BF16). Supports `--kv 16|8|4|2|nv4` (`--kv nv4` uses native FP4 tensor cores on NVIDIA Blackwell `sm_120`/`sm_121` and decodes in the kernel on other GPUs; the automatic KV picker chooses `nv4` only on `sm_120`/`sm_121`. On RTX 4090 with NVFP4 weights, `--kv 2` measures perplexity `5.942` vs `5.733` at `--kv 16`). Pass `--exact` for strict FP32 accumulation (independent BF16-vs-NVFP4 MMLU/PPL suite not yet published).
 - **Hardware & API notes:** `POST /v1/sleep` (CUDA VMM) is Linux NVIDIA CUDA only (use `/api/models/unload` on other OSes/GPUs); video inputs require `ffmpeg` on `PATH` and `data:...;base64` URLs (`2 fps`, max `32` frames).
 - **Drafting & storage:** Logit-shaping options (`response_format`, penalties, `logit_bias`, `logprobs`) run without speculative drafts. Models cache in `~/.local/share/vok/models` (`VOK_MODELS`, supports `HF_TOKEN` / `HF_ENDPOINT`).
 

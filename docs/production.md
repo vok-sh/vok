@@ -41,7 +41,7 @@ Scale as measured on 2026-12-11; daily figures are the average of the 7 days bef
 
 ### giz.ai inference fleet
 
-Every GPU process on the fleet is a Vok server (`vok ai` for media, `vok llm serve` for the language
+Every GPU process on the fleet is a Vok server (`vok ai` for media, `vok serve` for the language
 model); none runs Python. A new build goes live by closing intake (`POST /v1/intake/close`), letting running
 requests finish, swapping the binary, and passing a health and golden-output check.
 

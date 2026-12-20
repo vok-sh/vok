@@ -38,13 +38,16 @@ curl -fsSL https://vok.sh/api/releases -o releases.json
 curl -fsSL https://vok.sh/api/releases.sig | tr -d '[:space:]' | xxd -r -p > releases.sig
 openssl pkeyutl -verify -pubin -inkey vok-release.pub.pem -rawin -in releases.json -sigfile releases.sig
 
-# Then download your target installer URL from releases.json and check its SHA-256:
-curl -fsSLO https://github.com/vok-sh/vok/releases/latest/download/SHA256SUMS
-sha256sum -c --ignore-missing SHA256SUMS
+# Then extract the installer URL and its content-addressed SHA-256 from the Ed25519-signed releases.json:
+# (replace TARGET with e.g. x86_64-unknown-linux-gnu, aarch64-apple-darwin, or x86_64-pc-windows-gnu)
+TARGET="x86_64-unknown-linux-gnu"
+URL=$(jq -r --arg t "$TARGET" '.[] | select(.target == $t) | .installer' releases.json)
+SHA="${URL##*/}"
+curl -fsSL "$URL" -o vok-installer
+echo "$SHA  vok-installer" | sha256sum -c -
 ```
 
-**Non-interactive CI / agent setup.** Set `VOK_YES=1` (or pass `--yes` / `-y`) so modular components install without
-prompting, and `VOK_OFFLINE=1` to refuse network access after setup:
+**Non-interactive CI / agent setup.** Core toolchain components (`compiler`, `native`) download on first build; optional components (`llm`, `db`, `vm`, `embedded`, etc.) prompt for `[y/N]` approval unless you pass `--yes` (`-y`) or set `VOK_YES=1`. Set `VOK_OFFLINE=1` to refuse all network access (including daily update checks) after setup:
 
 ```sh
 VOK_YES=1 vok component add --yes compiler native
@@ -149,7 +152,7 @@ The result is a native executable that holds the runtime: copy it to a machine w
 
 | Task | How |
 | --- | --- |
-| Upgrade | `vok component upgrade --yes` |
+| Upgrade | `vok upgrade` |
 | Pin a project's version | `vok init` writes `vok.json` (TypeScript templates use the `vok` section of `package.json`). `VOK_VERSION=VERSION` selects a version for one command. |
 | Use an editor | `vok vscode` installs the Vok extension into VS Code; it finds VS Code where it was installed, or says how to install it. Other editors start `vok lsp` and `vok debug --dap` ([editors](guides/editors.md), [debugging](guides/debugging.md)). |
 | Uninstall | `vok uninstall` |

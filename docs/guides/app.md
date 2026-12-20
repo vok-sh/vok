@@ -26,7 +26,7 @@ Choose an entry file and model declaration. The page parser accepts both URL and
 
 ```vok sketch
 // main.vok — native Vok app entry (pages/ directory routing, .tables, SQLite at data/app.db)
-import {app} from "@vok/app/pages";
+import {app} from "@vok/app";
 import {tables} from "./.tables";
 import {site} from "./pages/.routes";
 
