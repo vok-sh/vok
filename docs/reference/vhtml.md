@@ -307,6 +307,14 @@ again. A watch shared by pages with one query needs a feed in Data and is not bu
 `tbl.where(row => cond, { order: "text desc", limit: 5 })` reads the first rows of that order (`order` is a literal of field names, `limit` a
 value of the page). `tbl.removeWhere(row => cond)` deletes every row that the condition selects, as the person may, and stops at the first refusal.
 
+**Grouping, distinct keys, and best row per group.** The database evaluates `group`, `distinct`, and `first` (never an in-memory scan):
+
+- `tbl.group(row => key, { alias: agg, ... }, { where?, order?, limit? })` groups rows by one field (`row => row.model`), a record of keys (`row => ({ hw: row.hw, engine: row.engine })`), or all rows (`_ => ({})`). Supported aggregates: `count()`, `count(row => expr)`, `countDistinct(row => expr)` (or `{ distinct: true }`), `sum(row => expr)` (`sumDistinct`), `avg(row => expr)` (`avgDistinct`), `min(row => expr)`, `max(row => expr)`, and `first(row => expr, order)` (the value from the first row in each group under `order`). `where` filters rows before grouping; `order` and `limit` sort and bound the output groups.
+- `tbl.distinct(row => key, { where?, order?, limit? })` returns distinct values of a single field (`Vec<V>`) or distinct key records (`Vec<{ ... }>`).
+- `tbl.first(row => key, { where?, order?, limit? })` returns the best or latest full `T` row per group (`ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...) = 1`), defaulting to the table order when `order` is omitted (`tbl.first(n)` returns the first `n` rows).
+- In `.vok` endpoints (`Table.table<T>`), use `tbl.group<T, Out>(keys, aggs, where?, order?, limit?)`, `tbl.summarize((r): Out => ({ ... }), where?, order?, limit?)`, `tbl.distinct<T, K>(keys, where?, order?, limit?)`, `tbl.firstBy<T>(keys, where?, order?, limit?)`, and `tbl.countWhere(row => cond)` with helpers from `@vok/app/table` / `@vok/model/query`.
+- Live updates wrap `group`, `distinct`, and `first` expressions in ranges that re-render when the table changes.
+
 `<form create={tbl}>` posts the fields named by its inputs (`name="text"` is the field `text` of `T`) to the table's add tool
 `add_T`, as `<form action>` posts to its Action; the compiler checks each name against `T`. The key is made and sorts by
 time. `add`, `set`, `remove`, the form and the tools `add_T`, `update_T` and `remove_T` take one write path.
@@ -489,9 +497,9 @@ script is TypeScript, and these forms differ from Vok's:
 - The database is `DATABASE_URL`, else `data/app.db` beside the app: a SQLite file, `:memory:`, or
   `postgres://USER:PASSWORD@HOST:PORT/NAME` for PostgreSQL (`vok/sql`). A page makes the
   tables it shows when they are missing.
-- `tbl.where(row => cond, { order, limit })`, `tbl.count(row => cond)` and `tbl.removeWhere(row => cond)` are queries,
-  as on vok: the compiler makes the condition a typed tree, and the database filters, orders and limits, so a page reads only
-  the rows it shows. The order may be any text of the page; `row.field.matches(value)` is `includes`.
+- `tbl.where(row => cond, { order, limit })`, `tbl.count(row => cond)`, `tbl.removeWhere(row => cond)`, `tbl.group(row => key, { alias: agg }, { where?, order?, limit? })`, `tbl.distinct(row => key, { where?, order?, limit? })`, and `tbl.first(row => key, { where?, order?, limit? })` are queries,
+  as on vok: the compiler makes the condition and aggregate expressions typed trees, and the database filters, groups, orders and limits, so a page reads only
+  the rows it shows. For `where`, `order` is a field-order text; for `group`, `distinct`, and `first`, `order` may be any string expression of the page; `row.field.matches(value)` is `includes`.
 - A rule of a field refuses a form with status 422 and the reason in the field's slot; a bound field that another tab
   changed meanwhile is a 409 conflict. A handler refuses the same way with `throw rejected(new Map([["text", "Too
   long."]]))` or `throw conflict("todos")`: an `Error` named `Rejected` or `Conflict` (`problems(error)` gives the
