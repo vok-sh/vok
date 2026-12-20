@@ -77,6 +77,7 @@ reads a table the event wrote shows the change with the live update.
 
 The compiler provides ambient variables in route files and action functions:
 - `me`: The authenticated identity (`Option<Security.Identity>`), or `"public"` when unauthenticated.
+- `context`: The request table context (`Table.Context`), for scoped queries and response helpers (`Pages.status(context, code)`, `Pages.notFound(context)`, `Pages.redirect(context, location)`).
 - `params`: Dynamic route parameters (`Http.Params`), with `get(name)` and `integer(name)`.
 - `request`: The incoming HTTP request (`Http.Request`).
 - `locale`: The negotiated language of the request (`Locale`), from `vok/locale`.
