@@ -22,15 +22,24 @@ irm https://vok.sh/install.ps1 | iex
 ```
 
 **Direct binary install (no `curl | sh`).** In air-gapped, enterprise, or sandboxed environments where piping a remote
-shell script is disallowed, fetch the signed release catalog (`https://vok.sh/api/releases`, Ed25519 signature at
-`/api/releases.sig`, pinned public key `77070aaa6d17e80f1609c7316476b2af2b732734df966bf02da2991b8521cc13` — also listed
-in [SECURITY.md](https://github.com/vok-sh/vok/blob/main/SECURITY.md#release-signing-key)), check the installer's SHA-256 against the catalog or the GitHub
-release `SHA256SUMS`, and run the verified binary directly:
+shell script is disallowed, fetch the release catalog (`https://vok.sh/api/releases`) and its hex-encoded detached Ed25519
+signature (`https://vok.sh/api/releases.sig`), verify the signature against the pinned public key
+(`77070aaa6d17e80f1609c7316476b2af2b732734df966bf02da2991b8521cc13`, also listed in
+[SECURITY.md](https://github.com/vok-sh/vok/blob/main/SECURITY.md#release-signing-key)), and then verify your target
+installer's SHA-256 against the verified catalog (or GitHub release `SHA256SUMS`):
 
 ```sh
+cat <<'EOF' > vok-release.pub.pem
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAdwcKqm0X6A8WCccxZHayrytzJzTflmvwLaKZG4UhzBM=
+-----END PUBLIC KEY-----
+EOF
+curl -fsSL https://vok.sh/api/releases -o releases.json
+curl -fsSL https://vok.sh/api/releases.sig | tr -d '[:space:]' | xxd -r -p > releases.sig
+openssl pkeyutl -verify -pubin -inkey vok-release.pub.pem -rawin -in releases.json -sigfile releases.sig
+
+# Then download your target installer URL from releases.json and check its SHA-256:
 curl -fsSLO https://github.com/vok-sh/vok/releases/latest/download/SHA256SUMS
-# Download your target installer from https://vok.sh/api/releases (e.g. objects/sha256/<digest>)
-# and verify its digest before running:
 sha256sum -c --ignore-missing SHA256SUMS
 ```
 
@@ -131,7 +140,7 @@ vok check main.vok       # the errors, with their source lines, and no run
 vok fmt main.vok         # lay out the file
 vok build --release main.vok -o hello
 ./hello
-file hello && ldd hello && ls -lh hello  # Linux: static-pie ELF ("not a dynamic executable"), ~1.2 MB
+file hello && ls -lh hello; ldd hello  # Linux: static-pie ELF ("statically linked" or "not a dynamic executable"), ~1.2 MB
 ```
 
 The result is a native executable that holds the runtime: copy it to a machine without the toolchain and it runs.

@@ -51,7 +51,7 @@ Run `vok upgrade` for the latest release · [Changelog](https://vok.sh/changelog
 
 | Hardware / Architecture Class | Setup (Vok Q4 / Q6-head + native MTP) | Single-Stream Decode | Multi-Stream / Prefill | KV Capacity in VRAM |
 | --- | --- | ---: | ---: | ---: |
-| **8 GB NVIDIA GPU** *(RTX 4060 Laptop `sm_89`, same Qwen3.5-9B 32L+MTP architecture)* | `--slots 4 --context 65536 --kv 4` | **~193 tok/s** *(MTP 56% accept vs. `51 tok/s` no-draft)* | **359 tok/s** *(c2)* · **1,532 tok/s** *(1K prefill)* | **118K–122.5K positions** *(with `1.47 GB` VRAM free)* |
+| **8 GB NVIDIA GPU** *(RTX 4060 Laptop `sm_89`, measured on identical-shape `Ornith-1.5-9B-Vok-Q4`)* | `--slots 4 --context 65536 --kv 4` | **~193 tok/s** *(MTP 56% accept vs. `51 tok/s` no-draft)* | **359 tok/s** *(c2)* · **1,532 tok/s** *(1K prefill)* | **118K–122.5K positions** *(with `1.47 GB` VRAM free)* |
 | **AMD Radeon 8060S** *(Strix Halo `gfx1151`, ROCm packed-word GEMM, same 9B shape)* | `--slots 4 --context 32768 --kv 4` | **~48 tok/s** *(greedy)* | **886–895 tok/s** *(1K prefill)* | Full UMA context |
 | **Runtime Footprint** | Single compiled binary + signed plugins (`@vok/llm`) | Zero Python / PyTorch / CUDA toolkit | Native OpenAI + Anthropic + MCP + VMM Sleep | **0 Python / 0 telemetry** |
 
@@ -99,7 +99,7 @@ vok ai chat vok-sh/Qwen3.5-9B-Vok-Q4
 - **Open source**: `@vok/llm` and `@vok/ai-media` are open source (Apache-2.0) and power [`giz.ai`](https://giz.ai) in production alongside image, video, audio, 3D, and OCR models ([`vok.sh/inference`](https://vok.sh/inference)).
 - **Zero Telemetry & Zero Phone-Home**: `vok serve` and `vok ai` transmit **nothing** to `giz.ai`, `vok.sh`, or any third party.
 - **Zero Login Required**: No account or API key needed for local inference.
-- **100% Offline-Capable**: Network access occurs only to install components and fetch weights from `huggingface.co`. Verify zero outbound connections yourself on Linux via `strace -f -e trace=connect vok serve /path/to/local/model` (**0 external `connect()` syscalls**).
+- **100% Offline-Capable**: Network access occurs only to install components, fetch weights from `huggingface.co`, and check for CLI updates on startup (disable with `VOK_NO_UPDATE_CHECK=1` or `VOK_OFFLINE=1`). Verify zero outbound connections yourself on Linux via `VOK_NO_UPDATE_CHECK=1 strace -f -e trace=connect vok serve /path/to/local/model` (**0 external `connect()` syscalls**).
 - **Signed & Content-Addressed**: Live release manifests and SHA-256 digests are published at [`https://vok.sh/api/releases`](https://vok.sh/api/releases) and [`https://vok.sh/packages`](https://vok.sh/packages).
 
 ---

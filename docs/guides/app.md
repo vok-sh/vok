@@ -65,7 +65,7 @@ import {tables} from "./.tables";
 import {site} from "./pages/.routes";
 
 function main(): i64 {
-    const app = DbApp.app(site, tables(), "data");
+    const app = DbApp.app(site, tables(), "data"); // third argument defaults to "data"
     return app.listen(8080); // honors PORT and LISTEN/HOST environment variables
 }
 ```
@@ -95,9 +95,11 @@ Use `pool=N` in the URL to limit connections per process. Budget for every repli
 Start with `vok init notes --template todo` for native Vok or `vok init notes --template todo-ts`
 for TypeScript. Both start on SQLite (`data/app.db`). The first build
 compiles the libraries once and caches them. For embedded VokDB, use the native project and
-replace the SQLite setup with `DbApp.app(site, tables()).threads(2).listen(8080)`
+replace the SQLite setup with `DbApp.app(site, tables()).threads(2).listen(8080)` (omitting the optional third data-folder argument defaults to `"data"`)
 from `import * as DbApp from "@vok/db/app";`. Use a VokDB folder as `DATABASE_URL` and
 remove the SQLite seed script if you start with an empty database.
+
+> **CSS tokens in `.vhtml`:** `<style>` blocks in `.vhtml` are checked at compile time against the VokApp design tokens (for example `var(--s-3)` or `var(--accent)` instead of raw pixel lengths or hex colors). See [Design screens](design.md) and the [VHTML reference](../reference/vhtml.md#6-style).
 
 ## What VokApp is
 

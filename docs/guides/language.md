@@ -518,8 +518,6 @@ true
 ## Interfaces and generics
 
 ```typescript vok
-import * as Text from "vok/text";
-
 interface Named {
     label(self: Self): string;
 }

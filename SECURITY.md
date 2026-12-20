@@ -23,14 +23,33 @@ Please include:
 
 ## Release signing key
 
-Official releases published at `https://vok.sh/api/releases` and `https://vok.sh/api/releases.sig` are signed with Ed25519:
+Official releases published at `https://vok.sh/api/releases` (and detached hex Ed25519 signature at `https://vok.sh/api/releases.sig`) are signed with Ed25519:
 
-- **Key ID:** `gizstack-linux-m0-20261012`
-- **Public key (hex):** `77070aaa6d17e80f1609c7316476b2af2b732734df966bf02da2991b8521cc13`
+- **Key ID:** `gizstack-linux-m0-20261012` *(pre-rename key identifier; same pinned key)*
+- **Public key (raw hex):** `77070aaa6d17e80f1609c7316476b2af2b732734df966bf02da2991b8521cc13`
+- **Public key (PEM / SubjectPublicKeyInfo):**
+  ```text
+  -----BEGIN PUBLIC KEY-----
+  MCowBQYDK2VwAyEAdwcKqm0X6A8WCccxZHayrytzJzTflmvwLaKZG4UhzBM=
+  -----END PUBLIC KEY-----
+  ```
+
+Verify the live release catalog independently with OpenSSL 3 + `xxd` before running any downloaded binary:
+
+```sh
+cat <<'EOF' > vok-release.pub.pem
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAdwcKqm0X6A8WCccxZHayrytzJzTflmvwLaKZG4UhzBM=
+-----END PUBLIC KEY-----
+EOF
+curl -fsSL https://vok.sh/api/releases -o releases.json
+curl -fsSL https://vok.sh/api/releases.sig | tr -d '[:space:]' | xxd -r -p > releases.sig
+openssl pkeyutl -verify -pubin -inkey vok-release.pub.pem -rawin -in releases.json -sigfile releases.sig
+```
 
 ## Cryptographic and runtime hardening status
 
-Vok is in Developer Preview (`0.y.z`). Its custom TLS 1.3/1.2 and X.509 verifier (`sdk/net/tls.vok`), cryptography primitives (`sdk/net/crypto.vok`), and freestanding C library (`runtime/libc/`) are tested against RFC and NIST test vectors (including NIST `SigVer.rsp`), but **have not yet undergone an independent third-party security audit**, and `vok test` does not yet run ASan/UBSan/TSan builds. If you need externally audited TLS termination on untrusted public networks today, place a battle-tested proxy (such as nginx, Caddy, or Traefik) in front of Vok.
+Vok is in Developer Preview (`0.y.z`). Its custom TLS 1.3/1.2 and X.509 verifier (`sdk/net/tls.vok`, `sdk/core/tlsengine.vok`), cryptography primitives (`sdk/core/crypto.vok`, `sdk/sys/crypto.vok`), and freestanding C library (`runtime/libc/`) are tested against RFC and NIST test vectors ([`tests/sdk/crypto/`](tests/sdk/crypto/), including [`tests/sdk/crypto/p256/SigVer.rsp`](tests/sdk/crypto/p256/SigVer.rsp), and [`tests/sdk/tls/`](tests/sdk/tls/)), but **have not yet undergone an independent third-party security audit**, and neither continuous fuzzing (libFuzzer/AFL) nor ASan/UBSan/TSan CI runs are enabled yet. If you need externally audited TLS termination on untrusted public networks today, place a battle-tested proxy (such as nginx, Caddy, or Traefik) in front of Vok.
 
 ## Isolation model
 

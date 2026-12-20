@@ -279,7 +279,7 @@ cannot be told (the notice was lost, or a read failed) is fetched again.
 table is empty and a write is refused.
 
 `DbApp.app(site, shapes)` (`@vok/db/app`) is one person's app: every page asks as its owner. `app.signIn({ title, origin,
-secret, owner, password, mail })` gives it many people: vokapp Auth signs them in at `/auth/sign-in` (its tables in schema `auth`), each page then
+secret, owner, password, mail })` gives it many people: VokApp Auth signs them in at `/auth/sign-in` (its tables in schema `auth`), each page then
 asks as the person of the session and the Gate judges each read and write, and a visitor who is not signed in is the public.
 `mail(served)` makes, on each serving thread, the `Pages.Mailing` whose `send(to, link)` mails a sign-in link (with
 `vok/mail`, for example).
@@ -287,8 +287,8 @@ asks as the person of the session and the Gate judges each read and write, and a
 `app.mount(m)` answers beside the pages: `m(own, context)` makes a serving thread's `Pages.Mount`, whose `answer(request, owner)`
 gives a reply plan for a request it takes (none: the pages answer it) and whose `upload(request)` takes, from its head alone, a
 request whose body it reads as it comes (`Pages.Upload` on the exchange). `owner` is true without sign-in, else for the owner's
-session. A mount streams both ways, so its bytes have no size limit and are never held whole: VokCloud serves its Drive, its S3
-gateway and its office engine's WOPI calls this way (`desk/drive.vok`).
+session. A mount streams both ways, so large uploads, downloads, and object-gateway requests have no size limit and are never
+buffered whole in memory.
 
 `tbl.grid()` is the table as HTML: a `<vok-grid>` around a `<table>` with a head row of the field labels (`data-field` the name)
 and a row for each of the first rows the person may read (`data-k` its key; `data-total` counts them all), with the text of

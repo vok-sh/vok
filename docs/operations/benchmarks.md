@@ -4,19 +4,27 @@ description: Published measurements of the Vok toolchain, VokApp and the languag
 # Benchmarks
 
 This page holds the published measurements of the Vok toolchain, VokApp and the language against the tools they
-replace, and the steps to reproduce each one. The measurements of the Vok components (inference, agents) are
-on [Vok documentation](https://vok.sh/docs/platform/benchmarks). All results are self-measured on our hardware. None is an official submission to a
-public leaderboard unless its table says so.
+replace, and the steps to reproduce each one. Every recorded result is committed as JSON under
+[`bench/results/`](https://github.com/vok-sh/vok/tree/main/bench/results), including inference, database, and agent suites.
+All results are self-measured on our hardware. None is an official submission to a public leaderboard unless its table says so.
 
 ## Results at a glance
 
-View the [live tables](https://vok.sh/docs/operations/benchmarks) or open the recorded values, machine details and test conditions on GitHub.
+View the rendered [live tables on vok.sh](https://vok.sh/docs/operations/benchmarks), or open the recorded JSON files, machine details, and test conditions directly on GitHub (the `:::bench{...}` blocks below render as interactive tables on `vok.sh`):
 
-| Measurement | Results | How to reproduce |
-| --- | --- | --- |
-| Edit to live update | [Median latency by app size](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/live.json) | [Live benchmark](https://github.com/vok-sh/vok/tree/main/bench/compiler/live/) |
-| Web frameworks | [Throughput and latency](https://github.com/vok-sh/vok/blob/main/bench/results/app/frameworks.json) | [Framework benchmark](https://github.com/vok-sh/vok/tree/main/bench/app/frameworks/) |
-| Task scheduling | [Task measurements](https://github.com/vok-sh/vok/blob/main/bench/results/runtime/tasks.json) | [Task benchmark](https://github.com/vok-sh/vok/tree/main/bench/runtime/tasks/) |
+| Suite | Summary | Recorded JSON | How to reproduce |
+| --- | --- | --- | --- |
+| Toolchain (`tools/firstrun`) | Cold check, run, and release build latencies | [`tools/firstrun.json`](https://github.com/vok-sh/vok/blob/main/bench/results/tools/firstrun.json) | [`bench/tools/firstrun/`](https://github.com/vok-sh/vok/tree/main/bench/tools/firstrun/) |
+| Live native reload (`compiler/live`) | 34 ms (800 lines), 141 ms (12.5K lines), 737 ms (100K lines) | [`compiler/live.json`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/live.json) | [`bench/compiler/live/`](https://github.com/vok-sh/vok/tree/main/bench/compiler/live/) |
+| Native compute (`compiler/langarena`) | Vok 90.7 vs Rust 90.6 across 50 programs (parity within noise) | [`compiler/langarena.json`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/langarena.json) | [`bench/compiler/langarena/`](https://github.com/vok-sh/vok/tree/main/bench/compiler/langarena/) |
+| JS/TS VM (`compiler/js`) | Vok JS/TS compatibility VM vs Node.js and Bun | [`compiler/js.json`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/js.json) | [`bench/compiler/js/`](https://github.com/vok-sh/vok/tree/main/bench/compiler/js/) |
+| Task scheduling (`runtime/tasks`) | 1M switches in 30 ms vs Go 72 ms; 4.6 KB vs Go 2.5 KB/task | [`runtime/tasks.json`](https://github.com/vok-sh/vok/blob/main/bench/results/runtime/tasks.json) | [`bench/runtime/tasks/`](https://github.com/vok-sh/vok/tree/main/bench/runtime/tasks/) |
+| Whole web app (`app/todos`) | VokApp vs Next.js and Rust + React on identical todo app | [`app/todos.json`](https://github.com/vok-sh/vok/blob/main/bench/results/app/todos.json) | [`bench/app/todos/`](https://github.com/vok-sh/vok/tree/main/bench/app/todos/) |
+| HTTP server (`app/http`) | 94–99% of nginx on plaintext/304/proxy; behind on static/gzip | [`app/http.json`](https://github.com/vok-sh/vok/blob/main/bench/results/app/http.json) | [`bench/app/http/`](https://github.com/vok-sh/vok/tree/main/bench/app/http/) |
+| HTTP arena (`app/httparena`) | Vok vs actix, Bun, dusty across HTTP scenarios | [`app/httparena.json`](https://github.com/vok-sh/vok/blob/main/bench/results/app/httparena.json) | [`bench/app/httparena/`](https://github.com/vok-sh/vok/tree/main/bench/app/httparena/) |
+| Server frameworks (`app/frameworks`) | TechEmpower Express/Fastify/Nest on Node/Bun/Deno vs native Vok | [`app/frameworks.json`](https://github.com/vok-sh/vok/blob/main/bench/results/app/frameworks.json) | [`bench/app/frameworks/`](https://github.com/vok-sh/vok/tree/main/bench/app/frameworks/) |
+| Local AI & serving (`ai/`) | LLM decode, multi-chat serving vs vLLM/MAX, diffusion | [`ai/serving.json`](https://github.com/vok-sh/vok/blob/main/bench/results/ai/serving.json) · [`ai/llm.json`](https://github.com/vok-sh/vok/blob/main/bench/results/ai/llm.json) | [VokBench](https://bench.vok.sh) |
+| VokDB (`db/`) | OLTP, columnar SQL, KV, and vector queries | [`bench/results/db/`](https://github.com/vok-sh/vok/tree/main/bench/results/db) | [`bench/db/`](https://github.com/vok-sh/vok/tree/main/bench/db/) |
 
 ## Reading a table
 
@@ -108,7 +116,7 @@ An installed toolchain ([Quickstart](../quickstart.md)) includes the suites that
 | Suite | Compared with | Needs |
 | --- | --- | --- |
 | `tools/firstrun`, `compiler/live` | — | nothing |
-| `app/http` | nginx, Caddy | `NGINX`, `CADDY`, `WRK` |
+| `app/http` | nginx | `NGINX`, `WRK` |
 | `app/httparena` | actix, Bun, dusty | `HTTPARENA_WORK` ([README](https://github.com/vok-sh/vok/blob/main/bench/app/httparena/README.md)); network namespaces |
 | `app/frameworks` | Node, Bun, Deno | `node`, `bun`, `npm`, `git`, PostgreSQL 16, `WRK`, `JSRT_DENO`; network namespaces; `VOK_LOCAL=1` |
 | `runtime/tasks` | Go | `go` |

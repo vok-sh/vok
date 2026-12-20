@@ -5,7 +5,7 @@
   <img src="docs/images/vok-logo-light.svg" alt="Vok" width="270">
 </picture>
 
-**TypeScript syntax compiled through LLVM to ~1.2 MB static native binaries (no glibc), CoW values with `mut` aliasing checks (`E_BORROW`), and 34 ms stateful live reload.**
+**TypeScript syntax compiled through LLVM to ~1.2 MB static native binaries (no glibc, no VM), CoW values with `mut` aliasing checks (`E_BORROW`), and 34 ms stateful live reload.**
 
 [Why Vok](docs/why-vok.md) · [In Production](docs/production.md) · [Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [Examples](examples/README.md) · [Learn](docs/learning.md) · [llms.txt](llms.txt) · [Discussions](https://github.com/vok-sh/vok/discussions)
 
@@ -19,19 +19,18 @@ Vok compiles TypeScript (`.ts`) and Vok (`.vok`) through LLVM to standalone nati
 Values (`type`, `string`, `bytes`, `Vec<T>`) are copy-on-write with zero GC pauses and call-site `mut` aliasing rejection (`E_BORROW`), while opt-in `class` (`Ref<T>`) handles shared mutable graphs in a thread-isolated per-World GC:
 
 ```typescript vok
-// hello.vok — typed native HTTP server compiled to a static binary (no glibc, no runtime)
-import * as Http from "vok/http";
-
+// hello.vok — CoW values + call-site mut exclusivity, compiled to a static native binary (no glibc, no VM)
 type Counter = { hits: i64; };
 
-function bump(c: mut Counter): i64 {
-    c.hits += 1;
-    return c.hits;
+function merge(dst: mut Counter, src: Counter): i64 {
+    dst.hits += src.hits;
+    return dst.hits;
 }
 
 function main(): void {
-    let state: Counter = { hits: 0 };
-    console.log(`hits=${string(bump(state))}`); // passing (state, state) to a mut + read parameter fails with E_BORROW
+    let total: Counter = { hits: 1 };
+    const batch: Counter = { hits: 41 };
+    console.log(`hits=${string(merge(total, batch))}`); // merge(total, total) is rejected at compile time (E_BORROW)
 }
 ```
 
@@ -56,8 +55,10 @@ The first run fetches the compiler and native tools (on Linux x64, ~100 MiB down
 vok init hello && cd hello
 vok run main.vok
 vok build --release main.vok -o hello
-file hello && ldd hello && ls -lh hello   # static-pie ELF, "not a dynamic executable", ~1.2 MB
+file hello && ls -lh hello; ldd hello   # Linux: static-pie ELF ("statically linked" or "not a dynamic executable"), ~1.2 MB
 ```
+
+Pure-SDK Linux binaries link statically against `runtime/libc/` (no `glibc` dependency; CUDA/ROCm GPU drivers still require `glibc`).
 
 ### 2. Start a live native web app (`vok live`)
 
@@ -66,8 +67,8 @@ vok init my-app --template todo && cd my-app
 vok live main.vok              # live web app on http://127.0.0.1:8080 (reloads in ~34 ms, keeps state)
 ```
 
-Open `http://127.0.0.1:8080` in two tabs and edit a todo: the other tab updates at once ([Todo lab](docs/labs/todo-app.md)).
-Or start with the TypeScript template (`vok init my-ts-app --template todo-ts && cd my-ts-app && vok live app.ts`).
+Open `http://127.0.0.1:8080` in two tabs and edit a todo: the other tab updates at once.
+Or start with the TypeScript template (`vok init my-ts-app --template todo-ts && cd my-ts-app && vok live app.ts`, walked through in the [Todo lab](docs/labs/todo-app.md)).
 
 **Coming from TypeScript / Node / Next.js?**
 - **`.ts` vs `.vok`:** Use `.ts` for standard TypeScript (`node:*` / Web APIs); use `.vok` for `mut` aliasing checks, `T throws E`, `.vhtml` pages, and GPU kernels ([TypeScript differences](docs/reference/typescript.md)).
@@ -78,8 +79,8 @@ Or start with the TypeScript template (`vok init my-ts-app --template todo-ts &&
 ### 3. Run local LLM inference or VokDB
 
 ```sh
-vok serve qwen3.5-0.8b         # local LLM over OpenAI / Anthropic / MCP API + /monitor (no Python, no license key)
-vok db serve --port 5432       # VokDB PostgreSQL-16-wire + columnar SQL + Redis-KV server
+vok serve qwen3.5-0.8b                      # local LLM over OpenAI / Anthropic / MCP API + /monitor (no Python, no license key)
+vok db serve --port 5432 --kv-port 6379     # VokDB PostgreSQL-16-wire + columnar SQL + Redis-KV server
 ```
 
 Using a coding agent? Point it at [`llms.txt`](llms.txt) (1-page cheat sheet for `.ts` + `node:*` APIs and Vok differences).
@@ -92,10 +93,10 @@ Every row below matches its recorded result in [`bench/results/`](bench/results/
 | Area | Measured result & condition | Source |
 | --- | --- | --- |
 | Live native reload (p50 edit to response) | **34 ms** at 800 lines, 141 ms at 12,500 lines, 737 ms at 100,000 lines; **1.86 s** production deploy | [`compiler/live.json`](bench/results/compiler/live.json) |
-| Native compute (LangArena, 50 programs) | **Vok 90.7**, Rust 90.6 (local Vok-vs-Rust run projected onto the 2026-10-05 board; not an official board ranking) | [`compiler/langarena.json`](bench/results/compiler/langarena.json) |
+| Native compute (LangArena, 50 programs) | Vok 90.7 vs Rust 90.6 — parity within noise (local Vok-vs-Rust run projected onto the 2026-10-05 board; not an official board ranking) | [`compiler/langarena.json`](bench/results/compiler/langarena.json) |
 | HTTP server vs nginx | **94–99%** of nginx on plaintext, `304`, reverse proxy; **behind** on static files (45–81%) and gzip (31%) | [`app/http.json`](bench/results/app/http.json) |
 | Cooperative tasks vs Go 1.22 | 1M switches: **30 ms** vs Go's 72 ms; memory at 100K tasks: 4.6 KB vs Go's **2.5 KB** | [`runtime/tasks.json`](bench/results/runtime/tasks.json) |
-| Local LLM serving (RTX 5090, Qwen4-35B-A3B NV4) | **439.1 tok/s** solo (DFlash 2 drafting), **9,170 tok/s** at 32 concurrent JSONL requests; 16-chat Qwen3-4B on 4070 TiS: vLLM leads (832 vs 732 tok/s) | [VokBench](https://bench.vok.sh) |
+| Local LLM serving | RTX 5090, Qwen4-35B-A3B NV4 (4-bit W4A4 vs BF16, lossless DFlash 2 drafting): **439.1 tok/s** solo, **9,170 tok/s** at 32 concurrent JSONL requests; 16-chat Qwen3-4B on 4070 TiS: vLLM leads (832 vs 732 tok/s) | [VokBench](https://bench.vok.sh) · [`ai/serving.json`](bench/results/ai/serving.json) |
 
 ## Maturity (Developer Preview `0.y.z`)
 

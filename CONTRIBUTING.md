@@ -46,7 +46,7 @@ bin/vok structure                  # verify package imports, concepts, duplicate
 bin/vok test language              # run the language specification test suite
 ```
 
-`bin/vok` bootstraps `build/vok` and `tools/cli` on first run and caches artifacts in `~/.cache/vok` by content SHA-256. The first host runtime build downloads pinned `libuv` (verified by SHA-256); for offline builds, point `VOK_LIBUV_ARCHIVE` to a local tarball. See [How the toolchain fits together](docs/internals/tools.md#how-the-toolchain-fits-together) for build caching and ThinLTO unit splitting details.
+`bin/vok` bootstraps `build/vok` and `tools/cli` on first run and caches artifacts in `~/.cache/vok` by content SHA-256. The host bootstrap toolchain and CLI link against system `libssl`/`libsqlite3` and pinned `libuv` (downloaded on first host runtime build and verified by SHA-256; point `VOK_LIBUV_ARCHIVE` to a local tarball for offline builds), whereas `vok build --release` links pure-SDK Linux user binaries statically against `runtime/libc/` with no `glibc` dependency. See [How the toolchain fits together](docs/internals/tools.md#how-the-toolchain-fits-together) for build caching and ThinLTO unit splitting details.
 
 When running VokApp pages that render charts, terminals or remote desktops from a fresh source checkout, build the optional browser UI bundles once:
 

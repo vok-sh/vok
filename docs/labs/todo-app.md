@@ -115,7 +115,8 @@ Open `http://127.0.0.1:8080` in two tabs. The first start makes the table:
 ![Two tabs that show the same tasks](../images/guidebook/todo-app-active.png)
 
 The database file `data/app.db` (SQLite), the WebSocket channel and the page renderer all run in this one native
-process. `node app.ts` or `bun app.ts` runs the same files on Node or Bun.
+process with zero `node_modules`. To run the same files on Node or Bun instead, install `@vok/app` first and run
+`node app.ts` or `bun app.ts`.
 
 ## An agent uses the table tools
 

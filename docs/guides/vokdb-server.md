@@ -54,9 +54,6 @@ curl -fsSL https://vok.sh/install | VOK_INSTALL="$VOKDB_HOME" sh -s -- --with db
 - In a toolchain you installed for development, `vok component add db` adds the same server.
 - To install the server on a different machine, run the same command there.
 
-Managed databases on VokCloud (`vok db create`, `connect` and `backup`) are coming. Until
-then, you run the server as this page tells.
-
 ## Start the server as a service
 
 The server keeps its data in one folder (`--dir`). It writes each commit to its log before it
