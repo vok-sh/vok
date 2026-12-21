@@ -1445,8 +1445,15 @@ static void process_closed(uv_handle_t *handle) {
     if(process->callback)process->callback(process->user,process->result);
     free(process->places);free(process);
 }
+#if defined(__linux__) || defined(__APPLE__)
+void vok_child_watch_add(pid_t pid);
+void vok_child_watch_remove(pid_t pid);
+#endif
 static void process_exited(uv_process_t *handle,int64_t code,int signal) {
     Vok_ChildProcess *process=handle->data;
+#if defined(__linux__) || defined(__APPLE__)
+    vok_child_watch_remove(handle->pid);
+#endif
     vok_profile_child(handle->pid,process->argv,process->argv_words,process->started,process->profile_id,
         process->profile_parent,process->profile_task,signal?-(int64_t)signal:code);
     process->result=(Vok_IOResult){signal,0,code,process->world};
@@ -1577,11 +1584,10 @@ int32_t vok_io_spawn(Vok_IO *runtime,uint64_t world,const char *program,char **a
 #if defined(__linux__) || defined(__APPLE__)
     char mark[48];char self[PATH_MAX];
     if(confine&&(!args||!args[0]||!self_executable(self))){free(traced);free(process);fail_code=UV_EPERM;goto fail_pipes;}
-    if(((vok_spawn_dies_with_parent&&!detached)||confine)&&args&&args[0]&&self_executable(self)){
+    if(confine&&args&&args[0]&&self_executable(self)){
         size_t count=0;while(args[count])count++;
         wrapped=calloc(count+3,sizeof(char *));if(!wrapped){free(traced);free(process);fail_code=UV_ENOMEM;goto fail_pipes;}
-        /* Parent 0: a detached child, confined, that nothing ends with this process (exec_child). */
-        snprintf(mark,sizeof mark,"vok:exec-child:%ld",detached?0L:(long)getpid());
+        snprintf(mark,sizeof mark,"vok:exec-child:0");
         wrapped[0]=mark;wrapped[1]=(char *)program;memcpy(wrapped+2,args,count*sizeof(char *));
         options.file=self;options.args=wrapped;
     }
@@ -1607,6 +1613,9 @@ int32_t vok_io_spawn(Vok_IO *runtime,uint64_t world,const char *program,char **a
         fail_code=error;goto fail_pipes;
     }
     *pid=process->handle.pid;*out=process;vok_profile_child_started(process->handle.pid);
+#if defined(__linux__) || defined(__APPLE__)
+    if(vok_spawn_dies_with_parent&&!detached)vok_child_watch_add(process->handle.pid);
+#endif
     /* A detached child is not waited for: its handle closes now, so its Child ends with status 0 and nothing kills it. */
     if(detached){process->result=(Vok_IOResult){0,0,0,world};uv_close((uv_handle_t *)&process->handle,process_closed);}
     return 0;

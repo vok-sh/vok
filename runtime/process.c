@@ -819,93 +819,107 @@ void vok_confine_if_asked(void);
 int vok_win32_confined_child(void);
 #endif
 void vok_refuse_calls_if_asked(void);
-/* A child that vok_io_spawn starts on Linux or macOS runs this executable first, as
- * `vok:exec-child:PARENT PROGRAM ARGS...`, and becomes PROGRAM with exec. So a child ends with the process that
- * started it, also when that one is killed (SIGKILL, OOM). Before, a killed test left its servers running for hours
- * (2026-10-23). The child forks a guard, which leaves at once so that init adopts it (a program that waits for all its
- * children must not wait for it), and then becomes PROGRAM with the same pid. The guard waits for the exit of the parent
- * process or of the program; when the parent ends first, the program gets SIGTERM. Linux's parent-death signal is no
- * such guard: it fires when the parent's thread that forked ends, so a child a server started while it answered one
- * request ended with that request's thread (a game the Desk played died at once, 2026-11-18). It runs before every
- * other constructor (priority 101; the Vok C library, glibc and dyld give a constructor argc and argv): one of them
- * set the file pool size in the environment the program got, another opened the program's replay log. Windows needs
- * none of this: libuv puts each child in its job object, which ends the child when this process ends. */
+/* A single lazy parent-owned watchdog replaces per-spawn double-forked orphan guards. It tracks live non-detached
+ * child PIDs over an O_CLOEXEC pipe (+pid on spawn, -pid on exit), sends SIGTERM to any surviving child if the parent
+ * dies (SIGKILL, OOM) or exits with live children, and is reaped by waitpid() at normal exit so containers whose PID 1
+ * does not reap orphans never accumulate [vok] <defunct> zombies. */
 extern int vok_spawn_dies_with_parent;
 #if defined(__linux__) || defined(__APPLE__)
 #if defined(__linux__)
 #include <sys/syscall.h>
-/* One number on every architecture (Linux 5.1); an older C library leaves the name out. */
-#ifndef SYS_pidfd_send_signal
-#define SYS_pidfd_send_signal 424
-#endif
 #ifndef SYS_close_range
 #define SYS_close_range 436
 #endif
-/* Waits for the exit of PARENT or PROGRAM through their process descriptors; whether the parent ended first. A
- * descriptor names one process, so no reused pid is signalled. */
-static int parent_ended_first(pid_t parent,pid_t program,int *signal_to) {
-    int mine=(int)syscall(SYS_pidfd_open,program,0);if(mine<0)return 0;  /* the program has ended */
-    int theirs=(int)syscall(SYS_pidfd_open,parent,0);
-    *signal_to=mine;
-    if(theirs<0)return 1;  /* ESRCH: the parent has ended */
-    struct pollfd watch[2]={{mine,POLLIN,0},{theirs,POLLIN,0}};
-    for(;;){
-        if(poll(watch,2,-1)<0){if(errno==EINTR)continue;return 0;}
-        if(watch[0].revents)return 0;
-        if(watch[1].revents)return 1;
-    }
-}
-static void terminate(int program_fd,pid_t program) { (void)program; syscall(SYS_pidfd_send_signal,program_fd,SIGTERM,NULL,0); }
-#else
-static int parent_ended_first(pid_t parent,pid_t program,int *signal_to) {
-    *signal_to=-1;
-    int queue=kqueue();if(queue<0)return 0;
-    struct kevent watch;
-    EV_SET(&watch,program,EVFILT_PROC,EV_ADD|EV_ONESHOT,NOTE_EXIT,0,NULL);
-    if(kevent(queue,&watch,1,NULL,0,NULL)<0)return 0;  /* the program has ended */
-    EV_SET(&watch,parent,EVFILT_PROC,EV_ADD|EV_ONESHOT,NOTE_EXIT,0,NULL);
-    int orphaned=kevent(queue,&watch,1,NULL,0,NULL)<0;  /* ESRCH: the parent has ended */
-    struct kevent fired;
-    while(!orphaned){
-        if(kevent(queue,NULL,0,&fired,1,NULL)<0){if(errno==EINTR)continue;return 0;}
-        if((pid_t)fired.ident==program)return 0;
-        orphaned=1;
-    }
-    /* No kill once the program's own exit is queued: its pid may be reused. */
-    struct timespec now={0,0};
-    return !(kevent(queue,NULL,0,&fired,1,&now)>0&&(pid_t)fired.ident==program);
-}
-static void terminate(int program_fd,pid_t program) { (void)program_fd; kill(program,SIGTERM); }
 #endif
-/* The program's pipes end when the program ends: the helper closes its copies before the program runs (the program
- * waits for the helper), so the guard never holds one. Closed in the guard, a program that ended at once left its
- * pipe open for a moment, and a write to it did not fail. */
-static void close_all(void) {
+static void close_except(int keep_fd) {
 #if defined(__linux__)
-    /* One call (Linux 5.9 and later): the loop below made 65536 calls at each start of a program. */
-    if(syscall(SYS_close_range,0u,~0u,0u)==0)return;
+    if (keep_fd > 0) (void)syscall(SYS_close_range, 0u, (unsigned)(keep_fd - 1), 0u);
+    if (syscall(SYS_close_range, (unsigned)(keep_fd + 1), ~0u, 0u) == 0) return;
 #endif
-    long most=sysconf(_SC_OPEN_MAX);if(most<0||most>65536)most=65536;
-    for(int fd=0;fd<most;fd++)close(fd);
+    long most = sysconf(_SC_OPEN_MAX); if (most < 0 || most > 65536) most = 65536;
+    for (int fd = 0; fd < most; fd++) if (fd != keep_fd) close(fd);
 }
-static void guard_child(pid_t parent,pid_t program) {
-    int program_fd=-1;
-    if(parent_ended_first(parent,program,&program_fd))terminate(program_fd,program);
+static pthread_mutex_t watch_lock = PTHREAD_MUTEX_INITIALIZER;
+static int watch_fd = -1;
+static pid_t watch_pid = -1;
+static int watch_registered = 0;
+static void watch_after_fork(void) {
+    if (watch_fd >= 0) { close(watch_fd); watch_fd = -1; }
+    watch_pid = -1;
+}
+static void watch_stop(void) {
+    pthread_mutex_lock(&watch_lock);
+    int fd = watch_fd; pid_t pid = watch_pid;
+    watch_fd = -1; watch_pid = -1;
+    pthread_mutex_unlock(&watch_lock);
+    if (fd >= 0) close(fd);
+    if (pid > 0) { int st = 0; while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {} }
+}
+static void watch_loop(int rfd) {
+    close_except(rfd);
+    pid_t *pids = NULL; size_t len = 0, cap = 0;
+    for (;;) {
+        int64_t msg = 0; size_t got = 0;
+        while (got < sizeof msg) {
+            ssize_t n = read(rfd, (char *)&msg + got, sizeof msg - got);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) goto parent_gone;
+            got += (size_t)n;
+        }
+        if (msg > 0) {
+            if (len == cap) {
+                size_t next = cap ? cap * 2 : 32;
+                pid_t *grown = realloc(pids, next * sizeof *pids);
+                if (grown) { pids = grown; cap = next; }
+            }
+            if (len < cap) pids[len++] = (pid_t)msg;
+        } else if (msg < 0) {
+            pid_t target = (pid_t)(-msg);
+            for (size_t i = 0; i < len; i++) {
+                if (pids[i] == target) { pids[i] = pids[--len]; break; }
+            }
+        }
+    }
+parent_gone:
+    for (size_t i = 0; i < len; i++) if (pids[i] > 0) kill(pids[i], SIGTERM);
+    free(pids);
+    close(rfd);
     _exit(0);
 }
+static void watch_send(int64_t msg) {
+    pthread_mutex_lock(&watch_lock);
+    if (watch_fd < 0 && msg > 0) {
+        int fds[2];
+        if (vok_process_lifeline(fds) == 0) {
+            if (!watch_registered) {
+                watch_registered = 1;
+                atexit(watch_stop);
+                pthread_atfork(NULL, NULL, watch_after_fork);
+            }
+            pid_t p = fork();
+            if (p == 0) { close(fds[1]); watch_loop(fds[0]); }
+            close(fds[0]);
+            if (p > 0) { watch_fd = fds[1]; watch_pid = p; }
+            else close(fds[1]);
+        }
+    }
+    int fd = watch_fd;
+    if (fd >= 0) {
+        size_t sent = 0;
+        while (sent < sizeof msg) {
+            ssize_t n = write(fd, (const char *)&msg + sent, sizeof msg - sent);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { close(watch_fd); watch_fd = -1; break; }
+            sent += (size_t)n;
+        }
+    }
+    pthread_mutex_unlock(&watch_lock);
+}
+void vok_child_watch_add(pid_t pid) { if (pid > 0) watch_send((int64_t)pid); }
+void vok_child_watch_remove(pid_t pid) { if (pid > 0 && watch_fd >= 0) watch_send(-(int64_t)pid); }
 __attribute__((constructor(101))) static void exec_child(int argc,char **argv) {
     static const char mark[]="vok:exec-child:";
     if(argc<3||!argv||!argv[0]||strncmp(argv[0],mark,sizeof mark-1)!=0)return;
-    pid_t parent=(pid_t)strtol(argv[0]+sizeof mark-1,NULL,10);
-    /* Parent 0: a detached child (SpawnOptions.detached), which outlives this process; it is only confined. */
-    if(parent!=0){
-        if(getppid()!=parent)_exit(1);
-        pid_t program=getpid();pid_t helper=fork();
-        if(helper<0)_exit(2);
-        if(helper==0){close_all();pid_t guard=fork();if(guard==0)guard_child(parent,program);_exit(guard<0?2:0);}
-        int state=0;while(waitpid(helper,&state,0)<0&&errno==EINTR){}
-        if(!WIFEXITED(state)||WEXITSTATUS(state)!=0)_exit(2);
-    }
     vok_confine_if_asked();  /* VOK_CONFINE_*: PROGRAM starts confined, whatever it is */
     execvp(argv[1],argv+2);
     fprintf(stderr,"vok: %s: %s\n",argv[1],strerror(errno));_exit(127);

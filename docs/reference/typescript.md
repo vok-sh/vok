@@ -245,7 +245,7 @@ A module constant that is an arrow function (`const inc = (x: i64) => x + 1;`) i
   `update` and `digest("hex" | "base64")`, `randomBytes`) and `node:zlib` (`gzipSync`, `brotliCompressSync`) are
   vok/node's too; `process.pid` is the process's number. `vok/crypto`, `vok/security` and `vok/text` have
   the same names on vok and on these hosts: their primitives are `node:crypto` and WebCrypto (the Node leaves of
-  `sdk/node/`), and argon2id and bcrypt are generated from their one `.vok` form.
+  `sdk/node/`), and argon2id and bcrypt are generated from their one `.vok` form. In `@vok/vm`'s `node:crypto` compatibility layer, unimplemented primitives (Argon2, KMAC, KEM, ChaCha20-Poly1305 jobs, engines, secure heap) throw explicit unsupported errors; use `vok/crypto` for Argon2id/bcrypt and AEAD.
 - `Math.random()` gives a number in [0, 1).
 
 They have the process's authority, as a C declaration has. A package module whose manifest limits its `imports` gets

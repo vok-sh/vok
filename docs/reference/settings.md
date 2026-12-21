@@ -41,6 +41,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_JOBS` | Maximum parallel compilation jobs for native payload builds. | build |
 | `VOK_CACHE` | Store of compiled units, test passes and executables. Defaults to %LOCALAPPDATA%/vok/cache on Windows and $XDG_CACHE_HOME/vok or ~/.cache/vok elsewhere. An hourly pass prunes files unused for seven days. | build, check, run, test, live |
 | `VOK_CACHE_GB` | Size in GiB past which the hourly pass removes least recently used cache files; unset, it is 150, and never more than half the disk. | build, check, run, test, live |
+| `VOK_CACHE_MIN_FREE_MB` | Minimum free disk space in MiB the build cache leaves unused before pruning; unset, defaults to 15% of disk size (capped at 10 GiB). Lower this (e.g. 256) in small containers. | build, check, run, test, live |
 | `VOK_TEXT_CACHE_GB` | Independent size in GiB for the compiler text artifact cache; unset, it is 16. Least recently used files are removed to 80 percent of this cap. | build, check, run, test, live |
 | `VOK_CLANG` | The clang that compiles LLVM IR; unset, an installed release uses its own toolchain clang, and a checkout uses clang on the PATH. | build, check, run, test, live |
 | `VOK_COMPILER_SDK` | "current" builds the compiler from sdk/ as it is, and unset, it is built from the SDK that compiler/sdk.pin names. | build, check, run, test, live |
