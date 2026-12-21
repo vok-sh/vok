@@ -708,7 +708,7 @@ static void *mx4_watcher_fn(void *arg) {
             for (int r = 0; r < n_rows; r++) mx4_pack_x_row(x_in + (int64_t)r * p->e_dim, p->x_pack + (int64_t)r * p->e_dim, p->e_dim);
             p->cur_layer = layer;
             p->cur_ncold = n_cold;
-            if (n_cold >= 16 && p->ffn <= 4096) {
+            if (n_cold >= 4 && p->ffn <= 4096) {
                 __atomic_store_n(&p->next_job, 0, __ATOMIC_RELAXED);
                 mx4_dispatch(p, 2, n_cold);
             } else {
