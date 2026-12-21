@@ -52,7 +52,7 @@ const PICK_HIBYTE_OFF: i64 = PICK_ABOVE_OFF + PICK_PART_MAX_ROWS * PICK_PARTS;
  * and that of their groups' first positions. `tiles`: the step's runs of rows (Tiles), their table at `tilesAt`. */
 export function launchIndex(
     e: Engine, g: Gpu, layer: Layer, n: i64, own: i64, rowsAt: u64, ropeAt: u64, startsAt: u64, tiles: Tiles, tilesAt: u64,
-    cacheOnly: bool = false
+    cacheOnly: bool = false, segments: i64 = 1
 ): void {
     const longest = tiles.longest;
     const m = e.model; const f = e.flash; const at = indexPool(e, layer.at); const group = kvGroup(e, at);
@@ -92,13 +92,18 @@ export function launchIndex(
         const fp8Score = fp8;
         const asyncDb = halfScore && (group.format.keys === 16 || fp8Score) && a.headDim === 128;
         const mBatch = Math.maxI64(1, Math.minI64(e.rows, (halfScore ? 2 * SCORE_FLOATS : SCORE_FLOATS) / cap));
-        const activeTiles = Math.maxI64(1, Math.minI64(tiles.count, (mBatch + TILE_ROWS - 1) / TILE_ROWS));
+        // Batch 2 query tiles (32 rows) per CTA on single-sequence FP8 prefill: 32 KiB SMEM (2 CTAs/SM) + 2x fewer group-key reads.
+        const mTiles: i64 = fp8Score && asyncDb && segments === 1 && n >= 32 && mBatch >= 32 && tiles.count % 2 === 0 ? 2 : 1;
+        const superStep = mTiles * TILE_ROWS;
+        const contiguous = segments === 1 && tiles.rows === TILE_ROWS && n === tiles.count * TILE_ROWS && n % superStep === 0;
+        const superTiles = tiles.count / mTiles;
+        const activeTiles = Math.maxI64(1, Math.minI64(superTiles, (mBatch + superStep - 1) / superStep));
         const maxParts = Math.minI64(256, Math.maxI64(1, cap / SCORE_CHUNK));
         const maxScoreCtas = smUnits > 0 ? Math.minI64(1024, 4 * smUnits) : 1024;
         let parts: i64 = 1;
         while (parts * 2 <= maxParts && parts * 2 * activeTiles <= maxScoreCtas) { parts *= 2; }
-        const product = g.compile(`llm index scores ${key} ${maxPages} ${layers} ${kv} ${full.ixGroup} ${most} ${parts}${halfScore ? " f16" : ""}${fp8Score ? " fp8" : ""}${asyncDb ? " db" : ""}${compact ? " c" : ""}`, (): Kernel => {
-            return scoresKernel(a, maxPages, layers, group.format, full.ixGroup, most, parts, halfScore, asyncDb, compact, fp8Score);
+        const product = g.compile(`llm index scores ${key} ${maxPages} ${layers} ${kv} ${full.ixGroup} ${most} ${parts}${halfScore ? " f16" : ""}${fp8Score ? " fp8" : ""}${asyncDb ? " db" : ""}${compact ? " c" : ""}${mTiles > 1 ? ` m${mTiles}` : ""}`, (): Kernel => {
+            return scoresKernel(a, maxPages, layers, group.format, full.ixGroup, most, parts, halfScore, asyncDb, compact, fp8Score, mTiles);
         });
         // High-SM discrete GPUs (e.g. RTX 5090 170 SMs) need multi-CTA top-k splits up to 16 rows at cap >= 16384 to
         // keep SMs occupied; low-SM GPUs (e.g. GB10 48 SMs) prefer single-kernel radix16v when n > 4 or cap < 32768.
@@ -117,7 +122,7 @@ export function launchIndex(
                 return pickPartScatterKernel(full.ixGroup, most, PICK_PARTS);
             });
             g.launch(product, tiles.count * parts, 128, [f.bufs[F_SCORE].address(), f.bufs[F_IQ].address(), pool, rowsAt,
-                table, tilesAt, index, u64(0), u64(n), u64(cap)])!;
+                table, tilesAt, index, u64(0), u64(n), u64(cap), u64(0), u64(tiles.count)])!;
             g.launch(pHi, n * PICK_PARTS, 256, [f.bufs[F_SCORE].address(), rowsAt, u64(0), u64(cap)])!;
             g.launch(pLo, n * PICK_PARTS, 256, [f.bufs[F_SCORE].address(), rowsAt, u64(0), u64(cap)])!;
             g.launch(pSc, n * PICK_PARTS, 256, [f.bufs[F_PICK].address(), f.bufs[F_SCORE].address(), rowsAt, u64(0), u64(cap)])!;
@@ -128,8 +133,11 @@ export function launchIndex(
         });
         for (let first: i64 = 0; first < n; first += mBatch) {
             const count = Math.minI64(mBatch, n - first);
-            g.launch(product, tiles.count * parts, 128, [f.bufs[F_SCORE].address(), f.bufs[F_IQ].address(), pool, rowsAt,
-                table, tilesAt, index, u64(first), u64(count), u64(cap)])!;
+            const slice = contiguous && first % superStep === 0 && count % superStep === 0;
+            const tileBase = slice ? (n - first - count) / superStep : 0;
+            const tileCount = slice ? count / superStep : superTiles;
+            g.launch(product, tileCount * parts, 128, [f.bufs[F_SCORE].address(), f.bufs[F_IQ].address(), pool, rowsAt,
+                table, tilesAt, index, u64(first), u64(count), u64(cap), u64(tileBase), u64(tileCount)])!;
             g.launch(coarse, count, 256, [f.bufs[F_PICK].address(), f.bufs[F_SCORE].address(), rowsAt, u64(first), u64(cap)])!;
         }
         return;
@@ -339,6 +347,35 @@ function stageScoreKeys(
     }
     k.commit();
 }
+/** Stages `mTiles` query tiles into shared memory `qb` as quad-packed E4M3 (`fp8Score`) or F16 pairs. */
+function stageScoreQueries(
+    k: mut Kernel, q: i64, qb: i64, f0s: Vec<i64>, cs: Vec<i64>, t: i64, wide: i64, mTiles: i64, fp8Score: bool
+): void {
+    for (const mt of range(0, mTiles)) {
+        const mf0 = f0s[mt]; const mc = cs[mt];
+        if (fp8Score) {
+            const qi = k.repeat(t, k.long(TILE_ROWS * wide / 4), k.long(128));
+            const qr = k.udiv(qi, k.long(wide / 4)); const qd = k.mul(k.urem(qi, k.long(wide / 4)), k.long(4));
+            const qAt = k.add(k.mul(k.add(mf0, k.min(qr, k.sub(mc, k.long(1)))), k.long(wide)), qd);
+            const has = k.lt(qr, mc);
+            const q0 = k.select(has, k.load(q, qAt), k.float(0.0));
+            const q1 = k.select(has, k.load(q, k.add(qAt, k.long(1))), k.float(0.0));
+            const q2 = k.select(has, k.load(q, k.add(qAt, k.long(2))), k.float(0.0));
+            const q3 = k.select(has, k.load(q, k.add(qAt, k.long(3))), k.float(0.0));
+            const qByte = k.add(k.long(mt * TILE_ROWS * wide), k.shl(qi, k.long(2)));
+            k.storeSharedQuadE4M3(qb, qByte, q0, q1, q2, q3);
+            k.next();
+        } else {
+            const qi = k.repeat(t, k.long(TILE_ROWS * wide / 2), k.long(128));
+            const qr = k.udiv(qi, k.long(wide / 2)); const qd = k.mul(k.urem(qi, k.long(wide / 2)), k.long(2));
+            const qAt = k.add(k.mul(k.add(mf0, k.min(qr, k.sub(mc, k.long(1)))), k.long(wide)), qd);
+            const has = k.lt(qr, mc);
+            k.sstore2(qb, k.add(k.long(mt * TILE_ROWS * wide), k.add(k.mul(qr, k.long(wide)), qd)), k.select(has, k.load(q, qAt), k.float(0.0)),
+                k.select(has, k.load(q, k.add(qAt, k.long(1))), k.float(0.0)));
+            k.next();
+        }
+    }
+}
 /** Workgroup (tile, part of `parts`) of a step's tiles (Rows' runs: up to 16 rows of one sequence at positions in a
  * row, `tiles`): the scores (scoreKernel's) of the tile's rows that are among the launch's `count` rows from row
  * `first`, for the part's share of the groups the tile's last row sees. The rows' query heads and SCORE_CHUNK group
@@ -346,7 +383,7 @@ function stageScoreKeys(
  * workgroup memory; each warp multiplies the rows by 16 of the keys, a head at a time. */
 export function scoresKernel(
     a: Arch, maxPages: i64, layers: i64, f: KvFormat, group: i64, most: i64, parts: i64, halfScore: bool = false,
-    asyncDb: bool = false, compact: bool = false, fp8Score: bool = false
+    asyncDb: bool = false, compact: bool = false, fp8Score: bool = false, mTiles: i64 = 1
 ): Kernel {
     let k = K.kernel(fp8Score ? "indexscores_f8" : "indexscores", 128);
     const kl = kvLayout(a, layers, f);
@@ -355,47 +392,36 @@ export function scoresKernel(
     const keys = k.buffer("keys", fp8Score ? K.E_E4M3X2 : kl.keys.word); const desc = k.buffer("rows", K.E_F32);
     const table = k.buffer("table", K.E_F32); const tiles = k.buffer("tiles", K.E_F32);
     const layer = k.scalar("layer"); const from = k.scalar("first"); const count = k.scalar("count");
-    const cap = k.scalar("cap");
+    const cap = k.scalar("cap"); const tileBase = k.scalar("tileBase"); const tileCount = k.scalar("tileCount");
     const hd = a.headDim; const dpl = hd / 32; const wide = a.heads * hd;
     const tileElem = fp8Score ? K.E_E4M3X2 : K.E_F16;
     const kRow = fp8Score ? hd / 2 : hd;
     const qRow = fp8Score ? wide / 2 : wide;
-    const qb = k.workgroup(tileElem, TILE_ROWS * qRow);
+    const qb = k.workgroup(tileElem, mTiles * TILE_ROWS * qRow);
     const kb = k.workgroup(tileElem, (asyncDb ? 2 : 1) * SCORE_CHUNK * kRow);
     const b = k.gid(); const t = k.tid(); const warp = k.ushr(t, k.long(5));
-    const part = k.urem(b, k.long(parts)); const tile = k.udiv(b, k.long(parts));
-    const f0 = loadI64(k, tiles, k.mul(tile, k.long(2)));
-    const c = loadI64(k, tiles, k.add(k.mul(tile, k.long(2)), k.long(1)));
+    // Schedule superTile inner so all active query tiles share the same key partition in L2 simultaneously.
+    const superTile = k.add(tileBase, k.urem(b, tileCount)); const part = k.udiv(b, tileCount);
+    const baseTile = k.mul(superTile, k.long(mTiles));
+    let f0s: Vec<i64> = []; let cs: Vec<i64> = [];
+    for (const mt of range(0, mTiles)) {
+        const ti = k.add(baseTile, k.long(mt));
+        f0s.push(loadI64(k, tiles, k.mul(ti, k.long(2))));
+        cs.push(loadI64(k, tiles, k.add(k.mul(ti, k.long(2)), k.long(1))));
+    }
+    const f0 = f0s[0]; const c = cs[0];
     const slot = loadI64(k, desc, k.mul(f0, k.long(2)));
     const pos = loadI64(k, desc, k.add(k.mul(f0, k.long(2)), k.long(1)));
     const whole = k.udiv(k.add(pos, c), k.long(group));
-    const among = k.both(k.lt(f0, k.add(from, count)), k.gt(k.add(f0, c), from));
+    // describe() emits tiles in descending order: f0s[mTiles-1] is lowest row, f0s[0]+cs[0] is highest row+1.
+    const fLo = f0s[mTiles - 1]; const fHi = k.add(f0, c);
+    const among = k.both(k.lt(fLo, k.add(from, count)), k.gt(fHi, from));
     const groups = k.select(k.both(among, k.gt(whole, k.long(most))), whole, k.long(0));
-    const span = k.max(k.udiv(k.add(groups, k.long(parts - 1)), k.long(parts)), k.long(SCORE_CHUNK));
+    const rawSpan = k.udiv(k.add(groups, k.long(parts - 1)), k.long(parts));
+    const span = k.max(k.and(k.add(rawSpan, k.long(1)), k.long(-2)), k.long(SCORE_CHUNK));
     const start = k.min(k.mul(part, span), groups); const end = k.min(k.add(start, span), groups);
     k.when(k.lt(start, end));
-    // The rows' query heads into workgroup memory (4 E4M3/store when fp8Score, 2 F16/store otherwise).
-    if (fp8Score) {
-        const qi = k.repeat(t, k.long(TILE_ROWS * wide / 4), k.long(128));
-        const qr = k.udiv(qi, k.long(wide / 4)); const qd = k.mul(k.urem(qi, k.long(wide / 4)), k.long(4));
-        const qAt = k.add(k.mul(k.add(f0, k.min(qr, k.sub(c, k.long(1)))), k.long(wide)), qd);
-        const has = k.lt(qr, c);
-        const q0 = k.select(has, k.load(q, qAt), k.float(0.0));
-        const q1 = k.select(has, k.load(q, k.add(qAt, k.long(1))), k.float(0.0));
-        const q2 = k.select(has, k.load(q, k.add(qAt, k.long(2))), k.float(0.0));
-        const q3 = k.select(has, k.load(q, k.add(qAt, k.long(3))), k.float(0.0));
-        const qByte = k.shl(qi, k.long(2));
-        k.storeSharedQuadE4M3(qb, qByte, q0, q1, q2, q3);
-        k.next();
-    } else {
-        const qi = k.repeat(t, k.long(TILE_ROWS * wide / 2), k.long(128));
-        const qr = k.udiv(qi, k.long(wide / 2)); const qd = k.mul(k.urem(qi, k.long(wide / 2)), k.long(2));
-        const qAt = k.add(k.mul(k.add(f0, k.min(qr, k.sub(c, k.long(1)))), k.long(wide)), qd);
-        const has = k.lt(qr, c);
-        k.sstore2(qb, k.add(k.mul(qr, k.long(wide)), qd), k.select(has, k.load(q, qAt), k.float(0.0)),
-            k.select(has, k.load(q, k.add(qAt, k.long(1))), k.float(0.0)));
-        k.next();
-    }
+    stageScoreQueries(k, q, qb, f0s, cs, t, wide, mTiles, fp8Score);
     if (asyncDb) {
         stageScoreKeys(k, a, kl.keys, keys, table, slot, maxPages, layer, group, start, end, kb, k.long(0), t, compact, fp8Score);
     }
@@ -437,24 +463,54 @@ export function scoresKernel(
         k.next();
         k.barrier();
     }
-    let sums: Vec<i64> = []; for (const r of range(0, 8)) { sums.push(k.float(0.0)); }
     const bAt = k.add(stageOff, k.mul(warp, k.long(16 * kRow)));
     const kSteps = fp8Score ? hd / 32 : hd / 16;
-    for (const h of range(0, a.heads)) {
-        let acc = k.mmaZero();
-        for (const d of range(0, kSteps)) {
-            const ta = k.mmaLoadA(qb, k.long(h * kRow + 16 * d), k.long(qRow));
-            const tb = k.mmaLoadB(kb, k.add(bAt, k.long(16 * d)), k.long(kRow));
-            acc = halfScore ? k.mmaHalf(ta, tb, acc) : k.mma(ta, tb, acc);
-        }
-        for (const r of range(0, 8)) { sums[r] = k.add(sums[r], k.max(k.mmaGet(acc, r), k.float(0.0))); }
+    let sums: Vec<Vec<i64>> = [];
+    for (const _mt of range(0, mTiles)) {
+        let s: Vec<i64> = []; for (const _r of range(0, 8)) { s.push(k.float(0.0)); }
+        sums.push(s);
     }
-    for (const r of range(0, 8)) {
-        const row = k.add(f0, k.mmaRow(r)); const gx = k.add(k.add(gi, k.mul(warp, k.long(16))), k.mmaCol(r));
-        k.when(k.both(k.both(k.lt(k.mmaRow(r), c), k.lt(gx, end)), k.both(k.ge(row, from), k.lt(row, k.add(from, count)))));
-        const scaled = k.mul(sums[r], k.float(1.0 / sqrt(f64(hd))));
-        k.store(scores, k.add(k.mul(k.sub(row, from), cap), gx), halfScore ? k.min(scaled, k.float(65504.0)) : scaled);
-        k.end();
+    for (const h of range(0, a.heads)) {
+        let accs: Vec<i64> = [];
+        for (const _mt of range(0, mTiles)) { accs.push(k.mmaZero()); }
+        for (const d of range(0, kSteps)) {
+            const tb = k.mmaLoadB(kb, k.add(bAt, k.long(16 * d)), k.long(kRow));
+            for (const mt of range(0, mTiles)) {
+                const ta = k.mmaLoadA(qb, k.long(mt * TILE_ROWS * qRow + h * kRow + 16 * d), k.long(qRow));
+                accs[mt] = halfScore ? k.mmaHalf(ta, tb, accs[mt]) : k.mma(ta, tb, accs[mt]);
+            }
+        }
+        for (const mt of range(0, mTiles)) {
+            for (const r of range(0, 8)) { sums[mt][r] = k.add(sums[mt][r], k.max(k.mmaGet(accs[mt], r), k.float(0.0))); }
+        }
+    }
+    const invSqrtHd = k.float(1.0 / sqrt(f64(hd)));
+    for (const mt of range(0, mTiles)) {
+        const mf0 = f0s[mt]; const mc = cs[mt];
+        if (halfScore) {
+            // NVIDIA MMA (halfScore): pair cols 0..7 (r=0,2) with cols 8..15 (r=4,6) so 16B halves coalesce into 32B sectors.
+            for (const r of [0, 4, 2, 6]) {
+                const row = k.add(mf0, k.mmaRow(r)); const gx = k.add(k.add(gi, k.mul(warp, k.long(16))), k.mmaCol(r));
+                const okRow = k.both(k.lt(k.mmaRow(r), mc), k.both(k.ge(row, from), k.lt(row, k.add(from, count))));
+                const baseAt = k.add(k.mul(k.sub(row, from), cap), gx);
+                const v0 = k.min(k.mul(sums[mt][r], invSqrtHd), k.float(65504.0));
+                const v1 = k.min(k.mul(sums[mt][r + 1], invSqrtHd), k.float(65504.0));
+                k.when(k.both(okRow, k.lt(k.add(gx, k.long(1)), end)));
+                k.store2(scores, baseAt, v0, v1);
+                k.otherwise();
+                k.when(k.both(okRow, k.lt(gx, end)));
+                k.store(scores, baseAt, v0);
+                k.end();
+                k.end();
+            }
+        } else {
+            for (const r of range(0, 8)) {
+                const row = k.add(mf0, k.mmaRow(r)); const gx = k.add(k.add(gi, k.mul(warp, k.long(16))), k.mmaCol(r));
+                k.when(k.both(k.both(k.lt(k.mmaRow(r), mc), k.lt(gx, end)), k.both(k.ge(row, from), k.lt(row, k.add(from, count)))));
+                k.store(scores, k.add(k.mul(k.sub(row, from), cap), gx), k.mul(sums[mt][r], invSqrtHd));
+                k.end();
+            }
+        }
     }
     k.barrier();
     k.next();
@@ -489,25 +545,98 @@ function emitHistScanDesc(k: mut Kernel, hist: i64, acc0: i64, most: i64): Vec<i
     k.next();
     return [k.get(pickedBin), k.get(acc)];
 }
-/** Scatters group indices in `[lo, hi)` matching `> level` or `== level` (up to global `quota`) in ascending order. */
+/** Scatters group indices in `[lo, hi)` matching `> level` or `== level` (up to global `quota`) in ascending order.
+ * When `halfScore` (`lo` 8-aligned), processes 2048 groups per tile via 16B `load4` + packed warp scan (16x fewer barriers). */
 function emitRadixScatter(
     k: mut Kernel, picked: i64, scores: i64, wcnt: i64, base: i64, rowBase: i64, lo: i64, hi: i64,
     t: i64, lane: i64, warp: i64, level: i64, quota: i64, outStart: i64, tieStart: i64, halfScore: bool
 ): void {
-    const laneMask = k.sub(k.shl(k.int(1), k.to(K.I32, lane)), k.int(1));
     const outPos = k.variable(outStart);
     const tieSeen = k.variable(tieStart);
+    if (halfScore) {
+        const len8 = k.ushr(k.sub(hi, lo), k.long(3));
+        const hi8 = k.add(lo, k.shl(len8, k.long(3)));
+        const bufToggle = k.variable(k.long(0));
+        const tile = k.repeat(lo, hi8, k.long(2048));
+        const g0 = k.add(tile, k.mul(t, k.long(8)));
+        const live = k.lt(g0, hi8);
+        const safeWord = k.add(base, k.ushr(k.select(live, g0, lo), k.long(1)));
+        const v4 = k.load4(scores, safeWord, live);
+        let abMask = k.int(0); let tiMask = k.int(0);
+        for (const w of range(0, 4)) {
+            const wd = k.lane(v4, w);
+            const lo16 = k.and(wd, k.int(65535));
+            const hi16 = k.ushr(wd, k.int(16));
+            abMask = k.or(abMask, k.select(k.both(live, k.gt(lo16, level)), k.int(1 << (2 * w)), k.int(0)));
+            abMask = k.or(abMask, k.select(k.both(live, k.gt(hi16, level)), k.int(1 << (2 * w + 1)), k.int(0)));
+            tiMask = k.or(tiMask, k.select(k.both(live, k.eq(lo16, level)), k.int(1 << (2 * w)), k.int(0)));
+            tiMask = k.or(tiMask, k.select(k.both(live, k.eq(hi16, level)), k.int(1 << (2 * w + 1)), k.int(0)));
+        }
+        const myAb = k.popc(abMask); const myTi = k.popc(tiMask);
+        // Pack (myAb << 16) | myTi: max warp sum is 32 * 8 = 256 < 65536, so one warp scan computes both prefixes.
+        let pack = k.or(k.shl(myAb, k.int(16)), myTi);
+        const ownPack = pack;
+        for (const off of [1, 2, 4, 8, 16]) { pack = k.add(pack, k.shflUpZero(pack, off)); }
+        const wOff = k.mul(k.get(bufToggle), k.long(8));
+        k.when(k.eq(lane, k.long(31))); k.sstore(wcnt, k.add(wOff, warp), pack); k.end();
+        k.barrier();
+        let beforePack = k.int(0); let tilePack = k.int(0);
+        for (const w of range(0, 8)) {
+            const wp = k.sload(wcnt, k.add(wOff, k.long(w)));
+            beforePack = k.add(beforePack, k.select(k.lt(k.long(w), warp), wp, k.int(0)));
+            tilePack = k.add(tilePack, wp);
+        }
+        const excl = k.add(beforePack, k.sub(pack, ownPack));
+        const ta0 = k.ushr(excl, k.int(16)); const tt0 = k.and(excl, k.int(65535));
+        const abTile = k.ushr(tilePack, k.int(16)); const tiTile = k.and(tilePack, k.int(65535));
+        const prevTies = k.get(tieSeen);
+        const takenPrev = k.min(prevTies, quota);
+        const baseDst = k.add(k.get(outPos), ta0);
+        const baseTie = k.add(prevTies, tt0);
+        k.when(k.ne(k.or(abMask, tiMask), k.int(0)));
+        const curAb = k.variable(k.int(0)); const curTi = k.variable(k.int(0));
+        for (const j of range(0, 8)) {
+            const bit = k.int(1 << j);
+            const isAb = k.ne(k.and(abMask, bit), k.int(0));
+            const isTi = k.ne(k.and(tiMask, bit), k.int(0));
+            const tieRank = k.add(baseTie, k.get(curTi));
+            const take = k.or(isAb, k.both(isTi, k.lt(tieRank, quota)));
+            k.when(take);
+            const tiesHere = k.sub(k.min(tieRank, quota), takenPrev);
+            const dst = k.to(K.I64, k.add(baseDst, k.add(k.get(curAb), tiesHere)));
+            k.store(picked, k.add(rowBase, dst), k.to(K.F32, k.add(g0, k.long(j))));
+            k.end();
+            k.set(curAb, k.add(k.get(curAb), k.select(isAb, k.int(1), k.int(0))));
+            k.set(curTi, k.add(k.get(curTi), k.select(isTi, k.int(1), k.int(0))));
+        }
+        k.end();
+        const nextTies = k.add(prevTies, tiTile);
+        k.set(outPos, k.add(k.get(outPos), k.add(abTile, k.sub(k.min(nextTies, quota), takenPrev))));
+        k.set(tieSeen, nextTies);
+        k.set(bufToggle, k.xor(k.get(bufToggle), k.long(1)));
+        k.next();
+        // Tail (< 8 remaining groups): thread 0 handles in ascending order (0 barriers).
+        k.when(k.both(k.eq(t, k.long(0)), k.lt(hi8, hi)));
+        const tg = k.repeat(hi8, hi, k.long(1));
+        const wd = k.load(scores, k.add(base, k.ushr(tg, k.long(1))));
+        const kv = k.select(k.eq(k.and(tg, k.long(1)), k.long(0)), k.and(wd, k.int(65535)), k.ushr(wd, k.int(16)));
+        const isAb = k.gt(kv, level); const isTi = k.eq(kv, level);
+        const take = k.or(isAb, k.both(isTi, k.lt(k.get(tieSeen), quota)));
+        k.when(take);
+        k.store(picked, k.add(rowBase, k.to(K.I64, k.get(outPos))), k.to(K.F32, tg));
+        k.set(outPos, k.add(k.get(outPos), k.int(1)));
+        k.end();
+        k.when(isTi); k.set(tieSeen, k.add(k.get(tieSeen), k.int(1))); k.end();
+        k.next();
+        k.end();
+        return;
+    }
+    const laneMask = k.sub(k.shl(k.int(1), k.to(K.I32, lane)), k.int(1));
     const tile = k.repeat(lo, hi, k.long(256));
     const g = k.add(tile, t);
     const live = k.lt(g, hi);
     const safeG = k.select(live, g, k.long(0));
-    let keyBits: i64 = 0;
-    if (halfScore) {
-        const wd = k.load(scores, k.add(base, k.ushr(safeG, k.long(1))));
-        keyBits = k.select(k.eq(k.and(safeG, k.long(1)), k.long(0)), k.and(wd, k.int(65535)), k.ushr(wd, k.int(16)));
-    } else {
-        keyBits = k.and(k.bits(K.I32, k.load(scores, k.add(base, safeG))), k.int(2147483520));
-    }
+    const keyBits = k.and(k.bits(K.I32, k.load(scores, k.add(base, safeG))), k.int(2147483520));
     const v = k.select(live, keyBits, k.int(-1));
     const isAbove = k.both(live, k.gt(v, level));
     const isTie = k.both(live, k.eq(v, level));
@@ -546,9 +675,133 @@ function emitRadixScatter(
     k.barrier();
     k.next();
 }
-/** Coalesced 8-bit radix histogram top-k (CUDA): 2 passes over 16-bit F16 score bits via 16-byte `load4` + warp
- * `match.any` aggregation when `halfScore`, or 3 passes over 24-bit F32 score bits, then scatters in rising order. */
+/** Fused 2-pass SMEM-candidate top-k path for 16-bit F16 scores: collects all `score >= hiPref` in ascending order
+ * into `cand` while histogramming low bytes, then scatters exact top-`most` winners straight from SMEM (0 DRAM Pass 2). */
+function emitFastPick16(
+    k: mut Kernel, picked: i64, scores: i64, hist: i64, wcnt: i64, st: i64, cand: i64,
+    base: i64, row: i64, groups: i64, t: i64, lane: i64, warp: i64, laneI32: i64,
+    hiPref: i64, aboveHi: i64, most: i64
+): void {
+    const candN = k.variable(k.int(0));
+    const len8 = k.ushr(groups, k.long(3));
+    const hi8 = k.shl(len8, k.long(3));
+    const bufToggle = k.variable(k.long(0));
+    const tile = k.repeat(k.long(0), hi8, k.long(2048));
+    const g0 = k.add(tile, k.mul(t, k.long(8)));
+    const live = k.lt(g0, hi8);
+    const safeWord = k.add(base, k.ushr(k.select(live, g0, k.long(0)), k.long(1)));
+    const v4 = k.load4(scores, safeWord, live);
+    let vals: Vec<i64> = []; let hitMask = k.int(0);
+    for (const w of range(0, 4)) {
+        const wd = k.lane(v4, w);
+        const lo16 = k.and(wd, k.int(65535));
+        const hi16 = k.ushr(wd, k.int(16));
+        vals.push(lo16); vals.push(hi16);
+        hitMask = k.or(hitMask, k.select(k.both(live, k.ge(lo16, hiPref)), k.int(1 << (2 * w)), k.int(0)));
+        hitMask = k.or(hitMask, k.select(k.both(live, k.ge(hi16, hiPref)), k.int(1 << (2 * w + 1)), k.int(0)));
+    }
+    const myCnt = k.popc(hitMask);
+    let pfx = myCnt;
+    for (const off of [1, 2, 4, 8, 16]) { pfx = k.add(pfx, k.shflUpZero(pfx, off)); }
+    const wOff = k.mul(k.get(bufToggle), k.long(8));
+    k.when(k.eq(lane, k.long(31))); k.sstore(wcnt, k.add(wOff, warp), pfx); k.end();
+    k.barrier();
+    let beforeW = k.int(0); let tileTot = k.int(0);
+    for (const w of range(0, 8)) {
+        const wp = k.sload(wcnt, k.add(wOff, k.long(w)));
+        beforeW = k.add(beforeW, k.select(k.lt(k.long(w), warp), wp, k.int(0)));
+        tileTot = k.add(tileTot, wp);
+    }
+    const dst0 = k.add(k.get(candN), k.add(beforeW, k.sub(pfx, myCnt)));
+    k.when(k.ne(hitMask, k.int(0)));
+    const offC = k.variable(k.int(0));
+    for (const j of range(0, 8)) {
+        k.when(k.ne(k.and(hitMask, k.int(1 << j)), k.int(0)));
+        const vj = vals[j];
+        const isAb = k.ge(vj, k.add(hiPref, k.int(256)));
+        const loB = k.and(vj, k.int(255));
+        const tag = k.select(isAb, k.int(256), loB);
+        const gIdx = k.to(K.I32, k.add(g0, k.long(j)));
+        k.sstore(cand, k.to(K.I64, k.add(dst0, k.get(offC))), k.or(k.shl(gIdx, k.int(9)), tag));
+        k.set(offC, k.add(k.get(offC), k.int(1)));
+        k.when(k.not(isAb)); k.sharedAtomicAddAt(hist, k.to(K.I64, loB)); k.end();
+        k.end();
+    }
+    k.end();
+    k.set(candN, k.add(k.get(candN), tileTot));
+    k.set(bufToggle, k.xor(k.get(bufToggle), k.long(1)));
+    k.next();
+    k.when(k.both(k.eq(t, k.long(0)), k.lt(hi8, groups)));
+    const tg = k.repeat(hi8, groups, k.long(1));
+    const wd = k.load(scores, k.add(base, k.ushr(tg, k.long(1))));
+    const kv = k.select(k.eq(k.and(tg, k.long(1)), k.long(0)), k.and(wd, k.int(65535)), k.ushr(wd, k.int(16)));
+    k.when(k.ge(kv, hiPref));
+    const tAb = k.ge(kv, k.add(hiPref, k.int(256)));
+    const tLoB = k.and(kv, k.int(255));
+    const tTag = k.select(tAb, k.int(256), tLoB);
+    k.sstore(cand, k.to(K.I64, k.get(candN)), k.or(k.shl(k.to(K.I32, tg), k.int(9)), tTag));
+    k.set(candN, k.add(k.get(candN), k.int(1)));
+    k.when(k.not(tAb)); k.sharedAtomicAddAt(hist, k.to(K.I64, tLoB)); k.end();
+    k.end();
+    k.next();
+    k.end();
+    k.when(k.eq(t, k.long(0))); k.sstore(st, k.long(3), k.get(candN)); k.end();
+    k.barrier();
+    k.when(k.eq(t, k.long(0)));
+    const scan1 = emitHistScanDesc(k, hist, aboveHi, most);
+    k.sstore(st, k.long(0), scan1[0]);
+    k.sstore(st, k.long(1), scan1[1]);
+    k.end();
+    k.barrier();
+    const loByte = k.sload(st, k.long(0));
+    const quota = k.sub(k.int(most), k.sload(st, k.long(1)));
+    const totalCand = k.to(K.I64, k.sload(st, k.long(3)));
+    const rowBase = k.mul(row, k.long(most));
+    const laneMask = k.sub(k.shl(k.int(1), laneI32), k.int(1));
+    const outPos = k.variable(k.int(0));
+    const tieSeen = k.variable(k.int(0));
+    const ct = k.repeat(k.long(0), totalCand, k.long(256));
+    const ci = k.add(ct, t);
+    const cLive = k.lt(ci, totalCand);
+    const entry = k.select(cLive, k.sload(cand, k.select(cLive, ci, k.long(0))), k.int(0));
+    const cTag = k.and(entry, k.int(511));
+    const isAb = k.both(cLive, k.gt(cTag, loByte));
+    const isTi = k.both(cLive, k.eq(cTag, loByte));
+    const abM = k.voteBallot(isAb); const tiM = k.voteBallot(isTi);
+    k.when(k.eq(lane, k.long(0)));
+    k.sstore(wcnt, warp, k.popc(abM));
+    k.sstore(wcnt, k.add(warp, k.long(8)), k.popc(tiM));
+    k.end();
+    k.barrier();
+    let abBefore = k.int(0); let tiBefore = k.int(0); let abTile = k.int(0); let tiTile = k.int(0);
+    for (const w of range(0, 8)) {
+        const wa = k.sload(wcnt, k.long(w)); const wt = k.sload(wcnt, k.long(8 + w));
+        const earlier = k.lt(k.long(w), warp);
+        abBefore = k.add(abBefore, k.select(earlier, wa, k.int(0)));
+        tiBefore = k.add(tiBefore, k.select(earlier, wt, k.int(0)));
+        abTile = k.add(abTile, wa); tiTile = k.add(tiTile, wt);
+    }
+    const ta = k.add(abBefore, k.popc(k.and(abM, laneMask)));
+    const tt = k.add(tiBefore, k.popc(k.and(tiM, laneMask)));
+    const prevTies = k.get(tieSeen);
+    const takenPrev = k.min(prevTies, quota);
+    const myTieRank = k.add(prevTies, tt);
+    const take = k.or(isAb, k.both(isTi, k.lt(myTieRank, quota)));
+    k.when(take);
+    const dst = k.to(K.I64, k.add(k.get(outPos), k.add(ta, k.sub(k.min(myTieRank, quota), takenPrev))));
+    k.store(picked, k.add(rowBase, dst), k.to(K.F32, k.to(K.I64, k.ushr(entry, k.int(9)))));
+    k.end();
+    const nextTies = k.add(prevTies, tiTile);
+    k.set(outPos, k.add(k.get(outPos), k.add(abTile, k.sub(k.min(nextTies, quota), takenPrev))));
+    k.set(tieSeen, nextTies);
+    k.barrier();
+    k.next();
+}
+/** Coalesced 8-bit radix histogram top-k (CUDA): for 16-bit F16 scores, Pass 0 builds high-byte histogram, then
+ * Pass 1 simultaneously collects all `hi >= hiByte` candidates (`<= 4608`) into SMEM and histograms low bytes so Pass 2
+ * scatters straight from SMEM with zero 3rd DRAM pass (falls back to DRAM scatter only on degenerate ties > 4096). */
 function pickRadixKernel(group: i64, most: i64, halfScore: bool = false): Kernel {
+    const CAND_CAP: i64 = 4608;
     let k = K.kernel(halfScore ? "indexpick_radix16" : "indexpick_radix", 256);
     const picked = k.buffer("picked", K.E_F32); const scores = k.buffer("scores", halfScore ? K.E_I32 : K.E_F32);
     const desc = k.buffer("rows", K.E_F32);
@@ -556,6 +809,7 @@ function pickRadixKernel(group: i64, most: i64, halfScore: bool = false): Kernel
     const hist = k.workgroup(K.E_I32, 256);
     const wcnt = k.workgroup(K.E_I32, 16);
     const st = k.workgroup(K.E_I32, 4);
+    const cand = halfScore ? k.workgroup(K.E_I32, CAND_CAP) : -1;
     const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
     const laneI32 = k.to(K.I32, lane);
     const local = k.gid(); const row = k.add(from, local);
@@ -569,20 +823,55 @@ function pickRadixKernel(group: i64, most: i64, halfScore: bool = false): Kernel
     k.sstore(st, k.long(1), k.int(0));
     k.end();
     k.barrier();
-    const shifts: Vec<i64> = halfScore ? [8, 0] : [23, 15, 7];
-    const masks: Vec<i64> = halfScore ? [0, 65280] : [0, 2139095040, 2147450880]; // 0, 0xFF00 | 0, 0x7F800000, 0x7FFF8000
+    if (halfScore) {
+        // Pass 0: high-byte histogram over 16-bit scores.
+        k.sstore(hist, t, k.int(0));
+        k.barrier();
+        emitPartHist16(k, scores, hist, base, k.long(0), groups, groups, t, laneI32, k.int(0), 0, 8, 0);
+        k.barrier();
+        k.when(k.eq(t, k.long(0)));
+        const scan0 = emitHistScanDesc(k, hist, k.int(0), most);
+        k.sstore(st, k.long(0), k.shl(scan0[0], k.int(8)));
+        k.sstore(st, k.long(1), scan0[1]);
+        k.sstore(st, k.long(2), k.sload(hist, k.to(K.I64, scan0[0])));
+        k.end();
+        k.barrier();
+        const hiPref = k.sload(st, k.long(0));
+        const aboveHi = k.sload(st, k.long(1));
+        const eqHi = k.sload(st, k.long(2));
+        const fastCand = k.both(k.le(k.add(aboveHi, eqHi), k.int(CAND_CAP)), k.lt(groups, k.long(8388608)));
+        k.sstore(hist, t, k.int(0));
+        k.barrier();
+        k.when(fastCand);
+        emitFastPick16(k, picked, scores, hist, wcnt, st, cand, base, row, groups, t, lane, warp, laneI32, hiPref, aboveHi, most);
+        k.otherwise();
+        // Rare fallback (`eqHi > 4096`): standard Pass 1 low-byte histogram + Pass 2 DRAM scatter.
+        emitPartHist16(k, scores, hist, base, k.long(0), groups, groups, t, laneI32, hiPref, 1, 0, 65280);
+        k.barrier();
+        k.when(k.eq(t, k.long(0)));
+        const scanFb = emitHistScanDesc(k, hist, aboveHi, most);
+        k.sstore(st, k.long(0), k.or(hiPref, scanFb[0]));
+        k.sstore(st, k.long(1), scanFb[1]);
+        k.end();
+        k.barrier();
+        emitRadixScatter(
+            k, picked, scores, wcnt, base, k.mul(row, k.long(most)), k.long(0), groups,
+            t, lane, warp, k.sload(st, k.long(0)), k.sub(k.int(most), k.sload(st, k.long(1))), k.int(0), k.int(0), true
+        );
+        k.end();
+        k.end();
+        return k;
+    }
+    const shifts: Vec<i64> = [23, 15, 7];
+    const masks: Vec<i64> = [0, 2139095040, 2147450880]; // 0, 0x7F800000, 0x7FFF8000
     for (const p of range(0, shifts.length)) {
         k.sstore(hist, t, k.int(0));
         k.barrier();
         const pref = k.sload(st, k.long(0));
-        if (halfScore) {
-            emitPartHist16(k, scores, hist, base, k.long(0), groups, groups, t, laneI32, pref, p, shifts[p], masks[p]);
-        } else {
-            const g = k.repeat(t, groups, k.long(256));
-            const bits = k.bits(K.I32, k.load(scores, k.add(base, g)));
-            emitRadixHistBin(k, hist, bits, laneI32, pref, p, shifts[p], masks[p], false);
-            k.next();
-        }
+        const g = k.repeat(t, groups, k.long(256));
+        const bits = k.bits(K.I32, k.load(scores, k.add(base, g)));
+        emitRadixHistBin(k, hist, bits, laneI32, pref, p, shifts[p], masks[p], false);
+        k.next();
         k.barrier();
         k.when(k.eq(t, k.long(0)));
         const scan = emitHistScanDesc(k, hist, k.sload(st, k.long(1)), most);
@@ -595,7 +884,7 @@ function pickRadixKernel(group: i64, most: i64, halfScore: bool = false): Kernel
     const quota = k.sub(k.int(most), k.sload(st, k.long(1)));
     emitRadixScatter(
         k, picked, scores, wcnt, base, k.mul(row, k.long(most)), k.long(0), groups,
-        t, lane, warp, level, quota, k.int(0), k.int(0), halfScore
+        t, lane, warp, level, quota, k.int(0), k.int(0), false
     );
     k.end();
     return k;
