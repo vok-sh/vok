@@ -95,6 +95,103 @@ The extra time is the site's own extra work, not the messages: the picker's thre
 negotiation (0.23 µs for `/`, 0.6 µs for `/ko`) and link localization (0.44 µs). A translated message costs one integer comparison.
 `L.locale("ko")` takes 3.3 µs and Accept-Language matching 3.0 µs (binary search over the sorted CLDR tables; it was 16 µs).
 
+### VokDB: analytics
+
+VokDB against DuckDB 1.5.6 on the same machine, CPUs and rows. A summary value is VokDB's time divided by DuckDB's,
+as a geometric mean over the queries that take DuckDB 1 ms or more, hot:
+
+| Suite | VokDB / DuckDB |
+| --- | ---: |
+| ClickBench, 10M rows, 43 queries | {{bench.db-clickbench.10m-geomean.vokdb}} |
+| SSB SF10, 13 queries | {{bench.db-ssb.sf10-geomean.vokdb}} |
+| TPC-H SF10, 22 queries | {{bench.db-tpch.sf10-geomean.vokdb}} |
+
+Each value is the best of 3 rounds. A second set of 3 rounds on the same machine is in each row's note, and the
+difference between the two sets is the spread. The TPC-H SF1 table also includes PostgreSQL 16.
+
+The full ClickBench driver (`bench/db/clickbench/official.vok`) records no result unless every query has three finite
+times, load time and data size are present, and the concurrent run reports positive QPS and zero errors. Its untimed
+answer check adds output columns as tie breakers to the original ordering, with explicit NULL ordering, before LIMIT
+and OFFSET. It compares typed CSV cells against DuckDB: integers, decimals and text exactly, and finite floats within
+1e-12 absolute or 1e-9 relative error. NULL and empty text are distinct. The timed queries remain ClickBench's originals.
+TPC-H and ClickBench share that comparison in `bench/db/answer.vok`. A local result does not submit a benchmark.
+
+:::bench{suite="db/clickbench"}
+:::
+
+:::bench{suite="db/ssb"}
+:::
+
+:::bench{suite="db/tpch"}
+:::
+
+:::bench{suite="db/olap"}
+:::
+
+### VokDB: typed records in a program
+
+One million typed records go in through `Db.insertAll` and come back through `Query`, with the engine in the program's
+process, in memory and on disk. Polars and DuckDB do the same work in Python (`bench/db/records/README.md`).
+
+:::bench{suite="db/records"}
+:::
+
+### VokDB: transactions and durability
+
+:::bench{suite="db/pgbench"}
+:::
+
+:::bench{suite="db/reliability"}
+:::
+
+### VokDB: Redis protocol
+
+:::bench{suite="db/kv"}
+:::
+
+### AI inference
+
+For current verified cross-engine LLM runs across 15 engines and 35 GPUs, see [VokBench](https://bench.vok.sh/) and [Local AI inference](/inference).
+
+:::vokbench-table{data="vokbench" model="qwen4-35b-a3b"}
+**Qwen4-35B-A3B** (NVFP4, verified VokBench runs):
+:::
+
+The suites below are historical in-repo measurements (`bench/results/ai/`):
+
+:::bench{suite="ai/llm"}
+:::
+
+:::bench{suite="ai/serving"}
+:::
+
+:::bench{suite="ai/diffusion"}
+:::
+
+### Image classifier
+
+The four sizes of the image safety classifier on `@vok/ai/onnx/network`.
+
+Measured on 8 CPUs of a busy Ryzen AI Max+ 395 (2026-11-12, a release build, the best of 12 runs, the picture
+resized before): the probabilities of the four sizes are the reference runtime's (ONNX Runtime) within 0.000001 on
+the same input, and one picture takes 7.2 ms (XS), 9.0 ms (S), 12 ms (M) and 21.5 ms (L); on one CPU 19, 26, 35 and
+83 ms. The reference runtime takes 5.0, 5.5, 7.5 and 11.8 ms with 8 threads and 9, 14, 20 and 40 ms with one. The
+three convolutions of a block run as one node on a picture kept pixel first (XS: 204 nodes). What is left is in
+the product kernel itself (about 75 to 90 GMAC/s on one CPU; the reference reaches about 90 on the largest
+graph and loses less around it) and in the copies of each task's part into the result. A build that is not a
+release (`run --fast`, a test) has no AVX-512 copy of the vector kernels and takes about 20 times longer.
+
+On an RTX 4070 Ti SUPER the probabilities are the CPU's within 0.0000001 and one picture takes 21 ms (XS) to
+31 ms (L): a node is a kernel launch, and these graphs are small.
+
+### Agents
+
+The Vok agent harness (`@vok/ai/agent`) against Codex CLI, on the same model, the same 89 tasks of
+Terminal-Bench 2.1, and the same containers and time limits. Cost is the counted tokens at the model's list price.
+
+:::bench{suite="agent/terminal"}
+:::
+
 ## Reproducing a result
 
 ### 1. Get the same build
