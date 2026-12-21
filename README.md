@@ -48,17 +48,20 @@ vok models                      # list models that fit your RAM / VRAM
 
 ### Track 2 — Local Multimodal AI: Image, Video, 3D, Voice & OCR (`@vok/ai-media`)
 
-40+ native multimodal model families running in-process on GPU (CUDA / ROCm / Metal) — **no Python, no PyTorch, no ComfyUI**:
+Runs **25+ native multimodal model families** in-process on GPU (CUDA / ROCm / Metal) with **zero Python, zero PyTorch, and zero ComfyUI**:
+- **Supported models:** `h3-image`, `flux3-klein`, `z-image-turbo`, `krea2-turbo` (image & edit/inpaint/outpaint) · `h3` (video with sound) · `vosr2`, `cutout` (upscale & alpha cutout) · `pixal3d`, `resplat`, `mira-scene` (3D GLB/rigging & Gaussian splats) · `omnivoice`, `zonos3-mini`, `nemotron-asr` (voice cloning, TTS & ASR) · `acestep`, `stableaudio3`, `paddleocr-vl-1.6`.
+- **Speed advantage:** tensors stay on GPU end-to-end with **1–11 s** pinned host RAM weight paging; moving a 243-frame 2× video upscale off ComfyUI over HTTP + `libx264` (**34.3 s**) onto Vok's in-process GPU tensor → NVIDIA VSR → NVENC pipeline cut it to **2.39 s**.
 
 ```sh
-vok ai image "red fox in snow, 35mm film" -o fox.png      # local diffusion image generation
-vok ai video "red fox running through snow" -o fox.mp4    # local text/image-to-video generation
-vok ai upscale clip.mp4 -o clip-2x.mp4                    # in-process GPU video/image upscaling
-vok ai object fox.png -o fox.glb                          # image-to-3D GLB mesh generation
-vok ai speak "Hello from native Vok" -o hello.wav         # local text-to-speech & voice
-vok ai transcribe audio.wav                               # local speech-to-text
-vok ai models                                             # browse all supported LLM & multimodal models
+vok ai image "red fox in snow, 35mm film" --model h3-image --size 1024x1024 --out fox.png
+vok ai video "red fox running through snow" --model h3 --frames 121 --out fox.mp4
+vok ai upscale fox.png --model vosr2 --out fox-2x.png
+vok ai object fox.png --model pixal3d --rig --out fox.glb
+vok ai speak "Hello from native Vok" --model omnivoice --out hello.wav
+vok ai transcribe meeting.m4a --model nemotron-asr
 ```
+
+See the **[Multimodal AI guide](docs/guides/ai-media.md)** for the full model catalog and CLI options (`--steps`, `--seed`, `--ref`, `--lora`, `--workflow`, `--voice`, `--describe`, `--triangles`, `--gaussians`).
 
 ### Track 3 — Native TypeScript/Vok Compiler, Live Web Apps & VokDB
 
