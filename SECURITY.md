@@ -43,6 +43,7 @@ MCowBQYDK2VwAyEAdwcKqm0X6A8WCccxZHayrytzJzTflmvwLaKZG4UhzBM=
 -----END PUBLIC KEY-----
 EOF
 curl -fsSL https://vok.sh/api/releases -o releases.json
+# Decode the hex signature (`xxd` is in the `xxd` package on Debian/Ubuntu; or use `python3 -c "import sys; sys.stdout.buffer.write(bytes.fromhex(sys.stdin.read().strip()))"`):
 curl -fsSL https://vok.sh/api/releases.sig | tr -d '[:space:]' | xxd -r -p > releases.sig
 openssl pkeyutl -verify -pubin -inkey vok-release.pub.pem -rawin -in releases.json -sigfile releases.sig
 ```

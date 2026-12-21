@@ -37,12 +37,12 @@ around it.
 
 A place is a Drive of the Desk:
 
-- **Vok Drive**, the Desk's own Drive, in `~/Giz Drive` (`VOKDESK_FILES`). It is always first.
+- **Vok Drive**, the Desk's own Drive, in `~/Vok Drive` (`VOKDESK_FILES`). It is always first.
 - **A folder of this computer** that the person gave on the Drive page (*Folders of this
   computer*): any absolute path, read and changed (`folder`) or read only (`readonly`). A folder
   that is a place already, holds one or is in one is refused.
 
-A place is a Drive record, so its view, search, versions (`.giz/` inside the folder), trash,
+A place is a Drive record, so its view, search, versions (`.vok/` inside the folder), trash,
 share links and S3 access are those of every Drive. Removing a place keeps its folder and files.
 In a place read only, every reader is a `viewer`: the Drive API refuses each change, and a share
 link into it reads only, whatever role it was made with.

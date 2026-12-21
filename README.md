@@ -90,7 +90,7 @@ For a complete open-source sample app, see [vok-sh/vokbench](https://github.com/
 
 ## Benchmarks
 
-Every row below matches its recorded result in [`bench/results/`](bench/results/) or [VokBench](https://bench.vok.sh), including rows where another tool wins. Reproduce runnable suites locally with `bin/vok bench` ([Benchmarks](docs/operations/benchmarks.md)).
+Every row below matches its recorded result in [`bench/results/`](bench/results/) or [VokBench](https://bench.vok.sh), including rows where another tool wins (note: Express running on the embedded JS VM is currently 2–4× slower than Node/Deno/Bun in [`app/frameworks.json`](bench/results/app/frameworks.json), and older `source: "migrated"` JSON files predate the open-source rebrand). Reproduce runnable suites locally with `bin/vok bench` ([Benchmarks](docs/operations/benchmarks.md)).
 
 | Area | Measured result & condition | Source |
 | --- | --- | --- |

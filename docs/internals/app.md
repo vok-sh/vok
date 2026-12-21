@@ -30,7 +30,7 @@ The current product, documentation and diagnostics use English.
 1. [Starting from what a web application needs](#1-starting-from-what-a-web-application-needs)
 2. [The VokApp public API](#2-the-vokapp-public-api)
 3. [One declarative routing contract](#3-one-declarative-routing-contract)
-4. [GSX authoring and hydration-free HTML](#4-gsx-authoring-and-hydration-free-html)
+4. [VHTML authoring and hydration-free HTML](#4-vhtml-authoring-and-hydration-free-html)
 5. [Streaming, updates and state convergence](#5-streaming-updates-and-state-convergence)
 6. [Assets, caching and development updates](#6-assets-caching-and-development-updates)
 7. [Actions, data, middleware and operations](#7-actions-data-middleware-and-operations)
@@ -105,7 +105,7 @@ private. The web maintainers own this section. The database maintainers own the 
 | `@vok/app/desktop`, `@vok/app/desktop/tray`, `@vok/app/desktop/install` | Native programs only: local windows and files (`dispatchWindow` at program entry), the tray item (`start` with a command handler, `update`, `stop`), and the launchers and start at login of a `Profile` | web |
 | `vokapp/state` | How the code vhtml writes reads a page's state from its form (`text`, `integer`, `number`, `flag`, `decoded`, `encoded`); an app does not import it | web |
 | `vok/http` | HTTP: the transport (`serve`, `Request`, `Response`, headers, `Exchange`, streamed replies) and the protocol policy of [Exports of `vok/http`](#exports-of-vokhttp) | language (transport), web (policy) |
-| `vok/html` | The `Html` type that GSX markup compiles to, `escape`, `escaped`, `attribute`, `raw` (explicit trusted markup), `empty`, `each`, `when`, `Shadow`, `ShadowProps`, `plainText` (the text of markup). The `markup…` functions are the target of markup lowering, not documented API. | the language maintainers (markup lowering), the web maintainers (HTML contract) |
+| `vok/html` | The `Html` type that VHTML markup compiles to, `escape`, `escaped`, `attribute`, `raw` (explicit trusted markup), `empty`, `each`, `when`, `Shadow`, `ShadowProps`, `plainText` (the text of markup). The `markup…` functions are the target of markup lowering, not documented API. | the language maintainers (markup lowering), the web maintainers (HTML contract) |
 
 - An application imports `vokapp` for the framework and `vok/http` for the protocol. It
   does not import a file from `app/`.
@@ -134,7 +134,7 @@ column. `tests/app/facade.test.vok` imports `vokapp` as an application does.
 
 | Concern | Public exports | File |
 | --- | --- | --- |
-| Forms and patches (namespace `Forms`) | `Forms.Form`, `Forms.compile` (an action's form, posted to `Forms.ACTIONS` + NAME), `Forms.form` (a Shape's form, posted to its own page), `Forms.control` and its type `Forms.Control` (a GSX attribute value that gives a control laid out by hand its constraints from the Shape: `<input name="slug" constraints={Forms.control(shape, "slug")}/>`), `Forms.path`, `Forms.GO` (the field that says where a form goes after its action), `Forms.Patch` and `Forms.patch` | `app/html.vok` |
+| Forms and patches (namespace `Forms`) | `Forms.Form`, `Forms.compile` (an action's form, posted to `Forms.ACTIONS` + NAME), `Forms.form` (a Shape's form, posted to its own page), `Forms.control` and its type `Forms.Control` (a VHTML attribute value that gives a control laid out by hand its constraints from the Shape: `<input name="slug" constraints={Forms.control(shape, "slug")}/>`), `Forms.path`, `Forms.GO` (the field that says where a form goes after its action), `Forms.Patch` and `Forms.patch` | `app/html.vok` |
 | Markdown (namespace `Markdown`) | `Markdown.render`, `Markdown.blocks`, `Markdown.patch`; the one parse of a content page: `Markdown.parse`, `Markdown.Document`, `Markdown.Hooks`, `Markdown.Link`, `Markdown.Fence`, `Markdown.Directive`, `Markdown.Reference`, `Markdown.Attribute` | `app/markdown.vok` |
 | Content (the CMS, [§7](#content); namespace `Content`) | `Content.Site`, `Content.Collection`, `Content.Source`, `Content.Binding`, `Content.Block`, `Content.Entry`, `Content.Item`, `Content.Section`, `Content.Menu`, `Content.Tree`, `Content.View`, `Content.Loaded`, `Content.Found`, `Content.Live`, `Content.Access`, `Content.Problem`, `Content.SEARCH`, `Content.load`, `Content.check`, `Content.entryPaths`, `Content.editPatterns`, `Content.staticPaths`, `Content.answer`, `Content.llms`, `Content.llmsFull`, `Content.sitemap`, `Content.sitemapReply`, `Content.search`, `Content.edit`, `Content.markdownPath` | `app/content.vok` |
 | Site and documentation components | `Labels`, `Link`, `Heading`, `Callout`, `HereLink` (a link that is aria-current when here), `calloutKinds`, `Tabs`, `Panel`, `steps`, `cards`, `Code` (code or a command with a Copy button; a Markdown fence renders the same ui-code markup), `LocalTime` (an instant that the page client shows in the reader's time zone), `Search`, `SiteHeader`, `SiteFooter`, `NavSection`, `DocsLayout`, `FeedLayout`, `Pager`, `toc`, `PageActions`, `Stored`, `EditList`, `Editor`, and the props type of each component (`CalloutProps`, `TabsProps`, `SearchProps`, `SiteHeaderProps`, `SiteFooterProps`, `DocsLayoutProps`, `FeedLayoutProps`, `PagerProps`, `PageActionsProps`, `EditListProps`, `EditorProps`) | `app/components/ui.vhtml` |
@@ -210,7 +210,7 @@ Forms, Markdown, Content, Data and Visual are also namespaces of the facade. The
 These stay private. Do not export them, and do not document them as API:
 
 - `kernel` (the page client, `app/client/kernel.vok`, linked for a browser and minified: `app/kernel.vok`). The shell serves it as an asset.
-- A second HTML writer. GSX markup compiles to the writer of `vok/html`; code that writes bytes
+- A second HTML writer. VHTML markup compiles to the writer of `vok/html`; code that writes bytes
   uses its `escape` and `attribute`.
 - Sessions and API tokens live in `Auth` (`app/auth/`). The framework keeps one DB-backed session model.
 - A server reads its own arguments (`sys.arguments()`) and gives `listen` the port.
@@ -315,11 +315,11 @@ Application code declares routes. It does not test request paths in order.
 Measured: a resolve costs 382-412 ns and allocates 256 B from 10 to 4,096 routes, and 4,097 routes are refused
 ([bench/app/http](https://github.com/vok-sh/vok/blob/main/bench/app/http/README.md#route-matching-2026-10-14)).
 
-## 4. GSX authoring and hydration-free HTML
+## 4. VHTML authoring and hydration-free HTML
 
 ### Markup
 
-- Pages, components and screens are `.vhtml` templates. TSX-like markup in a `.vok` expression ("GSX") is the same
+- Pages, components and screens are `.vhtml` templates. TSX-like markup in a `.vok` expression is the same
   language for a value of a few tags. Both compile to the writes of `vok/html`; neither is a second semantic system.
 - Typed props, escaped children and ordinary Vok functions lower through the existing compiler into HTML writes.
 - Static markup stays static output. It is not a serialized client component tree.
@@ -713,8 +713,8 @@ is no second Markdown renderer, menu builder or `llms.txt` writer. A site is a v
 | Routes of entries | A file's route is its path under the collection's `route`, without `.md`; `index.md` is its folder. `aliases` (space-separated paths) answer `301` to the entry |
 | `nav.md` | The menus: `# ` a menu, `## ` a section, a link an item. A link to a `.md` file is that entry, and empty link text means the entry's title. An empty link label with a folder path lists the entries under the folder that no file link and no deeper folder link lists, in file order, without hidden entries. Any other link needs its text. Each entry is in a menu or has `nav: hidden` |
 | `Binding` | Data that code owns. Content shows a scalar as \{{name.path}}, and gives a value to a block as `data="name.path"`. `read` gives JSON for the request; `version` changes when the data changes |
-| `Block` | A GSX function that content calls as `:::name{key="value"}` … `:::`. `props` (a `Model.Shape`) checks the attributes. The built-in blocks are the callouts (`> [!NOTE]` and `:::note` … `:::caution`), `tabs` (`@tab LABEL`), `code-group`, `steps` and `cards` |
-| `layout` | A GSX function from `View` (the nav tree, the entry, its article, headings, pager, Markdown URL, canonical URL and source text) to the page. The components of `app/components/ui.vhtml` give the parts. `text` (`Labels`) gives every word of the components from the site's message catalog |
+| `Block` | A VHTML function that content calls as `:::name{key="value"}` … `:::`. `props` (a `Model.Shape`) checks the attributes. The built-in blocks are the callouts (`> [!NOTE]` and `:::note` … `:::caution`), `tabs` (`@tab LABEL`), `code-group`, `steps` and `cards` |
+| `layout` | A VHTML function from `View` (the nav tree, the entry, its article, headings, pager, Markdown URL, canonical URL and source text) to the page. The components of `app/components/ui.vhtml` give the parts. `text` (`Labels`) gives every word of the components from the site's message catalog |
 
 | Function | Contract |
 | --- | --- |
@@ -850,7 +850,7 @@ A Vok App is an application that VokCloud hosts. It is an ordinary VokApp progra
 | Sessions and cookies | `Auth.startSession`, `Auth.current`, `Auth.COOKIE`, `Http.setCookie` | A second HMAC cookie or session table format |
 | Routing | `router`, `Route` | Path tests in order (`path ===`, `under`) |
 | Responses and pages | `page`, `html`, `Http.json`, `Http.text`, `redirect`, `Response` | A second `Response`, `page` or `redirect`; a JSON answer whose headers are written by hand |
-| Escaping | `vok/html`, GSX | A second escape function |
+| Escaping | `vok/html`, VHTML | A second escape function |
 | Live updates | `follow`, `changed`, `live`, `changes`, `channel`, `SUBSCRIBE_MS` | A second subscription constant, change log or poll protocol |
 | Schema of records | Action contract, `ddl`, `migrate` | Hand-written `CREATE TABLE` for framework records |
 | Design tokens | `uiStyle` | A second palette |
