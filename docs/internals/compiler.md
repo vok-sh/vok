@@ -147,7 +147,7 @@ not source, so one front end covers all of them. It uses the same pipeline as th
 
 ### Host libraries
 
-Status: design (Biseo for the language maintainers). It holds for JavaScript, Python and the JVM alike. Each ecosystem's
+Status: design. It holds for JavaScript, Python and the JVM alike. Each ecosystem's
 standard library has the same three parts: code in the language itself, a native boundary, and C or C++ below that
 boundary. Each part gets one answer, the same for the three languages.
 

@@ -49,7 +49,7 @@ openssl pkeyutl -verify -pubin -inkey vok-release.pub.pem -rawin -in releases.js
 
 ## Cryptographic and runtime hardening status
 
-Vok is in Developer Preview (`0.y.z`). Its custom TLS 1.3/1.2 and X.509 verifier (`sdk/net/tls.vok`, `sdk/core/tlsengine.vok`), cryptography primitives (`sdk/core/crypto.vok`, `sdk/sys/crypto.vok`), and freestanding C library (`runtime/libc/`) are tested against RFC and NIST test vectors ([`tests/sdk/crypto/`](tests/sdk/crypto/), including [`tests/sdk/crypto/p256/SigVer.rsp`](tests/sdk/crypto/p256/SigVer.rsp), and [`tests/sdk/tls/`](tests/sdk/tls/)), but **have not yet undergone an independent third-party security audit**, and neither continuous fuzzing (libFuzzer/AFL) nor ASan/UBSan/TSan CI runs are enabled yet. If you need externally audited TLS termination on untrusted public networks today, place a battle-tested proxy (such as nginx, Caddy, or Traefik) in front of Vok.
+Vok is in Developer Preview (`0.y.z`). Its custom TLS 1.3/1.2 and X.509 verifier (`sdk/net/tls.vok`, `sdk/core/tlsengine.vok`), cryptography primitives (`sdk/core/crypto.vok`, `sdk/sys/crypto.vok`), and freestanding C library (`runtime/libc/`) are tested against RFC and NIST test vectors ([`tests/sdk/crypto/`](tests/sdk/crypto/), including [`tests/sdk/crypto/p256/SigVer.rsp`](tests/sdk/crypto/p256/SigVer.rsp), and [`tests/sdk/tls/`](tests/sdk/tls/)) and checked with ASan/UBSan runtime tests in CI (`security-fuzz`), but **have not yet undergone an independent third-party security audit** or continuous libFuzzer/AFL fuzzing. If you need externally audited TLS termination on untrusted public networks today, place a battle-tested proxy (such as nginx, Caddy, or Traefik) in front of Vok.
 
 ## Isolation model
 

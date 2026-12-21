@@ -5,7 +5,7 @@
   <img src="docs/images/vok-logo-light.svg" alt="Vok" width="270">
 </picture>
 
-**TypeScript syntax compiled through LLVM to sub-megabyte static native binaries (no glibc, no VM), CoW values with `mut` aliasing checks (`E_BORROW`), and 34 ms stateful live reload.**
+**TypeScript syntax compiled through LLVM to sub-megabyte static native binaries (no glibc, no VM), CoW values with `mut` aliasing checks (`E_BORROW`), and 34 ms stateful live reload (800-line `.vok` module).**
 
 [Why Vok](docs/why-vok.md) · [In Production](docs/production.md) · [Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [Examples](examples/README.md) · [Learn](docs/learning.md) · [llms.txt](llms.txt) · [Discussions](https://github.com/vok-sh/vok/discussions)
 
@@ -49,7 +49,7 @@ Prefer not to pipe to `sh`? Download a release archive directly and verify its *
 
 ### 1. Build and verify a static native binary
 
-The first run fetches the compiler and native tools (on Linux x64, ~100 MiB download, ~347 MiB on disk; check with `vok component list`). Cold first builds take ~5–15 s while compiling and caching SDK units; subsequent builds finish in ~1 s:
+The first run fetches the compiler and native tools (on Linux x64, ~100 MiB download, ~370 MiB on disk across `core`, `compiler`, and `native`; check with `vok component list`). Cold first builds take ~5–15 s while compiling and caching SDK units; subsequent builds finish in ~1 s:
 
 ```sh
 vok init hello && cd hello
@@ -58,7 +58,7 @@ vok build --release main.vok -o hello
 file hello && ls -lh hello   # Linux: static-pie ELF, no glibc dependency
 ```
 
-Pure-SDK Linux binaries link statically against `runtime/libc/` (no `glibc` dependency; CUDA/ROCm GPU drivers still require `glibc`).
+Pure-SDK Linux binaries link statically against `runtime/libc/` (~984 KiB static-pie ELF, no `glibc` dependency). Web apps using `@vok/app`/`@vok/model`/`@vok/sdk-sql` ship with modular shared libraries (or pack into one executable via `--single-binary`); CUDA/ROCm GPU drivers still require `glibc`.
 
 ### 2. Start a live native web app (`vok live`)
 

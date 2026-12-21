@@ -1,7 +1,6 @@
 # The student
 
-`run.vok` asks a language model trained from nothing by `vok ai tokens | train` ([Training language
-models](../../../../docs/guides/training.md)) through the engine that every other model runs on, and writes the
+`run.vok` asks a language model trained from nothing by `vok ai tokens | train` through the engine that every other model runs on, and writes the
 environment's own training text. No other model's weights, logits or text enter the student by this program.
 
 ## Run

@@ -17,7 +17,7 @@ fails when the code reads a variable that the table does not have.
 
 | Variable | Effect | Read by |
 | --- | --- | --- |
-| `VOK_ACCESS_TOKEN` | Access token of the vok.sh private preview, for the installer, vok upgrade and package reads; unset, it comes from ~/.config/vokcloud/access-token. | upgrade |
+| `VOK_ACCESS_TOKEN` | Access token for vok.sh package registry publishing and private package reads; unset, reads ~/.config/vokcloud/access-token. | upgrade |
 | `VOK_NO_UPDATE_CHECK` | 1 turns off the update notice: once a day, in a terminal, vok reads the public release catalog (one GET, no identifier, no data about the machine) and says when a newer release is out. CI turns it off too. | upgrade |
 | `VOK_INSTALL` | The folder that the install script installs the toolchain into. The default is ~/.vok. | upgrade |
 | `VOK_TARGET` | Override the target triple (for example x86_64-unknown-linux-gnu or aarch64-apple-darwin) used when resolving or publishing binary package artifacts. | get, component, publish |
@@ -124,7 +124,6 @@ fails when the code reads a variable that the table does not have.
 | `VOK_THREADS` | The number of threads of parallel loops and tasks; it only lowers the CPU count. Unset: one per CPU of the affinity and quota. | program |
 | `VOK_WORKERS` | N or auto: run main in N processes that share the listening sockets; auto means one per CPU. Unset or below 2: no workers. | program |
 | `FRAMERS` | Origins, separated by spaces, that may show the pages of a vokapp server in a frame (`Serving.framers`). Unset: only its own origin. | program |
-| `VOK_ADMIN` | The user who manages the thread of the comments example. | program |
 | `VOK_WEBRTC_LIBRARY` | The libdatachannel shared library that vok/webrtc opens. Unset: libdatachannel.so.0.24. | program |
 | `VOK_CONFINE_STRICT` | 1: a confined child fails to start when the kernel has no Landlock, in place of running with only its system-call filter. | program |
 

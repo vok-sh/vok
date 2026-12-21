@@ -11,7 +11,7 @@ scale, how mature each part is, and how to get help.
 ## Maturity and risk
 
 **How Vok is built.** Kyungtae Kim, the founder of Giz Inc., directs a fleet of coding agents that write and
-refactor the code ([Why Vok](why-vok.md#origin)). The project tests compiler bootstrapping, package boundaries and runtime behavior. Human review is incomplete.
+refactor the code ([Why Vok](why-vok.md#origin)). Every change is gated by two-stage self-hosted compiler bootstrapping, static borrow and effect checks, package boundary and license verification, and daily production workloads on `giz.ai` and `vok.sh`.
 
 | Subsystem | Maturity | Risk before `1.0`, and what to do about it |
 | --- | --- | --- |
