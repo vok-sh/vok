@@ -53,7 +53,7 @@ curl -fsSL https://vok.sh/install | sh -s -- --profile ai
 $env:VOK_INSTALL_PROFILE='ai'; irm https://vok.sh/install.ps1 | iex
 ```
 
-Offline setups should also pre-install the media plugin (`vok component add ai-media`). Offline SHA-256-verified release archives are published at [GitHub Releases](https://github.com/vok-sh/vok/releases/latest) and [vok.sh/packages](https://vok.sh/packages).
+Offline setups should also pre-install the media plugin (`vok component add ai-media`). Offline SHA-256-verified release archives are published at [vok.sh/packages](https://vok.sh/packages) (with `SHA256SUMS` mirrored at [GitHub Releases](https://github.com/vok-sh/vok/releases/latest)).
 
 ### 2. Fetch Weights & Start the Shared Conditioning Server
 

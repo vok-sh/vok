@@ -56,7 +56,7 @@ curl -fsSL https://vok.sh/install | sh -s -- --profile ai
 $env:VOK_INSTALL_PROFILE='ai'; irm https://vok.sh/install.ps1 | iex
 ```
 
-Offline SHA-256-verified release archives are also published at [GitHub Releases](https://github.com/vok-sh/vok/releases/latest) and [vok.sh/packages](https://vok.sh/packages).
+Offline SHA-256-verified release archives are published at [vok.sh/packages](https://vok.sh/packages) (with `SHA256SUMS` mirrored at [GitHub Releases](https://github.com/vok-sh/vok/releases/latest)).
 
 ### 2. Start Serving
 

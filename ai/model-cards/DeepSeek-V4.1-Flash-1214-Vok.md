@@ -53,7 +53,7 @@ curl -fsSL https://vok.sh/install | sh -s -- --profile ai
 $env:VOK_INSTALL_PROFILE='ai'; irm https://vok.sh/install.ps1 | iex
 ```
 
-Existing installations: run `vok upgrade && vok component upgrade --yes` and verify `vok --version` (`>= 0.4.6`). Offline SHA-256-verified release archives are published at [GitHub Releases](https://github.com/vok-sh/vok/releases/latest) and [vok.sh/packages](https://vok.sh/packages).
+Existing installations: run `vok upgrade && vok component upgrade --yes` and verify `vok --version` (`>= 0.4.6`). Offline SHA-256-verified release archives are published at [vok.sh/packages](https://vok.sh/packages) (with `SHA256SUMS` mirrored at [GitHub Releases](https://github.com/vok-sh/vok/releases/latest)).
 
 ### 2. Start Serving
 
