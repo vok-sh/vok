@@ -9,7 +9,7 @@ import * as Profile from "vok/profile";
 import * as Task from "vok/task";
 import * as RowOps from "../netops/rows.vok";
 import * as LmCert from "./lm_cert.vok";
-import {GROUP, BF16, F16, NV4, isCodebook} from "../quant.vok";
+import {GROUP, BF16, F16, NV4, isCodebook, roundUp} from "../quant.vok";
 import {Gpu, Buffer, Mapped, Recording} from "@vok/hw/gpu";
 import * as K from "@vok/hw/kernel";
 import {Kernel} from "@vok/hw/kernel";
@@ -49,7 +49,7 @@ import {ELEM_BF16, ELEM_NV4, directBf16MixInput, planMixEdge, supportsBf16Edge} 
 import * as Block from "./block.vok";
 import {
     NV_GELU, NV_OUT, NV_SILU, adapted, fp8Products, gatedNvInto, gemv, halfInput, launchGemvMmaPack, linear, linears,
-    normNvInto, nvInput, nvLayout, placedIn, siluNvInto
+    normNvInto, nvInput, nvLayout, placedIn, postAddNormNvInto, siluNvInto
 } from "./gemm.vok";
 import {Pass} from "../parts/stack.vok";
 import {cpuDrafted, narrowed} from "./host.vok";
@@ -77,7 +77,7 @@ import {
 import {pooled} from "./kept.vok";
 import * as KvSpill from "./kvspill.vok";
 import {PAGE, kvLayout, kvName} from "./kvformat.vok";
-import {deviceDist, draw} from "./sample.vok";
+import {Dist, deviceDist, draw, uniform} from "./sample.vok";
 import {ATTENTION, Arch, GELU, GELU_ERF, GLOBAL, HC_SINKHORN, HC_WIDE, LOCAL, NOPE, SILU, shapeKey} from "./shape.vok";
 import {
     ATTEND_GROUPS,
@@ -513,14 +513,16 @@ function repeatableRows(e: Engine, n: i64): bool {
     return n <= decodeCap || n === e.rows || (e.rows >= 2048 && n === 2048)
         || n === STREAM_PIECE || (e.model.arch.hc > 1 && n === STREAM_SHORT);
 }
-/** True when any admitted slot still has unread prompt tokens (concurrency is actively ramping up). */
-function hasUnreadPrompts(e: Engine): bool {
+/** Counts admitted slots that still have unread prompt tokens (bulk concurrency ramp detection). */
+function unreadPromptCount(e: Engine): i64 {
+    let n: i64 = 0;
     for (const s of range(0, e.slots)) {
         const t = e.queue.turns[s];
-        if (t.id >= 0 && e.queue.held[s].length < t.request.prompt.length) { return true; }
+        if (t.id >= 0 && e.queue.held[s].length < t.request.prompt.length) { n += 1; }
     }
-    return false;
+    return n;
 }
+function hasUnreadPrompts(e: Engine): bool { return unreadPromptCount(e) > 0; }
 /** Executes or replays a multi-GPU TP+EP Sinkhorn mHC step across `e` and `e.peers`:
  * - First sight / profiling / non-P2P / arbitrary prefill: layer-interleaved eager `launchParallelSinkhornMain` (deadlock-free).
  * - Second sight on repeatable decode/step shapes with full P2P: captures one CUDA/HIP Graph per rank via
@@ -933,7 +935,7 @@ function launchStreamed(
         g.copyRows(K.E_F32, e.device.tapBuf!, srcBuf, n, d, d, 0, d, stageTap * n * d);
     }
     const oW = e.model.device[layer.kind === ATTENTION ? layer.o : layer.out];
-    const halfO = e.plan.unified && n >= 512 && e.model.arch.plain && !e.exact && !e.model.arch.shortConv()
+    const halfO = (e.plan.unified || e.plan.fp4TensorCore) && n >= 512 && e.model.arch.plain && !e.exact && !e.model.arch.shortConv()
         && !oW.turned && !adapted(e, oW) && nvInput(e, g, oW, n, true) && hcNormsDirect(e, g, layer.mh, n);
     launchMixing(
         e, g, layer, n, segments, tiles, own, blockOut(e), false,
@@ -945,8 +947,8 @@ function launchStreamed(
         && nvInput(e, g, e.model.device[layer.up], n)
         && !router.turned && !nvInput(e, g, router, n) && !fp8Products(g, router) && halfInput(e, g, router, n) === 0;
     const mhUp = e.model.device[layer.mh[2]];
-    const routerBf16 = mhDirectNv && n >= 64 && n * e.model.arch.topK >= e.model.arch.experts
-        && e.plan.unified && e.plan.fp4TensorCore && e.model.arch.hc === 4 && e.model.arch.dim % 256 === 0
+    const routerBf16 = mhDirectNv && n >= (e.plan.unified ? 64 : 512) && n * e.model.arch.topK >= e.model.arch.experts
+        && e.plan.fp4TensorCore && e.model.arch.hc === 4 && e.model.arch.dim % 256 === 0
         && mhUp.k % 128 === 0 && mhUp.k <= 256 && nvInput(e, g, mhUp, n) && layer.shUp < 0
         && !adapted(e, router) && isCodebook(router.format) && (e.plan.mmaPack || e.plan.mmaWords);
     const wroteMhX8 = launchHc(e, g, layer.mh, n, map, true, true, false, mhDirectNv, true, 0, routerBf16, halfO);
@@ -1137,6 +1139,11 @@ function launchLayer(
                 g, n, a.dim, pEps, a.eps, X8, X, Y,
                 m.deviceSmall[prev.n4].address(), m.deviceSmall[layer.n1].address(), K.E_F16, e.plan.tma
             );
+        } else if (nv1 && prev.n4 >= 0 && a.dim <= 8192) {
+            postAddNormNvInto(
+                e, g, readerW!, X, Y, m.deviceSmall[prev.n4].address(), m.deviceSmall[layer.n1].address(),
+                e.device.work[W_MAP].address(), n, pEps, a.eps
+            );
         } else {
             settle(e, g, n, pending, index - 1);
             if (nv1) {
@@ -1187,7 +1194,8 @@ function launchLayer(
     const second = !isMoe && up !== undefined ? halfInput(e, g, up!, n) : 0;
     const nv2 = !isMoe && !densePack16 && up !== undefined && a.plain && second === 0 && layer.n2 >= 0 && nvInput(e, g, up!, n);
     const fusedSandwich = densePack16 && postAttn && !hasRgA && !a.postAttnNoWeight && layer.n3 >= 0 && a.dim <= 8192;
-    if (postAttn && !fusedSandwich) {
+    const fusedSandwichNv = nv2 && postAttn && !hasRgA && !a.postAttnNoWeight && layer.n3 >= 0 && parts === 0 && a.dim <= 8192;
+    if (postAttn && !fusedSandwich && !fusedSandwichNv) {
         if (a.postAttnNoWeight) {
             RowOps.weightlessNormInto(g, n, a.dim, pEps, hasRgA ? P : X, P, !hasRgA);
         } else if (layer.n3 >= 0) {
@@ -1236,7 +1244,12 @@ function launchLayer(
     const bf16NormFfn = !nv2 && second === 0 && n >= 128 && !e.exact && !upW.turned && !adapted(e, upW)
         && supportsBf16Edge(e.plan, upW.format);
     const upIn = second > 0 || nv2 ? X8 : Y;
-    if (nv2) {
+    if (fusedSandwichNv) {
+        postAddNormNvInto(
+            e, g, upW, X, P, m.deviceSmall[layer.n3].address(), m.deviceSmall[layer.n2].address(),
+            e.device.work[W_MAP].address(), n, pEps, a.eps
+        );
+    } else if (nv2) {
         normNvInto(e, g, upW, X, m.deviceSmall[layer.n2].address(), e.device.work[W_MAP].address(), n, a.eps, parts);
     } else {
         layerNorm(e, g, n, layer.n2, X, upIn, false, bf16NormFfn ? K.E_BF16 : second, parts, -1, bf16NormFfn);
@@ -1275,7 +1288,7 @@ function launchLayer(
         }
     }
     if (layer.n4 >= 0 || hasRgF) {
-        const deferNv4 = canDeferPostFfn && !e.plan.fp4TensorCore && layer.n4 >= 0 && !hasRgF && !a.inputScaledPostFfnNorm
+        const deferNv4 = canDeferPostFfn && layer.n4 >= 0 && !hasRgF && !a.inputScaledPostFfnNorm
             && layer.layerInput.length === 0 && layer.scalar < 0 && a.dim <= 8192 && into !== Y;
         const mid = deferNv4 || made ? Y : P;
         linear(e, g, downW, into, mid, n, false, 0, false, false, 0, made, bf16Down);
@@ -2199,6 +2212,139 @@ export function topsOf(e: Engine, wanted: i64): Vec<i64> {
     for (const v of headWork(e, W_TOP, wanted)) { out.push(i64(v)); }
     return out;
 }
+/** Packs signed 32-bit integers into little-endian bytes without unsigned overflow on negative values. */
+function packI32Bytes(xs: Vec<i64>): bytes {
+    let raw: bytes = new Array(4 * xs.length).fill(0u);
+    for (const i of range(0, xs.length)) {
+        const x = xs[i];
+        const v = x < 0 ? u64(x + 4294967296) : u64(x);
+        raw[4 * i] = v & 255u;
+        raw[4 * i + 1] = (v >> 8u) & 255u;
+        raw[4 * i + 2] = (v >> 16u) & 255u;
+        raw[4 * i + 3] = (v >> 24u) & 255u;
+    }
+    return raw;
+}
+/** Exact GPU softmax + Gumbel-max sampling for uncut (`topK=0, topP=1, minP=0`) rows on `W_LOGITS`.
+ * Returns `4 * rows.length` floats: `[pDraft, sampleTok, rowMax, Z]` per row, avoiding full-vocab PCIe downloads. */
+export function sampleUncutOnGpu(
+    e: Engine, rows: Vec<i64>, draftToks: Vec<i64>, seeds: Vec<i64>, invTemps: Vec<f32>
+): Vec<f32> {
+    const count = rows.length;
+    if (count === 0) { return []; }
+    const staged = e.stages.length > 0;
+    const h = staged ? headOf(e) : e;
+    const g = h.model.gpu!;
+    if (staged) { g.enter(); }
+    try {
+        const scratch = h.device.work[W_SCRATCH];
+        const outBytes = roundUp(16 * count, 64);
+        const metaBytes = roundUp(12 * count, 64);
+        const tempFloatOff = (outBytes + metaBytes) / 4;
+        if (tempFloatOff + count > scratch.count) { return []; }
+        let meta: Vec<i64> = [];
+        for (const i of range(0, count)) {
+            meta.push(rows[i]); meta.push(draftToks[i]); meta.push(seeds[i]);
+        }
+        g.writeBytes(scratch, packI32Bytes(meta), outBytes);
+        g.write(scratch, invTemps, tempFloatOff);
+        const stride = h.model.device[h.model.head].n;
+        RowOps.sampleUncutInto(
+            g, count, h.model.arch.vocab, stride,
+            scratch.address(),
+            h.device.work[W_LOGITS].address(),
+            scratch.address() + u64(outBytes),
+            scratch.address() + u64(tempFloatOff * 4)
+        );
+        return g.download(scratch, 4 * count, 0);
+    } finally {
+        if (staged) { e.model.gpu!.enter(); }
+    }
+}
+/** Exact GPU Gumbel-max residual sampling `max(0, p - q)` for rejected uncut draft rows (`q.ids.length <= 16`). */
+export function sampleResidualOnGpu(
+    e: Engine, rows: Vec<i64>, seeds: Vec<i64>, fallbacks: Vec<i64>, stats: Vec<f32>, qs: Vec<Dist>
+): Vec<i64> {
+    const count = rows.length;
+    if (count === 0) { return []; }
+    const staged = e.stages.length > 0;
+    const h = staged ? headOf(e) : e;
+    const g = h.model.gpu!;
+    if (staged) { g.enter(); }
+    try {
+        const scratch = h.device.work[W_SCRATCH];
+        const outBytes = roundUp(4 * count, 64);
+        const metaOff = outBytes;
+        const metaBytes = roundUp(16 * count, 64);
+        const statsFloatOff = (metaOff + metaBytes) / 4;
+        const statsBytes = roundUp(12 * count, 64);
+        const qIdsOff = metaOff + metaBytes + statsBytes;
+        const qIdsBytes = roundUp(64 * count, 64);
+        const qProbsFloatOff = (qIdsOff + qIdsBytes) / 4;
+        if (qProbsFloatOff + 16 * count > scratch.count) { return []; }
+        let meta: Vec<i64> = [];
+        let qIds: Vec<i64> = new Array(16 * count).fill(-1);
+        let qProbs: Vec<f32> = new Array(16 * count).fill(0.0);
+        for (const i of range(0, count)) {
+            const q = qs[i];
+            const qLen = Math.minI64(16, q.ids.length);
+            meta.push(rows[i]); meta.push(seeds[i]); meta.push(qLen); meta.push(fallbacks[i]);
+            let sumW = 0.0;
+            for (const j of range(0, qLen)) { sumW += q.weights[j]; }
+            const invW = sumW > 0.0 ? 1.0 / sumW : 0.0;
+            for (const j of range(0, qLen)) {
+                qIds[16 * i + j] = q.ids[j];
+                qProbs[16 * i + j] = q.weights[j] * invW;
+            }
+        }
+        g.writeBytes(scratch, packI32Bytes(meta), metaOff);
+        g.write(scratch, stats, statsFloatOff);
+        g.writeBytes(scratch, packI32Bytes(qIds), qIdsOff);
+        g.write(scratch, qProbs, qProbsFloatOff);
+        const stride = h.model.device[h.model.head].n;
+        RowOps.sampleResidualInto(
+            g, count, h.model.arch.vocab, stride,
+            scratch.address(),
+            h.device.work[W_LOGITS].address(),
+            scratch.address() + u64(metaOff),
+            scratch.address() + u64(statsFloatOff * 4),
+            scratch.address() + u64(qIdsOff),
+            scratch.address() + u64(qProbsFloatOff * 4)
+        );
+        const raw = g.download(scratch, count, 0);
+        let out: Vec<i64> = [];
+        for (const v of raw) { out.push(i64(v)); }
+        return out;
+    } finally {
+        if (staged) { e.model.gpu!.enter(); }
+    }
+}
+/** Extracts exact top-`keep` (`1 <= keep <= 32`) candidates on GPU for `rows` from `W_CAND`, avoiding `W_CAND` PCIe
+ * downloads and main-thread sorting. Returns `count * RowOps.CAND_TOPK_ROW` floats or `[]` if `W_SCRATCH` is small. */
+export function candTopKOnGpu(e: Engine, rows: Vec<i64>, keeps: Vec<i64>): Vec<f32> {
+    const count = rows.length;
+    if (count === 0) { return []; }
+    const staged = e.stages.length > 0;
+    const h = staged ? headOf(e) : e;
+    const g = h.model.gpu!;
+    if (staged) { g.enter(); }
+    try {
+        const scratch = h.device.work[W_SCRATCH];
+        const outFloats = count * RowOps.CAND_TOPK_ROW;
+        const outBytes = roundUp(4 * outFloats, 64);
+        const metaBytes = roundUp(8 * count, 64);
+        if ((outBytes + metaBytes) / 4 > scratch.count) { return []; }
+        let meta: Vec<i64> = [];
+        for (const i of range(0, count)) { meta.push(rows[i]); meta.push(keeps[i]); }
+        g.writeBytes(scratch, packI32Bytes(meta), outBytes);
+        RowOps.sampleCandTopKInto(
+            g, count, scratch.address(), h.device.work[W_CAND].address(), scratch.address() + u64(outBytes)
+        );
+        return g.download(scratch, outFloats, 0);
+    } finally {
+        if (staged) { e.model.gpu!.enter(); }
+    }
+}
 /** Replays recurrent states for one or more slots in a single batched launch: `triples` holds `[slot, kept, base]` for
  * each slot whose drafts were accepted (eliminating per-slot kernel launch serialization in concurrent decode). */
 export function replayDrafts(e: Engine, g: Gpu, triples: Vec<i64>): void {
@@ -2258,6 +2404,7 @@ export function replayDrafts(e: Engine, g: Gpu, triples: Vec<i64>): void {
         ]
     );
 }
+type BlockSelRes = { gs: Vec<Guess>; seed: u64; };
 /** The MTP layer's most likely tokens after its wanted rows, and on a GPU where `sampled` the candidates of each
  * (candidatesKernel). */
 type Drafts = { tops: Vec<i64>; candidates: Vec<f32>; };
@@ -2378,9 +2525,15 @@ export function blockDrafted(e: mut Engine, anchors: Vec<i64>, tokens: Vec<i64>,
         for (const i of range(0, count)) {
             if (turns[anchors[i]].request.sampling.temperature > 0.0) { allGreedy = false; break; }
         }
-        const useGpuSel = allGreedy && !e.exact && r.devCodebooks.length === 2
+        const canGpuSel = r.selector >= 0 && !e.exact && r.devCodebooks.length === 2
             && d.rank > 0 && d.top === 16
             && !(g.unified() && e.model.head >= 0 && LmCert.certActive(e.model.device[e.model.head], e.model.arch.vocab, true));
+        const useGpuSel = allGreedy && canGpuSel;
+        const sampRow = Block.SELECTOR_SAMPLED_ROW;
+        const sampOutFloats = drafted * sampRow;
+        const sampInvOff = roundUp(4 * sampOutFloats, 64) / 4;
+        const sampUOff = roundUp(4 * (sampInvOff + count), 64) / 4;
+        const useGpuSamp = !useGpuSel && canGpuSel && sampUOff + drafted <= e.device.work[W_SCRATCH].count;
         const device = Profile.begin("llm block device and readback");
         let cand: Vec<f32> = []; let hp: Vec<f32> = []; let picked: Vec<f32> = [];
         try {
@@ -2397,10 +2550,33 @@ export function blockDrafted(e: mut Engine, anchors: Vec<i64>, tokens: Vec<i64>,
                 at.address,
                 false,
                 false,
-                useGpuSel
+                useGpuSel || useGpuSamp
             );
             if (useGpuSel) {
                 picked = g.download(e.device.work[W_SCRATCH], drafted * 2);
+            } else if (useGpuSamp) {
+                let invTemps: Vec<f32> = [];
+                let uDraws: Vec<f32> = [];
+                for (const i of range(0, count)) {
+                    let t = e.queue.turns[anchors[i]];
+                    const temp = t.request.sampling.temperature;
+                    invTemps.push(temp > 0.0 ? 1.0 / temp : 0.0);
+                    let st = t.random;
+                    for (const _ of range(0, width)) {
+                        uDraws.push(temp > 0.0 ? uniform(st) : 0.0);
+                    }
+                    t.random = st; e.queue.turns[anchors[i]] = t;
+                }
+                const scratch = e.device.work[W_SCRATCH];
+                g.write(scratch, invTemps, sampInvOff);
+                g.write(scratch, uDraws, sampUOff);
+                Block.launchSelectorWalkSampled(
+                    e, g, count, width,
+                    scratch.address(),
+                    scratch.address() + u64(sampInvOff * 4),
+                    scratch.address() + u64(sampUOff * 4)
+                );
+                picked = g.download(scratch, sampOutFloats);
             } else {
                 cand = g.download(e.device.work[W_CAND], drafted * RowOps.CANDIDATE_ROW);
                 hp = r.selector >= 0 ? g.download(e.device.work[W_P], drafted * d.rank) : [];
@@ -2420,14 +2596,51 @@ export function blockDrafted(e: mut Engine, anchors: Vec<i64>, tokens: Vec<i64>,
             }
             return out;
         }
+        if (useGpuSamp) {
+            let out: Vec<Vec<Guess>> = [];
+            for (const i of range(0, count)) {
+                const temp = turns[anchors[i]].request.sampling.temperature;
+                let seq: Vec<Guess> = [];
+                for (const j of range(0, width)) {
+                    const base = (i * width + j) * sampRow;
+                    const tok = i64(picked[base]);
+                    const conf = f64(picked[base + 1]);
+                    if (temp > 0.0) {
+                        let qIds: Vec<i64> = []; let qWs: Vec<f64> = [];
+                        for (const c of range(0, 16)) {
+                            const cid = i64(picked[base + 2 + 2 * c]);
+                            if (cid >= 0) { qIds.push(cid); qWs.push(f64(picked[base + 3 + 2 * c])); }
+                        }
+                        seq.push({ token: tok, q: qIds.length > 0 ? { ids: qIds, weights: qWs } : { ids: [tok], weights: [1.0] }, conf: conf });
+                    } else {
+                        seq.push({ token: tok, q: { ids: [tok], weights: [1.0] }, conf: conf });
+                    }
+                }
+                out.push(seq);
+            }
+            return out;
+        }
         const selector = Profile.begin("llm block selector");
         try {
-            if (allGreedy && count >= 2) {
+            if (count >= 2) {
                 const candR = cand; const hpR = hp; const rRef = r;
-                return Task.parallel(count, (i: i64): Vec<Guess> => {
-                    let st: Vec<u64> = [];
-                    return Block.select(rRef, tokens[i], candR, hpR, i * width, turns[anchors[i]].request.sampling, st, width);
+                let seedsIn: Vec<u64> = [];
+                for (const i of range(0, count)) { seedsIn.push(turns[anchors[i]].request.sampling.temperature > 0.0 ? turns[anchors[i]].random[0] : 0u); }
+                const res = Task.parallel(count, (i: i64): BlockSelRes => {
+                    let st: Vec<u64> = allGreedy ? [] : [seedsIn[i]];
+                    const gs = Block.select(rRef, tokens[i], candR, hpR, i * width, turns[anchors[i]].request.sampling, st, width);
+                    return { gs, seed: st.length > 0 ? st[0] : 0u };
                 });
+                let out: Vec<Vec<Guess>> = [];
+                for (const i of range(0, count)) {
+                    if (!allGreedy && turns[anchors[i]].request.sampling.temperature > 0.0) {
+                        let t = e.queue.turns[anchors[i]];
+                        t.random = [res[i].seed];
+                        e.queue.turns[anchors[i]] = t;
+                    }
+                    out.push(res[i].gs);
+                }
+                return out;
             }
             let out: Vec<Vec<Guess>> = [];
             for (const i of range(0, count)) {

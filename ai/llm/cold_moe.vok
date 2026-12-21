@@ -7,12 +7,17 @@
 import * as Math from "vok/math";
 import * as Memory from "vok/memory";
 import * as Task from "vok/task";
+import {parseI64} from "vok/text";
 import {Buffer, Gpu} from "@vok/hw/gpu";
 import * as K from "@vok/hw/kernel";
 import {Kernel} from "@vok/hw/kernel";
 import {MX4} from "../quant.vok";
 import {SQUARED_RELU} from "./shape.vok";
 import {ColdMoe, Model} from "./state.vok";
+
+/** Max step rows offloaded to host CPU cold-MoE (`n <= 24` decode); above 24 rows (prefill / large batches), GPU
+ * PCIe Gen5 streaming reads each cold expert once per chunk instead of CPU multi-pass DRAM re-reads. */
+export const COLD_MOE_MAX_ROWS: i64 = 24;
 
 function pushU32LE(b: mut bytes, v: i64): void {
     const u = u64(v);
@@ -24,13 +29,19 @@ function pushU64LE(b: mut bytes, u: u64): void {
 }
 
 /** Starts the host CPU MXFP4 cold-expert worker pool for a 1-way pinned-RAM tiered MoE model on discrete CUDA. */
-export function startColdMoe(g: Gpu, m: Model, maxRows: i64): Option<ColdMoe> {
+export function startColdMoe(g: Gpu, m: Model, maxRows0: i64): Option<ColdMoe> {
     const a = m.arch;
     if (g.kind !== "cuda" || g.unified() || a.act !== SQUARED_RELU || m.tierHost === undefined) { return undefined; }
+    // Discrete PCIe streaming already outperforms CPU doorbell offload on modern GPUs and avoids host-spin contention;
+    // keep host CPU cold-MoE strictly opt-in via VOK_COLD_MOE_THREADS=N (N > 0).
+    const envThreads = (sys.environment("VOK_COLD_MOE_THREADS") ?? "").trim();
+    const forcedThreads = envThreads !== "" ? parseI64(envThreads).valueOr(0) : 0;
+    if (forcedThreads <= 0) { return undefined; }
     const th = Memory.load(m.tierHost!);
     if (th.diskAlignment > 0 || th.pinCount !== th.experts) { return undefined; }
     const eDim = a.moeHidden > 0 ? a.moeHidden : a.dim;
     if (eDim % 64 !== 0 || a.ffn % 64 !== 0) { return undefined; }
+    const maxRows = Math.maxI64(1, Math.minI64(maxRows0, COLD_MOE_MAX_ROWS));
     const nLayers = m.layers.length;
     let layerBytes: bytes = b"";
     let anyMx4 = false;
@@ -56,7 +67,7 @@ export function startColdMoe(g: Gpu, m: Model, maxRows: i64): Option<ColdMoe> {
     }
     if (!anyMx4) { return undefined; }
     const maxUnits: i64 = Math.maxI64(512, maxRows * a.topK);
-    const maxSlots: i64 = maxRows * a.topK + 1024;
+    const maxSlots: i64 = maxRows * a.topK + 256;
     const offX: i64 = 16;
     const offU: i64 = offX + maxRows * eDim;
     const offEx: i64 = offU + maxUnits;
@@ -73,7 +84,10 @@ export function startColdMoe(g: Gpu, m: Model, maxRows: i64): Option<ColdMoe> {
     g.writeBytes(bellBuf, hdr, 0);
     g.writeBytes(layersBuf, layerBytes, 0);
     g.sync();
-    const cores = Math.maxI64(1, Math.minI64(32, Task.cores() - 2));
+    // Prefer physical core count (avoiding SMT AVX-512 port contention and halving barrier cost on 16c/32t CPUs).
+    const hw = Task.cores();
+    const autoCores = hw >= 24 ? Math.minI64(16, hw / 2) : Math.maxI64(1, Math.minI64(16, hw - 2));
+    const cores = forcedThreads > 0 ? Math.minI64(64, forcedThreads) : autoCores;
     const handle = Math.mx4MoeStart(bellBuf.address(), layersBuf.address(), nLayers, eDim, a.ffn, a.actClamp, cores);
     if (handle === 0) { return undefined; }
     return {
@@ -90,7 +104,8 @@ export function stopColdMoe(cold: Option<ColdMoe>): void {
 
 /** GPU doorbell ring kernel: copies `x[0..n-1]`, packs cold units (`slotOf[ex] < 0`), fences, and signals `bell[0]`. */
 function coldRingKernel(
-    eDim: i64, ur: i64, each: i64, offX: i64, offU: i64, offEx: i64, offCnt: i64, offTok: i64, offBase: i64
+    eDim: i64, ur: i64, each: i64, offX: i64, offU: i64, offEx: i64, offCnt: i64, offTok: i64, offBase: i64,
+    maxUnits: i64, maxSlots: i64
 ): Kernel {
     let k = K.kernel("moe_cold_ring", 256);
     const bellI = k.buffer("bellI", K.E_I32);
@@ -130,6 +145,7 @@ function coldRingKernel(
     k.when(k.gt(cVal, k.long(0)));
     const j = k.to(K.I64, k.satomicAdd(sc, k.long(0), k.int(1)));
     const base = k.to(K.I64, k.satomicAdd(sc, k.long(1), k.to(K.I32, cVal)));
+    k.when(k.both(k.lt(j, k.long(maxUnits)), k.le(k.add(base, cVal), k.long(maxSlots))));
     k.store(bellI, k.add(k.long(offU), j), k.to(K.I32, u));
     k.store(bellI, k.add(k.long(offEx), j), k.to(K.I32, ex));
     k.store(bellI, k.add(k.long(offCnt), j), k.to(K.I32, cVal));
@@ -149,11 +165,12 @@ function coldRingKernel(
     k.end();
     k.end();
     k.end();
+    k.end();
     k.next();
     k.barrier();
     k.when(k.eq(t, k.long(0)));
-    const nc = k.sload(sc, k.long(0));
-    const ns = k.sload(sc, k.long(1));
+    const nc = k.min(k.sload(sc, k.long(0)), k.int(maxUnits));
+    const ns = k.min(k.sload(sc, k.long(1)), k.int(maxSlots));
     k.store(bellI, k.long(3), k.to(K.I32, layer));
     k.store(bellI, k.long(4), k.to(K.I32, n));
     k.store(bellI, k.long(5), nc);
@@ -219,8 +236,8 @@ export function launchColdRing(
     layer: i64, n: i64, cap: i64, ur: i64, each: i64
 ): void {
     const kn = g.compile(
-        `moe cold_ring_v2 ${cold.eDim} ${ur} ${each} ${cold.offX} ${cold.offU} ${cold.offEx} ${cold.offCnt} ${cold.offTok} ${cold.offBase}`,
-        (): Kernel => coldRingKernel(cold.eDim, ur, each, cold.offX, cold.offU, cold.offEx, cold.offCnt, cold.offTok, cold.offBase)
+        `moe cold_ring_v3 ${cold.eDim} ${ur} ${each} ${cold.offX} ${cold.offU} ${cold.offEx} ${cold.offCnt} ${cold.offTok} ${cold.offBase} ${cold.maxUnits} ${cold.maxSlots}`,
+        (): Kernel => coldRingKernel(cold.eDim, ur, each, cold.offX, cold.offU, cold.offEx, cold.offCnt, cold.offTok, cold.offBase, cold.maxUnits, cold.maxSlots)
     );
     const bAddr = cold.bellBuf.address();
     g.launch(kn, 1, 256, [bAddr, bAddr, xAddr, unitsAddr, slotsAddr !== 0u ? slotsAddr : unitsAddr, slotOfAddr, u64(layer), u64(n), u64(cap)])!;

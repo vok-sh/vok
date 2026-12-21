@@ -58,6 +58,7 @@ int32_t vok_services_destroy(Vok_Services **pointer){
     error=vok_resources_can_destroy(services->resources);if(error)return error;
     error=vok_io_can_destroy(services->io);if(error)return error;
     services->closing=1;
+    vok_math_mx4_moe_stop_all();
     error=vok_io_destroy(services->io);if(error){services->closing=0;return error;}
     error=vok_resources_destroy(services->resources);free(services);*pointer=NULL;return error;
 }

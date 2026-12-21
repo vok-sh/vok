@@ -71,6 +71,7 @@ import {epExpertRange, tpQkvSlices} from "./parallel.vok";
 import {
     blockDrafted,
     blockDraftTree,
+    candTopKOnGpu,
     compactTreeKv,
     describe,
     draft,
@@ -91,6 +92,8 @@ import {
     replayDrafts,
     replayed,
     replayedParallel,
+    sampleResidualOnGpu,
+    sampleUncutOnGpu,
     shapesKnown,
     topsOf,
     writeBlocks
@@ -128,6 +131,7 @@ import {
     padToken,
     rowKey,
     shaped,
+    uncut,
     uniform
 } from "./sample.vok";
 import {
@@ -1082,6 +1086,48 @@ export function Engine.generate(self: mut Engine, requests: Vec<Request>): Vec<V
     }
     return outputs;
 }
+/** Warms T>0 sampling kernels and sparse-indexed mixed-length decode graphs once during `Engine.warm`. */
+function warmSamplingAndSparse(
+    self: mut Engine, words: Vec<i64>, warmWords: Vec<Vec<i64>>, space: i64, activeSlots: i64, disk: bool,
+    tieredWarm: bool, stage: Task.Cell<string>
+): void throws string {
+    if (self.model.gpu === undefined || disk) { return; }
+    if (space >= 32) {
+        const g0 = greedy();
+        const sampPrompt = warmText(self.model, words, "Sample:", 16);
+        self.generate([{ prompt: sampPrompt, limit: 4, sampling: { ...g0, temperature: 0.7 } }]);
+        self.generate([{ prompt: sampPrompt, limit: 4, sampling: { ...g0, temperature: 0.7, topK: 20, topP: 0.95 } }]);
+    }
+    if (stateLayers(self.model.arch) > 0 && space >= 64) {
+        let ckptLens: Vec<i64> = [space >= 512 && self.rows >= 512 ? 512 : 64];
+        if (space >= 2048 && self.rows >= 2048) { ckptLens.push(2048); }
+        for (const ckptLen of ckptLens) {
+            const ckptPrompt = warmText(self.model, words, "Ckpt:", ckptLen);
+            self.queue.checkpoint = 32;
+            try { self.generate([{ prompt: ckptPrompt, limit: 1, sampling: greedy() }]); }
+            finally { self.queue.checkpoint = 0; }
+        }
+    }
+    const ixB = self.model.arch.ixBudget;
+    if (!tieredWarm && ixB > 0 && space > ixB + 64) {
+        const longIx = warmText(self.model, warmWords[0], "LongIx:", ixB + 64);
+        for (const n of [4, 6, 8]) {
+            if (n > activeSlots || !canonicalDraftLevels(self, n).includes(3)) { continue; }
+            self.draft.forced = 3;
+            let reqs: Vec<Request> = [{ prompt: longIx, limit: 4, sampling: greedy() }];
+            for (const i of range(1, n)) {
+                reqs.push({
+                    prompt: warmText(self.model, warmWords[i % warmWords.length], `LongS ${n}.${i}:`, 64 + 7 * i),
+                    limit: 4,
+                    sampling: greedy()
+                });
+            }
+            stage.store(`decode-ix, ${n} slots, 3 drafts`);
+            self.generate(reqs);
+        }
+        self.draft.forced = -1;
+    }
+}
 /** Runs once each kind of step a server meets first: a long prompt read in parts, a prompt of each row count that
  * makes or tunes kernels of its own (tunedRows), then 1 to `slots` sequences that read a prompt and write tokens, at
  * each count of drafts. The first run of a step shape compiles, tunes and records its kernels (seconds for a large
@@ -1169,13 +1215,7 @@ export function Engine.warm(self: mut Engine): bool throws string {
         if (self.model.tierHost !== undefined && gpu !== undefined) { primeExperts(self, gpu!); }
         self.generate([{ prompt: long, limit: disk ? 2 : 4, sampling: greedy() }]);
         ran += 1; warming.advance(ran);
-        // Pre-compile recurrent checkpoint kernels once during warm-up so the first live 2K chat prefill never compiles PTX.
-        if (stateLayers(self.model.arch) > 0 && !disk && space >= 64) {
-            const ckptPrompt = warmText(self.model, words, "Ckpt:", 64);
-            self.queue.checkpoint = 32;
-            try { self.generate([{ prompt: ckptPrompt, limit: 1, sampling: greedy() }]); }
-            finally { self.queue.checkpoint = 0; }
-        }
+        warmSamplingAndSparse(self, words, warmWords, space, activeSlots, disk, tieredWarm, stage);
         for (const n of sizes) {
             const prompt = warmText(self.model, words, `Size ${n}:`, n);
             stage.store(`prefill, ${n} rows`);
@@ -1377,6 +1417,28 @@ export function Engine.advance(self: mut Engine): Vec<Progress> throws string {
     const started = Task.nanos(); const launched = shapesKnown(self);
     let samplings: Vec<Sampling> = [];
     for (const w of p.wanted) { samplings.push(self.queue.turns[p.slots[w]].request.sampling); }
+    let wantDrafts: Vec<i64> = new Array(p.wanted.length).fill(-1);
+    let wantSeeds: Vec<i64> = new Array(p.wanted.length).fill(0);
+    for (const s of range(0, self.slots)) {
+        if (p.wantAt[s] < 0) { continue; }
+        let t = self.queue.turns[s];
+        const samp = t.request.sampling;
+        const gs = self.queue.guesses[s];
+        const baseW = p.wantAt[s];
+        for (const k of range(0, gs.length)) {
+            if (baseW + k < wantDrafts.length) { wantDrafts[baseW + k] = gs[k].token; }
+        }
+        if (self.model.gpu !== undefined && samp.temperature > 0.0 && uncut(samp) && !(samp.seeded ?? false)) {
+            let st = t.random;
+            const spanW = gs.length + 1;
+            for (const k of range(0, spanW)) {
+                if (baseW + k < wantSeeds.length) {
+                    wantSeeds[baseW + k] = i64(uniform(st) * 2147483647.0);
+                }
+            }
+            t.random = st; self.queue.turns[s] = t;
+        }
+    }
     let pending: Vec<i64> = new Array(self.slots).fill(0); let generating: i64 = 0; let withDrafts: i64 = 0;
     // `even`: the sequences that read drafts all read the last step's count (a step of one count: measured).
     let longest: i64 = 0; let recalls = false; let among: Vec<i64> = []; let even = true;
@@ -1414,7 +1476,7 @@ export function Engine.advance(self: mut Engine): Vec<Progress> throws string {
     let d: Decided;
     self.queue.checkpoint = p.checkpoint;
     self.skipTap = skipTap;
-    try { d = decide(self, p.tokens, p.slots, p.wanted, samplings, pending); }
+    try { d = decide(self, p.tokens, p.slots, p.wanted, samplings, pending, wantDrafts, wantSeeds); }
     finally { self.queue.checkpoint = 0; self.skipTap = false; }
     const keys = paceClass(longest);
     // The drafts each sequence makes for the next step (draftLevel; none: plain steps).
@@ -1445,6 +1507,52 @@ export function Engine.advance(self: mut Engine): Vec<Progress> throws string {
     if (blockOf(self) !== undefined || headOf(self).dspark !== undefined) {
         for (const s of range(0, self.slots)) {
             if (p.count[s] > 0) { advanceBlockHigh(self, s, p.before[s] + p.count[s]); }
+        }
+    }
+    // Pre-batch GPU speculative residual sampling for any rejected uncut T>0 slots so all rejected rows run in 1 kernel launch.
+    let uncutKept: Vec<i64> = new Array(self.slots).fill(-1);
+    let uncutResTok: Vec<i64> = new Array(self.slots).fill(-1);
+    if (d.uncutTok.length === p.wanted.length && self.model.gpu !== undefined) {
+        let resSlots: Vec<i64> = []; let resRows: Vec<i64> = []; let resSeeds: Vec<i64> = [];
+        let resFallbacks: Vec<i64> = []; let resStats: Vec<f32> = []; let resQs: Vec<Dist> = [];
+        for (const s of range(0, self.slots)) {
+            if (p.count[s] === 0 || p.wantAt[s] < 0) { continue; }
+            let t = self.queue.turns[s]; const sampling = t.request.sampling;
+            const shapedRow = shaped(sampling) && !steered(self, sampling);
+            const baseW = p.wantAt[s];
+            if (sampling.temperature <= 0.0 || shapedRow || d.uncutTok[baseW] < 0) { continue; }
+            const constraining = sampling.grammar !== undefined || sampling.calls !== undefined
+                || t.constraint.script !== undefined;
+            const guessed = self.queue.guesses[s];
+            let state = t.random;
+            let k: i64 = 0;
+            while (k < guessed.length) {
+                const at = baseW + k; const g = guessed[k];
+                const ok = uniform(state) * chance(g.q, g.token) < f64(d.uncutProb[at]);
+                if (!ok) { break; }
+                if (constraining) { break; }
+                k += 1;
+            }
+            if (!constraining) {
+                uncutKept[s] = k;
+                if (k === guessed.length) {
+                    uncutResTok[s] = d.uncutTok[baseW + k];
+                } else if (guessed[k].q.ids.length <= 16) {
+                    const w = baseW + k;
+                    resSlots.push(s); resRows.push(w);
+                    resSeeds.push(i64(uniform(state) * 2147483647.0));
+                    resFallbacks.push(d.uncutTok[w]);
+                    resStats.push(1.0 / sampling.temperature);
+                    resStats.push(d.uncutMax[w]);
+                    resStats.push(d.uncutZ[w]);
+                    resQs.push(guessed[k].q);
+                }
+            }
+            t.random = state; self.queue.turns[s] = t;
+        }
+        if (resRows.length > 0) {
+            const pickedRes = sampleResidualOnGpu(self, resRows, resSeeds, resFallbacks, resStats, resQs);
+            for (const i of range(0, pickedRes.length)) { uncutResTok[resSlots[i]] = pickedRes[i]; }
         }
     }
     let gpuReplays: Vec<i64> = []; let toRelease: Vec<i64> = []; let toShare: Vec<Vec<i64>> = [];
@@ -1500,16 +1608,22 @@ export function Engine.advance(self: mut Engine): Vec<Progress> throws string {
                 }
                 self.draft.treeSlot = -1; self.draft.tree = undefined;
             } else {
+                if (uncutKept[s] >= 0 && uncutResTok[s] >= 0) {
+                    kept = uncutKept[s];
+                    for (const j of range(0, kept)) { fresh.push(guessed[j].token); }
+                    fresh.push(uncutResTok[s]);
+                } else {
                 while (kept < guessed.length) {
                     // A draft drawn from q is kept with probability min(1, p / q): the tokens kept follow p.
                     const at = p.wantAt[s] + kept; const g = guessed[kept];
+                    const hasUncutRow = sampled && d.uncutTok.length === p.wanted.length && d.uncutTok[at] >= 0;
                     const ok = sampled ? uniform(
                         state
                     ) * chance(
                         g.q, g.token
-                    ) < chance(
+                    ) < (hasUncutRow ? f64(d.uncutProb[at]) : chance(
                         d.dists[at], g.token
-                    ): d.tops[
+                    )): d.tops[
                         at
                     ] === g.token;
                     if (!ok) { break; }
@@ -1540,7 +1654,14 @@ export function Engine.advance(self: mut Engine): Vec<Progress> throws string {
                     if (sampling.logprobs !== undefined) { probs.push(l); }
                 } else if (refused) { fresh.push(-1); }
                 else if (!sampled) { fresh.push(d.tops[w]); }
-                else {
+                else if (d.uncutTok.length === p.wanted.length && d.uncutTok[w] >= 0) {
+                    if (kept === guessed.length) {
+                        fresh.push(d.uncutTok[w]);
+                    } else {
+                        const pDist = distAt(logitsRow(self, w), 0, self.model.arch.vocab, sampling);
+                        fresh.push(draw(residual(pDist, guessed[kept].q), state));
+                    }
+                } else {
                     fresh.push(draw(kept === guessed.length ? d.dists[w] : residual(d.dists[w], guessed[kept].q), state));
                 }
                 if (constraining) {
@@ -1556,6 +1677,7 @@ export function Engine.advance(self: mut Engine): Vec<Progress> throws string {
                         next = constrained(self, sampling, t.constraint, repick.token);
                     }
                     if (next !== undefined) { t.constraint = next!; }
+                }
                 }
             }
             if (self.model.gpu !== undefined) {
@@ -1744,7 +1866,7 @@ export function Engine.advance(self: mut Engine): Vec<Progress> throws string {
             const t0 = self.queue.turns[s0];
             const r0 = self.model.drafter;
             const treeNodes = Math.minI64(16, Math.minI64(wantedRows(self), self.rows));
-            const canTree = denseC1 && self.stages.length === 0 && self.model.gpu !== undefined && !self.exact
+            const canTree = denseC1 && sys.environment("VOK_DRAFT_TREE") !== "0" && self.stages.length === 0 && self.model.gpu !== undefined && !self.exact
                 && r0 !== undefined && r0!.selector >= 0 && r0!.devCodebooks.length === 2
                 && r0!.shape.rank > 0 && r0!.shape.top === 16 && self.model.arch.loop === undefined
                 && self.model.arch.ixHeads === 0 && stateLayers(self.model.arch) === 0
@@ -1962,7 +2084,7 @@ export function recallOne(e: mut Engine, slots: Vec<i64>, firsts: Vec<i64>, read
     if (e.queue.guesses.some(gs => gs.length > LEVELS)) { return -1; }
     let chosen: i64 = -1; let chosenRecall: Vec<i64> = []; let matched: i64 = 0;
     const blockDraft = blocksOn(e);
-    if (blockDraft && slots.length > 8) { return -1; }
+    if (blockDraft && slots.length > 16) { return -1; }
     // With a neural block drafter, solo wide recall uses Tensor Core / WMMA GEMM with confirmed-copy width ramping
     // (31 -> 63 -> 127 drafts) so cold probes never waste wide verify rows while confirmed code/JSON copies hit 128-row bursts.
     const soloWide = slots.length === 1 && widensCopies(e);
@@ -2017,7 +2139,10 @@ export function Engine.complete(
 /** A step's results: per wanted row its most likely token, the distribution of each row whose sequence samples (empty
  * for the others) and the logits of each row whose sequence is shaped (empty for the others); on the CPU also all the
  * wanted rows' logits, as the step made them (rowAt reads one where a constraint refuses a token). */
-type Decided = { tops: Vec<i64>; dists: Vec<Dist>; rows: Vec<Vec<f32>>; logits: Vec<f32>; };
+type Decided = {
+    tops: Vec<i64>; dists: Vec<Dist>; rows: Vec<Vec<f32>>; logits: Vec<f32>;
+    uncutProb: Vec<f32>; uncutTok: Vec<i64>; uncutMax: Vec<f32>; uncutZ: Vec<f32>;
+};
 /** The steps of a block drafter that read no drafts in which it still drafts, to judge them (Engine.step): one in JUDGE
  * costs a draft pass (3.3 ms on an RTX 4090, Inkling 2 Mini) in JUDGE steps of 8.7 ms. */
 const JUDGE: i64 = 8;
@@ -2030,11 +2155,13 @@ export function decide(
     slots: Vec<i64>,
     wanted: Vec<i64>,
     samplings: Vec<Sampling>,
-    drafts: Vec<i64>
+    drafts: Vec<i64>,
+    wantDrafts: Vec<i64> = [],
+    wantSeeds: Vec<i64> = []
 ): Decided throws string {
     const span = stepSpan(slots, drafts);
-    let out: Decided = { tops: [], dists: [], rows: [], logits: [] };
-    try { out = decided(e, tokens, slots, wanted, samplings, drafts); }
+    let out: Decided = { tops: [], dists: [], rows: [], logits: [], uncutProb: [], uncutTok: [], uncutMax: [], uncutZ: [] };
+    try { out = decided(e, tokens, slots, wanted, samplings, drafts, wantDrafts, wantSeeds); }
     catch (error) { span.finish(true); throw error; }
     span.finish(false);
     return out;
@@ -2045,18 +2172,23 @@ function decided(
     slots: Vec<i64>,
     wanted: Vec<i64>,
     samplings: Vec<Sampling>,
-    drafts: Vec<i64>
+    drafts: Vec<i64>,
+    wantDrafts: Vec<i64> = [],
+    wantSeeds: Vec<i64> = []
 ): Decided throws string {
     const onNpu = e.model.npu !== undefined;
     let x: Vec<f32> = [];
     if (!onNpu) {
-        let topOnly = samplings.length === wanted.length;
+        // Only split greedy vs sampling graphs (`topOnly`) when logit softcapping (`logitCap > 0`) actually differs
+        // between greedy and sampling; otherwise greedy and T>0 share 100% of warmed CUDA Graphs (zero re-capture!).
+        let topOnly = e.model.arch.logitCap > 0.0 && samplings.length === wanted.length;
         if (topOnly) {
             for (const s of samplings) {
                 if (s.temperature > 0.0 || (shaped(s) && !steered(e, s))) { topOnly = false; break; }
             }
         }
-        const det = samplings.some(s => (s.seeded ?? false) || s.temperature === 0.0);
+        // Keep deterministic small-batch MoE routing consistent across greedy & sampled requests so warmed graphs hit.
+        const det = true;
         e.deterministic = det;
         for (const i of range(0, e.stages.length)) { let st = e.stages[i]; st.deterministic = det; e.stages[i] = st; }
         try { x = (forward(e, tokens, slots, wanted, drafts, [], -1, undefined, false, topOnly)).x; }
@@ -2067,7 +2199,9 @@ function decided(
     }
     let logits: Vec<f32> = onNpu ? npuLogits(e, tokens, wanted) : [];
     const vocab = e.model.arch.vocab; const gpu = e.model.gpu;
-    if (wanted.length === 0) { return { tops: [], dists: [], rows: [], logits: [] }; }
+    if (wanted.length === 0) {
+        return { tops: [], dists: [], rows: [], logits: [], uncutProb: [], uncutTok: [], uncutMax: [], uncutZ: [] };
+    }
     let dists: Vec<Dist> = []; let rows: Vec<Vec<f32>> = [];
     let tops: Vec<i64> = [];
     if (gpu === undefined) {
@@ -2082,6 +2216,8 @@ function decided(
     let c: Vec<f32> = [];
     let host: Vec<i64> = [];
     let hostRows: Vec<Vec<f32>> = [];
+    let uRows: Vec<i64> = []; let uDrafts: Vec<i64> = []; let uSeeds: Vec<i64> = []; let uInvT: Vec<f32> = [];
+    let kRows: Vec<i64> = []; let kKeeps: Vec<i64> = [];
     for (const w of range(0, wanted.length)) {
         const s = samplings[w];
         const shapedRow = shaped(s) && !steered(e, s);
@@ -2102,12 +2238,73 @@ function decided(
         rows.push(row);
         dists.push({ ids: [], weights: [] });
         if (s.temperature <= 0.0 || shapedRow) { continue; }
+        // Exact GPU softmax + Gumbel-max sampling for unseeded uncut T>0 rows (zero full-vocab PCIe download).
+        if (uncut(s) && !(s.seeded ?? false) && wantSeeds.length === wanted.length) {
+            uRows.push(w);
+            uDrafts.push(w < wantDrafts.length ? wantDrafts[w] : -1);
+            uSeeds.push(wantSeeds[w]);
+            uInvT.push(1.0 / s.temperature);
+            continue;
+        }
+        // Exact GPU top-k (1..32) extraction from W_CAND (avoids 512 KB W_CAND PCIe download & CPU sorting).
+        if (s.topK >= 1 && s.topK <= RowOps.CAND_TOPK_MAX) {
+            kRows.push(w);
+            kKeeps.push(s.topK);
+            continue;
+        }
         // A sampling row reads its candidates (a few KiB), and only its own row's logits when candidates miss one.
         if (c.length === 0) { c = headWork(e, W_CAND, wanted.length * RowOps.CANDIDATE_ROW); }
         const d = deviceDist(c, w, s, true);
         if (d.ids.length > 0) { dists[w] = d; continue; }
         const full = logitsRow(e, w);
         host.push(w); hostRows.push(full);
+    }
+    if (kRows.length > 0) {
+        const kOut = candTopKOnGpu(e, kRows, kKeeps);
+        if (kOut.length === kRows.length * RowOps.CAND_TOPK_ROW) {
+            for (const i of range(0, kRows.length)) {
+                const w = kRows[i];
+                const base = i * RowOps.CAND_TOPK_ROW;
+                if (kOut[base] > 0.0) {
+                    const keep = i64(kOut[base + 1]);
+                    let ids: Vec<i64> = []; let vals: Vec<f64> = [];
+                    for (const j of range(0, keep)) {
+                        const tid = i64(kOut[base + 2 + 2 * j]);
+                        if (tid >= 0) { ids.push(tid); vals.push(f64(kOut[base + 3 + 2 * j])); }
+                    }
+                    const d = distOf(ids, vals, { ...samplings[w], topK: keep });
+                    if (d.ids.length > 0) { dists[w] = d; continue; }
+                }
+                host.push(w); hostRows.push(logitsRow(e, w));
+            }
+        } else {
+            if (c.length === 0) { c = headWork(e, W_CAND, wanted.length * RowOps.CANDIDATE_ROW); }
+            for (const w of kRows) {
+                const d = deviceDist(c, w, samplings[w], true);
+                if (d.ids.length > 0) { dists[w] = d; continue; }
+                host.push(w); hostRows.push(logitsRow(e, w));
+            }
+        }
+    }
+    let uncutProb: Vec<f32> = []; let uncutTok: Vec<i64> = []; let uncutMax: Vec<f32> = []; let uncutZ: Vec<f32> = [];
+    if (uRows.length > 0) {
+        const res = sampleUncutOnGpu(e, uRows, uDrafts, uSeeds, uInvT);
+        if (res.length === 4 * uRows.length) {
+            uncutProb = new Array(wanted.length).fill(0.0);
+            uncutTok = new Array(wanted.length).fill(-1);
+            uncutMax = new Array(wanted.length).fill(0.0);
+            uncutZ = new Array(wanted.length).fill(0.0);
+            for (const i of range(0, uRows.length)) {
+                const w = uRows[i];
+                uncutProb[w] = res[4 * i];
+                uncutTok[w] = i64(res[4 * i + 1]);
+                uncutMax[w] = res[4 * i + 2];
+                uncutZ[w] = res[4 * i + 3];
+            }
+        } else {
+            // Fallback to host sampling if W_SCRATCH cannot fit the batch metadata.
+            for (const w of uRows) { host.push(w); hostRows.push(logitsRow(e, w)); }
+        }
     }
     // Run full-vocabulary host sampling on the worker pool (parallel across rows, and parking a listening server
     // task even for one large-vocab row so HTTP handlers never stall).
@@ -2123,7 +2320,10 @@ function decided(
         ? Task.parallel(allRows.length, sampleHost)
         : indices(allRows.length).map(sampleHost);
     for (const i of range(0, host.length)) { dists[host[i]] = made[i]; }
-    return { tops: tops, dists: dists, rows: rows, logits: gpu === undefined ? logits : [] };
+    return {
+        tops: tops, dists: dists, rows: rows, logits: gpu === undefined ? logits : [],
+        uncutProb, uncutTok, uncutMax, uncutZ
+    };
 }
 /** The NPU's logits of the wanted rows (the last: one chat, no drafts) after it reads `tokens` at slot 0's next
  * positions (Model.npu). */
@@ -2906,8 +3106,9 @@ function makeEngine(self: Model, o: EngineOptions, lean: i64): Engine throws str
     const headDspark = self.stages.length > 0 ? self.stages[self.stages.length - 1].dspark : model.dspark;
     const most = headDrafter !== undefined ? headDrafter!.shape.block - 1 : headDspark !== undefined ? headDspark!.block : 0;
     const allowDefaultDrafts = budget !== undefined ? budget.allowDefaultDrafts : true;
-    const autoDraftCap = wantSelf ? 4 : budget !== undefined && budget.vramExperts > 0 && budget.residency < 0.35
-        ? Math.minI64(DRAFTS, 15) : DRAFTS;
+    const autoDraftCap = wantSelf ? 4
+        : budget !== undefined && budget.vramExperts > 0 && drafter === undefined && slots >= 16 ? 3
+        : budget !== undefined && budget.vramExperts > 0 && budget.residency < 0.35 ? Math.minI64(DRAFTS, 15) : DRAFTS;
     const defaultDrafts = askedDrafts ?? (self.gpu !== undefined ? (allowDefaultDrafts || source !== "" ? autoDraftCap : 0) : 1);
     let rows: i64 = 256;
     if (self.gpu !== undefined) {

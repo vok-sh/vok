@@ -248,7 +248,9 @@ typedef struct {
     uint64_t up_c_per, up_s_per, dn_c_per, dn_s_per;
 } Vok_Mx4Layer;
 
-typedef struct {
+typedef struct Vok_Mx4Pool Vok_Mx4Pool;
+struct Vok_Mx4Pool {
+    Vok_Mx4Pool *next_active;
     volatile int32_t *bell;
     const Vok_Mx4Layer *layers;
     int64_t n_layers, e_dim, ffn;
@@ -258,7 +260,10 @@ typedef struct {
     float ue8m0[256];
     float *x_pack;
     float *mid_pack;
+    float *worker_mid;
+    Vok_Mx4Layer *layers_owned;
     int64_t x_pack_cap, mid_pack_cap;
+    int64_t max_rows, max_units, max_slots;
 
     pthread_t *workers;
     pthread_t watcher;
@@ -267,11 +272,45 @@ typedef struct {
     volatile int stop;
     volatile int sleeping;
     volatile uint32_t gen;
-    volatile int phase; /* 0 = up, 1 = down */
-    volatile int cur_layer, cur_ncold, cur_total_blocks;
+    volatile int phase; /* 0 = up, 1 = down, 2 = whole expert */
+    volatile int cur_layer, cur_nrows, cur_ncold, cur_total_slots, cur_total_blocks;
     volatile int next_job;
     volatile int done_count;
-} Vok_Mx4Pool;
+};
+
+static pthread_mutex_t vok_mx4_active_mu = PTHREAD_MUTEX_INITIALIZER;
+static Vok_Mx4Pool *vok_mx4_active_head = NULL;
+
+static void mx4_pool_destroy(Vok_Mx4Pool *p) {
+    __atomic_store_n(&p->stop, 1, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&p->mu);
+    pthread_cond_broadcast(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+    pthread_join(p->watcher, NULL);
+    if (p->workers) {
+        for (int t = 1; t < p->n_threads; t++) pthread_join(p->workers[t - 1], NULL);
+        free(p->workers);
+    }
+    pthread_cond_destroy(&p->cv);
+    pthread_mutex_destroy(&p->mu);
+    free(p->x_pack);
+    free(p->mid_pack);
+    free(p->worker_mid);
+    free(p->layers_owned);
+    free(p);
+}
+
+void vok_math_mx4_moe_stop_all(void) {
+    pthread_mutex_lock(&vok_mx4_active_mu);
+    Vok_Mx4Pool *list = vok_mx4_active_head;
+    vok_mx4_active_head = NULL;
+    pthread_mutex_unlock(&vok_mx4_active_mu);
+    while (list) {
+        Vok_Mx4Pool *next = list->next_active;
+        mx4_pool_destroy(list);
+        list = next;
+    }
+}
 
 static void mx4_pack_x_row(const float *src, float *dst, int64_t k) {
     for (int64_t i = 0; i < k; i += 16) {
@@ -369,6 +408,19 @@ static inline __m512 mx4_decode16_avx512(uint32_t w0, uint32_t w1, __m512 lut) {
 }
 
 __attribute__((target("avx512f")))
+static inline void mx4_hsum4_avx512(__m512 v0, __m512 v1, __m512 v2, __m512 v3, float *out4) {
+    /* 4-way parallel AVX-512 horizontal sum: folds 4x16 lanes into 4 scalars without 4 serial reductions. */
+    __m512 t0 = _mm512_add_ps(_mm512_unpacklo_ps(v0, v1), _mm512_unpackhi_ps(v0, v1));
+    __m512 t1 = _mm512_add_ps(_mm512_unpacklo_ps(v2, v3), _mm512_unpackhi_ps(v2, v3));
+    __m512 s = _mm512_add_ps(_mm512_shuffle_ps(t0, t1, 0x44), _mm512_shuffle_ps(t0, t1, 0xEE));
+    __m128 sum128 = _mm_add_ps(
+        _mm_add_ps(_mm512_castps512_ps128(s), _mm512_extractf32x4_ps(s, 1)),
+        _mm_add_ps(_mm512_extractf32x4_ps(s, 2), _mm512_extractf32x4_ps(s, 3))
+    );
+    _mm_storeu_ps(out4, sum128);
+}
+
+__attribute__((target("avx512f")))
 static void mx4_block_avx512_1(
     const uint8_t *codes, const uint8_t *scales, const float *ue8m0,
     const float *x0, int64_t k, float out[8][16]
@@ -388,6 +440,10 @@ static void mx4_block_avx512_1(
         const uint8_t *cbase = codes + c * 512;
         const uint8_t *sb = scales + c * 32;
         const float *xp = x0 + c * 64;
+        if (c + 2 < chunks) {
+            _mm_prefetch((const char *)(cbase + 1024), _MM_HINT_T0);
+            _mm_prefetch((const char *)(cbase + 1280), _MM_HINT_T0);
+        }
         const __m512 xA0 = _mm512_loadu_ps(xp + 0),  xA1 = _mm512_loadu_ps(xp + 16);
         const __m512 xB0 = _mm512_loadu_ps(xp + 32), xB1 = _mm512_loadu_ps(xp + 48);
 #define MX4_G1(G, LO, HI) do { \
@@ -404,14 +460,10 @@ static void mx4_block_avx512_1(
         MX4_G1(4, lo4, hi4); MX4_G1(5, lo5, hi5); MX4_G1(6, lo6, hi6); MX4_G1(7, lo7, hi7);
 #undef MX4_G1
     }
-    out[0][0] = _mm512_reduce_add_ps(lo0); out[0][8]  = _mm512_reduce_add_ps(hi0);
-    out[0][1] = _mm512_reduce_add_ps(lo1); out[0][9]  = _mm512_reduce_add_ps(hi1);
-    out[0][2] = _mm512_reduce_add_ps(lo2); out[0][10] = _mm512_reduce_add_ps(hi2);
-    out[0][3] = _mm512_reduce_add_ps(lo3); out[0][11] = _mm512_reduce_add_ps(hi3);
-    out[0][4] = _mm512_reduce_add_ps(lo4); out[0][12] = _mm512_reduce_add_ps(hi4);
-    out[0][5] = _mm512_reduce_add_ps(lo5); out[0][13] = _mm512_reduce_add_ps(hi5);
-    out[0][6] = _mm512_reduce_add_ps(lo6); out[0][14] = _mm512_reduce_add_ps(hi6);
-    out[0][7] = _mm512_reduce_add_ps(lo7); out[0][15] = _mm512_reduce_add_ps(hi7);
+    mx4_hsum4_avx512(lo0, lo1, lo2, lo3, &out[0][0]);
+    mx4_hsum4_avx512(lo4, lo5, lo6, lo7, &out[0][4]);
+    mx4_hsum4_avx512(hi0, hi1, hi2, hi3, &out[0][8]);
+    mx4_hsum4_avx512(hi4, hi5, hi6, hi7, &out[0][12]);
 }
 
 __attribute__((target("avx512f")))
@@ -470,11 +522,61 @@ static void mx4_block_avx512_4(
 }
 
 __attribute__((target("avx512f")))
+static void mx4_block_avx512_2(
+    const uint8_t *codes, const uint8_t *scales, const float *ue8m0,
+    const float *x0, const float *x1, int64_t k, float out[8][16]
+) {
+    /* Single-pass sequential codes stream for 2 tokens (4 output rows x 2 tokens = 8 ZMM accumulators x 2 halves). */
+    const __m512 lut = _mm512_loadu_ps(VOK_E2M1_LUT);
+    const int64_t chunks = k / 64;
+    for (int g0 = 0; g0 < 8; g0 += 4) {
+        __m512 l00 = _mm512_setzero_ps(), h00 = _mm512_setzero_ps(), l01 = _mm512_setzero_ps(), h01 = _mm512_setzero_ps();
+        __m512 l10 = _mm512_setzero_ps(), h10 = _mm512_setzero_ps(), l11 = _mm512_setzero_ps(), h11 = _mm512_setzero_ps();
+        __m512 l20 = _mm512_setzero_ps(), h20 = _mm512_setzero_ps(), l21 = _mm512_setzero_ps(), h21 = _mm512_setzero_ps();
+        __m512 l30 = _mm512_setzero_ps(), h30 = _mm512_setzero_ps(), l31 = _mm512_setzero_ps(), h31 = _mm512_setzero_ps();
+        for (int64_t c = 0; c < chunks; c++) {
+            const uint8_t *cbase = codes + c * 512 + 64 * g0;
+            const uint8_t *sb = scales + c * 32;
+            const int64_t xk = c * 64;
+            if (c + 2 < chunks) { _mm_prefetch((const char *)(cbase + 1024), _MM_HINT_T0); }
+            for (int pair = 0; pair < 2; pair++) {
+                const int64_t cA = xk + 16 * pair, cB = xk + 32 + 16 * pair;
+                const __m512 xA0 = _mm512_loadu_ps(x0 + cA), xB0 = _mm512_loadu_ps(x0 + cB);
+                const __m512 xA1 = _mm512_loadu_ps(x1 + cA), xB1 = _mm512_loadu_ps(x1 + cB);
+#define MX4_G2(OFF, G, L0, H0, L1, H1) do { \
+                uint32_t w[8]; memcpy(w, cbase + (OFF) + 32 * pair, 32); \
+                const __m512 wA0 = _mm512_mul_ps(mx4_decode16_avx512(w[0], w[4], lut), _mm512_set1_ps(ue8m0[sb[2 * (G) + 0]])); \
+                const __m512 wA1 = _mm512_mul_ps(mx4_decode16_avx512(w[1], w[5], lut), _mm512_set1_ps(ue8m0[sb[2 * ((G) + 8) + 0]])); \
+                const __m512 wB0 = _mm512_mul_ps(mx4_decode16_avx512(w[2], w[6], lut), _mm512_set1_ps(ue8m0[sb[2 * (G) + 1]])); \
+                const __m512 wB1 = _mm512_mul_ps(mx4_decode16_avx512(w[3], w[7], lut), _mm512_set1_ps(ue8m0[sb[2 * ((G) + 8) + 1]])); \
+                (L0) = _mm512_fmadd_ps(wA0, xA0, _mm512_fmadd_ps(wB0, xB0, (L0))); (H0) = _mm512_fmadd_ps(wA1, xA0, _mm512_fmadd_ps(wB1, xB0, (H0))); \
+                (L1) = _mm512_fmadd_ps(wA0, xA1, _mm512_fmadd_ps(wB0, xB1, (L1))); (H1) = _mm512_fmadd_ps(wA1, xA1, _mm512_fmadd_ps(wB1, xB1, (H1))); \
+            } while (0)
+                MX4_G2(0,   g0 + 0, l00, h00, l01, h01);
+                MX4_G2(64,  g0 + 1, l10, h10, l11, h11);
+                MX4_G2(128, g0 + 2, l20, h20, l21, h21);
+                MX4_G2(192, g0 + 3, l30, h30, l31, h31);
+#undef MX4_G2
+            }
+        }
+        out[0][g0 + 0] = _mm512_reduce_add_ps(l00); out[0][g0 + 8]  = _mm512_reduce_add_ps(h00);
+        out[1][g0 + 0] = _mm512_reduce_add_ps(l01); out[1][g0 + 8]  = _mm512_reduce_add_ps(h01);
+        out[0][g0 + 1] = _mm512_reduce_add_ps(l10); out[0][g0 + 9]  = _mm512_reduce_add_ps(h10);
+        out[1][g0 + 1] = _mm512_reduce_add_ps(l11); out[1][g0 + 9]  = _mm512_reduce_add_ps(h11);
+        out[0][g0 + 2] = _mm512_reduce_add_ps(l20); out[0][g0 + 10] = _mm512_reduce_add_ps(h20);
+        out[1][g0 + 2] = _mm512_reduce_add_ps(l21); out[1][g0 + 10] = _mm512_reduce_add_ps(h21);
+        out[0][g0 + 3] = _mm512_reduce_add_ps(l30); out[0][g0 + 11] = _mm512_reduce_add_ps(h30);
+        out[1][g0 + 3] = _mm512_reduce_add_ps(l31); out[1][g0 + 11] = _mm512_reduce_add_ps(h31);
+    }
+}
+
+__attribute__((target("avx512f")))
 static void mx4_block_avx512(
     const uint8_t *codes, const uint8_t *scales, const float *ue8m0,
     const float *const *xptrs, int m_rows, int64_t k, float out[8][16]
 ) {
     if (m_rows == 1) { mx4_block_avx512_1(codes, scales, ue8m0, xptrs[0], k, out); return; }
+    if (m_rows == 2) { mx4_block_avx512_2(codes, scales, ue8m0, xptrs[0], xptrs[1], k, out); return; }
     if (m_rows <= 4) {
         const float *x0 = xptrs[0];
         const float *x1 = m_rows > 1 ? xptrs[1] : x0;
@@ -497,11 +599,14 @@ static void mx4_block_avx512(
 }
 #endif
 
-static void mx4_run_whole_experts(Vok_Mx4Pool *p) {
+static void mx4_run_whole_experts(Vok_Mx4Pool *p, int tid) {
     /* Fused L1/L2-resident expert-parallel path (phase == 2): zero mid_pack DRAM traffic, 1 barrier per layer! */
     const volatile int32_t *bell = p->bell;
     const int ncold = p->cur_ncold;
+    const int nrows = p->cur_nrows;
+    const int total_slots = p->cur_total_slots;
     const Vok_Mx4Layer *ly = &p->layers[p->cur_layer];
+    if (!ly->up_codes || !ly->up_scales || !ly->dn_codes || !ly->dn_scales) return;
     const int32_t *cold_ex = (const int32_t *)(bell + bell[10]);
     const int32_t *cold_cnt = (const int32_t *)(bell + bell[11]);
     const int32_t *cold_tok = (const int32_t *)(bell + bell[12]);
@@ -511,13 +616,14 @@ static void mx4_run_whole_experts(Vok_Mx4Pool *p) {
     const int64_t up_blocks = ffn / 16, dn_blocks = e_dim / 16;
     const int64_t up_cs = (e_dim / 64) * 512, up_ss = (e_dim / 64) * 32;
     const int64_t dn_cs = (ffn / 64) * 512, dn_ss = (ffn / 64) * 32;
-    float mid_buf[8 * 4096]; /* 128 KB stack buffer: stays hot in L2 cache per core! */
+    float *mid_buf = p->worker_mid + (int64_t)tid * 8 * ffn;
     while (1) {
         const int j = __atomic_fetch_add(&p->next_job, 1, __ATOMIC_RELAXED);
         if (j >= ncold) break;
         const int ex = cold_ex[j];
         const int cnt = cold_cnt[j];
         const int base = cold_base[j];
+        if (ex < 0 || cnt <= 0 || base < 0 || base + cnt > total_slots) continue;
         const uint8_t *up_c = (const uint8_t *)(uintptr_t)(ly->up_codes + (uint64_t)ex * ly->up_c_per);
         const uint8_t *up_s = (const uint8_t *)(uintptr_t)(ly->up_scales + (uint64_t)ex * ly->up_s_per);
         const uint8_t *dn_c = (const uint8_t *)(uintptr_t)(ly->dn_codes + (uint64_t)ex * ly->dn_c_per);
@@ -526,10 +632,14 @@ static void mx4_run_whole_experts(Vok_Mx4Pool *p) {
             const int mr = (cnt - r0 < 8) ? (cnt - r0) : 8;
             const float *xptrs[8];
             const float *mptrs[8];
+            int bad = 0;
             for (int r = 0; r < mr; r++) {
-                xptrs[r] = p->x_pack + (int64_t)cold_tok[base + r0 + r] * e_dim;
+                const int tok = cold_tok[base + r0 + r];
+                if (tok < 0 || tok >= nrows) { bad = 1; break; }
+                xptrs[r] = p->x_pack + (int64_t)tok * e_dim;
                 mptrs[r] = mid_buf + (int64_t)r * ffn;
             }
+            if (bad) continue;
             for (int64_t rb = 0; rb < up_blocks; rb++) {
                 float tmp[8][16];
 #if defined(__x86_64__)
@@ -563,14 +673,17 @@ static void mx4_run_whole_experts(Vok_Mx4Pool *p) {
 }
 
 static void mx4_run_slice(Vok_Mx4Pool *p, int tid) {
-    if (p->phase == 2) { mx4_run_whole_experts(p); return; }
+    if (p->phase == 2) { mx4_run_whole_experts(p, tid); return; }
     const volatile int32_t *bell = p->bell;
     const int ncold = p->cur_ncold;
+    const int nrows = p->cur_nrows;
+    const int total_slots = p->cur_total_slots;
     const int total = p->cur_total_blocks;
     const int b0 = (int)((int64_t)total * tid / p->n_threads);
     const int b1 = (int)((int64_t)total * (tid + 1) / p->n_threads);
     if (b0 >= b1) return;
     const Vok_Mx4Layer *ly = &p->layers[p->cur_layer];
+    if (!ly->up_codes || !ly->up_scales || !ly->dn_codes || !ly->dn_scales) return;
     const int32_t *cold_ex = (const int32_t *)(bell + bell[10]);
     const int32_t *cold_cnt = (const int32_t *)(bell + bell[11]);
     const int32_t *cold_tok = (const int32_t *)(bell + bell[12]);
@@ -589,15 +702,23 @@ static void mx4_run_slice(Vok_Mx4Pool *p, int tid) {
         const int ex = cold_ex[j];
         const int cnt = cold_cnt[j];
         const int base = cold_base[j];
+        if (ex < 0 || cnt <= 0 || base < 0 || base + cnt > total_slots) continue;
         const uint8_t *codes = (const uint8_t *)(uintptr_t)(is_up ? ly->up_codes + (uint64_t)ex * ly->up_c_per : ly->dn_codes + (uint64_t)ex * ly->dn_c_per) + rb * c_stride;
         const uint8_t *scales = (const uint8_t *)(uintptr_t)(is_up ? ly->up_scales + (uint64_t)ex * ly->up_s_per : ly->dn_scales + (uint64_t)ex * ly->dn_s_per) + rb * s_stride;
         for (int r0 = 0; r0 < cnt; r0 += 8) {
             const int mr = (cnt - r0 < 8) ? (cnt - r0) : 8;
             const float *xptrs[8];
+            int bad = 0;
             for (int r = 0; r < mr; r++) {
-                xptrs[r] = is_up ? (p->x_pack + (int64_t)cold_tok[base + r0 + r] * e_dim)
-                                 : (p->mid_pack + (int64_t)(base + r0 + r) * ffn);
+                if (is_up) {
+                    const int tok = cold_tok[base + r0 + r];
+                    if (tok < 0 || tok >= nrows) { bad = 1; break; }
+                    xptrs[r] = p->x_pack + (int64_t)tok * e_dim;
+                } else {
+                    xptrs[r] = p->mid_pack + (int64_t)(base + r0 + r) * ffn;
+                }
             }
+            if (bad) continue;
             float tmp[8][16];
 #if defined(__x86_64__)
             if (p->has_avx512) mx4_block_avx512(codes, scales, p->ue8m0, xptrs, mr, k, tmp);
@@ -695,30 +816,37 @@ static void *mx4_watcher_fn(void *arg) {
         }
         idle = 0;
         const int layer = p->bell[3];
-        const int n_rows = p->bell[4];
-        const int n_cold = p->bell[5];
-        const int total_slots = p->bell[15];
-        if (n_cold > 0 && layer >= 0 && layer < p->n_layers && n_rows > 0 && total_slots > 0) {
+        const int n_rows = p->bell[4] > p->max_rows ? (int)p->max_rows : p->bell[4];
+        const int n_cold = p->bell[5] > p->max_units ? (int)p->max_units : p->bell[5];
+        const int total_slots = p->bell[15] > p->max_slots ? (int)p->max_slots : p->bell[15];
+        if (n_cold > 0 && layer >= 0 && layer < p->n_layers && n_rows > 0 && total_slots > 0
+            && p->layers[layer].up_codes && p->layers[layer].dn_codes) {
             const int64_t need_x = (int64_t)n_rows * p->e_dim;
             if (need_x > p->x_pack_cap) {
                 float *nx = (float *)realloc(p->x_pack, (size_t)need_x * sizeof(float));
                 if (nx) { p->x_pack = nx; p->x_pack_cap = need_x; }
             }
-            const float *x_in = (const float *)(p->bell + p->bell[8]);
-            for (int r = 0; r < n_rows; r++) mx4_pack_x_row(x_in + (int64_t)r * p->e_dim, p->x_pack + (int64_t)r * p->e_dim, p->e_dim);
-            p->cur_layer = layer;
-            p->cur_ncold = n_cold;
-            if (n_cold >= 4 && p->ffn <= 4096) {
-                __atomic_store_n(&p->next_job, 0, __ATOMIC_RELAXED);
-                mx4_dispatch(p, 2, n_cold);
-            } else {
-                const int64_t need_mid = (int64_t)total_slots * p->ffn;
-                if (need_mid > p->mid_pack_cap) {
-                    float *nm = (float *)realloc(p->mid_pack, (size_t)need_mid * sizeof(float));
-                    if (nm) { p->mid_pack = nm; p->mid_pack_cap = need_mid; }
+            if (p->x_pack && p->x_pack_cap >= need_x) {
+                const float *x_in = (const float *)(p->bell + p->bell[8]);
+                for (int r = 0; r < n_rows; r++) mx4_pack_x_row(x_in + (int64_t)r * p->e_dim, p->x_pack + (int64_t)r * p->e_dim, p->e_dim);
+                p->cur_layer = layer;
+                p->cur_nrows = n_rows;
+                p->cur_ncold = n_cold;
+                p->cur_total_slots = total_slots;
+                if (p->worker_mid && n_cold >= p->n_threads && p->ffn <= 4096) {
+                    __atomic_store_n(&p->next_job, 0, __ATOMIC_RELAXED);
+                    mx4_dispatch(p, 2, n_cold);
+                } else {
+                    const int64_t need_mid = (int64_t)total_slots * p->ffn;
+                    if (need_mid > p->mid_pack_cap) {
+                        float *nm = (float *)realloc(p->mid_pack, (size_t)need_mid * sizeof(float));
+                        if (nm) { p->mid_pack = nm; p->mid_pack_cap = need_mid; }
+                    }
+                    if (p->mid_pack && p->mid_pack_cap >= need_mid) {
+                        mx4_dispatch(p, 0, n_cold * (int)(p->ffn / 16));
+                        mx4_dispatch(p, 1, n_cold * (int)(p->e_dim / 16));
+                    }
                 }
-                mx4_dispatch(p, 0, n_cold * (int)(p->ffn / 16));
-                mx4_dispatch(p, 1, n_cold * (int)(p->e_dim / 16));
             }
         }
         last_seq = seq;
@@ -736,9 +864,18 @@ int64_t vok_math_mx4_moe_start(
     Vok_Mx4Pool *p = (Vok_Mx4Pool *)calloc(1, sizeof(Vok_Mx4Pool));
     if (!p) return 0;
     p->bell = (volatile int32_t *)(uintptr_t)bell_addr;
-    p->layers = (const Vok_Mx4Layer *)(uintptr_t)layers_addr;
+    p->layers_owned = (Vok_Mx4Layer *)malloc((size_t)n_layers * sizeof(Vok_Mx4Layer));
+    if (!p->layers_owned) { free(p); return 0; }
+    memcpy(p->layers_owned, (const void *)(uintptr_t)layers_addr, (size_t)n_layers * sizeof(Vok_Mx4Layer));
+    p->layers = p->layers_owned;
     p->n_layers = n_layers; p->e_dim = e_dim; p->ffn = ffn; p->clamp = (float)clamp;
+    p->max_rows = (p->bell[9] > p->bell[8]) ? ((int64_t)(p->bell[9] - p->bell[8]) / e_dim) : 0;
+    p->max_units = (p->bell[10] > p->bell[9]) ? (int64_t)(p->bell[10] - p->bell[9]) : 0;
+    p->max_slots = (p->bell[14] > p->bell[13]) ? ((int64_t)(p->bell[14] - p->bell[13]) / e_dim) : 0;
     p->n_threads = (int)(n_threads < 1 ? 1 : n_threads > 64 ? 64 : n_threads);
+    if (ffn <= 4096) {
+        p->worker_mid = (float *)malloc((size_t)p->n_threads * 8 * (size_t)ffn * sizeof(float));
+    }
 #if defined(__x86_64__)
     p->has_avx512 = vok_cpu_has(VOK_CPU_AVX512F) ? 1 : 0;
     p->has_avx2 = vok_cpu_has(VOK_CPU_AVX2) ? 1 : 0;
@@ -760,29 +897,29 @@ int64_t vok_math_mx4_moe_start(
         }
     }
     pthread_create(&p->watcher, NULL, mx4_watcher_fn, p);
+    pthread_mutex_lock(&vok_mx4_active_mu);
+    p->next_active = vok_mx4_active_head;
+    vok_mx4_active_head = p;
+    pthread_mutex_unlock(&vok_mx4_active_mu);
     return (int64_t)(uintptr_t)p;
 }
 
 void vok_math_mx4_moe_stop(int32_t *status, Vok_Context *ctx, int64_t handle) {
     (void)status; (void)ctx;
     if (!handle) return;
-    Vok_Mx4Pool *p = (Vok_Mx4Pool *)(uintptr_t)handle;
-    __atomic_store_n(&p->stop, 1, __ATOMIC_RELEASE);
-    pthread_mutex_lock(&p->mu);
-    pthread_cond_broadcast(&p->cv);
-    pthread_mutex_unlock(&p->mu);
-    pthread_join(p->watcher, NULL);
-    if (p->workers) {
-        for (int t = 1; t < p->n_threads; t++) pthread_join(p->workers[t - 1], NULL);
-        free(p->workers);
+    Vok_Mx4Pool *target = (Vok_Mx4Pool *)(uintptr_t)handle;
+    Vok_Mx4Pool *found = NULL;
+    pthread_mutex_lock(&vok_mx4_active_mu);
+    Vok_Mx4Pool **pp = &vok_mx4_active_head;
+    while (*pp) {
+        if (*pp == target) { found = *pp; *pp = found->next_active; break; }
+        pp = &(*pp)->next_active;
     }
-    pthread_cond_destroy(&p->cv);
-    pthread_mutex_destroy(&p->mu);
-    free(p->x_pack);
-    free(p->mid_pack);
-    free(p);
+    pthread_mutex_unlock(&vok_mx4_active_mu);
+    if (found) mx4_pool_destroy(found);
 }
 #else
+void vok_math_mx4_moe_stop_all(void) {}
 int64_t vok_math_mx4_moe_start(
     int32_t *status, Vok_Context *ctx, int64_t bell_addr, int64_t layers_addr,
     int64_t n_layers, int64_t e_dim, int64_t ffn, double clamp, int64_t n_threads

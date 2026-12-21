@@ -424,6 +424,315 @@ export function argmaxFromCandidatesInto(g: Gpu, rows: i64, top: u64, cand: u64)
     const kernel = g.compile("argmax_cand", (): Kernel => { return argmaxFromCandKernel(); });
     g.launch(kernel, rows, 256, [top, cand]);
 }
+/** 32-bit hash mapping `(seed32, idx32)` to a finite Gumbel noise `-log(-log(u))` with `u in (2^-25, 1 - 2^-25)`. */
+function gumbelNoise(k: mut Kernel, seed32: i64, idx32: i64): i64 {
+    let h = k.xor(seed32, idx32);
+    h = k.xor(h, k.ushr(h, k.int(16)));
+    h = k.mul(h, k.int(2146121005));
+    h = k.xor(h, k.ushr(h, k.int(15)));
+    h = k.mul(h, k.int(-2073254261));
+    h = k.xor(h, k.ushr(h, k.int(16)));
+    const u = k.mul(k.add(k.to(K.F32, k.and(h, k.int(16777215))), k.float(0.5)), k.float(1.0 / 16777216.0));
+    return k.sub(k.float(0.0), k.log(k.sub(k.float(0.0), k.log(u))));
+}
+/** Exact GPU softmax + Gumbel-max sampling for uncut (`topK=0, topP=1, minP=0`) rows directly on `logits` without
+ * downloading full-vocabulary rows over PCIe. Output `out[4*b..4*b+3] = [pDraft, sampleTok, rowMax, Z]`. */
+function sampleUncutKernel(): Kernel {
+    let k = K.kernel("sample_uncut", 256);
+    const out = k.buffer("out", K.E_F32);
+    const logits = k.buffer("logits", K.E_F32);
+    const meta = k.buffer("meta", K.E_I32);
+    const invTemps = k.buffer("invTemps", K.E_F32);
+    const vocab = k.scalar("vocab");
+    const stride = k.scalar("stride");
+    const sMax = k.workgroup(K.E_F32, 8);
+    const sSum = k.workgroup(K.E_F32, 8);
+    const sGs = k.workgroup(K.E_F32, 8);
+    const sId = k.workgroup(K.E_F32, 8);
+    const b = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const row = k.to(K.I64, k.load(meta, k.mul(b, k.long(3))));
+    const dtok = k.to(K.I64, k.load(meta, k.add(k.mul(b, k.long(3)), k.long(1))));
+    const seed = k.load(meta, k.add(k.mul(b, k.long(3)), k.long(2)));
+    const invT = k.load(invTemps, b);
+    const base = k.mul(row, stride);
+    const ninf = k.float(-1.0 / 0.0);
+    const lMax = k.variable(ninf);
+    const i1 = k.repeat(t, vocab, k.long(256));
+    const v1 = k.load(logits, k.add(base, i1));
+    k.set(lMax, k.select(k.gt(v1, k.get(lMax)), v1, k.get(lMax)));
+    k.next();
+    let wMax = k.get(lMax);
+    for (const m of [16, 8, 4, 2, 1]) {
+        const ov = k.shuffleXor(wMax, m);
+        wMax = k.select(k.gt(ov, wMax), ov, wMax);
+    }
+    k.when(k.eq(lane, k.long(0))); k.sstore(sMax, warp, wMax); k.end();
+    k.barrier();
+    let rowMax = k.sload(sMax, k.long(0));
+    for (const w of range(1, 8)) {
+        const ov = k.sload(sMax, k.long(w));
+        rowMax = k.select(k.gt(ov, rowMax), ov, rowMax);
+    }
+    const lSum = k.variable(k.float(0.0));
+    const lGs = k.variable(ninf);
+    const lId = k.variable(k.float(0.0));
+    const i2 = k.repeat(t, vocab, k.long(256));
+    const v2 = k.load(logits, k.add(base, i2));
+    const ok = k.gt(v2, ninf);
+    const scaled = k.mul(k.sub(v2, rowMax), invT);
+    k.set(lSum, k.add(k.get(lSum), k.select(ok, k.exp(scaled), k.float(0.0))));
+    const gs = k.select(ok, k.add(scaled, gumbelNoise(k, seed, k.to(K.I32, i2))), ninf);
+    const better = k.gt(gs, k.get(lGs));
+    k.set(lGs, k.select(better, gs, k.get(lGs)));
+    k.set(lId, k.select(better, k.to(K.F32, i2), k.get(lId)));
+    k.next();
+    const wSum = k.warpSum(k.get(lSum));
+    const wBest = warpBestPair(k, k.get(lGs), k.get(lId));
+    k.when(k.eq(lane, k.long(0)));
+    k.sstore(sSum, warp, wSum); k.sstore(sGs, warp, wBest[0]); k.sstore(sId, warp, wBest[1]);
+    k.end();
+    k.barrier();
+    k.when(k.eq(warp, k.long(0)));
+    const inside = k.lt(lane, k.long(8));
+    const safeLane = k.min(lane, k.long(7));
+    let totZ = k.select(inside, k.sload(sSum, safeLane), k.float(0.0));
+    let bGs = k.select(inside, k.sload(sGs, safeLane), ninf);
+    let bId = k.select(inside, k.sload(sId, safeLane), k.float(0.0));
+    for (const m of [4, 2, 1]) {
+        totZ = k.add(totZ, k.shuffleXor(totZ, m));
+        const oGs = k.shuffleXor(bGs, m); const oId = k.shuffleXor(bId, m);
+        const take = k.or(k.gt(oGs, bGs), k.both(k.eq(oGs, bGs), k.lt(oId, bId)));
+        bGs = k.select(take, oGs, bGs); bId = k.select(take, oId, bId);
+    }
+    k.when(k.eq(lane, k.long(0)));
+    const validDraft = k.both(k.ge(dtok, k.long(0)), k.lt(dtok, vocab));
+    const dLogit = k.select(validDraft, k.load(logits, k.add(base, k.select(validDraft, dtok, k.long(0)))), ninf);
+    const dExp = k.select(k.both(validDraft, k.gt(dLogit, ninf)), k.exp(k.mul(k.sub(dLogit, rowMax), invT)), k.float(0.0));
+    const pDraft = k.select(k.gt(totZ, k.float(0.0)), k.div(dExp, totZ), k.float(0.0));
+    const oBase = k.mul(b, k.long(4));
+    k.store(out, oBase, pDraft);
+    k.store(out, k.add(oBase, k.long(1)), bId);
+    k.store(out, k.add(oBase, k.long(2)), rowMax);
+    k.store(out, k.add(oBase, k.long(3)), totZ);
+    k.end();
+    k.end();
+    return k;
+}
+/** Exact GPU Gumbel-max sampling from the speculative residual distribution `max(0, p(i) - q(i))` for uncut softmax
+ * rows where the draft proposal `q` has at most 16 tokens (DFlash 2). Falls back to `fallbackTok` if `p <= q`. */
+function sampleResidualKernel(): Kernel {
+    let k = K.kernel("sample_residual", 256);
+    const outTok = k.buffer("outTok", K.E_F32);
+    const logits = k.buffer("logits", K.E_F32);
+    const meta = k.buffer("meta", K.E_I32);
+    const stats = k.buffer("stats", K.E_F32);
+    const qIds = k.buffer("qIds", K.E_I32);
+    const qProbs = k.buffer("qProbs", K.E_F32);
+    const vocab = k.scalar("vocab");
+    const stride = k.scalar("stride");
+    const sQId = k.workgroup(K.E_I32, 16);
+    const sQProb = k.workgroup(K.E_F32, 16);
+    const sMinQ = k.workgroup(K.E_F32, 1);
+    const sGs = k.workgroup(K.E_F32, 8);
+    const sId = k.workgroup(K.E_F32, 8);
+    const b = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const row = k.to(K.I64, k.load(meta, k.mul(b, k.long(4))));
+    const seed = k.load(meta, k.add(k.mul(b, k.long(4)), k.long(1)));
+    const qLen = k.to(K.I64, k.load(meta, k.add(k.mul(b, k.long(4)), k.long(2))));
+    const fallback = k.to(K.F32, k.load(meta, k.add(k.mul(b, k.long(4)), k.long(3))));
+    const invT = k.load(stats, k.mul(b, k.long(3)));
+    const rowMax = k.load(stats, k.add(k.mul(b, k.long(3)), k.long(1)));
+    const totZ = k.load(stats, k.add(k.mul(b, k.long(3)), k.long(2)));
+    const base = k.mul(row, stride);
+    const ninf = k.float(-1.0 / 0.0);
+    const pinf = k.float(1.0 / 0.0);
+    k.when(k.lt(t, k.long(16)));
+    const qBase = k.mul(b, k.long(16));
+    const inQ = k.lt(t, qLen);
+    const qid = k.select(inQ, k.load(qIds, k.add(qBase, t)), k.int(-1));
+    const qp = k.select(inQ, k.load(qProbs, k.add(qBase, t)), k.float(0.0));
+    k.sstore(sQId, t, qid);
+    k.sstore(sQProb, t, qp);
+    k.end();
+    k.barrier();
+    k.when(k.eq(t, k.long(0)));
+    const mq = k.variable(pinf);
+    for (const j of range(0, 16)) {
+        k.when(k.lt(k.long(j), qLen));
+        const qidJ = k.to(K.I64, k.sload(sQId, k.long(j)));
+        const okJ = k.both(k.ge(qidJ, k.long(0)), k.lt(qidJ, vocab));
+        const qv = k.select(okJ, k.load(logits, k.add(base, k.select(okJ, qidJ, k.long(0)))), pinf);
+        k.set(mq, k.select(k.lt(qv, k.get(mq)), qv, k.get(mq)));
+        k.end();
+    }
+    k.sstore(sMinQ, k.long(0), k.get(mq));
+    k.end();
+    k.barrier();
+    const minQLogit = k.sload(sMinQ, k.long(0));
+    const lGs = k.variable(ninf);
+    const lId = k.variable(fallback);
+    const i = k.repeat(t, vocab, k.long(256));
+    const v = k.load(logits, k.add(base, i));
+    const ok = k.gt(v, ninf);
+    const scaled = k.mul(k.sub(v, rowMax), invT);
+    const gn = gumbelNoise(k, seed, k.to(K.I32, i));
+    const score = k.variable(k.select(ok, k.add(scaled, gn), ninf));
+    // Fast-path skip: 99.99% of vocabulary tokens have logits below min(q logits) and cannot be in q.
+    k.when(k.both(ok, k.ge(v, minQLogit)));
+    const i32 = k.to(K.I32, i);
+    for (const j of range(0, 16)) {
+        k.when(k.both(k.lt(k.long(j), qLen), k.eq(i32, k.sload(sQId, k.long(j)))));
+        const rem = k.sub(k.exp(scaled), k.mul(k.sload(sQProb, k.long(j)), totZ));
+        k.set(score, k.select(k.gt(rem, k.float(0.0)), k.add(k.log(rem), gn), ninf));
+        k.end();
+    }
+    k.end();
+    const sc = k.get(score);
+    const better = k.gt(sc, k.get(lGs));
+    k.set(lGs, k.select(better, sc, k.get(lGs)));
+    k.set(lId, k.select(better, k.to(K.F32, i), k.get(lId)));
+    k.next();
+    const wBest = warpBestPair(k, k.get(lGs), k.get(lId));
+    k.when(k.eq(lane, k.long(0)));
+    k.sstore(sGs, warp, wBest[0]); k.sstore(sId, warp, wBest[1]);
+    k.end();
+    k.barrier();
+    k.when(k.eq(warp, k.long(0)));
+    const inside = k.lt(lane, k.long(8));
+    const safeLane = k.min(lane, k.long(7));
+    let bGs = k.select(inside, k.sload(sGs, safeLane), ninf);
+    let bId = k.select(inside, k.sload(sId, safeLane), fallback);
+    for (const m of [4, 2, 1]) {
+        const oGs = k.shuffleXor(bGs, m); const oId = k.shuffleXor(bId, m);
+        const take = k.or(k.gt(oGs, bGs), k.both(k.eq(oGs, bGs), k.lt(oId, bId)));
+        bGs = k.select(take, oGs, bGs); bId = k.select(take, oId, bId);
+    }
+    k.when(k.eq(lane, k.long(0)));
+    k.store(outTok, b, k.select(k.gt(bGs, ninf), bId, fallback));
+    k.end();
+    k.end();
+    return k;
+}
+/** Launches exact GPU softmax + Gumbel-max sampling for `count` uncut rows (`out[4*b..4*b+3] = [pDraft, tok, rowMax, Z]`). */
+export function sampleUncutInto(
+    g: Gpu, count: i64, vocab: i64, stride: i64, out: u64, logits: u64, meta: u64, invTemps: u64
+): void {
+    const kernel = g.compile("sample_uncut", (): Kernel => { return sampleUncutKernel(); });
+    g.launch(kernel, count, 256, [out, logits, meta, invTemps, u64(vocab), u64(stride)]);
+}
+/** Launches exact GPU Gumbel-max residual sampling `max(0, p - q)` for `count` rejected uncut rows (`q.length <= 16`). */
+export function sampleResidualInto(
+    g: Gpu, count: i64, vocab: i64, stride: i64, outTok: u64, logits: u64, meta: u64, stats: u64, qIds: u64, qProbs: u64
+): void {
+    const kernel = g.compile("sample_residual", (): Kernel => { return sampleResidualKernel(); });
+    g.launch(kernel, count, 256, [outTok, logits, meta, stats, qIds, qProbs, u64(vocab), u64(stride)]);
+}
+/** Maximum `topK` supported by `sampleCandTopKKernel` (`out` stride = `2 + 2 * CAND_TOPK_MAX = 66` floats/row). */
+export const CAND_TOPK_MAX: i64 = 32;
+export const CAND_TOPK_ROW: i64 = 2 + 2 * CAND_TOPK_MAX;
+/** Extracts exact top-`keep` (`1 <= keep <= 32`) `(val, id)` pairs from `W_CAND` on GPU (1 CTA / row, 256 threads)
+ * and runs the exact 256-slot tail bound check (`candidateTop(..., exact=true)`), eliminating 512 KB PCIe downloads
+ * and main-thread candidate sorting on `top_k > 0` sampling steps. */
+function sampleCandTopKKernel(): Kernel {
+    assert(CANDIDATE_ROW / 2 === 256 * TOP_EACH);
+    let k = K.kernel("sample_cand_topk", 256);
+    const out = k.buffer("out", K.E_F32);
+    const cand = k.buffer("cand", K.E_F32);
+    const meta = k.buffer("meta", K.E_I32);
+    const sTopVal = k.workgroup(K.E_F32, CAND_TOPK_MAX);
+    const sTopId = k.workgroup(K.E_I32, CAND_TOPK_MAX);
+    const sWVal = k.workgroup(K.E_F32, 8);
+    const sWId = k.workgroup(K.E_I32, 8);
+    const sBad = k.workgroup(K.E_I32, 8);
+    const b = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const row = k.to(K.I64, k.load(meta, k.mul(b, k.long(2))));
+    const keep = k.to(K.I64, k.load(meta, k.add(k.mul(b, k.long(2)), k.long(1))));
+    const cBase = k.mul(row, k.long(CANDIDATE_ROW));
+    const negInf = k.float(-1.0e30);
+    let lv: Vec<i64> = []; let li: Vec<i64> = [];
+    let tailV = negInf; let tailId = k.int(0x7fffffff);
+    for (const p of range(0, TOP_EACH)) {
+        const idx = k.add(k.mul(t, k.long(TOP_EACH)), k.long(p));
+        const rawV = k.load(cand, k.add(cBase, k.mul(idx, k.long(2))));
+        const rawId = k.to(K.I32, k.load(cand, k.add(cBase, k.add(k.mul(idx, k.long(2)), k.long(1)))));
+        const valid = k.gt(rawV, k.float(-1.0e29));
+        const sv = k.select(valid, rawV, negInf);
+        const si = k.select(valid, rawId, k.int(0x7fffffff));
+        lv.push(k.variable(sv));
+        li.push(k.variable(si));
+        if (p === TOP_EACH - 1) { tailV = sv; tailId = si; }
+    }
+    const slot = k.repeat(k.long(0), keep, k.long(1));
+    let bv = k.get(lv[0]); let bi = k.get(li[0]);
+    for (const p of range(1, TOP_EACH)) {
+        const vp = k.get(lv[p]); const ip = k.get(li[p]);
+        const take = k.or(k.gt(vp, bv), k.both(k.eq(vp, bv), k.lt(ip, bi)));
+        bv = k.select(take, vp, bv); bi = k.select(take, ip, bi);
+    }
+    for (const m of [16, 8, 4, 2, 1]) {
+        const ov = k.shuffleXor(bv, m); const oi = k.shuffleXor(bi, m);
+        const take = k.or(k.gt(ov, bv), k.both(k.eq(ov, bv), k.lt(oi, bi)));
+        bv = k.select(take, ov, bv); bi = k.select(take, oi, bi);
+    }
+    k.when(k.eq(lane, k.long(0)));
+    k.sstore(sWVal, warp, bv); k.sstore(sWId, warp, bi);
+    k.end();
+    k.barrier();
+    k.when(k.eq(t, k.long(0)));
+    let mv = k.sload(sWVal, k.long(0)); let mi = k.sload(sWId, k.long(0));
+    for (const w of range(1, 8)) {
+        const ov = k.sload(sWVal, k.long(w)); const oi = k.sload(sWId, k.long(w));
+        const take = k.or(k.gt(ov, mv), k.both(k.eq(ov, mv), k.lt(oi, mi)));
+        mv = k.select(take, ov, mv); mi = k.select(take, oi, mi);
+    }
+    k.sstore(sTopVal, slot, mv); k.sstore(sTopId, slot, mi);
+    k.end();
+    k.barrier();
+    const winId = k.sload(sTopId, slot);
+    for (const p of range(0, TOP_EACH)) {
+        const hit = k.eq(k.get(li[p]), winId);
+        k.set(lv[p], k.select(hit, negInf, k.get(lv[p])));
+        k.set(li[p], k.select(hit, k.int(0x7fffffff), k.get(li[p])));
+    }
+    k.next();
+    // Exactness check across all 256 block tails against the keep-th winner.
+    const lastIdx = k.sub(keep, k.long(1));
+    const kVal = k.sload(sTopVal, lastIdx);
+    const kId = k.sload(sTopId, lastIdx);
+    const kValid = k.lt(kId, k.int(0x7fffffff));
+    const tailValid = k.gt(tailV, k.float(-1.0e29));
+    const bad = k.both(
+        tailValid,
+        k.or(k.not(kValid), k.or(k.gt(tailV, kVal), k.both(k.eq(tailV, kVal), k.lt(tailId, kId))))
+    );
+    let wBad = k.select(bad, k.int(1), k.int(0));
+    for (const m of [16, 8, 4, 2, 1]) { wBad = k.or(wBad, k.shuffleXor(wBad, m)); }
+    k.when(k.eq(lane, k.long(0))); k.sstore(sBad, warp, wBad); k.end();
+    k.barrier();
+    const oBase = k.mul(b, k.long(CAND_TOPK_ROW));
+    k.when(k.eq(t, k.long(0)));
+    let anyBad = k.sload(sBad, k.long(0));
+    for (const w of range(1, 8)) { anyBad = k.or(anyBad, k.sload(sBad, k.long(w))); }
+    k.store(out, oBase, k.select(k.eq(anyBad, k.int(0)), k.float(1.0), k.float(-1.0)));
+    k.store(out, k.add(oBase, k.long(1)), k.to(K.F32, keep));
+    k.end();
+    k.when(k.lt(t, keep));
+    const oid = k.sload(sTopId, t);
+    const oval = k.sload(sTopVal, t);
+    const okSlot = k.lt(oid, k.int(0x7fffffff));
+    k.store(out, k.add(oBase, k.add(k.long(2), k.mul(t, k.long(2)))), k.to(K.F32, k.select(okSlot, oid, k.int(-1))));
+    k.store(out, k.add(oBase, k.add(k.long(3), k.mul(t, k.long(2)))), k.select(okSlot, oval, negInf));
+    k.end();
+    return k;
+}
+/** Launches `sampleCandTopKKernel` for `count` rows (`1 <= keep <= 32`) into `out`. */
+export function sampleCandTopKInto(g: Gpu, count: i64, out: u64, cand: u64, meta: u64): void {
+    const kn = g.compile("sample_cand_topk", (): Kernel => sampleCandTopKKernel());
+    g.launch(kn, count, 256, [out, cand, meta]);
+}
 /** y[i] = the sum of the `splits` parts p[s total + i] in order (added to y[i] when `add`), for i below total. */
 const SPLITSUM = kernel((p, a): void => {
     const splits = i64(a[0]); const add = a[1] !== 0; const b = p.id(0);
@@ -433,8 +742,42 @@ const SPLITSUM = kernel((p, a): void => {
     for (const q of range(1, splits)) { s = s.add(P.window([i.add(total.mul(p.int(q)))])); }
     Y.put(add ? old.at([b]).add(s) : s, [b]);
 });
+/** Native vectorized F32 split-K reduction (128 threads x load4 = 512 floats/CTA) with optional PDL: replaces
+ * generic Tile IR SPLITSUM (eliminates ~800-1000 us across 160 launches at C=32 on Blackwell). */
+function splitSumKernel(splits: i64, add: bool, pdl: bool): Kernel {
+    let k = K.kernel("splitsum", 128);
+    const y = k.buffer("y", K.E_F32);
+    const p = k.buffer("p", K.E_F32);
+    const total = k.scalar("total");
+    if (pdl) { k.awaitGrid(); }
+    const idx4 = k.mul(k.add(k.mul(k.gid(), k.long(128)), k.tid()), k.long(4));
+    k.when(k.lt(idx4, total));
+    const v0 = k.load4(p, idx4, k.truth(true));
+    let s0 = k.lane(v0, 0); let s1 = k.lane(v0, 1); let s2 = k.lane(v0, 2); let s3 = k.lane(v0, 3);
+    for (const q of range(1, splits)) {
+        const vq = k.load4(p, k.add(idx4, k.mul(total, k.long(q))), k.truth(true));
+        s0 = k.add(s0, k.lane(vq, 0)); s1 = k.add(s1, k.lane(vq, 1));
+        s2 = k.add(s2, k.lane(vq, 2)); s3 = k.add(s3, k.lane(vq, 3));
+    }
+    if (add) {
+        const old = k.load4(y, idx4, k.truth(true));
+        s0 = k.add(k.lane(old, 0), s0); s1 = k.add(k.lane(old, 1), s1);
+        s2 = k.add(k.lane(old, 2), s2); s3 = k.add(k.lane(old, 3), s3);
+    }
+    k.store2(y, idx4, s0, s1);
+    k.store2(y, k.add(idx4, k.long(2)), s2, s3);
+    k.end();
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
 /** SPLITSUM over the `total` f32 values at y and the parts at p. */
 export function splitSumInto(g: Gpu, y: u64, p: u64, total: i64, splits: i64, add: bool): void {
+    if (total > 0 && total % 4 === 0 && splits >= 1 && splits <= 32) {
+        const pdl = K.hasTma(g.kind, g.arch);
+        const kn = g.compile(`splitsum4 ${splits} ${add}${pdl ? " pdl" : ""}`, (): Kernel => splitSumKernel(splits, add, pdl));
+        g.launch(kn, (total + 511) / 512, 128, [y, p, u64(total)]);
+        return;
+    }
     SPLITSUM.runAt(g, [(total + 1023) / 1024], [{ address: y, shape: [total], dtype: Tile.F32 },
         { address: p, shape: [splits * total], dtype: Tile.F32 }], [f64(splits), add ? 1 : 0]);
 }

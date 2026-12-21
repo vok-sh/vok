@@ -14,7 +14,7 @@ A model's weights in the [Vok weights format](https://vok.sh/docs/platform/llm-f
 
 ## Canonical Card Contract
 
-All 11 model cards follow one dry, zero-emoji engineering specification:
+All 12 model cards follow one dry, zero-emoji engineering specification:
 
 1. **YAML frontmatter:** `language`, `license`, `license_link: LICENSE`, `base_model`, `base_model_relation: quantized`, `pipeline_tag`, `tags`.
 2. **Summary & Format Lock-In Callout:** Exact architecture, parameter count, modality/omissions, branch list, and non-compatibility caveat.
@@ -29,6 +29,7 @@ All 11 model cards follow one dry, zero-emoji engineering specification:
 
 | Model Card | Repository | Focus |
 | --- | --- | --- |
+| [NemoChonk-Nano-95B-A7B-Vok.md](NemoChonk-Nano-95B-A7B-Vok.md) | [`vok-sh/NemoChonk-Nano-95B-A7B-Vok`](https://huggingface.co/vok-sh/NemoChonk-Nano-95B-A7B-Vok) | Text-only 95B-A7B Mistral 5 hybrid (32 GDP + 8 SDSA + 512E MXFP4 MoE + native MTP, `55.64 GB`, RTX 5090 tiered verified) |
 | [Muse-Glimmer-1.5-30B-Vok.md](Muse-Glimmer-1.5-30B-Vok.md) | [`vok-sh/Muse-Glimmer-1.5-30B-Vok`](https://huggingface.co/vok-sh/Muse-Glimmer-1.5-30B-Vok) | Text-only 30B decoder (`fp4` + FP8 head) and bundled DFlash-2 assistant (`19.99 GB`, RTX 5090 verified) |
 | [Qwen4-35B-A3B-Vok-NV4.md](Qwen4-35B-A3B-Vok-NV4.md) | [`vok-sh/Qwen4-35B-A3B-Vok-NV4`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4) | Flagship 35B-A3B MoE + vision + DFlash-2/MTP: `fp4` (`main`), `cb3`, `fp8` |
 | [Qwen3.8-Flash-Next-Vok.md](Qwen3.8-Flash-Next-Vok.md) | [`vok-sh/Qwen3.8-Flash-Next-Vok`](https://huggingface.co/vok-sh/Qwen3.8-Flash-Next-Vok) | 125B-A6B + 51B n-gram MoE (`fp4` + MTP; 96 GB PRO 6000 resident & 32 GB RTX 5090 tiered) |
