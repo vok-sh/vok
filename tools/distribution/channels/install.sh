@@ -340,7 +340,7 @@ main() {
 	fi
 	if [ -z "${NO_NEXT:-}" ]; then
 		say ""
-		say "  First build: compiler and native tools (Linux x64: about 100 MiB download, over 320 MiB on disk). See vok component list."
+		say "  First build: core, compiler and native tools (Linux x64: about 100 MiB download, ~370 MiB on disk). See vok component list."
 		say "  Next:  vok init hello && cd hello && vok run main.vok"
 		say "     or: vok serve qwen3.5-0.8b"
 		say "  Docs:  $DOCS"

@@ -55,7 +55,7 @@ VOK_YES=1 vok component add --yes compiler native
 VOK_YES=1 vok component add --yes embedded
 ```
 
-**Plan for the first build.** On Linux x64, the compiler and native tools unpack to ~347 MiB. The first `vok test` or
+**Plan for the first build.** On Linux x64, the core toolchain (`core`, `compiler`, and `native`) unpacks to ~370 MiB. The first `vok test` or
 `vok live` downloads them on demand unless pre-installed above. Pure-SDK programs build to a single static binary;
 hosted apps linking `@vok/*` domain libraries place only the reachable runtime `.so` libraries alongside the executable
 (defaulting to `dist/` when `-o` is omitted). Run `vok component list` to inspect installed components. See
@@ -63,11 +63,8 @@ hosted apps linking `@vok/*` domain libraries place only the reachable runtime `
 
 ### Platforms
 
-Releases are published for Linux x86-64 and ARM64 (`aarch64`), macOS (Apple Silicon and Intel, 11 or later), and Windows x64. On Linux the
-toolchain, its compiler (LLVM) and the programs it builds are static: they run on any distribution, glibc or musl
-(Alpine). The GPU drivers (NVIDIA's, AMD's ROCm) are glibc libraries, so on a musl system models run on the CPU.
-macOS uses Apple's Command Line Tools to compile and link programs. A program built for Linux x86-64 or ARM64 is
-static, with the Vok C library in it. The
+Releases are published for Linux x86-64 and ARM64 (`aarch64`), macOS (Apple Silicon and Intel, 11 or later), and Windows x64. On Linux, pure-SDK programs build as `static-pie` executables with the Vok C library built in and run on glibc or musl distributions; web (`@vok/app`), database (`@vok/sdk-sql`), and GPU programs load shared libraries (glibc 2.27+ / GPU drivers, so on musl systems AI models run on CPU).
+macOS uses Apple's Command Line Tools to compile and link programs. The
 [release catalog](https://vok.sh/api/releases) lists every published release with its target and version.
 
 ## 2. Make a project
@@ -81,7 +78,7 @@ cd hello
 | --- | --- |
 | `main.vok` | The program |
 | `main.test.vok` | Its test |
-| `vok.json` | The package manifest, entry file, and toolchain version |
+| `vok.json` | The package manifest, entry file, permissions, and dependencies |
 
 Keep the files that match your template. You need only one manifest.
 
@@ -153,7 +150,7 @@ The result is a native executable that holds the runtime: copy it to a machine w
 | Task | How |
 | --- | --- |
 | Upgrade | `vok upgrade` |
-| Pin a project's version | `vok init` writes `vok.json` (TypeScript templates use the `vok` section of `package.json`). `VOK_VERSION=VERSION` selects a version for one command. |
+| Select a toolchain version | Set `VOK_VERSION=VERSION` for one command, or run `vok upgrade --version VERSION`. |
 | Use an editor | `vok vscode` installs the Vok extension into VS Code; it finds VS Code where it was installed, or says how to install it. Other editors start `vok lsp` and `vok debug --dap` ([editors](guides/editors.md), [debugging](guides/debugging.md)). |
 | Uninstall | `vok uninstall` |
 
