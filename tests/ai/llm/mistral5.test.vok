@@ -1,0 +1,194 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Unit tests for Mistral 5 (NemoChonk-Nano-95B-A7B-Preview) architecture/recipe/Tekken/CPU kernels,
+// hybrid `--kv nvfp4` unitless 1x16 KV layout, and DFlash 2 selector softcap + calibrated acceptance pruning.
+import {expect, test} from "vok/test";
+import * as Json from "vok/json";
+import * as Math from "vok/math";
+import {fabs} from "vok/math";
+import {base64Encode} from "vok/text";
+import * as Tok from "@vok/ai/tokenizer";
+import {NV4} from "@vok/ai/quant";
+import * as ArchMod from "@vok/ai/llm/arch";
+import {adaptiveDraftCount} from "@vok/ai/llm/block";
+import {kvFormatsFor, kvLayout} from "@vok/ai/llm/kvformat";
+import {
+    ATTENTION, BLOCK_DENSE, BLOCK_GDP, BLOCK_SDSA, HC_WIDE, NO_MIXER, RECURRENT, SQUARED_RELU
+} from "@vok/ai/llm/shape";
+import {attentionLayers, stateLayers} from "@vok/ai/llm/state";
+import {mistral5Parts, paramsToConfig, parseMistral5Pattern} from "@vok/ai/llm/models/mistral5/recipe";
+import {
+    M5_CALL_ARGS, M5_CALL_OPEN, parseMistral5Calls, renderMistral5Chat, tekkenToHfTokenizer
+} from "@vok/ai/llm/models/mistral5/tekken";
+import {cpuRelu2Clamp, cpuWideStep} from "@vok/ai/llm/models/mistral5/wide";
+import {cpuGdpStep} from "@vok/ai/llm/models/mistral5/gdp";
+import {cpuLayerNormBias, cpuSdsaAttend} from "@vok/ai/llm/models/mistral5/sdsa";
+
+const NEMOCHONK_PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+
+test("mistral5 params.json pattern parses into 44 collapsed blocks with exact layer counts and parts", () => {
+    const parsed = parseMistral5Pattern(NEMOCHONK_PATTERN);
+    expect(parsed.kinds.length).toBe(44);
+    expect(parsed.kinds.count(k => k === BLOCK_GDP)).toBe(32);
+    expect(parsed.kinds.count(k => k === BLOCK_SDSA)).toBe(8);
+    expect(parsed.kinds.count(k => k === BLOCK_DENSE)).toBe(4);
+    expect(parsed.hasMoe.count(v => v === 1)).toBe(28);
+    expect(parsed.layers[5]).toBe(5);
+    expect(parsed.hasMoe[5]).toBe(1);
+    expect(parsed.layers[6]).toBe(7);
+
+    const paramsJson = Json.parse(`{
+        "dim": 4096, "n_layers": 72, "head_dim": 256, "hidden_dim": 12288, "n_heads": 16, "n_kv_heads": 1,
+        "norm_eps": 1e-5, "vocab_size": 262144, "tied_embeddings": false, "max_seq_len": 131072,
+        "hybrid_layer_pattern": "${NEMOCHONK_PATTERN}",
+        "squared_relu_tanh_clamp_scale": 16.0,
+        "gdp": {"n_qk_heads": 24, "n_v_heads": 24, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3},
+        "dsa": {"topk": 2048, "n_heads": 4, "head_dim": 128},
+        "moe": {"num_experts": 512, "num_experts_per_tok": 10, "num_shared_experts": 1, "expert_hidden_dim": 4096,
+                "expert_latent_dim": 768, "routed_scale": 3.16, "use_load_balancing_bias": true, "shortcut_moe_pos1": true},
+        "residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}},
+        "mtp": {"n_layers": 1}
+    }`)!;
+    const cfg = paramsToConfig(paramsJson);
+    const a = ArchMod.archOf(cfg);
+    expect(a.family).toBe("mistral5");
+    expect(a.hcMode).toBe(HC_WIDE);
+    expect(a.hc).toBe(3);
+    expect(a.act).toBe(SQUARED_RELU);
+    expect(a.ungated).toBe(true);
+    expect(a.actClamp).toBe(16.0);
+    expect(a.sharedExperts).toBe(0);
+    expect(attentionLayers(a)).toBe(8);
+    expect(stateLayers(a)).toBe(32);
+    expect(a.kinds.count(k => k === NO_MIXER)).toBe(4);
+    expect(a.kinds.count(k => k === RECURRENT)).toBe(32);
+    expect(a.kinds.count(k => k === ATTENTION)).toBe(8);
+
+    const parts = mistral5Parts(a);
+    const upPart = parts.find(p => p.name === "5.up");
+    expect(upPart !== undefined).toBe(true);
+    expect(upPart!.sources.length).toBe(512);
+    expect(upPart!.sources[0]).toBe("layers.5.experts.0.w1.weight");
+    expect(upPart!.sources[511]).toBe("layers.5.experts.511.w1.weight");
+    const mtpFc = parts.find(p => p.name === "mtp.fc");
+    expect(mtpFc !== undefined).toBe(true);
+    expect(mtpFc!.sources[0]).toBe("mtp_linear.weight");
+    const mtpNe = parts.find(p => p.name === "mtp.ne");
+    expect(mtpNe!.sources[0]).toBe("mtp_norm_e.weight");
+});
+
+test("tekken v15 compiles to HF tokenizer.json and renders/parses Mistral v15 chat & tool calls", () => {
+    let vocabItems: Vec<string> = [];
+    for (const b of range(0, 256)) {
+        let arr: bytes = new Array<u8>(1).fill(0u);
+        arr[0] = u64(b);
+        vocabItems.push(`{"rank":${b},"token_bytes":"${base64Encode(arr)}"}`);
+    }
+    vocabItems.push(`{"rank":256,"token_bytes":"${base64Encode(utf8("hi"))}"}`);
+    const tekken = Json.parse(`{
+        "config": {"pattern": "[a-z]+|.", "default_vocab_size": 1257, "default_num_special_tokens": 1000},
+        "special_tokens": [{"rank": 1, "token_str": "<s>"}, {"rank": 2, "token_str": "</s>"}, {"rank": 3, "token_str": "[INST]"}],
+        "vocab": [${vocabItems.join(",")}]
+    }`)!;
+    const hf = tekkenToHfTokenizer(tekken);
+    const tok = Tok.read(hf);
+    const enc = tok.encode("hi", 0);
+    expect(enc.ids.length).toBe(1);
+    expect(enc.ids[0]).toBe(1256);
+    expect(tok.decode(enc.ids, true)).toBe("hi");
+
+    const prompt = renderMistral5Chat(
+        [
+            { role: "system", content: "Be brief." },
+            { role: "user", content: "Check weather" }
+        ],
+        [],
+        "max"
+    );
+    expect(prompt.includes("[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT]")).toBe(true);
+    expect(prompt.includes(`"reasoning_effort":"max"`)).toBe(true);
+    expect(prompt.includes("[INST]Check weather[/INST]")).toBe(true);
+
+    const calls = parseMistral5Calls(`${M5_CALL_OPEN}get_weather${M5_CALL_ARGS}{"city":"Seoul"}`, "r0", 0);
+    expect(calls.length).toBe(1);
+    expect(calls[0].name).toBe("get_weather");
+    expect(calls[0].arguments).toBe(`{"city":"Seoul"}`);
+});
+
+test("mistral5 CPU math kernels match closed-form equations", () => {
+    expect(cpuRelu2Clamp(-2.0, 16.0)).toBe(0.0);
+    const c2 = 16.0 * Math.tanh(2.0 / 16.0);
+    expect(fabs(cpuRelu2Clamp(2.0, 16.0) - c2 * c2) < 1.0e-12).toBe(true);
+    expect(cpuRelu2Clamp(1000.0, 16.0) <= 256.0 + 1.0e-9).toBe(true);
+
+    // Wide residual step: 3 streams, dim 4.
+    let h: Vec<Vec<f32>> = [[1, 2, 3, 4], [1, 2, 3, 4], [1, 2, 3, 4]];
+    const u: Vec<f32> = [0.5, 0.5, 0.5, 0.5];
+    const ones: Vec<f32> = [1, 1, 1, 1];
+    const zeros3: Vec<f32> = [0, 0, 0];
+    const y = cpuWideStep(h, u, zeros3, zeros3, zeros3, ones, 1.0e-5, 0.1, true);
+    // retention = 1 - 0.1*0.5 = 0.95, write = 2*0.5 = 1.0 -> stream[0][0] = 0.95*1 + 0.5 = 1.45
+    expect(fabs(f64(h[0][0]) - 1.45) < 1.0e-5).toBe(true);
+    expect(y.length).toBe(4);
+
+    // LayerNorm with bias.
+    const ln = cpuLayerNormBias([1, 2, 3, 4], 0, [1, 1, 1, 1], [0.5, 0.5, 0.5, 0.5], 4, 1.0e-6);
+    expect(fabs(f64(ln[0]) + f64(ln[3]) - 1.0) < 1.0e-5).toBe(true);
+
+    // DeltaProduct single-step smoke (H=1, dk=4, dv=2, nh=3, taps=2).
+    let state: Vec<f32> = new Array(1 * 2 * 4).fill(0.0);
+    let hist: Vec<f32> = new Array(1 * (4 + 12 + 6)).fill(0.0);
+    let rawQkvg: Vec<f32> = new Array(4 + 12 + 6 + 2).fill(0.5);
+    let rawAb: Vec<f32> = [0.0, 0.0, 0.0, 0.0];
+    let cw: Vec<f32> = new Array((4 + 12 + 6) * 2).fill(0.5);
+    const outGdp = cpuGdpStep(state, hist, rawQkvg, rawAb, cw, [0.0], [0.0], [1.0, 1.0], 1, 4, 2, 3, 2, 1.0e-5);
+    expect(outGdp.length).toBe(2);
+    expect(fabs(f64(outGdp[0])) > 0.0).toBe(true);
+
+    // SDSA sparse Top-K selects highest indexer-scored keys when len > topK.
+    const q: Vec<f32> = [1, 0];
+    const kC: Vec<f32> = [1, 0, 0, 1, 1, 0];
+    const vC: Vec<f32> = [10, 0, 20, 0, 30, 0];
+    const qIx: Vec<f32> = [1, 0];
+    const wIx: Vec<f32> = [1];
+    const kIx: Vec<f32> = [0.1, 0, 0.2, 0, 5.0, 0];
+    const outSdsa = cpuSdsaAttend(q, kC, vC, qIx, wIx, kIx, 3, 1, 2, 1, 2, 1);
+    expect(fabs(f64(outSdsa[0]) - 30.0) < 1.0e-4).toBe(true);
+});
+
+test("hybrid --kv nvfp4 uses FP16 on SWA layers and unitless 1x16 NVFP4 on global layers", () => {
+    let a = ArchMod.blank("muse_glimmer", 4096, 32, 128, 4);
+    a.kv = 2;
+    a.windows = [1024, 1024, 1024, 0];
+    const fmts = kvFormatsFor(a, "nvfp4", 4);
+    expect(fmts[0].keys).toBe(16);
+    expect(fmts[0].values).toBe(16);
+    expect(fmts[3].keys).toBe(NV4);
+    expect(fmts[3].values).toBe(NV4);
+    const kl = kvLayout(a, 1, fmts[3]);
+    expect(kl.keys.steps).toBe(-1);
+    expect(kl.values.steps).toBe(-1);
+    // 16 positions * 2 kv heads * (64 code bytes + 8 scale bytes) * 2 (K + V) = 4608 B/page = 288 B/pos (144 B/K + 144 B/V).
+    expect(kl.bytes).toBe(4608);
+});
+
+test("DFlash 2 selector does not inherit target logitCap and calibrated adaptiveDraftCount works", () => {
+    let target = ArchMod.blank("muse_glimmer", 4096, 32, 128, 52);
+    target.logitCap = 20.0;
+    const dCfg = Json.parse(`{
+        "model_type": "llama",
+        "hidden_size": 4096, "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
+        "intermediate_size": 14336, "num_hidden_layers": 5, "rms_norm_eps": 1e-6, "vocab_size": 131072,
+        "sliding_window": 4096,
+        "dflash_config": {"block_size": 16, "target_layer_ids": [0, 12, 24, 36, 48], "mask_token_id": 0, "selector_rank": 64, "selector_top_k": 16}
+    }`)!;
+    const ds = ArchMod.draftShapeOf(dCfg, 1.0, target.logitCap);
+    expect(ds.arch.logitCap).toBe(0.0);
+
+    // Calibrated DFlash 2 acceptance yields strictly monotonic draft counts vs confidence.
+    const low = adaptiveDraftCount([0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05], 0.28, true);
+    const high = adaptiveDraftCount([0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99], 0.28, true);
+    expect(low).toBe(1);
+    expect(high).toBe(7);
+});

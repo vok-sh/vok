@@ -1,0 +1,244 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/models/mistral5/wide: 3-stream Wide Residual fused step kernels (`wideInitKernel`, `wideStepKernel`,
+// `wideReadoutKernel`), clamped squared-ReLU (`max(clamp * tanh(x / clamp), 0)^2`), and latent post-combine RMSNorm.
+import * as Math from "vok/math";
+import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../../../tensor/kops.vok";
+
+/** Replicates single-stream embeddings `X[r, :]` into all `streams` wide-residual streams `H[r, s, :]` (`wide_embedding: false`). */
+export function wideInitKernel(dim: i64, streams: i64, pdl: bool = false): Kernel {
+    assert(dim % 4 === 0);
+    let k = K.kernel("m5_wide_init", 256);
+    const h = k.buffer("h", K.E_F32);
+    const x = k.buffer("x", K.E_F32);
+    if (pdl) { k.awaitGrid(); }
+    const row = k.gid(); const t = k.tid();
+    const xBase = k.mul(row, k.long(dim));
+    const hBase = k.mul(row, k.long(streams * dim));
+    const i = k.repeat(k.mul(t, k.long(4)), k.long(dim), k.long(1024));
+    const v = k.load4(x, k.add(xBase, i), k.truth(true));
+    for (const s of range(0, streams)) {
+        const dst = k.add(hBase, k.add(k.long(s * dim), i));
+        k.store2(h, dst, k.lane(v, 0), k.lane(v, 1));
+        k.store2(h, k.add(dst, k.long(2)), k.lane(v, 2), k.lane(v, 3));
+    }
+    k.next();
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+
+/** Fused 3-stream wide-residual step (1 CTA per row, 256 threads): optionally commits previous sublayer update(s)
+ * `H[s] = (1 - maxForget * sigmoid(-ret_logit[s])) * H[s] + (2 * sigmoid(wr_logit[s])) * (u1 + u2)`, then emits
+ * 1 or 2 RMSNormed reads `y_k = RMSNorm(sum_s sigmoid(rd_k[s]) * H[s], norm_k, eps)` in a single register pass. */
+export function wideStepKernel(
+    dim: i64, streams: i64, eps: f64, maxForget: f64, hasWrite: bool, hasWrite2: bool, twoReads: bool,
+    pdl: bool = false, doNorm: bool = true
+): Kernel {
+    assert(dim % 4 === 0 && dim <= 4096 && streams <= 4);
+    let k = K.kernel("m5_wide_step", 256);
+    const h = k.buffer("h", K.E_F32);
+    const y1 = k.buffer("y1", K.E_F32);
+    const y2 = twoReads ? k.buffer("y2", K.E_F32) : -1;
+    const rd1 = k.buffer("rd1", K.E_F32);
+    const nw1 = doNorm ? k.buffer("nw1", K.E_F32) : -1;
+    const rd2 = twoReads ? k.buffer("rd2", K.E_F32) : -1;
+    const nw2 = twoReads && doNorm ? k.buffer("nw2", K.E_F32) : -1;
+    const u1 = hasWrite ? k.buffer("u1", K.E_F32) : -1;
+    const u2 = hasWrite2 ? k.buffer("u2", K.E_F32) : -1;
+    const wr = hasWrite ? k.buffer("wr", K.E_F32) : -1;
+    const rt = hasWrite ? k.buffer("rt", K.E_F32) : -1;
+    const part = k.workgroup(K.E_F32, 16);
+    if (pdl) { k.awaitGrid(); }
+    const row = k.gid(); const t = k.tid();
+    const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const hBase = k.mul(row, k.long(streams * dim));
+    const rBase = k.mul(row, k.long(dim));
+
+    let wrSc: Vec<i64> = []; let retSc: Vec<i64> = [];
+    let rd1Sc: Vec<i64> = []; let rd2Sc: Vec<i64> = [];
+    for (const s of range(0, streams)) {
+        if (hasWrite) {
+            wrSc.push(k.mul(k.float(2.0), k.sigmoid(k.load(wr, k.long(s)))));
+            retSc.push(k.sub(k.float(1.0), k.mul(k.float(maxForget), k.sigmoid(k.neg(k.load(rt, k.long(s)))))));
+        }
+        rd1Sc.push(k.sigmoid(k.load(rd1, k.long(s))));
+        if (twoReads) { rd2Sc.push(k.sigmoid(k.load(rd2, k.long(s)))); }
+    }
+
+    const turns = (dim + 1023) / 1024;
+    let m1Held: Vec<Vec<i64>> = []; let m2Held: Vec<Vec<i64>> = [];
+    let ats: Vec<i64> = []; let ins: Vec<i64> = [];
+    let ss1 = k.float(0.0); let ss2 = k.float(0.0);
+    for (const turn of range(0, turns)) {
+        const at = k.add(k.long(turn * 1024), k.mul(t, k.long(4)));
+        const inside = k.lt(at, k.long(dim));
+        let uv: Vec<i64> = [];
+        if (hasWrite) {
+            const v1 = k.load4(u1, k.add(rBase, at), inside);
+            if (hasWrite2) {
+                const v2 = k.load4(u2, k.add(rBase, at), inside);
+                for (const j of range(0, 4)) { uv.push(k.add(k.lane(v1, j), k.lane(v2, j))); }
+            } else {
+                for (const j of range(0, 4)) { uv.push(k.lane(v1, j)); }
+            }
+        }
+        let mix1 = [k.float(0.0), k.float(0.0), k.float(0.0), k.float(0.0)];
+        let mix2 = [k.float(0.0), k.float(0.0), k.float(0.0), k.float(0.0)];
+        for (const s of range(0, streams)) {
+            const sAt = k.add(hBase, k.add(k.long(s * dim), at));
+            const hv = k.load4(h, sAt, inside);
+            let cur: Vec<i64> = [];
+            for (const j of range(0, 4)) {
+                const raw = k.select(inside, k.lane(hv, j), k.float(0.0));
+                const nv = hasWrite ? k.fma(uv[j], wrSc[s], k.mul(raw, retSc[s])) : raw;
+                cur.push(nv);
+                mix1[j] = k.fma(nv, rd1Sc[s], mix1[j]);
+                if (twoReads) { mix2[j] = k.fma(nv, rd2Sc[s], mix2[j]); }
+            }
+            if (hasWrite) {
+                k.when(inside);
+                k.store2(h, sAt, cur[0], cur[1]);
+                k.store2(h, k.add(sAt, k.long(2)), cur[2], cur[3]);
+                k.end();
+            }
+        }
+        for (const j of range(0, 4)) {
+            const v1 = k.select(inside, mix1[j], k.float(0.0));
+            ss1 = k.fma(v1, v1, ss1);
+            if (twoReads) {
+                const v2 = k.select(inside, mix2[j], k.float(0.0));
+                ss2 = k.fma(v2, v2, ss2);
+            }
+        }
+        m1Held.push(mix1); if (twoReads) { m2Held.push(mix2); }
+        ats.push(at); ins.push(inside);
+    }
+
+    if (!doNorm) {
+        for (const turn of range(0, turns)) {
+            const at = ats[turn]; const inside = ins[turn];
+            k.when(inside);
+            const dst = k.add(rBase, at);
+            k.store2(y1, dst, m1Held[turn][0], m1Held[turn][1]);
+            k.store2(y1, k.add(dst, k.long(2)), m1Held[turn][2], m1Held[turn][3]);
+            k.end();
+        }
+        if (pdl) { k.releaseGrid(); }
+        return k;
+    }
+    const w1 = k.warpSum(ss1);
+    const w2 = twoReads ? k.warpSum(ss2) : k.float(0.0);
+    k.when(k.eq(lane, k.long(0)));
+    k.sstore(part, warp, w1);
+    if (twoReads) { k.sstore(part, k.add(warp, k.long(8)), w2); }
+    k.end();
+    k.barrier();
+    let tot1 = k.sload(part, k.long(0));
+    let tot2 = twoReads ? k.sload(part, k.long(8)) : k.float(0.0);
+    for (const j of range(1, 8)) {
+        tot1 = k.add(tot1, k.sload(part, k.long(j)));
+        if (twoReads) { tot2 = k.add(tot2, k.sload(part, k.long(8 + j))); }
+    }
+    const sc1 = k.rmsScale(tot1, dim, eps);
+    const sc2 = twoReads ? k.rmsScale(tot2, dim, eps) : k.float(1.0);
+    for (const turn of range(0, turns)) {
+        const at = ats[turn]; const inside = ins[turn];
+        const wv1 = k.load4(nw1, at, inside);
+        k.when(inside);
+        const dst = k.add(rBase, at);
+        k.store2(y1, dst, k.mul(k.mul(m1Held[turn][0], sc1), k.lane(wv1, 0)), k.mul(k.mul(m1Held[turn][1], sc1), k.lane(wv1, 1)));
+        k.store2(y1, k.add(dst, k.long(2)), k.mul(k.mul(m1Held[turn][2], sc1), k.lane(wv1, 2)), k.mul(k.mul(m1Held[turn][3], sc1), k.lane(wv1, 3)));
+        if (twoReads) {
+            const wv2 = k.load4(nw2, at, inside);
+            k.store2(y2, dst, k.mul(k.mul(m2Held[turn][0], sc2), k.lane(wv2, 0)), k.mul(k.mul(m2Held[turn][1], sc2), k.lane(wv2, 1)));
+            k.store2(y2, k.add(dst, k.long(2)), k.mul(k.mul(m2Held[turn][2], sc2), k.lane(wv2, 2)), k.mul(k.mul(m2Held[turn][3], sc2), k.lane(wv2, 3)));
+        }
+        k.end();
+    }
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+
+/** Clamped squared-ReLU activation kernel: `y = max(clamp * tanh(x / clamp), 0)^2` (ungated dense MLP, shared expert,
+ * and routed MXFP4 experts). */
+export function relu2ClampKernel(clamp: f64, pdl: bool = false): Kernel {
+    let k = K.kernel("m5_relu2_clamp", 256);
+    const y = k.buffer("y", K.E_F32);
+    const x = k.buffer("x", K.E_F32);
+    const total = k.scalar("total");
+    if (pdl) { k.awaitGrid(); }
+    const i = k.add(k.mul(k.gid(), k.long(256)), k.tid());
+    k.when(k.lt(i, total));
+    const v = k.load(x, i);
+    const pos = k.max(v, k.float(0.0));
+    const c = clamp > 0.0 ? k.mul(k.float(clamp), k.tanh(k.div(pos, k.float(clamp)))) : pos;
+    k.store(y, i, k.mul(c, c));
+    k.end();
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+
+/** Launches GPU `relu2ClampKernel` over `total` floats (`y = max(clamp * tanh(x / clamp), 0)^2`). */
+export function launchRelu2Clamp(g: Gpu, y: u64, x: u64, total: i64, clamp: f64, pdl: bool = false): void {
+    const kn = g.compile(`m5 relu2 ${clamp}${pdl ? " pdl" : ""}`, (): Kernel => relu2ClampKernel(clamp, pdl));
+    g.launch(kn, (total + 255) / 256, 256, [y, x, u64(total)])!;
+}
+
+/** Gathers `rows` rows of width `dim` from `src[map[r]]` into `dst[r]` without norming (for unnormed MTP hidden states). */
+export function launchGatherRows(g: Gpu, dst: u64, src: u64, map: u64, rows: i64, dim: i64): void {
+    const kn = g.compile(`m5 gather_rows ${dim}`, (): Kernel => {
+        let k = K.kernel("m5_gather", 256);
+        const y = k.buffer("y", K.E_F32);
+        const x = k.buffer("x", K.E_F32);
+        const m = k.buffer("m", K.E_F32);
+        const row = k.gid(); const t = k.tid();
+        const sRow = k.to(K.I64, k.load(m, row));
+        const dBase = k.mul(row, k.long(dim));
+        const sBase = k.mul(sRow, k.long(dim));
+        const c = k.repeat(t, k.long(dim), k.long(256));
+        k.store(y, k.add(dBase, c), k.load(x, k.add(sBase, c)));
+        k.next();
+        return k;
+    });
+    g.launch(kn, rows, 256, [dst, src, map])!;
+}
+
+/** Exact CPU clamped squared-ReLU: `max(clamp * tanh(x / clamp), 0)^2`. */
+export function cpuRelu2Clamp(x: f64, clamp: f64): f64 {
+    if (x <= 0.0) { return 0.0; }
+    const c = clamp > 0.0 ? clamp * Math.tanh(x / clamp) : x;
+    return c * c;
+}
+
+/** Exact CPU 3-stream wide-residual update + readout (reference for unit tests and host execution). */
+export function cpuWideStep(
+    streams: mut Vec<Vec<f32>>, update: Vec<f32>, wrLogit: Vec<f32>, rtLogit: Vec<f32>,
+    rdLogit: Vec<f32>, normW: Vec<f32>, eps: f64, maxForget: f64, hasWrite: bool
+): Vec<f32> {
+    const nStreams = streams.length;
+    const dim = streams[0].length;
+    if (hasWrite) {
+        for (const s of range(0, nStreams)) {
+            const wr = 2.0 / (1.0 + Math.exp(-f64(wrLogit[s])));
+            const ret = 1.0 - maxForget / (1.0 + Math.exp(f64(rtLogit[s])));
+            for (const d of range(0, dim)) {
+                streams[s][d] = f64(streams[s][d]) * ret + f64(update[d]) * wr;
+            }
+        }
+    }
+    let mix: Vec<f64> = new Array(dim).fill(0.0);
+    for (const s of range(0, nStreams)) {
+        const rd = 1.0 / (1.0 + Math.exp(-f64(rdLogit[s])));
+        for (const d of range(0, dim)) { mix[d] += rd * f64(streams[s][d]); }
+    }
+    let ss = 0.0;
+    for (const d of range(0, dim)) { ss += mix[d] * mix[d]; }
+    const sc = 1.0 / sqrt(ss / f64(dim) + eps);
+    let out: Vec<f32> = new Array(dim).fill(0.0);
+    for (const d of range(0, dim)) { out[d] = mix[d] * sc * f64(normW[d]); }
+    return out;
+}

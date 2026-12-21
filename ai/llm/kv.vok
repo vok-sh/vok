@@ -217,7 +217,9 @@ export function prepareKernel(
         for (const j of range(0, dpl)) { v[j] = k.select(isV, v[j], spun[j]); }
     }
     // Codes take their head rotated (kvBlock); queries turn with the keys, so their products stay.
-    const kc = f.keys !== 16; const vc = f.values !== 16;
+    // Unitless 1x16 NVFP4 (steps < 0) stays unrotated.
+    const kc = f.keys !== 16 && !(kl.keys.nv && kl.keys.steps < 0);
+    const vc = f.values !== 16 && !(kl.values.nv && kl.values.steps < 0);
     const kr = f.keys === 2; const vr = f.values === 2;
     if (kc || vc) {
         let pre = v;
@@ -522,7 +524,7 @@ const ATTEND_KEYS: i64 = 4;
  * its last whole group. */
 export function attendKernel(
     a: Arch, maxPages: i64, layers: i64, format: KvFormat, splits: i64, picks?: Picked, useHi: bool = false,
-    laneValues: i64 = 64, grouped: bool = false
+    laneValues: i64 = 64, grouped: bool = false, tree: bool = false
 ): Kernel {
     let k = K.kernel("attend", 128);
     const kl = kvLayout(a, layers, format);
@@ -537,6 +539,7 @@ export function attendKernel(
     const picked = picks !== undefined ? k.buffer("picked", K.E_F32) : -1;
     const hi = useHi ? k.buffer("hi", K.E_F16) : -1;
     const hiMeta = useHi ? k.buffer("hiMeta", K.E_F32) : -1;
+    const treeMasks = tree ? k.buffer("treeMasks", K.E_F32) : -1;
     const layer = k.scalar("layer"); const own = k.scalar("own"); const window = k.scalar("window");
     const hd = a.headDim; const dpl = hd / 32; const group = a.heads / a.kv; const width = partFloats(hd);
     const heads = attendHeads(a, laneValues); const shares = group / heads;
@@ -595,11 +598,21 @@ export function attendKernel(
     const groupAt = grouped ? pickedAt(k, picks!, picked, row, sparse, whole, key) : -1;
     const groupPage = grouped ? loadI64(k, table, k.add(k.mul(slot, k.long(maxPages)), k.udiv(groupAt, k.long(PAGE)))) : -1;
     let live: Vec<i64> = []; let kds: Vec<Vec<i64>> = []; let vds: Vec<Vec<i64>> = [];
+    const treeBase = tree ? loadI64(k, desc, k.long(1)) : -1;
+    const tMask = tree ? k.to(K.I32, k.load(treeMasks, row)) : -1;
     for (const i of range(0, ATTEND_KEYS)) {
-        const ki = k.add(key, k.long(grouped ? i : 4 * i)); live.push(k.lt(ki, end));
+        const ki = k.add(key, k.long(grouped ? i : 4 * i));
         const ith = i === 0 ? key : k.min(ki, k.sub(end, k.long(1)));
         const at = grouped ? k.add(groupAt, k.sub(ith, key))
             : picks !== undefined ? pickedAt(k, picks!, picked, row, sparse, whole, ith) : ith;
+        let ok = k.lt(ki, end);
+        if (tree) {
+            const off = k.sub(at, treeBase);
+            const inTree = k.ge(off, k.long(0));
+            const bit = k.and(k.ushr(tMask, k.to(K.I32, k.select(inTree, off, k.long(0)))), k.int(1));
+            ok = k.both(ok, k.or(k.not(inTree), k.ne(bit, k.int(0))));
+        }
+        live.push(ok);
         const page = grouped ? groupPage : loadI64(k, table, k.add(k.mul(slot, k.long(maxPages)), k.udiv(at, k.long(PAGE))));
         const head = kvHead(k, a, layer, kvh, k.urem(at, k.long(PAGE)));
         kds.push(kvLoadMaybeHi(k, a, kl.keys, keys, steps, page, head, lane, at, his[0]));
@@ -626,7 +639,7 @@ export function attendKernel(
                 for (const j of range(0, rel)) { bias = k.fma(relv[g * rel + j], columns[i][j], bias); }
                 score = k.add(score, k.select(near[i], bias, k.float(0.0)));
             }
-            s.push(i === 0 ? score : k.select(live[i], score, k.float(-1.0e30)));
+            s.push(i === 0 && !tree ? score : k.select(live[i], score, k.float(-1.0e30)));
         }
         const old = k.get(ms[g]); let top = old;
         for (const x of s) { top = k.max(top, x); }
@@ -634,7 +647,7 @@ export function attendKernel(
         let weights: Vec<i64> = []; let total = k.float(0.0);
         for (const i of range(0, ATTEND_KEYS)) {
             const w = softExp(k, k.sub(s[i], top));
-            weights.push(i === 0 ? w : k.select(live[i], w, k.float(0.0))); total = k.add(total, weights[i]);
+            weights.push(i === 0 && !tree ? w : k.select(live[i], w, k.float(0.0))); total = k.add(total, weights[i]);
         }
         k.set(ls[g], k.fma(k.get(ls[g]), fade, total));
         for (const j of range(0, dpl)) {
@@ -693,6 +706,39 @@ export function attendKernel(
         k.end();
         k.next();
     }
+    return k;
+}
+/** In-place forward compaction of paged KV cache along an accepted speculative tree path `path[1..count-1]`
+ * (`path[d] >= d` holds along every root-to-leaf path, so forward copy never clobbers unread sources). */
+export function compactTreeKvKernel(a: Arch, maxPages: i64, layers: i64, f: KvFormat): Kernel {
+    const kl = kvLayout(a, layers, f);
+    let k = K.kernel("kv_compact_tree", 32);
+    const keys = k.buffer("keys", kl.keys.word);
+    const vals = k.buffer("vals", kl.values.word);
+    const steps = k.buffer("steps", K.E_F32);
+    const table = k.buffer("table", K.E_F32);
+    const path = k.buffer("path", K.E_F32);
+    const slot = k.scalar("slot");
+    const basePos = k.scalar("basePos");
+    const count = k.scalar("count");
+    const gid = k.gid(); const lane = k.tid();
+    const layer = k.udiv(gid, k.long(a.kv));
+    const kvh = k.urem(gid, k.long(a.kv));
+    const d = k.repeat(k.long(1), count, k.long(1));
+    const srcNode = k.to(K.I64, k.load(path, d));
+    k.when(k.ne(srcNode, d));
+    const srcPos = k.add(basePos, srcNode);
+    const dstPos = k.add(basePos, d);
+    const sPage = loadI64(k, table, k.add(k.mul(slot, k.long(maxPages)), k.udiv(srcPos, k.long(PAGE))));
+    const dPage = loadI64(k, table, k.add(k.mul(slot, k.long(maxPages)), k.udiv(dstPos, k.long(PAGE))));
+    const sHead = kvHead(k, a, layer, kvh, k.urem(srcPos, k.long(PAGE)));
+    const dHead = kvHead(k, a, layer, kvh, k.urem(dstPos, k.long(PAGE)));
+    const kv = kvLoad(k, a, kl.keys, keys, steps, sPage, sHead, lane);
+    const vv = kvLoad(k, a, kl.values, vals, steps, sPage, sHead, lane);
+    kvStore(k, a, kl.keys, keys, steps, dPage, dHead, lane, kv);
+    kvStore(k, a, kl.values, vals, steps, dPage, dHead, lane, vv);
+    k.end();
+    k.next();
     return k;
 }
 /** Applies deterministic Bent-function RHT `±1` sign flips to `v` (dims `baseIdx + j` modulo `block`). */
@@ -2290,6 +2336,7 @@ function flashTakes(a: Arch, f: KvFormat, half: bool, fp4: bool): bool {
     const kl = kvLayout(a, 1, f);
     if (kl.keys.meanStride > 0 || kl.values.meanStride > 0) { return false; }
     if (kl.values.columns) { return fp4 && half; }
+    if (kl.keys.nv && kl.keys.steps < 0) { return half; }
     return !kl.keys.nv || (fp4 && flashInts(a, kl, half));
 }
 function flashRawWords(p: KvPart): i64 { return 2 * (FLASH_KEYS / PAGE) * pageWords(p); }
@@ -2312,8 +2359,9 @@ function flashBytes(a: Arch, heads: i64, f: KvFormat, mode: TileMode, half: bool
     const halves = flashHalves(a, heads, kl, flashInts(a, kl, half));
     // `wide` (flashWide): no trade; the keys' steps of two slots and four more barriers.
     const apart = flashWide(a, f, half) ? 4 * 2 * 2 * FLASH_KEYS + 32 : flashTrade(a, heads);
-    // NV4 keys' block scales: two raw stages and two decoded slots (flashScales).
-    const scales = 4 * 2 * 2 * FLASH_KEYS * flashScales(a, kl);
+    // NV4 keys (and row-major unitless NV4 values): two raw stages and two decoded slots (flashScales).
+    const nvParts = (kl.keys.nv ? 1 : 0) + (kl.values.nv && !kl.values.columns ? 1 : 0);
+    const scales = 4 * 2 * (1 + nvParts) * FLASH_KEYS * flashScales(a, kl);
     return 2 * halves + raw + apart + 16 + 4 * 2 * FLASH_VQ + scales;
 }
 /** Words of NV4 block scales a key has in flashKernel (kvScaleAt), 0 for keys of other codes. */
@@ -2834,21 +2882,29 @@ function flashBulk(k: mut Kernel, f: FlashRaw, kb: i64, stage: i64, held: Vec<i6
         const to = k.mul(k.add(k.mul(stage, k.long(pages)), pp), k.long(sw * PAGE));
         k.bulkLoad(f.kq, to, f.steps, kvScaleAt(k, f.a, f.kl.keys, page, h0), 4 * sw * PAGE, bars, stage);
         k.end();
+        if (f.kl.values.nv && !f.kl.values.columns) {
+            k.when(k.eq(k.udiv(lane, k.long(pages)), k.long(3 + coded.length)));
+            k.mbarrierExpect(bars, stage, 4 * sw * PAGE);
+            const vTo = k.add(k.long(2 * FLASH_KEYS * sw), k.mul(k.add(k.mul(stage, k.long(pages)), pp), k.long(sw * PAGE)));
+            k.bulkLoad(f.kq, vTo, f.steps, kvScaleAt(k, f.a, f.kl.values, page, h0), 4 * sw * PAGE, bars, stage);
+            k.end();
+        }
     }
 }
 /** The parts (0 keys, 1 values) of a layout kept as codes, with steps. */
 function flashCoded(kl: KvLayout): Vec<i64> {
     let out: Vec<i64> = [];
-    if (kl.keys.bits < 16) { out.push(0); }
-    if (kl.values.bits < 16) { out.push(1); }
+    if (kl.keys.bits < 16 && kl.keys.steps >= 0) { out.push(0); }
+    if (kl.values.bits < 16 && kl.values.steps >= 0) { out.push(1); }
     return out;
 }
 /** Arrivals at a barrier of flashBulk's turn: 32 lanes of F16 rows, or a lane for each page of each part and of each
- * coded part's steps and of NV4 keys' block scales. */
+ * coded part's steps and of NV4 block scales (keys, plus row-major values when present). */
 function flashArrivals(kl: KvLayout): i64 {
     const pages = FLASH_KEYS / PAGE;
+    const nvParts = (kl.keys.nv ? 1 : 0) + (kl.values.nv && !kl.values.columns ? 1 : 0);
     return kl.keys.bits === 16
-        && kl.values.bits === 16 ? 32 : pages * (2 + flashCoded(kl).length + (kl.keys.nv ? 1 : 0));
+        && kl.values.bits === 16 ? 32 : pages * (2 + flashCoded(kl).length + nvParts);
 }
 /** flashKernel's copies of the turn after kb's (by the copying warp) into the other stage, and the pages of the turn
  * after that into `ahead`. */
@@ -2968,7 +3024,16 @@ function flashFill(k: mut Kernel, f: FlashRaw, kb: i64, buf: i64, kv: i64, at0: 
             continue;
         }
         let step = k.float(0.0); let low = k.float(0.0);
-        if (p.bits < 16) {
+        if (p.nv && p.steps < 0) {
+            const sw = flashScales(f.a, f.kl);
+            const block = k.udiv(k.mul(lane, k.long(dpl)), k.long(16));
+            const sBase = k.add(
+                k.long(i === 1 ? 2 * FLASH_KEYS * sw : 0),
+                k.mul(k.add(k.mul(k.add(k.mul(buf, k.long(pages)), pp), k.long(PAGE)), off), k.long(sw))
+            );
+            const sword = k.sload(f.kq, k.add(sBase, k.ushr(block, k.long(2))));
+            step = k.e4m3Value(k.ushr(sword, k.to(K.I32, k.mul(k.and(block, k.long(3)), k.long(8)))));
+        } else if (p.bits < 16 && p.steps >= 0) {
             const sAt = k.add(
                 k.mul(k.add(k.mul(k.add(k.mul(buf, k.long(2)), k.long(i)), k.long(pages)), pp), k.long(2 * PAGE)),
                 k.mul(off, k.long(2))
@@ -2977,7 +3042,7 @@ function flashFill(k: mut Kernel, f: FlashRaw, kb: i64, buf: i64, kv: i64, at0: 
         }
         const ok = k.lt(k.add(kb, j), f.end);
         const to = k.add(k.add(at0, k.long(bases[i])), k.add(k.mul(j, k.long(hs)), k.mul(lane, k.long(dpl))));
-        if ((p.bits === 2 || p.bits === 4 || p.bits === 8) && dpl % 8 === 0) {
+        if (!p.nv && (p.bits === 2 || p.bits === 4 || p.bits === 8) && dpl % 8 === 0) {
             // 8 codes at a time in pairs of F16: 2-bit Lloyd-Max via 2-register prmt.b32 centroid LUT; 4/8-bit via
             // byte-permute into 0x64 (F16 1024 + c); one 16-byte store. Past the keys step and low are 0.
             if (p.bits === 2) {
@@ -3385,7 +3450,8 @@ function flashKernel(
     const kr = !staged || direct ? qs : k.workgroup(kl.keys.word, flashRawWords(kl.keys));
     const vr = !staged || direct ? qs : k.workgroup(kl.values.word, flashRawWords(kl.values));
     const sr = !staged || direct ? qs : k.workgroup(K.E_F32, FLASH_RAW_STEPS);
-    const kq = bulk ? k.workgroup(K.E_I32, fp4 ? 2 * FLASH_KEYS * sw : 1) : qs;
+    const nvParts = (kl.keys.nv ? 1 : 0) + (kl.values.nv && !kl.values.columns ? 1 : 0);
+    const kq = bulk ? k.workgroup(K.E_I32, fp4 || nvParts > 0 ? Math.maxI64(1, nvParts) * 2 * FLASH_KEYS * sw : 1) : qs;
     const kd = bulk ? k.workgroup(K.E_I32, fp4 ? 2 * FLASH_KEYS * sw : 1) : qs;
     // A warp pair's trade of scores (`paired`, see the products of the keys): 8 a lane a warp.
     const paired = split === 2 && FLASH_KEYS === 32;
@@ -4582,7 +4648,8 @@ export function kvLoad(
         const dpl = a.headDim / 32; const block = k.udiv(k.mul(lane, k.long(dpl)), k.long(16));
         const word = k.bits(K.I32, k.load(steps, k.add(kvScaleAt(k, a, p, page, head), k.ushr(block, k.long(2)))));
         const scale = k.e4m3Value(k.ushr(word, k.to(K.I32, k.mul(k.and(block, k.long(3)), k.long(8)))));
-        return kvValues(k, a, p, w, k.mul(scale, k.load(steps, sAt)), k.float(0.0), lane);
+        const effScale = p.steps < 0 ? scale : k.mul(scale, k.load(steps, sAt));
+        return kvValues(k, a, p, w, effScale, k.float(0.0), lane);
     }
     const vals = kvValues(k, a, p, w, k.load(steps, sAt), k.load(steps, k.add(sAt, k.long(1))), lane);
     if (p.meanStride > 0) {
@@ -4700,10 +4767,19 @@ function kvStoreNv(
     for (const j of range(1, dpl)) { most = k.max(most, k.abs(v[j])); }
     let block = most;
     for (const m of [1, 2, 4, 8, 16]) { if (m < per) { block = k.max(block, k.shuffleXor(block, m)); } }
-    for (const m of [16, 8, 4, 2, 1]) { most = k.max(most, k.shuffleXor(most, m)); }
-    const unit = k.max(k.mul(most, k.float(1.0 / (6.0 * 448.0))), k.float(1.0e-30));
-    const scale = k.roundTo(K.E_E4M3, k.mul(block, k.mul(k.float(1.0 / 6.0), k.div(k.float(1.0), unit))));
-    const step = k.mul(scale, unit);
+    let unit = k.float(1.0);
+    let scale = k.float(0.0);
+    let step = k.float(0.0);
+    if (p.steps < 0) {
+        // Unitless 1x16 NVFP4 (Meta Muse-Glimmer recipe): direct E4M3 block scale with no F32 per-head tensor scale.
+        scale = k.roundTo(K.E_E4M3, k.mul(k.max(block, k.float(6.0 * 0.001953125)), k.float(1.0 / 6.0)));
+        step = scale;
+    } else {
+        for (const m of [16, 8, 4, 2, 1]) { most = k.max(most, k.shuffleXor(most, m)); }
+        unit = k.max(k.mul(most, k.float(1.0 / (6.0 * 448.0))), k.float(1.0e-30));
+        scale = k.roundTo(K.E_E4M3, k.mul(block, k.mul(k.float(1.0 / 6.0), k.div(k.float(1.0), unit))));
+        step = k.mul(scale, unit);
+    }
     const inv = k.select(k.gt(step, k.float(0.0)), k.div(k.float(1.0), step), k.float(0.0));
     let w = new Array(p.each).fill(k.int(0));
     for (const j of range(0, dpl)) {
@@ -4721,10 +4797,12 @@ function kvStoreNv(
     k.when(k.eq(k.urem(lane, k.long(perWord)), k.long(0)));
     k.store(steps, k.add(kvScaleAt(k, a, p, page, head), k.udiv(lane, k.long(perWord))), k.bits(K.F32, word));
     k.end();
-    k.when(k.eq(lane, k.long(0)));
-    const sAt = kvStepAt(k, p, page, head);
-    k.store(steps, sAt, unit); k.store(steps, k.add(sAt, k.long(1)), k.float(0.0));
-    k.end();
+    if (p.steps >= 0) {
+        k.when(k.eq(lane, k.long(0)));
+        const sAt = kvStepAt(k, p, page, head);
+        k.store(steps, sAt, unit); k.store(steps, k.add(sAt, k.long(1)), k.float(0.0));
+        k.end();
+    }
 }
 /** NV4 values of kvStore (KvPart.columns): the head's scale puts its greatest magnitude at 6, each value the nearest
  * E2M1 code of it over the scale, into its nibble of its dim's word. The positions of a word are stored by other

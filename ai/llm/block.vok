@@ -13,15 +13,14 @@ import * as K from "@vok/hw/kernel";
 import {Kernel} from "@vok/hw/kernel";
 import {} from "../tensor/kops.vok";
 import * as RowOps from "../netops/rows.vok";
-import {linear} from "./gemm.vok";
+import {NV4} from "../quant.vok";
+import {adapted, launchGemvMmaPack, linear} from "./gemm.vok";
 import {bf16s} from "../netops/safetensors.vok";
 import {Dist, Sampling, draw, candidateTop} from "./sample.vok";
 import {DraftShape, SILU} from "./shape.vok";
 import {
-    BlockState, Drafter, Engine, Guess, LOG2E, W_C, W_DESC, W_HID, W_MAP, W_P, W_Q, W_X, W_Y, addressAt, descRows,
-    partFloats,
-    ropeTable,
-    ringPositions
+    BlockState, Drafter, Engine, Guess, LOG2E, W_C, W_CAND, W_DESC, W_HID, W_MAP, W_P, W_Q, W_SCRATCH, W_X, W_Y,
+    addressAt, descRows, partFloats, ropeTable, ringPositions
 } from "./state.vok";
 
 /** The splits of the window a draft's attention reads at once, each of WINDOW_SPAN positions; the block's own rows
@@ -92,6 +91,18 @@ export function writeContext(e: Engine, g: Gpu, n: i64): void {
     );
     linear(e, g, m.device[r.context], Y, P, n, false);
     const positions = ringPositions(d, e.draft.depth);
+    if (a.layers <= 8) {
+        const kernel = g.compile(`llm block ring_all ${a.layers} ${a.kv} ${a.headDim} ${positions} ${a.eps}`, (): Kernel => {
+            return ringAllKernel(a.layers, a.kv, a.headDim, positions, a.eps);
+        });
+        let args: Vec<u64> = [
+            b.ring.address(), P, addressAt(e.device.work[W_DESC], descRows(e.rows)), b.rope.address()
+        ];
+        for (const l of range(0, a.layers)) { args.push(m.deviceSmall[r.layers[l].kn].address()); }
+        args.push(u64(n));
+        g.launch(kernel, n * a.layers * a.kv, 32, args);
+        return;
+    }
     const kernel = g.compile(`llm block ring ${a.layers} ${a.kv} ${a.headDim} ${positions} ${a.eps}`, (): Kernel => {
         return ringKernel(a.layers, a.kv, a.headDim, positions, a.eps);
     });
@@ -101,6 +112,62 @@ export function writeContext(e: Engine, g: Gpu, n: i64): void {
             m.deviceSmall[r.layers[l].kn].address(), u64(l), u64(n)
         ]);
     }
+}
+/** Single-launch fused context ring writer across all drafter layers (replaces 5 serial `block_ring` launches). */
+function ringAllKernel(layers: i64, kv: i64, headDim: i64, positions: i64, eps: f64): Kernel {
+    let k = K.kernel("block_ring_all", 32);
+    const ring = k.buffer("ring", K.E_F16); const p = k.buffer("p", K.E_F32); const desc = k.buffer("desc", K.E_F32);
+    const rope = k.buffer("rope", K.E_F32);
+    let ws: Vec<i64> = [];
+    for (const l of range(0, layers)) { ws.push(k.buffer(`w${l}`, K.E_F32)); }
+    const n = k.scalar("n");
+    const gid = k.gid();
+    const row = k.udiv(gid, k.long(layers * kv));
+    const rem = k.urem(gid, k.long(layers * kv));
+    const layer = k.udiv(rem, k.long(kv));
+    const h = k.urem(rem, k.long(kv));
+    const lane = k.tid();
+    const slot = k.to(K.I64, k.load(desc, k.mul(row, k.long(2))));
+    const later = k.add(row, k.long(positions));
+    const inside = k.lt(later, n);
+    const taken = k.both(inside, k.eq(k.to(K.I64, k.load(desc, k.mul(k.select(inside, later, k.long(0)), k.long(2)))), slot));
+    k.when(k.not(taken));
+    const position = k.to(K.I64, k.load(desc, k.add(k.mul(row, k.long(2)), k.long(1))));
+    const width = kv * headDim;
+    const from = k.add(k.mul(row, k.long(2 * width * layers)), k.add(k.mul(layer, k.long(2 * width)), k.mul(h, k.long(headDim))));
+    const to = k.add(
+        k.mul(k.add(k.mul(k.add(k.mul(slot, k.long(layers)), layer), k.long(positions)), k.urem(position, k.long(positions))), k.long(2 * width)),
+        k.mul(h, k.long(headDim))
+    );
+    let v: Vec<i64> = []; let sum = k.float(0.0);
+    for (const j of range(0, headDim / 32)) {
+        const value = k.load(p, k.add(from, k.add(lane, k.long(32 * j)))); v.push(value); sum = k.fma(value, value, sum);
+    }
+    const scale = k.rmsScale(k.warpSum(sum), headDim, eps);
+    for (const j of range(0, v.length)) {
+        const idx = k.add(lane, k.long(32 * j));
+        let wv = k.load(ws[0], idx);
+        for (const l of range(1, layers)) {
+            wv = k.select(k.eq(layer, k.long(l)), k.load(ws[l], idx), wv);
+        }
+        v[j] = k.mul(k.mul(v[j], scale), wv);
+    }
+    const half = headDim / 64; let keys: Vec<i64> = v.slice(0, v.length);
+    const rAt = k.mul(row, k.long(headDim));
+    for (const j of range(0, half)) {
+        const f = k.add(lane, k.long(32 * j));
+        const c = k.load(rope, k.add(rAt, k.mul(f, k.long(2))));
+        const s = k.load(rope, k.add(rAt, k.add(k.mul(f, k.long(2)), k.long(1))));
+        const y = k.turned(v[j], v[j + half], c, s);
+        keys[j] = y[0]; keys[j + half] = y[1];
+    }
+    for (const j of range(0, headDim / 32)) {
+        const at = k.add(lane, k.long(32 * j));
+        k.store(ring, k.add(to, at), keys[j]);
+        k.store(ring, k.add(k.add(to, k.long(width)), at), k.load(p, k.add(k.add(from, k.long(width)), at)));
+    }
+    k.end();
+    return k;
 }
 /** Workgroup (row, kv head) of layer `layer`: the head's key in p (rows of each layer's keys, then values) normed with
  * w and turned by the row's rotary pairs (HF's halves: j with j + half), and its value, into the ring at the row's
@@ -180,12 +247,30 @@ export function launchBlock(e: Engine, g: Gpu, count: i64, later: i64): void {
         normed(layer.n2, X, Y, n, map);
         if (conv.length > 0) { convolve(e, g, n, conv[3], conv[2], Y, C, mixed, true); }
         const up = m.device[layer.up];
-        linear(e, g, up, conv.length > 0 ? mixed : Y, P, n, false);
-        RowOps.siluMulRotatedInto(g, n, a.ffn, m.linearWidth(layer.up), Y, P, signs, SILU, 0, K.E_F32, 0, false);
-        if (conv.length > 0) {
-            linear(e, g, m.device[layer.down], Y, P, n, false);
-            convolve(e, g, n, -1, conv[2], P, C, X, false);
-        } else { linear(e, g, m.device[layer.down], Y, X, n, true); }
+        const down = m.device[layer.down];
+        const packFfn = n >= 1 && n <= 16 && !e.exact && up.format === NV4 && down.format === NV4
+            && !up.turned && !down.turned && !adapted(e, up) && !adapted(e, down)
+            && K.hasMmaPack(g.kind, g.arch) && up.n % 32 === 0 && up.k % 512 === 0
+            && down.n % 16 === 0 && down.k % 512 === 0 && up.n >= 2048 && down.n >= 2048;
+        if (packFfn) {
+            const hwFp8 = g.kind === "cuda" && K.hasFp8Mma(g.kind, g.arch);
+            const hwNv = K.hasFp4Cvt(g.kind, g.arch);
+            const pdl = e.plan.tma;
+            launchGemvMmaPack(g, up, conv.length > 0 ? mixed : Y, P, n, false, hwFp8, true, hwNv, pdl, true, false, true);
+            if (conv.length > 0) {
+                launchGemvMmaPack(g, down, P, Y, n, false, hwFp8, true, hwNv, pdl, false, true, false);
+                convolve(e, g, n, -1, conv[2], Y, C, X, false);
+            } else {
+                launchGemvMmaPack(g, down, P, X, n, true, hwFp8, true, hwNv, pdl, false, true, false);
+            }
+        } else {
+            linear(e, g, up, conv.length > 0 ? mixed : Y, P, n, false);
+            RowOps.siluMulRotatedInto(g, n, a.ffn, m.linearWidth(layer.up), Y, P, signs, SILU, 0, K.E_F32, 0, false);
+            if (conv.length > 0) {
+                linear(e, g, down, Y, P, n, false);
+                convolve(e, g, n, -1, conv[2], P, C, X, false);
+            } else { linear(e, g, down, Y, X, n, true); }
+        }
     }
     // The later rows of each block, normed into W_Y: the selector's input, then the head's (Gpu.launchLogits), which
     // the target reads rotated unless it is a plain model (the drafter's own linears never do).
@@ -514,16 +599,34 @@ export function select(
 }
 
 
+/** Empirical DFlash 2 acceptance-probability calibration for top-16 selector softmax confidence. */
+function dflashCalibratedAcc(p: f64): f64 {
+    if (p < 0.30) { return 0.12; }
+    if (p < 0.50) { return 0.32; }
+    if (p < 0.70) { return 0.50; }
+    if (p < 0.80) { return 0.64; }
+    if (p < 0.90) { return 0.75; }
+    if (p < 0.95) { return 0.85; }
+    if (p < 0.99) { return 0.93; }
+    return 0.99;
+}
 /** Adaptive draft-length policy shared across MTP, DFlash 2, and DSpark: returns the number of drafts to verify
- * given per-position acceptance confidences `confs` and expected verify-cost ratio `threshold` (always >= 1 if non-empty). */
-export function adaptiveDraftCount(confs: Vec<f64>, threshold: f64 = 0.25): i64 {
+ * given per-position acceptance confidences `confs` and expected verify-cost ratio `threshold` (always >= 1 if non-empty).
+ * With `calibrated`, maps raw top-16 softmax confidences through empirical DFlash 2 acceptance bins. */
+export function adaptiveDraftCount(confs: Vec<f64>, threshold: f64 = 0.25, calibrated: bool = false): i64 {
     if (confs.length === 0) { return 0; }
     let cum = 1.0;
     let keep: i64 = 1;
     for (const i of range(0, confs.length)) {
-        cum *= confs[i];
-        keep = i + 1;
-        if (cum < threshold) { break; }
+        const p = calibrated ? dflashCalibratedAcc(confs[i]) : confs[i];
+        cum *= p;
+        if (calibrated) {
+            if (i > 0 && cum < threshold) { break; }
+            keep = i + 1;
+        } else {
+            keep = i + 1;
+            if (cum < threshold) { break; }
+        }
     }
     return keep;
 }
@@ -551,23 +654,486 @@ export function fuseNeuralAndRecall(
 }
 
 // ---- A draft pass's inputs and results ----------------------------------------------------------------------------
+/** GPU-resident greedy DFlash 2 selector kernel (1 CTA / sequence, 256 threads = 8 warps): extracts exact top-`top`
+ * candidates from `W_CAND` (1024 pairs/row), evaluates BF16 bilinear `dot(cb0[before] * hp, cb1[cand])` across 8 warps,
+ * and emits `[token, conf]` per drafted step into `out` (zero W_CAND/W_P download and zero CPU Block.select stall). */
+function selectorWalkKernel(
+    rank: i64, top: i64, logitScale: f64, logitCap: f64, capAfter: bool, width: i64, block: i64
+): Kernel {
+    assert(rank % 32 === 0 && top === 16);
+    const pairs = RowOps.CANDIDATE_ROW / 2;
+    const perT = pairs / 256;
+    const halfRank = rank / 2;
+    const pairsPerLane = halfRank / 32;
+    let k = K.kernel("block_select_walk", 256);
+    const out = k.buffer("out", K.E_F32);
+    const cand = k.buffer("cand", K.E_F32);
+    const hp = k.buffer("hp", K.E_F32);
+    const cb0 = k.buffer("cb0", K.E_I32);
+    const cb1 = k.buffer("cb1", K.E_I32);
+    const meta = k.buffer("meta", K.E_F32);
+    const sTopVal = k.workgroup(K.E_F32, 16);
+    const sTopId = k.workgroup(K.E_I32, 16);
+    const sScore = k.workgroup(K.E_F32, 16);
+    const sWVal = k.workgroup(K.E_F32, 8);
+    const sWId = k.workgroup(K.E_I32, 8);
+    const sBefore = k.workgroup(K.E_I32, 1);
+    const seq = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    k.when(k.eq(t, k.long(0)));
+    k.sstore(sBefore, k.long(0), k.to(K.I32, k.load(meta, k.mul(seq, k.long(block)))));
+    k.end();
+    k.barrier();
+    const negInf = k.float(-1.0e30);
+    for (const step of range(0, width)) {
+        const row = k.add(k.mul(seq, k.long(width)), k.long(step));
+        const cBase = k.mul(row, k.long(RowOps.CANDIDATE_ROW));
+        let lv: Vec<i64> = []; let li: Vec<i64> = [];
+        for (const p of range(0, perT)) {
+            const idx = k.add(k.mul(t, k.long(perT)), k.long(p));
+            const rawV = k.load(cand, k.add(cBase, k.mul(idx, k.long(2))));
+            const rawId = k.to(K.I32, k.load(cand, k.add(cBase, k.add(k.mul(idx, k.long(2)), k.long(1)))));
+            // Filter -inf / NaN entries cleanly.
+            const valid = k.gt(rawV, k.float(-1.0e29));
+            lv.push(k.variable(k.select(valid, rawV, negInf)));
+            li.push(k.variable(k.select(valid, rawId, k.int(0x7fffffff))));
+        }
+        for (const slot of range(0, 16)) {
+            let bv = k.get(lv[0]); let bi = k.get(li[0]);
+            for (const p of range(1, perT)) {
+                const vp = k.get(lv[p]); const ip = k.get(li[p]);
+                const take = k.or(k.gt(vp, bv), k.both(k.eq(vp, bv), k.lt(ip, bi)));
+                bv = k.select(take, vp, bv); bi = k.select(take, ip, bi);
+            }
+            for (const m of [16, 8, 4, 2, 1]) {
+                const ov = k.shuffleXor(bv, m); const oi = k.shuffleXor(bi, m);
+                const take = k.or(k.gt(ov, bv), k.both(k.eq(ov, bv), k.lt(oi, bi)));
+                bv = k.select(take, ov, bv); bi = k.select(take, oi, bi);
+            }
+            k.when(k.eq(lane, k.long(0)));
+            k.sstore(sWVal, warp, bv); k.sstore(sWId, warp, bi);
+            k.end();
+            k.barrier();
+            k.when(k.eq(t, k.long(0)));
+            let mv = k.sload(sWVal, k.long(0)); let mi = k.sload(sWId, k.long(0));
+            for (const w of range(1, 8)) {
+                const ov = k.sload(sWVal, k.long(w)); const oi = k.sload(sWId, k.long(w));
+                const take = k.or(k.gt(ov, mv), k.both(k.eq(ov, mv), k.lt(oi, mi)));
+                mv = k.select(take, ov, mv); mi = k.select(take, oi, mi);
+            }
+            k.sstore(sTopVal, k.long(slot), mv); k.sstore(sTopId, k.long(slot), mi);
+            k.end();
+            k.barrier();
+            const winId = k.sload(sTopId, k.long(slot));
+            for (const p of range(0, perT)) {
+                const hit = k.eq(k.get(li[p]), winId);
+                k.set(lv[p], k.select(hit, negInf, k.get(lv[p])));
+                k.set(li[p], k.select(hit, k.int(0x7fffffff), k.get(li[p])));
+            }
+        }
+        const before = k.to(K.I64, k.sload(sBefore, k.long(0)));
+        const bBase = k.mul(before, k.long(halfRank));
+        const hBase = k.mul(row, k.long(rank));
+        let pw0: Vec<i64> = []; let pw1: Vec<i64> = [];
+        for (const p of range(0, pairsPerLane)) {
+            const kPair = k.add(lane, k.long(32 * p));
+            const w0 = k.load(cb0, k.add(bBase, kPair));
+            const f0 = k.bits(K.F32, k.shl(w0, k.int(16)));
+            const f1 = k.bits(K.F32, k.and(w0, k.int(-65536)));
+            const h0 = k.load(hp, k.add(hBase, k.mul(kPair, k.long(2))));
+            const h1 = k.load(hp, k.add(hBase, k.add(k.mul(kPair, k.long(2)), k.long(1))));
+            pw0.push(k.mul(f0, h0)); pw1.push(k.mul(f1, h1));
+        }
+        for (const cSub of range(0, 2)) {
+            const c = k.add(k.mul(warp, k.long(2)), k.long(cSub));
+            const cid = k.to(K.I64, k.sload(sTopId, c));
+            const validC = k.lt(cid, k.long(0x7fffffff));
+            const safeCid = k.select(validC, cid, k.long(0));
+            const c1Base = k.mul(safeCid, k.long(halfRank));
+            let acc = k.float(0.0);
+            for (const p of range(0, pairsPerLane)) {
+                const kPair = k.add(lane, k.long(32 * p));
+                const w1 = k.load(cb1, k.add(c1Base, kPair));
+                const g0 = k.bits(K.F32, k.shl(w1, k.int(16)));
+                const g1 = k.bits(K.F32, k.and(w1, k.int(-65536)));
+                acc = k.fma(pw0[p], g0, k.fma(pw1[p], g1, acc));
+            }
+            const corr = k.warpSum(acc);
+            k.when(k.eq(lane, k.long(0)));
+            let val = k.mul(k.sload(sTopVal, c), k.float(logitScale));
+            if (capAfter) { val = k.add(val, corr); }
+            if (logitCap > 0.0) { val = k.mul(k.float(logitCap), k.tanh(k.div(val, k.float(logitCap)))); }
+            const finalScore = capAfter ? val : k.add(val, corr);
+            k.sstore(sScore, c, k.select(validC, finalScore, negInf));
+            k.end();
+        }
+        k.barrier();
+        k.when(k.eq(t, k.long(0)));
+        let bestS = k.sload(sScore, k.long(0)); let bestId = k.sload(sTopId, k.long(0));
+        for (const c of range(1, 16)) {
+            const sc = k.sload(sScore, k.long(c)); const id = k.sload(sTopId, k.long(c));
+            const take = k.gt(sc, bestS);
+            bestS = k.select(take, sc, bestS); bestId = k.select(take, id, bestId);
+        }
+        let sumW = k.float(0.0);
+        for (const c of range(0, 16)) {
+            const sc = k.sload(sScore, k.long(c));
+            sumW = k.add(sumW, k.select(k.gt(sc, k.float(-1.0e29)), k.exp(k.sub(sc, bestS)), k.float(0.0)));
+        }
+        const conf = k.select(k.gt(sumW, k.float(0.0)), k.div(k.float(1.0), sumW), k.float(1.0));
+        const pickTok = k.select(k.lt(bestId, k.int(0x7fffffff)), bestId, k.sload(sBefore, k.long(0)));
+        const oAt = k.mul(k.add(k.mul(seq, k.long(width)), k.long(step)), k.long(2));
+        k.store(out, oAt, k.to(K.F32, pickTok));
+        k.store(out, k.add(oAt, k.long(1)), conf);
+        k.sstore(sBefore, k.long(0), pickTok);
+        k.end();
+        k.barrier();
+    }
+    return k;
+}
+/** Runs GPU-resident greedy DFlash 2 selector inside the recorded `block` graph, writing `[token, conf]` to `W_SCRATCH`. */
+export function launchSelectorWalk(e: Engine, g: Gpu, count: i64, width: i64): void {
+    const r = e.model.drafter!; const d = r.shape; const cbs = r.devCodebooks;
+    const kn = g.compile(
+        `llm block sel_walk ${d.rank} ${d.top} ${d.arch.logitScale} ${d.arch.logitCap} ${d.capAfter} ${width} ${d.block}`,
+        (): Kernel => selectorWalkKernel(d.rank, d.top, d.arch.logitScale, d.arch.logitCap, d.capAfter, width, d.block)
+    );
+    g.launch(kn, count, 256, [
+        e.device.work[W_SCRATCH].address(), e.device.work[W_CAND].address(), e.device.work[W_P].address(),
+        cbs[0].address(), cbs[1].address(), e.block!.meta.address()
+    ]);
+}
+/** Extracts top-16 candidates per draft step `0..width-1` from `cand` into shared memory (`sCandVal`/`sCandId`). */
+function emitTreeExtractTopK(
+    k: mut Kernel, cand: i64, sCandVal: i64, sCandId: i64, sWVal: i64, sWId: i64,
+    width: i64, perT: i64, t: i64, warp: i64, lane: i64, negInf: i64
+): void {
+    for (const step of range(0, width)) {
+        const cBase = k.long(step * RowOps.CANDIDATE_ROW);
+        let lv: Vec<i64> = []; let li: Vec<i64> = [];
+        for (const p of range(0, perT)) {
+            const idx = k.add(k.mul(t, k.long(perT)), k.long(p));
+            const rawV = k.load(cand, k.add(cBase, k.mul(idx, k.long(2))));
+            const rawId = k.to(K.I32, k.load(cand, k.add(cBase, k.add(k.mul(idx, k.long(2)), k.long(1)))));
+            const valid = k.gt(rawV, k.float(-1.0e29));
+            lv.push(k.variable(k.select(valid, rawV, negInf)));
+            li.push(k.variable(k.select(valid, rawId, k.int(0x7fffffff))));
+        }
+        for (const slot of range(0, 16)) {
+            let bv = k.get(lv[0]); let bi = k.get(li[0]);
+            for (const p of range(1, perT)) {
+                const vp = k.get(lv[p]); const ip = k.get(li[p]);
+                const take = k.or(k.gt(vp, bv), k.both(k.eq(vp, bv), k.lt(ip, bi)));
+                bv = k.select(take, vp, bv); bi = k.select(take, ip, bi);
+            }
+            for (const m of [16, 8, 4, 2, 1]) {
+                const ov = k.shuffleXor(bv, m); const oi = k.shuffleXor(bi, m);
+                const take = k.or(k.gt(ov, bv), k.both(k.eq(ov, bv), k.lt(oi, bi)));
+                bv = k.select(take, ov, bv); bi = k.select(take, oi, bi);
+            }
+            k.when(k.eq(lane, k.long(0)));
+            k.sstore(sWVal, warp, bv); k.sstore(sWId, warp, bi);
+            k.end();
+            k.barrier();
+            k.when(k.eq(t, k.long(0)));
+            let mv = k.sload(sWVal, k.long(0)); let mi = k.sload(sWId, k.long(0));
+            for (const w of range(1, 8)) {
+                const ov = k.sload(sWVal, k.long(w)); const oi = k.sload(sWId, k.long(w));
+                const take = k.or(k.gt(ov, mv), k.both(k.eq(ov, mv), k.lt(oi, mi)));
+                mv = k.select(take, ov, mv); mi = k.select(take, oi, mi);
+            }
+            k.sstore(sCandVal, k.long(step * 16 + slot), mv);
+            k.sstore(sCandId, k.long(step * 16 + slot), mi);
+            k.end();
+            k.barrier();
+            const winId = k.sload(sCandId, k.long(step * 16 + slot));
+            for (const p of range(0, perT)) {
+                const hit = k.eq(k.get(li[p]), winId);
+                k.set(lv[p], k.select(hit, negInf, k.get(lv[p])));
+                k.set(li[p], k.select(hit, k.int(0x7fffffff), k.get(li[p])));
+            }
+        }
+    }
+}
+/** Expands tree `node` into the candidate pool via bilinear log-prob scoring over `sCandVal`/`sCandId`. */
+function emitTreeExpandNode(
+    k: mut Kernel, node: i64, width: i64, rank: i64, halfRank: i64, pairsPerLane: i64,
+    logitScale: f64, logitCap: f64, capAfter: bool,
+    hp: i64, cb0: i64, cb1: i64, sCandVal: i64, sCandId: i64, sEdge: i64,
+    sPoolScore: i64, sPoolTok: i64, sPoolAct: i64, sNodeTok: i64, sNodeDep: i64, sNodeScore: i64,
+    t: i64, warp: i64, lane: i64, negInf: i64
+): void {
+    const dep = k.to(K.I64, k.sload(sNodeDep, k.long(node)));
+    const canExp = k.lt(dep, k.long(width));
+    const safeDep = k.select(canExp, dep, k.long(0));
+    const prev = k.to(K.I64, k.sload(sNodeTok, k.long(node)));
+    const safePrev = k.max(prev, k.long(0));
+    const bBase = k.mul(safePrev, k.long(halfRank));
+    const hBase = k.mul(safeDep, k.long(rank));
+    let pw0: Vec<i64> = []; let pw1: Vec<i64> = [];
+    for (const p of range(0, pairsPerLane)) {
+        const kPair = k.add(lane, k.long(32 * p));
+        const w0 = k.load(cb0, k.add(bBase, kPair));
+        const f0 = k.bits(K.F32, k.shl(w0, k.int(16)));
+        const f1 = k.bits(K.F32, k.and(w0, k.int(-65536)));
+        const h0 = k.load(hp, k.add(hBase, k.mul(kPair, k.long(2))));
+        const h1 = k.load(hp, k.add(hBase, k.add(k.mul(kPair, k.long(2)), k.long(1))));
+        pw0.push(k.mul(f0, h0)); pw1.push(k.mul(f1, h1));
+    }
+    for (const cSub of range(0, 2)) {
+        const c = k.add(k.mul(warp, k.long(2)), k.long(cSub));
+        const cOff = k.add(k.mul(safeDep, k.long(16)), c);
+        const cid = k.to(K.I64, k.sload(sCandId, cOff));
+        const validC = k.both(canExp, k.lt(cid, k.long(0x7fffffff)));
+        const safeCid = k.select(validC, cid, k.long(0));
+        const c1Base = k.mul(safeCid, k.long(halfRank));
+        let acc = k.float(0.0);
+        for (const p of range(0, pairsPerLane)) {
+            const kPair = k.add(lane, k.long(32 * p));
+            const w1 = k.load(cb1, k.add(c1Base, kPair));
+            const g0 = k.bits(K.F32, k.shl(w1, k.int(16)));
+            const g1 = k.bits(K.F32, k.and(w1, k.int(-65536)));
+            acc = k.fma(pw0[p], g0, k.fma(pw1[p], g1, acc));
+        }
+        const corr = k.warpSum(acc);
+        k.when(k.eq(lane, k.long(0)));
+        let val = k.mul(k.sload(sCandVal, cOff), k.float(logitScale));
+        if (capAfter) { val = k.add(val, corr); }
+        if (logitCap > 0.0) { val = k.mul(k.float(logitCap), k.tanh(k.div(val, k.float(logitCap)))); }
+        const finalS = capAfter ? val : k.add(val, corr);
+        k.sstore(sEdge, c, k.select(validC, finalS, negInf));
+        k.end();
+    }
+    k.barrier();
+    k.when(k.both(k.eq(t, k.long(0)), canExp));
+    let maxE = k.sload(sEdge, k.long(0));
+    for (const c of range(1, 16)) { maxE = k.max(maxE, k.sload(sEdge, k.long(c))); }
+    let sumE = k.float(0.0);
+    for (const c of range(0, 16)) {
+        const sc = k.sload(sEdge, k.long(c));
+        sumE = k.add(sumE, k.select(k.gt(sc, k.float(-1.0e29)), k.exp(k.sub(sc, maxE)), k.float(0.0)));
+    }
+    const lse = k.select(k.gt(sumE, k.float(0.0)), k.add(maxE, k.log(sumE)), k.float(0.0));
+    const baseS = k.sload(sNodeScore, k.long(node));
+    for (const c of range(0, 16)) {
+        const cOff = k.add(k.mul(safeDep, k.long(16)), k.long(c));
+        const cid = k.sload(sCandId, cOff);
+        const sc = k.sload(sEdge, k.long(c));
+        const ok = k.both(k.lt(cid, k.int(0x7fffffff)), k.gt(sc, k.float(-1.0e29)));
+        const pAt = k.long(node * 16 + c);
+        k.sstore(sPoolScore, pAt, k.add(baseS, k.sub(sc, lse)));
+        k.sstore(sPoolTok, pAt, cid);
+        k.sstore(sPoolAct, pAt, k.select(ok, k.int(1), k.int(0)));
+    }
+    k.end();
+    k.barrier();
+}
+/** GPU-resident best-first DFlash 2 selector tree kernel (1 CTA, 256 threads = 8 warps): extracts top-16 candidates
+ * for each draft step `0..width-1`, grows a best-first `nNodes`-node tree (`<= 24`, exact 24-bit F32 ancestor mask)
+ * from `anchor` via bilinear log-prob scoring, and writes `[tok, parent, depth, mask]` per node into `out`. */
+function selectorTreeKernel(
+    rank: i64, top: i64, logitScale: f64, logitCap: f64, capAfter: bool, width: i64, block: i64, nNodes: i64 = 16
+): Kernel {
+    assert(rank % 32 === 0 && top === 16 && width >= 1 && width <= 15 && nNodes >= 2 && nNodes <= 24);
+    const pairs = RowOps.CANDIDATE_ROW / 2;
+    const perT = pairs / 256;
+    const halfRank = rank / 2;
+    const pairsPerLane = halfRank / 32;
+    let k = K.kernel("block_select_tree", 256);
+    const out = k.buffer("out", K.E_F32);
+    const cand = k.buffer("cand", K.E_F32);
+    const hp = k.buffer("hp", K.E_F32);
+    const cb0 = k.buffer("cb0", K.E_I32);
+    const cb1 = k.buffer("cb1", K.E_I32);
+    const meta = k.buffer("meta", K.E_F32);
+    const sCandVal = k.workgroup(K.E_F32, width * 16);
+    const sCandId = k.workgroup(K.E_I32, width * 16);
+    const sWVal = k.workgroup(K.E_F32, 8);
+    const sWId = k.workgroup(K.E_I32, 8);
+    const sEdge = k.workgroup(K.E_F32, 16);
+    const sPoolScore = k.workgroup(K.E_F32, nNodes * 16);
+    const sPoolTok = k.workgroup(K.E_I32, nNodes * 16);
+    const sPoolAct = k.workgroup(K.E_I32, nNodes * 16);
+    const sNodeTok = k.workgroup(K.E_I32, nNodes);
+    const sNodePar = k.workgroup(K.E_I32, nNodes);
+    const sNodeDep = k.workgroup(K.E_I32, nNodes);
+    const sNodeScore = k.workgroup(K.E_F32, nNodes);
+    const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const negInf = k.float(-1.0e30);
+    emitTreeExtractTopK(k, cand, sCandVal, sCandId, sWVal, sWId, width, perT, t, warp, lane, negInf);
+    for (const off of [0, 256]) {
+        if (off < nNodes * 16) {
+            const pIdx = k.add(t, k.long(off));
+            k.when(k.lt(pIdx, k.long(nNodes * 16)));
+            k.sstore(sPoolAct, pIdx, k.int(0));
+            k.end();
+        }
+    }
+    k.when(k.eq(t, k.long(0)));
+    k.sstore(sNodeTok, k.long(0), k.to(K.I32, k.load(meta, k.long(0))));
+    k.sstore(sNodePar, k.long(0), k.int(-1));
+    k.sstore(sNodeDep, k.long(0), k.int(0));
+    k.sstore(sNodeScore, k.long(0), k.float(0.0));
+    k.end();
+    k.barrier();
+    for (const node of range(0, nNodes)) {
+        if (node > 0) {
+            const poolN = node * 16;
+            let bv = negInf; let bi = k.int(0x7fffffff);
+            for (const off of [0, 256]) {
+                if (off < poolN) {
+                    const idx = k.add(t, k.long(off));
+                    const inR = k.lt(idx, k.long(poolN));
+                    const safeI = k.select(inR, idx, k.long(0));
+                    const active = k.both(inR, k.ne(k.sload(sPoolAct, safeI), k.int(0)));
+                    const v = k.select(active, k.sload(sPoolScore, safeI), negInf);
+                    const id = k.select(active, k.to(K.I32, idx), k.int(0x7fffffff));
+                    const take = k.or(k.gt(v, bv), k.both(k.eq(v, bv), k.lt(id, bi)));
+                    bv = k.select(take, v, bv); bi = k.select(take, id, bi);
+                }
+            }
+            for (const m of [16, 8, 4, 2, 1]) {
+                const ov = k.shuffleXor(bv, m); const oi = k.shuffleXor(bi, m);
+                const take = k.or(k.gt(ov, bv), k.both(k.eq(ov, bv), k.lt(oi, bi)));
+                bv = k.select(take, ov, bv); bi = k.select(take, oi, bi);
+            }
+            k.when(k.eq(lane, k.long(0)));
+            k.sstore(sWVal, warp, bv); k.sstore(sWId, warp, bi);
+            k.end();
+            k.barrier();
+            k.when(k.eq(t, k.long(0)));
+            let mv = k.sload(sWVal, k.long(0)); let mi = k.sload(sWId, k.long(0));
+            for (const w of range(1, 8)) {
+                const ov = k.sload(sWVal, k.long(w)); const oi = k.sload(sWId, k.long(w));
+                const take = k.or(k.gt(ov, mv), k.both(k.eq(ov, mv), k.lt(oi, mi)));
+                mv = k.select(take, ov, mv); mi = k.select(take, oi, mi);
+            }
+            const okPick = k.lt(mi, k.int(0x7fffffff));
+            const safeMi = k.to(K.I64, k.select(okPick, mi, k.int(0)));
+            k.when(okPick);
+            k.sstore(sPoolAct, safeMi, k.int(0));
+            const par = k.udiv(safeMi, k.long(16));
+            k.sstore(sNodeTok, k.long(node), k.sload(sPoolTok, safeMi));
+            k.sstore(sNodePar, k.long(node), k.to(K.I32, par));
+            k.sstore(sNodeDep, k.long(node), k.add(k.sload(sNodeDep, par), k.int(1)));
+            k.sstore(sNodeScore, k.long(node), mv);
+            k.otherwise();
+            k.sstore(sNodeTok, k.long(node), k.sload(sNodeTok, k.long(0)));
+            k.sstore(sNodePar, k.long(node), k.int(0));
+            k.sstore(sNodeDep, k.long(node), k.int(1));
+            k.sstore(sNodeScore, k.long(node), negInf);
+            k.end();
+            k.end();
+            k.barrier();
+        }
+        if (node + 1 < nNodes) {
+            emitTreeExpandNode(
+                k, node, width, rank, halfRank, pairsPerLane, logitScale, logitCap, capAfter,
+                hp, cb0, cb1, sCandVal, sCandId, sEdge, sPoolScore, sPoolTok, sPoolAct,
+                sNodeTok, sNodeDep, sNodeScore, t, warp, lane, negInf
+            );
+        }
+    }
+    k.when(k.eq(t, k.long(0)));
+    k.sstore(sPoolAct, k.long(0), k.int(1));
+    for (const i of range(0, nNodes)) {
+        const par = k.to(K.I64, k.sload(sNodePar, k.long(i)));
+        const bit = k.shl(k.int(1), k.int(i));
+        const msk = i === 0 ? k.int(1) : k.or(k.sload(sPoolAct, k.max(par, k.long(0))), bit);
+        if (i > 0) { k.sstore(sPoolAct, k.long(i), msk); }
+        const oBase = k.long(4 * i);
+        k.store(out, oBase, k.to(K.F32, k.sload(sNodeTok, k.long(i))));
+        k.store(out, k.add(oBase, k.long(1)), k.to(K.F32, k.sload(sNodePar, k.long(i))));
+        k.store(out, k.add(oBase, k.long(2)), k.to(K.F32, k.sload(sNodeDep, k.long(i))));
+        k.store(out, k.add(oBase, k.long(3)), k.to(K.F32, msk));
+    }
+    k.end();
+    return k;
+}
+/** Runs GPU-resident best-first DFlash 2 selector tree (`nNodes <= 24`) inside the recorded `block` graph. */
+export function launchSelectorTree(e: Engine, g: Gpu, width: i64, nNodes: i64 = 16): void {
+    const r = e.model.drafter!; const d = r.shape; const cbs = r.devCodebooks;
+    const kn = g.compile(
+        `llm block sel_tree ${d.rank} ${d.top} ${d.arch.logitScale} ${d.arch.logitCap} ${d.capAfter} ${width} ${d.block} ${nNodes}`,
+        (): Kernel => selectorTreeKernel(d.rank, d.top, d.arch.logitScale, d.arch.logitCap, d.capAfter, width, d.block, nNodes)
+    );
+    g.launch(kn, 1, 256, [
+        e.device.work[W_SCRATCH].address(), e.device.work[W_CAND].address(), e.device.work[W_P].address(),
+        cbs[0].address(), cbs[1].address(), e.block!.meta.address()
+    ]);
+}
+/** In-place forward compaction of DFlash 2 context ring `b.ring` along accepted tree path `path[1..kept-1]`. */
+function ringCompactKernel(layers: i64, kv: i64, headDim: i64, positions: i64): Kernel {
+    let k = K.kernel("block_ring_compact", 32);
+    const ring = k.buffer("ring", K.E_F16);
+    const path = k.buffer("path", K.E_F32);
+    const slot = k.scalar("slot");
+    const basePos = k.scalar("basePos");
+    const count = k.scalar("count");
+    const gid = k.gid(); const lane = k.tid();
+    const layer = k.udiv(gid, k.long(kv));
+    const h = k.urem(gid, k.long(kv));
+    const width = kv * headDim;
+    const slBase = k.mul(k.add(k.mul(slot, k.long(layers)), layer), k.long(positions));
+    const d = k.repeat(k.long(1), count, k.long(1));
+    const srcNode = k.to(K.I64, k.load(path, d));
+    k.when(k.ne(srcNode, d));
+    const srcPos = k.urem(k.add(basePos, srcNode), k.long(positions));
+    const dstPos = k.urem(k.add(basePos, d), k.long(positions));
+    const srcAt = k.add(k.mul(k.add(slBase, srcPos), k.long(2 * width)), k.mul(h, k.long(headDim)));
+    const dstAt = k.add(k.mul(k.add(slBase, dstPos), k.long(2 * width)), k.mul(h, k.long(headDim)));
+    for (const j of range(0, headDim / 32)) {
+        const off = k.add(lane, k.long(32 * j));
+        k.store(ring, k.add(dstAt, off), k.load(ring, k.add(srcAt, off)));
+        k.store(ring, k.add(k.add(dstAt, k.long(width)), off), k.load(ring, k.add(k.add(srcAt, k.long(width)), off)));
+    }
+    k.end();
+    k.next();
+    return k;
+}
+/** Compacts `e.block!.ring` in place along accepted tree node indices `path` (requires `path[d] >= d`). */
+export function compactBlockRing(e: Engine, g: Gpu, slot: i64, basePos: i64, path: Vec<i64>): void {
+    if (e.block === undefined || e.model.drafter === undefined || path.length <= 1) { return; }
+    let needs = false;
+    for (const i of range(1, path.length)) { if (path[i] !== i) { needs = true; break; } }
+    if (!needs) { return; }
+    const d = e.model.drafter!.shape; const a = d.arch;
+    const positions = ringPositions(d, e.draft.depth);
+    let pf: Vec<f32> = [];
+    for (const v of path) { pf.push(f64(v)); }
+    g.write(e.device.work[W_SCRATCH], pf);
+    const kn = g.compile(`llm block ring_cmp ${a.layers} ${a.kv} ${a.headDim} ${positions}`, (): Kernel => {
+        return ringCompactKernel(a.layers, a.kv, a.headDim, positions);
+    });
+    g.launch(kn, a.layers * a.kv, 32, [
+        e.block!.ring.address(), e.device.work[W_SCRATCH].address(), u64(slot), u64(basePos), u64(path.length)
+    ]);
+}
 /** Writes a draft pass's inputs: per sequence (slot anchors[i], its next token tokens[i] at the slot's length) its
  * block of rows (the token, then mask tokens), their positions' rotary pairs, its first readable ring position and its
  * drafted rows. Keeps the token ids for a stored embedding, and their device address for a mapped embedding. */
 export function blockInputs(e: Engine, g: Gpu, anchors: Vec<i64>, tokens: Vec<i64>, width: i64): { address: u64; tokens: Vec<f32>; } {
     const r = e.model.drafter!; const b = e.block!; const d = r.shape; const positions = ringPositions(d, e.draft.depth);
-    let ids: Vec<f32> = []; let seqs: Vec<f32> = []; let map: Vec<f32> = []; let at: Vec<i64> = [];
+    const metaTotal = blockMetaSize(d, e.slots);
+    const seqBase = metaSeqs(d, e.slots);
+    const mapBase = metaMap(d, e.slots);
+    let meta: Vec<f32> = new Array(metaTotal).fill(0.0);
+    let ids: Vec<f32> = []; let at: Vec<i64> = []; let mapIdx: i64 = 0;
     for (const i of range(0, anchors.length)) {
         const s = anchors[i]; const p = e.lengths[s];
         for (const j of range(0, d.block)) {
-            ids.push(f64(j === 0 ? tokens[i] : d.mask)); at.push(p + j);
+            const tok = f64(j === 0 ? tokens[i] : d.mask);
+            meta[i * d.block + j] = tok; ids.push(tok); at.push(p + j);
             // Keep all mask rows for attention. Pack only the required head rows of each sequence.
-            if (j > 0 && j <= width) { map.push(f64(i * d.block + j)); }
+            if (j > 0 && j <= width) { meta[mapBase + mapIdx] = f64(i * d.block + j); mapIdx += 1; }
         }
-        seqs.push(f64(s)); seqs.push(f64(p)); seqs.push(f64(Math.maxI64(0, Math.maxI64(b.from[s], b.high[s] - positions))));
-        seqs.push(0.0);
+        meta[seqBase + 4 * i] = f64(s);
+        meta[seqBase + 4 * i + 1] = f64(p);
+        meta[seqBase + 4 * i + 2] = f64(Math.maxI64(0, Math.maxI64(b.from[s], b.high[s] - positions)));
+        meta[seqBase + 4 * i + 3] = 0.0;
     }
-    g.write(b.meta, ids); g.write(b.meta, seqs, metaSeqs(d, e.slots)); g.write(b.meta, map, metaMap(d, e.slots));
+    g.write(b.meta, meta);
     g.write(b.rope, ropeTable(d.arch, at));
     return { address: b.meta.address(), tokens: ids };
 }

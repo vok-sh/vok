@@ -11,7 +11,7 @@ import * as RowOps from "../netops/rows.vok";
 import * as Store from "../parts/store.vok";
 import * as TileIr from "../tile/ir.vok";
 import * as Tile from "../tile/launch.vok";
-import {F8, GROUP, NV4, VQ15, codeOf, hostCodes, isCodebook, isFp4, isPanel, roundUp} from "../quant.vok";
+import {F8, GROUP, MX4, NV4, VQ15, codeOf, hostCodes, isCodebook, isFp4, isPanel, roundUp} from "../quant.vok";
 import * as G from "@vok/hw/gpu";
 import {Buffer, Gpu} from "@vok/hw/gpu";
 import * as K from "@vok/hw/kernel";
@@ -31,8 +31,10 @@ import {
     MoeEdgePlan, moeMaxUnitRows, moeModeFor, moeUnitRows, planMoeEdge, tieredLfuPolicy, wgmmaMoeShape
 } from "./plan.vok";
 import {
-    Arch, HC_SINKHORN, SILU, ROUTER_SOFTMAX, ROUTER_TOPK_SOFTMAX, ROUTER_SIGMOID, ROUTER_SQRTSOFTPLUS
+    Arch, HC_SINKHORN, HC_WIDE, SILU, SQUARED_RELU, ROUTER_SOFTMAX, ROUTER_TOPK_SOFTMAX, ROUTER_SIGMOID, ROUTER_SQRTSOFTPLUS
 } from "./shape.vok";
+import {launchColdRing, launchColdWaitMerge, startColdMoe} from "./cold_moe.vok";
+import {launchRelu2Clamp} from "./models/mistral5/wide.vok";
 import {
     DeviceLinear,
     Engine,
@@ -308,7 +310,14 @@ export function flashFiles(a: Arch, folder: string, g: Option<Gpu>): FlashFiles 
 /** The MoE execution mode for `m` given its execution plan and tiering ("fp4_mma" | "word_wmma" | "wgmma_fp4" | "pack_mma" | "gemv"). */
 function modelMoeMode(e: Engine, tiered: bool = false): string {
     const m = e.model;
-    if (e.exact || m.gpu === undefined || m.arch.experts <= 0 || m.arch.act !== SILU) { return "gemv"; }
+    if (e.exact || m.gpu === undefined || m.arch.experts <= 0 || (m.arch.act !== SILU && m.arch.act !== SQUARED_RELU)) {
+        return "gemv";
+    }
+    if (m.mistral5 !== undefined) {
+        for (const b of m.mistral5!.blocks) {
+            if (b.exUp >= 0) { return moeModeFor(e.plan, m.device[b.exUp].format, tiered, m.arch.ffn); }
+        }
+    }
     for (const layer of m.layers) {
         if (layer.up >= 0) { return moeModeFor(e.plan, m.device[layer.up].format, tiered, m.arch.ffn); }
     }
@@ -337,9 +346,18 @@ function unitCap(
 /** Whether every MoE layer of GPU model `m` has a matrix-core unit kernel (single source of truth via `moeModeFor`,
  * supporting mixed-precision expert stacks such as `cb2`+`cb3`, `cb3`+`cb4`, `VQ15`+`cb3`, and dense-prefix MoEs). */
 function hasMatrixExperts(m: Model): bool {
-    if (m.gpu === undefined || m.arch.experts <= 0 || m.arch.act !== SILU) { return false; }
+    if (m.gpu === undefined || m.arch.experts <= 0 || (m.arch.act !== SILU && m.arch.act !== SQUARED_RELU)) { return false; }
     const plan = executionPlan(m.arch, m.gpu);
     let found = false;
+    if (m.mistral5 !== undefined) {
+        for (const b of m.mistral5!.blocks) {
+            if (b.router < 0 || b.exUp < 0) { continue; }
+            found = true;
+            const w = m.device[b.exUp];
+            if (moeModeFor(plan, w.format, w.tier !== undefined || m.pinnedExperts > 0, m.arch.ffn) === "gemv") { return false; }
+        }
+        return found;
+    }
     for (const layer of m.layers) {
         if (layer.router < 0 || layer.up < 0) { continue; }
         found = true;
@@ -452,7 +470,8 @@ function stageDiskWave(
             access(e.flash, l * th.experts + x, record, !miss, x === a.experts);
             if (miss) { e.flash.swaps += 1; } else if (device) { continue; }
             const slot = th.slotOf[l][x];
-            const gu = diskView(g, up, slot, 2 * a.ffn, x, miss, reads);
+            const upW = a.ungated ? a.ffn : 2 * a.ffn;
+            const gu = diskView(g, up, slot, upW, x, miss, reads);
             const gd = diskView(g, down, slot, eDim, x, miss, reads);
             if (!device) { out.push([gu, gd]); }
         }
@@ -501,21 +520,23 @@ function launchHostWave(
             out.push(expertLinears(e, slot));
         }
     } else {
+        const upW = a.ungated ? a.ffn : 2 * a.ffn;
         for (const x of order) {
-            out.push([rowsView(up, x * 2 * a.ffn, 2 * a.ffn), rowsView(down, x * eDim, eDim)]);
+            out.push([rowsView(up, x * upW, upW), rowsView(down, x * eDim, eDim)]);
         }
     }
     // Submit both projections of resident experts before the host waits on I/O.
     // Offsets remain in the original gather table, including on later waves.
+    const upW = a.ungated ? a.ffn : 2 * a.ffn;
     let from: i64 = 0;
     while (from < order.length) {
         if (from === ready && reads.length > 0) { readExperts(e, g, reads); }
         const end = from < ready ? ready : order.length;
         for (const i of range(from, end)) {
-            const dst = addressAt(bufs[F_GP], offsets[i] * 2 * a.ffn);
+            const dst = addressAt(bufs[F_GP], offsets[i] * upW);
             linear(e, g, out[i][0], addressAt(bufs[F_GX], offsets[i] * eDim), dst, sizes[i], false);
             if (layer.guBias >= 0) {
-                RowOps.biasInto(g, sizes[i], 2 * a.ffn, 2 * a.ffn, dst, addressAt(m.deviceSmall[layer.guBias], order[i] * 2 * a.ffn));
+                RowOps.biasInto(g, sizes[i], upW, upW, dst, addressAt(m.deviceSmall[layer.guBias], order[i] * upW));
             }
         }
         const rows = offsets[end - 1] + sizes[end - 1] - offsets[from];
@@ -570,10 +591,11 @@ export function moeWorkBounds(
 function workSizes(e: Engine, big: i64): Vec<i64> {
     const m = e.model; const maxPages = e.device.maxPages;
     const a = m.arch; const flash = a.hc > 1; const hd = a.hc * a.dim;
-    const each = expertEntries(a); const l0 = m.layers[0];
-    const qwenHc = flash && a.hcMode !== HC_SINKHORN;
-    const dn = qwenHc ? m.device[l0.ah[1]].n : 1; const mk = qwenHc ? m.device[l0.ah[2]].k : 1;
-    const rn = m.device[l0.router >= 0 ? l0.router : m.layers[m.layers.length - 1].router].n;
+    const each = expertEntries(a); const isM5 = m.mistral5 !== undefined;
+    const qwenHc = flash && a.hcMode !== HC_SINKHORN && a.hcMode !== HC_WIDE;
+    const dn = qwenHc ? m.device[m.layers[0].ah[1]].n : 1; const mk = qwenHc ? m.device[m.layers[0].ah[2]].k : 1;
+    const rn = isM5 ? a.experts
+        : m.device[m.layers[0].router >= 0 ? m.layers[0].router : m.layers[m.layers.length - 1].router].n;
     let kvn: i64 = 1; for (const l of m.layers) { if (l.ple.length > 0) { kvn = m.device[l.ple[0]].n; } }
     // A unit's rows are whole: size caps, slots, and F32 GEMV output rows across every regime boundary up to `big`.
     const isTiered = m.pinnedExperts > 0;
@@ -595,13 +617,15 @@ function workSizes(e: Engine, big: i64): Vec<i64> {
     const gmRows = fusedOnly && directPackOrWord ? Math.maxI64(wb.f32Slots + 128, (gathered + 1) / 2) : acts;
     const gdRows = fusedOnly ? Math.maxI64(wb.f32Slots + 128, (gathered + 1) / 2) : gathered;
     const hc = flash ? big * hd : 1;
-    const hcH = flash && e.plan.halfStreams ? hc / 2 : hc;
+    const hcH = flash && a.hcMode !== HC_WIDE && e.plan.halfStreams ? hc / 2 : hc;
     const hcAux = qwenHc ? hc : 1;
-    const hcU = qwenHc ? hc : flash ? 2 * big * a.hc * (a.hc + 2) : 1;
-    const indexed = a.ixHeads > 0; let ixn: i64 = 1;
+    const hcU = qwenHc ? hc : flash && a.hcMode !== HC_WIDE ? 2 * big * a.hc * (a.hc + 2) : 1;
+    const indexed = a.ixHeads > 0; let ixn: i64 = isM5 ? Math.maxI64(a.ixHeads * a.ixDim, a.ixDim + a.ixHeads) : 1;
     for (const l of m.layers) { if (l.ix.length > 0) { ixn = m.device[l.ix[0]].n; } }
+    const upW = a.ungated ? a.ffn : 2 * a.ffn;
+    const eDim = a.moeHidden > 0 ? a.moeHidden : a.dim;
     return [hcH, hcAux, hcAux, big * dn, big * mk, qwenHc ? big * a.hc : 1, hcU, big * a.dim, big * rn,
-        big * a.dim, big * kvn, fewer * a.dim, gpRows * 2 * a.ffn, gmRows * a.ffn, gdRows * a.dim, gathered,
+        big * a.dim, big * kvn, fewer * eDim, gpRows * upW, gmRows * a.ffn, gdRows * eDim, gathered,
         2 * big * each, caps + 1 + 2 * slots, (roundUp(big, 4) + 1) * routeSize(a), wide ? unitFloats(slots, a.dim) : 1].concat(indexed ? [
             big * ixn, big * a.ixHeads * a.ixDim, Math.minI64(big * scoreGroups(a, maxPages), SCORE_FLOATS),
             big * a.ixBudget / a.ixGroup
@@ -677,6 +701,7 @@ export function flashSetup(e: mut Engine, g: Gpu, reserve: i64): bool throws str
             }
         }
     }
+    if (!e.exact && m.pinnedExperts > 0) { f.coldMoe = startColdMoe(g, m, e.rows); }
     if (a.filed || isDiskTier(m)) { for (const _ of range(0, a.layers)) { f.last.push([]); } }
     if (!a.filed) {
         e.flash = f;
@@ -903,30 +928,37 @@ function spawnCpuExperts(
 }
 /** Dispatches device-routed MoE `up` projection (FP4 MMA, Hopper WGMMA, packed MMA, RDNA 3.5 word-WMMA, fused up+SiLU, or GEMV). */
 function launchDeviceUp(
-    e: Engine, g: Gpu, layer: Layer, up: DeviceLinear, n: i64, ur: i64, cap: i64, smallGroup: bool,
-    moe: MoeEdgePlan, halfGm: bool, preNvRows: i64, first: i64
+    e: Engine, g: Gpu, layer: Layer, up: DeviceLinear, l: i64, n: i64, ur: i64, cap: i64, smallGroup: bool,
+    moe: MoeEdgePlan, halfGm: bool, preNvRows: i64, first: i64, skipCold: bool = false, preRouted: bool = false
 ): u64 {
     const m = e.model; const a = m.arch; const f = e.flash; const each = expertEntries(a);
-    const upBlocks = 2 * a.ffn / 16; const scratch = e.device.work[W_SCRATCH].address();
+    const upW = a.ungated ? a.ffn : 2 * a.ffn;
+    const upBlocks = upW / 16; const scratch = e.device.work[W_SCRATCH].address();
     const guBiasAddr = layer.guBias >= 0 ? m.deviceSmall[layer.guBias].address() : 0u;
     let x = e.device.work[W_Y].address();
     const slotsAt = addressAt(f.bufs[F_UNITS], cap + 1);
     let unitsAt = addressAt(f.bufs[F_GMAP], first);
-    if (ur > 1) { unitsAt = f.bufs[F_UNITS].address(); x = launchUnits(e, g, n, ur, cap, smallGroup); }
+    if (ur > 1) {
+        unitsAt = f.bufs[F_UNITS].address();
+        if (!preRouted) { x = launchUnits(e, g, n, ur, cap, smallGroup); }
+    }
+    if (skipCold && !preRouted && f.coldMoe !== undefined) {
+        launchColdRing(g, f.coldMoe!, x, unitsAt, ur > 1 ? slotsAt : 0u, up.tier!.slotOf.address(), l, n, cap, ur, each);
+    }
     if (moe.wideFp4) {
-        gemmUnits(g, up, 2 * a.ffn, x, f.bufs[F_GP].address(), cap, unitsAt, f.bufs[F_NV],
+        gemmUnits(g, up, upW, x, f.bufs[F_GP].address(), cap, unitsAt, f.bufs[F_NV],
             slotsAt, 0, ur, moe.fusedFp4, K.E_F32, n, e.device.work[W_X8].address(), preNvRows, moe.fusedFp4Nv ? NV_SILU : 0, false);
     } else if (moe.wideWords) {
         const dst = moe.fusedUp ? f.bufs[F_GM].address() : f.bufs[F_GP].address();
-        gemmWordsUnitsNv(g, up, 2 * a.ffn, x, dst, cap, unitsAt, slotsAt, ur, moe.fusedUp, moe.bf16Mid, false, 0u, a.swigluLimit);
+        gemmWordsUnitsNv(g, up, upW, x, dst, cap, unitsAt, slotsAt, ur, moe.fusedUp, moe.bf16Mid, false, 0u, a.swigluLimit);
     } else if (moe.widePack) {
         const dst = moe.fusedUp ? f.bufs[F_GM].address() : f.bufs[F_GP].address();
         const useBf16X = e.plan.wgmma && isFp4(up.format) && up.k % 64 === 0 && ur >= 32 && e.device.work[W_X8].count >= n * up.k / 2;
         const xUp = useBf16X ? e.device.work[W_X8].address() : x;
         if (useBf16X) { castBf16(g, xUp, x, n * up.k); }
         gemmPackUnitsNv(
-            g, up, 2 * a.ffn, xUp, dst, cap, unitsAt, slotsAt, ur, moeActivation(moe.fusedUp, a, moe.fusedUp && guBiasAddr !== 0u),
-            moe.bf16Mid, useBf16X, 0u, moe.fusedUp ? guBiasAddr : 0u, e.exact
+            g, up, upW, xUp, dst, cap, unitsAt, slotsAt, ur, moeActivation(moe.fusedUp, a, moe.fusedUp && guBiasAddr !== 0u),
+            moe.bf16Mid, useBf16X, 0u, moe.fusedUp ? guBiasAddr : 0u, e.exact, skipCold
         );
     } else if (moe.fusedSmall) {
         gemvUpSilu(
@@ -934,8 +966,8 @@ function launchDeviceUp(
             ur > 1 ? slotsAt : 0u, halfGm, moeActivation(true, a, guBiasAddr !== 0u), guBiasAddr, e.exact
         );
     } else {
-        gemv(g, up, [up], x, addressAt(f.bufs[F_GP], first * 2 * a.ffn), ur, false, scratch, unitsAt, cap * upBlocks, 0,
-            ur > 1 ? 1 : each, upBlocks, ur > 1 ? slotsAt : 0u, e.exact);
+        gemv(g, up, [up], x, addressAt(f.bufs[F_GP], first * upW), ur, false, scratch, unitsAt, cap * upBlocks, 0,
+            ur > 1 ? 1 : each, upBlocks, ur > 1 ? slotsAt : 0u, e.exact, false, 0u, 0u, 0, 0u, 0, skipCold);
     }
     return unitsAt;
 }
@@ -946,7 +978,8 @@ function launchExpertActivation(
     plan: Option<MoeEdgePlan>, rowStart: i64 = 0
 ): void {
     const m = e.model; const a = m.arch; const f = e.flash; const d = m.signs[0].address();
-    const gpAt = rowStart > 0 ? addressAt(f.bufs[F_GP], rowStart * 2 * a.ffn) : f.bufs[F_GP].address();
+    const upW = a.ungated ? a.ffn : 2 * a.ffn;
+    const gpAt = rowStart > 0 ? addressAt(f.bufs[F_GP], rowStart * upW) : f.bufs[F_GP].address();
     const gmAt = rowStart > 0 ? addressAt(f.bufs[F_GM], rowStart * a.ffn) : f.bufs[F_GM].address();
     const device = plan !== undefined;
     const fused = device && plan!.fusedFp4;
@@ -984,6 +1017,8 @@ function launchExpertActivation(
         if (hasUnits) { args.push(unitsAt); }
         if (hasSlots) { args.push(addressAt(f.bufs[F_UNITS], cap + 1)); }
         g.launch(ak, active, 256, args)!;
+    } else if (a.act === SQUARED_RELU) {
+        launchRelu2Clamp(g, gmAt, gpAt, active * a.ffn, a.actClamp, e.plan.tma);
     } else {
         RowOps.siluMulRotatedInto(
             g, active, a.ffn, 2 * a.ffn, gmAt, gpAt, d, a.act, 0, K.E_F32, 0, !a.plain
@@ -1013,7 +1048,7 @@ function launchTpSharedExpert(e: Engine, g: Gpu, layer: Layer, n: i64, outAddr: 
 /** Run the grouped down projection and any unfused bias. */
 function launchDeviceDown(
     e: Engine, g: Gpu, layer: Layer, down: DeviceLinear, eDim: i64, active: i64, ur: i64, cap: i64, unitsAt: u64,
-    moe: MoeEdgePlan, halfGm: bool, fuseDownBias: bool, first: i64
+    moe: MoeEdgePlan, halfGm: bool, fuseDownBias: bool, first: i64, skipCold: bool = false
 ): void {
     const m = e.model; const f = e.flash;
     const downBlocks = eDim / 16; const scratch = e.device.work[W_SCRATCH].address();
@@ -1023,11 +1058,11 @@ function launchDeviceDown(
     } else if (moe.wideWords) {
         gemmWordsUnitsNv(g, down, eDim, f.bufs[F_GM].address(), f.bufs[F_GD].address(), cap, unitsAt, 0u, ur, false, moe.bf16Out, moe.bf16Mid, downSlots);
     } else if (moe.widePack) {
-        gemmPackUnitsNv(g, down, eDim, f.bufs[F_GM].address(), f.bufs[F_GD].address(), cap, unitsAt, 0u, ur, moeActivation(false), moe.bf16Out, moe.bf16Mid, downSlots, 0u, e.exact);
+        gemmPackUnitsNv(g, down, eDim, f.bufs[F_GM].address(), f.bufs[F_GD].address(), cap, unitsAt, 0u, ur, moeActivation(false), moe.bf16Out, moe.bf16Mid, downSlots, 0u, e.exact, skipCold);
     } else if (!moe.wideFp4) {
         const mid = first * m.arch.ffn / (moe.fusedSmall && halfGm ? 2 : 1);
         gemv(g, down, [down], addressAt(f.bufs[F_GM], mid), addressAt(f.bufs[F_GD], first * eDim), ur, false, scratch, unitsAt,
-            cap * downBlocks, 0, 1, downBlocks, 0u, e.exact, moe.fusedSmall && halfGm, downSlots);
+            cap * downBlocks, 0, 1, downBlocks, 0u, e.exact, moe.fusedSmall && halfGm, downSlots, 0u, 0, 0u, 0, skipCold);
     }
     if (layer.downBias >= 0 && !fuseDownBias) {
         const totalB = active * eDim;
@@ -1137,6 +1172,52 @@ function predictReads(e: mut Engine, g: Gpu, l: i64, n: i64, picks: Vec<i64>, ca
         if (e.flash.last[l + 1].length >= 2) { break; }
     }
 }
+/** Pre-routes Shortcut MXFP4 MoE and rings the host CPU cold-expert doorbell BEFORE the GDP/SDSA mixer & shared
+ * expert run on GPU, achieving 100% GPU+CPU overlap. Returns true when pre-routed (skip router/units/ring in launchExperts). */
+export function launchPreRouteColdMoe(e: mut Engine, g: Gpu, layer: Layer, l: i64, n: i64, qAddr: u64): bool {
+    const m = e.model; const a = m.arch; const f = e.flash;
+    if (f.coldMoe === undefined || l >= m.layers.length || n > f.coldMoe!.maxRows || isDiskTier(m) || hostRouted(m, n)) { return false; }
+    const up = m.device[layer.up]; const down = m.device[layer.down];
+    if (up.tier === undefined || down.tier === undefined || up.format !== MX4 || down.format !== MX4) { return false; }
+    const ex = a.experts; const each = expertEntries(a); const entries = n * each;
+    if (entries > f.coldMoe!.maxSlots) { return false; }
+    const rawMode = !e.exact && (a.act === SILU || a.act === SQUARED_RELU) ? moeModeFor(e.plan, up.format, true, a.ffn) : "gemv";
+    const ur0 = unitRows(a, n, rawMode, true, ex, e.plan.moeGemvMaxRows);
+    const cap0 = unitCap(a, n, rawMode, true, ex, e.plan.moeGemvMaxRows);
+    const gpRoom = f.bufs[F_GP].count >= unitFloats(cap0 * ur0, a.ffn, true);
+    const moe = planMoeEdge(a, e.plan, n, e.exact, true, true, up.format, up.maps.length >= 6, gpRoom, false, ex);
+    const ur = moe.ur;
+    const cap = moe.mode === rawMode ? cap0 : unitCap(a, n, moe.mode, true, ex, e.plan.moeGemvMaxRows);
+    if (cap > f.coldMoe!.maxUnits) { return false; }
+    const smallGroup = e.plan.waveWidth === 32 && e.plan.atomics && ur > 1 && n > 1 && n * a.topK <= 256 && ex <= 512 && a.loop === undefined;
+    const router = m.device[layer.router];
+    linear(e, g, router, qAddr, f.bufs[F_R].address(), n, false);
+    linear(e, g, m.device[layer.moePre], qAddr, f.bufs[F_O].address(), n, false);
+    launchMoeRoute(e, g, layer, l, n, router.n, ex, entries, true, true, ur, smallGroup, -1, -1, true, 0);
+    let unitsAt = f.bufs[F_GMAP].address();
+    let slotsAt: u64 = 0u;
+    if (ur > 1) {
+        unitsAt = f.bufs[F_UNITS].address();
+        slotsAt = addressAt(f.bufs[F_UNITS], cap + 1);
+        launchUnits(e, g, n, ur, cap, smallGroup);
+    }
+    launchColdRing(g, f.coldMoe!, f.bufs[F_O].address(), unitsAt, slotsAt, up.tier!.slotOf.address(), l, n, cap, ur, each);
+    return true;
+}
+/** Finishes bottleneck MoE (`moePostN` + `moePost`) after `combineKernel` writes `W_P`. */
+function launchBottleneckPost(e: Engine, g: Gpu, layer: Layer, n: i64, eDim: i64, combOut: u64, d: u64): void {
+    const m = e.model; const a = m.arch;
+    const postIn = a.plain && !(a.shortcutMoe && layer.moePostN >= 0) ? combOut : e.device.work[W_Y].address();
+    if (a.shortcutMoe && layer.moePostN >= 0) {
+        RowOps.normRotateInto(
+            g, n, eDim, a.eps, false, eDim, 0, postIn, combOut,
+            m.deviceSmall[layer.moePostN].address(), d, e.device.work[W_MAP].address(), true
+        );
+    } else if (!a.plain) {
+        RowOps.normRotateInto(g, n, eDim, a.eps, true, eDim, 0, postIn, combOut, d, d, e.device.work[W_MAP].address(), false);
+    }
+    linear(e, g, m.device[layer.moePost], postIn, e.flash.bufs[F_O].address(), n, false);
+}
 /** A layer's experts on the n rows of W_Y (normed) into F_O: the router's picks, each pick's gate and up rows, the
  * activation, its down rows, and each row's sum of its picks' outputs by weight (combineKernel). Experts on the card
  * (rows of the layer's stacked linears) are routed on the GPU (routeKernel) and their picks grouped there in units
@@ -1145,7 +1226,7 @@ function predictReads(e: mut Engine, g: Gpu, l: i64, n: i64, picks: Vec<i64>, ca
 export function launchExperts(
     e: mut Engine, g: Gpu, layer: Layer, l: i64, n: i64, preNvRows: i64 = 0, deferCombine: bool = false,
     addOut: u64 = 0u, epStartEx: i64 = -1, epEndEx: i64 = -1, epKeepShared: bool = true, epTotalEx: i64 = 0,
-    routerBf16: bool = false
+    routerBf16: bool = false, preRouted: bool = false
 ): i64 throws string {
     const m = e.model; const a = m.arch; const ex = a.experts; const filed = a.filed; const each = expertEntries(a);
     const d = m.signs[0].address(); const f = e.flash; const entries = n * each;
@@ -1175,7 +1256,7 @@ export function launchExperts(
         && up.k % 64 === 0 && down.k % 64 === 0 && a.ffn % 16 === 0 && eDim % 16 === 0;
     const device = !hybrid && (grouped || !hostRouted(m, n));
     const planTiered = tiered || m.pinnedExperts > 0;
-    const rawMode = device && !e.exact && a.act === SILU ? moeModeFor(e.plan, up.format, planTiered, a.ffn) : "gemv";
+    const rawMode = device && !e.exact && (a.act === SILU || a.act === SQUARED_RELU) ? moeModeFor(e.plan, up.format, planTiered, a.ffn) : "gemv";
     const totalEx = epTotalEx > 0 ? epTotalEx : (e.model.ep > 1 ? a.experts * e.model.ep : a.experts);
     const ur0 = unitRows(a, n, rawMode, planTiered, totalEx, e.plan.moeGemvMaxRows);
     const cap0 = unitCap(a, n, rawMode, planTiered, totalEx, e.plan.moeGemvMaxRows);
@@ -1190,17 +1271,27 @@ export function launchExperts(
     const pdl = e.plan.tma;
     const customAct = a.swigluLimit > 0.0 || customMoeActivation(a);
     const stdRouter = a.routerFunc === ROUTER_SOFTMAX && !a.routerCorrectionBias && a.routeScale === 1.0 && a.routerOutMult === 1.0;
-    if (!diskTier && !customAct && stdRouter && addOut === 0u && epStartEx < 0 && !routerBf16 && tryLaunchSmallExperts(e, g, layer, l, n, ur, cap, device, pdl)) { return 0; }
-    linear(e, g, router, e.device.work[W_Y].address(), f.bufs[F_R].address(), n, false, 0, false, false, 0, false, routerBf16);
-    if (bottleneck) {
-        linear(e, g, m.device[layer.moePre], e.device.work[W_Y].address(), e.device.work[W_P].address(), n, false);
-        RowOps.normRotateInto(
-            g, n, eDim, a.eps, !a.plain, eDim, 0, e.device.work[W_Y].address(), e.device.work[W_P].address(),
-            m.deviceSmall[layer.moePreN].address(), d, e.device.work[W_MAP].address(), true
-        );
+    if (!diskTier && !customAct && stdRouter && addOut === 0u && epStartEx < 0 && !routerBf16) {
+        const fast = tryLaunchSmallExperts(e, g, layer, l, n, ur, cap, device, pdl, moe.deferCombine && !bottleneck, moe.bf16Out);
+        if (fast >= 0) { return fast; }
     }
-    const routedRes = launchMoeRoute(e, g, layer, l, n, rn, ex, entries, device, tiered, ur, smallGroup, epStartEx, epEndEx, epKeepShared, epTotalEx);
-    const picks = routedRes.picks; const weights = routedRes.weights;
+    let picks: Vec<i64> = []; let weights: Vec<f64> = [];
+    if (!preRouted) {
+        linear(e, g, router, e.device.work[W_Y].address(), f.bufs[F_R].address(), n, false, 0, false, false, 0, false, routerBf16);
+        if (bottleneck) {
+            linear(e, g, m.device[layer.moePre], e.device.work[W_Y].address(), e.device.work[W_P].address(), n, false);
+            if (layer.moePreN >= 0) {
+                RowOps.normRotateInto(
+                    g, n, eDim, a.eps, !a.plain, eDim, 0, e.device.work[W_Y].address(), e.device.work[W_P].address(),
+                    m.deviceSmall[layer.moePreN].address(), d, e.device.work[W_MAP].address(), true
+                );
+            } else {
+                g.copyRows(K.E_F32, e.device.work[W_Y], e.device.work[W_P], n, eDim, eDim, 0, eDim, 0);
+            }
+        }
+        const routedRes = launchMoeRoute(e, g, layer, l, n, rn, ex, entries, device, tiered, ur, smallGroup, epStartEx, epEndEx, epKeepShared, epTotalEx);
+        picks = routedRes.picks; weights = routedRes.weights;
+    }
     const split = grouped && ur === 1 && weights.length > 0;
     if (e.flash.calibration.length > 0) {
         for (const x of picks) { e.flash.calibration[l][x] += 1.0; }
@@ -1230,6 +1321,9 @@ export function launchExperts(
         }
     }
     const fuseDownBias = device && layer.downBias >= 0 && !(moe.deferCombine && !bottleneck) && layer.moePostN < 0;
+    const useCold = device && !diskTier && f.coldMoe !== undefined && l < m.layers.length && n <= f.coldMoe!.maxRows
+        && cap <= f.coldMoe!.maxUnits && entries <= f.coldMoe!.maxSlots && up.tier !== undefined && down.tier !== undefined
+        && up.format === MX4 && down.format === MX4;
     if (device) {
         let reads: Vec<G.FileRead> = []; let ready: i64 = 0;
         if (diskTier) {
@@ -1245,10 +1339,10 @@ export function launchExperts(
         while (first < cap) {
             if (first === ready && reads.length > 0) { readExperts(e, g, reads); }
             const count = first < ready ? ready : cap - first;
-            const units = launchDeviceUp(e, g, layer, up, n, ur, count, smallGroup, moe, useHalfGm, preNvRows, first);
+            const units = launchDeviceUp(e, g, layer, up, l, n, ur, count, smallGroup, moe, useHalfGm, preNvRows, first, useCold, preRouted);
             if (first === 0) { unitsAt = units; }
             launchExpertActivation(e, g, layer, down, count * ur, ur, count, units, moe, first);
-            if (canDownCombine && cpuThread === undefined) {
+            if (canDownCombine && cpuThread === undefined && !useCold) {
                 const dstAddr = addOut !== 0u ? addOut : f.bufs[F_O].address();
                 gemvDownCombine(
                     g, down, f.bufs[F_GM].address(), dstAddr, n, each, downBlocks, unitsAt,
@@ -1258,8 +1352,11 @@ export function launchExperts(
                 launchTpSharedExpert(e, g, layer, n, dstAddr);
                 return 0;
             }
-            launchDeviceDown(e, g, layer, down, eDim, count * ur, ur, count, units, moe, useHalfGm, fuseDownBias, first);
+            launchDeviceDown(e, g, layer, down, eDim, count * ur, ur, count, units, moe, useHalfGm, fuseDownBias, first, useCold);
             first += count;
+        }
+        if (useCold && f.coldMoe !== undefined) {
+            launchColdWaitMerge(g, f.coldMoe!, f.bufs[F_GD].address(), cap, ur);
         }
     } else {
         let first: i64 = 0;
@@ -1275,7 +1372,7 @@ export function launchExperts(
             first = end;
         }
     }
-    if (layer.moePostN >= 0) {
+    if (layer.moePostN >= 0 && !a.shortcutMoe) {
         const pEps = a.postNormEps > 0.0 ? a.postNormEps : a.eps;
         const gd = f.bufs[F_GD].address();
         RowOps.inputScaledNormInto(g, active, eDim, pEps, gd, gd, m.deviceSmall[layer.moePostN].address(), false);
@@ -1297,13 +1394,7 @@ export function launchExperts(
         : [combOut, f.bufs[F_GD].address(), f.bufs[F_TABLE].address(), u64(outs)];
     g.launch(combine, (outs + 255) / 256, 256, combArgs)!;
     launchTpSharedExpert(e, g, layer, n, combOut);
-    if (bottleneck && layer.moePost >= 0) {
-        const postIn = a.plain ? combOut : e.device.work[W_Y].address();
-        if (!a.plain) {
-            RowOps.normRotateInto(g, n, eDim, a.eps, true, eDim, 0, postIn, combOut, d, d, e.device.work[W_MAP].address(), false);
-        }
-        linear(e, g, m.device[layer.moePost], postIn, f.bufs[F_O].address(), n, false);
-    }
+    if (bottleneck && layer.moePost >= 0) { launchBottleneckPost(e, g, layer, n, eDim, combOut, d); }
     return 0;
 }
 
@@ -1746,9 +1837,10 @@ function routerSplitKernel(rn: i64, kk: i64, splits: i64, rows: i64, pdl: bool):
 /** O(1) shared-atomic histogram + warp-scan prefix sum + scatter for packing routed picks into `ur`-row MoE units. */
 function routePackUnits(
     k: mut Kernel, experts: i64, topK: i64, ur: i64, shared: bool,
-    outA: i64, outB: i64, outW: i64, n: i64, cap: i64,
+    outA: i64, outB: i64, outW: i64, tableBuf: i64, n: i64, cap: i64,
     pExp: i64, pRow: i64, pWt: i64, shWt: i64, wSum: i64, t: i64, warp: i64, lane: i64
 ): void {
+    const each = topK + (shared ? 1 : 0);
     const passes = (experts + 255) / 256;
     // Every pass initializes and publishes all 256 lanes, including the last partial group.
     const slotsEx = passes * 256;
@@ -1768,7 +1860,13 @@ function routePackUnits(
     k.barrier();
     if (shared) {
         k.when(k.lt(t, n));
-        k.store(outW, t, k.sload(shWt, t));
+        const sw = k.sload(shWt, t);
+        if (outW >= 0) { k.store(outW, t, sw); }
+        if (tableBuf >= 0) {
+            const shEntry = k.add(k.mul(t, k.long(each)), k.long(topK));
+            k.store(tableBuf, k.mul(shEntry, k.long(2)), k.to(K.F32, t));
+            k.store(tableBuf, k.add(k.mul(shEntry, k.long(2)), k.long(1)), sw);
+        }
         k.end();
     }
     const total = k.mul(n, k.long(topK));
@@ -1802,15 +1900,22 @@ function routePackUnits(
     k.when(k.lt(t, total));
     const ex = k.to(K.I64, k.sload(pExp, t));
     const slot = k.to(K.I64, k.add(k.sload(sOff, ex), k.sload(pPos, t)));
-    k.store(outB, slot, k.to(K.F32, k.sload(pRow, t)));
-    k.store(outW, slot, k.sload(pWt, t));
+    const rowI = k.to(K.I64, k.sload(pRow, t));
+    const wtV = k.sload(pWt, t);
+    k.store(outB, slot, k.to(K.F32, rowI));
+    if (outW >= 0) { k.store(outW, slot, wtV); }
+    if (tableBuf >= 0) {
+        const entry = shared ? k.add(t, rowI) : t;
+        k.store(tableBuf, k.mul(entry, k.long(2)), k.to(K.F32, slot));
+        k.store(tableBuf, k.add(k.mul(entry, k.long(2)), k.long(1)), wtV);
+    }
     k.end();
 }
 /** Single-CTA fused K-split reduction + barrier-free warp top-K routing + F_O zeroing + (when ur > 1) O(1) unit/slot/weight
  * packing for n <= 8: replaces route + smallunits + F_O zero with one launch and zero routing CTA barriers. */
 function routeUnitsKernel(
     experts: i64, topK: i64, rn: i64, splits: i64, ur: i64, dim: i64, shared: bool, gatedShared: bool, pdl: bool,
-    countHits: bool = false, zeroFo: bool = true
+    countHits: bool = false, zeroFo: bool = true, writeTable: bool = false
 ): Kernel {
     assert(experts <= 512 && experts % 32 === 0 && topK <= 16 && (ur === 1 || ur === 4 || ur === 8));
     const each = topK + (shared ? 1 : 0);
@@ -1819,7 +1924,8 @@ function routeUnitsKernel(
     const fo = zeroFo ? k.buffer("fo", K.E_F32) : -1;
     const outA = k.buffer("outA", K.E_F32); // ur === 1: picks (F_GMAP), ur > 1: units (F_UNITS)
     const outB = k.buffer("outB", K.E_F32); // ur === 1: table (F_TABLE), ur > 1: slots
-    const outW = ur > 1 ? k.buffer("outW", K.E_F32) : -1;
+    const outW = ur > 1 && !writeTable ? k.buffer("outW", K.E_F32) : -1;
+    const tableBuf = ur > 1 && writeTable ? k.buffer("table", K.E_F32) : -1;
     const logits = k.buffer("logits", K.E_F32);
     const hits = countHits ? k.buffer("hits", K.E_F32) : -1;
     const n = k.scalar("n");
@@ -1912,16 +2018,18 @@ function routeUnitsKernel(
     k.end();
     k.end();
     if (ur > 1) {
-        routePackUnits(k, experts, topK, ur, shared, outA, outB, outW, n, cap, pExp, pRow, pWt, shWt, wSum, t, warp, lane);
+        routePackUnits(k, experts, topK, ur, shared, outA, outB, outW, tableBuf, n, cap, pExp, pRow, pWt, shWt, wSum, t, warp, lane);
     }
     if (pdl) { k.releaseGrid(); }
     return k;
 }
-/** Fast small-batch (n = 1..8) MoE path: K-split router + fused warp route/units + fused up+SiLU + fused down+combine
- * across CUDA and HIP wave32 GPUs (both resident and tiered MoE). */
+/** Fast small-batch (n = 1..8) MoE path: K-split router + fused warp route/units + fused up+SiLU + deterministic
+ * down+combine (or deferred combine into next HC norm) across CUDA and HIP wave32 GPUs. Returns -1 on fallback, 0
+ * when F_O is written, or `each` when combine is deferred in F_GD + F_TABLE. */
 function tryLaunchSmallExperts(
-    e: Engine, g: Gpu, layer: Layer, l: i64, n: i64, ur: i64, cap: i64, device: bool, pdl: bool
-): bool {
+    e: Engine, g: Gpu, layer: Layer, l: i64, n: i64, ur: i64, cap: i64, device: bool, pdl: bool,
+    deferCombine: bool = false, bf16Out: bool = false
+): i64 {
     const m = e.model; const a = m.arch; const f = e.flash;
     const ex = a.experts; const each = expertEntries(a);
     const router = m.device[layer.router]; const up = m.device[layer.up]; const down = m.device[layer.down];
@@ -1930,13 +2038,13 @@ function tryLaunchSmallExperts(
         && a.loop === undefined && a.act === SILU && !e.exact && up.format === NV4 && down.format === NV4
         && n >= 1 && n <= 8 && (ur === 1 || ur === 4 || ur === 8) && ex <= 512 && ex % 32 === 0 && a.topK <= 16 && a.normTopK
         && upBlocks % 2 === 0 && a.dim % 2 === 0;
-    if (!ok) { return false; }
+    if (!ok) { return -1; }
     const rn = router.n; const shared = a.sharedExperts > 0; const gatedShared = a.sharedGated();
     const tiered = up.tier !== undefined || down.tier !== undefined;
-    const canDownComb = ur === 1 && !tiered && n <= 4 && down.k % 64 === 0;
-    // Retain deterministic router-order reduction when seeded/deterministic or on resident wave32 HIP:
-    // cross-CTA atomicAdd can flip close logits when experts finish in different orders.
-    if (!canDownComb && (e.deterministic || (!tiered && e.plan.backend === "hip"))) { return false; }
+    const canDownComb = ur === 1 && !tiered && !deferCombine && n <= 4 && down.k % 64 === 0;
+    // Deterministic router-order combine (and deferred HC combine) writes F_TABLE in routePackUnits and stores down
+    // outputs into F_GD with zero cross-CTA atomicAdd, keeping the fast K-split router + routeUnits + gemvUpSilu path.
+    const useTable = ur > 1 && (deferCombine || e.deterministic || (!tiered && e.plan.backend === "hip"));
     const countHits = tiered && l < m.layers.length && m.tierHost !== undefined;
     const splitRouter = router.format === 8 && isCodebook(router.format)
         && !router.turned && !adapted(e, router) && rn % 16 === 0 && rn <= 512
@@ -1955,19 +2063,21 @@ function tryLaunchSmallExperts(
     }
     const splits = routerSplits;
     const halfGm = e.plan.fp4TensorCore || e.plan.mmaPack;
-    const zeroFo = !canDownComb;
+    const zeroFo = !canDownComb && !useTable;
     const slotsAt = addressAt(f.bufs[F_UNITS], cap + 1);
     const weightsAt = addressAt(f.bufs[F_UNITS], cap + 1 + cap * ur);
     const ru = g.compile(
-        `llm route_units ${ex} ${a.topK} ${rn} ${splits} ${ur} ${a.dim} ${shared} ${gatedShared}${pdl ? " pdl" : ""}${countHits ? " hits" : ""}${zeroFo ? "" : " noz"}`,
-        (): Kernel => routeUnitsKernel(ex, a.topK, rn, splits, ur, a.dim, shared, gatedShared, pdl, countHits, zeroFo)
+        `llm route_units ${ex} ${a.topK} ${rn} ${splits} ${ur} ${a.dim} ${shared} ${gatedShared}${pdl ? " pdl" : ""}${countHits ? " hits" : ""}${zeroFo ? "" : " noz"}${useTable ? " tbl" : ""}`,
+        (): Kernel => routeUnitsKernel(ex, a.topK, rn, splits, ur, a.dim, shared, gatedShared, pdl, countHits, zeroFo, useTable)
     );
     let ruArgs: Vec<u64> = [];
     if (zeroFo) { ruArgs.push(f.bufs[F_O].address()); }
     if (ur === 1) {
         ruArgs.push(f.bufs[F_GMAP].address()); ruArgs.push(f.bufs[F_TABLE].address()); ruArgs.push(f.bufs[F_R].address());
     } else {
-        ruArgs.push(f.bufs[F_UNITS].address()); ruArgs.push(slotsAt); ruArgs.push(weightsAt); ruArgs.push(f.bufs[F_R].address());
+        ruArgs.push(f.bufs[F_UNITS].address()); ruArgs.push(slotsAt);
+        ruArgs.push(useTable ? f.bufs[F_TABLE].address() : weightsAt);
+        ruArgs.push(f.bufs[F_R].address());
     }
     if (countHits) { ruArgs.push(addressAt(Memory.load(m.tierHost!).hits, l * (ex + a.sharedExperts))); }
     ruArgs.push(u64(n));
@@ -1983,14 +2093,29 @@ function tryLaunchSmallExperts(
             g, down, f.bufs[F_GM].address(), f.bufs[F_O].address(), n, each, downBlocks, unitsAt,
             f.bufs[F_TABLE].address(), e.device.work[W_SCRATCH].address(), 0u, false, halfGm
         );
-    } else {
-        gemv(
-            g, down, [down], f.bufs[F_GM].address(), f.bufs[F_O].address(), ur, false, e.device.work[W_SCRATCH].address(),
-            unitsAt, cap * downBlocks, 0, 1, downBlocks, 0u, false, halfGm, ur > 1 ? slotsAt : 0u,
-            ur > 1 ? weightsAt : f.bufs[F_TABLE].address(), each
-        );
+        return 0;
     }
-    return true;
+    if (useTable) {
+        gemv(
+            g, down, [down], f.bufs[F_GM].address(), f.bufs[F_GD].address(), ur, false, e.device.work[W_SCRATCH].address(),
+            unitsAt, cap * downBlocks, 0, 1, downBlocks, 0u, false, halfGm, 0u, 0u, 0, slotsAt
+        );
+        if (deferCombine) { return each; }
+        const combine = g.compile(`llm combine ${a.dim} ${each}${pdl ? " pdl" : ""}${bf16Out ? " bf16" : ""}`, (): Kernel => {
+            return combineKernel(a.dim, each, pdl, bf16Out, false, ur, false);
+        });
+        const outs = n * a.dim / (bf16Out ? 8 : 4);
+        g.launch(combine, (outs + 255) / 256, 256, [
+            f.bufs[F_O].address(), f.bufs[F_GD].address(), f.bufs[F_TABLE].address(), u64(outs)
+        ])!;
+        return 0;
+    }
+    gemv(
+        g, down, [down], f.bufs[F_GM].address(), f.bufs[F_O].address(), ur, false, e.device.work[W_SCRATCH].address(),
+        unitsAt, cap * downBlocks, 0, 1, downBlocks, 0u, false, halfGm, ur > 1 ? slotsAt : 0u,
+        ur > 1 ? weightsAt : f.bufs[F_TABLE].address(), each
+    );
+    return 0;
 }
 /** Appends swap ops for one tiered linear (`up` or `down`) exchanging VRAM slot `vSlot` with pinned slot `pSlot`. */
 function pushTierSwap(ops: mut Vec<G.SwapSlice>, w: DeviceLinear, vSlot: i64, pSlot: i64): void {
@@ -2016,20 +2141,84 @@ export function resetTierScores(e: mut Engine, g: Gpu): void {
         for (const l of range(0, th.scores.length)) {
             for (const x of range(0, th.experts)) { th.scores[l][x] = 0.0; }
         }
-        if (th.diskAlignment > 0) { loadHeat(e.model.folder, th.scores, e.model.arch.experts); }
+        if (th.diskAlignment > 0 || th.pinCount === th.experts) { loadHeat(e.model.folder, th.scores, e.model.arch.experts); }
         th.steps = 0;
     } finally {
         Memory.store(thCell!, th);
     }
 }
-/** Warm at most one decode set per layer. Leave the rest to actual requests.
- * Use the same placement and read transaction as demand loads. */
+/** Returns `(up, down)` device-linear indices for MoE layer `l` (supports both standard `m.layers` and `mistral5.blocks`). */
+function moeUpDown(m: Model, l: i64): { up: i64; down: i64; } {
+    if (m.mistral5 !== undefined && l < m.mistral5!.blocks.length) {
+        const b = m.mistral5!.blocks[l];
+        return { up: b.exUp, down: b.exDown };
+    }
+    const ly = m.layers[l];
+    return { up: ly.up, down: ly.down };
+}
+/** Warm at most one decode set per layer (disk-backed) or seed 1-way pinned-RAM mirror VRAM slots from saved Zipf heat. */
 export function primeExperts(e: mut Engine, g: Gpu): void throws string {
     const m = e.model; const a = m.arch;
-    if (!isDiskTier(m) || m.firstLayer !== 0 || m.ep > 1) { return; }
+    if (m.tierHost === undefined || m.firstLayer !== 0 || m.ep > 1) { return; }
+    if (!isDiskTier(m)) {
+        let th = Memory.take(m.tierHost!);
+        try {
+            if (th.pinCount !== th.experts || th.steps > 0) { return; }
+            loadHeat(m.folder, th.scores, a.experts);
+            let ops: Vec<G.SwapSlice> = [];
+            let dirty: Vec<i64> = [];
+            for (const l of range(0, m.layers.length)) {
+                const exIdx = moeUpDown(m, l);
+                if (exIdx.up < 0 || exIdx.down < 0) { continue; }
+                const up = m.device[exIdx.up]; const down = m.device[exIdx.down];
+                if (up.tier === undefined || down.tier === undefined) { continue; }
+                const scores = th.scores[l];
+                let anyHeat = false;
+                for (const x of range(0, a.experts)) { if (scores[x] > 0.0) { anyHeat = true; break; } }
+                if (!anyHeat) { continue; }
+                const dyn = th.vramOwner[l].length - th.fixed;
+                if (dyn <= 0) { continue; }
+                let ranked: Vec<i64> = [];
+                for (const x of range(0, a.experts)) { ranked.push(x); }
+                ranked.sort((x, y) => scores[x] === scores[y] ? x < y : scores[x] > scores[y]);
+                let wantHot: Vec<bool> = new Array(a.experts).fill(false);
+                for (const r of range(0, Math.minI64(dyn, ranked.length))) { wantHot[ranked[r]] = true; }
+                let toPromote: Vec<i64> = [];
+                for (const r of range(0, Math.minI64(dyn, ranked.length))) {
+                    const x = ranked[r];
+                    if (th.slotOf[l][x] < 0) { toPromote.push(x); }
+                }
+                if (toPromote.length === 0) { continue; }
+                let pi: i64 = 0;
+                for (const s of range(th.fixed, th.vramOwner[l].length)) {
+                    if (pi >= toPromote.length) { break; }
+                    const owner = th.vramOwner[l][s];
+                    if (wantHot[owner]) { continue; }
+                    const hot = toPromote[pi]; pi += 1;
+                    pushTierSwap(ops, up, s, hot);
+                    pushTierSwap(ops, down, s, hot);
+                    th.slotOf[l][hot] = s;
+                    th.slotOf[l][owner] = -1 - owner;
+                    th.vramOwner[l][s] = hot;
+                }
+                if (pi > 0) { dirty.push(l); }
+            }
+            if (ops.length > 0) {
+                g.copyPinnedBatch(ops);
+                g.settle()!;
+                for (const l of dirty) {
+                    const up = m.device[moeUpDown(m, l).up];
+                    let f32s: Vec<f32> = new Array(th.experts).fill(0.0);
+                    for (const x of range(0, th.experts)) { f32s[x] = f64(th.slotOf[l][x]); }
+                    g.write(up.tier!.slotOf, f32s);
+                }
+            }
+        } finally { Memory.store(m.tierHost!, th); }
+        return;
+    }
     for (const l of range(0, m.layers.length)) {
-        const layer = m.layers[l];
-        if (layer.up < 0 || layer.down < 0 || m.device[layer.up].tier === undefined || m.device[layer.down].tier === undefined) { continue; }
+        const exIdx = moeUpDown(m, l);
+        if (exIdx.up < 0 || exIdx.down < 0 || m.device[exIdx.up].tier === undefined || m.device[exIdx.down].tier === undefined) { continue; }
         const th = Memory.load(m.tierHost!);
         const scores = th.scores[l]; const slots = th.slotOf[l];
         let ranked: Vec<i64> = [];
@@ -2041,7 +2230,7 @@ export function primeExperts(e: mut Engine, g: Gpu): void throws string {
         const cap = Math.minI64(a.topK, th.vramOwner[l].length - th.fixed);
         if (cap <= 0) { continue; }
         let reads: Vec<G.FileRead> = [];
-        stageDiskWave(e, g, l, m.device[layer.up], m.device[layer.down], a.dim,
+        stageDiskWave(e, g, l, m.device[exIdx.up], m.device[exIdx.down], a.dim,
             ranked.slice(0, Math.minI64(cap, ranked.length)), false, [], reads);
         if (reads.length > 0) { readExperts(e, g, reads); }
     }
@@ -2050,7 +2239,7 @@ export function primeExperts(e: mut Engine, g: Gpu): void throws string {
  * can lose at most one reporting interval. Read-only models still run. */
 export function saveHeat(e: Engine): void {
     const m = e.model;
-    if (!isDiskTier(m) || m.folder === "" || m.firstLayer !== 0 || m.ep > 1) { return; }
+    if (m.tierHost === undefined || m.folder === "" || m.firstLayer !== 0 || m.ep > 1) { return; }
     const th = Memory.load(m.tierHost!);
     if (th.steps < 32) { return; }
     let data: bytes = b"";
@@ -2077,16 +2266,19 @@ export function promoteTiered(e: mut Engine, g: Gpu): void {
     if (g.profiling()) { return; }
     let th = Memory.take(thCell!);
     let clearDraftPace = false;
+    let shouldSaveHeat = false;
     try {
         th.steps += 1;
         const m = e.model; const layers = m.layers.length; const experts = th.experts;
         const residency = f64(th.vramCount) / f64(Math.maxI64(1, experts));
         const dynSlots = th.vramCount - th.fixed;
         const oneWay = th.pinCount === th.experts;
-        const stepMod = oneWay && th.steps > 8 && th.steps % 2 === 0 ? th.steps * 2 : th.steps;
+        shouldSaveHeat = oneWay && th.steps % 128 === 0;
+        const stepMod = oneWay && th.steps > 8 && th.steps % 2 === 0 && (e.flash.coldMoe === undefined || th.steps <= 16) ? th.steps * 2 : th.steps;
         const prePol = tieredLfuPolicy(residency, dynSlots, layers, stepMod, 0.0);
         clearDraftPace = prePol.resetDraftPace;
-        if (prePol.skip) { return; }
+        if (prePol.skip || (e.flash.coldMoe !== undefined && th.steps > 16 && th.steps % 8 !== 0)) { return; }
+        const decay = oneWay && experts >= 256 ? 0.94 : prePol.decay;
         const raw = g.download(th.hits);
         g.zero(th.hits, 0, th.hits.count);
         let vramHits = 0.0; let totalHits = 0.0;
@@ -2101,7 +2293,7 @@ export function promoteTiered(e: mut Engine, g: Gpu): void {
                 }
                 // Recency-boosted EWMA: surging cold experts (new topic/coding shift) overtake stale residents rapidly.
                 const boost = h > 0.0 && th.slotOf[l][x] < 0 ? 1.35 : 1.0;
-                th.scores[l][x] = th.scores[l][x] * prePol.decay + h * boost;
+                th.scores[l][x] = th.scores[l][x] * decay + h * boost;
             }
         }
         const hitRate = totalHits > 0.0 ? vramHits / totalHits : 1.0;
@@ -2109,18 +2301,19 @@ export function promoteTiered(e: mut Engine, g: Gpu): void {
         e.flash.misses += i64(totalHits - vramHits);
         if (Profile.recording()) { Profile.counter("llm moe tier hit pct", i64(hitRate * 100.0)); }
         // On 1-way H2D mirrors, skip swapping during warm bulk prefill chunks (>=72% hit); otherwise allow one fast
-        // async post-prefill warm batch (<=64 swaps, zero settle) so decode token 1 starts warm.
-        // During decode, stream fast async 1-way batches (<=64 swaps, zero settle) whenever hitRate < 0.85.
+        // async post-prefill warm batch (<=128 swaps, zero settle) so decode token 1 starts warm.
+        // During decode, stream fast async 1-way batches (zero settle) until hitRate reaches targetHit (~0.92).
         const bulkPrefill = totalHits >= f64(layers * experts) * 8.0;
         if (oneWay && bulkPrefill && hitRate >= 0.72) { return; }
         if (!oneWay && th.steps > 12 && hitRate >= 0.72) { return; }
-        const oneWayWarm = oneWay && !bulkPrefill && hitRate < 0.85 && th.steps > 8;
-        if (oneWay && !bulkPrefill && !oneWayWarm && hitRate >= 0.85 && th.steps > 8 && th.steps % 4 !== 0) { return; }
+        const oneWayWarm = oneWay && !bulkPrefill && hitRate < prePol.targetHit && th.steps > 8;
+        if (oneWay && !bulkPrefill && !oneWayWarm && hitRate >= prePol.targetHit && th.steps > 8 && th.steps % 4 !== 0) { return; }
         const pol = tieredLfuPolicy(residency, dynSlots, layers, stepMod, oneWay ? Math.max(0.0, hitRate - 0.16) : hitRate, !oneWay);
         if (pol.skip && !oneWayWarm && !(oneWay && bulkPrefill)) { return; }
-        const perLayer = bulkPrefill ? 2 : oneWayWarm && !pol.burst ? (hitRate < 0.75 ? 6 : 3) : oneWay && !pol.burst ? 2 : pol.perLayer;
-        const maxSwaps = bulkPrefill ? 64 : oneWayWarm && !pol.burst ? (hitRate < 0.75 ? 64 : 32) : oneWay && !pol.burst ? 16 : pol.maxSwaps;
-        const ratio = bulkPrefill ? 1.15 : oneWayWarm && !pol.burst ? (hitRate < 0.75 ? 1.05 : 1.12) : oneWay && !pol.burst ? 1.25 : pol.ratio;
+        const coldWarm = oneWayWarm && !pol.burst && hitRate < 0.82;
+        const perLayer = bulkPrefill ? 4 : coldWarm ? 12 : oneWayWarm && !pol.burst ? 4 : oneWay && !pol.burst ? 2 : pol.perLayer;
+        const maxSwaps = bulkPrefill ? 128 : coldWarm ? 192 : oneWayWarm && !pol.burst ? 64 : oneWay && !pol.burst ? 16 : pol.maxSwaps;
+        const ratio = bulkPrefill ? 1.10 : coldWarm ? 1.02 : oneWayWarm && !pol.burst ? 1.08 : oneWay && !pol.burst ? 1.25 : pol.ratio;
         // Prioritize layers with the highest cold-miss pressure (and their immediate successor L+1) within the swap budget.
         let layerOrder: Vec<i64> = [];
         for (const li of range(0, layers)) { layerOrder.push(li); }
@@ -2134,9 +2327,9 @@ export function promoteTiered(e: mut Engine, g: Gpu): void {
         let totalSwaps: i64 = 0;
         for (const l of layerOrder) {
             if (totalSwaps >= maxSwaps) { break; }
-            const layer = m.layers[l];
-            if (layer.up < 0 || layer.down < 0) { continue; }
-            const up = m.device[layer.up]; const down = m.device[layer.down];
+            const exIdx = moeUpDown(m, l);
+            if (exIdx.up < 0 || exIdx.down < 0) { continue; }
+            const up = m.device[exIdx.up]; const down = m.device[exIdx.down];
             if (up.tier === undefined || down.tier === undefined) { continue; }
             let touched: Vec<bool> = new Array(experts).fill(false);
             let layerSwaps: i64 = 0;
@@ -2174,7 +2367,7 @@ export function promoteTiered(e: mut Engine, g: Gpu): void {
                 // swaps or large post-prefill bursts so HTTP /health stays responsive.
                 if (!oneWay || totalSwaps > 64) { g.settle()!; }
                 for (const l of dirty) {
-                    const up = m.device[m.layers[l].up];
+                    const up = m.device[moeUpDown(m, l).up];
                     let f32s: Vec<f32> = new Array(experts).fill(0.0);
                     for (const x of range(0, experts)) { f32s[x] = f64(th.slotOf[l][x]); }
                     g.write(up.tier!.slotOf, f32s);
@@ -2186,5 +2379,6 @@ export function promoteTiered(e: mut Engine, g: Gpu): void {
     } finally {
         Memory.store(thCell!, th);
     }
+    if (shouldSaveHeat) { saveHeat(e); }
     if (clearDraftPace) { e.draft.steps.fill(0.0); }
 }

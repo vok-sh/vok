@@ -1,0 +1,297 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/models/mistral5/gdp: Gated DeltaProduct (num_householder=3, H=24, dk=128, dv=64, conv=4, mamba2 gated
+// group RMSNorm) portable GPU kernels (CUDA/ROCm/Metal via @vok/hw/kernel) and exact CPU reference.
+import * as Math from "vok/math";
+import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../../../tensor/kops.vok";
+
+/** Exact softplus(x) = x > 20 ? x : log(1 + exp(x)). */
+function softplusF64(x: f64): f64 { return x > 20.0 ? x : Math.log(1.0 + Math.exp(x)); }
+function siluF64(x: f64): f64 { return x / (1.0 + Math.exp(-x)); }
+function sigmoidF64(x: f64): f64 { return 1.0 / (1.0 + Math.exp(-x)); }
+
+/** Single-pass GPU DeltaProduct decode/prefill kernel: 1 warp per `(seq, head, vRow)` holds the full 128-float FP32
+ * state row `S[h, vRow, 0..127]` in registers (4 floats/lane), runs all `H=3` Householder updates via warp sums,
+ * checkpoints `S` at the segment's committed `stop` row, and records draft rows into `W_DRAFT_DELTA` for rollback. */
+export function gdpScanKernel(
+    heads: i64, dk: i64, dv: i64, nh: i64, eps: f64, pdl: bool = false
+): Kernel {
+    assert(dk === 128 && nh === 3);
+    const terms = 4 + nh * (dk + dv);
+    let k = K.kernel("m5_gdp_scan", 32);
+    const out = k.buffer("out", K.E_F32);      // [rows, heads * dv]
+    const state = k.buffer("state", K.E_F32);  // [slots, layers, heads, dv, dk]
+    const qkv = k.buffer("qkv", K.E_F32);      // [rows, heads*(dk + nh*dk + nh*dv + dv)] post-conv+silu+L2norm
+    const ab = k.buffer("ab", K.E_F32);        // [rows, heads * (1 + nh)] -> [decay_h, beta_{h,0..2}]
+    const segs = k.buffer("segs", K.E_F32);    // [segments, 4]: slot, firstRow, count, draft
+    const drafts = k.buffer("drafts", K.E_F32);// [layers, depth, heads, terms]
+    const layer = k.scalar("layer");
+    const layers = k.scalar("layers");
+    const depth = k.scalar("depth");
+    if (pdl) { k.awaitGrid(); }
+
+    const gid = k.gid();
+    const vRow = k.urem(gid, k.long(dv));
+    const head = k.urem(k.udiv(gid, k.long(dv)), k.long(heads));
+    const seg = k.udiv(gid, k.long(heads * dv));
+    const lane = k.tid();
+
+    const segAt = k.mul(seg, k.long(4));
+    const slot = k.to(K.I64, k.load(segs, segAt));
+    const first = k.to(K.I64, k.load(segs, k.add(segAt, k.long(1))));
+    const count = k.to(K.I64, k.load(segs, k.add(segAt, k.long(2))));
+    const draft = k.to(K.I64, k.load(segs, k.add(segAt, k.long(3))));
+    const stop = k.sub(k.sub(count, k.long(1)), draft);
+    let base = k.variable(k.mul(layer, depth));
+    const sj = k.repeat(k.long(0), seg, k.long(1));
+    k.set(base, k.add(k.get(base), k.to(K.I64, k.load(segs, k.add(k.mul(sj, k.long(4)), k.long(3))))));
+    k.next();
+    const dBase = k.get(base);
+
+    const stBase = k.mul(
+        k.add(k.mul(k.add(k.mul(k.add(k.mul(slot, layers), layer), k.long(heads)), head), k.long(dv)), vRow),
+        k.long(dk)
+    );
+    const laneOff = k.mul(lane, k.long(4));
+    const sv0 = k.load4(state, k.add(stBase, laneOff), k.truth(true));
+    let s: Vec<i64> = [];
+    for (const c of range(0, 4)) { s.push(k.variable(k.lane(sv0, c))); }
+
+    const rowWidth = heads * (dk + nh * dk + nh * dv + dv);
+    const kOff = heads * dk;
+    const vOff = kOff + heads * nh * dk;
+    const invSqrtDk = k.float(1.0 / sqrt(f64(dk)));
+
+    const step = k.repeat(k.long(0), count, k.long(1));
+    const row = k.add(first, step);
+    const rBase = k.mul(row, k.long(rowWidth));
+    const abBase = k.add(k.mul(row, k.long(heads * (1 + nh))), k.mul(head, k.long(1 + nh)));
+    const decay = k.load(ab, abBase);
+    for (const c of range(0, 4)) { k.set(s[c], k.mul(k.get(s[c]), decay)); }
+
+    const isDraft = k.gt(step, stop);
+    const dRow = k.add(dBase, k.sub(k.sub(step, stop), k.long(1)));
+    const tAt = k.mul(k.add(k.mul(dRow, k.long(heads)), head), k.long(terms));
+    k.when(k.both(isDraft, k.both(k.eq(vRow, k.long(0)), k.eq(lane, k.long(0)))));
+    k.store(drafts, tAt, decay);
+    k.end();
+
+    // Apply all `nh` Householder rank-1 updates sequentially in registers (zero global state reloads).
+    for (const j of range(0, nh)) {
+        const beta = k.load(ab, k.add(abBase, k.long(1 + j)));
+        const kAt = k.add(rBase, k.add(k.long(kOff), k.add(k.mul(k.add(k.mul(head, k.long(nh)), k.long(j)), k.long(dk)), laneOff)));
+        const kv = k.load4(qkv, kAt, k.truth(true));
+        let dot = k.float(0.0);
+        for (const c of range(0, 4)) { dot = k.fma(k.get(s[c]), k.lane(kv, c), dot); }
+        const sk = k.warpSum(dot);
+        const vAt = k.add(rBase, k.add(k.long(vOff), k.add(k.mul(k.add(k.mul(head, k.long(nh)), k.long(j)), k.long(dv)), vRow)));
+        const vv = k.load(qkv, vAt);
+        const delta = k.mul(beta, k.sub(vv, sk));
+        for (const c of range(0, 4)) { k.set(s[c], k.fma(delta, k.lane(kv, c), k.get(s[c]))); }
+        const jOff = k.add(tAt, k.long(4 + j * (dk + dv)));
+        k.when(isDraft);
+        k.when(k.eq(vRow, k.long(0)));
+        k.store2(drafts, k.add(jOff, laneOff), k.lane(kv, 0), k.lane(kv, 1));
+        k.store2(drafts, k.add(k.add(jOff, laneOff), k.long(2)), k.lane(kv, 2), k.lane(kv, 3));
+        k.when(k.eq(lane, k.long(0)));
+        k.store(drafts, k.add(tAt, k.long(1 + j)), beta);
+        k.end();
+        k.end();
+        k.when(k.eq(lane, k.long(0)));
+        k.store(drafts, k.add(jOff, k.add(k.long(dk), vRow)), vv);
+        k.end();
+        k.end();
+    }
+    const qAt = k.add(rBase, k.add(k.mul(head, k.long(dk)), laneOff));
+    const qv = k.load4(qkv, qAt, k.truth(true));
+    let oDot = k.float(0.0);
+    for (const c of range(0, 4)) { oDot = k.fma(k.get(s[c]), k.lane(qv, c), oDot); }
+    const oVal = k.mul(k.warpSum(oDot), invSqrtDk);
+    k.when(k.eq(lane, k.long(0)));
+    k.store(out, k.add(k.mul(row, k.long(heads * dv)), k.add(k.mul(head, k.long(dv)), vRow)), oVal);
+    k.end();
+    k.when(k.eq(step, stop));
+    k.store2(state, k.add(stBase, laneOff), k.get(s[0]), k.get(s[1]));
+    k.store2(state, k.add(k.add(stBase, laneOff), k.long(2)), k.get(s[2]), k.get(s[3]));
+    k.end();
+    k.next();
+
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+
+/** Replays `kept` accepted draft rows of Mistral 5 DeltaProduct (`W_DRAFT_DELTA`) onto committed `W_STATE`. */
+export function replayGdpKernel(heads: i64, dk: i64, dv: i64, nh: i64, layers: i64): Kernel {
+    assert(dk === 128 && nh === 3);
+    const terms = 4 + nh * (dk + dv);
+    let k = K.kernel("m5_gdp_replay", 32);
+    const state = k.buffer("state", K.E_F32);
+    const drafts = k.buffer("drafts", K.E_F32);
+    const items = k.buffer("items", K.E_F32);
+    const depth = k.scalar("depth");
+    const gid = k.gid(); const lane = k.tid();
+    const perItem = layers * heads * dv;
+    const item = k.udiv(gid, k.long(perItem)); const rem = k.urem(gid, k.long(perItem));
+    const l = k.udiv(rem, k.long(heads * dv)); const hv = k.urem(rem, k.long(heads * dv));
+    const head = k.udiv(hv, k.long(dv)); const vRow = k.urem(hv, k.long(dv));
+    const slot = k.to(K.I64, k.load(items, k.mul(item, k.long(3))));
+    const kept = k.to(K.I64, k.load(items, k.add(k.mul(item, k.long(3)), k.long(1))));
+    const base = k.to(K.I64, k.load(items, k.add(k.mul(item, k.long(3)), k.long(2))));
+    const stBase = k.mul(
+        k.add(k.mul(k.add(k.mul(k.add(k.mul(slot, k.long(layers)), l), k.long(heads)), head), k.long(dv)), vRow),
+        k.long(dk)
+    );
+    const laneOff = k.mul(lane, k.long(4));
+    const sv0 = k.load4(state, k.add(stBase, laneOff), k.truth(true));
+    let s: Vec<i64> = [];
+    for (const c of range(0, 4)) { s.push(k.variable(k.lane(sv0, c))); }
+    const first = k.add(k.mul(l, depth), base);
+    const row = k.repeat(k.long(0), kept, k.long(1));
+    const tAt = k.mul(k.add(k.mul(k.add(first, row), k.long(heads)), head), k.long(terms));
+    const decay = k.load(drafts, tAt);
+    for (const c of range(0, 4)) { k.set(s[c], k.mul(k.get(s[c]), decay)); }
+    for (const j of range(0, nh)) {
+        const jOff = k.add(tAt, k.long(4 + j * (dk + dv)));
+        const kv = k.load4(drafts, k.add(jOff, laneOff), k.truth(true));
+        let dot = k.float(0.0);
+        for (const c of range(0, 4)) { dot = k.fma(k.get(s[c]), k.lane(kv, c), dot); }
+        const sk = k.warpSum(dot);
+        const vv = k.load(drafts, k.add(jOff, k.add(k.long(dk), vRow)));
+        const beta = k.load(drafts, k.add(tAt, k.long(1 + j)));
+        const delta = k.mul(beta, k.sub(vv, sk));
+        for (const c of range(0, 4)) { k.set(s[c], k.fma(delta, k.lane(kv, c), k.get(s[c]))); }
+    }
+    k.next();
+    k.store2(state, k.add(stBase, laneOff), k.get(s[0]), k.get(s[1]));
+    k.store2(state, k.add(k.add(stBase, laneOff), k.long(2)), k.get(s[2]), k.get(s[3]));
+    return k;
+}
+
+/** Mamba2 gated per-head group RMSNorm kernel: `y_h = RMSNorm(o_h * SiLU(G_h), o_norm[h], eps)` (`dv = 64`, 1 warp/head). */
+export function gdpGateNormKernel(heads: i64, dv: i64, rowWidth: i64, gOff: i64, eps: f64, pdl: bool = false): Kernel {
+    assert(dv % 32 === 0);
+    const per = dv / 32;
+    let k = K.kernel("m5_gdp_gnorm", 32);
+    const y = k.buffer("y", K.E_F32);
+    const o = k.buffer("o", K.E_F32);
+    const qkv = k.buffer("qkv", K.E_F32);
+    const w = k.buffer("w", K.E_F32);
+    if (pdl) { k.awaitGrid(); }
+    const gid = k.gid();
+    const row = k.udiv(gid, k.long(heads));
+    const h = k.urem(gid, k.long(heads));
+    const lane = k.tid();
+    const oBase = k.add(k.mul(row, k.long(heads * dv)), k.mul(h, k.long(dv)));
+    const gBase = k.add(k.mul(row, k.long(rowWidth)), k.add(k.long(gOff), k.mul(h, k.long(dv))));
+    const wBase = k.mul(h, k.long(dv));
+    let vals: Vec<i64> = []; let sum = k.float(0.0);
+    for (const j of range(0, per)) {
+        const d = k.add(lane, k.long(32 * j));
+        const ov = k.load(o, k.add(oBase, d));
+        const gv = k.load(qkv, k.add(gBase, d));
+        const prod = k.mul(ov, k.silu(gv));
+        vals.push(prod);
+        sum = k.fma(prod, prod, sum);
+    }
+    const sc = k.rmsScale(k.warpSum(sum), dv, eps);
+    for (const j of range(0, per)) {
+        const d = k.add(lane, k.long(32 * j));
+        k.store(y, k.add(oBase, d), k.mul(k.mul(vals[j], sc), k.load(w, k.add(wBase, d))));
+    }
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+
+/** Launches GPU DeltaProduct scan + Mamba2 gated group RMSNorm (with `W_DRAFT_DELTA` checkpoint/draft capture). */
+export function launchGdpScan(
+    g: Gpu, heads: i64, dk: i64, dv: i64, nh: i64, eps: f64, pdl: bool,
+    out: u64, y: u64, state: u64, qkv: u64, ab: u64, oNorm: u64, segs: u64, drafts: u64,
+    segments: i64, rows: i64, layer: i64, layers: i64, depth: i64
+): void {
+    const sk = g.compile(`m5 gdp_scan_d ${heads} ${dk} ${dv} ${nh} ${eps}${pdl ? " pdl" : ""}`, (): Kernel => {
+        return gdpScanKernel(heads, dk, dv, nh, eps, pdl);
+    });
+    g.launch(sk, segments * heads * dv, 32, [out, state, qkv, ab, segs, drafts, u64(layer), u64(layers), u64(depth)])!;
+    const rowWidth = heads * (dk + nh * dk + nh * dv + dv);
+    const gOff = heads * (dk + nh * dk + nh * dv);
+    const gk = g.compile(`m5 gdp_gn ${heads} ${dv} ${rowWidth} ${eps}${pdl ? " pdl" : ""}`, (): Kernel => {
+        return gdpGateNormKernel(heads, dv, rowWidth, gOff, eps, pdl);
+    });
+    g.launch(gk, rows * heads, 32, [y, out, qkv, oNorm])!;
+}
+
+/** Exact CPU single-token DeltaProduct recurrence (`H=3` Householder updates + Mamba2 gated group RMSNorm)
+ * used by host execution and parity unit tests. */
+export function cpuGdpStep(
+    state: mut Vec<f32>, convHist: mut Vec<f32>, rawQkvg: Vec<f32>, rawAb: Vec<f32>,
+    convW: Vec<f32>, aLog: Vec<f32>, dtBias: Vec<f32>, oNorm: Vec<f32>,
+    heads: i64, dk: i64, dv: i64, nh: i64, convTaps: i64, eps: f64
+): Vec<f32> {
+    const convDim = heads * (dk + nh * dk + nh * dv);
+    // 1. Causal 4-tap depthwise conv + SiLU over [Q, K0..2, V0..2].
+    let act: Vec<f64> = new Array(convDim).fill(0.0);
+    for (const c of range(0, convDim)) {
+        const hBase = c * (convTaps - 1);
+        let sum = f64(rawQkvg[c]) * f64(convW[c * convTaps + (convTaps - 1)]);
+        for (const t of range(0, convTaps - 1)) {
+            sum += f64(convHist[hBase + t]) * f64(convW[c * convTaps + t]);
+        }
+        for (const t of range(0, convTaps - 2)) { convHist[hBase + t] = convHist[hBase + t + 1]; }
+        if (convTaps > 1) { convHist[hBase + convTaps - 2] = rawQkvg[c]; }
+        act[c] = siluF64(sum);
+    }
+    // 2. Per-vector L2 norm on Q (heads x dk) and K (heads*nh x dk); V stays unnormed.
+    const l2Norm = (base: i64, n: i64): void => {
+        let ss = 0.0;
+        for (const d of range(0, n)) { ss += act[base + d] * act[base + d]; }
+        const inv = 1.0 / sqrt(ss + 1.0e-6);
+        for (const d of range(0, n)) { act[base + d] *= inv; }
+    };
+    const kOff = heads * dk;
+    const vOff = kOff + heads * nh * dk;
+    for (const h of range(0, heads)) {
+        l2Norm(h * dk, dk);
+        for (const j of range(0, nh)) { l2Norm(kOff + (h * nh + j) * dk, dk); }
+    }
+    // 3. Recurrence + Mamba2 gated group RMSNorm.
+    const invSqrtDk = 1.0 / sqrt(f64(dk));
+    let out: Vec<f32> = new Array(heads * dv).fill(0.0);
+    for (const h of range(0, heads)) {
+        const decay = Math.exp(-Math.exp(f64(aLog[h])) * softplusF64(f64(rawAb[h]) + f64(dtBias[h])));
+        const sHead = h * dv * dk;
+        for (const i of range(0, dv * dk)) { state[sHead + i] = f64(state[sHead + i]) * decay; }
+        for (const j of range(0, nh)) {
+            const beta = sigmoidF64(f64(rawAb[heads + h * nh + j]));
+            const kBase = kOff + (h * nh + j) * dk;
+            const vBase = vOff + (h * nh + j) * dv;
+            for (const vr of range(0, dv)) {
+                const sRow = sHead + vr * dk;
+                let sk = 0.0;
+                for (const d of range(0, dk)) { sk += f64(state[sRow + d]) * act[kBase + d]; }
+                const delta = beta * (act[vBase + vr] - sk);
+                for (const d of range(0, dk)) { state[sRow + d] = f64(state[sRow + d]) + delta * act[kBase + d]; }
+            }
+        }
+        let gated: Vec<f64> = new Array(dv).fill(0.0);
+        let ss = 0.0;
+        const qBase = h * dk;
+        for (const vr of range(0, dv)) {
+            const sRow = sHead + vr * dk;
+            let oq = 0.0;
+            for (const d of range(0, dk)) { oq += f64(state[sRow + d]) * act[qBase + d]; }
+            const gVal = siluF64(f64(rawQkvg[convDim + h * dv + vr]));
+            const prod = oq * invSqrtDk * gVal;
+            gated[vr] = prod;
+            ss += prod * prod;
+        }
+        const sc = 1.0 / sqrt(ss / f64(dv) + eps);
+        for (const vr of range(0, dv)) {
+            out[h * dv + vr] = gated[vr] * sc * f64(oNorm[h * dv + vr]);
+        }
+    }
+    return out;
+}

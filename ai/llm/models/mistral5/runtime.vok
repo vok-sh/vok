@@ -1,0 +1,405 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/models/mistral5/runtime: End-to-end GPU weight table, DeltaProduct conv/L2-norm prep kernel,
+// SDSA sparse NOPE MQA cache & attention kernel, and 44-block wide-residual execution loop for Mistral 5.
+import * as Math from "vok/math";
+import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../../../tensor/kops.vok";
+import * as RowOps from "../../../netops/rows.vok";
+import {linear} from "../../gemm.vok";
+import {Arch, BLOCK_DENSE, BLOCK_GDP, BLOCK_SDSA} from "../../shape.vok";
+import {
+    Engine, F_H, F_IP, F_IQ, F_O, F_PICK, F_SCORE, Layer, Mistral5Block, Mistral5Model, W_C, W_CONV, W_DESC,
+    W_DRAFT_CONV, W_DRAFT_DELTA, W_MAP, W_P, W_POOL, W_Q, W_STATE, W_TABLE, W_X, W_Y, addressAt, descRows,
+    descSegments, draftRows, indexPool, kvGroup
+} from "../../state.vok";
+export {Mistral5Block, Mistral5Model} from "../../state.vok";
+import {launchGdpScan} from "./gdp.vok";
+import {launchLayerNormBias, launchSdsaIndex, launchSdsaPaged} from "./sdsa.vok";
+import {launchRelu2Clamp, wideInitKernel, wideStepKernel} from "./wide.vok";
+
+/** Reads all Mistral 5 converted Part indices from `(linearAt, smallAt)` into `Mistral5Model`. */
+export function loadMistral5Model(
+    a: Arch, linearAt: Map<string, i64>, smallAt: Map<string, i64>
+): Mistral5Model {
+    const lin = (k: string): i64 => linearAt.get(k) ?? -1;
+    const sm = (k: string): i64 => smallAt.get(k) ?? -1;
+    let blocks: Vec<Mistral5Block> = [];
+    let gdpN: i64 = 0; let sdsaN: i64 = 0;
+    for (const b of range(0, a.layers)) {
+        const kind = a.blockKinds[b];
+        const hasMoe = b < a.moeLayers.length && a.moeLayers[b] === 1;
+        const at = `${b}.`;
+        let mixIdx: i64 = -1;
+        if (kind === BLOCK_GDP) { mixIdx = gdpN; gdpN += 1; }
+        else if (kind === BLOCK_SDSA) { mixIdx = sdsaN; sdsaN += 1; }
+        blocks.push({
+            kind, hasMoe, mixIdx,
+            n1: sm(`${at}n1`), acRd: sm(`${at}ac.rd`), acWr: sm(`${at}ac.wr`), acRt: sm(`${at}ac.rt`),
+            inW: lin(`${at}in`), abW: lin(`${at}ab`), outW: lin(`${at}out`),
+            convQ: sm(`${at}conv_q`), convK: sm(`${at}conv_k`), convV: sm(`${at}conv_v`),
+            decay: sm(`${at}decay`), dt: sm(`${at}dt`), gn: sm(`${at}gn`),
+            qkv: lin(`${at}qkv`), o: lin(`${at}o`), idxQ: lin(`${at}idx_q`), idxKw: lin(`${at}idx_kw`),
+            idxQnw: sm(`${at}idx_qnw`), idxQnb: sm(`${at}idx_qnb`), idxKnw: sm(`${at}idx_knw`), idxKnb: sm(`${at}idx_knb`),
+            n2: sm(`${at}n2`), fcRd: sm(`${at}fc.rd`), fcWr: sm(`${at}fc.wr`), fcRt: sm(`${at}fc.rt`),
+            up: !hasMoe ? lin(`${at}up`) : -1, down: !hasMoe ? lin(`${at}down`) : -1,
+            scN: sm(`${at}sc_n`), latN: sm(`${at}lat_n`), scRd: sm(`${at}sc_rd`),
+            router: lin(`${at}router`), rb: sm(`${at}rb`), latDn: lin(`${at}lat_dn`), latUp: lin(`${at}lat_up`),
+            shUp: lin(`${at}sh_up`), shDn: lin(`${at}sh_dn`),
+            exUp: hasMoe ? lin(`${at}up`) : -1, exDown: hasMoe ? lin(`${at}down`) : -1
+        });
+    }
+    const mtpFc = lin("mtp.fc");
+    let mtpBlock: Option<Mistral5Block> = undefined;
+    if (mtpFc >= 0) {
+        const at = "mtp.";
+        mtpBlock = {
+            kind: BLOCK_SDSA, hasMoe: true, mixIdx: sdsaN,
+            n1: sm(`${at}n1`), acRd: -1, acWr: -1, acRt: -1,
+            inW: -1, abW: -1, outW: -1, convQ: -1, convK: -1, convV: -1, decay: -1, dt: -1, gn: -1,
+            qkv: lin(`${at}qkv`), o: lin(`${at}o`), idxQ: lin(`${at}idx_q`), idxKw: lin(`${at}idx_kw`),
+            idxQnw: sm(`${at}idx_qnw`), idxQnb: sm(`${at}idx_qnb`), idxKnw: sm(`${at}idx_knw`), idxKnb: sm(`${at}idx_knb`),
+            n2: sm(`${at}n2`), fcRd: -1, fcWr: -1, fcRt: -1,
+            up: -1, down: -1,
+            scN: sm(`${at}sc_n`), latN: sm(`${at}lat_n`), scRd: -1,
+            router: lin(`${at}router`), rb: sm(`${at}rb`), latDn: lin(`${at}lat_dn`), latUp: lin(`${at}lat_up`),
+            shUp: lin(`${at}sh_up`), shDn: lin(`${at}sh_dn`),
+            exUp: lin(`${at}up`), exDown: lin(`${at}down`)
+        };
+    }
+    return {
+        blocks, readout: sm("readout"), gdpLayers: gdpN, sdsaLayers: sdsaN,
+        mtpFc, mtpNe: sm("mtp.ne"), mtpNh: sm("mtp.nh"), mtpNorm: sm("mtp.norm"), mtpBlock
+    };
+}
+
+/** GPU DeltaProduct causal 4-tap depthwise conv + SiLU over `[Q, K0..2, V0..2]`, parallelized across all channel
+ * tiles (`ceil(convDim / 256)` workgroups per segment so all SMs saturate instead of 1 workgroup per segment). */
+export function gdpConvKernel(heads: i64, dk: i64, dv: i64, nh: i64, taps: i64): Kernel {
+    const qDim = heads * dk;
+    const kDim = heads * nh * dk;
+    const vDim = heads * nh * dv;
+    const convDim = qDim + kDim + vDim;
+    const rowWidth = convDim + heads * dv;
+    const cTiles = (convDim + 255) / 256;
+    let k = K.kernel("m5_gdp_conv", 256);
+    const out = k.buffer("out", K.E_F32);
+    const raw = k.buffer("raw", K.E_F32);
+    const hist = k.buffer("hist", K.E_F32);
+    const cq = k.buffer("cq", K.E_F32);
+    const ck = k.buffer("ck", K.E_F32);
+    const cv = k.buffer("cv", K.E_F32);
+    const segs = k.buffer("segs", K.E_F32);
+    const drafts = k.buffer("drafts", K.E_F32);
+    const layer = k.scalar("layer");
+    const layers = k.scalar("layers");
+    const depth = k.scalar("depth");
+
+    const gid = k.gid(); const t = k.tid();
+    const seg = k.udiv(gid, k.long(cTiles));
+    const tile = k.urem(gid, k.long(cTiles));
+    const c = k.add(k.mul(tile, k.long(256)), t);
+    k.when(k.lt(c, k.long(convDim)));
+    const segAt = k.mul(seg, k.long(4));
+    const slot = k.to(K.I64, k.load(segs, segAt));
+    const first = k.to(K.I64, k.load(segs, k.add(segAt, k.long(1))));
+    const count = k.to(K.I64, k.load(segs, k.add(segAt, k.long(2))));
+    const draft = k.to(K.I64, k.load(segs, k.add(segAt, k.long(3))));
+    const stop = k.sub(k.sub(count, k.long(1)), draft);
+    let base = k.variable(k.mul(layer, depth));
+    const sj = k.repeat(k.long(0), seg, k.long(1));
+    k.set(base, k.add(k.get(base), k.to(K.I64, k.load(segs, k.add(k.mul(sj, k.long(4)), k.long(3))))));
+    k.next();
+    const dBase = k.get(base);
+    const hLayerBase = k.mul(k.mul(k.add(k.mul(slot, layers), layer), k.long(taps - 1)), k.long(convDim));
+    const hAt = k.add(hLayerBase, c);
+    const isQ = k.lt(c, k.long(qDim));
+    const isK = k.both(k.ge(c, k.long(qDim)), k.lt(c, k.long(qDim + kDim)));
+    const cLoc = k.select(isQ, c, k.select(isK, k.sub(c, k.long(qDim)), k.sub(c, k.long(qDim + kDim))));
+    let hv: Vec<i64> = []; let wv: Vec<i64> = [];
+    for (const tp of range(0, taps - 1)) { hv.push(k.variable(k.load(hist, k.add(hAt, k.long(tp * convDim))))); }
+    for (const tp of range(0, taps)) {
+        wv.push(k.select(
+            isQ, k.load(cq, k.add(k.mul(cLoc, k.long(taps)), k.long(tp))),
+            k.select(
+                isK, k.load(ck, k.add(k.mul(cLoc, k.long(taps)), k.long(tp))),
+                k.load(cv, k.add(k.mul(cLoc, k.long(taps)), k.long(tp)))
+            )
+        ));
+    }
+    const cStep = k.repeat(k.long(0), count, k.long(1));
+    const cRow = k.add(first, cStep);
+    const curX = k.load(raw, k.add(k.mul(cRow, k.long(rowWidth)), c));
+    let acc = k.mul(curX, wv[taps - 1]);
+    for (const tp of range(0, taps - 1)) { acc = k.fma(k.get(hv[tp]), wv[tp], acc); }
+    for (const tp of range(0, taps - 2)) { k.set(hv[tp], k.get(hv[tp + 1])); }
+    if (taps > 1) { k.set(hv[taps - 2], curX); }
+    k.store(out, k.add(k.mul(cRow, k.long(rowWidth)), c), k.silu(acc));
+    k.when(k.eq(cStep, stop));
+    for (const tp of range(0, taps - 1)) { k.store(hist, k.add(hAt, k.long(tp * convDim)), k.get(hv[tp])); }
+    k.end();
+    k.when(k.gt(cStep, stop));
+    const dAt = k.add(k.mul(k.add(dBase, k.sub(k.sub(cStep, stop), k.long(1))), k.long(convDim)), c);
+    k.store(drafts, dAt, curX);
+    k.end();
+    k.next();
+    k.end();
+    return k;
+}
+
+/** GPU DeltaProduct per-row prep kernel (1 workgroup per row): L2-norms `Q` and `K0..2` vectors in place, copies gate
+ * channels, and computes `decay_h = exp(-exp(A_log) * softplus(a + dt_bias))` + `beta_{h,j} = sigmoid(beta_raw)`. */
+export function gdpNormAbKernel(heads: i64, dk: i64, dv: i64, nh: i64): Kernel {
+    const qDim = heads * dk;
+    const kDim = heads * nh * dk;
+    const vDim = heads * nh * dv;
+    const convDim = qDim + kDim + vDim;
+    const rowWidth = convDim + heads * dv;
+    let k = K.kernel("m5_gdp_norm_ab", 256);
+    const out = k.buffer("out", K.E_F32);
+    const abOut = k.buffer("abOut", K.E_F32);
+    const abIn = k.buffer("abIn", K.E_F32);
+    const aLog = k.buffer("aLog", K.E_F32);
+    const dtBias = k.buffer("dtBias", K.E_F32);
+    const row = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const vecs = heads * (1 + nh);
+    const rBase = k.mul(row, k.long(rowWidth));
+    k.when(k.lt(t, k.long(heads)));
+    const aRaw = k.add(k.load(abIn, k.add(k.mul(row, k.long(heads * (1 + nh))), t)), k.load(dtBias, t));
+    const sp = k.select(k.gt(aRaw, k.float(20.0)), aRaw, k.log(k.add(k.float(1.0), k.exp(aRaw))));
+    const decay = k.exp(k.neg(k.mul(k.exp(k.load(aLog, t)), sp)));
+    const abBase = k.add(k.mul(row, k.long(heads * (1 + nh))), k.mul(t, k.long(1 + nh)));
+    k.store(abOut, abBase, decay);
+    for (const j of range(0, nh)) {
+        const bRaw = k.load(abIn, k.add(k.mul(row, k.long(heads * (1 + nh))), k.add(k.long(heads), k.add(k.mul(t, k.long(nh)), k.long(j)))));
+        k.store(abOut, k.add(abBase, k.long(1 + j)), k.sigmoid(bRaw));
+    }
+    k.end();
+    const vIdx = k.repeat(warp, k.long(vecs), k.long(8));
+    const vAt = k.add(rBase, k.add(k.mul(vIdx, k.long(dk)), k.mul(lane, k.long(4))));
+    const vv = k.load4(out, vAt, k.truth(true));
+    let ss = k.float(0.0);
+    for (const j of range(0, 4)) { ss = k.fma(k.lane(vv, j), k.lane(vv, j), ss); }
+    const inv = k.div(k.float(1.0), k.sqrt(k.add(k.warpSum(ss), k.float(1.0e-6))));
+    k.store2(out, vAt, k.mul(k.lane(vv, 0), inv), k.mul(k.lane(vv, 1), inv));
+    k.store2(out, k.add(vAt, k.long(2)), k.mul(k.lane(vv, 2), inv), k.mul(k.lane(vv, 3), inv));
+    k.next();
+    return k;
+}
+
+/** Synthesizes a `Layer` descriptor for Mistral 5 block `b`'s Shortcut Latent MXFP4 MoE so `flash.vok`'s existing
+ * MXFP4 `launchExperts` (native Blackwell FP4 Tensor Cores + VRAM/RAM tiering + hit promotion + CPU overlap) runs it. */
+export function mistral5MoeLayer(b: Mistral5Block, index: i64): Layer {
+    return {
+        kind: 0, at: index, wide: false, source: index, layerInput: [], window: 0, rope: -1,
+        n1: b.scN, n2: b.n2, n3: -1, n4: -1, scalar: -1,
+        qkv: -1, o: -1, qn: -1, kn: -1, bias: -1,
+        qa: -1, qan: -1, qb: -1, kva: -1, kvan: -1, kvb: -1,
+        input: -1, out: -1, conv: -1, decay: -1, dt: -1, gn: -1,
+        up: b.exUp, down: b.exDown, shUp: -1, shDown: -1,
+        ah: [], mh: [], router: b.router, ple: [], ix: [],
+        sink: -1, rb: b.rb, rgA: -1, rgF: -1, guBias: -1, downBias: -1, oa: -1,
+        moePre: b.latDn, moePreN: -1, moePostN: b.latN, moePost: b.latUp,
+        hcAttn: [], hcFfn: []
+    };
+}
+
+/** Runs one Mistral 5 SDSA attention block (indexer key store + optional >topK selection + paged NOPE MQA + o-proj). */
+function runSdsaBlock(
+    e: Engine, g: Gpu, b: Mistral5Block, n: i64, longest: i64, yAddr: u64, pAddr: u64, tmpAddr: u64, outAddr: u64,
+    addOut: bool, pdl: bool
+): void {
+    const m = e.model; const a = m.arch; const f = e.flash;
+    const group = kvGroup(e, b.mixIdx);
+    const poolIdx = e.kv.places[b.mixIdx].index;
+    const rowsAt = addressAt(e.device.work[W_DESC], descRows(e.rows));
+    const pool = e.device.work[W_POOL].address();
+    const table = e.device.work[W_TABLE].address();
+    let pickedAt: u64 = 0u;
+    if (a.ixHeads > 0 && b.idxKw >= 0) {
+        const ixAt = indexPool(e, b.mixIdx);
+        const ixGrp = kvGroup(e, ixAt);
+        const ixPoolIdx = e.kv.places[ixAt].index;
+        linear(e, g, m.device[b.idxKw], yAddr, f.bufs[F_IP].address(), n, false);
+        if (longest > a.ixBudget && b.idxQ >= 0) {
+            launchLayerNormBias(
+                g, n, a.dim, 1.0e-6, tmpAddr, yAddr,
+                m.deviceSmall[b.idxQnw].address(), m.deviceSmall[b.idxQnb].address(), pdl
+            );
+            linear(e, g, m.device[b.idxQ], tmpAddr, f.bufs[F_IQ].address(), n, false);
+        }
+        if (launchSdsaIndex(
+            g, ixGrp.arch, e.device.maxPages, ixGrp.layers, ixGrp.format, a.ixHeads, m.device[b.idxKw].n,
+            1.0e-6, a.ixBudget, n, longest, pool, rowsAt, table, ixPoolIdx,
+            f.bufs[F_IP].address(), m.deviceSmall[b.idxKnw].address(), m.deviceSmall[b.idxKnb].address(),
+            f.bufs[F_IQ].address(), f.bufs[F_SCORE].address(), f.bufs[F_PICK].address()
+        )) {
+            pickedAt = f.bufs[F_PICK].address();
+        }
+    }
+    linear(e, g, m.device[b.qkv], yAddr, pAddr, n, false);
+    launchSdsaPaged(
+        g, group.arch, e.device.maxPages, group.layers, group.format,
+        yAddr, pAddr, pool, rowsAt, table, poolIdx, n, pickedAt, a.ixBudget
+    );
+    linear(e, g, m.device[b.o], yAddr, outAddr, n, addOut);
+}
+
+/** Runs the Mistral 5 3-stream wide-residual forward pass on GPU (44 collapsed blocks -> final wide readout). */
+export function launchMistral5Main(
+    e: mut Engine, g: Gpu, n: i64, segments: i64, longest: i64,
+    runExperts: (eng: mut Engine, gpu: Gpu, layer: Layer, index: i64, preRouted: bool) => void throws string,
+    preRouteCold: (eng: mut Engine, gpu: Gpu, layer: Layer, index: i64, qAddr: u64) => bool
+): void throws string {
+    const m = e.model; const a = m.arch; const m5 = m.mistral5!;
+    const pdl = e.plan.tma;
+    const X = e.device.work[W_X].address();
+    const Y = e.device.work[W_Y].address();
+    const P = e.device.work[W_P].address();
+    const Q = e.device.work[W_Q].address();
+    const C = e.device.work[W_C].address();
+    const H = e.flash.bufs[F_H].address();
+    const O = e.flash.bufs[F_O].address();
+    const segsAt = addressAt(e.device.work[W_DESC], descSegments(e.rows));
+
+    const initK = g.compile(`m5 wide_init ${a.dim} ${a.hc}${pdl ? " pdl" : ""}`, (): Kernel => {
+        return wideInitKernel(a.dim, a.hc, pdl);
+    });
+    g.launch(initK, n, 256, [H, X])!;
+
+    const stepWide = (
+        y1: u64, rd1: i64, nw1: i64, hasW: bool, u1: u64, wr: i64, rt: i64,
+        hasW2: bool = false, u2: u64 = 0u, twoR: bool = false, y2: u64 = 0u, rd2: i64 = -1, nw2: i64 = -1,
+        doNorm: bool = true
+    ): void => {
+        const sk = g.compile(
+            `m5 wide_step ${a.dim} ${a.hc} ${a.eps} ${a.hcMaxForget} ${hasW} ${hasW2} ${twoR} ${doNorm}${pdl ? " pdl" : ""}`,
+            (): Kernel => wideStepKernel(a.dim, a.hc, a.eps, a.hcMaxForget, hasW, hasW2, twoR, pdl, doNorm)
+        );
+        let args: Vec<u64> = [H, y1];
+        if (twoR) { args.push(y2); }
+        args.push(m.deviceSmall[rd1].address());
+        if (doNorm) { args.push(m.deviceSmall[nw1].address()); }
+        if (twoR) {
+            args.push(m.deviceSmall[rd2].address());
+            if (doNorm) { args.push(m.deviceSmall[nw2].address()); }
+        }
+        if (hasW) { args.push(u1); }
+        if (hasW2) { args.push(u2); }
+        if (hasW) { args.push(m.deviceSmall[wr].address()); args.push(m.deviceSmall[rt].address()); }
+        g.launch(sk, n, 256, args)!;
+    };
+
+    let pendW = false; let pendW2 = false;
+    let pendU1: u64 = 0u; let pendU2: u64 = 0u;
+    let pendWr: i64 = -1; let pendRt: i64 = -1;
+
+    for (const bi of range(0, m5.blocks.length)) {
+        const b = m5.blocks[bi];
+        if (b.kind === BLOCK_DENSE) {
+            stepWide(Y, b.fcRd, b.n2, pendW, pendU1, pendWr, pendRt, pendW2, pendU2);
+            linear(e, g, m.device[b.up], Y, P, n, false);
+            launchRelu2Clamp(g, P, P, n * a.denseFfn, a.actClamp, pdl);
+            linear(e, g, m.device[b.down], P, X, n, false);
+            pendW = true; pendW2 = false; pendU1 = X; pendWr = b.fcWr; pendRt = b.fcRt;
+            continue;
+        }
+        // Mixer (GDP or SDSA), optionally paired with pre-mixer Shortcut MoE.
+        let preRouted = false;
+        if (b.hasMoe) {
+            stepWide(Y, b.acRd, b.n1, pendW, pendU1, pendWr, pendRt, pendW2, pendU2, true, Q, b.scRd, b.scN);
+            preRouted = preRouteCold(e, g, mistral5MoeLayer(b, bi), bi, Q);
+        } else {
+            stepWide(Y, b.acRd, b.n1, pendW, pendU1, pendWr, pendRt, pendW2, pendU2);
+        }
+        if (b.kind === BLOCK_GDP) {
+            linear(e, g, m.device[b.inW], Y, P, n, false);
+            linear(e, g, m.device[b.abW], Y, C, n, false);
+            const convDim = a.kHeads * a.kDim * (1 + a.gdpHouseholder) + a.kHeads * a.gdpHouseholder * a.vDim;
+            const cTiles = (convDim + 255) / 256;
+            const ck = g.compile(`m5 gdp_conv_t ${a.kHeads} ${a.kDim} ${a.vDim} ${a.gdpHouseholder} ${a.conv}`, (): Kernel => {
+                return gdpConvKernel(a.kHeads, a.kDim, a.vDim, a.gdpHouseholder, a.conv);
+            });
+            g.launch(ck, segments * cTiles, 256, [
+                P, P, e.device.work[W_CONV].address(),
+                m.deviceSmall[b.convQ].address(), m.deviceSmall[b.convK].address(), m.deviceSmall[b.convV].address(),
+                segsAt, e.device.work[W_DRAFT_CONV].address(),
+                u64(b.mixIdx), u64(m5.gdpLayers), u64(draftRows(e))
+            ])!;
+            const nk = g.compile(`m5 gdp_norm_ab ${a.kHeads} ${a.kDim} ${a.vDim} ${a.gdpHouseholder}`, (): Kernel => {
+                return gdpNormAbKernel(a.kHeads, a.kDim, a.vDim, a.gdpHouseholder);
+            });
+            g.launch(nk, n, 256, [
+                P, C, C, m.deviceSmall[b.decay].address(), m.deviceSmall[b.dt].address()
+            ])!;
+            launchGdpScan(
+                g, a.kHeads, a.kDim, a.vDim, a.gdpHouseholder, a.eps, pdl,
+                Y, Y, e.device.work[W_STATE].address(), P, C, m.deviceSmall[b.gn].address(),
+                segsAt, e.device.work[W_DRAFT_DELTA].address(), segments, n, b.mixIdx, m5.gdpLayers, draftRows(e)
+            );
+            linear(e, g, m.device[b.outW], Y, X, n, false);
+        } else {
+            runSdsaBlock(e, g, b, n, longest, Y, P, X, X, false, pdl);
+        }
+        if (b.hasMoe) {
+            // Commit mixer output X and read post-mixer FFN input for shared expert while running shortcut MoE on Q.
+            stepWide(Y, b.fcRd, b.n2, true, X, b.acWr, b.acRt);
+            // Shared expert (ungated clamped squared-ReLU) -> X.
+            linear(e, g, m.device[b.shUp], Y, P, n, false);
+            launchRelu2Clamp(g, P, P, n * a.ffn, a.actClamp, pdl);
+            linear(e, g, m.device[b.shDn], P, X, n, false);
+            // Routed Shortcut MXFP4 MoE on pre-mixer normed state Q (or pre-projected latent F_O) -> F_O.
+            if (preRouted) {
+                g.copyRows(K.E_F32, e.device.work[W_Y], e.flash.bufs[F_O], n, a.moeHidden, a.moeHidden, 0, a.moeHidden, 0);
+                runExperts(e, g, mistral5MoeLayer(b, bi), bi, true);
+            } else {
+                g.copyRows(K.E_F32, e.device.work[W_Y], e.device.work[W_Q], n, a.dim, a.dim, 0, a.dim, 0);
+                runExperts(e, g, mistral5MoeLayer(b, bi), bi, false);
+            }
+            pendW = true; pendW2 = true; pendU1 = X; pendU2 = O; pendWr = b.fcWr; pendRt = b.fcRt;
+        } else {
+            pendW = true; pendW2 = false; pendU1 = X; pendWr = b.acWr; pendRt = b.acRt;
+        }
+    }
+    // Final wide-residual readout into W_X (unnormed; gpu.vok gathers wanted rows and applies `m.norm` once).
+    stepWide(X, m5.readout, -1, pendW, pendU1, pendWr, pendRt, pendW2, pendU2, false, 0u, -1, -1, false);
+}
+
+/** Runs Mistral 5's native MTP block (`mtp_layers.0`: SDSA attention + post-mixer shared expert + pre-mixer Shortcut
+ * MXFP4 MoE) in place on `W_X` (after `eh_proj` in `launchDraft`), leaving unnormed `res + shared + routed` in `W_X`. */
+export function launchMistral5MtpLayer(
+    e: mut Engine, g: Gpu, n: i64, longest: i64,
+    runExperts: (eng: mut Engine, gpu: Gpu, layer: Layer, index: i64) => void throws string
+): void throws string {
+    const m = e.model; const a = m.arch; const m5 = m.mistral5!; const b = m5.mtpBlock!;
+    const pdl = e.plan.tma;
+    const X = e.device.work[W_X].address();
+    const Y = e.device.work[W_Y].address();
+    const P = e.device.work[W_P].address();
+    const Q = e.device.work[W_Q].address();
+    const C = e.device.work[W_C].address();
+    const O = e.flash.bufs[F_O].address();
+    const map = e.device.work[W_MAP].address();
+    const d = m.signs[0].address();
+    const mtpIdx = m5.blocks.length;
+    // 1. Pre-mixer normed input for Shortcut MoE -> Q, and for SDSA attention -> Y.
+    RowOps.normRotateInto(g, n, a.dim, a.eps, false, a.dim, 0, Q, X, m.deviceSmall[b.scN].address(), d, map, true);
+    RowOps.normRotateInto(g, n, a.dim, a.eps, false, a.dim, 0, Y, X, m.deviceSmall[b.n1].address(), d, map, true);
+    // 2. SDSA attention + residual add -> W_X = x + attn(norm(x)).
+    runSdsaBlock(e, g, b, n, longest, Y, P, C, X, true, pdl);
+    // 3. Post-mixer shared expert on W_X -> add to W_X.
+    if (b.shUp >= 0 && b.shDn >= 0) {
+        RowOps.normRotateInto(g, n, a.dim, a.eps, false, a.dim, 0, Y, X, m.deviceSmall[b.n2].address(), d, map, true);
+        linear(e, g, m.device[b.shUp], Y, P, n, false);
+        launchRelu2Clamp(g, P, P, n * a.ffn, a.actClamp, pdl);
+        linear(e, g, m.device[b.shDn], P, X, n, true);
+    }
+    // 4. Pre-mixer routed Shortcut MXFP4 MoE on Q -> F_O, then add to W_X.
+    g.copyRows(K.E_F32, e.device.work[W_Y], e.device.work[W_Q], n, a.dim, a.dim, 0, a.dim, 0);
+    runExperts(e, g, mistral5MoeLayer(b, mtpIdx), mtpIdx);
+    RowOps.splitSumInto(g, X, O, n * a.dim, 1, true);
+}

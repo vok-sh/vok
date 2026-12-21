@@ -1,0 +1,548 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/models/mistral5/sdsa: Sparse NOPE MQA Attention (`16Q / 1KV`, `hd=256`, `topk=2048`) with FP8-quantized
+// indexer (`4` heads, `dim=128`, `sum_h w_h * relu(q_h . k_t)`) reusing `@vok/ai/llm/models/qwen4/indexer` radix top-K.
+import * as Math from "vok/math";
+import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../../../tensor/kops.vok";
+import {kvHead, kvLoad, kvStore, loadI64} from "../../kv.vok";
+import {KvFormat, PAGE, kvLayout, kvName} from "../../kvformat.vok";
+import {Arch, shapeKey} from "../../shape.vok";
+
+/** Exact LayerNorm over `width` elements: `(x - mean) / sqrt(var + eps) * w + b` (used by DSA `q_input_norm` & `k_norm`). */
+export function layerNormBiasKernel(width: i64, eps: f64, pdl: bool = false): Kernel {
+    assert(width % 4 === 0 && width <= 4096);
+    let k = K.kernel("m5_ln_bias", 256);
+    const y = k.buffer("y", K.E_F32);
+    const x = k.buffer("x", K.E_F32);
+    const w = k.buffer("w", K.E_F32);
+    const b = k.buffer("b", K.E_F32);
+    const part = k.workgroup(K.E_F32, 16);
+    if (pdl) { k.awaitGrid(); }
+    const row = k.gid(); const t = k.tid();
+    const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const base = k.mul(row, k.long(width));
+    const turns = (width + 1023) / 1024;
+    let held: Vec<Vec<i64>> = []; let ats: Vec<i64> = []; let ins: Vec<i64> = [];
+    let s1 = k.float(0.0);
+    for (const turn of range(0, turns)) {
+        const at = k.add(k.long(turn * 1024), k.mul(t, k.long(4)));
+        const inside = k.lt(at, k.long(width));
+        const xv = k.load4(x, k.add(base, at), inside);
+        let q: Vec<i64> = [];
+        for (const j of range(0, 4)) {
+            const v = k.select(inside, k.lane(xv, j), k.float(0.0));
+            s1 = k.add(s1, v); q.push(v);
+        }
+        held.push(q); ats.push(at); ins.push(inside);
+    }
+    const ws1 = k.warpSum(s1);
+    k.when(k.eq(lane, k.long(0))); k.sstore(part, warp, ws1); k.end();
+    k.barrier();
+    let mean = k.sload(part, k.long(0));
+    for (const j of range(1, 8)) { mean = k.add(mean, k.sload(part, k.long(j))); }
+    mean = k.mul(mean, k.float(1.0 / f64(width)));
+    let s2 = k.float(0.0);
+    for (const turn of range(0, turns)) {
+        const inside = ins[turn]; const q = held[turn];
+        for (const j of range(0, 4)) {
+            const d = k.select(inside, k.sub(q[j], mean), k.float(0.0));
+            s2 = k.fma(d, d, s2);
+        }
+    }
+    const ws2 = k.warpSum(s2);
+    k.when(k.eq(lane, k.long(0))); k.sstore(part, warp, ws2); k.end();
+    k.barrier();
+    let vr = k.sload(part, k.long(0));
+    for (const j of range(1, 8)) { vr = k.add(vr, k.sload(part, k.long(j))); }
+    const inv = k.rmsScale(vr, width, eps);
+    for (const turn of range(0, turns)) {
+        const at = ats[turn]; const inside = ins[turn]; const q = held[turn];
+        const wv = k.load4(w, at, inside);
+        const bv = k.load4(b, at, inside);
+        k.when(inside);
+        const o0 = k.fma(k.mul(k.sub(q[0], mean), inv), k.lane(wv, 0), k.lane(bv, 0));
+        const o1 = k.fma(k.mul(k.sub(q[1], mean), inv), k.lane(wv, 1), k.lane(bv, 1));
+        const o2 = k.fma(k.mul(k.sub(q[2], mean), inv), k.lane(wv, 2), k.lane(bv, 2));
+        const o3 = k.fma(k.mul(k.sub(q[3], mean), inv), k.lane(wv, 3), k.lane(bv, 3));
+        k.store2(y, k.add(base, at), o0, o1);
+        k.store2(y, k.add(k.add(base, at), k.long(2)), o2, o3);
+        k.end();
+    }
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+
+/** Portable GPU indexer score kernel for Mistral 5 DSA (`ixHeads = 4`, `ixDim = 128`):
+ * `score[t] = sum_{h=0..3} w_eff[h] * relu(q_idx[h] . k_idx[t])` for `0 <= t <= pos`. */
+export function sdsaScoreKernel(ixHeads: i64, ixDim: i64): Kernel {
+    assert(ixDim === 128);
+    let k = K.kernel("m5_sdsa_score", 256);
+    const scores = k.buffer("scores", K.E_F32);
+    const qIdx = k.buffer("qIdx", K.E_F32);     // [rows, ixHeads * ixDim]
+    const wIdx = k.buffer("wIdx", K.E_F32);     // [rows, ixHeads]
+    const kCache = k.buffer("kCache", K.E_F32); // [maxCtx, ixDim]
+    const pos = k.scalar("pos");
+    const cap = k.scalar("cap");
+    const row = k.gid(); const t = k.tid();
+    const scale = k.float(1.0 / (sqrt(f64(ixDim)) * sqrt(f64(ixHeads))));
+    const qBase = k.mul(row, k.long(ixHeads * ixDim));
+    const wBase = k.mul(row, k.long(ixHeads));
+    const sBase = k.mul(row, cap);
+    let ws: Vec<i64> = [];
+    for (const h of range(0, ixHeads)) { ws.push(k.mul(k.load(wIdx, k.add(wBase, k.long(h))), scale)); }
+    const posMax = k.add(pos, k.long(1));
+    const ki = k.repeat(t, posMax, k.long(256));
+    const kBase = k.mul(ki, k.long(ixDim));
+    let total = k.float(0.0);
+    for (const h of range(0, ixHeads)) {
+        const qh = k.add(qBase, k.long(h * ixDim));
+        let dot = k.float(0.0);
+        for (const d of range(0, ixDim / 4)) {
+            const qv = k.load4(qIdx, k.add(qh, k.long(4 * d)), k.truth(true));
+            const kv = k.load4(kCache, k.add(kBase, k.long(4 * d)), k.truth(true));
+            for (const j of range(0, 4)) { dot = k.fma(k.lane(qv, j), k.lane(kv, j), dot); }
+        }
+        total = k.fma(ws[h], k.max(dot, k.float(0.0)), total);
+    }
+    k.store(scores, k.add(sBase, ki), total);
+    k.next();
+    return k;
+}
+
+/** Exact CPU LayerNorm with affine bias (`eps = 1e-6`). */
+export function cpuLayerNormBias(x: Vec<f32>, at: i64, w: Vec<f32>, b: Vec<f32>, width: i64, eps: f64): Vec<f32> {
+    let mean = 0.0;
+    for (const i of range(0, width)) { mean += f64(x[at + i]); }
+    mean /= f64(width);
+    let vr = 0.0;
+    for (const i of range(0, width)) { const d = f64(x[at + i]) - mean; vr += d * d; }
+    const inv = 1.0 / sqrt(vr / f64(width) + eps);
+    let out: Vec<f32> = new Array(width).fill(0.0);
+    for (const i of range(0, width)) { out[i] = (f64(x[at + i]) - mean) * inv * f64(w[i]) + f64(b[i]); }
+    return out;
+}
+
+/** Exact CPU SDSA sparse NOPE MQA attention (`16Q / 1KV`, `hd=256`, `topk=2048`): selects top-`topK` keys via
+ * `sum_h w_h * relu(q_idx[h] . k_idx[t]) / (sqrt(ixDim) * sqrt(ixHeads))` when `len > topK`, then computes
+ * `softmax((Q @ K[sel]^T) / sqrt(hd)) @ V[sel]`. */
+export function cpuSdsaAttend(
+    q: Vec<f32>, kCache: Vec<f32>, vCache: Vec<f32>,
+    qIdx: Vec<f32>, wIdx: Vec<f32>, kIdxCache: Vec<f32>,
+    len: i64, heads: i64, hd: i64, ixHeads: i64, ixDim: i64, topK: i64
+): Vec<f32> {
+    let sel: Vec<i64> = [];
+    if (len <= topK) {
+        for (const t of range(0, len)) { sel.push(t); }
+    } else {
+        const ixScale = 1.0 / (sqrt(f64(ixDim)) * sqrt(f64(ixHeads)));
+        let scored: Vec<{ idx: i64; sc: f64; }> = [];
+        for (const t of range(0, len)) {
+            let sc = 0.0;
+            const kBase = t * ixDim;
+            for (const h of range(0, ixHeads)) {
+                let dot = 0.0;
+                const qBase = h * ixDim;
+                for (const d of range(0, ixDim)) { dot += f64(qIdx[qBase + d]) * f64(kIdxCache[kBase + d]); }
+                if (dot > 0.0) { sc += f64(wIdx[h]) * ixScale * dot; }
+            }
+            scored.push({ idx: t, sc: sc });
+        }
+        scored.sort((a, b) => a.sc > b.sc || (a.sc === b.sc && a.idx < b.idx));
+        for (const i of range(0, topK)) { sel.push(scored[i].idx); }
+    }
+    const scale = 1.0 / sqrt(f64(hd));
+    let out: Vec<f32> = new Array(heads * hd).fill(0.0);
+    for (const h of range(0, heads)) {
+        const qBase = h * hd;
+        let logits: Vec<f64> = new Array(sel.length).fill(0.0);
+        let best = -1.0e30;
+        for (const i of range(0, sel.length)) {
+            const kBase = sel[i] * hd;
+            let dot = 0.0;
+            for (const d of range(0, hd)) { dot += f64(q[qBase + d]) * f64(kCache[kBase + d]); }
+            const v = dot * scale;
+            logits[i] = v;
+            if (v > best) { best = v; }
+        }
+        let sumW = 0.0;
+        for (const i of range(0, sel.length)) {
+            const w = Math.exp(logits[i] - best);
+            logits[i] = w;
+            sumW += w;
+        }
+        const inv = 1.0 / sumW;
+        for (const i of range(0, sel.length)) {
+            const w = logits[i] * inv;
+            const vBase = sel[i] * hd;
+            for (const d of range(0, hd)) { out[qBase + d] = f64(out[qBase + d]) + w * f64(vCache[vBase + d]); }
+        }
+    }
+    return out;
+}
+
+/** Launches GPU LayerNorm with bias (`q_input_norm` / `k_norm`). */
+export function launchLayerNormBias(
+    g: Gpu, rows: i64, width: i64, eps: f64, y: u64, x: u64, w: u64, b: u64, pdl: bool = false
+): void {
+    const kn = g.compile(`m5 ln_bias ${width} ${eps}${pdl ? " pdl" : ""}`, (): Kernel => {
+        return layerNormBiasKernel(width, eps, pdl);
+    });
+    g.launch(kn, rows, 256, [y, x, w, b])!;
+}
+
+/** Paged NOPE KV store for Mistral 5 SDSA (`16Q / 1KV`, `hd = 256`): writes K and V from `qkv` output `p` into Vok's
+ * shared paged `W_POOL` via `W_TABLE`, reusing `kvStore` so prefix cache & KV formats work automatically. */
+export function sdsaStoreKvKernel(a: Arch, maxPages: i64, layers: i64, f: KvFormat): Kernel {
+    const hd = a.headDim; const dpl = hd / 32; const qkvW = a.heads * hd + 2 * a.kv * hd;
+    const kl = kvLayout(a, layers, f);
+    let k = K.kernel("m5_sdsa_kvstore", 32);
+    const keys = k.buffer("keys", kl.keys.word);
+    const vals = k.buffer("vals", kl.values.word);
+    const steps = k.buffer("steps", K.E_F32);
+    const p = k.buffer("p", K.E_F32);
+    const desc = k.buffer("desc", K.E_F32);
+    const table = k.buffer("table", K.E_F32);
+    const layer = k.scalar("layer");
+    const row = k.gid(); const lane = k.tid();
+    const slot = loadI64(k, desc, k.mul(row, k.long(2)));
+    const pos = loadI64(k, desc, k.add(k.mul(row, k.long(2)), k.long(1)));
+    const page = loadI64(k, table, k.add(k.mul(slot, k.long(maxPages)), k.udiv(pos, k.long(PAGE))));
+    const head = kvHead(k, a, layer, k.long(0), k.urem(pos, k.long(PAGE)));
+    const kBase = k.add(k.mul(row, k.long(qkvW)), k.long(a.heads * hd));
+    const vBase = k.add(kBase, k.long(hd));
+    let kv: Vec<i64> = []; let vv: Vec<i64> = [];
+    for (const j of range(0, dpl)) {
+        const d = k.add(k.mul(lane, k.long(dpl)), k.long(j));
+        kv.push(k.load(p, k.add(kBase, d)));
+        vv.push(k.load(p, k.add(vBase, d)));
+    }
+    kvStore(k, a, kl.keys, keys, steps, page, head, lane, kv);
+    kvStore(k, a, kl.values, vals, steps, page, head, lane, vv);
+    return k;
+}
+
+/** Paged SDSA indexer key LayerNorm + store (`ixDim = 128`): normalizes `kw[row, 0..127]` with `(knw, knb)` and
+ * writes `k_idx` into Vok's paged `W_POOL` at the indexer pool layer (`kvStore`). */
+export function sdsaStoreIdxKeyKernel(ixArch: Arch, maxPages: i64, layers: i64, f: KvFormat, kwStride: i64, eps: f64): Kernel {
+    const d = ixArch.headDim; const dpl = d / 32;
+    const kl = kvLayout(ixArch, layers, f);
+    let k = K.kernel("m5_sdsa_ik_store", 32);
+    const keys = k.buffer("keys", kl.keys.word);
+    const steps = k.buffer("steps", K.E_F32);
+    const kw = k.buffer("kw", K.E_F32);
+    const w = k.buffer("w", K.E_F32);
+    const b = k.buffer("b", K.E_F32);
+    const desc = k.buffer("desc", K.E_F32);
+    const table = k.buffer("table", K.E_F32);
+    const layer = k.scalar("layer");
+    const row = k.gid(); const lane = k.tid();
+    const slot = loadI64(k, desc, k.mul(row, k.long(2)));
+    const pos = loadI64(k, desc, k.add(k.mul(row, k.long(2)), k.long(1)));
+    const page = loadI64(k, table, k.add(k.mul(slot, k.long(maxPages)), k.udiv(pos, k.long(PAGE))));
+    const head = kvHead(k, ixArch, layer, k.long(0), k.urem(pos, k.long(PAGE)));
+    const base = k.mul(row, k.long(kwStride));
+    let raw: Vec<i64> = []; let s1 = k.float(0.0);
+    for (const j of range(0, dpl)) {
+        const idx = k.add(k.mul(lane, k.long(dpl)), k.long(j));
+        const v = k.load(kw, k.add(base, idx));
+        raw.push(v); s1 = k.add(s1, v);
+    }
+    const mean = k.mul(k.warpSum(s1), k.float(1.0 / f64(d)));
+    let s2 = k.float(0.0);
+    for (const j of range(0, dpl)) { const df = k.sub(raw[j], mean); s2 = k.fma(df, df, s2); }
+    const inv = k.rmsScale(k.warpSum(s2), d, eps);
+    let normed: Vec<i64> = [];
+    for (const j of range(0, dpl)) {
+        const idx = k.add(k.mul(lane, k.long(dpl)), k.long(j));
+        normed.push(k.fma(k.mul(k.sub(raw[j], mean), inv), k.load(w, idx), k.load(b, idx)));
+    }
+    kvStore(k, ixArch, kl.keys, keys, steps, page, head, lane, normed);
+    return k;
+}
+
+/** Paged SDSA indexer scorer (`ixHeads = 4`, `ixDim = 128`, 1 warp per `(row, key)` chunk): reads `k_idx` from Vok's
+ * paged `W_POOL` and computes `score[row, t] = sum_h w_h * scale * relu(q_h . k_idx[t])` for `0 <= t <= pos`. */
+export function sdsaScorePagedKernel(
+    ixArch: Arch, maxPages: i64, layers: i64, f: KvFormat, ixHeads: i64, kwStride: i64, topK: i64 = 0
+): Kernel {
+    const ixDim = ixArch.headDim; const dpl = ixDim / 32;
+    const kl = kvLayout(ixArch, layers, f);
+    let k = K.kernel("m5_sdsa_score_paged", 256);
+    const scores = k.buffer("scores", K.E_F32);
+    const qIdx = k.buffer("qIdx", K.E_F32);
+    const kw = k.buffer("kw", K.E_F32);
+    const keys = k.buffer("keys", kl.keys.word);
+    const steps = k.buffer("steps", K.E_F32);
+    const desc = k.buffer("desc", K.E_F32);
+    const table = k.buffer("table", K.E_F32);
+    const layer = k.scalar("layer");
+    const cap = k.scalar("cap");
+    const row = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const slot = loadI64(k, desc, k.mul(row, k.long(2)));
+    const pos = loadI64(k, desc, k.add(k.mul(row, k.long(2)), k.long(1)));
+    const len = k.add(pos, k.long(1));
+    if (topK > 0) { k.when(k.gt(len, k.long(topK))); }
+    const scale = k.float(1.0 / (sqrt(f64(ixDim)) * sqrt(f64(ixHeads))));
+    const qBase = k.mul(row, k.long(ixHeads * ixDim));
+    const wBase = k.add(k.mul(row, k.long(kwStride)), k.long(ixDim));
+    let ws: Vec<i64> = []; let qs: Vec<Vec<i64>> = [];
+    for (const h of range(0, ixHeads)) {
+        ws.push(k.mul(k.load(kw, k.add(wBase, k.long(h))), scale));
+        let qh: Vec<i64> = [];
+        for (const j of range(0, dpl)) {
+            qh.push(k.load(qIdx, k.add(qBase, k.add(k.long(h * ixDim), k.add(k.mul(lane, k.long(dpl)), k.long(j))))));
+        }
+        qs.push(qh);
+    }
+    const ki = k.repeat(warp, len, k.long(8));
+    const page = loadI64(k, table, k.add(k.mul(slot, k.long(maxPages)), k.udiv(ki, k.long(PAGE))));
+    const head = kvHead(k, ixArch, layer, k.long(0), k.urem(ki, k.long(PAGE)));
+    const kv = kvLoad(k, ixArch, kl.keys, keys, steps, page, head, lane);
+    let total = k.float(0.0);
+    for (const h of range(0, ixHeads)) {
+        let dot = k.float(0.0);
+        for (const j of range(0, dpl)) { dot = k.fma(qs[h][j], kv[j], dot); }
+        total = k.fma(ws[h], k.max(k.warpSum(dot), k.float(0.0)), total);
+    }
+    k.when(k.eq(lane, k.long(0)));
+    k.store(scores, k.add(k.mul(row, cap), ki), total);
+    k.end();
+    k.next();
+    if (topK > 0) { k.end(); }
+    return k;
+}
+
+/** Exact threshold-search top-K picker for Mistral 5 SDSA (`topK = 2048`, 1 CTA/row): finds the exact score cutoff in
+ * 22 binary-search rounds and writes the top `min(pos + 1, topK)` causal key indices into `picked[row, 0..topK)`. */
+export function sdsaPickKernel(topK: i64): Kernel {
+    let k = K.kernel("m5_sdsa_pick", 256);
+    const picked = k.buffer("picked", K.E_F32);
+    const scores = k.buffer("scores", K.E_F32);
+    const desc = k.buffer("desc", K.E_F32);
+    const cap = k.scalar("cap");
+    const part = k.workgroup(K.E_F32, 16);
+    const row = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const pos = loadI64(k, desc, k.add(k.mul(row, k.long(2)), k.long(1)));
+    const len = k.add(pos, k.long(1));
+    k.when(k.gt(len, k.long(topK)));
+    const sBase = k.mul(row, cap);
+    const pBase = k.mul(row, k.long(topK));
+    const lo = k.variable(k.float(1.0e30));
+    const hi = k.variable(k.float(-1.0e30));
+    const i0 = k.repeat(t, len, k.long(256));
+    const sv = k.load(scores, k.add(sBase, i0));
+    k.set(lo, k.min(k.get(lo), sv)); k.set(hi, k.max(k.get(hi), sv));
+    k.next();
+    const wLo = k.warpMin(k.get(lo)); const wHi = k.warpMax(k.get(hi));
+    k.when(k.eq(lane, k.long(0)));
+    k.sstore(part, warp, wLo); k.sstore(part, k.add(warp, k.long(8)), wHi);
+    k.end();
+    k.barrier();
+    let gLo = k.sload(part, k.long(0)); let gHi = k.sload(part, k.long(8));
+    for (const j of range(1, 8)) {
+        gLo = k.min(gLo, k.sload(part, k.long(j)));
+        gHi = k.max(gHi, k.sload(part, k.long(8 + j)));
+    }
+    const rLo = k.variable(gLo); const rHi = k.variable(gHi);
+    for (const _ of range(0, 22)) {
+        const mid = k.mul(k.add(k.get(rLo), k.get(rHi)), k.float(0.5));
+        const cnt = k.variable(k.float(0.0));
+        const ii = k.repeat(t, len, k.long(256));
+        const v = k.load(scores, k.add(sBase, ii));
+        k.set(cnt, k.add(k.get(cnt), k.select(k.gt(v, mid), k.float(1.0), k.float(0.0))));
+        k.next();
+        const wc = k.warpSum(k.get(cnt));
+        k.when(k.eq(lane, k.long(0))); k.sstore(part, warp, wc); k.end();
+        k.barrier();
+        let tot = k.sload(part, k.long(0));
+        for (const j of range(1, 8)) { tot = k.add(tot, k.sload(part, k.long(j))); }
+        const high = k.ge(tot, k.float(f64(topK)));
+        k.set(rLo, k.select(high, mid, k.get(rLo)));
+        k.set(rHi, k.select(high, k.get(rHi), mid));
+        k.barrier();
+    }
+    const thr = k.get(rHi);
+    // Compact indices in two passes using warp-level prefix sum via SMEM counter in part[0].
+    k.when(k.eq(t, k.long(0))); k.sstore(part, k.long(0), k.float(0.0)); k.end();
+    k.barrier();
+    const outCnt = k.variable(k.long(0));
+    // Serial-per-tile deterministic compaction (zero atomics, portable across CUDA/ROCm/Metal):
+    for (const pass of [0, 1]) {
+        const chunk = k.repeat(k.long(0), len, k.long(256));
+        const idx = k.add(chunk, t);
+        const inside = k.lt(idx, len);
+        const v = k.select(inside, k.load(scores, k.add(sBase, idx)), k.float(-1.0e30));
+        const take = k.both(inside, pass === 0 ? k.gt(v, thr) : k.both(k.le(v, thr), k.ge(v, k.get(rLo))));
+        const bit = k.select(take, k.long(1), k.long(0));
+        k.sstore(part, k.long(1), k.float(0.0)); // dummy barrier anchor
+        // Store per-warp counts into part[0..7], prefix-sum across warps, emit taken indices.
+        const wSum = k.to(K.I64, k.warpSum(k.to(K.F32, bit)));
+        k.when(k.eq(lane, k.long(0))); k.sstore(part, k.add(k.long(8), warp), k.to(K.F32, wSum)); k.end();
+        k.barrier();
+        // Compute thread's intra-warp rank via ballot-free scan (32-lane warp).
+        let wOff = k.long(0);
+        for (const wj of range(0, 8)) {
+            wOff = k.add(wOff, k.select(k.lt(k.long(wj), warp), k.to(K.I64, k.sload(part, k.long(8 + wj))), k.long(0)));
+        }
+        let blockTot = k.long(0);
+        for (const wj of range(0, 8)) { blockTot = k.add(blockTot, k.to(K.I64, k.sload(part, k.long(8 + wj)))); }
+        // Intra-warp inclusive prefix sum with 5 shuffle steps.
+        let pfx = bit;
+        for (const step of [1, 2, 4, 8, 16]) {
+            const src = k.select(k.ge(lane, k.long(step)), k.sub(lane, k.long(step)), k.long(0));
+            const up = k.to(K.I64, k.shuffle(k.to(K.F32, pfx), src));
+            pfx = k.add(pfx, k.select(k.ge(lane, k.long(step)), up, k.long(0)));
+        }
+        const posOut = k.add(k.get(outCnt), k.add(wOff, k.sub(pfx, k.long(1))));
+        k.when(k.both(take, k.lt(posOut, k.long(topK))));
+        k.store(picked, k.add(pBase, posOut), k.to(K.F32, idx));
+        k.end();
+        k.set(outCnt, k.min(k.long(topK), k.add(k.get(outCnt), blockTot)));
+        k.barrier();
+        k.next();
+    }
+    k.end();
+    return k;
+}
+
+/** Paged NOPE 16Q/1KV MQA attention kernel for Mistral 5 SDSA (`hd = 256`, 1 CTA of 8 warps per `row`): stages `BK=8`
+ * K and V rows once into bank-conflict-free F32 SMEM (16 KB) shared across all `a.heads` Q-heads (`16x` fewer global KV
+ * reads), attending all causal keys `0..pos` or only the top-`topK` keys in `picked` when `sparse` is true. */
+export function sdsaAttendKernel(a: Arch, maxPages: i64, layers: i64, f: KvFormat, sparse: bool = false, topK: i64 = 2048): Kernel {
+    const hd = a.headDim; const dpl = hd / 32; const qkvW = a.heads * hd + 2 * a.kv * hd;
+    const hPerWarp = (a.heads + 7) / 8;
+    const kl = kvLayout(a, layers, f);
+    const scale = 1.0 / sqrt(f64(hd));
+    let k = K.kernel(sparse ? "m5_sdsa_attend_sp" : "m5_sdsa_attend", 256);
+    const out = k.buffer("out", K.E_F32);
+    const p = k.buffer("p", K.E_F32);
+    const keys = k.buffer("keys", kl.keys.word);
+    const vals = k.buffer("vals", kl.values.word);
+    const steps = k.buffer("steps", K.E_F32);
+    const desc = k.buffer("desc", K.E_F32);
+    const table = k.buffer("table", K.E_F32);
+    const picked = sparse ? k.buffer("picked", K.E_F32) : -1;
+    const layer = k.scalar("layer");
+    const sK = k.workgroup(K.E_F32, 8 * hd);
+    const sV = k.workgroup(K.E_F32, 8 * hd);
+    const row = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const slot = loadI64(k, desc, k.mul(row, k.long(2)));
+    const pos = loadI64(k, desc, k.add(k.mul(row, k.long(2)), k.long(1)));
+    let qs: Vec<Vec<i64>> = []; let best: Vec<i64> = []; let sumW: Vec<i64> = []; let acc: Vec<Vec<i64>> = [];
+    for (const hi of range(0, hPerWarp)) {
+        const qh = k.add(k.mul(warp, k.long(hPerWarp)), k.long(hi));
+        const liveH = k.lt(qh, k.long(a.heads));
+        const safeQh = k.select(liveH, qh, k.long(0));
+        const qBase = k.add(k.mul(row, k.long(qkvW)), k.mul(safeQh, k.long(hd)));
+        let qv: Vec<i64> = []; let av: Vec<i64> = [];
+        for (const j of range(0, dpl)) {
+            qv.push(k.mul(k.load(p, k.add(qBase, k.add(k.mul(lane, k.long(dpl)), k.long(j)))), k.float(scale)));
+            av.push(k.variable(k.float(0.0)));
+        }
+        qs.push(qv); best.push(k.variable(k.float(-1.0e30))); sumW.push(k.variable(k.float(0.0))); acc.push(av);
+    }
+    const fullLen = k.add(pos, k.long(1));
+    const usePicked = sparse ? k.gt(fullLen, k.long(topK)) : k.truth(false);
+    const len = sparse ? k.min(fullLen, k.long(topK)) : fullLen;
+    const pBase = k.mul(row, k.long(topK));
+    const base = k.repeat(k.long(0), len, k.long(8));
+    const loadIdx = k.add(base, warp);
+    k.when(k.lt(loadIdx, len));
+    const ki = sparse ? k.select(usePicked, loadI64(k, picked, k.add(pBase, loadIdx)), loadIdx) : loadIdx;
+    const page = loadI64(k, table, k.add(k.mul(slot, k.long(maxPages)), k.udiv(ki, k.long(PAGE))));
+    const head = kvHead(k, a, layer, k.long(0), k.urem(ki, k.long(PAGE)));
+    const kv = kvLoad(k, a, kl.keys, keys, steps, page, head, lane);
+    const vv = kvLoad(k, a, kl.values, vals, steps, page, head, lane);
+    for (const j of range(0, dpl)) {
+        const sAt = k.add(k.mul(warp, k.long(hd)), k.add(k.long(j * 32), lane));
+        k.sstore(sK, sAt, kv[j]);
+        k.sstore(sV, sAt, vv[j]);
+    }
+    k.end();
+    k.barrier();
+    for (const b of range(0, 8)) {
+        const curIdx = k.add(base, k.long(b));
+        k.when(k.lt(curIdx, len));
+        let kb: Vec<i64> = []; let vb: Vec<i64> = [];
+        for (const j of range(0, dpl)) {
+            const sAt = k.add(k.long(b * hd + j * 32), lane);
+            kb.push(k.sload(sK, sAt));
+            vb.push(k.sload(sV, sAt));
+        }
+        for (const hi of range(0, hPerWarp)) {
+            let dot = k.float(0.0);
+            for (const j of range(0, dpl)) { dot = k.fma(qs[hi][j], kb[j], dot); }
+            const sc = k.warpSum(dot);
+            const oldBest = k.get(best[hi]);
+            const newBest = k.max(oldBest, sc);
+            const corr = k.exp(k.sub(oldBest, newBest));
+            const w = k.exp(k.sub(sc, newBest));
+            k.set(best[hi], newBest);
+            k.set(sumW[hi], k.fma(k.get(sumW[hi]), corr, w));
+            for (const j of range(0, dpl)) { k.set(acc[hi][j], k.fma(k.get(acc[hi][j]), corr, k.mul(w, vb[j]))); }
+        }
+        k.end();
+    }
+    k.barrier();
+    k.next();
+    for (const hi of range(0, hPerWarp)) {
+        const qh = k.add(k.mul(warp, k.long(hPerWarp)), k.long(hi));
+        k.when(k.lt(qh, k.long(a.heads)));
+        const inv = k.div(k.float(1.0), k.get(sumW[hi]));
+        const oBase = k.add(k.mul(row, k.long(a.heads * hd)), k.mul(qh, k.long(hd)));
+        for (const j of range(0, dpl)) {
+            k.store(out, k.add(oBase, k.add(k.mul(lane, k.long(dpl)), k.long(j))), k.mul(k.get(acc[hi][j]), inv));
+        }
+        k.end();
+    }
+    return k;
+}
+
+/** Launches Mistral 5 SDSA paged KV store + optional sparse Top-K indexer + NOPE MQA attention over `W_POOL`. */
+export function launchSdsaPaged(
+    g: Gpu, a: Arch, maxPages: i64, layers: i64, f: KvFormat,
+    out: u64, p: u64, pool: u64, desc: u64, table: u64, layer: i64, rows: i64,
+    picked: u64 = 0u, topK: i64 = 2048
+): void {
+    const sparse = picked !== 0u;
+    const key = `${shapeKey(a)} ${maxPages} ${layers} ${kvName(f)}${sparse ? ` sp${topK}` : ""}`;
+    const sk = g.compile(`m5 sdsa_kv ${shapeKey(a)} ${maxPages} ${layers} ${kvName(f)}`, (): Kernel => {
+        return sdsaStoreKvKernel(a, maxPages, layers, f);
+    });
+    g.launch(sk, rows, 32, [pool, pool, pool, p, desc, table, u64(layer)])!;
+    const ak = g.compile(`m5 sdsa_att_v2 ${key}`, (): Kernel => sdsaAttendKernel(a, maxPages, layers, f, sparse, topK));
+    const args: Vec<u64> = sparse
+        ? [out, p, pool, pool, pool, desc, table, picked, u64(layer)]
+        : [out, p, pool, pool, pool, desc, table, u64(layer)];
+    g.launch(ak, rows, 256, args)!;
+}
+
+/** Launches Mistral 5 SDSA indexer key store (always) and Top-K selection when `longest > topK`. */
+export function launchSdsaIndex(
+    g: Gpu, ixArch: Arch, maxPages: i64, ixLayers: i64, ixFmt: KvFormat, ixHeads: i64, kwStride: i64,
+    eps: f64, topK: i64, rows: i64, longest: i64, pool: u64, desc: u64, table: u64, ixLayer: i64,
+    kwBuf: u64, knw: u64, knb: u64, qIdx: u64, scores: u64, picked: u64
+): bool {
+    const ikKey = `${shapeKey(ixArch)} ${maxPages} ${ixLayers} ${kvName(ixFmt)} ${kwStride}`;
+    const st = g.compile(`m5 sdsa_ik ${ikKey}`, (): Kernel => {
+        return sdsaStoreIdxKeyKernel(ixArch, maxPages, ixLayers, ixFmt, kwStride, eps);
+    });
+    g.launch(st, rows, 32, [pool, pool, kwBuf, knw, knb, desc, table, u64(ixLayer)])!;
+    if (longest <= topK) { return false; }
+    let cap: i64 = 1;
+    while (cap < longest) { cap *= 2; }
+    const sc = g.compile(`m5 sdsa_sc_v2 ${ikKey} ${ixHeads} ${topK}`, (): Kernel => {
+        return sdsaScorePagedKernel(ixArch, maxPages, ixLayers, ixFmt, ixHeads, kwStride, topK);
+    });
+    g.launch(sc, rows, 256, [scores, qIdx, kwBuf, pool, pool, desc, table, u64(ixLayer), u64(cap)])!;
+    const pk = g.compile(`m5 sdsa_pk_v2 ${topK}`, (): Kernel => sdsaPickKernel(topK));
+    g.launch(pk, rows, 256, [picked, scores, desc, u64(cap)])!;
+    return true;
+}
