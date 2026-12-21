@@ -48,10 +48,30 @@
 	$IsTty = -not [Console]::IsOutputRedirected
 	try {
 		$Installer = Join-Path $Work '@COMMAND@-installer.exe'
-		$Req = [Net.HttpWebRequest]::Create("$Site/objects/sha256/$Digest")
-		$Req.AutomaticDecompression = [Net.DecompressionMethods]::GZip -bor [Net.DecompressionMethods]::Deflate
-		if ($Token -ne '') { $Req.Headers.Add('Authorization', "Bearer $Token") }
-		$Resp = $Req.GetResponse()
+		$CurrentUrl = "$Site/objects/sha256/$Digest"
+		$SiteOrigin = ([Uri]$Site).GetLeftPart('Authority')
+		$Resp = $null
+		for ($Hop = 0; $Hop -le 5; $Hop++) {
+			$TargetUri = [Uri]$CurrentUrl
+			if ($TargetUri.Scheme -ne 'https') { Fail "refusing non-HTTPS redirect: $CurrentUrl" }
+			$Req = [Net.HttpWebRequest]::Create($TargetUri)
+			$Req.AllowAutoRedirect = $false
+			$Req.AutomaticDecompression = [Net.DecompressionMethods]::GZip -bor [Net.DecompressionMethods]::Deflate
+			if ($Token -ne '' -and $TargetUri.GetLeftPart('Authority') -eq $SiteOrigin) {
+				$Req.Headers.Add('Authorization', "Bearer $Token")
+			}
+			$Resp = $Req.GetResponse()
+			$Code = [int]$Resp.StatusCode
+			if ($Code -ge 300 -and $Code -lt 400 -and $Resp.Headers['Location']) {
+				$NextUrl = ([Uri]::new($TargetUri, $Resp.Headers['Location'])).AbsoluteUri
+				$Resp.Dispose()
+				$Resp = $null
+				$CurrentUrl = $NextUrl
+				continue
+			}
+			break
+		}
+		if ($null -eq $Resp) { Fail "too many redirects downloading installer" }
 		try {
 			$Total = $Resp.ContentLength
 			$In = $Resp.GetResponseStream()
@@ -90,18 +110,18 @@
 			$Actual = [BitConverter]::ToString($Sha.ComputeHash($Stream)).Replace('-', '').ToLowerInvariant()
 		} finally { $Stream.Dispose(); $Sha.Dispose() }
 		if ($Actual -ne $Digest) { Fail "the installer SHA-256 is $Actual, not $Digest; nothing was installed" }
-		# Self-heal any stale or mismatched bin\vok.exe inside an owned Vok root before running the verified installer.
+		# Move any stale bin\vok.exe aside inside an owned Vok root so a failed install restores it cleanly.
 		$ExistingBin = Join-Path $Root 'bin\vok.exe'
+		$BackupBin = "$ExistingBin.old"
+		$MovedBackup = $false
 		$IsOwnedRoot = ($Root -eq (Join-Path $env:USERPROFILE '.vok')) -or
 			(Test-Path (Join-Path $Root 'active-toolchain')) -or
 			(Test-Path (Join-Path $Root '.vok-install')) -or
 			(Test-Path (Join-Path $Root 'versions'))
 		if ((Test-Path $ExistingBin) -and $IsOwnedRoot) {
-			Remove-Item -Force "$ExistingBin.old" -ErrorAction SilentlyContinue
-			Remove-Item -Force $ExistingBin -ErrorAction SilentlyContinue
-			if (Test-Path $ExistingBin) {
-				Move-Item -Force $ExistingBin "$ExistingBin.old" -ErrorAction SilentlyContinue
-			}
+			Remove-Item -Force $BackupBin -ErrorAction SilentlyContinue
+			Move-Item -Force $ExistingBin $BackupBin -ErrorAction SilentlyContinue
+			if (Test-Path $BackupBin) { $MovedBackup = $true }
 		}
 		$PrevEAP = $ErrorActionPreference
 		$ErrorActionPreference = 'Continue'
@@ -112,8 +132,12 @@
 			$ErrorActionPreference = $PrevEAP
 		}
 		if ($InstallCode -ne 0) {
+			if ($MovedBackup -and -not (Test-Path $ExistingBin) -and (Test-Path $BackupBin)) {
+				Move-Item -Force $BackupBin $ExistingBin -ErrorAction SilentlyContinue
+			}
 			Fail 'the installer failed; the previous version, if any, stays active'
 		}
+		if ($MovedBackup) { Remove-Item -Force $BackupBin -ErrorAction SilentlyContinue }
 	} finally { Remove-Item -Recurse -Force $Work -ErrorAction SilentlyContinue }
 	$Bin = Join-Path $Root 'bin'
 	$PathAdded = $false

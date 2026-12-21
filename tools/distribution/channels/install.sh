@@ -286,12 +286,20 @@ main() {
 
 	store_access
 	mkdir -p "$root" || fail "cannot create $root"
-	# Self-heal any stale or mismatched bin/vok inside an owned Vok root before running the verified installer.
+	# Move any stale bin/vok aside inside an owned Vok root so a failed install restores it cleanly.
+	prev_bin=""
 	if [ -e "$root/bin/vok" ] && { [ "$root" = "${HOME}/@HOME@" ] || [ -f "$root/active-toolchain" ] || [ -f "$root/.vok-install" ] || [ -d "$root/versions" ]; }; then
-		rm -f "$root/bin/vok" 2>/dev/null || true
+		prev_bin="$root/bin/vok.bak.$$"
+		mv -f "$root/bin/vok" "$prev_bin" 2>/dev/null || prev_bin=""
 	fi
 	# The installer's own report is for a direct run; here the one summary line below says it.
-	report=$("$installer" --root "$root") || { printf '%s\n' "$report" >&2; fail "the installer failed; the previous version, if any, stays active"; }
+	if report=$("$installer" --root "$root"); then
+		[ -z "$prev_bin" ] || rm -f "$prev_bin" 2>/dev/null || true
+	else
+		[ -z "$prev_bin" ] || [ -e "$root/bin/vok" ] || mv -f "$prev_bin" "$root/bin/vok" 2>/dev/null || true
+		printf '%s\n' "$report" >&2
+		fail "the installer failed; the previous version, if any, stays active"
+	fi
 	# When the Vok installer moved ~/.giz to ~/.vok (former.vok), follow the new root for PATH and summary.
 	if [ "$root" = "$HOME/.giz" ] && [ -e "$HOME/$home/bin/$command" ]; then root="$HOME/$home"; fi
 	# A release from before the Vok rename names its command giz.

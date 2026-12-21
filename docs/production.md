@@ -80,7 +80,7 @@ at 60 Hz with sub-10 ms p99 tick latency, and dropped players reconnect to their
 ### vok.sh and bench.vok.sh
 
 - **[VokCloud](https://vok.sh)** serves [developer docs](https://vok.sh/docs), `@vok/*` packages and signed releases as
-  `.vhtml` pages that a WebSocket (`/_s`) patches in place, with no client framework. A deploy reaches an open page in
+  `.vhtml` pages that a WebSocket (`/_s`) patches in place using a small runtime script and optional web components (no React/Vue client SPA framework). A deploy reaches an open page in
   under 2 s and keeps the focused form field.
 - **[bench.vok.sh](https://bench.vok.sh)** (`VokBench`) is a single native binary on `@vok/model` that
   checks each submitted LLM benchmark run with a one-time live challenge, records hardware power (`tok/s/W`), and
