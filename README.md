@@ -19,7 +19,7 @@
   <img src="docs/images/demo-rtx5090.webp" alt="1.0x real-time Vok /monitor capture: 32 concurrent agents streaming Qwen4-35B-A3B NVFP4 at 9,277 tok/s on a single RTX 5090 (zero Python)" width="880">
 </a>
 
-<sub><b>1.0× real-time capture</b> of Vok's built-in <code>/monitor</code> serving 32 concurrent agents on 1× RTX 5090 (Qwen4-35B-A3B NVFP4, 204K KV pool, single native binary, zero Python) — <a href="https://youtu.be/SxB13uQ-HUg">watch the full 1.0× demo on YouTube ↗</a>.</sub>
+<sub><b>1.0× real-time capture</b> of Vok's built-in <code>/monitor</code> serving 32 concurrent agents on 1× RTX 5090 (Qwen4-35B-A3B NVFP4, 204K KV pool, single native binary, zero Python). Watch full 1.0× demos: <a href="https://youtu.be/SxB13uQ-HUg">Multi-GPU &amp; 32-agent showcase ↗</a> · <a href="https://youtu.be/voowf4LJP5M">256 concurrent agents (10,879 tok/s peak, 0 B swap) ↗</a>.</sub>
 
 </div>
 
@@ -36,9 +36,9 @@ irm https://vok.sh | iex
 
 Prefer not to pipe to `sh`? Download a release archive directly and verify its **Ed25519 signature** ([Quickstart](docs/quickstart.md#1-install), pinned key in [SECURITY.md](SECURITY.md#release-signing-key)), or [build from source](#build-from-source) (`bin/vok bootstrap`).
 
-### Track 1 — Run local LLM & multimodal AI (CUDA / ROCm / Metal / CPU)
+### Track 1 — Local LLM Serving (CUDA / ROCm / Metal / CPU)
 
-One native binary serves OpenAI, Anthropic, and MCP APIs plus a live `/monitor` dashboard and 40+ text, image, video, speech, music, and 3D model families — **439.1 tok/s** solo and **9,170 tok/s** (32 concurrent) on RTX 5090 with Qwen4-35B-A3B NV4 ([VokBench](https://bench.vok.sh), [GPU setup](https://vok.sh/inference)):
+One native binary serves OpenAI, Anthropic, and MCP APIs plus a live `/monitor` dashboard — **439.1 tok/s** solo and **9,170 tok/s** (32 concurrent) / **10,879 tok/s** peak (256 concurrent, 0 B swap) on 1× RTX 5090 with Qwen4-35B-A3B NV4 ([VokBench](https://bench.vok.sh), [GPU setup](https://vok.sh/inference)):
 
 ```sh
 vok serve qwen3.5-0.8b          # starter model (CPU or GPU) over OpenAI / Anthropic / MCP API + /monitor
@@ -46,7 +46,21 @@ vok serve qwen4-35b-a3b         # Blackwell / Ampere / Ada / ROCm / Metal high-t
 vok models                      # list models that fit your RAM / VRAM
 ```
 
-### Track 2 — Compile TypeScript/Vok to static native binaries, live web apps & VokDB
+### Track 2 — Local Multimodal AI: Image, Video, 3D, Voice & OCR (`@vok/ai-media`)
+
+40+ native multimodal model families running in-process on GPU (CUDA / ROCm / Metal) — **no Python, no PyTorch, no ComfyUI**:
+
+```sh
+vok ai image "red fox in snow, 35mm film" -o fox.png      # local diffusion image generation
+vok ai video "red fox running through snow" -o fox.mp4    # local text/image-to-video generation
+vok ai upscale clip.mp4 -o clip-2x.mp4                    # in-process GPU video/image upscaling
+vok ai object fox.png -o fox.glb                          # image-to-3D GLB mesh generation
+vok ai speak "Hello from native Vok" -o hello.wav         # local text-to-speech & voice
+vok ai transcribe audio.wav                               # local speech-to-text
+vok ai models                                             # browse all supported LLM & multimodal models
+```
+
+### Track 3 — Native TypeScript/Vok Compiler, Live Web Apps & VokDB
 
 ```sh
 # 1. Sub-megabyte static native binary (Linux: ~984 KiB static-pie ELF, zero glibc)
