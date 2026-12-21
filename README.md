@@ -13,6 +13,14 @@
 [![Install Vok](https://img.shields.io/badge/install-native%20CLI-6361ce)](https://vok.sh/docs/quickstart)
 [![VokBench Leaderboard](https://img.shields.io/badge/VokBench-439.1%20tok%2Fs%20RTX%205090-10b981)](https://bench.vok.sh)
 
+<br>
+
+<a href="https://youtu.be/SxB13uQ-HUg">
+  <img src="docs/images/demo-rtx5090.webp" alt="1.0x real-time Vok /monitor capture: 32 concurrent agents streaming Qwen4-35B-A3B NVFP4 at 9,277 tok/s on a single RTX 5090 (zero Python)" width="880">
+</a>
+
+<sub><b>1.0× real-time capture</b> of Vok's built-in <code>/monitor</code> serving 32 concurrent agents on 1× RTX 5090 (Qwen4-35B-A3B NVFP4, 204K KV pool, single native binary, zero Python) — <a href="https://youtu.be/SxB13uQ-HUg">watch the full 1.0× demo on YouTube ↗</a>.</sub>
+
 </div>
 
 ## Quick start (60 seconds)
