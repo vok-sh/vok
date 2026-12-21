@@ -1,118 +1,162 @@
 ---
+language:
+- en
+- zh
+- multilingual
 license: mit
+license_link: LICENSE
 base_model: deepseek-ai/DeepSeek-V4.1-Flash-1214
 base_model_relation: quantized
 pipeline_tag: text-generation
 tags:
 - vok
 - deepseek
-- mixture-of-experts
+- moe
 - quantized
+- fp4
+- safetensors
 - text-generation
+- openai-compatible
+- anthropic-compatible
+- mcp
 ---
 
-# DeepSeek-V4.1-Flash-1214 for Vok
+# DeepSeek-V4.1-Flash-1214-Vok
 
-This is a **text-only, mixed-precision** conversion of [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) for the Vok inference engine. It keeps all 384 routed experts per layer. The routed expert weights use 2 bits, selected other weights use FP4, and the output head uses FP8. The vision encoder is omitted.
+Pre-converted **text-only, mixed-precision** Vok package of [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), retaining all 384 routed experts per layer for single-GPU + high-RAM tiered serving.
 
-On one RTX 5090 with 32 GB of VRAM **and 249 GiB of system RAM**, a warm server returned the first chat token in **753 ms** and generated the rest at **46.5 tokens/s**. [View the chat run](https://bench.vok.sh/runs/run-01a275195e36d61c80fd).
+> **Format & Compatibility:** Branches [`fp4`](https://huggingface.co/vok-sh/DeepSeek-V4.1-Flash-1214-Vok/tree/fp4) (`main`, identical weights; branch name denotes the Vok package layout while precision varies by tensor). Run with `vok serve vok-sh/DeepSeek-V4.1-Flash-1214-Vok`. Uses the [Vok safetensors layout](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format) (`quant_method: vok` or legacy `gizstack` in `config.json`). Not directly loadable by `transformers`, `vLLM`, `SGLang`, or `llama.cpp`.
 
-## Before you download
+## At a Glance
 
-| Requirement | Details |
-|---|---|
-| Runtime | **Vok CLI 0.3.6 or later** with the matching Vok inference engine. The standard Transformers, vLLM and llama.cpp loaders cannot read these weights directly. |
-| Memory | The engine uses both GPU and system memory. The minimum system RAM requirement has not been measured. |
-| Storage | Allow 356.9 GB for the full package, plus temporary space. Use a fast SSD. |
+| Property | Specification |
+| --- | --- |
+| **Download size** | **356.9 GB** (`332.4 GiB`) — two required top-level safetensors (`150.1 GB` + `202.8 GB` = `352.9 GB`) + `4.0 GB` optional draft weights + tokenizer/configs |
+| **VRAM / System RAM** | Verified on **1× 32 GB RTX 5090 + 249 GiB RAM** (GPU + host-RAM tiered); minimum RAM floor not yet measured; fast NVMe SSD recommended |
+| **Quantization** | Mixed precision: 2-bit routed experts (all 384 experts/layer), FP4 selected backbone tensors, FP8 output head |
+| **Speculative drafter** | Optional `4.0 GB` draft weights included; keep **disabled (`--drafts 0`)** for tiered serving |
+| **Modality / omissions** | **Text-only** — vision encoder omitted |
+| **Minimum runtime** | **`vok >= 0.4.6`** (minimum compatible: `0.3.6`) |
+| **License** | Weights: **MIT** ([`LICENSE`](LICENSE)) · Runtime (`vok` + `@vok/llm`): **Apache-2.0** |
 
-The `main` and [`fp4`](https://huggingface.co/vok-sh/DeepSeek-V4.1-Flash-1214-Vok/tree/fp4) branches contain the same weights. Download only one. The branch name refers to the [Vok format](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format). Precision varies by tensor.
+## Quick Start
 
-Both top-level `.safetensors` files are required. They total **352.9 GB** (150.1 GB and 202.8 GB). The optional draft weights add 4.0 GB for speculative decoding. See the [file list](https://huggingface.co/vok-sh/DeepSeek-V4.1-Flash-1214-Vok/tree/main) for individual sizes.
-
-The repository also includes the tokenizer, chat template and configuration files. To verify a complete download, run `sha256sum -c SHA256SUMS.txt` in the model directory.
-
-## Install or upgrade Vok
-
-### New installation
-
-On Linux or macOS, install the CLI and AI components in a terminal.
+### 1. Install or Upgrade `vok`
 
 ```sh
+# Linux (x86-64, ARM64) & macOS (Apple Silicon, Intel)
 curl -fsSL https://vok.sh/install | sh -s -- --profile ai
 ```
 
-On Windows, use PowerShell.
-
 ```powershell
+# Windows x64 (PowerShell)
 $env:VOK_INSTALL_PROFILE='ai'; irm https://vok.sh/install.ps1 | iex
 ```
 
-Open a new terminal and skip to the version check below. See the [installation guide](https://vok.sh/download) for other installation methods.
+Existing installations: run `vok upgrade && vok component upgrade --yes` and verify `vok --version` (`>= 0.4.6`). Offline SHA-256-verified release archives are published at [GitHub Releases](https://github.com/vok-sh/vok/releases/latest) and [vok.sh/packages](https://vok.sh/packages).
 
-### Existing installation
+### 2. Start Serving
 
-Stop the running model server with `Ctrl+C`. Update the CLI and installed components.
+| Workload | Command | Notes |
+| --- | --- | --- |
+| **Single interactive session** | `vok serve vok-sh/DeepSeek-V4.1-Flash-1214-Vok --context 16384 --slots 1 --rows 1024 --kv 8 --no-vision --drafts 0` | Verified on 1× RTX 5090 + 249 GiB RAM (`46.5–60.8 tok/s`) |
+| **Concurrent batch serving** | `vok serve vok-sh/DeepSeek-V4.1-Flash-1214-Vok --context 16384 --slots 32 --rows 2048 --kv 8 --no-vision --drafts 0` | Verified up to 32 concurrent coding streams (`84.0 tok/s` agg) |
 
-```sh
-vok upgrade
-vok component upgrade --yes
-```
+Leave speculative decoding off (`--drafts 0`) in tiered mode: enabling up to 4 draft tokens reduced chat decode from `46.5` to [`32.5 tok/s`](https://bench.vok.sh/runs/run-01a275149e1faba9788d). Pre-download without serving via `vok pull vok-sh/DeepSeek-V4.1-Flash-1214-Vok`.
 
-### Check the version and start the server
-
-```sh
-vok --version
-```
-
-Confirm that the version is **0.3.6 or later** before downloading the model. Releases roll out separately by platform. If the [release catalog](https://vok.sh/api/releases) still lists an earlier version for your system, wait for the update before continuing.
-
-For one interactive session, run the following command.
+### 3. Send a Request
 
 ```sh
-vok serve vok-sh/DeepSeek-V4.1-Flash-1214-Vok --context 16384 --slots 1 --rows 1024 --kv 8 --no-vision --drafts 0
+curl -sS http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"vok-sh/DeepSeek-V4.1-Flash-1214-Vok","messages":[{"role":"user","content":"Hello"}],"temperature":0,"max_tokens":256}'
 ```
 
-Connect your OpenAI-compatible client to the address printed at startup. Leave speculative decoding off for the tested configuration. With up to four draft tokens, [chat throughput fell to 32.5 tokens/s](https://bench.vok.sh/runs/run-01a275149e1faba9788d).
+Supported endpoints: OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`), native Anthropic (`/v1/messages`, configure Claude Code via `vok connect claude`), MCP (`/mcp`), localhost `/monitor`, and VRAM release (`POST /v1/sleep` / `/v1/wake` on Linux CUDA, `/api/models/unload` on any OS).
 
-## Performance on one RTX 5090
+## Benchmarks
 
-The following [VokBench results](https://bench.vok.sh/models/deepseek-v4.1-flash-1214) are self-reported. We used a source build of the engine and a local copy of the weights. Each row represents one run on a warm server. Startup time is excluded.
+Self-reported [VokBench](https://bench.vok.sh/models/deepseek-v4.1-flash-1214) runs on a warm server (startup excluded, zero request errors).
 
-### Single request
+### Single Request (`--slots 1 --rows 1024 --context 16384 --kv 8 --drafts 0`)
 
-Time to first token (TTFT) starts when the client sends the request. Decode speed counts only tokens generated after the first token.
+| Workload | Input tokens | Output tokens | TTFT | Decode tok/s | Total time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Chat](https://bench.vok.sh/runs/run-01a275195e36d61c80fd) | 53 | 392 | 753 ms | **46.5** | 9.16 s |
+| [Prose](https://bench.vok.sh/runs/run-01a275195e38d84024cc) | 47 | 512 | 596 ms | **51.1** | 10.60 s |
+| [Code](https://bench.vok.sh/runs/run-01a275195e39cc66738a) | 42 | 512 | 686 ms | **53.5** | 10.23 s |
+| [JSON](https://bench.vok.sh/runs/run-01a275195e3a4ffee220) | 57 | 512 | 948 ms | **60.8** | 9.36 s |
 
-| Workload | Input tokens | Output tokens | TTFT | Decode tokens/s | Total time |
-|---|---:|---:|---:|---:|---:|
-| [Chat](https://bench.vok.sh/runs/run-01a275195e36d61c80fd) | 53 | 392 | 753 ms | 46.5 | 9.16 s |
-| [Prose](https://bench.vok.sh/runs/run-01a275195e38d84024cc) | 47 | 512 | 596 ms | 51.1 | 10.60 s |
-| [Code](https://bench.vok.sh/runs/run-01a275195e39cc66738a) | 42 | 512 | 686 ms | 53.5 | 10.23 s |
-| [JSON](https://bench.vok.sh/runs/run-01a275195e3a4ffee220) | 57 | 512 | 948 ms | 60.8 | 9.36 s |
+On a [2,407-token fresh prompt](https://bench.vok.sh/runs/run-01a275195e3be0e7758d) (0 cached tokens), TTFT was **4.05 s** (**594 input tok/s** including request overhead).
 
-For a [longer prompt](https://bench.vok.sh/runs/run-01a275195e3be0e7758d), the first token arrived in **4.05 s** for 2,407 input tokens. That corresponds to **594 input tokens/s** including request overhead. The server reported zero cached input tokens across these five runs.
+### Concurrent Coding (`--slots 32 --rows 2048 --context 16384 --kv 8 --drafts 0`)
 
-### Concurrent coding requests
+Distinct coding prompts, 256-token output cap; batch throughput includes prompt processing across all requests.
 
-The server used `--slots 32 --rows 2048`. Each request had a distinct prompt and a 256-token output limit. Batch throughput includes prompt processing and measures all output tokens from the first dispatch to the last completion. The final column divides that rate by the number of requests.
+| Requests | Output tokens | Wall time | Median TTFT | Aggregate tok/s | Mean tok/s / req |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| [2](https://bench.vok.sh/runs/run-01a27526086f8489816d) | 512 | 11.60 s | 938 ms | **44.1** | 22.1 |
+| [4](https://bench.vok.sh/runs/run-01a2752608700fa0459f) | 1,024 | 17.41 s | 989 ms | **58.8** | 14.7 |
+| [8](https://bench.vok.sh/runs/run-01a275260872a0ca98d9) | 2,048 | 31.45 s | 1,314 ms | **65.1** | 8.1 |
+| [32](https://bench.vok.sh/runs/run-01a2751f351339d91317) | 8,064 | 96.00 s | 2,146 ms | **84.0** | 2.6 |
 
-| Requests | Output tokens | Wall time | Median TTFT | Batch tokens/s | Batch rate ÷ requests |
-|---:|---:|---:|---:|---:|---:|
-| [2](https://bench.vok.sh/runs/run-01a27526086f8489816d) | 512 | 11.60 s | 938 ms | 44.1 | 22.1 |
-| [4](https://bench.vok.sh/runs/run-01a2752608700fa0459f) | 1,024 | 17.41 s | 989 ms | 58.8 | 14.7 |
-| [8](https://bench.vok.sh/runs/run-01a275260872a0ca98d9) | 2,048 | 31.45 s | 1,314 ms | 65.1 | 8.1 |
-| [32](https://bench.vok.sh/runs/run-01a2751f351339d91317) | 8,064 | 96.00 s | 2,146 ms | 84.0 | 2.6 |
+### Test Conditions & Reproduction
 
-All requests completed without transport errors. The smaller batches reused prompts across runs during an upload. A local checksum operation overlapped part of the 32-request run.
+- **Hardware & OS:** 1× RTX 5090 (32 GB, 400 W limit, PCIe 5.0 ×16), AMD Ryzen 9 9950X, 249 GiB usable system RAM, Ubuntu 22.04 container, Linux 6.8, NVIDIA driver `615.71.09`.
+- **Settings:** `temperature=0`, thinking disabled, `--context 16384 --kv 8 --no-vision --drafts 0`, measured with `VokBench suite-v1` (smaller batches reused prompts during an upload; a local checksum overlapped part of the 32-request run).
 
-### Test conditions and limitations
+```sh
+vokbench run --url http://127.0.0.1:8000 --suite full --concs 2,4,8,32 --no-thinking
+```
 
-- **Hardware** — One RTX 5090 (32 GB, 400 W limit), PCIe 5.0 ×16, Ryzen 9 9950X and 249 GiB of usable system RAM. Other hardware configurations remain unverified for this package.
-- **Software** — Ubuntu 22.04 container, Linux 6.8, CUDA, NVIDIA driver 615.71.09 and VokBench suite-v1 over an SSH tunnel. The engine binary had SHA-256 `fcb0a90176709a41d6b63623fa9cfe09a74232f5bdbc4e832a6be85219ab843d`.
-- **Generation** — Temperature 0, thinking disabled, 16,384-token context, 8-bit KV settings and speculative decoding off for both tables.
-- **Quality** — The model passed arithmetic, JSON schema and retrieval spot checks. Generated code was not executed. No accuracy or perplexity comparison with the original checkpoint is available.
+## Precision, Quality & Limitations
 
-## Source and license
+- **Mixed-precision quantization:** Retains all 384 routed experts per layer at 2-bit precision, with FP4 selected backbone weights and an FP8 output head so the checkpoint streams over PCIe from host RAM onto a single 32 GB GPU.
+- **Quality status:** Passed arithmetic, strict JSON schema, and needle retrieval spot checks. Generated code was not executed, and no formal perplexity or MMLU/HumanEval delta against the upstream checkpoint has been published yet.
+- **Limitations:** Text-only (vision encoder omitted); minimum system RAM floor below 249 GiB is unmeasured; speculative drafting hurts throughput in PCIe-tiered mode (`--drafts 0` recommended).
 
-The conversion used [DeepSeek revision `8108c1f4`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/8108c1f477ea07125394e8be834696f6f9b13cfe). The [checksums](https://huggingface.co/vok-sh/DeepSeek-V4.1-Flash-1214-Vok/blob/main/SHA256SUMS.txt) cover the distributed files. The original shard hashes were only partially recorded.
+## Supported Hardware & OS
 
-The weights retain DeepSeek’s [MIT license](https://huggingface.co/vok-sh/DeepSeek-V4.1-Flash-1214-Vok/blob/main/LICENSE). The [Vok toolchain](https://github.com/vok-sh/vok) uses Apache-2.0. The engine (`@vok/llm`) is open source under Apache-2.0.
+Legend: **✓ Verified** (tested end-to-end on physical hardware) · **△ Preview / Partial** · **— Unsupported**.
+
+| OS / Platform | Status | Notes |
+| --- | :---: | --- |
+| **Linux x86-64** (`glibc 2.27+`) | **✓** | Primary verified platform (1× RTX 5090 + 249 GiB RAM). |
+| **Linux ARM64 (`aarch64`)** | **△** | Native binary via `vok.sh/install`; untested on this 357 GB checkpoint. |
+| **Linux x86-64 (Alpine / `musl`)** | **△** | Static CLI & CPU inference run natively; vendor GPU drivers require `glibc`. |
+| **macOS Apple Silicon (`arm64`)** | **△** | Native Metal preview; requires high unified memory, untested on this checkpoint. |
+| **macOS Intel (`x86_64`)** | **△** | CLI & CPU fallback only. |
+| **Windows x64** | **△** | Native preview (`install.ps1`); untested on this checkpoint. |
+| **Windows ARM64** | **—** | No native binary (`install.ps1` falls back to x64 emulation). |
+
+**GPU Backends:** **✓** NVIDIA Blackwell (`sm_120` RTX 5090 + 249 GiB RAM). **△** Multi-GPU / high-RAM Blackwell, Ada, Hopper, Ampere, AMD ROCm/HIP, Apple Metal, CPU fallback. **—** Intel Arc, Vulkan, SYCL, WebGPU. Report `△` issues at [github.com/vok-sh/vok/issues](https://github.com/vok-sh/vok/issues) with `vok doctor` output.
+
+## Files, Provenance & Verification
+
+Full file list and SHA-256 digests live in [`SHA256SUMS.txt`](SHA256SUMS.txt) (`sha256sum -c SHA256SUMS.txt`).
+
+| Component | Size | Role & Source |
+| --- | ---: | --- |
+| Top-level safetensors (2 required files) | 352.9 GB (`150.1 GB` + `202.8 GB`) | Mixed-precision 2-bit routed experts, FP4 backbone, FP8 head — converted from [`deepseek-ai/DeepSeek-V4.1-Flash-1214@8108c1f4`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/8108c1f477ea07125394e8be834696f6f9b13cfe) |
+| Optional draft weights | 4.0 GB | Speculative draft weights (keep `--drafts 0` for tiered serving) |
+| Tokenizer, chat template, configs, `LICENSE` | < 20 MB | From the same upstream revision (original shard hashes were only partially recorded) |
+
+### Open Source, Privacy & Offline Verification
+
+- **Open source (`Apache-2.0`):** Compiler, runtime, GPU kernel IR (`VokHW`), CLI, and `@vok/llm` live at [github.com/vok-sh/vok](https://github.com/vok-sh/vok).
+- **Signed releases & security:** Ed25519 + SHA-256 manifests at [vok.sh/api/releases](https://vok.sh/api/releases) and [vok.sh/packages](https://vok.sh/packages). Security policy: [vok.sh/security](https://vok.sh/security).
+- **Zero telemetry & offline check:** Local serving requires no account and sends no prompt or usage telemetry. In an interactive terminal, `vok` performs an anonymous once-per-24h version check against `vok.sh/api/releases`; disable it with `VOK_NO_UPDATE_CHECK=1` (or `VOK_OFFLINE=1`). Once cached, verify 0 external `connect()` syscalls with `VOK_NO_UPDATE_CHECK=1 strace -f -e trace=connect vok serve /path/to/local/model` or `docker run --network=none`.
+
+### License, Independence & Citation
+
+Independent conversion by Giz Inc.; does not imply endorsement by DeepSeek. Weights retain DeepSeek's [MIT License](LICENSE); the Vok toolchain and `@vok/llm` are Apache-2.0. Questions & bug reports: [HF Discussions](https://huggingface.co/vok-sh/DeepSeek-V4.1-Flash-1214-Vok/discussions) · [GitHub Issues](https://github.com/vok-sh/vok/issues).
+
+```bibtex
+@misc{vok2026deepseekv41flash,
+  title        = {DeepSeek-V4.1-Flash-1214-Vok: Mixed-Precision Vok Weights for Single-GPU Tiered Serving},
+  author       = {Giz Inc.},
+  year         = {2026},
+  howpublished = {\url{https://huggingface.co/vok-sh/DeepSeek-V4.1-Flash-1214-Vok}},
+  note         = {Converted from deepseek-ai/DeepSeek-V4.1-Flash-1214 at 8108c1f4 (MIT)}
+}
+```
