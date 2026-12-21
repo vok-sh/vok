@@ -29,9 +29,9 @@ Install the native `vok` CLI (Linux x86-64/ARM64, macOS Apple silicon/Intel, Win
 
 ```sh
 # Linux / macOS
-curl -fsSL https://vok.sh | sh
+curl -fsSL https://vok.sh/install | sh
 # Windows (PowerShell)
-irm https://vok.sh | iex
+irm https://vok.sh/install.ps1 | iex
 ```
 
 Prefer not to pipe to `sh`? Download a release archive directly and verify its **Ed25519 signature** ([Quickstart](docs/quickstart.md#1-install), pinned key in [SECURITY.md](SECURITY.md#release-signing-key)), or [build from source](#build-from-source) (`bin/vok bootstrap`).
