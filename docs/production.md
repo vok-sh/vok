@@ -84,7 +84,7 @@ at 60 Hz with sub-10 ms p99 tick latency, and dropped players reconnect to their
   under 2 s and keeps the focused form field.
 - **[bench.vok.sh](https://bench.vok.sh)** (`VokBench`) is a single native binary on `@vok/model` that
   checks each submitted LLM benchmark run with a one-time live challenge, records hardware power (`tok/s/W`), and
-  exports every run (`/api/v1/export.jsonl`).
+  exposes recorded runs via JSON (`/api/v1/runs`).
 
 ## Production support
 

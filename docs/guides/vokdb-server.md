@@ -492,7 +492,8 @@ Roles and grants are in the database. Thus the restore also restores them.
 ## Upgrade the server
 
 - `vok upgrade` installs the newest version into the folder of the `vok` that runs it. The database folder stays.
-- A new version opens the database folder of every earlier release ([data safety](https://vok.sh/docs/platform/data-safety)).
+- Before 1.0, storage format changes may require a logical dump/restore (noted in the [changelog](https://vok.sh/changelog));
+  otherwise a new release opens the database folder of earlier releases ([data safety](https://vok.sh/docs/platform/data-safety)).
   An older version may not open a folder that a newer one wrote. Thus make a base backup before each upgrade. To go
   back, install the old version (`vok upgrade --version VERSION`), and restore that backup, as in
   [Back up and restore](#back-up-and-restore-to-a-point-in-time).

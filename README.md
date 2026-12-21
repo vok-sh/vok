@@ -5,7 +5,7 @@
   <img src="docs/images/vok-logo-light.svg" alt="Vok" width="270">
 </picture>
 
-**TypeScript syntax compiled through LLVM to sub-megabyte static native binaries (no glibc, no VM), CoW values with `mut` aliasing checks (`E_BORROW`), and 34 ms stateful live reload (800-line `.vok` module).**
+**TypeScript syntax compiled through LLVM to sub-megabyte static native binaries (no glibc, no VM), CoW values with `mut` aliasing checks (`E_BORROW`), and 37 ms stateful live reload (800-line `.vok` module).**
 
 [Why Vok](docs/why-vok.md) · [In Production](docs/production.md) · [Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [Examples](examples/README.md) · [Learn](docs/learning.md) · [llms.txt](llms.txt) · [Discussions](https://github.com/vok-sh/vok/discussions)
 
@@ -64,7 +64,7 @@ Pure-SDK Linux binaries link statically against `runtime/libc/` (~984 KiB static
 
 ```sh
 vok init my-app --template todo && cd my-app
-vok live main.vok              # live web app on http://127.0.0.1:8080 (reloads in ~34 ms, keeps state)
+vok live main.vok              # live web app on http://127.0.0.1:8080 (reloads in ~37 ms, keeps state)
 ```
 
 Open `http://127.0.0.1:8080` in two tabs and edit a todo: the other tab updates at once.
