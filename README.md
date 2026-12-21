@@ -5,7 +5,7 @@
   <img src="docs/images/vok-logo-light.svg" alt="Vok" width="270">
 </picture>
 
-**TypeScript syntax compiled through LLVM to ~1.2 MB static native binaries (no glibc, no VM), CoW values with `mut` aliasing checks (`E_BORROW`), and 34 ms stateful live reload.**
+**TypeScript syntax compiled through LLVM to sub-megabyte static native binaries (no glibc, no VM), CoW values with `mut` aliasing checks (`E_BORROW`), and 34 ms stateful live reload.**
 
 [Why Vok](docs/why-vok.md) · [In Production](docs/production.md) · [Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [Examples](examples/README.md) · [Learn](docs/learning.md) · [llms.txt](llms.txt) · [Discussions](https://github.com/vok-sh/vok/discussions)
 
@@ -55,7 +55,7 @@ The first run fetches the compiler and native tools (on Linux x64, ~100 MiB down
 vok init hello && cd hello
 vok run main.vok
 vok build --release main.vok -o hello
-file hello && ls -lh hello   # Linux: static-pie ELF, no glibc dependency, ~1.2 MB
+file hello && ls -lh hello   # Linux: static-pie ELF, no glibc dependency
 ```
 
 Pure-SDK Linux binaries link statically against `runtime/libc/` (no `glibc` dependency; CUDA/ROCm GPU drivers still require `glibc`).
@@ -72,8 +72,8 @@ Or start with the TypeScript template (`vok init my-ts-app --template todo-ts &&
 
 **Coming from TypeScript / Node / Next.js?**
 - **`.ts` vs `.vok` (and `.vhtml`):**
-  - **`.vok`** → compiled natively through LLVM (`~1.2 MB` static binary) with `mut` aliasing checks (`E_BORROW`), `T throws E`, and GPU kernels.
-  - **`.ts` (with `"vok"` in `package.json`, no npm imports)** → compiled natively through LLVM (`~1.2 MB` static binary); use `node:*` / Web APIs ([TypeScript differences](docs/reference/typescript.md)).
+  - **`.vok`** → compiled natively through LLVM (static native binary) with `mut` aliasing checks (`E_BORROW`), `T throws E`, and GPU kernels.
+  - **`.ts` (with `"vok"` in `package.json`, no npm imports)** → compiled natively through LLVM (static native binary); use `node:*` / Web APIs ([TypeScript differences](docs/reference/typescript.md)).
   - **`.ts` importing third-party npm packages** → runs in-process via `@vok/vm` (**Preview**).
   - **`.vhtml` live pages** → work in **both** native `.vok` (`--template todo`) and TypeScript (`--template todo-ts`) projects: server-rendered and patched over one WebSocket (`/_s`) with zero React hydration (use `data-own`, Web Components, or Wasm for client islands).
 - **Databases:** SQLite out of the box, PostgreSQL, or embedded/server VokDB (`vok db`).
@@ -94,6 +94,7 @@ Every row below matches its recorded result in [`bench/results/`](bench/results/
 
 | Area | Measured result & condition | Source |
 | --- | --- | --- |
+| Static release binary (no glibc) | **984 KiB** stripped static-pie ELF (`examples/start/main.vok`) | [`compiler/live.json`](bench/results/compiler/live.json) |
 | Live native reload (p50 edit to response) | **34 ms** at 800 lines, 141 ms at 12,500 lines, 737 ms at 100,000 lines; **1.86 s** production deploy | [`compiler/live.json`](bench/results/compiler/live.json) |
 | Native compute (LangArena, 50 programs) | Vok 90.7 vs Rust 90.6 — parity within noise (local Vok-vs-Rust run projected onto the 2026-10-05 board; not an official board ranking) | [`compiler/langarena.json`](bench/results/compiler/langarena.json) |
 | HTTP server vs nginx | **94–99%** of nginx on plaintext, `304`, reverse proxy; **behind** on static files (45–81%) and gzip (31%) | [`app/http.json`](bench/results/app/http.json) |

@@ -143,7 +143,7 @@ vok check main.vok       # the errors, with their source lines, and no run
 vok fmt main.vok         # lay out the file
 vok build --release main.vok -o hello
 ./hello
-file hello && ls -lh hello; ldd hello  # Linux: static-pie ELF ("statically linked" or "not a dynamic executable"), ~1.2 MB
+file hello && ls -lh hello; ldd hello  # Linux: static-pie ELF ("statically linked" or "not a dynamic executable")
 ```
 
 The result is a native executable that holds the runtime: copy it to a machine without the toolchain and it runs.
