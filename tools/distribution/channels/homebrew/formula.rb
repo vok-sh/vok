@@ -6,7 +6,7 @@ class @CLASS@ < Formula
   desc "@DESCRIPTION@"
   homepage "https://vok.sh"
   version "@VERSION@"
-  license :cannot_represent
+  license "Apache-2.0"
 
 @PLATFORMS@
 

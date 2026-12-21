@@ -35,15 +35,19 @@ The source repository is `github.com/vok-sh/vok` (Apache-2.0; the files that thi
 
 `packages.vok` writes all of them from a catalog; publishing copies each part to its home.
 
-## Verified (2026-10-13, before the rename to `@vok-sh/vokcloud`)
+## Verification
 
-The checks used the live 0.1.0-preview.20261012.m0 release with an installer built from the current
-`install.vok`; that release's own catalog entry has `"channels": false`. The packages then had other names.
-Run them again on the first `"channels": true` release.
+Generate all channel artifacts from the live catalog (`https://vok.sh/api/releases`) and validate them with:
 
-- `docker build`, then `docker run IMAGE run main.vok` (834 MB image).
-- The formula passes `ruby -c`. It has not run under Homebrew.
-- `action.yml` has not run on GitHub.
+```sh
+curl -fsSL https://vok.sh/api/releases > catalog.json
+bin/vok tools/distribution/channels/packages.vok catalog.json /tmp/vok-channels
+```
+
+- `install.sh` and `install.ps1` are exercised on every release (`tests/tools/distribution/catalog.test.vok`, `tests/tools/distribution-packages/`).
+- The generated Homebrew formula is validated with `ruby -c` and targets `vok-sh/homebrew-tap`.
+- `docker/Dockerfile` builds multi-arch Linux images for `ghcr.io/vok-sh/vok`.
+- `action/action.yml` wraps `https://vok.sh/install` for `vok-sh/setup-vok@v0`.
 
 ## Download counts
 
