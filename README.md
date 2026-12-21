@@ -13,12 +13,6 @@
 [![Install Vok](https://img.shields.io/badge/install-native%20CLI-6361ce)](https://vok.sh/docs/quickstart)
 [![VokBench Leaderboard](https://img.shields.io/badge/VokBench-439.1%20tok%2Fs%20RTX%205090-10b981)](https://bench.vok.sh)
 
-<br>
-
-<img src="docs/images/chat.png" alt="Local LLM, image, and video generation running in one native Vok binary with no Python" width="760">
-
-<sub>Local Qwen chat + diffusion image & video generation running in one native Vok binary — no Python, no PyTorch, no ComfyUI.</sub>
-
 </div>
 
 ## Quick start (60 seconds)
