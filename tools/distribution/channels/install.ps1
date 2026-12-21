@@ -31,6 +31,14 @@
 		Fail "unknown VOK_INSTALL_PROFILE: $InstallProfile (expected: @PROFILES_CSV@)"
 	}
 	$Row = $Releases | ForEach-Object { , ($_ -split ' ') } | Where-Object { $_[0] -eq $Target -and ($Wanted -eq '' -or $_[1] -eq $Wanted) } | Select-Object -First 1
+	if (-not $Row -and $Arch -eq 'aarch64') {
+		$FallbackTarget = 'x86_64-pc-windows-gnu'
+		$Row = $Releases | ForEach-Object { , ($_ -split ' ') } | Where-Object { $_[0] -eq $FallbackTarget -and ($Wanted -eq '' -or $_[1] -eq $Wanted) } | Select-Object -First 1
+		if ($Row) {
+			Write-Host "@COMMAND@-install: native $Target release is not yet published; installing $FallbackTarget (runs under Windows ARM64 emulation)"
+			$Target = $FallbackTarget
+		}
+	}
 	if (-not $Row) { Fail "no Vok release for $Target $Wanted. Supported platforms: $Site/download" }
 	$Version = $Row[1]; $Digest = $Row[2]
 	$ACCESS=''

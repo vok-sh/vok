@@ -55,7 +55,7 @@ The first run fetches the compiler and native tools (on Linux x64, ~100 MiB down
 vok init hello && cd hello
 vok run main.vok
 vok build --release main.vok -o hello
-file hello && ls -lh hello; ldd hello   # Linux: static-pie ELF ("statically linked" or "not a dynamic executable"), ~1.2 MB
+file hello && ls -lh hello   # Linux: static-pie ELF, no glibc dependency, ~1.2 MB
 ```
 
 Pure-SDK Linux binaries link statically against `runtime/libc/` (no `glibc` dependency; CUDA/ROCm GPU drivers still require `glibc`).
@@ -142,7 +142,7 @@ Everything in this repository is Apache-2.0 and builds and runs with no external
 | Area | Packages | Provides |
 | --- | --- | --- |
 | Language and runtime | [`compiler`](compiler/README.md) · [`runtime`](runtime/README.md) · [`sdk`](sdk/README.md) | Native LLVM compilation, fixed-width values, `T throws E` typed errors, tasks, effects, freestanding C library and live code updates |
-| Development tools | [`tools`](tools/README.md) | `vok init`, `run`, `live`, `check`, `test`, `fmt`, `build`, `codec`, `structure`, profiler, DWARF/DAP debugger, LSP and release packaging |
+| Development tools | [`tools`](tools/README.md) | `vok init`, `run`, `live`, `check`, `test`, `fmt`, `build`, `codec`, `structure`, `profile`, `debug` (DWARF/DAP), `lsp`, and release packaging |
 | AI inference | [`ai`](ai/README.md) | Local LLM serving (`vok serve`, OpenAI/Anthropic/MCP APIs), diffusion image/video/audio/3D inference, agent harness and ML utilities |
 | Database, FS and storage | [`db`](db/README.md) · [`fs`](fs/README.md) · [`storage`](storage/README.md) · [`model`](model/README.md) | VokDB (PostgreSQL 16 wire protocol, MVCC, SIMD columnar SQL), VokFS, object/block storage, typed schemas and row/field policies |
 | VokApp and browser | [`app`](app/README.md) · [`browser`](browser/README.md) | `.vhtml` server-rendered pages, typed routes, forms, actions, passkey/OAuth authentication, live views, `--terminal` TUI and pure native OS windows, and HTML5/CSS engine |
