@@ -105,7 +105,7 @@ lock (`import {text as lock} from "./assets.lock"`, so the game runs from any fo
 after the first visit. The page starts the program at once and gives it each file as its download arrives, so the
 program's own loading screen shows the progress. With `--shot PNG` it draws one picture with no window (`vok/webgpu` `offscreen`, `picture`)
 after `--frames N` frames 1/60 s apart with `--keys` held (as a phone shows it with `--ratio R` and `--touch X,Y`): the same picture each time, which an agent or a test looks
-at. Each game of `examples/games` is one `game.vok` whose `main` is that line, and a `vok init --template` project.
+at. A game or desktop app is one entry file whose `main` calls that line.
 
 API selection is explicit: `webgpu`, `webgl2`, `webgl` or `2d`. The latter three expose their browser context through
 `surface-ready` and `surface-render`; they do not translate the WebGPU packet or switch renderers automatically.
@@ -217,8 +217,7 @@ as `webgpu.duration.ns:PASS` counters; no CPU-to-GPU clock alignment is invented
 the device's answers: the validation of the frame's commands and a timing readback), declared live GPU bytes and any
 GPU pass durations. Browser and physical-device accuracy still require execution verification.
 
-Collect (`examples/games/collect`), Nebula Drift (`examples/games/nebula`), Skyshard (`examples/games/skyshard`) and
-Emberwood (`examples/games/emberwood`) use this host with a game World. Model viewer (`examples/apps/viewer`)
+Desktop apps and interactive 3D worlds use this host with a `World` or `vok/graphics` scene.
 uses it without importing `@vok/game`. Neither creates another server, loader, asset graph or browser runtime.
 
 ## Offline apps
@@ -283,4 +282,4 @@ export function main(): i64 {
 - `tui.vok` lays pages out on the terminal cell grid (`@media (grid)`) and sends only changed cells.
 - `window.vok` renders each view in its own process. `Host` holds views in layers; `Hooks` adds tabs and commands.
 
-The Vok workspace (`vok desk --terminal`), VokBrowser (`browser/app/`) and `vok ai` use these front ends.
+VokBrowser (`browser/app/`) and `vok ai` use these front ends.

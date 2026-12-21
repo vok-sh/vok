@@ -95,10 +95,10 @@ Every row below matches its recorded result in [`bench/results/`](bench/results/
 | Area | Measured result & condition | Source |
 | --- | --- | --- |
 | Static release binary (no glibc) | **984 KiB** stripped static-pie ELF (`examples/start/main.vok`) | [`compiler/live.json`](bench/results/compiler/live.json) |
-| Live native reload (p50 edit to response) | **34 ms** at 800 lines, 141 ms at 12,500 lines, 737 ms at 100,000 lines; **1.86 s** production deploy | [`compiler/live.json`](bench/results/compiler/live.json) |
+| Live native reload (p50 edit to response) | **37 ms** at 800 lines, 154 ms at 12,500 lines, 680 ms at 100,000 lines; **1.86 s** production deploy | [`compiler/live.json`](bench/results/compiler/live.json) |
 | Native compute (LangArena, 50 programs) | Vok 90.7 vs Rust 90.6 — parity within noise (local Vok-vs-Rust run projected onto the 2026-10-05 board; not an official board ranking) | [`compiler/langarena.json`](bench/results/compiler/langarena.json) |
 | HTTP server vs nginx | **94–99%** of nginx on plaintext, `304`, reverse proxy; **behind** on static files (45–81%) and gzip (31%) | [`app/http.json`](bench/results/app/http.json) |
-| Cooperative tasks vs Go 1.22 | 1M switches: **30 ms** vs Go's 72 ms; memory at 100K tasks: 4.6 KB vs Go's **2.5 KB** | [`runtime/tasks.json`](bench/results/runtime/tasks.json) |
+| Cooperative tasks vs Go 1.22 | 1M switches: **29 ms** vs Go's 85 ms; memory at 100K tasks: 4.57 KB vs Go's **2.56 KB** | [`runtime/tasks.json`](bench/results/runtime/tasks.json) |
 | Local LLM serving | RTX 5090, Qwen4-35B-A3B NV4 (4-bit W4A4 vs BF16, lossless DFlash 2 drafting): **439.1 tok/s** solo, **9,170 tok/s** at 32 concurrent JSONL requests; 16-chat Qwen3-4B on 4070 TiS: vLLM leads (832 vs 732 tok/s) | [VokBench](https://bench.vok.sh) · [`ai/serving.json`](bench/results/ai/serving.json) |
 
 ## Maturity (Developer Preview `0.y.z`)

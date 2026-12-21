@@ -35,6 +35,7 @@ MCowBQYDK2VwAyEAdwcKqm0X6A8WCccxZHayrytzJzTflmvwLaKZG4UhzBM=
 -----END PUBLIC KEY-----
 EOF
 curl -fsSL https://vok.sh/api/releases -o releases.json
+# Decode the hex signature (`xxd` is in the `xxd` package on Debian/Ubuntu) and verify:
 curl -fsSL https://vok.sh/api/releases.sig | tr -d '[:space:]' | xxd -r -p > releases.sig
 openssl pkeyutl -verify -pubin -inkey vok-release.pub.pem -rawin -in releases.json -sigfile releases.sig
 
@@ -136,7 +137,7 @@ is running finishes on the code that it started with.
 ## 6. Check, format and build it
 
 ```sh
-vok check main.vok       # the errors, with their source lines, and no run
+vok check main.vok       # type-checks and runs affected tests (add --types to skip tests)
 vok fmt main.vok         # lay out the file
 vok build --release main.vok -o hello
 ./hello

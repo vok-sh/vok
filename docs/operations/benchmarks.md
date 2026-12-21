@@ -151,7 +151,7 @@ process, in memory and on disk. Polars and DuckDB do the same work in Python (`b
 
 ### AI inference
 
-For current verified cross-engine LLM runs across 15 engines and 35 GPUs, see [VokBench](https://bench.vok.sh/) and [Local AI inference](/inference).
+For current verified cross-engine LLM runs across 15 engines and 35 GPUs, see [VokBench](https://bench.vok.sh/) and [Local AI inference](https://vok.sh/inference).
 
 :::vokbench-table{data="vokbench" model="qwen4-35b-a3b"}
 **Qwen4-35B-A3B** (NVFP4, verified VokBench runs):

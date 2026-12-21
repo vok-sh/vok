@@ -176,7 +176,7 @@ An unlimited OS stack does not permit unbounded language recursion. Task stacks 
 
 ## Limits
 
-- **Tasks.** A task costs 4.4 KB at 100,000 tasks (`bench/tasks`), against 2.5 KB for a goroutine. Each task has its
+- **Tasks.** A task costs 4.57 KB at 100,000 tasks (`bench/tasks`), against 2.56 KB for a goroutine. Each task has its
   own guarded stack, and a stack costs at least one 4 KiB page.
 - **Escape analysis.** The compiler borrows const bindings and reuses unique buffers. A Ref whose object does not escape
   a function is still a heap object.
