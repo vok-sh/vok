@@ -1,7 +1,3 @@
----
-title: "Two months with a language nobody else uses: compiler, libc, DB, and GPU kernels"
-description: "What happened when a 27-year solo developer started a language from scratch, built a compiler, libc, HTAP database, ML stack, and cross-surface app framework in it, and shipped it to production."
----
 # Two months with a language nobody else uses: compiler, libc, DB, and GPU kernels
 
 I have been building enterprise software since 2000, and today I run giz.ai by myself. Running an AI product alone means half of every day goes to plumbing instead of models. One user request crosses TypeScript in the browser, Python orchestration, C++ and CUDA, ComfyUI, and StarRocks for analytics. Every new model release brings another packaging break, GPUs sit idle on serialization, and when a single ComfyUI machine dies overnight, dozens of video jobs fail in a row.
