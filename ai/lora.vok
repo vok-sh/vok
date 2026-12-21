@@ -2,13 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // @vok/ai/lora: the one reader of LoRA files. It reads every common layout (PEFT's and diffusers' lora_A and lora_B,
-// kohya's lora_down and lora_up with an alpha, ComfyUI's diffusion_model prefix, kohya's names with underscores), scales
-// each by alpha / rank and its strength, and stacks several files into one low-rank update a linear: A's rows and B's
+// PEFT's target_parameters 3D MoE ParamWrapper layout, llama.cpp GGUF LoRA adapters, kohya's lora_down and lora_up with
+// an alpha, ComfyUI's diffusion_model prefix, kohya's names with underscores), scales each by alpha / rank (or rsLoRA's
+// alpha / sqrt(rank)) and its strength, and stacks several files into one low-rank update a linear: A's rows and B's
 // columns after each other, so N LoRAs cost one product of rank r1 + .. + rN. A model asks for a linear by its own
 // name, as several of the file's linears when the model fuses them (`to_q`, `to_k`, `to_v` of one QKV: their B
-// block-diagonal). A model merges the update into a weight (W + B A) or keeps it beside (Linear's a and b).
+// block-diagonal), or as an ExpertTarget for stacked MoE experts.
 import * as Safetensors from "@vok/ai/netops/safetensors";
 import {Stored} from "@vok/ai/netops/safetensors";
+import * as Gguf from "@vok/ai/netops/gguf";
 import * as TensorCore from "./tensor/core.vok";
 import * as TensorLazy from "./tensor/lazy.vok";
 import * as TensorRandom from "./tensor/random.vok";
@@ -24,20 +26,34 @@ import * as Math from "vok/math";
 
 /** A LoRA file and the strength it is applied at (1: as trained; 0 adds nothing; below 0 subtracts). */
 export type Spec = { path: string; strength: f64; };
-/** A linear's update in one file: its down (A [rank, in]) and up (B [out, rank]) tensors and its scale, alpha / rank
- * times the file's strength. */
+/** A linear's update in one file: its down (A [rank, in] or [E, rank, in]) and up (B [out, rank] or [E, out, rank])
+ * tensors and its scale, alpha / rank times the file's strength. */
 export type Pair = { down: Stored; up: Stored; scale: f64; };
+/** A ParamWrapper pair whose exact parameter name on `module` (e.g. `gate_up_proj` vs `down_proj` under nested
+ * `target_parameters`) is resolved against the model's target shapes in `Lora.resolve`. */
+export type Pending = { module: string; candidates: Vec<string>; pair: Pair; };
 /** Several LoRA files read as one: each file's pairs by the model's name of their linear. */
-export type Lora = { files: Vec<Map<string, Pair>>; paths: Vec<string>; };
+export type Lora = { files: Vec<Map<string, Pair>>; pending: Vec<Vec<Pending>>; paths: Vec<string>; };
+/** A model linear target passed to `Lora.resolve` and `Lora.fitsTargets`. For dense linears `experts` is 0; for stacked
+ * MoE expert linears `experts` is the total routed expert count, with `expertOut` rows and `inputs` columns per expert. */
+export type Target = { sources: Vec<string>; experts: i64; expertOut: i64; inputs: i64; isGateUp: bool; };
+/** A stacked MoE expert linear target spanning routed experts `[epStart, epStart + epCount)` of `totalRouted`, plus an
+ * optional trailing shared expert (`hasShared`) at local index `epCount`. */
+export type ExpertTarget = {
+    routedPrefix: string; routedNames: Vec<string>; sharedNames: Vec<string>;
+    totalRouted: i64; epStart: i64; epCount: i64; hasShared: bool;
+    expertOut: i64; inputs: i64; isGateUp: bool; interleaved: bool;
+};
 
 /** No LoRA. */
-export function none(): Lora { return { files: [], paths: [] }; }
+export function none(): Lora { return { files: [], pending: [], paths: [] }; }
 /** The LoRAs `specs`, their tensors read when a model asks for them. */
 export function lora(specs: Vec<Spec>): Lora throws string {
     let l = none();
     for (const s of specs) {
         if (s.strength === 0) { continue; }
-        l.files.push(pairsIn(s.path, s.strength)); l.paths.push(s.path);
+        const read = pairsIn(s.path, s.strength);
+        l.files.push(read.pairs); l.pending.push(read.pending); l.paths.push(s.path);
     }
     return l;
 }
@@ -61,8 +77,8 @@ function validLoraPath(path: string, allowAbsolute: bool): bool {
     return true;
 }
 /** The LoRAs of a request (`loras`): a list of `{ path, strength }` (strength 1 when it has none) or of "PATH" or
- * "PATH:STRENGTH" texts, or a form field's one text of them apart by commas. A path is a .safetensors file or a PEFT
- * folder (adapter_config.json beside adapter_model.safetensors). */
+ * "PATH:STRENGTH" texts, or a form field's one text of them apart by commas. A path is a .safetensors file, a .gguf
+ * LoRA adapter file, or a PEFT folder (adapter_config.json beside adapter_model.safetensors). */
 export function specsOf(j: Json, allowAbsolute: bool = false): Vec<Spec> throws string {
     let texts: Vec<string> = []; let out: Vec<Spec> = [];
     if (j.kind === "array") {
@@ -83,11 +99,11 @@ export function specsOf(j: Json, allowAbsolute: bool = false): Vec<Spec> throws 
         if (!validLoraPath(s.path, allowAbsolute)) {
             throw `the LoRA path ${s.path} is not allowed`;
         }
-        if (!s.path.endsWith(".safetensors")) {
+        if (!s.path.endsWith(".safetensors") && !s.path.endsWith(".gguf")) {
             const parts = s.path.split("/");
             const leaf = parts[parts.length - 1];
             if (leaf.includes(".") || !sys.exists(`${s.path}/adapter_config.json`)) {
-                throw `the LoRA ${s.path} is not a .safetensors file or a PEFT folder`;
+                throw `the LoRA ${s.path} is not a .safetensors file, a .gguf file, or a PEFT folder`;
             }
         }
     }
@@ -95,7 +111,7 @@ export function specsOf(j: Json, allowAbsolute: bool = false): Vec<Spec> throws 
 }
 /** The tensors its files hold beside their pairs, by name (a later file's over an earlier one's): what a distillation
  * replaces whole or adds to the model (pi-H3: its last blocks' linears as INT8, every AdaLN table, the final layer and a
- * pixel head). A PEFT folder holds none. */
+ * pixel head). A PEFT folder or GGUF adapter holds none. */
 export function Lora.others(self: Lora): Map<string, Stored> throws string {
     let out = new Map<string, Stored>();
     for (const path of self.paths) {
@@ -121,23 +137,99 @@ const PREFIXES = ["diffusion_model.", "model.diffusion_model.", "transformer.", 
 // A text encoder's pairs, which a diffusion model's LoRA may carry: its encoder runs without them.
 const TEXT = ["lora_te", "text_encoder", "te_", "te1_", "te2_"];
 
-/** File `path`'s pairs by their linear's name without its trainer's prefix, each scaled by alpha / rank (1 without an
- * alpha) and `strength`. A file with a pair it cannot apply (DoRA's magnitude, LoHa, LoKr) is refused. */
-function pairsIn(path: string, strength: f64): Map<string, Pair> throws string {
-    // A PEFT folder: its adapter_model.safetensors, every pair scaled by its config's lora_alpha / r (rsLoRA: / sqrt r).
-    const peft = sys.exists(`${path}/adapter_config.json`);
-    let folderScale = 1.0;
-    if (peft) {
-        const config = Safetensors.jsonAt(`${path}/adapter_config.json`);
+/** Looks up a module's value in a PEFT `rank_pattern` or `alpha_pattern` map (exact match or longest suffix). */
+function patternValue(pat: Map<string, f64>, name: string, fallback: f64): f64 {
+    if (pat.size === 0) { return fallback; }
+    const exact = pat.get(name);
+    if (exact !== undefined) { return exact!; }
+    let bestLen: i64 = -1; let best = fallback;
+    for (const [k, v] of pat) {
+        if ((name.endsWith(`.${k}`) || name.endsWith(k)) && k.byteLength > bestLen) {
+            bestLen = k.byteLength; best = v;
+        }
+    }
+    return best;
+}
+/** Reads a JSON object of numeric values (`rank_pattern` or `alpha_pattern`). */
+function numberPattern(j: Json): Map<string, f64> {
+    let out = new Map<string, f64>();
+    if (j.kind !== "object") { return out; }
+    for (const k of j.keys()) {
+        const v = j.field(k).numberOr(-1.0);
+        if (v > 0.0) { out.set(k, v); }
+    }
+    return out;
+}
+/** Strips trailing `.base_layer` wrapper segments inserted by nested PEFT `ParamWrapper` layers. */
+function stripBaseLayers(name: string): string {
+    let out = name;
+    while (out.endsWith(".base_layer")) {
+        out = out.byteSlice(0, out.byteLength - 11);
+    }
+    return out;
+}
+/** Returns the unique candidate parameter names from PEFT's `target_parameters` that match module `mod`. */
+function matchTargetParams(targets: Vec<string>, mod: string, nested: bool, packedOr3d: bool): Vec<string> {
+    let out: Vec<string> = [];
+    for (const tp of targets) {
+        const dot = tp.lastIndexOf(".");
+        let param = "";
+        if (dot >= 0) {
+            const tpMod = tp.byteSlice(0, dot);
+            const tpParam = tp.byteSlice(dot + 1, tp.byteLength);
+            if (mod === tpMod || mod.endsWith(`.${tpMod}`) || tpMod.endsWith(`.${mod}`)) { param = tpParam; }
+        } else if (nested || packedOr3d) {
+            param = tp;
+        }
+        if (param !== "" && !out.includes(param)) { out.push(param); }
+    }
+    return out;
+}
+
+/** File `path`'s pairs by their linear's name without its trainer's prefix, each scaled by alpha / rank (or rsLoRA's
+ * alpha / sqrt(rank); 1 without an alpha) and `strength`. A file with a pair it cannot apply (DoRA's magnitude, LoHa,
+ * LoKr) is refused. */
+function pairsIn(path: string, strength: f64): { pairs: Map<string, Pair>; pending: Vec<Pending>; } throws string {
+    let pairs = new Map<string, Pair>();
+    let pending: Vec<Pending> = [];
+    if (path.endsWith(".gguf")) {
+        const g = Gguf.read(path);
+        const loaded = g.loraTensors();
+        for (const p of loaded.pairs) {
+            const rank = p.down.shape.length === 3 ? p.down.shape[1] : (p.down.shape.length > 0 ? p.down.shape[0] : 0);
+            if (rank <= 0) { throw `${path}: ${p.name} has non-positive rank`; }
+            const scale = loaded.alpha > 0.0 ? loaded.alpha / f64(rank) : 1.0;
+            pairs.set(p.name, { down: p.down, up: p.up, scale: scale * strength });
+        }
+        return { pairs: pairs, pending: pending };
+    }
+    // A PEFT folder (or an adapter_model.safetensors sitting beside adapter_config.json): read config for scaling,
+    // per-module patterns, and target_parameters.
+    let configPath = ""; let weightsPath = path;
+    if (sys.exists(`${path}/adapter_config.json`)) {
+        configPath = `${path}/adapter_config.json`; weightsPath = `${path}/${ADAPTER}`;
+    } else if (Path.basename(path) === ADAPTER && sys.exists(`${Path.dirname(path)}/adapter_config.json`)) {
+        configPath = `${Path.dirname(path)}/adapter_config.json`;
+    }
+    let defaultR = 8.0; let defaultAlpha = 8.0; let useRs = false; let folderScale = 1.0;
+    let rankPat = new Map<string, f64>(); let alphaPat = new Map<string, f64>();
+    let targetParams: Vec<string> = [];
+    if (configPath !== "") {
+        const config = Safetensors.jsonAt(configPath);
         if (config.field("peft_type").text() !== "LORA" || config.field("use_dora").booleanOr(false)) {
             throw `${path}: a PEFT adapter of LoRA (not DoRA) is read`;
         }
-        if (config.field("alpha_pattern").keys().length > 0 || config.field("rank_pattern").keys().length > 0) {
-            throw `${path}: ranks or alphas by module are not read yet`;
+        defaultR = f64(config.field("r").integerOr(8));
+        defaultAlpha = config.field("lora_alpha").numberOr(defaultR);
+        useRs = config.field("use_rslora").booleanOr(false);
+        if (defaultR <= 0.0) { throw `${path}: PEFT LoRA rank must be positive`; }
+        folderScale = useRs ? defaultAlpha / sqrt(defaultR) : defaultAlpha / defaultR;
+        rankPat = numberPattern(config.field("rank_pattern"));
+        alphaPat = numberPattern(config.field("alpha_pattern"));
+        for (const tp of config.field("target_parameters").list()) {
+            const name = tp.text();
+            if (name !== "") { targetParams.push(name); }
         }
-        const r = f64(config.field("r").integerOr(8)); const alpha = config.field("lora_alpha").numberOr(r);
-        if (r <= 0) { throw `${path}: PEFT LoRA rank must be positive`; }
-        folderScale = config.field("use_rslora").booleanOr(false) ? alpha / sqrt(r) : alpha / r;
     } else {
         const meta = Safetensors.metadataIn(path).field("lora_config").text();
         if (meta !== "") {
@@ -149,8 +241,7 @@ function pairsIn(path: string, strength: f64): Map<string, Pair> throws string {
             if (r > 0) { folderScale = alpha / r; }
         }
     }
-    const named = Safetensors.byName(Safetensors.storedIn(peft ? `${path}/adapter_model.safetensors` : path));
-    let pairs = new Map<string, Pair>();
+    const named = Safetensors.byName(Safetensors.storedIn(weightsPath));
     for (const [name, s] of named) {
         // A run of @vok/ai/llm/learn keeps its optimizers' tensors beside the adapter, under train.
         if (name.startsWith("train.")) { continue; }
@@ -162,22 +253,54 @@ function pairsIn(path: string, strength: f64): Map<string, Pair> throws string {
             const base = name.byteSlice(0, name.byteLength - DOWNS[i].byteLength);
             const up = named.get(`${base}${UPS[i]}`);
             if (up === undefined) { throw `${path}: ${name} has no ${UPS[i]}`; }
-            if (s.shape.length === 0 || s.shape[0] <= 0) { throw `${path}: ${name} has non-positive rank`; }
-            const alpha = named.get(`${base}.alpha`);
-            const rank = f64(s.shape[0]);
-            const scale = alpha !== undefined ? f64((alpha.read(0, 1))[0]) / rank : folderScale;
+            const tensorRank = s.shape.length === 3 ? s.shape[1] : (s.shape.length > 0 ? s.shape[0] : 0);
+            if (tensorRank <= 0) { throw `${path}: ${name} has non-positive rank`; }
             const own = modelName(base);
-            if (own !== "") { pairs.set(own, { down: s, up: up, scale: scale * strength }); }
+            if (own === "") { continue; }
+            const mod = stripBaseLayers(own);
+            const nested = mod !== own;
+            const modR = configPath !== "" ? patternValue(rankPat, mod, defaultR) : f64(tensorRank);
+            const modAlpha = configPath !== "" ? patternValue(alphaPat, mod, defaultAlpha) : modR;
+            const alpha = named.get(`${base}.alpha`);
+            const scale = alpha !== undefined
+                ? f64((alpha.read(0, 1))[0]) / f64(tensorRank)
+                : (configPath !== "" ? (useRs ? modAlpha / sqrt(modR) : modAlpha / modR) : folderScale);
+            const pair: Pair = { down: s, up: up, scale: scale * strength };
+            const packedOr3d = s.shape.length === 3 || (s.shape.length === 2 && up.shape.length === 2 && s.shape[0] > i64(modR));
+            const matched = targetParams.length > 0 ? matchTargetParams(targetParams, mod, nested, packedOr3d) : [];
+            if (matched.length === 1 && !nested) {
+                const pName = matched[0];
+                pairs.set(pName === "weight" ? mod : `${mod}.${pName}`, pair);
+            } else if (matched.length > 1 || nested) {
+                pending.push({ module: mod, candidates: matched, pair: pair });
+            } else {
+                pairs.set(mod, pair);
+            }
         }
     }
-    if (pairs.size === 0) { throw `${path}: no LoRA pairs (lora_A and lora_B, or lora_down and lora_up)`; }
-    return pairs;
+    if (pairs.size === 0 && pending.length === 0) {
+        throw `${path}: no LoRA pairs (lora_A and lora_B, or lora_down and lora_up)`;
+    }
+    return { pairs: pairs, pending: pending };
 }
 /** The model's name of a file's linear `base`: without its trainer's prefix, "" for a text encoder's. */
 function modelName(base: string): string {
     for (const t of TEXT) { if (base.startsWith(t)) { return ""; } }
     for (const p of PREFIXES) { if (base.startsWith(p)) { return base.byteSlice(p.byteLength, base.byteLength); } }
     return base;
+}
+/** Returns the `...experts` module prefix of a stacked MoE linear's `sources`, or `""` for a non-expert linear. */
+function routedPrefixOf(sources: Vec<string>): string {
+    for (const s of sources) {
+        const at = s.indexOf(".experts.");
+        if (at >= 0) { return s.byteSlice(0, at + 8); }
+        if (s.endsWith(".experts")) { return s; }
+    }
+    return "";
+}
+/** Whether `name` is an integer expert index text (`"0"`, `"12"`, ...). */
+function isNumericSegment(name: string): bool {
+    return name !== "" && parseI64(name).kind === "ok";
 }
 /** File `file`'s pair of the model's linear `name`: by its name, or (kohya) its name with underscores for dots. */
 function Lora.pairOf(self: Lora, file: i64, name: string): Option<Pair> {
@@ -242,6 +365,48 @@ export function Lora.merged(self: Lora, w: Tensor, parts: Vec<string>): Tensor t
     const sum = TensorCore.lazyMatmul(pair[1], false, pair[0], false).add(TensorLazy.lazy(w));
     return sum.evalIn(w.dtype());
 }
+type Wrapper = { from: string; to: string; found: bool; };
+/** Discovers the adapter->checkpoint wrapper prefix pair from the first name with a matching tail of 3+ segments. */
+function discoverWrapper(self: Lora, known: Set<string>, weights: Vec<string>): Wrapper {
+    const suffixed = (name: string): string => {
+        for (const w of weights) { if (w.endsWith(`.${name}`)) { return w; } }
+        return "";
+    };
+    const scanName = (name: string): Wrapper => {
+        if (known.has(name) || suffixed(name) !== "") { return { from: "", to: "", found: false }; }
+        const parts = name.split(".");
+        for (const i of range(1, parts.length - 2)) {
+            const tail = parts.slice(i, parts.length).join(".");
+            const w = known.has(tail) ? tail : suffixed(tail);
+            if (w === "") { continue; }
+            return { from: `${parts.slice(0, i).join(".")}.`, to: w.byteSlice(0, w.byteLength - tail.byteLength), found: true };
+        }
+        return { from: "", to: "", found: false };
+    };
+    for (const f of self.files) {
+        for (const [name, _] of f) {
+            const hit = scanName(name);
+            if (hit.found) { return hit; }
+        }
+    }
+    for (const pends of self.pending) {
+        for (const p of pends) {
+            const hit = scanName(p.module);
+            if (hit.found) { return hit; }
+        }
+    }
+    return { from: "", to: "", found: false };
+}
+function remapName(name: string, known: Set<string>, weights: Vec<string>, from: string, to: string, found: bool): string {
+    if (known.has(name)) { return name; }
+    for (const w of weights) { if (w.endsWith(`.${name}`)) { return w; } }
+    let own = found && name.startsWith(from) ? `${to}${name.byteSlice(from.byteLength, name.byteLength)}` : name;
+    if (!known.has(own) && own.endsWith("lm_head")) {
+        const head = `${own.byteSlice(0, own.byteLength - 7)}unembed`;
+        if (known.has(head)) { own = head; }
+    }
+    return own;
+}
 /** The LoRAs with each linear named as the checkpoint of `weights` (its tensors' names without ".weight") names it:
  * an adapter of a bare model (PEFT on a LlamaModel, as LLM2Vec's) names `layers.0.mlp.up_proj` where the checkpoint
  * has `model.layers.0.mlp.up_proj`. An adapter of the model under another wrapper (Tinker's `language_model.` where
@@ -250,42 +415,145 @@ export function Lora.merged(self: Lora, w: Tensor, parts: Vec<string>): Tensor t
  * where only that is known. */
 export function Lora.named(self: Lora, weights: Vec<string>): Lora {
     let known = new Set<string>(); for (const w of weights) { known.add(w); }
-    const suffixed = (name: string): string => {
-        for (const w of weights) { if (w.endsWith(`.${name}`)) { return w; } }
-        return "";
-    };
-    // The adapter's wrapper and the checkpoint's.
-    let from = ""; let to = ""; let found = false;
-    for (const f of self.files) {
-        for (const [name, _] of f) {
-            if (found || known.has(name) || suffixed(name) !== "") { continue; }
-            const parts = name.split(".");
-            for (const i of range(1, parts.length - 2)) {
-                const tail = parts.slice(i, parts.length).join(".");
-                const w = known.has(tail) ? tail : suffixed(tail);
-                if (w === "") { continue; }
-                from = `${parts.slice(0, i).join(".")}.`; to = w.byteSlice(0, w.byteLength - tail.byteLength);
-                found = true; break;
-            }
-        }
-    }
-    let out: Lora = { files: [], paths: self.paths };
-    for (const f of self.files) {
+    const wrap = discoverWrapper(self, known, weights);
+    let out: Lora = { files: [], pending: [], paths: self.paths };
+    for (const i of range(0, self.files.length)) {
         let renamed = new Map<string, Pair>();
-        for (const [name, p] of f) {
-            let own = known.has(name) ? name : suffixed(name);
-            if (own === "") {
-                own = found && name.startsWith(from) ? `${to}${name.byteSlice(from.byteLength, name.byteLength)}` : name;
-            }
-            if (!known.has(own) && own.endsWith("lm_head")) {
-                const head = `${own.byteSlice(0, own.byteLength - 7)}unembed`;
-                if (known.has(head)) { own = head; }
-            }
-            renamed.set(own, p);
+        for (const [name, p] of self.files[i]) {
+            renamed.set(remapName(name, known, weights, wrap.from, wrap.to, wrap.found), p);
         }
-        out.files.push(renamed);
+        let rp: Vec<Pending> = [];
+        for (const pend of self.pending[i]) {
+            rp.push({
+                module: remapName(pend.module, known, weights, wrap.from, wrap.to, wrap.found),
+                candidates: pend.candidates,
+                pair: pend.pair
+            });
+        }
+        out.files.push(renamed); out.pending.push(rp);
     }
     return out;
+}
+type ExpertChild = { fullName: string; paramName: string; experts: i64; expertOut: i64; inputs: i64; };
+/** Whether pair `p` matches a stacked expert parameter's `(experts, expertOut, inputs)` shape (3D native or 2D PEFT packed). */
+function matchesExpertShape(p: Pair, experts: i64, expertOut: i64, inputs: i64): bool {
+    if (experts <= 0) { return false; }
+    if (p.down.shape.length === 3 && p.up.shape.length === 3) {
+        return p.down.shape[0] === experts && p.up.shape[0] === experts
+            && p.down.shape[2] === inputs && p.up.shape[1] === expertOut
+            && p.down.shape[1] === p.up.shape[2] && p.down.shape[1] > 0;
+    }
+    if (p.down.shape.length === 2 && p.up.shape.length === 2) {
+        return p.down.shape[1] === inputs && p.up.shape[0] === expertOut
+            && p.down.shape[0] === p.up.shape[1] && p.down.shape[0] > 0 && p.down.shape[0] % experts === 0;
+    }
+    return false;
+}
+function addExpertChild(byModule: mut Map<string, Vec<ExpertChild>>, mod: string, child: ExpertChild): void {
+    let list = byModule.get(mod) ?? [];
+    for (const c of list) { if (c.fullName === child.fullName) { return; } }
+    list.push(child);
+    byModule.set(mod, list);
+}
+/** Resolves wrapper prefixes and binds PEFT `target_parameters` (including nested `ParamWrapper` pairs and bare
+ * `adapter_model.safetensors` files lacking `adapter_config.json`) against the model's `targets`. */
+export function Lora.resolve(self: Lora, targets: Vec<Target>): Lora {
+    let weights: Vec<string> = [];
+    let known = new Set<string>();
+    let byModule = new Map<string, Vec<ExpertChild>>();
+    for (const t of targets) {
+        for (const s of t.sources) {
+            if (!known.has(s)) { known.add(s); weights.push(s); }
+        }
+        if (t.experts > 0) {
+            const pfx = routedPrefixOf(t.sources);
+            if (pfx === "") { continue; }
+            if (!known.has(pfx)) { known.add(pfx); weights.push(pfx); }
+            let sawDirect = false;
+            for (const s of t.sources) {
+                if (!s.startsWith(`${pfx}.`)) { continue; }
+                const sub = s.byteSlice(pfx.byteLength + 1, s.byteLength);
+                if (sub.includes(".") || isNumericSegment(sub)) { continue; }
+                sawDirect = true;
+                addExpertChild(byModule, pfx, { fullName: s, paramName: sub, experts: t.experts, expertOut: t.expertOut, inputs: t.inputs });
+            }
+            if (!sawDirect) {
+                const param = t.isGateUp ? "gate_up_proj" : "down_proj";
+                const full = `${pfx}.${param}`;
+                if (!known.has(full)) { known.add(full); weights.push(full); }
+                addExpertChild(byModule, pfx, { fullName: full, paramName: param, experts: t.experts, expertOut: t.expertOut, inputs: t.inputs });
+            }
+            if (t.isGateUp && t.expertOut % 2 === 0) {
+                for (const halfName of ["gate_proj", "up_proj"]) {
+                    const full = `${pfx}.${halfName}`;
+                    if (!known.has(full)) { known.add(full); weights.push(full); }
+                    addExpertChild(byModule, pfx, { fullName: full, paramName: halfName, experts: t.experts, expertOut: t.expertOut / 2, inputs: t.inputs });
+                }
+            }
+        }
+    }
+    const named = self.named(weights);
+    let out: Lora = { files: [], pending: [], paths: named.paths };
+    for (const i of range(0, named.files.length)) {
+        let resolved = new Map<string, Pair>();
+        let leftPending: Vec<Pending> = [];
+        for (const [name, p] of named.files[i]) {
+            const children = byModule.get(name);
+            if (!known.has(name) || children !== undefined) {
+                if (children !== undefined) {
+                    let hits: Vec<ExpertChild> = [];
+                    for (const ch of children!) {
+                        if (matchesExpertShape(p, ch.experts, ch.expertOut, ch.inputs)) { hits.push(ch); }
+                    }
+                    if (hits.length === 1) { resolved.set(hits[0].fullName, p); continue; }
+                }
+            }
+            resolved.set(name, p);
+        }
+        for (const pend of named.pending[i]) {
+            const children = byModule.get(pend.module);
+            if (children !== undefined) {
+                let hits: Vec<ExpertChild> = [];
+                for (const ch of children!) {
+                    if (pend.candidates.length > 0 && !pend.candidates.includes(ch.paramName)) { continue; }
+                    if (matchesExpertShape(pend.pair, ch.experts, ch.expertOut, ch.inputs)) { hits.push(ch); }
+                }
+                if (hits.length === 1) { resolved.set(hits[0].fullName, pend.pair); continue; }
+            }
+            const fallback = pend.candidates.length > 0 ? `${pend.module}.${pend.candidates[0]}` : pend.module;
+            resolved.set(fallback, pend.pair);
+        }
+        out.files.push(resolved); out.pending.push(leftPending);
+    }
+    return out;
+}
+/** Refuses the LoRA when a file adapts a linear that is not one of the model's `targets`. */
+export function Lora.fitsTargets(self: Lora, targets: Vec<Target>): void throws string {
+    let known = new Set<string>();
+    const addName = (name: string): void => { known.add(name); known.add(name.replaceAll(".", "_")); };
+    for (const t of targets) {
+        for (const s of t.sources) { addName(s); }
+        if (t.experts > 0) {
+            const pfx = routedPrefixOf(t.sources);
+            if (pfx === "") { continue; }
+            const names = t.isGateUp
+                ? ["gate_up_proj", "gate_proj", "up_proj", "w13_weight", "gate_up_proj_blocks"]
+                : ["down_proj", "w2_weight", "down_proj_blocks"];
+            for (const n of names) { addName(`${pfx}.${n}`); }
+            const kinds = t.isGateUp ? ["gate_proj", "up_proj", "w1", "w3"] : ["down_proj", "w2"];
+            for (const e of range(0, t.experts)) {
+                for (const k of kinds) { addName(`${pfx}.${e}.${k}`); }
+            }
+        }
+    }
+    for (const f of range(0, self.files.length)) {
+        let left: Vec<string> = [];
+        for (const [name, _] of self.files[f]) { if (!known.has(name)) { left.push(name); } }
+        for (const pend of self.pending[f]) { left.push(pend.module); }
+        if (left.length > 0) {
+            throw `${self.paths[f]}: ${left.length} of its linears are not this model's (${left.slice(0, Math.minI64(3, left.length)).join(", ")})`;
+        }
+    }
 }
 /** Refuses the LoRA when a file adapts a linear that is not one of the model's `linears` (its names as Lora.pair takes
  * them): a LoRA of another model, applied in part, would draw what its trainer never saw. */
@@ -295,8 +563,214 @@ export function Lora.fits(self: Lora, linears: Vec<string>): void throws string 
     for (const f of range(0, self.files.length)) {
         let left: Vec<string> = [];
         for (const [name, _] of self.files[f]) { if (!known.has(name)) { left.push(name); } }
+        for (const pend of self.pending[f]) { left.push(pend.module); }
         if (left.length > 0) {
             throw `${self.paths[f]}: ${left.length} of its linears are not this model's (${left.slice(0, Math.minI64(3, left.length)).join(", ")})`;
+        }
+    }
+}
+
+/** Builds an `ExpertTarget` descriptor for a stacked MoE linear from its checkpoint `sources` and geometry. */
+export function expertTarget(
+    sources: Vec<string>, totalRouted: i64, epStart: i64, epCount: i64, hasShared: bool,
+    expertOut: i64, inputs: i64, isGateUp: bool, interleaved: bool
+): ExpertTarget {
+    const pfx = routedPrefixOf(sources);
+    let routedNames: Vec<string> = []; let sharedNames: Vec<string> = [];
+    for (const s of sources) {
+        if (pfx !== "" && s.startsWith(`${pfx}.`)) {
+            const sub = s.byteSlice(pfx.byteLength + 1, s.byteLength);
+            if (!sub.includes(".") && !isNumericSegment(sub) && !routedNames.includes(s)) {
+                routedNames.push(s);
+            }
+        } else if (s !== pfx) {
+            sharedNames.push(s);
+        }
+    }
+    if (routedNames.length === 0 && pfx !== "") {
+        routedNames.push(`${pfx}.${isGateUp ? "gate_up_proj" : "down_proj"}`);
+    }
+    return {
+        routedPrefix: pfx, routedNames: routedNames, sharedNames: sharedNames,
+        totalRouted: totalRouted, epStart: epStart, epCount: epCount, hasShared: hasShared,
+        expertOut: expertOut, inputs: inputs, isGateUp: isGateUp, interleaved: interleaved
+    };
+}
+function shapeText(shape: Vec<i64>): string {
+    return `[${shape.map((d: i64): string => `${d}`).join(", ")}]`;
+}
+type ExpertSource = { name: string; pair: Pair; kind: string; rank: i64; expectedOut: i64; localExpert: i64; half: i64; };
+/** Validates a whole-stack expert LoRA pair and returns its layout (`stack3d`, `peft2d`, or `dense2d`) and per-expert rank. */
+function classifyStackPair(path: string, name: string, p: Pair, experts: i64, expectedOut: i64, inputs: i64): { kind: string; rank: i64; } throws string {
+    if (p.down.shape.length === 3 && p.up.shape.length === 3) {
+        if (p.down.shape[0] !== experts || p.up.shape[0] !== experts
+            || p.down.shape[2] !== inputs || p.up.shape[1] !== expectedOut
+            || p.down.shape[1] !== p.up.shape[2] || p.down.shape[1] <= 0) {
+            throw `${path}: ${name}: expected 3D expert LoRA A [${experts}, r, ${inputs}] / B [${experts}, ${expectedOut}, r], got A ${shapeText(p.down.shape)} / B ${shapeText(p.up.shape)}`;
+        }
+        return { kind: "stack3d", rank: p.down.shape[1] };
+    }
+    if (p.down.shape.length === 2 && p.up.shape.length === 2) {
+        if (p.down.shape[1] !== inputs || p.down.shape[0] !== p.up.shape[1] || p.down.shape[0] <= 0) {
+            throw `${path}: ${name}: incompatible expert LoRA shapes A ${shapeText(p.down.shape)} / B ${shapeText(p.up.shape)} for [${expectedOut}, ${inputs}]`;
+        }
+        if (p.up.shape[0] === expectedOut && p.down.shape[0] % experts === 0) {
+            return { kind: "peft2d", rank: p.down.shape[0] / experts };
+        }
+        if (p.up.shape[0] === experts * expectedOut) {
+            return { kind: "dense2d", rank: p.down.shape[0] };
+        }
+    }
+    throw `${path}: ${name}: a LoRA of A ${shapeText(p.down.shape)} / B ${shapeText(p.up.shape)} does not match ${experts} experts of [${expectedOut}, ${inputs}]`;
+}
+function validateSinglePair(path: string, name: string, p: Pair, expectedOut: i64, inputs: i64): i64 throws string {
+    if (p.down.shape.length !== 2 || p.up.shape.length !== 2
+        || p.down.shape[1] !== inputs || p.up.shape[0] !== expectedOut
+        || p.down.shape[0] !== p.up.shape[1] || p.down.shape[0] <= 0) {
+        throw `${path}: ${name}: a LoRA of A ${shapeText(p.down.shape)} / B ${shapeText(p.up.shape)} does not match [${expectedOut}, ${inputs}]`;
+    }
+    return p.down.shape[0];
+}
+/** Collects all validated adapter pairs in file `f` that contribute to stacked MoE `target`. */
+function collectExpertSources(self: Lora, f: i64, target: ExpertTarget): Vec<ExpertSource> throws string {
+    let out: Vec<ExpertSource> = [];
+    const path = self.paths[f];
+    // 1. Whole-stack routed expert pairs (3D native, PEFT 2D packed, or dense 2D over stacked rows).
+    for (const rName of target.routedNames) {
+        const p = self.pairOf(f, rName);
+        if (p === undefined) { continue; }
+        const c = classifyStackPair(path, rName, p!, target.totalRouted, target.expertOut, target.inputs);
+        out.push({ name: rName, pair: p!, kind: c.kind, rank: c.rank, expectedOut: target.expertOut, localExpert: -1, half: 0 });
+    }
+    // 2. Separate stacked gate/up pairs (e.g. GGUF `ffn_gate_exps` + `ffn_up_exps`).
+    if (target.isGateUp && target.routedPrefix !== "" && target.expertOut % 2 === 0) {
+        const halfOut = target.expertOut / 2;
+        const halves = [["gate_proj", "1"], ["up_proj", "2"]];
+        for (const h of halves) {
+            const name = `${target.routedPrefix}.${h[0]}`;
+            const p = self.pairOf(f, name);
+            if (p === undefined) { continue; }
+            const c = classifyStackPair(path, name, p!, target.totalRouted, halfOut, target.inputs);
+            out.push({ name: name, pair: p!, kind: c.kind, rank: c.rank, expectedOut: halfOut, localExpert: -1, half: parseI64(h[1]).valueOr(0) });
+        }
+    }
+    // 3. Per-expert 2D pairs (Tinker / Mixtral / Qwen3-MoE).
+    if (target.routedPrefix !== "") {
+        const kinds = target.isGateUp && target.expertOut % 2 === 0
+            ? [["gate_proj", "1"], ["w1", "1"], ["up_proj", "2"], ["w3", "2"]]
+            : [["down_proj", "0"], ["w2", "0"]];
+        for (const le of range(0, target.epCount)) {
+            const ge = target.epStart + le;
+            for (const kd of kinds) {
+                const half = parseI64(kd[1]).valueOr(0);
+                const name = `${target.routedPrefix}.${ge}.${kd[0]}`;
+                const p = self.pairOf(f, name);
+                if (p === undefined) { continue; }
+                const expOut = half === 0 ? target.expertOut : target.expertOut / 2;
+                const r = validateSinglePair(path, name, p!, expOut, target.inputs);
+                out.push({ name: name, pair: p!, kind: "single2d", rank: r, expectedOut: expOut, localExpert: le, half: half });
+            }
+        }
+    }
+    // 4. Shared expert 2D pairs fused at local expert index `epCount`.
+    if (target.hasShared && target.sharedNames.length > 0) {
+        const splitShared = target.isGateUp && target.sharedNames.length === 2 && target.expertOut % 2 === 0;
+        for (const j of range(0, target.sharedNames.length)) {
+            const name = target.sharedNames[j];
+            const p = self.pairOf(f, name);
+            if (p === undefined) { continue; }
+            const half = splitShared ? j + 1 : 0;
+            const expOut = half === 0 ? target.expertOut : target.expertOut / 2;
+            const r = validateSinglePair(path, name, p!, expOut, target.inputs);
+            out.push({ name: name, pair: p!, kind: "single2d", rank: r, expectedOut: expOut, localExpert: target.epCount, half: half });
+        }
+    }
+    return out;
+}
+/** Computes the per-expert rank needed for `target` across all files in `self` without reading tensor payloads (0 if none). */
+export function Lora.expertRank(self: Lora, target: ExpertTarget): i64 throws string {
+    const localExperts = target.epCount + (target.hasShared ? 1 : 0);
+    if (localExperts <= 0) { return 0; }
+    let used: Vec<i64> = new Array(localExperts).fill(0);
+    for (const f of range(0, self.files.length)) {
+        for (const src of collectExpertSources(self, f, target)) {
+            if (src.localExpert >= 0) {
+                used[src.localExpert] += src.rank;
+            } else {
+                for (const le of range(0, target.epCount)) { used[le] += src.rank; }
+            }
+        }
+    }
+    let best: i64 = 0;
+    for (const u of used) { if (u > best) { best = u; } }
+    return best;
+}
+function copyExpertARow(
+    aOut: mut Vec<f32>, dstBase: i64, src: Vec<f32>, srcOff: i64, inW: i64,
+    rowBuf: mut Vec<f32>, rotate?: (row: mut Vec<f32>) => void
+): void {
+    if (rotate !== undefined) {
+        for (const c of range(0, inW)) { rowBuf[c] = src[srcOff + c]; }
+        rotate!(rowBuf);
+        for (const c of range(0, inW)) { aOut[dstBase + c] = rowBuf[c]; }
+    } else {
+        for (const c of range(0, inW)) { aOut[dstBase + c] = src[srcOff + c]; }
+    }
+}
+/** Unpacks every expert LoRA factor in `self` matching `target` into contiguous F32 buffers `aOut`
+ * (`[adapters, localExperts, rank, inputs]`) and `bOut` (`[adapters, localExperts, expertOut, rank]`) at
+ * `adapterOffset`. Each source tensor is read once. `scale` is folded into `bOut`, and `rotate` (when given) is applied
+ * to each A row in place. */
+export function Lora.expertFactors(
+    self: Lora, target: ExpertTarget, rank: i64, aOut: mut Vec<f32>, bOut: mut Vec<f32>,
+    adapterOffset: i64, rotate?: (row: mut Vec<f32>) => void
+): void throws string {
+    const localExperts = target.epCount + (target.hasShared ? 1 : 0);
+    const inW = target.inputs; const outW = target.expertOut; const halfOut = outW / 2;
+    const totalE = target.totalRouted;
+    let used: Vec<i64> = new Array(localExperts).fill(0);
+    let rowBuf: Vec<f32> = new Array(inW).fill(0.0);
+    const dstRow = (half: i64, o: i64): i64 => {
+        if (half === 0) { return o; }
+        if (half === 1) { return target.interleaved ? 2 * o : o; }
+        return target.interleaved ? 2 * o + 1 : halfOut + o;
+    };
+    for (const f of range(0, self.files.length)) {
+        for (const src of collectExpertSources(self, f, target)) {
+            const p = src.pair; const r = src.rank; const sc = p.scale; const expOut = src.expectedOut;
+            let aElems: i64 = 1; for (const d of p.down.shape) { aElems *= d; }
+            let bElems: i64 = 1; for (const d of p.up.shape) { bElems *= d; }
+            const aData = p.down.read(0, aElems);
+            const bData = p.up.read(0, bElems);
+            if (src.localExpert >= 0) {
+                const le = src.localExpert; const rOff = used[le];
+                const bank = adapterOffset * localExperts + le;
+                for (const k of range(0, r)) { copyExpertARow(aOut, (bank * rank + rOff + k) * inW, aData, k * inW, inW, rowBuf, rotate); }
+                for (const o of range(0, expOut)) {
+                    const bDst = (bank * outW + dstRow(src.half, o)) * rank + rOff;
+                    for (const k of range(0, r)) { bOut[bDst + k] = f64(bData[o * r + k]) * sc; }
+                }
+                used[le] = rOff + r;
+                continue;
+            }
+            for (const le of range(0, target.epCount)) {
+                const ge = target.epStart + le; const rOff = used[le];
+                const bank = adapterOffset * localExperts + le;
+                for (const k of range(0, r)) {
+                    const aOff = src.kind === "dense2d" ? k * inW : (ge * r + k) * inW;
+                    copyExpertARow(aOut, (bank * rank + rOff + k) * inW, aData, aOff, inW, rowBuf, rotate);
+                }
+                for (const o of range(0, expOut)) {
+                    const bDst = (bank * outW + dstRow(src.half, o)) * rank + rOff;
+                    for (const k of range(0, r)) {
+                        const v = src.kind === "peft2d"
+                            ? bData[o * (r * totalE) + k * totalE + ge]
+                            : bData[(ge * expOut + o) * r + k];
+                        bOut[bDst + k] = f64(v) * sc;
+                    }
+                }
+                used[le] = rOff + r;
+            }
         }
     }
 }

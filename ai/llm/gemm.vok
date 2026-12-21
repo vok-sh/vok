@@ -5358,8 +5358,112 @@ function singleLinear(
 }
 /** The index of w among the engine's linears with LoRAs, or -1: -1 too in a step whose rows are all the base
  * model's (EngineLora.live). */
-function loraOf(e: Engine, w: DeviceLinear): i64 {
+export function loraOf(e: Engine, w: DeviceLinear): i64 {
     return e.lora.live && w.id >= 0 && w.id < e.lora.at.length ? e.lora.at[w.id] : -1;
+}
+/** Launches the per-expert LoRA update `y[row] += (x[xRow] @ A[lora, ex]^T) @ B[lora, ex]^T` for active MoE rows.
+ * Supports resident/tiered unit routing (`unitsAt` + optional `slotsAt`), direct F_GMAP routing (`ur === 1`),
+ * host-routed waves (`fixedExpert >= 0` + `slotsAt`), gathered input reads (`gatherX`), and F32/BF16/F16 activations. */
+export function expertLora(
+    e: Engine, g: Gpu, w: DeviceLinear, x: u64, y: u64, active: i64, ur: i64, each: i64,
+    unitsAt: u64, slotsAt: u64, firstRow: i64, gatherX: bool, fixedExpert: i64 = -1,
+    xElem: i64 = K.E_F32, yElem: i64 = K.E_F32
+): void {
+    const at = loraOf(e, w);
+    if (at < 0 || active <= 0) { return; }
+    const l = e.lora;
+    const r = l.ranks[at];
+    const experts = l.experts[at];
+    const outN = w.n / experts;
+    const hasSlots = slotsAt !== 0u;
+    const hasFixed = fixedExpert >= 0;
+    const low = g.compile(
+        `llm expert_lora_low ${w.k} ${r} ${experts} ${ur} ${each} ${gatherX} ${hasSlots} ${hasFixed} ${xElem}`,
+        (): Kernel => expertLoraLowKernel(w.k, r, experts, ur, each, gatherX, hasSlots, hasFixed, xElem)
+    );
+    let lowArgs: Vec<u64> = [l.low[0].address(), x, l.a[at].address(), l.rows[0].address()];
+    if (!hasFixed) { lowArgs.push(unitsAt); }
+    if (hasSlots) { lowArgs.push(slotsAt); }
+    lowArgs.push(u64(active * r));
+    if (hasFixed) { lowArgs.push(u64(fixedExpert)); }
+    if (!hasSlots) { lowArgs.push(u64(firstRow)); }
+    g.launch(low, (active * r + 3) / 4, 128, lowArgs);
+    const high = g.compile(
+        `llm expert_lora_high ${outN} ${r} ${experts} ${ur} ${each} ${hasSlots} ${hasFixed} ${yElem}`,
+        (): Kernel => expertLoraHighKernel(outN, r, experts, ur, each, hasSlots, hasFixed, yElem)
+    );
+    let highArgs: Vec<u64> = [y, l.low[0].address(), l.b[at].address(), l.rows[0].address()];
+    if (!hasFixed) { highArgs.push(unitsAt); }
+    if (hasSlots) { highArgs.push(slotsAt); }
+    highArgs.push(u64(active * outN));
+    if (hasFixed) { highArgs.push(u64(fixedExpert)); }
+    if (!hasSlots) { highArgs.push(u64(firstRow)); }
+    g.launch(high, (active * outN + 255) / 256, 256, highArgs);
+}
+/** Warp i of `total` (active * r): low[row, j] = x[xRow] . A[lora(tok), ex, j] over `inputs`. */
+function expertLoraLowKernel(
+    inputs: i64, r: i64, experts: i64, ur: i64, each: i64, gatherX: bool, hasSlots: bool, fixedExpert: bool, xElem: i64
+): Kernel {
+    let k = K.kernel("expert_lora_low", 128);
+    const low = k.buffer("low", K.E_F32); const x = k.buffer("x", xElem); const a = k.buffer("a", K.E_F32);
+    const which = k.buffer("rows", K.E_I32);
+    const units = !fixedExpert ? k.buffer("units", K.E_F32) : -1;
+    const slots = hasSlots ? k.buffer("slots", K.E_F32) : -1;
+    const total = k.scalar("total");
+    const fixedEx = fixedExpert ? k.scalar("fixed_ex") : -1;
+    const firstRow = !hasSlots ? k.scalar("first_row") : -1;
+    const lane = k.and(k.tid(), k.long(31)); const i = k.add(k.mul(k.gid(), k.long(4)), k.ushr(k.tid(), k.long(5)));
+    k.when(k.lt(i, total));
+    const row = k.udiv(i, k.long(r)); const j = k.urem(i, k.long(r));
+    const ex = fixedExpert ? fixedEx : k.to(K.I64, k.load(units, ur === 1 ? row : k.udiv(row, k.long(ur))));
+    const tok = hasSlots ? k.to(K.I64, k.load(slots, row)) : k.udiv(k.add(firstRow, row), k.long(each));
+    const sum = k.variable(k.float(0));
+    const valid = k.both(k.both(k.ge(ex, k.long(0)), k.lt(ex, k.long(experts))), k.ge(tok, k.long(0)));
+    k.when(valid);
+    const lora = k.to(K.I64, k.load(which, tok));
+    k.when(k.ge(lora, k.long(0)));
+    const xRow = gatherX ? tok : row;
+    const from = k.mul(k.add(k.mul(k.add(k.mul(lora, k.long(experts)), ex), k.long(r)), j), k.long(inputs));
+    const c = k.repeat(lane, k.long(inputs), k.long(32));
+    k.set(sum, k.fma(k.load(x, k.add(k.mul(xRow, k.long(inputs)), c)), k.load(a, k.add(from, c)), k.get(sum)));
+    k.next();
+    k.end();
+    k.end();
+    const total2 = k.warpSum(k.get(sum));
+    k.when(k.lt(lane, k.long(1))); k.store(low, i, total2); k.end();
+    k.end(); return k;
+}
+/** Thread i of `total` (active * outN): y[row, o] += low[row] . B[lora(tok), ex, o] over `r`. */
+function expertLoraHighKernel(
+    outN: i64, r: i64, experts: i64, ur: i64, each: i64, hasSlots: bool, fixedExpert: bool, yElem: i64
+): Kernel {
+    let k = K.kernel("expert_lora_high", 256);
+    const y = k.buffer("y", yElem); const low = k.buffer("low", K.E_F32); const b = k.buffer("b", K.E_F32);
+    const which = k.buffer("rows", K.E_I32);
+    const units = !fixedExpert ? k.buffer("units", K.E_F32) : -1;
+    const slots = hasSlots ? k.buffer("slots", K.E_F32) : -1;
+    const total = k.scalar("total");
+    const fixedEx = fixedExpert ? k.scalar("fixed_ex") : -1;
+    const firstRow = !hasSlots ? k.scalar("first_row") : -1;
+    const i = k.add(k.mul(k.gid(), k.long(256)), k.tid());
+    k.when(k.lt(i, total));
+    const row = k.udiv(i, k.long(outN)); const o = k.urem(i, k.long(outN));
+    const ex = fixedExpert ? fixedEx : k.to(K.I64, k.load(units, ur === 1 ? row : k.udiv(row, k.long(ur))));
+    const tok = hasSlots ? k.to(K.I64, k.load(slots, row)) : k.udiv(k.add(firstRow, row), k.long(each));
+    const valid = k.both(k.both(k.ge(ex, k.long(0)), k.lt(ex, k.long(experts))), k.ge(tok, k.long(0)));
+    k.when(valid);
+    const lora = k.to(K.I64, k.load(which, tok));
+    k.when(k.ge(lora, k.long(0)));
+    let sum = k.float(0);
+    const from = k.mul(k.add(k.mul(k.add(k.mul(lora, k.long(experts)), ex), k.long(outN)), o), k.long(r));
+    for (const j of range(0, r)) {
+        sum = k.fma(k.load(low, k.add(k.mul(row, k.long(r)), k.long(j))), k.load(b, k.add(from, k.long(j))), sum);
+    }
+    const at = k.add(k.mul(row, k.long(outN)), o);
+    k.store(y, at, k.add(k.load(y, at), sum));
+    k.end();
+    k.end();
+    k.end(); return k;
 }
 /** The index of w's bias among the model's small tensors, or -1. */
 function biasOf(e: Engine, w: DeviceLinear): i64 { return w.id >= 0 ? e.model.biases.get(w.id) ?? -1 : -1; }
