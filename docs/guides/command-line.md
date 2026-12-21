@@ -218,7 +218,9 @@ bad.vok:2:11: error E_TYPE in main: type mismatch: expected i64, got string
 | 2 | A usage error (for example, no FILE). |
 
 For JSON diagnostics without tests, use `vok check --json FILE`
-([agents](#source-diagnostics-as-json)). To check many files and run no tests, use
+([agents](#source-diagnostics-as-json)). Use `vok check --fix FILE...` to apply verified compiler fixes
+(such as `const` to `let` in `.vok` files) and to auto-patch raw CSS values to theme tokens and missing WCAG attributes
+in `.vhtml` files. To check many files and run no tests, use
 `vok check --types FILE...`. To fail CI on any compiler warning in your project (including unhandled
 `throws` calls reported as `W_UNHANDLED_THROW`), pass `--deny-warnings` (combinable with `--types` or `--json`):
 

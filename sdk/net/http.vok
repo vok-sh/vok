@@ -3843,8 +3843,9 @@ export type Balancer = {
 };
 /** How a balancer treats failures. `waitMs`: the longest wait for a response head (0: none). `retries`: more tries of an idempotent request
  * when an upstream answers with a status in `retryOn`. `replaceOn`: statuses (and an upstream that cannot be reached, as 502) whose answer
- * is replaced by the page `fallback` serves at "/", with the status kept. */
-export type Policy = { waitMs: i64; retries: i64; retryOn: Vec<i64>; replaceOn: Vec<i64>; fallback: Option<Origin>; };
+ * is replaced by the page `fallback` serves at "/", with the status kept. `connectWaitMs`: optional millisecond budget to wait and retry
+ * when every upstream refuses connection before taking bytes (e.g. during a rolling restart). */
+export type Policy = { waitMs: i64; retries: i64; retryOn: Vec<i64>; replaceOn: Vec<i64>; fallback: Option<Origin>; connectWaitMs?: i64; };
 /** A policy that changes nothing. */
 export function plainPolicy(): Policy {
     return { waitMs: 0, retries: 0, retryOn: [], replaceOn: [], fallback: undefined };
@@ -3958,30 +3959,51 @@ export function Balancer.keepingHost(self: Balancer): Balancer {
 /** The response head of the next upstream in turn that can be reached, its body still to be read. A request that no upstream took
  * (no connection was made, or it was refused) goes to the next. An idempotent request (GET, HEAD, OPTIONS, PUT, DELETE) that failed
  * on one goes to the next too, and one that got a status of the policy's `retryOn` goes again (to the next upstream, the same one
- * when it is alone) up to `retries` more times; another request is not sent twice. */
+ * when it is alone) up to `retries` more times; another request is not sent twice. When `policy.connectWaitMs` is positive and every
+ * upstream failed before taking request bytes (`!failed.sent`), retries with capped backoff until `connectWaitMs` elapses. */
 export function Balancer.open(self: Balancer, request: Request): Incoming throws HttpError {
     const upstreams = Memory.load(self._upstreams);
     if (upstreams.length + self._standby.length === 0) {
         throw failure(STATUS_BAD_GATEWAY, "bad gateway");
     }
     const again = idempotent(request.method);
-    const order = self.order(upstreams.length);
     const policy = self._policy;
-    const tries = order.length > policy.retries + 1 ? order.length : policy.retries + 1;
-    for (const k of range(0, tries)) {
-        const i = order[k % order.length];
-        try { const incoming = openOn(
-            self._pool,
-            self.at(upstreams, i),
-            self.hostFor(self.at(upstreams, i), request),
-            proxied(request),
-            policy.waitMs
-        ); if (!again || k + 1 === tries || !policy.retryOn.includes(incoming.status)) {
-            return incoming;
-        }
-            incoming.dispose(); } catch (failed) { self.hold(i);
+    const connectWaitMs = policy.connectWaitMs ?? 0;
+    const deadline = connectWaitMs > 0 ? Task.now() + connectWaitMs : 0;
+    let delayMs: i64 = 50;
+    while (true) {
+        const current = Memory.load(self._upstreams);
+        const order = self.order(current.length);
+        const tries = order.length > policy.retries + 1 ? order.length : policy.retries + 1;
+        let retryConnect = false;
+        let anySent = false;
+        for (const k of range(0, tries)) {
+            const i = order[k % order.length];
+            try {
+                const target = self.at(current, i);
+                const incoming = openOn(
+                    self._pool,
+                    target,
+                    self.hostFor(target, request),
+                    proxied(request),
+                    policy.waitMs
+                );
+                if (!again || k + 1 === tries || !policy.retryOn.includes(incoming.status)) {
+                    return incoming;
+                }
+                incoming.dispose();
+            } catch (failed) {
+                self.hold(i);
                 // A request no upstream received goes to the next one, whatever its method.
-                if (!again && failed.sent) { throw failure(STATUS_BAD_GATEWAY, "bad gateway"); } }
+                if (!again && failed.sent) { throw failure(STATUS_BAD_GATEWAY, "bad gateway"); }
+                if (failed.sent) { anySent = true; } else { retryConnect = true; }
+            }
+        }
+        if (!retryConnect || anySent || deadline <= 0) { break; }
+        const remaining = deadline - Task.now();
+        if (remaining <= 0) { break; }
+        Task.sleep(remaining < delayMs ? remaining : delayMs);
+        delayMs = delayMs * 2 < 250 ? delayMs * 2 : 250;
     }
     throw failure(STATUS_BAD_GATEWAY, "bad gateway");
 }
@@ -4240,25 +4262,39 @@ function relayed(incoming: Incoming, relay: Relay): ReplyPlan {
 /** The upgrade of a request: a connection of its own to the first upstream that can be reached, the request sent as it is (Connection
  * and Upgrade name the protocol), and, when the upstream answers 101, its bytes and the client's carried both ways until either ends. */
 function Balancer.tunnel(self: Balancer, request: Request, relay: Relay): ReplyPlan {
-    const upstreams = Memory.load(self._upstreams);
-    for (const i of self.order(upstreams.length)) {
-        const host = self.hostFor(self.at(upstreams, i), request);
-        const dial = self._pool._dial;
-        let stream: Stream;
-        try { wireChecked(request.method, host, request.path, request.headers); } catch { return self.unreachable(relay); }
-        try { stream = dial(self.at(upstreams, i)); } catch { self.hold(i); continue; }
-        let out = utf8(`${request.method} ${request.path} HTTP/1.1\r\n`);
-        headLine(out, "host", host);
-        for (const h of request.headers) { if (!sameName(h.name, "host")) { headLine(out, h.name, h.value); } }
-        out += b"\r\n";
-        try { stream.write(out); } catch { stream.dispose(); self.hold(i); continue; }
-        let c = reading(stream);
-        let line: StatusHead;
-        try { line = statusHead(c); } catch { stream.dispose(); self.hold(i); continue; }
-        if (line.status === STATUS_SWITCHING_PROTOCOLS) { return tunnelled(stream, c, line, relay); }
-        let f: Framing;
-        try { f = responseFraming(line, false); } catch { stream.dispose(); self.hold(i); continue; }
-        return relayed(incomingHead(line, c, f, false), relay);
+    const dial = self._pool._dial;
+    const connectWaitMs = self._policy.connectWaitMs ?? 0;
+    const deadline = connectWaitMs > 0 ? Task.now() + connectWaitMs : 0;
+    let delayMs: i64 = 50;
+    while (true) {
+        const upstreams = Memory.load(self._upstreams);
+        if (upstreams.length + self._standby.length === 0) { break; }
+        let retryConnect = false;
+        let anySent = false;
+        for (const i of self.order(upstreams.length)) {
+            const target = self.at(upstreams, i);
+            const host = self.hostFor(target, request);
+            let stream: Stream;
+            try { wireChecked(request.method, host, request.path, request.headers); } catch { return self.unreachable(relay); }
+            try { stream = dial(target); } catch { self.hold(i); retryConnect = true; continue; }
+            let out = utf8(`${request.method} ${request.path} HTTP/1.1\r\n`);
+            headLine(out, "host", host);
+            for (const h of request.headers) { if (!sameName(h.name, "host")) { headLine(out, h.name, h.value); } }
+            out += b"\r\n";
+            try { stream.write(out); } catch { stream.dispose(); self.hold(i); anySent = true; continue; }
+            let c = reading(stream);
+            let line: StatusHead;
+            try { line = statusHead(c); } catch { stream.dispose(); self.hold(i); anySent = true; continue; }
+            if (line.status === STATUS_SWITCHING_PROTOCOLS) { return tunnelled(stream, c, line, relay); }
+            let f: Framing;
+            try { f = responseFraming(line, false); } catch { stream.dispose(); self.hold(i); anySent = true; continue; }
+            return relayed(incomingHead(line, c, f, false), relay);
+        }
+        if (!retryConnect || anySent || deadline <= 0) { break; }
+        const remaining = deadline - Task.now();
+        if (remaining <= 0) { break; }
+        Task.sleep(remaining < delayMs ? remaining : delayMs);
+        delayMs = delayMs * 2 < 250 ? delayMs * 2 : 250;
     }
     return self.unreachable(relay);
 }

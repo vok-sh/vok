@@ -14,7 +14,7 @@
 
 </div>
 
-Vok compiles TypeScript (`.ts`) and Vok (`.vok`) through LLVM to standalone native binaries with its own freestanding C library (`runtime/libc/`), cooperative `World` tasks, and stateful live web reload (`.vhtml`). The same **Apache-2.0** repository also includes modular packages for GPU kernels (`hw/`), local LLM/media inference (`ai/`), and a PostgreSQL-wire database (`db/`), all bootstrapping from source with no cloud account (`bin/vok bootstrap`). Three optional commercial add-on packages in the registry (`@vok/compute`, `@vok/desk`, `@vok/license`) use `LicenseRef-Vok` and are hidden by default in `vok component list`.
+Vok compiles TypeScript (`.ts`) and Vok (`.vok`) through LLVM to standalone native binaries with its own freestanding C library (`runtime/libc/`), cooperative `World` tasks, and stateful live web reload (`.vhtml`). The same **Apache-2.0** repository also includes modular packages for GPU kernels (`hw/`), local LLM/media inference (`ai/`), and a PostgreSQL-wire database (`db/`), all bootstrapping from source with no cloud account (`bin/vok bootstrap`). Three optional commercial add-on packages in the registry (`@vok/compute`, `@vok/desk`, `@vok/license`) use `LicenseRef-Vok`; they are hidden by default in `vok component list` and appear under `vok component list --all` in release installs (a source checkout holds only the Apache-2.0 components).
 
 Values (`type`, `string`, `bytes`, `Vec<T>`) are copy-on-write with zero GC pauses and call-site `mut` aliasing rejection (`E_BORROW`), while opt-in `class` (`Ref<T>`) handles shared mutable graphs in a thread-isolated per-World GC:
 
@@ -154,7 +154,7 @@ Prebuilt modular binaries for all targets are distributed from [vok.sh/packages]
 ## Build from source
 
 Read [the contributor guide](CONTRIBUTING.md#build-and-test) for prerequisites, bootstrap, formatting and test commands.
-The shortest source checkout loop is:
+The shortest source checkout loop (bootstrapping the compiler and building the CLI from source takes a few minutes on the first cold run; subsequent incremental runs finish in ~1 s) is:
 
 ```sh
 # Ubuntu 24.04 / Debian 13+ prerequisites (LLVM 15+ required, 18+ recommended;
@@ -181,7 +181,7 @@ Ask questions in [Discussions](https://github.com/vok-sh/vok/discussions), repor
 in a public issue. See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a change, [GOVERNANCE.md](GOVERNANCE.md) for
 who decides and how releases are made, and the [changelog](https://vok.sh/changelog) for release notes.
 
-This repository is [Apache-2.0](LICENSE) — including `ai/`, `db/`, `fs/`, and `storage/`, with no license keys or GPU limits. Three optional commercial add-on packages in the registry (`@vok/compute`, `@vok/desk`, `@vok/license`) carry `LicenseRef-Vok` and are hidden by default in `vok component list` (pass `--all` to view them). Check [NOTICE](NOTICE) and [REUSE.toml](REUSE.toml) for third-party terms.
+This repository is [Apache-2.0](LICENSE) — including `ai/`, `db/`, `fs/`, and `storage/`, with no license keys or GPU limits. Three optional commercial add-on packages in the release registry (`@vok/compute`, `@vok/desk`, `@vok/license`) carry `LicenseRef-Vok` and are hidden by default in `vok component list` (pass `--all` on a release install to view them; a source checkout only carries Apache-2.0 components). Check [NOTICE](NOTICE) and [REUSE.toml](REUSE.toml) for third-party terms.
 
 ## Migrating from Gizlang
 

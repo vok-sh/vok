@@ -10,7 +10,7 @@ All results are self-measured on our hardware. None is an official submission to
 
 ## Results at a glance
 
-View the rendered [live tables on vok.sh](https://vok.sh/docs/operations/benchmarks), or open the recorded JSON files, machine details, and test conditions directly on GitHub (the `:::bench{...}` blocks below render as interactive tables on `vok.sh`):
+View the rendered [live tables on vok.sh](https://vok.sh/docs/operations/benchmarks), or open the recorded JSON files, machine details, and test conditions directly in [`bench/results/`](https://github.com/vok-sh/vok/tree/main/bench/results) on GitHub:
 
 | Suite | Summary | Recorded JSON | How to reproduce |
 | --- | --- | --- | --- |
