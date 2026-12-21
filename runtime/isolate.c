@@ -146,16 +146,17 @@ static int filter(int tenant, int offline) {
     program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 1, 0);
     program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
     program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
-    /* New machine code: mprotect to executable, and executable memory not
-     * backed by a file, are refused (files are executable only in CODE). */
+    /* New machine code: mprotect to executable, anonymous executable mmap,
+     * and writable+executable file mmap are refused (files are executable only in CODE). */
     program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mprotect, 0, 4);
     program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]));
     program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, 0, 1);
     program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
     program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
-    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mmap, 0, 6);
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mmap, 0, 7);
     program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]));
-    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, 0, 3);
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, 0, 4);
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, PROT_WRITE, 2, 0);
     program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[3]));
     program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, MAP_ANONYMOUS, 0, 1);
     program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
@@ -164,12 +165,15 @@ static int filter(int tenant, int offline) {
     /* clone3 is not available, so threads come from clone (glibc falls back
      * on ENOSYS), whose flags in arg 0 the filter can see: threads are
      * allowed, new namespaces are not. */
+#ifndef CLONE_NEWTIME
+#define CLONE_NEWTIME 0x00000080
+#endif
     program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone3, 0, 1);
     program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (ENOSYS & SECCOMP_RET_DATA));
     program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone, 0, 3);
     program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
     program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K,
-        CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWCGROUP, 0, 1);
+        CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWCGROUP | CLONE_NEWTIME, 0, 1);
     program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
     program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
     struct sock_fprog fprog = { (unsigned short)n, program };
@@ -387,7 +391,7 @@ static int landlock(const char *reads, const char *writes) {
     int ruleset = (int)syscall(444, &attr, sizeof(attr), 0);
     if (ruleset < 0) return -1;
     int failed = landlock_paths(ruleset, reads, LANDLOCK_EXECUTE | LANDLOCK_READ_FILE | LANDLOCK_READ_DIR, handled)
-        || landlock_paths(ruleset, writes, handled, handled)
+        || landlock_paths(ruleset, writes, handled & ~LANDLOCK_EXECUTE, handled)
         || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
         || syscall(446 /* landlock_restrict_self */, ruleset, 0);
     int saved = errno; close(ruleset); errno = saved;
@@ -624,14 +628,29 @@ void vok_confine_if_asked(void) {
     fprintf(stderr, "vok: cannot confine this process: the sandbox profile was refused\n");
 #elif defined(_WIN32)
     (void)offline;
-    /* A program started with the variables by another program: it starts itself again at Low integrity. */
-    const char *low = getenv("VOK_CONFINE_LOW");
+    /* A program started with the variables by another program: verify actual token integrity level
+     * instead of trusting an inherited environment variable. */
     char *kept = writes ? _strdup(writes) : NULL; char *places = reads ? _strdup(reads) : NULL;
-    /* _putenv changes the C library's environment and the system's, which a started program inherits. */
     _putenv("VOK_CONFINE_READ="); _putenv("VOK_CONFINE_WRITE=");
     _putenv("VOK_CONFINE_NETWORK="); _putenv("VOK_CONFINE_LOW=");
-    if (low && strcmp(low, "1") == 0) return;  /* this program again, at Low integrity */
-    _putenv("VOK_CONFINE_LOW=1");
+    {
+        HANDLE tok = NULL;
+        int is_low = 0;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+            DWORD need = 0;
+            GetTokenInformation(tok, TokenIntegrityLevel, NULL, 0, &need);
+            if (need > 0 && need < 4096) {
+                BYTE buf[4096];
+                if (GetTokenInformation(tok, TokenIntegrityLevel, buf, need, &need)) {
+                    PTOKEN_MANDATORY_LABEL label = (PTOKEN_MANDATORY_LABEL)buf;
+                    DWORD rid = *GetSidSubAuthority(label->Label.Sid, (DWORD)(UCHAR)(*GetSidSubAuthorityCount(label->Label.Sid) - 1));
+                    if (rid <= SECURITY_MANDATORY_LOW_RID) is_low = 1;
+                }
+            }
+            CloseHandle(tok);
+        }
+        if (is_low) { free(kept); free(places); return; }
+    }
     exit(confined_low(places, kept, GetCommandLineW()));
 #else
     (void)reads; (void)writes; (void)offline;

@@ -89,7 +89,7 @@ download() { # URL FILE
 		if [ -n "$KEY" ]; then curl --proto '=https' --tlsv1.2 --compressed -fL $curl_bar --retry 3 -H "Authorization: Bearer $KEY" -o "$2" "$1"
 		else curl --proto '=https' --tlsv1.2 --compressed -fL $curl_bar --retry 3 -o "$2" "$1"; fi
 	elif command -v wget >/dev/null 2>&1; then
-		if [ -n "$KEY" ]; then wget --https-only -q --header="Authorization: Bearer $KEY" -O "$2" "$1"
+		if [ -n "$KEY" ]; then wget --https-only --max-redirect=0 -q --header="Authorization: Bearer $KEY" -O "$2" "$1"
 		else wget --https-only -q -O "$2" "$1"; fi
 	elif command -v node >/dev/null 2>&1; then
 		# The npm package runs this script, so Node.js is there even where curl and wget are not (node:*-slim, a minimal WSL).

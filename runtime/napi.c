@@ -208,6 +208,7 @@ NAPI_EXPORT napi_status napi_create_string_utf8(napi_env env, const char *s, siz
 NAPI_EXPORT napi_status napi_create_string_latin1(napi_env env, const char *s, size_t n, napi_value *r) {
     if (!s && n) return done(napi_invalid_arg);
     n = s ? text_length(s, n) : 0;
+    if (n > (SIZE_MAX - 1) / 2) return done(napi_invalid_arg);
     char *u = must(malloc(n * 2 + 1)); size_t k = 0;
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
@@ -221,6 +222,7 @@ NAPI_EXPORT napi_status napi_create_string_utf16(napi_env env, const uint16_t *s
     if (!s && n) return done(napi_invalid_arg);
     if (s && n == NAPI_AUTO_LENGTH) { n = 0; while (s[n]) n++; }
     if (!s) n = 0;
+    if (n > (SIZE_MAX - 1) / 3) return done(napi_invalid_arg);
     char *u = must(malloc(n * 3 + 1)); size_t k = 0;
     for (size_t i = 0; i < n; i++) {
         uint32_t c = s[i];
