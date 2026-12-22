@@ -6,11 +6,13 @@
 // its own X and P; VokBrowser, which speaks the rest natively, runs it alone in the realm of a page that has such
 // elements, its X and P native (browser/client.vok).
 (D, X, P) => {
-  const EL = new Map(
-      JSON.parse(D.documentElement.dataset.elements || "[]").map((
-        [tag, script, style],
-      ) => [tag, { script, style, promise: null }]),
-    ),
+  const EL = new Map(),
+    // A page lists only the elements it shows: one opened in place brings its own list (Kernel.arrive).
+    elRead = () => {
+      for (const [tag, script, style] of JSON.parse(D.documentElement.dataset.elements || "[]")) {
+        if (!EL.has(tag)) EL.set(tag, { script, style, promise: null });
+      }
+    },
     elLoad = (tag) => {
       if (customElements.get(tag)) return Promise.resolve();
       const entry = EL.get(tag);
@@ -90,24 +92,24 @@
       }
     },
     B = "[data-props],[data-on]";
-  if (EL.size) {
-    elScan();
-    D.querySelectorAll(B).forEach(T);
-    new MutationObserver((m) => {
-      let added = false;
-      for (const r of m) {
-        if (r.type == "attributes") T(r.target);
-        else if (r.addedNodes.length) {
-          added = true;
-          for (const n of r.addedNodes) {
-            if (n.nodeType == 1) {
-              if (n.matches(B)) T(n);
-              n.querySelectorAll(B).forEach(T);
-            }
+  elRead();
+  elScan();
+  D.querySelectorAll(B).forEach(T);
+  new MutationObserver((m) => {
+    elRead();
+    let added = false;
+    for (const r of m) {
+      if (r.type == "attributes") T(r.target);
+      else if (r.addedNodes.length) {
+        added = true;
+        for (const n of r.addedNodes) {
+          if (n.nodeType == 1) {
+            if (n.matches(B)) T(n);
+            n.querySelectorAll(B).forEach(T);
           }
         }
       }
-      if (added) elScan();
-    }).observe(D, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-props", "data-on"] });
-  }
+    }
+    if (added) elScan();
+  }).observe(D, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-props", "data-on"] });
 }
