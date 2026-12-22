@@ -101,7 +101,7 @@ import {
     writeBlocks
 } from "./gpu.vok";
 import * as Block from "./block.vok";
-import {keepPicks, keepTops, readSent, settlePle, writeSentTokens} from "./sent.vok";
+import {drawPicks, keepPicks, keepTopK, keepTops, readSent, settlePle, writeSentTokens} from "./sent.vok";
 import * as DSpark from "./models/deepseek/dspark.vok";
 import {vocabularyOf} from "./grammar.vok";
 import * as Script from "./script.vok";
@@ -130,6 +130,7 @@ import {
     pick,
     ranked,
     residual,
+    topKDist,
     padKeyed,
     padToken,
     rowKey,
@@ -1410,7 +1411,8 @@ export function Engine.busy(self: Engine): bool {
     return self.queue.waiting.length > 0 || self.queue.turns.some(t => t.id >= 0);
 }
 /** Whether the step after the coming draft pass can be sent behind it (sent.vok): the host then knows all of that step
- * but the drafts. Every request in turn drafts, none waits, and each picks its most likely token. */
+ * but the drafts. Every request in turn drafts, none waits, and each picks its most likely token or draws one of its
+ * most likely few, which the GPU finds. */
 function sends(self: Engine, anchors: Vec<i64>, width: i64): bool {
     const m = self.model; const g = m.gpu;
     if (g === undefined || width < 1 || anchors.length === 0 || self.queue.waiting.length > 0 || g.profiling()
@@ -1421,7 +1423,8 @@ function sends(self: Engine, anchors: Vec<i64>, width: i64): bool {
     for (const s of range(0, self.slots)) {
         const t = self.queue.turns[s]; const sampling = t.request.sampling;
         if (t.id < 0) { continue; }
-        if (!anchors.includes(s) || self.lengths[s] + width + 1 >= self.context || sampling.temperature !== 0.0
+        const few = sampling.topK >= 1 && sampling.topK <= RowOps.CAND_TOPK_MAX;
+        if (!anchors.includes(s) || self.lengths[s] + width + 1 >= self.context || (sampling.temperature !== 0.0 && !few)
             || shaped(sampling) || sampling.calls !== undefined) { return false; }
     }
     return true;
@@ -1430,6 +1433,7 @@ function sends(self: Engine, anchors: Vec<i64>, width: i64): bool {
  * from one to the other alone, and Engine.advance reads both at once (receive). False: nothing was launched. */
 function send(self: mut Engine, anchors: Vec<i64>, tokens: Vec<i64>, width: i64): bool throws string {
     const g = self.model.gpu!; const count = anchors.length; const drafted = count * width;
+    const turns = self.queue.turns;
     // The drafts' tokens are not known yet: the anchor's stands in for each.
     for (const i of range(0, count)) {
         const held: Guess = { token: tokens[i], q: { ids: [tokens[i]], weights: [1.0] } };
@@ -1440,32 +1444,56 @@ function send(self: mut Engine, anchors: Vec<i64>, tokens: Vec<i64>, width: i64)
         for (const s of anchors) { self.queue.guesses[s] = []; }
         return false;
     }
+    // Where a request draws its tokens, so are its drafts drawn, in the order Gpu.blockDrafted takes from its state.
+    const drawn = anchors.some(s => turns[s].request.sampling.temperature > 0.0);
+    let scales: Vec<f32> = []; let draws: Vec<f32> = [];
+    for (const s of anchors) {
+        let t = self.queue.turns[s]; const temperature = t.request.sampling.temperature; let state = t.random;
+        scales.push(temperature > 0.0 ? 1.0 / temperature : 0.0);
+        for (const _ of range(0, width)) { draws.push(temperature > 0.0 ? uniform(state) : 0.0); }
+        t.random = state; self.queue.turns[s] = t;
+    }
     launchDrafts(self, g, anchors, tokens, width);
-    keepPicks(self, g, drafted);
+    if (drawn) { drawPicks(self, g, count, width, p.wanted.length, scales, draws); } else { keepPicks(self, g, drafted); }
     writeSentTokens(self, g, p.tokens, anchors, width);
     let pending: Vec<i64> = new Array(self.slots).fill(0); for (const s of anchors) { pending[s] = width; }
     self.device.owed = needed(self, p); self.draft.sending = width; self.deterministic = true;
-    try { forward(self, p.tokens, p.slots, p.wanted, pending, [], -1, undefined, false, self.model.arch.logitCap > 0.0); }
+    try { forward(self, p.tokens, p.slots, p.wanted, pending, [], -1, undefined, false, !drawn && self.model.arch.logitCap > 0.0); }
     finally { self.device.owed = 0; self.draft.sending = 0; self.deterministic = false; }
     keepTops(self, g, drafted, count, p.wanted.length);
-    self.draft.sent = { plan: p, slots: anchors, width: width };
+    const rows = drawn ? indices(p.wanted.length).filter(w => turns[p.slots[p.wanted[w]]].request.sampling.temperature > 0.0) : [];
+    if (drawn) {
+        keepTopK(self, g, count, width, p.wanted.length, rows, rows.map(w => turns[p.slots[p.wanted[w]]].request.sampling.topK));
+    }
+    self.draft.sent = { plan: p, slots: anchors, width: width, rows: rows };
     return true;
 }
-/** Waits for the sent step and gives its drafts their places; returns the most likely token of each wanted row. */
-function receive(self: mut Engine, sent: Sent): Vec<i64> {
-    const count = sent.slots.length; const width = sent.width; let p = sent.plan;
-    const read = readSent(self, self.model.gpu!, count * width, count, p.wanted.length);
+/** Waits for the sent step and gives its drafts their places; returns the most likely token of each wanted row, and
+ * what each row that draws its token draws it from. */
+function receive(self: mut Engine, sent: Sent): Decided {
+    const count = sent.slots.length; const width = sent.width; let p = sent.plan; const wanted = p.wanted.length;
+    const read = readSent(self, self.model.gpu!, count, width, wanted, sent.rows.length);
     for (const i of range(0, count)) {
-        const s = sent.slots[i]; const drafts = read[0].slice(i * width, (i + 1) * width); let gs: Vec<Guess> = [];
+        const s = sent.slots[i]; const drafts = read.drafts.slice(i * width, (i + 1) * width); let gs: Vec<Guess> = [];
+        const draws = self.queue.turns[s].request.sampling.temperature > 0.0;
         for (const j of range(0, width)) {
             p.tokens[p.first[s] + 1 + j] = drafts[j];
-            gs.push({ token: drafts[j], q: { ids: [drafts[j]], weights: [1.0] } });
+            const q = draws ? Block.drawnFrom(read.drawn, i * width + j) : { ids: [], weights: [] };
+            gs.push({ token: drafts[j], q: q.ids.length > 0 ? q : { ids: [drafts[j]], weights: [1.0] } });
         }
         self.queue.guesses[s] = gs; ahead(self, s, drafts); settlePle(self, s, p.tokens[p.first[s]], drafts);
     }
     if (noteBlocks(self, p.tokens)) { writeBlocks(self); }
-    self.draft.sent = { plan: p, slots: sent.slots, width: width };
-    return read[1];
+    self.draft.sent = { plan: p, slots: sent.slots, width: width, rows: sent.rows };
+    let dists: Vec<Dist> = [];
+    if (sent.rows.length > 0) { dists = new Array(wanted).fill({ ids: [], weights: [] }); }
+    for (const i of range(0, sent.rows.length)) {
+        const w = sent.rows[i]; const sampling = self.queue.turns[p.slots[p.wanted[w]]].request.sampling;
+        const d = topKDist(read.top, i * RowOps.CAND_TOPK_ROW, sampling);
+        // The step's logits stay until the next one.
+        dists[w] = d.ids.length > 0 ? d : distAt(logitsRow(self, w), 0, self.model.arch.vocab, sampling);
+    }
+    return { tops: read.tops, dists: dists, rows: [], logits: [], uncutProb: [], uncutTok: [], uncutMax: [], uncutZ: [] };
 }
 /** Gives the generating sequences of a block drafter one count of drafts, the one most of them have: a longer block is
  * cut, a shorter one takes its anchor's token again, which the step judges as any draft. A sequence that just read its
@@ -1508,7 +1536,7 @@ export function Engine.advance(self: mut Engine): Vec<Progress> throws string {
     const freshBatch = self.queue.waiting.length > 0 && self.queue.turns.every(t => t.id < 0);
     // The step the last turn sent is read before anything else moves on.
     const waited = Task.nanos(); const before = self.draft.sent;
-    const tops = before !== undefined ? receive(self, before) : [];
+    const received = before !== undefined ? receive(self, before) : undefined;
     const sent = self.draft.sent; self.draft.sent = undefined;
     // A cancelled request leaves its slot and its chat in this step: those that wait take both in the next.
     if (self.draft.dropped.length === 0) { admit(self); }
@@ -1608,8 +1636,7 @@ export function Engine.advance(self: mut Engine): Vec<Progress> throws string {
     self.queue.checkpoint = p.checkpoint;
     self.skipTap = skipTap;
     try {
-        d = sent !== undefined
-            ? { tops: tops, dists: [], rows: [], logits: [], uncutProb: [], uncutTok: [], uncutMax: [], uncutZ: [] }
+        d = received !== undefined ? received
             : decide(self, p.tokens, p.slots, p.wanted, samplings, pending, wantDrafts, wantSeeds);
     }
     finally { self.queue.checkpoint = 0; self.skipTap = false; }
@@ -2403,17 +2430,8 @@ function decided(
         if (kOut.length === kRows.length * RowOps.CAND_TOPK_ROW) {
             for (const i of range(0, kRows.length)) {
                 const w = kRows[i];
-                const base = i * RowOps.CAND_TOPK_ROW;
-                if (kOut[base] > 0.0) {
-                    const keep = i64(kOut[base + 1]);
-                    let ids: Vec<i64> = []; let vals: Vec<f64> = [];
-                    for (const j of range(0, keep)) {
-                        const tid = i64(kOut[base + 2 + 2 * j]);
-                        if (tid >= 0) { ids.push(tid); vals.push(f64(kOut[base + 3 + 2 * j])); }
-                    }
-                    const d = distOf(ids, vals, { ...samplings[w], topK: keep });
-                    if (d.ids.length > 0) { dists[w] = d; continue; }
-                }
+                const d = topKDist(kOut, i * RowOps.CAND_TOPK_ROW, samplings[w]);
+                if (d.ids.length > 0) { dists[w] = d; continue; }
                 host.push(w); hostRows.push(logitsRow(e, w));
             }
         } else {
