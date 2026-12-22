@@ -391,21 +391,24 @@ Domain packages can extend `vok profile` without modifying the core profiler eng
 
 - `launchSkipFrames` and `deviceSkipFrames`: wrapper frame substrings skipped when attributing GPU launches and device
   allocations.
-- `resources` (`ResourcePlugin`): custom views invoked as `vok profile resource SESSION NAME`.
+- `resources` (`ResourcePlugin`): custom views invoked as `vok profile resource SESSION NAME`, with optional `modes`
+  (`ResourceMode`) declaring mode-specific flags, forbidden selection flags, and whether session quality is omitted.
 - `comparators` (`ComparePlugin`): custom diff modes invoked as `vok profile compare BASE NEW --measure NAME`.
 - `analyzers` (`AnalyzerPlugin`): domain-specific causes ranked alongside core causes in `vok profile explain SESSION`.
-- `sections` (`SectionPlugin`): optional extra JSON fields appended to built-in resource views (such as `gpu`).
+- `sections` (`SectionPlugin`): optional extra JSON fields appended to resource views (such as `io`, `net`, `memory`, or
+  `gpu`).
 
 A custom profiler entry point imports `runProfile` from `@vok/tools/perf/profile`, optionally includes the built-in
-`gpuPlugin` from `@vok/tools/perf/gpu/plugin`, and passes its plugin list:
+`gpuPlugin` (`@vok/tools/perf/gpu/plugin`) and `llmPlugin` (`@vok/tools/perf/llm/plugin`), and passes its plugin list:
 
 ```vok
 import {runProfile} from "@vok/tools/perf/profile";
 import {gpuPlugin} from "@vok/tools/perf/gpu/plugin";
+import {llmPlugin} from "@vok/tools/perf/llm/plugin";
 import {Plugin} from "@vok/tools/perf/plugin";
 
 export function main(): i64 {
-    const plugins: Vec<Plugin> = [gpuPlugin()];
+    const plugins: Vec<Plugin> = [gpuPlugin(), llmPlugin()];
     return runProfile(sys.arguments(), plugins);
 }
 ```

@@ -14,7 +14,8 @@ Developer toolchain, CLI, language server, debugger, profiler, package manager, 
 - `tools/lsp/` and `tools/vscode/`: Language Server Protocol implementation (`libvok_tool_lsp.so`) and VS Code extension.
 - `tools/repl/`, `tools/codec/`: interactive REPL (`libvok_tool_repl.so`) and JSON codec generator (`libvok_tool_codec.so`).
 - `tools/cli/debug.vok`, `tools/cli/debuginfo.vok`: debugger commands and DWARF debug information.
-- `tools/perf/`: low-overhead sampling profiler, flamegraph/critical-path analyzer, and session comparator (`bin/vok profile`).
+- `tools/serve.vok`: shared HTTP/server benchmark driver and load generator helpers (`@vok/tools/serve`).
+- `tools/perf/`: low-overhead sampling profiler, flamegraph/critical-path analyzer, and session comparator (`bin/vok profile`), with built-in GPU (`tools/perf/gpu/`) and LLM (`tools/perf/llm/`) plugins behind the single entry point `tools/perf/profile.vok`.
 - `tools/metal/`: fake Objective-C/Metal runtime (`fake_metal.vok`) and MSL syntax checker (`syntax.vok`, `metal_stdlib`) shared by hardware and AI Metal tests.
 - `tools/distribution/` (`package: release`, `package: distribution`): Ed25519-signed release envelopes, modular `@vok/*` component graph (`components.vok`), package/CAS store rules (`packages.vok`), cross-target sysroots, Mach-O/ELF packaging, and installer generation.
 - `tools/conformance/`: external specification test harnesses (Test262, TypeScript, CPython, Node.js, WebAssembly spec, SQL logic tests).
