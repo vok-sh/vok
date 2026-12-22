@@ -1,0 +1,93 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/sent: a verification step sent to the GPU behind the draft pass that makes its tokens. The host knows
+// every other input of the step before the drafts exist, so the step waits in the GPU's queue instead of the GPU
+// waiting for the host to read the drafts and launch it.
+import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../tensor/kops.vok";
+import {loadI64} from "./kv.vok";
+import {Engine, F_PIDS, W_DESC, W_SCRATCH, W_TOP, addressAt, descTokens} from "./state.vok";
+
+/** The floats of BlockState.picks for `slots` sequences of blocks of `block` rows: the drafts, per sequence the token
+ * before its anchor, and the step's most likely tokens. */
+export function picksSize(block: i64, slots: i64): i64 { return 2 * block * slots + slots; }
+
+/** Keeps the greedy selector's drafts ([token, confidence] pairs in W_SCRATCH, which the step overwrites). */
+export function keepPicks(e: Engine, g: Gpu, drafted: i64): void {
+    g.copyRows(K.E_F32, e.block!.picks, e.device.work[W_SCRATCH], drafted, 1, 2, 0, 1, 0);
+}
+/** Writes the tokens of a sent step's rows to the descriptor: each sequence's anchor from the host, its drafts from
+ * the draft pass. Each sequence has the same `width` drafts. */
+export function writeSentTokens(e: Engine, g: Gpu, tokens: Vec<i64>, slots: Vec<i64>, width: i64): void {
+    const d = e.device.work[W_DESC]; const at = descTokens(e.model.arch, e.rows); const count = slots.length;
+    let ids: Vec<f32> = []; for (const t of tokens) { ids.push(f64(t)); }
+    g.write(d, ids, at);
+    g.copyRows(K.E_F32, d, e.block!.picks, count, width, width, 0, width + 1, at + 1);
+    if (e.model.arch.ple < 0) { return; }
+    let before: Vec<f32> = [];
+    for (const s of slots) { before.push(f64(e.flash.history[2 * s])); }
+    g.write(e.block!.picks, before, count * width);
+}
+/** Workgroup r: the hashed n-gram rows of draft r, one a head (host.pleIds gives those of tokens the host knows). */
+function sentPleKernel(sizes: Vec<i64>, offsets: Vec<i64>, eos: i64): Kernel {
+    const heads = sizes.length; assert(heads <= 32);
+    let k = K.kernel("sentple", 32);
+    const ids = k.buffer("ids", K.E_I32); const tokens = k.buffer("tokens", K.E_F32); const before = k.buffer("before", K.E_F32);
+    const width = k.scalar("width"); const m0 = k.scalar("m0"); const m1 = k.scalar("m1"); const m2 = k.scalar("m2");
+    const h = k.tid();
+    k.when(k.lt(h, k.long(heads)));
+    const seq = k.div(k.gid(), width); const draft = k.rem(k.gid(), width);
+    const row = k.add(k.mul(seq, k.add(width, k.long(1))), k.add(draft, k.long(1)));
+    const first = k.eq(draft, k.long(0));
+    const t = loadI64(k, tokens, row);
+    const p1 = loadI64(k, tokens, k.sub(row, k.long(1)));
+    // The first draft follows the anchor, whose own predecessor is no row of this step.
+    const older = k.select(first, loadI64(k, before, seq), loadI64(k, tokens, k.sub(row, k.select(first, k.long(1), k.long(2)))));
+    const p2 = k.select(k.eq(p1, k.long(eos)), k.long(eos), older);
+    const two = k.xor(k.mul(t, m0), k.mul(p1, m1));
+    const hash = k.select(k.lt(h, k.long(heads / 2)), two, k.xor(two, k.mul(p2, m2)));
+    let size = k.long(sizes[0]); let offset = k.long(offsets[0]);
+    for (const i of range(1, heads)) {
+        const here = k.eq(h, k.long(i));
+        size = k.select(here, k.long(sizes[i]), size); offset = k.select(here, k.long(offsets[i]), offset);
+    }
+    const r = k.rem(hash, size);
+    const id = k.add(k.select(k.lt(r, k.long(0)), k.add(r, size), r), offset);
+    k.store(ids, k.add(k.mul(row, k.long(heads)), h), k.to(K.I32, id));
+    k.end();
+    return k;
+}
+/** Replaces the n-gram rows of a sent step's drafts, which the host hashed without their tokens. */
+export function launchSentPle(e: Engine, g: Gpu, count: i64, width: i64): void {
+    const files = e.model.files; const eos = e.model.arch.eos;
+    const kernel = g.compile(`llm sentple ${files.sizes.join(",")} ${files.offsets.join(",")} ${eos}`, (): Kernel => {
+        return sentPleKernel(files.sizes, files.offsets, eos);
+    });
+    g.launch(kernel, count * width, 32, [
+        e.flash.bufs[F_PIDS].address(), addressAt(e.device.work[W_DESC], descTokens(e.model.arch, e.rows)),
+        addressAt(e.block!.picks, count * width), u64(width), files.mult[0], files.mult[1], files.mult[2]
+    ]);
+}
+/** Keeps a sent step's most likely tokens beside its drafts: one readback gives both, whatever runs in between. */
+export function keepTops(e: Engine, g: Gpu, drafted: i64, count: i64, wanted: i64): void {
+    g.copyRows(K.E_F32, e.block!.picks, e.device.work[W_TOP], 1, wanted, wanted, 0, wanted, drafted + count);
+}
+/** Waits for a sent step: its drafts, then the most likely token of each of its rows. */
+export function readSent(e: Engine, g: Gpu, drafted: i64, count: i64, wanted: i64): Vec<Vec<i64>> {
+    const all = g.download(e.block!.picks, drafted + count + wanted).map((v: f32): i64 => i64(v));
+    return [all.slice(0, drafted), all.slice(drafted + count, all.length)];
+}
+/** Gives the n-gram state after each draft of slot `s` its tokens: the step kept those the host had put in their
+ * place. */
+export function settlePle(e: mut Engine, s: i64, anchor: i64, drafts: Vec<i64>): void {
+    if (e.flash.drafts.length === 0) { return; }
+    let states = e.flash.drafts[s]; let last = anchor;
+    for (const j of range(0, drafts.length)) {
+        states[j + 1].last = drafts[j]; states[j + 1].before = last; last = drafts[j];
+    }
+    e.flash.drafts[s] = states;
+    e.flash.history[2 * s] = states[drafts.length].last; e.flash.history[2 * s + 1] = states[drafts.length].before;
+}
