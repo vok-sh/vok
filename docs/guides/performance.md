@@ -410,12 +410,13 @@ export function main(): i64 {
 }
 ```
 
-The default public entry point (`tools/perf/profile.vok`) wires `[gpuPlugin()]` so `resource SESSION gpu`,
-`resource SESSION gpu --kernels`, `compare --measure gpu`, GPU causes in `explain`, and GPU wrapper frame skipping work
-out of the box, while `runProfile(args, plugins)` remains generic and can run with `[]` (pure CPU/host profiling) or
-additional domain plugins. `vok profile` resolves its runner in order: `VOK_PROFILE_RUNNER`, a paired workspace's
-`tools/perf/main.vok`, the core `tools/perf/profile.vok`, or the shipped profiler in an installed toolchain. `vok
-profile capabilities` lists each loaded plugin alongside the host recording capabilities.
+The default entry point (`tools/perf/profile.vok`) exports `defaultPlugins()` returning `[gpuPlugin(), llmPlugin()]`,
+so `resource SESSION gpu`, `resource SESSION gpu --kernels`, `compare --measure gpu`, `resource SESSION llm`,
+`compare --measure llm`, GPU and LLM causes in `explain`, the `llmSummary` section on `gpu`, and GPU/LLM wrapper frame
+skipping work out of the box in both checkouts and shipped toolchains. `runProfile(args, plugins)` remains generic and
+can run with `[]` (pure CPU/host profiling) or additional domain plugins via `VOK_PROFILE_RUNNER`. `vok profile`
+resolves its runner in order: `VOK_PROFILE_RUNNER`, `tools/perf/profile.vok` in a checkout, or the shipped profiler in
+an installed toolchain. `vok profile capabilities` lists each loaded plugin alongside the host recording capabilities.
 
 ## Limits
 
@@ -444,9 +445,9 @@ The recorder is `runtime/profile.vok`. The wire numbers and fixed record sizes h
 graph and critical paths; `stats.vok` owns comparison statistics, timeline bucketing, and event grouping; `resources.vok`
 owns host I/O, network, and memory views; `explain.vok` ranks core causes; `plugin.vok` defines the plugin interface;
 `gpu/` (`view.vok`, `kernels.vok`, `plugin.vok`) isolates GPU timing, code inspection, comparison, and causal analysis
-as a standalone plugin; `session.vok` owns recording lifecycle and envelopes; `cli.vok`, `record.vok`, `commands.vok`,
-and `trace.vok` implement the CLI verbs behind the thin `profile.vok` entry point (`analysis.vok` and `kernels.vok` stay
-thin re-export facades).
+as a standalone plugin; `llm/plugin.vok` isolates LLM semantic stages, roofline throughput, PCIe transfers, MoE tier
+telemetry, comparison, and causal analysis; `session.vok` owns recording lifecycle and envelopes; `cli.vok`,
+`record.vok`, `commands.vok`, and `trace.vok` implement the CLI verbs behind the thin `profile.vok` entry point.
 `display.vok` renders answers without reading a recording. Source lines use the host's `addr2line`;
 symbol names use `nm`. `capabilities` reports whether source-line resolution through `addr2line` is available.
 Release packaging follows the reader's imports and preserves their relative paths under

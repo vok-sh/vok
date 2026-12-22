@@ -3,11 +3,11 @@ description: "Profile Vok AI LLM inference and training: semantic stages, roofli
 ---
 # AI and LLM profiling
 
-`vok profile` automatically loads Vok's domain profiler entry (`tools/perf/main.vok`), which composes the modular
-core profiler in `vok` with both the standalone GPU plugin (`@vok/tools/perf/gpu/plugin`) and Vok's LLM plugin
-(`tools/ai/profile.vok`) whenever it runs in a paired workspace (or when `VOK_PROFILE_RUNNER` points to
-`tools/perf/main.vok`). The core profiler stays generic and host-only; GPU profiling lives in `tools/perf/gpu/` and all
-LLM, MoE, PCIe, and roofline attribution lives in the `ai-llm` plugin.
+`vok profile` uses a single entry point (`tools/perf/profile.vok`), which composes the modular core profiler in
+`tools/perf/` with both built-in domain plugins via `defaultPlugins()`: the GPU plugin (`tools/perf/gpu/plugin.vok`)
+and the LLM plugin (`tools/perf/llm/plugin.vok`). The core profiler stays generic and host-only; GPU profiling lives in
+`tools/perf/gpu/` and all LLM, MoE, PCIe, and roofline attribution lives in `tools/perf/llm/`. Both plugins ship in the
+default CLI and release toolchain bundle.
 
 Verify that both plugins are active:
 
