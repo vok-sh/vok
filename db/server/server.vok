@@ -8,7 +8,9 @@
 // and the relay to a primary is in forward.vok. Native operation adapters
 // never own a second writer or release a committed reply before this actor's durability gate.
 import {DbError, dbError, ErrorKind, QueryErrorKind, withCleanup, hasReason, COPY_UNSTREAMED, statementFault} from "@vok/model/error";
-import {Backend, backends} from "./backends.vok";
+import {Backend, backends, placeOf} from "./backends.vok";
+import {ABORTED, IDLE, IN_TRANSACTION, board} from "../core/activity.vok";
+import {askedError} from "../sql/exec/vm.vok";
 import {
     Prepared,
     Portal,
@@ -78,7 +80,8 @@ import {
     DATABASE_NAME,
     DbQuota,
     quotaStorage,
-    releaseGrants
+    releaseGrants,
+    JOIN_WAIT
 } from "../core/engine.vok";
 import {
     Disk,
@@ -237,6 +240,7 @@ import {
     keptUnnamed,
     withParsed,
     localUnit,
+    showUnit,
     markable,
     marked,
     neutral,
@@ -608,11 +612,12 @@ function startBody(
         stop: stop,
         loops: [],
         backends: backends(),
+        board: board(),
         subscriptions: Task.cell<i64>(0),
         resolving: Task.cell<i64>(0),
         boot: sys.time()
     };
-    Task.send(shared.gate, true);
+    Task.send(shared.gate, true); engine.metrics.boards.store([shared.board]);
     // The KV server (db/kv) runs beside the loops, on threads of its own: it logs in by the SQL roles, and the grants of the
     // view vokdb_kv, which reads its keys, open it.
     if (options.kvPort >= 0) { startKv(options, engine, opened, primary !== undefined, shared, kvBound); }
@@ -822,16 +827,19 @@ function startListeners(
             pending: Task.atomic(0),
             hand: Task.cell<Option<Task.Channel<i64>>>(undefined),
             busy: Task.atomic(0),
-            pin: Task.atomic(-1)
+            pin: Task.atomic(-1),
+            board: board()
         });
     }
     const tok = token; const fwd = opts; const meter = engine.metrics; const all = loops; const common = shared;
+    let boards = [shared.board]; for (const l of all) { boards.push(l.board); } meter.boards.store(boards);
     // Loop W under its supervisor, until it ends. MINE becomes 1 when it takes connections, -1 when it cannot start.
     const start = (w: i64, mine: Task.Cell<i64>): i64 => {
         // Each loop sees the loops with its own first (admit).
         let seen = common;
         seen.loops = [];
         for (const i of range(0, all.length)) { seen.loops.push(all[(w + i) % all.length]); }
+        seen.board = all[w].board;
         const sh = seen;
         return supervise(
             w, sh, mine, meter,
@@ -1113,6 +1121,8 @@ export function supervise<F>(w: i64, shared: Shared, up: Task.Cell<i64>, meter: 
             Task.send(shared.gate, true);
             // The loop that ended reads no view any more: its pin would keep every retired segment.
             views.release(loop.pin.load()); loop.pin.store(-1);
+            for (const one of loop.board.sessions()) { shared.backends.free(one.pid); }
+            loop.board.rows.store([]);
             meter.add(LOOP_RESTARTS, 1); meter.set(LOOP_RESTARTED_MS, sys.time());
             // Where the memory is (Memory.census), at most once a minute a loop: 168 restarts of two days named no holder. On
             // a thread of its own, as a census past the limit faults the thread that asks, and this one starts the loop again.
@@ -1967,33 +1977,27 @@ function resetPgCancellation(s: Server, slot: i64): void {
 function requirePgActive(s: Server, slot: i64): bool throws DbError {
     const backend = s.clients[slot].backend;
     if (backend !== undefined && s.shared.backends.isAsked(backend)) {
-        throw dbError({ kind: "cancelled" }, "canceling statement due to user request");
+        throw askedError(s.shared.backends.asked.load(placeOf(backend)));
     }
     return true;
 }
-/** A cancel asked for BACKEND: a statement that runs sees it itself (vm.vok overdue); a COPY that waits for its client and a
- * request that waits here end now. */
-function cancelBackend(s: mut Server, backend: Backend): void {
+/** What a cancel or a termination asked of this loop's sessions since its last tick (Backends.asked). A statement that runs sees
+ * it itself (vm.vok overdue); a COPY that waits for its client, a request that waits here and an idle session end now. */
+function takeAsked(s: mut Server): void {
+    let woken = false;
     for (const slot of range(0, s.clients.length)) {
-        const owner = s.clients[slot].backend;
-        if (!s.clients[slot].live || s.clients[slot].copying.length === 0 || owner === undefined || owner !== backend) { continue; }
+        const backend = s.clients[slot].backend;
+        if (!s.clients[slot].live || backend === undefined || !s.shared.backends.isAsked(backend)) { continue; }
+        endTerminated(s, slot);
+        if (!s.clients[slot].live) { continue; }
+        woken = true;
+        if (s.clients[slot].copying.length === 0) { continue; }
         let out = b"";
         try { admitPgOutput(s, slot, out, s.policy.pageBytes); } catch { refuse(s, slot, "an answer"); continue; }
-        failCopy(s, slot, dbError({ kind: "cancelled" }, "canceling statement due to user request"), out);
+        failCopy(s, slot, askedError(s.shared.backends.asked.load(placeOf(backend))), out);
         try { flushPgOutput(s, slot, out); } catch {}
     }
-    schedulePg(s);
-}
-/** Wakes the engine's loop for a cancel this loop took (cancelBackend): the token after the key says that it is taken. */
-function forwardCancel(s: Server, body: bytes): void {
-    let peer: Stream;
-    try { peer = sys.connect(LOOPBACK, s.inner); } catch { return; }
-    let request = b"";
-    writeU32BE(request, u64(8 + BACKEND_PROXY_BYTES + s.token.length));
-    writeU32BE(request, u64(CANCEL_REQUEST));
-    request += body; request += s.token;
-    try { peer.write(request); } catch {}
-    peer.dispose();
+    if (woken) { schedulePg(s); }
 }
 /** Runs what the client in SLOT sent, inside the request's fault boundary (Task.contained, in place): a runtime fault ends
  * this session, and the others and the server go on (requestFault). A stored read's fault never comes here: it fails its
@@ -2004,6 +2008,27 @@ function runClient(s: mut Server, slot: i64): void {
         Task.contained(s, (server: mut Server): bool => { serveClient(server, slot); return true; });
         s.e.changing = 0;
     } catch (fault) { requestFault(s, slot, mark, fault); }
+    settleActivity(s, slot);
+}
+/** What the client in SLOT does once this loop has run what it sent: it waits for the next statement, or its statement is
+ * still open (at the engine's loop, on a lock, on a stream). A session that pg_terminate_backend named ends here. */
+function settleActivity(s: mut Server, slot: i64): void {
+    if (!s.clients[slot].live || !s.clients[slot].ownsBackend) { return; }
+    const relay = s.clients[slot].relay;
+    if (s.clients[slot].parked) { s.shared.board.waits(slot, s.clients[slot].lock !== "" && !s.clients[slot].lock.startsWith(JOIN_WAIT)); return; }
+    if (relay.outstanding > 0 || s.clients[slot].pending !== undefined) { return; }
+    let state = IDLE;
+    if (s.role === FORWARD) {
+        if (relay.status === 69u) { state = ABORTED; } else if (relay.status === 84u || relay.deferred) { state = IN_TRANSACTION; }
+    } else if (s.clients[slot].conn.explicit) { state = s.clients[slot].conn.aborted ? ABORTED : IN_TRANSACTION; }
+    s.shared.board.ended(slot, state);
+    endTerminated(s, slot);
+}
+/** Ends the session of SLOT when pg_terminate_backend named it. */
+function endTerminated(s: mut Server, slot: i64): void {
+    const backend = s.clients[slot].backend;
+    if (backend === undefined || !s.clients[slot].ownsBackend || !s.shared.backends.isTerminated(backend)) { return; }
+    send(s, slot, fatalMessage("57P01", "terminating connection due to administrator command")); disconnect(s, slot);
 }
 /** Where the ledger and the transactions stood when a request began: what a runtime fault in it left is past them. */
 type RequestMark = { serial: i64; transaction: i64; };
@@ -2487,6 +2512,9 @@ function submitSync(poke: Stream, log: File, done: Task.Cell<i64>): void {
         } catch (error) { result = error.code; if (result >= 0) { result = -5; } }
         done.store(result); try { poke.write(b"p"); } catch {} return 0;
     });
+    // The task gives the sync to the disk now: it waited for the end of this loop's turn, half a millisecond of each sync of
+    // 16 clients, with the disk idle.
+    Task.pause();
 }
 /** Takes the result of a finished sync: the cut pinned at its submission is durable. False when it failed (the engine
  * stops, as for an inline sync). */
@@ -3217,12 +3245,20 @@ function wakeRemote(s: mut Server): void {
         runClient(s, i);
     }
 }
+/** Reruns the writes that waited for the checkpoint that joins their table's runs (Engine.stalled), once it ended. */
+function wakeStalled(s: mut Server): void {
+    const running = `${JOIN_WAIT}${s.e.joining()}`;
+    for (const i of range(0, s.clients.length)) {
+        if (!s.clients[i].live || !s.clients[i].parked || !s.clients[i].lock.startsWith(JOIN_WAIT) || s.clients[i].lock === running) { continue; }
+        s.clients[i].parked = false; s.clients[i].lock = ""; runClient(s, i);
+    }
+}
 /** Reruns the parked clients whose table a commit wrote or whose lock is free. */
 function wake(s: mut Server): void {
     for (const i of range(0, s.clients.length)) {
         if (!s.clients[i].live || !s.clients[i].parked) { continue; }
-        // A wait for a foreign server ends by its answer alone (wakeRemote).
-        if (s.clients[i].lock === REMOTE_WAIT) { continue; }
+        // A wait for a foreign server ends by its answer alone (wakeRemote), one for a checkpoint with it (wakeStalled).
+        if (s.clients[i].lock === REMOTE_WAIT || s.clients[i].lock.startsWith(JOIN_WAIT)) { continue; }
         if (s.clients[i].lock !== "") {
             // A wait for a commit to become durable (Engine.lockRows) ends when a sync covers it.
             // When another transaction took the row meanwhile, the wait becomes one for its row lock: every client that
@@ -3268,6 +3304,7 @@ function timeouts(s: mut Server): void {
         s.viewSeq = 0;
     }
     if (s.role === FORWARD) { pinView(s); }
+    takeAsked(s);
     if (s.role === ENGINE) { membership(s); }
     if (s.role === ENGINE && s.options.kafkaPort > 0 && !s.e.standby && s.e.failed === "" && now >= s.kafkaExpiry) {
         expireKafka(s, now);
@@ -3289,7 +3326,7 @@ function timeouts(s: mut Server): void {
                 }
             } finally { Memory.store(s.storage!, storage); }
         }
-        checkpoints(s); receipts(s);
+        checkpoints(s); receipts(s); wakeStalled(s);
         if (s.e.failed === "") { s.e.analyzeStale(); if (s.role === ENGINE) { publish(s); } }
     }
     if (s.role === ENGINE && s.options.archive !== "" && s.e.failed === "" && now >= Memory.load(s.archiving).at) {
@@ -3622,7 +3659,7 @@ function disconnect(s: mut Server, slot: i64): void {
     }
     if (s.clients[slot].ownsBackend) {
         const backend2 = s.clients[slot].backend;
-        if (backend2 !== undefined) { s.shared.backends.release(backend2); }
+        if (backend2 !== undefined) { s.shared.backends.release(backend2); s.shared.board.close(slot); }
     }
     s.clients[slot].backend = undefined;
     s.clients[slot].ownsBackend = false;
@@ -3721,15 +3758,8 @@ function run(s: mut Server, slot: i64): void {
                 break;
             }
             if (code === CANCEL_REQUEST) {
-                if (body.length >= BACKEND_PROXY_BYTES) {
-                    const target: Backend = {id: i64(body.readU32BE(0)), secret: body.readU32BE(4)};
-                    if (body.length > BACKEND_PROXY_BYTES) {
-                        // Another loop took it: the statement it was for may have ended since.
-                        const taken = body.slice(BACKEND_PROXY_BYTES, body.length) === s.token;
-                        if (taken && s.shared.backends.holds(target) && s.shared.backends.isAsked(target)) { cancelBackend(s, target); }
-                    } else if (s.shared.backends.cancel(target)) {
-                        if (s.role === FORWARD) { forwardCancel(s, body); } else { cancelBackend(s, target); }
-                    }
+                if (body.length === BACKEND_PROXY_BYTES) {
+                    s.shared.backends.cancel({id: i64(body.readU32BE(0)), secret: body.readU32BE(4)});
                 }
                 quit = true;
                 break;
@@ -3961,6 +3991,7 @@ function run(s: mut Server, slot: i64): void {
                 wireUnit(slice(buf, start, end));
             } catch (error) { out += fatalMessage("08P01", error.message); quit = true; break; }
             const unit = slice(buf, start, end);
+            showUnit(s, slot, unit);
             // A plain BEGIN of a read committed session, and the COMMIT of such a transaction that only read, answer here
             // (Relay.deferred).
             if (deferBegin(s, slot, unit, out) || endDeferred(s, slot, unit, out)) { at = end; continue; }
@@ -4246,8 +4277,6 @@ function beginShipped(s: mut Server, slot: i64): void {
     resetPgCancellation(s, slot);
     s.clients[slot].conn.sql = "BEGIN";
     s.clients[slot].conn.cacheKey = "";
-    s.clients[slot].queryAt = sys.time();
-    if (s.clients[slot].xactAt === 0) { s.clients[slot].xactAt = s.clients[slot].queryAt; }
     if (s.storage === undefined) { return; }
     // BEGIN is a short statement (Conn.shortStatement): it takes no fence, as the plain statement it replaced.
     let storage = Memory.take(s.storage!);
@@ -4416,7 +4445,8 @@ function stepPgUnit(s: mut Server, slot: i64, unit: mut PgUnit, out: mut bytes):
             let owned = runStatement(s, slot, unit.sql, key, statement, params, declared);
             if (park(s, slot, owned.rows, owned.changesFound())) {
                 closeStatement(s, owned);
-                if (unit.statements.length > 1 && s.clients[slot].conn.blocked !== "" && s.clients[slot].conn.blocked !== REMOTE_WAIT) {
+                if (unit.statements.length > 1 && s.clients[slot].conn.blocked !== "" && s.clients[slot].conn.blocked !== REMOTE_WAIT
+                    && !s.clients[slot].conn.blocked.startsWith(JOIN_WAIT)) {
                     s.clients[slot].parked = false;
                     s.e.abandon(s.clients[slot].conn.tx);
                     s.clients[slot].conn.blocked = "";
@@ -4983,10 +5013,10 @@ function statementRun(
     s.clients[slot].conn.seed = seed;
     s.clients[slot].conn.sql = sql;
     s.clients[slot].conn.cacheKey = key;
-    s.clients[slot].queryAt = now / 1000;
-    if (s.clients[slot].xactAt === 0) { s.clients[slot].xactAt = s.clients[slot].queryAt; }
-    publishMetrics(s, slot, sql);
-    // A storage failure is thrown after the xactAt reset below: a throw here would skip that reset.
+    if (s.role !== FORWARD && s.clients[slot].ownsBackend) {
+        const text = utf8(sql); s.shared.board.began(slot, text, 0, text.length, now / 1000);
+    }
+    publishMetrics(s, sql);
     let stored: Option<StoredStatement> = undefined;
     let failure: Option<DbError> = undefined;
     if (st.op === "backup" || st.op === "replication") {
@@ -5030,7 +5060,6 @@ function statementRun(
                 : s.clients[slot].conn.statementStoredRead(s.e, st, params, storage, policy, budget);
         } catch (storedError) { failure = storedError; } finally { Memory.store(s.storage!, storage); }
     }
-    if (!s.clients[slot].conn.explicit) { s.clients[slot].xactAt = 0; }
     if (failure !== undefined) { throw failure; }
     let owned = stored!;
     // A write reads the newest commit (Engine.beginWrite): one that wrote nothing still waits for the sync of what it read.
@@ -6230,6 +6259,7 @@ function relay(s: mut Server, slot: i64, st: Stream): void {
         s.clients[slot].relay.fresh = s.shared.durableAt.load();
     }
     if (shown.length > 0) { reply(s, slot, shown); }
+    settleActivity(s, slot);
     // The view a commit's answer holds (viewForAnswer) is taken while the client reads the answer: taken at the
     // session's next statement, it was 30 to 65 us of each TPC-C transaction's first one.
     if (s.clients[slot].relay.outstanding === 0) { adoptView(s); }

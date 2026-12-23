@@ -558,6 +558,10 @@ SELECT pid, usename, state FROM pg_stat_activity;
 SELECT relname, rows, delta_rows, segments, runs, next_join FROM pg_stat_vokdb_tables;
 ```
 
+`pg_stat_activity` answers at once also while a long write runs, and lists every session. To end the statement of a session,
+run `SELECT pg_cancel_backend(pid)`; to end the session, `SELECT pg_terminate_backend(pid)`. A role that is no superuser can do
+it only for the sessions of a role it is in.
+
 `pg_stat_vokdb_tables` has a row per table: its total stored rows (`rows`, including uncheckpointed `delta_rows` in memory), segment files, key runs and the join its next checkpoint makes (empty when it has none to make). A count of runs that only grows means that checkpoints do not run.
 
 `pg_stat_vokdb_memory` says where the memory of the server is, a line a row (`SELECT line FROM pg_stat_vokdb_memory`):
