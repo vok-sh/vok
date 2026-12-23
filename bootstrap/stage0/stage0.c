@@ -1080,6 +1080,12 @@ static Node *parse_postfix(Parser *pr) {
             advance(pr);
             Node *c = new_node(NK_CALL, *t);
             c->a = e;
+            /* `x.wrappingAdd(y)`, the form `vok fmt` writes, is `wrappingAdd(x, y)`. */
+            if (e->kind == NK_FIELD && (strcmp(e->name, "wrappingAdd") == 0 || strcmp(e->name, "wrappingSub") == 0 || strcmp(e->name, "wrappingMul") == 0)) {
+                nl_push(&c->list, e->a);
+                c->a = new_node(NK_IDENT, *t);
+                c->a->name = e->name;
+            }
             while (peek(pr, 0)->kind != TK_RPAREN && peek(pr, 0)->kind != TK_EOF) {
                 nl_push(&c->list, parse_expr(pr));
                 if (!accept_tok(pr, TK_COMMA)) break;
