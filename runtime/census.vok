@@ -1,0 +1,417 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Memory.census: lines of text, the largest first in each part. The World's Ref objects by type (a type by the
+// printable runs of its key: its names), then the allocator's blocks of all threads by size class, the pages that hold
+// them, and the blocks past the largest class. A census is for finding where memory went, not for a hot path: it walks
+// every object and page. A memory-limit fault report prints it after the stack (vok_memory_census_fault).
+import * as Target from "vok/target";
+import {
+    Export,
+    Fixed,
+    Packed,
+    machine_os as os,
+    machine_handler as handler
+} from "vok/target";
+import {
+    CLASSES,
+    Census,
+    Context,
+    Part,
+    bufferTake,
+    blockCensus,
+    blockSamples,
+    blockLarges,
+    memoryResident,
+    memoryLimit,
+    int3,
+    lock,
+    unlock
+} from "memory";
+import {HeapType, liveObjects, liveBytes, visit, visitFields, ownersOf} from "heap";
+import {FAULT_MEMORY, WASM} from "os";
+
+declare function calloc(count: i64, size: i64): i64 effects { io } from "c";
+declare function realloc(address: i64, size: i64): i64 effects { io } from "c";
+declare function free(address: i64): void effects { io } from "c";
+declare function memmove(to: i64, from: i64, count: i64): i64 effects { io } from "c";
+declare function memset(to: i64, value: i32, count: i64): i64 effects { io } from "c";
+declare function vok_services_heap(context: i64): i64 effects { read } from "c";
+declare function vok_task_counts(out: i64): void effects { read } from "c";
+
+const CENSUS_TYPES: i64 = 1024;
+const CENSUS_FIELDS: i64 = 96;
+const CENSUS_FIELD_TYPES: i64 = 8;
+const CENSUS_SAMPLED: i64 = 4;
+const CENSUS_SAMPLES: i64 = 6;
+const CENSUS_SAMPLE_BYTES: i64 = 96;
+const CENSUS_FIELD_LEAST: u64 = 1u << 20u;
+const CENSUS_LARGES: i64 = 64;
+const TEXT_CAP: i64 = 1024;
+
+@Packed type CensusRow = { type: i64; count: u64; bytes: u64; };
+@Packed type CensusTypes = { rows: Fixed<CensusRow, 1024>; other: CensusRow; };
+@Packed type CensusText = { data: Fixed<u8, 1024>; used: i64; failed: i64; sink: u64; user: i64; };
+@Packed type CensusFields = { bytes: Fixed<u64, 96>; };
+@Packed type CensusClasses = { rows: Fixed<CensusRow, CLASSES>; };
+@Packed type CensusWork = {
+    types: CensusTypes;
+    text: CensusText;
+    fields: CensusFields;
+    blocks: Census;
+    classes: CensusClasses;
+    samples: Fixed<u64, 6>;
+    hex: Fixed<u8, 192>;
+    handles: Fixed<u64, 3>;
+    larges: Fixed<u64, 128>;
+    owners: Fixed<u64, 192>;
+    digits: Fixed<u8, 32>;
+};
+@Packed type CensusGrown = { data: i64; used: i64; size: i64; };
+
+let faultBusy: u64 = 0u;
+let faultWork: i64 = 0;
+
+function flush(textAddr: i64): void {
+    const text = Target.view<CensusText>(textAddr);
+    if (text.used > 0 && text.failed === 0) {
+        const ok = text.sink === 0u
+            ? censusGrow(text.user, textAddr, text.used)
+            : int3(text.sink, text.user, textAddr, text.used);
+        if (ok === 0) { text.failed = 1; }
+    }
+    text.used = 0;
+}
+function putBytes(textAddr: i64, src: i64, n: i64): void {
+    const text = Target.view<CensusText>(textAddr);
+    let at = src; let left = n;
+    while (left > 0 && text.failed === 0) {
+        if (text.used === TEXT_CAP) { flush(textAddr); }
+        let k = TEXT_CAP - text.used;
+        if (k > left) { k = left; }
+        memmove(textAddr + text.used, at, k);
+        text.used += k; at += k; left -= k;
+    }
+}
+function putByte(textAddr: i64, b: u64): void {
+    const text = Target.view<CensusText>(textAddr);
+    if (text.failed !== 0) { return; }
+    if (text.used === TEXT_CAP) { flush(textAddr); }
+    if (text.failed === 0) {
+        text.data[text.used] = b & 255u;
+        text.used += 1;
+    }
+}
+function putU64(textAddr: i64, workAddr: i64, value: u64): void {
+    const digitsAddr = workAddr + offsetOf<CensusWork>("digits");
+    const digits = Target.view<CensusWork>(workAddr).digits;
+    let at: i64 = 32; let v = value;
+    while (true) {
+        at -= 1;
+        digits[at] = 48u + (v % 10u);
+        v /= 10u;
+        if (v === 0u) { break; }
+    }
+    putBytes(textAddr, digitsAddr + at, 32 - at);
+}
+function putI64(textAddr: i64, workAddr: i64, value: i64): void {
+    if (value < 0) {
+        putByte(textAddr, 45u);
+        putU64(textAddr, workAddr, wrappingSub(0u, unsigned(value, 64)));
+    } else {
+        putU64(textAddr, workAddr, unsigned(value, 64));
+    }
+}
+function hexDigit(nibble: u64): u64 { return nibble < 10u ? 48u + nibble : 87u + nibble; }
+function putHexBytes(textAddr: i64, workAddr: i64, src: i64, count: i64): void {
+    const hexAddr = workAddr + offsetOf<CensusWork>("hex");
+    const hex = Target.view<CensusWork>(workAddr).hex;
+    const base = unsigned(src, 64);
+    for (let k: i64 = 0; k < count; k += 1) {
+        const b = _mem_load8(base, k);
+        hex[2 * k] = hexDigit(b >> 4u);
+        hex[2 * k + 1] = hexDigit(b & 15u);
+    }
+    putBytes(textAddr, hexAddr, 2 * count);
+}
+
+function censusCount(user: i64, type: i64, bytes: i64): void {
+    const types = Target.view<CensusTypes>(user);
+    const added = unsigned(bytes, 64);
+    let at = i64((unsigned(type, 64) >> 4u) % u64(CENSUS_TYPES));
+    for (let probe: i64 = 0; probe < CENSUS_TYPES; probe += 1) {
+        const row = types.rows[at];
+        if (row.count === 0u) { row.type = type; }
+        if (row.type === type) { row.count += 1u; row.bytes += added; return; }
+        at = (at + 1) % CENSUS_TYPES;
+    }
+    types.other.count += 1u; types.other.bytes += added;
+}
+function censusField(user: i64, field: i64, bytes: i64): void {
+    if (field >= 0 && field < CENSUS_FIELDS) {
+        const fields = Target.view<CensusFields>(user);
+        fields.bytes[field] += unsigned(bytes, 64);
+    }
+}
+function selectLargest(rowsAddr: i64, from: i64, n: i64): bool {
+    if (from >= n) { return false; }
+    const rows = Target.unsafeRegion<CensusRow>(rowsAddr, n * sizeOf<CensusRow>());
+    let best = from;
+    for (let i = from + 1; i < n; i += 1) {
+        if (rows[i].bytes > rows[best].bytes) { best = i; }
+    }
+    if (rows[best].bytes === 0u) { return false; }
+    if (best !== from) {
+        const t = rows[from].type; const c = rows[from].count; const b = rows[from].bytes;
+        rows[from].type = rows[best].type; rows[from].count = rows[best].count; rows[from].bytes = rows[best].bytes;
+        rows[best].type = t; rows[best].count = c; rows[best].bytes = b;
+    }
+    return true;
+}
+function putTypeName(textAddr: i64, workAddr: i64, typeAddr: i64): void {
+    let words: i64 = 0; let keyAddr: i64 = 0;
+    if (typeAddr !== 0) {
+        const ht = Target.view<HeapType>(typeAddr);
+        keyAddr = ht.key;
+        if (keyAddr !== 0 && ht.keySize > 0) { words = ht.keySize / 8; }
+    }
+    let any = false; let inside = false;
+    const keyBase = unsigned(keyAddr, 64);
+    for (let at: i64 = 0; at < words; at += 1) {
+        const word = signed(_mem_load(keyBase, at * 8), 64);
+        const named = (word >= 48 && word <= 57) || (word >= 65 && word <= 90)
+            || (word >= 97 && word <= 122) || word === 95 || word === 36;
+        if (named && !inside && any) { putByte(textAddr, 46u); }
+        if (named) { putByte(textAddr, unsigned(word, 64)); any = true; }
+        inside = named;
+    }
+    if (!any) {
+        putBytes(textAddr, i64(_mem_static("key")), 3);
+        const limit = words < 24 ? words : 24;
+        for (let at: i64 = 0; at < limit; at += 1) {
+            putByte(textAddr, 32u);
+            putU64(textAddr, workAddr, _mem_load(keyBase, at * 8));
+        }
+    }
+}
+
+function censusWrite(workAddr: i64, heap: i64, top: i64): void {
+    const typesAddr = workAddr + offsetOf<CensusWork>("types");
+    const textAddr = workAddr + offsetOf<CensusWork>("text");
+    const fieldsAddr = workAddr + offsetOf<CensusWork>("fields");
+    const blocksAddr = workAddr + offsetOf<CensusWork>("blocks");
+    const classesAddr = workAddr + offsetOf<CensusWork>("classes");
+    const samplesAddr = workAddr + offsetOf<CensusWork>("samples");
+    const handlesAddr = workAddr + offsetOf<CensusWork>("handles");
+    const largesAddr = workAddr + offsetOf<CensusWork>("larges");
+    const ownersAddr = workAddr + offsetOf<CensusWork>("owners");
+    const work = Target.view<CensusWork>(workAddr);
+
+    if (heap !== 0 && top > 0) { visit(heap, handler(censusCount), typesAddr); }
+    putBytes(textAddr, i64(_mem_static("objects ")), 8);
+    putU64(textAddr, workAddr, heap !== 0 ? liveObjects(heap) : 0u);
+    putBytes(textAddr, i64(_mem_static(" bytes ")), 7);
+    putU64(textAddr, workAddr, heap !== 0 ? liveBytes(heap) : 0u);
+    putByte(textAddr, 10u);
+
+    const typeRowsAddr = typesAddr + offsetOf<CensusTypes>("rows");
+    for (let i: i64 = 0; i < top && selectLargest(typeRowsAddr, i, CENSUS_TYPES); i += 1) {
+        const row = work.types.rows[i];
+        putBytes(textAddr, i64(_mem_static("object ")), 7);
+        putU64(textAddr, workAddr, row.count);
+        putByte(textAddr, 32u);
+        putU64(textAddr, workAddr, row.bytes);
+        putByte(textAddr, 32u);
+        putTypeName(textAddr, workAddr, row.type);
+        putByte(textAddr, 10u);
+        if (i < CENSUS_FIELD_TYPES && row.type !== 0 && row.bytes >= CENSUS_FIELD_LEAST) {
+            memset(fieldsAddr, 0, sizeOf<CensusFields>());
+            visitFields(heap, row.type, handler(censusField), fieldsAddr);
+            for (let f: i64 = 0; f < CENSUS_FIELDS; f += 1) {
+                const fb = work.fields.bytes[f];
+                if (fb >= CENSUS_FIELD_LEAST) {
+                    putBytes(textAddr, i64(_mem_static("field ")), 6);
+                    putU64(textAddr, workAddr, unsigned(f, 64));
+                    putByte(textAddr, 32u);
+                    putU64(textAddr, workAddr, fb);
+                    putByte(textAddr, 10u);
+                }
+            }
+        }
+    }
+    if (work.types.other.count > 0u) {
+        putBytes(textAddr, i64(_mem_static("object ")), 7);
+        putU64(textAddr, workAddr, work.types.other.count);
+        putByte(textAddr, 32u);
+        putU64(textAddr, workAddr, work.types.other.bytes);
+        putBytes(textAddr, i64(_mem_static(" other\n")), 7);
+    }
+
+    blockCensus(blocksAddr);
+    let total: u64 = 0u; let count: u64 = 0u;
+    for (let i: i64 = 0; i < CLASSES; i += 1) {
+        const row = work.classes.rows[i];
+        row.type = work.blocks.classSizes[i];
+        row.count = unsigned(work.blocks.counts[i], 64);
+        row.bytes = unsigned(work.blocks.bytes[i], 64);
+        total += row.bytes; count += row.count;
+    }
+    putBytes(textAddr, i64(_mem_static("blocks ")), 7);
+    putU64(textAddr, workAddr, count);
+    putBytes(textAddr, i64(_mem_static(" bytes ")), 7);
+    putU64(textAddr, workAddr, total);
+    putBytes(textAddr, i64(_mem_static(" pages ")), 7);
+    putU64(textAddr, workAddr, unsigned(work.blocks.inUsePages, 64));
+    putBytes(textAddr, i64(_mem_static(" empty ")), 7);
+    putU64(textAddr, workAddr, unsigned(work.blocks.keptEmptyPages, 64));
+    putBytes(textAddr, i64(_mem_static(" released ")), 10);
+    putU64(textAddr, workAddr, unsigned(work.blocks.releasedPages, 64));
+    putByte(textAddr, 10u);
+
+    const classRowsAddr = classesAddr + offsetOf<CensusClasses>("rows");
+    for (let i: i64 = 0; i < top && selectLargest(classRowsAddr, i, CLASSES); i += 1) {
+        const row = work.classes.rows[i];
+        putBytes(textAddr, i64(_mem_static("block ")), 6);
+        putU64(textAddr, workAddr, row.count);
+        putByte(textAddr, 32u);
+        putU64(textAddr, workAddr, row.bytes);
+        putByte(textAddr, 32u);
+        putU64(textAddr, workAddr, unsigned(row.type, 64));
+        putByte(textAddr, 10u);
+        if (i >= CENSUS_SAMPLED || row.bytes < CENSUS_FIELD_LEAST) { continue; }
+        const size = row.type;
+        const found = blockSamples(size, samplesAddr, CENSUS_SAMPLES);
+        const shown = size < CENSUS_SAMPLE_BYTES ? size : CENSUS_SAMPLE_BYTES;
+        for (let s: i64 = 0; s < found; s += 1) {
+            putBytes(textAddr, i64(_mem_static("sample ")), 7);
+            putHexBytes(textAddr, workAddr, signed(work.samples[s], 64), shown);
+            putByte(textAddr, 10u);
+        }
+    }
+
+    putBytes(textAddr, i64(_mem_static("large ")), 6);
+    putU64(textAddr, workAddr, unsigned(work.blocks.largeCount, 64));
+    putBytes(textAddr, i64(_mem_static(" bytes ")), 7);
+    putU64(textAddr, workAddr, unsigned(work.blocks.largeBytes, 64));
+    putBytes(textAddr, i64(_mem_static(" kept ")), 6);
+    putU64(textAddr, workAddr, unsigned(work.blocks.keptBytes, 64));
+    putBytes(textAddr, i64(_mem_static(" largest ")), 9);
+    putU64(textAddr, workAddr, unsigned(work.blocks.keptLargest, 64));
+    putBytes(textAddr, i64(_mem_static(" asked ")), 7);
+    putU64(textAddr, workAddr, unsigned(work.blocks.asked, 64));
+    putByte(textAddr, 10u);
+
+    const resident = memoryResident();
+    if (resident > 0) {
+        putBytes(textAddr, i64(_mem_static("resident ")), 9);
+        putU64(textAddr, workAddr, unsigned(resident, 64));
+        putBytes(textAddr, i64(_mem_static(" limit ")), 7);
+        putU64(textAddr, workAddr, unsigned(memoryLimit(), 64));
+        putByte(textAddr, 10u);
+    }
+    if (os() !== WASM) {
+        vok_task_counts(handlesAddr);
+        putBytes(textAddr, i64(_mem_static("handles tasks ")), 14);
+        putU64(textAddr, workAddr, work.handles[0]);
+        putBytes(textAddr, i64(_mem_static(" cells ")), 7);
+        putU64(textAddr, workAddr, work.handles[1]);
+        putBytes(textAddr, i64(_mem_static(" crossing ")), 10);
+        putU64(textAddr, workAddr, work.handles[2]);
+        putByte(textAddr, 10u);
+    }
+
+    const askLarges = top > 0 ? (top < CENSUS_LARGES ? top : CENSUS_LARGES) : 0;
+    const held = askLarges > 0 ? blockLarges(largesAddr, askLarges) : 0;
+    for (let i: i64 = 0; i < held; i += 1) {
+        work.owners[3 * i] = work.larges[2 * i] + 16u;
+        work.owners[3 * i + 1] = 0u;
+        work.owners[3 * i + 2] = 0u;
+    }
+    if (heap !== 0 && held > 0) { ownersOf(heap, ownersAddr, held); }
+    for (let i: i64 = 0; i < held; i += 1) {
+        const at = signed(work.larges[2 * i], 64);
+        const bsize = work.larges[2 * i + 1];
+        const shown = at !== 0 ? (bsize < 24u ? i64(bsize) : 24) : 0;
+        putBytes(textAddr, i64(_mem_static("held ")), 5);
+        putU64(textAddr, workAddr, bsize);
+        putByte(textAddr, 32u);
+        putHexBytes(textAddr, workAddr, at, shown);
+        const by = signed(work.owners[3 * i + 1], 64);
+        if (by !== 0) {
+            putBytes(textAddr, i64(_mem_static(" field ")), 7);
+            putU64(textAddr, workAddr, work.owners[3 * i + 2]);
+            putBytes(textAddr, i64(_mem_static(" of ")), 4);
+            putTypeName(textAddr, workAddr, by);
+        }
+        putByte(textAddr, 10u);
+    }
+    flush(textAddr);
+}
+
+function censusGrow(user: i64, src: i64, n: i64): i32 {
+    const grown = Target.view<CensusGrown>(user);
+    if (n < 0 || grown.used > 0x7fffffff - n) { return 0; }
+    if (grown.used + n > grown.size) {
+        let size = grown.size > 0 ? grown.size : 4096;
+        while (size < grown.used + n) { size *= 2; }
+        const data = realloc(grown.data, size);
+        if (data === 0) { return 0; }
+        grown.data = data; grown.size = size;
+    }
+    if (n > 0) { memmove(grown.data + grown.used, src, n); grown.used += n; }
+    return 1;
+}
+
+@Export("vok_memory_census")
+export function memoryCensus(status: i64, context: i64, top: i64, out: i64): void {
+    const result = Target.view<Part>(out);
+    result.data = 0u; result.length = 0u;
+    const workAddr = calloc(1, sizeOf<CensusWork>());
+    const grownAddr = calloc(1, sizeOf<CensusGrown>());
+    if (workAddr === 0 || grownAddr === 0) {
+        free(workAddr); free(grownAddr);
+        _mem_store32(unsigned(status, 64), 0, u64(FAULT_MEMORY));
+        return;
+    }
+    const textAddr = workAddr + offsetOf<CensusWork>("text");
+    const text = Target.view<CensusText>(textAddr);
+    text.sink = 0u;
+    text.user = grownAddr;
+    putBytes(textAddr, i64(_mem_static("budget ")), 7);
+    putI64(textAddr, workAddr, signed(Target.view<Context>(context).memoryRemaining, 64));
+    putByte(textAddr, 10u);
+    censusWrite(workAddr, vok_services_heap(context), top);
+    const failed = text.failed !== 0;
+    const grown = Target.view<CensusGrown>(grownAddr);
+    const dataPtr = grown.data;
+    const used = grown.used;
+    free(workAddr); free(grownAddr);
+    if (failed || dataPtr === 0) {
+        free(dataPtr);
+        _mem_store32(unsigned(status, 64), 0, u64(FAULT_MEMORY));
+        return;
+    }
+    const copy = used > 0 ? bufferTake(context, used, 0) : 0;
+    if (used > 0 && copy === 0) {
+        free(dataPtr);
+        _mem_store32(unsigned(status, 64), 0, u64(FAULT_MEMORY));
+        return;
+    }
+    if (used > 0) { memmove(copy, dataPtr, used); }
+    free(dataPtr);
+    result.data = unsigned(copy, 64);
+    result.length = unsigned(used, 64);
+}
+
+@Export("vok_memory_census_fault")
+export function memoryCensusFault(context: i64, top: i64, sink: u64, user: i64): void {
+    lock(i64(_mem_static(faultBusy)));
+    if (faultWork === 0) { faultWork = calloc(1, sizeOf<CensusWork>()); }
+    if (faultWork !== 0) {
+        memset(faultWork, 0, sizeOf<CensusWork>());
+        const text = Target.view<CensusText>(faultWork + offsetOf<CensusWork>("text"));
+        text.sink = sink; text.user = user;
+        censusWrite(faultWork, vok_services_heap(context), top);
+    }
+    unlock(i64(_mem_static(faultBusy)));
+}
