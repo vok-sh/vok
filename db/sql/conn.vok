@@ -5,6 +5,7 @@
 // pgml state, row security guards, and the helpers that finish a statement's backing.
 import * as Memory from "vok/memory";
 import * as Task from "vok/task";
+import {Result} from "vok/core";
 import {Value, Type, Schema, ColumnDef, IndexDef, schemaWireSize, hasKey} from "@vok/model/value";
 import {RemoteLink} from "./catalog/foreigndata.vok";
 import {Dialect, dialectOf, knownDialect, sameDialect} from "@vok/model/sql/types/dialect";
@@ -73,55 +74,25 @@ import {} from "./write.vok"; import {} from "./foreignkey.vok"; import {} from 
 import {statisticsRecord} from "@vok/model/sql/catalog/records";
 
 type Savepoint = { name: string; ops: i64; reads: i64; locks: i64; };
-/** A session's task for its stored work (ownerRun): the files that work opens, such as a hash node's spill
- * pages, are the task's and live while the session's reads do. A fault in it ends it with them and fails one statement. */
-export type SessionOwner = {task: Task.Task<i64>; work: Task.Channel<() => bool>; done: Task.Channel<bool>;};
-type OwnerChannels = {work: Task.Channel<() => bool>; done: Task.Channel<bool>;};
-/** A new session task (SessionOwner): it makes its own channels, so its end closes them and a waiting caller sees it. */
-function startOwner(): SessionOwner {
-    const made = Task.cell<Option<OwnerChannels>>(undefined);
-    const task = Task.spawn((): i64 => {
-        const work = Task.channel<() => bool>(1); const done = Task.channel<bool>(1);
-        made.store({work: work, done: done});
-        while (true) {
-            const next = Task.receive(work);
-            if (next === undefined) { return 0; }
-            const body = next;
-            body();
-            Task.send(done, true);
-        }
-    });
-    let seen = made.version();
-    while (made.load() === undefined) { seen = made.wait(seen, -1); }
-    const channels = made.load()!;
-    made.dispose();
-    return {task: task, work: channels.work, done: channels.done};
-}
-/** BODY on the session's task (SessionOwner), started when it has none or the last one ended: undefined when BODY
- * returned, else the fault that ended the task. The task is the session's for its life, not one statement's: a read's
- * spill pages that one poll opens are written by the next. */
-export function ownerRun(owner: Ref<Option<SessionOwner>>, body: () => bool): Option<Task.Fault> {
-    // Only this and stopOwner end a task, and both clear OWNER, which every copy of the Conn shares: a task here lives.
-    // A new task is stored as it is made: nothing loaded before its start (which waits) is stored after it.
-    const found = Memory.load(owner);
-    let started: Option<SessionOwner> = undefined;
-    if (found === undefined) { started = startOwner(); Memory.store(owner, started); }
-    const task = found !== undefined ? found : started!;
-    Task.send(task.work, body);
-    if (Task.receive(task.done) !== undefined) { return undefined; }
-    Memory.store(owner, undefined);
+/** BODY on PLACE inside a fault boundary (Task.contained), on the calling task and in place: its value, or the DbError it
+ * throws. A runtime fault in it ends the statement alone: ABANDON gives back what it held, the fault's report (its
+ * frames) goes to the server log, and the statement fails (statementFault). The one boundary of a statement's reads; what
+ * passes it is held for the whole request (db/server/server.vok runClient). */
+export function heldStatement<P, T>(
+    place: mut P, body: (p: mut P) => T throws DbError, abandon: (p: mut P) => void
+): T throws DbError {
+    let ended: Option<Result<T, DbError>> = undefined;
     try {
-        Task.join(task.task);
-        return {code: 0, name: "", message: "the session task ended"};
-    } catch (fault) { return fault; }
-}
-/** Ends the session's task at the session's end: the files its reads opened close with it. */
-export function stopOwner(owner: Ref<Option<SessionOwner>>): void {
-    const current = Memory.load(owner);
-    if (current === undefined) { return; }
-    Memory.store(owner, undefined);
-    Task.close(current.work);
-    Task.ended(current.task);
+        const result = Task.contained(place, (p: mut P): Result<T, DbError> => {
+            try { return { kind: "ok", value: body(p) }; } catch (error) { return { kind: "err", error }; }
+        });
+        ended = result;
+    } catch (fault) {
+        abandon(place);
+        console.log(fault.message);
+        throw statementFault(fault.code, fault.message);
+    }
+    return ended!.get();
 }
 /** A statement text longer than this is kept by no cache (the parsed texts of a loop, a session's plans): a cache bounds
  * its entries by count, so each entry must be small. A driver repeats short texts; a text of 500 KB of literal rows comes
@@ -218,8 +189,6 @@ export type Conn = {
     /** The loads of this explicit transaction's COPYs, all into one table, staged for its COMMIT (Engine.StagedLoad). */
     staged: Vec<StagedLoad>;
     failedStored: Vec<Ref<StoredConstruction>>;
-    /** The task that runs the session's stored work (session.vok ownerRun), none until its first; shared by copies. */
-    owner: Ref<Option<SessionOwner>>;
     /** Why a resource of the connection could not be given back ("" none, Conn.leak): the server closes the connection
      * after its answer, and the slot keeps what the connection holds. */
     broken: string;
@@ -329,7 +298,7 @@ export function Conn.linkedPgml(self: Conn): Pgml throws DbError {
 }
 /** An INSERT ... SELECT source on persisted roots that is still open: the load pulls its rows one
  * batch at a time (Conn.bulkChunks), so no statement credit bounds the rows that a load copies. */
-/* A fault in a poll sets `lost` and leaves `query` busy (Conn.pullBatch): nothing polls or closes it again. */
+/* A fault in a poll closes `query` (discardQuery) and sets `lost`: nothing polls or closes it again. */
 /* OWN is the construction the query borrowed from the statement's, STATEMENT: a lost source gives OWN up and marks
  * STATEMENT, whose fence then closes with what the query left (StoredConstruction.lost). */
 export type SourceStream = {
@@ -1625,41 +1594,32 @@ export function closeSourceDelivery(
     let query = Memory.take(stream.query);
     try { return closeCollectedDelivery(query, delivery, storage); } finally { Memory.store(stream.query, query); }
 }
-/** One poll of a stored query (Conn.pollSource): the poll, or the error it failed with. */
-type Polled = {kind: "polled"; poll: StoredQueryPoll} | {kind: "failed"; error: DbError};
-/** One poll of STREAM's query on the session's task (ownerRun), as a delivered read polls (pg/session.vok pollRead): a
- * fault in it fails the statement alone, and STORAGE keeps its value from before. Inline, an INSERT ... SELECT whose
- * source ran past the memory ended the server. */
+/** One poll of STREAM's query: a runtime fault in it fails the statement alone (heldStatement). Inline, an INSERT ... SELECT
+ * whose source ran past the memory ended the server. */
 function Conn.pollSource(
     self: Conn, e: Engine, stream: mut SourceStream, storage: mut StorageContext
 ): StoredQueryPoll throws DbError {
     if (stream.lost) { throw dbError({ kind: "internal" }, "the source query ended with a fault"); }
     const query = stream.query; const tx = stream.tx; const rows = stream.budget.outputRows;
-    const bytes = stream.budget.outputBytes; const held = Memory.create(storage); const grants = e.grantHold();
-    const out = Memory.create<Option<Polled>>(undefined);
-    const fault = ownerRun(self.owner, (): bool => {
-        const polled = Memory.update<StoredQuery, Polled>(query, (q: mut StoredQuery): Polled => {
-            // The poll's failure is a value here, so `held` gets its storage back on both paths.
-            let s = Memory.take(held);
-            let poll: StoredQueryPoll = { kind: "yield" };
-            let failure: Option<DbError> = undefined;
-            try { poll = q.poll(e, tx, s, rows, bytes); } catch (error) { failure = error; }
-            finally { Memory.store(held, s); }
-            if (failure !== undefined) { return { kind: "failed", error: failure }; }
-            return { kind: "polled", poll: poll };
+    const bytes = stream.budget.outputBytes; const grants = e.grantHold(); const lost = Memory.create<bool>(false);
+    try {
+        return heldStatement(storage, (s: mut StorageContext): StoredQueryPoll throws DbError => {
+            let q = Memory.take(query);
+            try { return q.poll(e, tx, s, rows, bytes); } finally { Memory.store(query, q); }
+        }, (s: mut StorageContext): void => {
+            Memory.store(lost, true); discardQuery(query, s); releaseGrants(grants);
         });
-        Memory.store(out, Option.some(polled));
-        return true;
-    });
-    if (fault !== undefined) {
-        stream.lost = true; releaseGrants(grants); console.log(fault.message); throw statementFault(fault.code, fault.message);
-    }
-    storage = Memory.take(held);
-    const got = Memory.load(out)!;
-    switch (got.kind) {
-        case "failed": { throw got.error; }
-        case "polled": { return got.poll; }
-    }
+    } finally { stream.lost = Memory.load(lost); }
+}
+/** Closes QUERY, whose poll ended with a runtime fault, so the files its earlier polls opened close with it. Its state is
+ * as the fault left it: the close is inside a boundary of its own, and what it cannot give back the ledger does. */
+function discardQuery(query: Ref<StoredQuery>, storage: mut StorageContext): void {
+    try {
+        Task.contained(storage, (s: mut StorageContext): bool => {
+            let q = Memory.take(query);
+            try { return q.close(s); } catch { return false; } finally { Memory.store(query, q); }
+        });
+    } catch (fault) { console.log(`vokdb: the close of a faulted query: ${fault.summary()}`); }
 }
 /** The next leased batch of an open source, none when it has no more. Its memory stays charged to the query until
  * the caller closes the delivery (Conn.nextBatch does on the next pull). */

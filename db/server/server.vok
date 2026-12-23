@@ -7,7 +7,7 @@
 // The actor's state is in actor.vok, the PostgreSQL steps that do not wait are in pg/session.vok
 // and the relay to a primary is in forward.vok. Native operation adapters
 // never own a second writer or release a committed reply before this actor's durability gate.
-import {DbError, dbError, ErrorKind, QueryErrorKind, withCleanup, hasReason, COPY_UNSTREAMED} from "@vok/model/error";
+import {DbError, dbError, ErrorKind, QueryErrorKind, withCleanup, hasReason, COPY_UNSTREAMED, statementFault} from "@vok/model/error";
 import {
     Prepared,
     Portal,
@@ -76,7 +76,8 @@ import {
     writeShipped,
     DATABASE_NAME,
     DbQuota,
-    quotaStorage
+    quotaStorage,
+    releaseGrants
 } from "../core/engine.vok";
 import {
     Disk,
@@ -88,8 +89,10 @@ import {
     resourcesForPolicy,
     hostPolicy,
     File,
-    ResourceContext
+    ResourceContext,
+    resourceSerial
 } from "@vok/storage/disk";
+import {sqlstate} from "@vok/model/sql/errors";
 import {Statement} from "@vok/model/sql/ast";
 import {select, statement, exprOf} from "@vok/model/sql/ast";
 import {parse, syntaxError} from "@vok/model/sql/parse";
@@ -104,7 +107,8 @@ import {base64Encode, parseI64, writeU16BE, writeU32BE, writeU64LE, signed, unsi
 import * as Profile from "vok/profile";
 import {writer} from "@vok/model/core/parquet";
 import {
-    HANDED, INLINE_SYNCS, KEY_READS, LOCAL_READS, LOCKED_POINTS, LOOP_RESTARTED_MS, LOOP_RESTARTS, Meter, PLAIN_UNITS
+    HANDED, INLINE_SYNCS, KEY_READS, LOCAL_READS, LOCKED_POINTS, LOOP_RESTARTED_MS, LOOP_RESTARTS, Meter, PLAIN_UNITS,
+    REQUEST_FAULTS, ENGINE_REOPENS, SPARE_LOOPS
 } from "../core/metrics.vok";
 import {CopyFormat, copyFormat, copyLine, copyRowWorkBytes, COPY_BATCH} from "../sql/copy.vok";
 import {executionBudget} from "../sql/exec/execenv.vok";
@@ -203,7 +207,7 @@ import {
 } from "./actor.vok";
 import {socketFile} from "@vok/model/store";
 export {Options, PgmlLink} from "./actor.vok";
-import {Pgml, stopOwner} from "../sql/conn.vok";
+import {Pgml, heldStatement} from "../sql/conn.vok";
 import {
     AHEAD_END,
     AheadRun,
@@ -814,8 +818,10 @@ function startListeners(
     acceptInto(innerUnix, "the inner socket", rset);
     const innerPort = inner.port();
     let loops: Vec<Loop> = [];
-    for (const w of range(0, options.threads)) {
+    for (const w of range(0, loopsMost(options.threads))) {
         loops.push({
+            spare: w >= options.threads,
+            taken: Task.atomic(w < options.threads ? 1 : 0),
             sessions: Task.atomic(0),
             pending: Task.atomic(0),
             hand: Task.cell<Option<Task.Channel<i64>>>(undefined),
@@ -823,28 +829,30 @@ function startListeners(
             pin: Task.atomic(-1)
         });
     }
-    const tok = token; const fwd = opts; const meter = engine.metrics;
+    const tok = token; const fwd = opts; const meter = engine.metrics; const all = loops; const common = shared;
+    // Loop W under its supervisor, until it ends. MINE becomes 1 when it takes connections, -1 when it cannot start.
+    const start = (w: i64, mine: Task.Cell<i64>): i64 => {
+        // Each loop sees the loops with its own first (admit).
+        let seen = common;
+        seen.loops = [];
+        for (const i of range(0, all.length)) { seen.loops.push(all[(w + i) % all.length]); }
+        const sh = seen;
+        return supervise(
+            w, sh, mine, meter,
+            (hand: Task.Channel<i64>): i64 => {
+                try {
+                    forwarding(fwd, innerPort, tok, sh, mine, meter, hand);
+                } catch (m) { mine.store(-1); console.log("vokdb: " + m); }
+                return 0;
+            }
+        );
+    };
     let up: Vec<Task.Cell<i64>> = [];
     for (const w of range(0, options.threads)) {
         const mine = Task.cell<i64>(0);
         up.push(mine);
-        // Each loop sees the loops with its own first (admit).
-        let seen = shared;
-        seen.loops = [];
-        for (const i of range(0, loops.length)) { seen.loops.push(loops[(w + i) % loops.length]); }
-        const sh = seen;
         // Supervise as a task on the engine thread instead of a dedicated OS thread per forwarding loop.
-        spawn((): i64 => {
-            return supervise(
-                w, sh, mine, meter,
-                (hand: Task.Channel<i64>): i64 => {
-                    try {
-                        forwarding(fwd, innerPort, tok, sh, mine, meter, hand);
-                    } catch (m) { mine.store(-1); console.log("vokdb: " + m); }
-                    return 0;
-                }
-            );
-        });
+        spawn((): i64 => start(w, mine));
     }
     // The loops are up (their hand channels are set) before anything listens: a connection accepted earlier found no
     // loop to take it and was closed (a second opener's pool failed with a broken pipe), and the socket file, which tells
@@ -854,7 +862,7 @@ function startListeners(
     // no other task while it ran a statement, so the connections the kernel gave it waited for the statement's end
     // (DB-LONG-STATEMENT-BLOCKS-NEW-CONNECTIONS).
     // The unix-domain socket is taken the same way. Each accepting thread ends at the server's stop (closeServer wakes it).
-    const all = loops; const stopping = shared.stop;
+    const stopping = shared.stop;
     if (pg) {
         const accepting = Task.cell<i64>(0); up.push(accepting);
         const host = opts.host; const port = opts.port;
@@ -862,7 +870,7 @@ function startListeners(
             try {
                 const listener = sys.listenShared(host, port);
                 accepting.store(1);
-                admit(listener, `${host}:${port}`, all, meter, stopping);
+                admit(listener, `${host}:${port}`, all, start, meter, stopping);
                 listener.dispose();
             } catch (error) {
                 accepting.store(-1);
@@ -878,7 +886,7 @@ function startListeners(
             try {
                 const listener = unixListener(folder, port);
                 accepting.store(1);
-                admit(listener, socketFile(folder, port), all, meter, stopping);
+                admit(listener, socketFile(folder, port), all, start, meter, stopping);
                 listener.dispose();
             } catch (error) { accepting.store(-1); console.log("vokdb: " + error); }
             return 0;
@@ -1031,7 +1039,9 @@ function forwarding(
     let transport = Memory.create(credits!);
     // Its own storage context reads the engine's durable views (localUnit); without one, every unit is forwarded.
     let reads: Access.ReadStorage | undefined = undefined;
-    try { reads = Access.readStorage(options.dir, options.threads); } catch (error) {
+    // A spare loop's share is one of all that may run: the base loops' shares are the whole already.
+    const share = loops[0].spare ? loops.length : options.threads;
+    try { reads = Access.readStorage(options.dir, share); } catch (error) {
         console.log(`vokdb: this thread forwards its reads: ${error.message}`);
     }
     let storage: Ref<StorageContext> | undefined = undefined;
@@ -1114,41 +1124,96 @@ export function supervise<F>(w: i64, shared: Shared, up: Task.Cell<i64>, meter: 
         }
     }
 }
-/** Takes the connections of LISTENER, on a thread that runs no statement, and hands each to a loop (lightest) by its
+/** The most loops of a server of THREADS: past its own, spare ones for the connections that find every loop inside a
+ * statement. A statement holds its loop to its end, as a PostgreSQL backend's holds its process, so the loops bound how many
+ * run at once. Under the slots of Views.pins, which lanes take too. */
+function loopsMost(threads: i64): i64 { let most = threads * 4; if (most < 8) { most = 8; } if (most > 64) { most = 64; } return most < threads ? threads : most; }
+/** A spare loop with no session for this long ends. */
+const SPARE_IDLE_MS: i64 = 60000;
+/** Takes the connections of LISTENER, on a thread that runs no statement, and hands each to a loop (place) by its
  * descriptor (Stream.release). The kernel spreads a shared port's connections by a hash of their addresses: 12 connections
  * on 16 loops left some loops three, and 12 clients' vector searches ran at 6 times the rate of one (pgvector's processes at
- * 9 times). */
-function admit(listener: Listener, where: string, loops: Vec<Loop>, meter: Meter, stop: Task.Cell<i64>): void {
+ * 9 times). START runs a loop to its end: the spare ones run under this thread, which ends after them. */
+function admit(
+    listener: Listener, where: string, loops: Vec<Loop>, start: (w: i64, mine: Task.Cell<i64>) => i64, meter: Meter,
+    stop: Task.Cell<i64>
+): void {
     taking(listener, where, (st): bool => {
         if (stop.load() === 1) { st.dispose(); return false; }
         let fd: i64 = 0;
         try { fd = st.release(); } catch { st.dispose(); return true; }
-        if (handTo(loops[lightest(loops)], fd)) { meter.add(HANDED, 1); }
-        else { try { sys.adopt(fd).dispose(); } catch {} }
+        place(loops, fd, start, meter);
         return true;
     });
+    const until = Task.now() + 10000;
+    while (loops.some(l => l.spare && l.taken.load() === 1) && Task.now() < until) { sleep(5); }
+}
+/** Hands connection FD to the lightest loop when one is free, else to a spare loop started for it. With every loop inside a
+ * statement and none left to start it goes to the lightest all the same, and waits there. */
+function place(loops: Vec<Loop>, fd: i64, start: (w: i64, mine: Task.Cell<i64>) => i64, meter: Meter): void {
+    const best = lightest(loops);
+    if (best.at >= 0 && best.free && handTo(loops[best.at], fd)) { meter.add(HANDED, 1); return; }
+    for (const w of range(0, loops.length)) {
+        const loop = loops[w];
+        if (!loop.spare || !loop.taken.compareExchange(0, 1)) { continue; }
+        meter.add(SPARE_LOOPS, 1);
+        const mine = Task.lasting<i64>(0);
+        spawn((): i64 => {
+            try { start(w, mine); } finally {
+                loop.sessions.store(0); loop.pending.store(0); loop.busy.store(0); loop.taken.store(0); mine.dispose();
+            }
+            return 0;
+        });
+        // This thread takes the next connections while the loop starts.
+        spawn((): i64 => {
+            let at = mine.version(); while (mine.load() === 0) { at = mine.wait(at, -1); }
+            handSome(loops, w, fd, meter);
+            return 0;
+        });
+        return;
+    }
+    handSome(loops, best.at, fd, meter);
+}
+/** Hands FD to loop FIRST, else to any that takes it; closes it when none does (each is starting again). */
+function handSome(loops: Vec<Loop>, first: i64, fd: i64, meter: Meter): void {
+    let at = first;
+    for (const attempt of range(0, 3)) {
+        if (at >= 0 && handTo(loops[at], fd)) { meter.add(HANDED, 1); return; }
+        at = lightest(loops).at;
+    }
+    try { sys.adopt(fd).dispose(); } catch {}
 }
 const BUSY_MS: i64 = 20;
-/** The place in LOOPS of the loop with the fewest sessions and handed connections among those not inside a statement
- * (Loop.busy), else among all; a loop that is starting again (no hand descriptor) takes none. A loop busy for less than
+/** A loop for a connection: its place in the table (-1: none takes one), and whether it is outside a statement. */
+type Lightest = { at: i64; free: bool; };
+/** The loop with the fewest sessions and handed connections among those not inside a statement
+ * (Loop.busy), else among all; one that does not run (no hand descriptor) takes none. A loop busy for less than
  * BUSY_MS counts as free: a login or a short statement takes it so, and a Store's pool, whose 8 logins kept the other
  * loop busy, put its connections on the loop that ran a long read. */
-function lightest(loops: Vec<Loop>): i64 {
-    let best: i64 = 0; let least: i64 = -1; let idle = false; const now = Task.now();
+function lightest(loops: Vec<Loop>): Lightest {
+    let best: i64 = -1; let least: i64 = -1; let idle = false; const now = Task.now();
     for (const i of range(0, loops.length)) {
         if (loops[i].hand.load() === undefined) { continue; }
         const since = loops[i].busy.load();
         const n = loops[i].sessions.load() + loops[i].pending.load(); const free = since === 0 || now - since < BUSY_MS;
         if (least < 0 || (free && !idle) || (free === idle && n < least)) { best = i; least = n; idle = free; }
     }
-    return best;
+    return { at: best, free: idle };
 }
-/** Hands connection FD to LOOP through its crossing channel; false when it could not. */
-function handTo(loop: Loop, fd: i64): bool {
-    const ch = loop.hand.load(); if (ch === undefined) { return false; }
+/** Hands connection FD to LOOP through its crossing channel; false when it could not. The connection is counted before the
+ * channel is read, so a spare loop that ends sees it (retire). */
+export function handTo(loop: Loop, fd: i64): bool {
     loop.pending.fetchAdd(1);
-    if (Task.trySend(ch, fd)) { return true; }
+    const ch = loop.hand.load();
+    if (ch !== undefined && Task.trySend(ch, fd)) { return true; }
     settled(loop); return false;
+}
+/** Whether spare LOOP, whose channel is HAND, may end: it takes no more connections, and none was on its way. */
+export function retire(loop: Loop, hand: Task.Channel<i64>): bool {
+    loop.hand.store(undefined);
+    if (loop.sessions.load() + loop.pending.load() === 0) { return true; }
+    loop.hand.store(hand);
+    return false;
 }
 function forwardLoop(
     s: mut Server,
@@ -1172,7 +1237,13 @@ function forwardLoop(
     up.store(1);
     setAcked(s, s.e.syncedEnd);
     const handHandle = handStream.handle();
+    const own = s.shared.loops[0]; let unused = Task.now();
     while (!s.stopped) {
+        if (own.spare) {
+            // Its ticks (startTicker) bring it here while no client does.
+            if (own.sessions.load() + own.pending.load() > 0) { unused = Task.now(); }
+            else if (Task.now() - unused > SPARE_IDLE_MS && retire(own, hand)) { return 0; }
+        }
         let st: Stream;
         try { st = s.set.wait(); } catch (error) { throw `wait: ${error.message()}`; }
         if (st.handle() === handHandle) {
@@ -1295,6 +1366,8 @@ function newServer(
         token: token,
         poke: undefined,
         poked: false,
+        broken: "",
+        dataFault: false,
         refusedAt: 0,
         refusedSince: 0,
         syncDue: false,
@@ -1420,8 +1493,31 @@ function closeServer(s: mut Server): bool throws string {
     if (failure !== "") { throw failure; }
     return true;
 }
-function runLoop(
-    s: mut Server,
+/** One pass of the engine's loop: what ST brought, then the commits it left. */
+function passOf(s: mut Server, st: Stream): void {
+    serveStream(s, st);
+    if (s.poked && s.role !== FORWARD && !s.set.queued()) {
+        s.poked = false;
+        settle(s);
+        resumePgClients(s);
+    }
+    if (s.options.threads > 1 || s.data.length > 0) { publish(s); }
+}
+/** After FAULT ended a pass outside every request (a sync, a checkpoint, the ticker's work, a standby's feed): the loop's
+ * own work left the engine in a state no one can judge, so it is opened again from its log, and the loop goes on. */
+function passFault(s: mut Server, st: Stream, fault: Task.Fault): void {
+    console.log(`vokdb: a runtime fault ended the loop's own work: ${fault.described()}`);
+    s.e.metrics.add(REQUEST_FAULTS, 1);
+    s.e.changing = 0;
+    reopenEngine(s, `a runtime fault in the server's own work (${fault.summary()})`);
+    // The stream that woke the pass is armed again when it is still served: the ticker's too, or the loop ran no more ticks.
+    const watched = s.data.length > 0 ? s.data[0].stream : undefined;
+    const client = s.byStream.get(st.handle());
+    const served = (watched !== undefined && watched.handle() === st.handle())
+        || (client !== undefined && s.clients[client].live) || s.backs.has(st.handle());
+    if (served) { try { s.set.watch(st); } catch { if (client !== undefined) { disconnect(s, client); } } }
+}
+function runLoop(    s: mut Server,
     options: Options,
     engine: Engine,
     rset: Ready,
@@ -1484,13 +1580,11 @@ function runLoop(
         let st: Stream;
         try { st = s.set.wait(); } catch (error) { throw `wait: ${error.message()}`; }
         // Any commit of this pass (a client, the ticker, an expiry, the feed) publishes its read view.
-        serveStream(s, st);
-        if (s.poked && s.role !== FORWARD && !s.set.queued()) {
-            s.poked = false;
-            settle(s);
-            resumePgClients(s);
+        const from = st;
+        try { Task.contained(s, (server: mut Server): bool => { passOf(server, from); return true; }); } catch (fault) {
+            passFault(s, st, fault);
         }
-        if (s.options.threads > 1 || s.data.length > 0) { publish(s); }
+        if (s.broken !== "") { throw s.broken; }
         // The ticker wakes this loop immediately on stop (and every TICK_MS while running).
         if (stop.load() === 1) {
             if (s.role === ENGINE && s.options.kvPort >= 0) {
@@ -1547,6 +1641,8 @@ function openStoreIn(options: Options, dir: Dir): OpenedStore throws string {
 /** The database in DIR on the storage policy POLICY. */
 function openStoreWith(options: Options, dir: Dir, policy: ResourcePolicy): OpenedStore throws string {
     let disk = diskOf(dir);
+    const link = options.disk;
+    if (link !== undefined) { disk = link.over(disk); }
     let quota: DbQuota | undefined = undefined;
     if (options.quota > 0) {
         const held = quotaStorage(disk, options.quota).mapErr(() => `measure ${options.dir} failed`);
@@ -1629,12 +1725,13 @@ function storageFailed(s: mut Server, why: string): void {
     const reference = s.storage;
     if (reference !== undefined) {
         let storage = Memory.take(reference);
-        for (const at of range(0, s.data.length)) {
-            let actor = s.data[at];
-            try { actor.reset(s.e, storage, `native action outcome is unknown: ${why}`); } catch {}
-            s.data[at] = actor;
-        }
-        Memory.store(reference, storage);
+        try {
+            for (const at of range(0, s.data.length)) {
+                let actor = s.data[at];
+                try { actor.reset(s.e, storage, `native action outcome is unknown: ${why}`); } catch {}
+                s.data[at] = actor;
+            }
+        } finally { Memory.store(reference, storage); }
     }
     for (const i of range(0, s.clients.length)) {
         let held = false; for (const h of slots) { if (h === i) { held = true; } }
@@ -1670,7 +1767,49 @@ function storageFailed(s: mut Server, why: string): void {
     // require a process restart; automatic storage retry must not pair that file with old role.
     if (s.e.standby && s.promoted.load()) { Memory.store(s.retry, {at: -1, backoff: RETRY_FIRST_MS}); }
 }
-function storageRetry(s: mut Server): void {
+/** Closes the store that a reopen replaces: its log, storage context and folders, each inside a boundary of its own. A
+ * fault left them in any state (a file it closed already), and what does not close must not stop the reopen. */
+function disposeStore(s: mut Server): void {
+    disposePart(s, "log", (server: mut Server): void => { server.e.log.dispose(); });
+    disposePart(s, "storage context", (server: mut Server): void => {
+        const old = server.storage;
+        if (old === undefined) { return; }
+        let prior = Memory.load(old);
+        try { prior.close(server.e); } catch (error) {
+            console.log(`vokdb: stopped storage context cleanup: ${error.message}`);
+        }
+    });
+    disposePart(s, "folders", (server: mut Server): void => {
+        const files = server.e.files;
+        if (files !== undefined) { files.dispose(); }
+        const archive = server.archiveDirectory;
+        if (archive !== undefined) { archive.dispose(); }
+        const directory = server.directory;
+        if (directory !== undefined) { directory.dispose(); }
+    });
+}
+function disposePart(s: mut Server, part: string, close: (server: mut Server) => void): void {
+    try { Task.contained(s, (server: mut Server): bool => { close(server); return true; }); } catch (fault) {
+        console.log(`vokdb: the stopped store's ${part} did not close: ${fault.summary()}`);
+    }
+}
+/** Gives back what the sessions that live on hold of the storage about to close: their portals and their statements'
+ * owners. Left, each named the old ledger, and the session's next statement failed. */
+function releaseSessions(s: mut Server): void {
+    for (const slot of range(0, s.clients.length)) {
+        if (!s.clients[slot].live || s.storage === undefined) { continue; }
+        let clean = true;
+        try { closePortals(s, slot, false); } catch { clean = false; }
+        let storage = Memory.take(s.storage!);
+        try { s.clients[slot].conn.releaseStored(s.e, storage); } catch { clean = false; } finally {
+            Memory.store(s.storage!, storage);
+        }
+        if (!clean) { disconnect(s, slot); }
+    }
+}
+/** REPLACED: the engine in memory is not to be used again (reopenEngine), so storage that takes no write yet gets the new
+ * one all the same. Whether the engine is a new one now. */
+function storageRetry(s: mut Server, replaced: bool = false): bool {
     let backoff = Memory.load(s.retry).backoff * 2; if (backoff > RETRY_MAX_MS) { backoff = RETRY_MAX_MS; }
     Memory.store(s.retry, {at: sys.time() + backoff, backoff: backoff});
     // A checkpoint of the stopped engine may still write its segment files: the store opens again only after its
@@ -1678,12 +1817,12 @@ function storageRetry(s: mut Server): void {
     // not used.
     const running = s.job;
     if (running !== undefined) {
-        if (running.done.load() === 0 || (running.taken.length > 0 && running.wrote.load() === 0)) { return; }
+        if (running.done.load() === 0 || (running.taken.length > 0 && running.wrote.load() === 0)) { return false; }
         try { awaitJob(running); } catch (why) { console.log(`vokdb: the checkpoint of the stopped store ended: ${why}`); }
         s.job = undefined;
     }
     let e: OpenedStore;
-    try { e = openStore(s.options); } catch { return; }
+    try { e = openStore(s.options); } catch { return false; }
     let fresh = e.engine; let freshStorage = Memory.take(e.storage);
     let probe = b""; for (const i of range(0, PROBE_BYTES)) { probe.push(0u); }
     // Storage that still refuses the probe (a full disk or quota) keeps the engine read-only, but on the reopened
@@ -1693,11 +1832,11 @@ function storageRetry(s: mut Server): void {
     let writable = false;
     try { fresh.dir.replaceFile("PROBE", probe); writable = true; } catch { /* not writable: writable stays false */ }
     try { fresh.dir.remove("PROBE"); } catch {}
-    if (!writable && s.e.durable >= s.e.clock) {
+    if (!writable && !replaced && s.e.durable >= s.e.clock) {
         let ignored = "";
         closeOpened(e, freshStorage, "", ignored);
         Memory.store(e.storage, freshStorage);
-        return;
+        return false;
     }
     if (!writable) { fresh.failed = s.e.failed; }
     // Plans cached at a catalog count must not match the new engine's counts.
@@ -1707,20 +1846,12 @@ function storageRetry(s: mut Server): void {
     fresh.standby = s.e.standby;
     fresh.database = s.e.database;
     fresh.cold[0].folder = s.e.cold[0].folder;
-    s.e.log.dispose();
-    const old = s.storage;
-    if (old !== undefined) {
-        let prior = Memory.load(old);
-        try { prior.close(s.e); } catch (error) {
-            console.log(`vokdb: stopped storage context cleanup: ${error.message}`);
-        }
-    }
-    const files3 = s.e.files;
-    if (files3 !== undefined) { files3.dispose(); }
-    const archive3 = s.archiveDirectory;
-    if (archive3 !== undefined) { archive3.dispose(); }
-    const directory2 = s.directory;
-    if (directory2 !== undefined) { directory2.dispose(); }
+    // The counters are the server's: they go on, and only the quota's gauge reads the new store.
+    fresh.metrics = s.e.metrics;
+    const held = fresh.quota;
+    if (held !== undefined) { fresh.metrics.setQuota(held.limit, held.charge.used); }
+    releaseSessions(s);
+    disposeStore(s);
     s.e = fresh;
     s.directory = e.directory; s.archiveDirectory = e.archiveDirectory;
     for (const slot of range(0, s.clients.length)) {
@@ -1761,12 +1892,18 @@ function storageRetry(s: mut Server): void {
     s.e.durableReads = durableReads(s);
     s.e.syncsApart = s.e.durableReads;
     setAcked(s, s.e.syncedEnd);
+    s.e.metrics.add(ENGINE_REOPENS, 1);
+    // As at a start (runLoop): without it a recovered server had dropped its prepared transactions and their locks.
+    if (s.role === ENGINE && !s.e.standby) {
+        try { s.e.restorePrepared(); } catch (error) { console.log(`vokdb: prepared transactions: ${error.message}`); }
+    }
     // Read-only still: the next retry stays scheduled.
-    if (!writable) { return; }
+    if (!writable) { return true; }
     Memory.store(s.retry, {at: 0, backoff: 0});
     s.shared.views.stopped.store(0);
     publish(s);
     console.log("vokdb: storage recovered; writes resume");
+    return true;
 }
 /** Gives the loop of RSET its ticker: the loop runs its timed work (timeouts) at each byte. A forwarding loop has one
  * too: with no client it would hold its last view, and so the retired segments that view names, for ever. */
@@ -1844,7 +1981,7 @@ function dropBackend(s: mut Server, backend: Backend): void {
     const found = registry.entries.get(at)!;
     if (found === undefined || found.secret !== backend.secret) { return; }
     const cancelled2 = found.cancelled;
-    if (cancelled2 !== undefined) { cancelled2.store(true); }
+    if (cancelled2 !== undefined) { cancelled2.store(0, 1); }
     registry.index.remove(backendKey(backend.id));
     registry.entries.set(at, Option.none<Backend>());
     registry.free.append(at)!;
@@ -1859,7 +1996,7 @@ function closeBackends(s: mut Server): bool throws DbError {
         const backend = registry.entries.get(at)!;
         if (backend !== undefined) {
             const cancelled2 = backend.cancelled;
-            if (cancelled2 !== undefined) { cancelled2.store(true); }
+            if (cancelled2 !== undefined) { cancelled2.store(0, 1); }
         }
     }
     registry.entries = new PageDirectory<Option<Backend>>();
@@ -1876,7 +2013,7 @@ function resetPgCancellation(s: Server, slot: i64): void {
         const backend2 = s.clients[slot].backend;
         if (backend2 !== undefined) {
             const cancelled2 = backend2.cancelled;
-            if (cancelled2 !== undefined) { cancelled2.store(false); }
+            if (cancelled2 !== undefined) { cancelled2.store(0, 0); }
         }
     }
 }
@@ -1885,7 +2022,7 @@ function requirePgActive(s: Server, slot: i64): bool throws DbError {
     if (backend2 !== undefined) {
         const cancelled2 = backend2.cancelled;
         if (cancelled2 !== undefined) {
-            if (cancelled2.load()) {
+            if (cancelled2.load(0) !== 0) {
                 throw dbError({ kind: "cancelled" }, "canceling statement due to user request");
             }
         }
@@ -1925,7 +2062,7 @@ function cancelBackend(s: mut Server, backend: Backend): void {
         if (owner !== undefined) {
             if (owner.id === backend.id && owner.secret === backend.secret) {
                 const cancelled2 = owner.cancelled;
-                if (cancelled2 !== undefined) { cancelled2.store(true); }
+                if (cancelled2 !== undefined) { cancelled2.store(0, 1); }
                 if (s.clients[slot].copying.length > 0) {
                     let out = b"";
                     try { admitPgOutput(s, slot, out, s.policy.pageBytes); } catch { refuse(s, slot, "an answer"); continue; }
@@ -1952,8 +2089,80 @@ function forwardCancel(s: Server, body: bytes): void {
     try { peer.write(request); } catch {}
     peer.dispose();
 }
-/** One protocol selection for ordinary reads, parked wakeups and released durable replies. */
+/** Runs what the client in SLOT sent, inside the request's fault boundary (Task.contained, in place): a runtime fault ends
+ * this session, and the others and the server go on (requestFault). A stored read's fault never comes here: it fails its
+ * statement alone (db/sql/conn.vok heldStatement). */
 function runClient(s: mut Server, slot: i64): void {
+    const mark = requestMark(s);
+    try {
+        Task.contained(s, (server: mut Server): bool => { serveClient(server, slot); return true; });
+        s.e.changing = 0;
+    } catch (fault) { requestFault(s, slot, mark, fault); }
+}
+/** Where the ledger and the transactions stood when a request began: what a runtime fault in it left is past them. */
+type RequestMark = { serial: i64; transaction: i64; };
+function requestMark(s: Server): RequestMark { return { serial: resourceSerial(s.transport), transaction: s.e.nextTx }; }
+/** Gives back what was reserved, granted and opened since MARK. */
+function giveBackSince(s: mut Server, mark: RequestMark): void {
+    ({ kind: "scoped", scope: s.transport } satisfies ResourceContext).releaseSince(mark.serial);
+    releaseGrants(s.e.grantHold());
+    s.e.abandonSince(mark.transaction);
+}
+/** Ends the session of SLOT, whose request ended in FAULT, and gives back what the request reserved since MARK. A fault
+ * inside a change of the engine (Engine.changing) leaves it between two states: the engine is then opened again from its
+ * log, as after a storage failure, and no session reads what the fault left. */
+function requestFault(s: mut Server, slot: i64, mark: RequestMark, fault: Task.Fault): void {
+    const torn = s.e.changing > 0; s.e.changing = 0;
+    console.log(`vokdb: a runtime fault ended a request and its session: ${fault.described()}`);
+    s.e.metrics.add(REQUEST_FAULTS, 1);
+    // The session's cleanup meets the state the fault left: a fault there gives the slot up, not the server.
+    try {
+        Task.contained(s, (server: mut Server): bool => {
+            if (server.clients[slot].live && server.clients[slot].protocol === POSTGRES && server.clients[slot].started) {
+                const error = statementFault(fault.code);
+                send(server, slot, fatalMessage(sqlstate(error), error.message));
+            }
+            disconnect(server, slot);
+            return true;
+        });
+    } catch (second) {
+        console.log(`vokdb: the cleanup of that session: ${second.summary()}; its slot stays out of use`);
+        s.byStream.delete(s.clients[slot].stream.handle());
+        s.clients[slot].stream.dispose();
+        s.clients[slot].live = false;
+        if (s.clients[slot].counted) { s.clients[slot].counted = false; countSession(s.shared, -1, 0); }
+        s.e.abandon(s.clients[slot].conn.tx);
+    }
+    // A reopened engine has a ledger of its own: what is given back there is another's.
+    if (!torn || s.role === FORWARD) { giveBackSince(s, mark); }
+    if (torn) { reopenEngine(s, `a runtime fault inside a change of the database (${fault.summary()})`); }
+}
+/** Opens the database again from its log after WHY left the engine in memory between two states: nothing reads it again.
+ * The commits a client was told of are in the log; those not acknowledged end as unknown (storageFailed). When it cannot
+ * be opened, the loop ends (Server.broken) and the server stops, as a server that cannot open its database does. */
+function reopenEngine(s: mut Server, why: string): void {
+    // A forwarding loop's engine is a view of the engine's: it takes the next one, and an open transaction of the old ends.
+    if (s.role === FORWARD) {
+        for (const i of range(0, s.clients.length)) {
+            if (s.clients[i].live && s.clients[i].conn.explicit) { disconnect(s, i); }
+        }
+        s.e.dropView(); s.viewSeq = 0;
+        return;
+    }
+    s.e.stop(why);
+    settleFailedWrite(s);
+    storageFailed(s, why);
+    const running = s.job;
+    if (running !== undefined) {
+        try { awaitJob(running); } catch (error) { console.log(`vokdb: the checkpoint of the stopped store ended: ${error}`); }
+        s.job = undefined;
+    }
+    // Its memory goes first: at the memory limit the new engine has no room beside it.
+    s.e.tables = []; s.e.names = new Map<string, i64>(); s.e.open = new Map<i64, i64>(); s.e.hot = [];
+    if (!storageRetry(s, true)) { s.broken = `${why}; the database did not open again`; }
+}
+/** One protocol selection for ordinary reads, parked wakeups and released durable replies. */
+function serveClient(s: mut Server, slot: i64): void {
     if (s.clients[slot].protocol === KAFKA) { runKafka(s, slot); }
     else {
         if (s.clients[slot].pending !== undefined) {
@@ -1965,62 +2174,86 @@ function runClient(s: mut Server, slot: i64): void {
     }
 }
 
-function serveStream(s: mut Server, st: Stream): void {
-    for (const owned of s.data) {
-        if (owned.stream !== undefined && st.handle() === owned.stream!.handle()) {
-            let actor = owned;
-            let storage = Memory.take(s.storage!);
-            actor.expire(s.e, storage);
-            for (const request of actor.take()) {
-                let credit = actor.desk.config.budget.outputBytes;
-                const asked = Memory.load(request.command).pageBytes();
-                if (asked > credit && asked <= Access.PAGE_MOST_BYTES) { credit = asked; }
-                if (credit < 1 || credit > s.policy.memory / 16) {
-                    request.answer.fail(dbError(ErrorKind.limit(), "native response exceeds actor resource policy"));
-                    actor.settled();
-                    continue;
-                }
-                let lease: Option<ResourceLease> = undefined;
-                try {
-                    lease = ResourceContext.scoped(s.transport).reserve(credit * 8 + 4096, 0);
-                } catch (error) {
-                    request.answer.fail(dbError(ErrorKind.limit(), error.message()));
-                    actor.settled();
-                    continue;
-                }
-                const before = s.e.clock;
-                const endBefore = s.e.log.end;
-                const policy = s.policy;
-                // The storage box is stored after this loop, so no failure of the dispatch may leave the loop.
-                let dispatched: Option<Access.Reply> = undefined;
-                try { dispatched = actor.dispatch(s.e, storage, policy, Memory.load(request.command)); } catch (refused) {
-                    refuseData(s, request, lease!, refused);
-                    actor.settled();
-                    continue;
-                }
-                const receipt = DataReceipt(
-                    request, dispatched!, s.e.log.end, s.history, Task.now() + s.options.syncTimeout, lease!
-                );
-                // A reply that wrote to the log (a commit, a catalog change) waits for the sync that makes it durable
-                // (Engine.syncsApart): reads see only durable commits. A commit also waits for its standbys.
-                const unsynced = s.options.synchronousCommit && s.e.log.end > endBefore && s.e.log.end > s.e.syncedEnd;
-                if ((s.e.clock > before && peersOf(s).length > 0) || unsynced) {
-                    s.dataReplies.push(receipt);
-                } else {
-                    answerData(s, receipt);
-                }
-                actor.settled();
-            } actor.ran(); Memory.store(s.storage!, storage); s.data = [actor];
-            // A watch reports once (runtime/system.c): the endpoint is armed again for its next wake. One the set does not
-            // take never wakes again and every data request would wait: that is a fault, not a dropped failure.
-            if (!actor.ended) { s.set.watch(st)!; }
-            const failed = s.e.failed;
-            // Commits written and not synced start their sync here (settle), which answers them when it ends.
-            if (failed !== "") { storageFailed(s, failed); }
-            else if (s.e.log.end > s.e.syncedEnd || s.e.unsynced()) { settle(s); }
-            else { publish(s); receipts(s); }
-            return;
+/** The data actor's queued requests (db/access.vok Actor): each runs and is answered, or its answer waits for the sync that
+ * makes it durable. ST is the actor's wake stream. */
+function serveData(s: mut Server, st: Stream): void {
+    { let storage = Memory.take(s.storage!); try { s.data[0].expire(s.e, storage); } finally { Memory.store(s.storage!, storage); } }
+    let torn = "";
+    for (const request of s.data[0].take()) {
+        let credit = s.data[0].desk.config.budget.outputBytes;
+        const asked = Memory.load(request.command).pageBytes();
+        if (asked > credit && asked <= Access.PAGE_MOST_BYTES) { credit = asked; }
+        if (credit < 1 || credit > s.policy.memory / 16) {
+            request.answer.fail(dbError(ErrorKind.limit(), "native response exceeds actor resource policy"));
+            s.data[0].settled();
+            continue;
         }
+        let lease: Option<ResourceLease> = undefined;
+        try {
+            lease = ResourceContext.scoped(s.transport).reserve(credit * 8 + 4096, 0);
+        } catch (error) {
+            request.answer.fail(dbError(ErrorKind.limit(), error.message()));
+            s.data[0].settled();
+            continue;
+        }
+        const before = s.e.clock;
+        const endBefore = s.e.log.end;
+        let dispatched: Option<Access.Reply> = undefined;
+        try { dispatched = dispatchData(s, request); } catch (refused) {
+            refuseData(s, request, lease!, refused);
+            s.data[0].settled();
+            // The requests after it are answered by the reopen (storageFailed).
+            if (s.dataFault) { torn = refused.message; break; }
+            continue;
+        }
+        const receipt = DataReceipt(
+            request, dispatched!, s.e.log.end, s.history, Task.now() + s.options.syncTimeout, lease!
+        );
+        // A reply that wrote to the log (a commit, a catalog change) waits for the sync that makes it durable
+        // (Engine.syncsApart): reads see only durable commits. A commit also waits for its standbys.
+        const unsynced = s.options.synchronousCommit && s.e.log.end > endBefore && s.e.log.end > s.e.syncedEnd;
+        if ((s.e.clock > before && peersOf(s).length > 0) || unsynced) {
+            s.dataReplies.push(receipt);
+        } else {
+            answerData(s, receipt);
+        }
+        s.data[0].settled();
+    }
+    s.e.changing = 0;
+    if (torn !== "") { s.dataFault = false; reopenEngine(s, torn); }
+    s.data[0].ran();
+    // A watch reports once (runtime/system.c): the endpoint is armed again for its next wake. One the set does not
+    // take never wakes again and every data request would wait: that is a fault, not a dropped failure.
+    if (!s.data[0].ended) { s.set.watch(st)!; }
+    if (s.broken !== "") { return; }
+    const failed = s.e.failed;
+    // Commits written and not synced start their sync here (settle), which answers them when it ends.
+    if (failed !== "") { storageFailed(s, failed); }
+    else if (s.e.log.end > s.e.syncedEnd || s.e.unsynced()) { settle(s); }
+    else { publish(s); receipts(s); }
+}
+/** The reply of the data actor to REQUEST, run inside a fault boundary as a client's request is (runClient): a runtime fault
+ * fails the request and ends its transaction. Server.dataFault says that it left the engine between two states. */
+function dispatchData(s: mut Server, request: Access.Request): Access.Reply throws DbError {
+    const command = Memory.load(request.command); const policy = s.policy; const mark = requestMark(s);
+    const reply = heldStatement(s, (server: mut Server): Access.Reply throws DbError => {
+        let storage = Memory.take(server.storage!);
+        try { return server.data[0].dispatch(server.e, storage, policy, command); } finally {
+            Memory.store(server.storage!, storage);
+        }
+    }, (server: mut Server): void => {
+        server.e.metrics.add(REQUEST_FAULTS, 1);
+        let storage = Memory.take(server.storage!);
+        try { server.data[0].endFaulted(server.e, storage, command); } finally { Memory.store(server.storage!, storage); }
+        server.dataFault = server.e.changing > 0;
+        if (!server.dataFault) { giveBackSince(server, mark); }
+    });
+    return reply;
+}
+function serveStream(s: mut Server, st: Stream): void {
+    if (s.data.length > 0) {
+        const watched = s.data[0].stream;
+        if (watched !== undefined && st.handle() === watched.handle()) { serveData(s, st); return; }
     }
     const transport = s.transport;
     const before = s.byStream.get(st.handle());
@@ -2327,10 +2560,12 @@ function startSync(s: mut Server): void {
             return;
         }
         state = Memory.take(s.logSync);
+        opened.last();
         state.handle = opened;
         state.handleStart = s.e.log.start;
     }
-    const done = Task.cell<i64>(0); const poke = s.poke!; const log = state.handle!;
+    // The thread's, not the request's that may start the sync: a fault there closes what the request made.
+    const done = Task.lasting<i64>(0); const poke = s.poke!; const log = state.handle!;
     state.pending = {
         done: done, lsn: s.e.log.end, clock: s.e.committed, bytes: s.e.log.end - s.e.syncedEnd, began: Task.now()
     };
@@ -2354,7 +2589,7 @@ function syncDone(s: mut Server): bool {
     const pending2 = held.pending;
     if (pending2 === undefined) { Memory.store(s.logSync, held); return true; } else {
         const result = pending2.done.load(); if (result === 0) { Memory.store(s.logSync, held); return true; }
-        held.pending = undefined; Memory.store(s.logSync, held);
+        held.pending = undefined; Memory.store(s.logSync, held); pending2.done.dispose();
         return syncedOk(s, pending2, result);
     }
 }
@@ -2414,10 +2649,13 @@ function dropSyncHandle(s: Server): bool {
     if (handle2 !== undefined) { closed = handle2.dispose(); }
     state.handle = undefined; state.handleStart = -1; Memory.store(s.logSync, state); return closed;
 }
+/** Forgets the sync that ended (syncEnd). */
 function clearSync(s: Server): void {
     let state = Memory.take(s.logSync);
+    const ended = state.pending;
     state.pending = undefined;
     Memory.store(s.logSync, state);
+    if (ended !== undefined) { ended.done.dispose(); }
 }
 /** Before answers leave the engine: every commit an answer shows is durable, so a forwarding loop that receives a
  * write's answer next reads from a view at least this new (Relay.fresh), not from the view after it. */
@@ -2879,19 +3117,19 @@ function checkpoints(s: mut Server): void {
         if (j2.taken.length === 0 && s.poke !== undefined) {
             let d: Done;
             try { d = jobDone(j2); } catch (why) {
-                s.job = undefined;
+                s.job = undefined; j2.done.dispose(); j2.fault.dispose(); j2.wrote.dispose();
                 if (jobLean(s, why)) { return; }
                 s.e.stop(why);
                 storageFailed(s, why);
                 return;
             }
             if (d.files.length > 0) {
-                const wrote = Task.cell<i64>(0);
-                s.job = { thread: j2.thread, done: j2.done, fault: j2.fault, taken: [d], wrote: wrote };
-                submitSegments(s.poke!, s.e.dir, d, wrote);
+                s.job = { thread: j2.thread, done: j2.done, fault: j2.fault, taken: [d], wrote: j2.wrote };
+                submitSegments(s.poke!, s.e.dir, d, j2.wrote);
                 return;
             }
-            s.job = { thread: j2.thread, done: j2.done, fault: j2.fault, taken: [d], wrote: Task.cell<i64>(1) };
+            j2.wrote.store(1);
+            s.job = { thread: j2.thread, done: j2.done, fault: j2.fault, taken: [d], wrote: j2.wrote };
         }
     }
     const j3 = s.job;
@@ -2944,7 +3182,7 @@ function checkpoints(s: mut Server): void {
             try { commitRecords(s, tx); } catch (err) { console.log(`vokdb: slot positions: ${err.message}`); }
         } else { s.e.abandon(tx); }
     }
-    const done = Task.cell<i64>(0); const fault = Task.cell<string>("");
+    const done = Task.lasting<i64>(0); const fault = Task.lasting<string>("");
     const folder = s.e.cold[0].folder; const lean = s.e.cold[0].lean;
     // The checkpoint runs on a thread that this job's thread joins: a fault there (R011 at the memory limit) ends
     // the inner thread, the outer one sets DONE and the loop reports the fault. A fault of a lone thread left DONE
@@ -2968,7 +3206,7 @@ function checkpoints(s: mut Server): void {
             return undefined;
         }
     });
-    s.job = { thread: t, done: done, fault: fault, taken: [], wrote: Task.cell<i64>(0) };
+    s.job = { thread: t, done: done, fault: fault, taken: [], wrote: Task.lasting<i64>(0) };
 }
 /** Whether a checkpoint that failed with WHY ended at the memory limit and the engine goes on: its plan is dropped and
  * the next checkpoint merges nothing (Engine.leanCheckpoint). */
@@ -2986,8 +3224,12 @@ function readersOf(s: mut Server): void {
 function submitSegments(poke: Stream, dir: Disk, d: Done, wrote: Task.Cell<i64>): void {
     Task.spawn((): i64 => { wrote.store(writeSegmentFiles(dir, d)); try { poke.write(b"p"); } catch {} return 0; });
 }
-/** The result of JOB once its thread and its file task ended (a stop waits for them), or why it failed. */
+/** The result of JOB once its thread and its file task ended (a stop waits for them), or why it failed. Its cells end
+ * here: the engine's loop, which made them, never ends, and each checkpoint left three. */
 function awaitJob(job: Job): Done throws string {
+    try { return jobResult(job); } finally { job.done.dispose(); job.fault.dispose(); job.wrote.dispose(); }
+}
+function jobResult(job: Job): Done throws string {
     if (job.taken.length > 0) {
         const d = job.taken[0];
         let at = job.wrote.version(); while (job.wrote.load() === 0) { at = job.wrote.wait(at, -1); }
@@ -3133,12 +3375,13 @@ function timeouts(s: mut Server): void {
     if (s.role !== FORWARD) {
         if (s.data.length > 0 && s.storage !== undefined && s.e.failed === "") {
             let storage = Memory.take(s.storage!);
-            for (const at of range(0, s.data.length)) {
-                let actor = s.data[at];
-                actor.expire(s.e, storage);
-                s.data[at] = actor;
-            }
-            Memory.store(s.storage!, storage);
+            try {
+                for (const at of range(0, s.data.length)) {
+                    let actor = s.data[at];
+                    actor.expire(s.e, storage);
+                    s.data[at] = actor;
+                }
+            } finally { Memory.store(s.storage!, storage); }
         }
         checkpoints(s); receipts(s);
         if (s.e.failed === "") { s.e.analyzeStale(); if (s.role === ENGINE) { publish(s); } }
@@ -3333,7 +3576,7 @@ function resumePg(s: mut Server, slot: i64, out: mut bytes, answer: bool): void 
                 Option.some(backend) => {
                     match (backend.cancelled) {
                         Option.none() => {}
-                        Option.some(cancelled) => { cancelled.store(false); }
+                        Option.some(cancelled) => { cancelled.store(0, 0); }
                     }
                 }
             }
@@ -3447,8 +3690,6 @@ function disconnect(s: mut Server, slot: i64): void {
         clean = false;
         console.log(`vokdb: portal cleanup failed: ${error.message}; its slot stays out of use`);
     }
-    // After the portals: their polls run on the owner. The slot's next session starts its own (session.vok connection).
-    stopOwner(s.clients[slot].conn.owner);
     s.clients[slot].held = b""; s.clients[slot].buf = b"";
     try { closePgLease(s.transport, s.clients[slot].heldLease); } catch (error) {
         clean = false;
@@ -4886,8 +5127,7 @@ function statementRun(
             stored = s.role === FORWARD
                 ? s.clients[slot].conn.statementStored(s.e, st, params, storage, policy, budget)
                 : s.clients[slot].conn.statementStoredRead(s.e, st, params, storage, policy, budget);
-        } catch (storedError) { failure = storedError; }
-        Memory.store(s.storage!, storage);
+        } catch (storedError) { failure = storedError; } finally { Memory.store(s.storage!, storage); }
     }
     if (!s.clients[slot].conn.explicit) { s.clients[slot].xactAt = 0; }
     if (failure !== undefined) { throw failure; }
@@ -6815,6 +7055,7 @@ export function defaultOptions(dir: string): Options {
         kafkaTenant: "",
         kvPort: -1,
         synchronousCommit: true,
-        pgml: undefined
+        pgml: undefined,
+        disk: undefined
     };
 }

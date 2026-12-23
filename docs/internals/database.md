@@ -940,14 +940,26 @@ Operators:
 - Every plan runs on the stored graph, a plan of constants too. VALUES and `generate_series` are resident nodes when
   their estimate fits, else inputs that make their rows as they are read; a recursion over constants, a file read and a
   window over constants run resident whole. An INSERT ... SELECT streams a constant source in chunks.
-- Each session has one task for its stored work (`ownerRun`): a collected read, each poll of a read kept across
-  messages, and each poll of an INSERT ... SELECT source run on it. The files a read opens, such as a hash node's spill
-  pages, are that task's, so they live from one poll to the next. A fault there (R011 past the memory) fails the
-  statement alone with 53200: the storage state goes back to its value before it, the read's snapshot, lease and fence
-  are released, the transaction fails until ROLLBACK, and the next statement starts a new task. The task ends with the
-  session. A plan of keyed or constant rows only runs on the loop itself (`boundedRun`).
+- **Faults end one request.** Three boundaries hold a runtime fault (R011 past the memory, an index out of range), each on
+  the loop's own stack and in place (`Task.contained`), so a request that does not fault pays no task and no copy:
+  - A statement's stored read (`heldStatement`, db/sql/conn.vok): a collected read, each poll of a read kept across
+    messages, each poll of an INSERT ... SELECT source. The statement fails alone (53200 past the memory) and its
+    transaction fails until ROLLBACK. The read is closed in a boundary of its own; what it cannot give back, the
+    resource ledger does (`abandonRead`). A plan of keyed or constant rows runs without this boundary (`boundedRun`).
+  - A request (`runClient`, `dispatchData`, db/server/server.vok): its session ends with FATAL, or the data request
+    fails and its transaction ends. What it reserved, granted and opened since its start goes back (`giveBackSince`).
+  - A pass of the engine's loop (`passOf`): work outside every request, such as a sync or a checkpoint's install.
+- **A torn engine is never read.** `Engine.changing` is above 0 while a change of several steps runs: a commit's log
+  frames and its tables, a seal, an eviction, a load's log group, a checkpoint's install. A fault then, or in the loop's own
+  work, leaves the engine between two states: the server stops it and opens the database again from its log, in the
+  process (`reopenEngine`), as after a storage failure. Acknowledged commits are in the log; the sessions with
+  unacknowledged ones end; the others, prepared transactions and the counters go on. The server ends only when the database
+  does not open again. `pg_stat_vokdb` counts both: `request_faults`, `engine_reopens`.
+- What outlives a request and is made in one (the log's file, a background sync's cell) belongs to the thread
+  (`File.last`, `Task.lasting`): a fault closes what the request made. Each such cell is disposed at its last use, as the
+  engine's loop never ends; `pg_stat_vokdb_memory` line `handles` shows one that only grows.
 - **A write asks for room first.** A write runs on the engine's loop, where a fault past the memory ends the
-  server. So each write statement asks for its room before it changes anything (`requireRoom`, db/core/segment.vok): 16 MB
+  session, or opens the database again. So each write statement asks for its room before it changes anything (`requireRoom`, db/core/segment.vok): 16 MB
   (`WRITE_ROOM`), and a chunk's staging its rows' bytes eight times and 16 bytes a row for each key run an upsert
   searches. Without the room the statement fails alone with 53200 (`NO_ROOM`), the one text for a load, a COPY and a
   write. A load makes its pages (the columns of its next rows, which change nothing of the engine) inside a boundary
@@ -1692,7 +1704,11 @@ In `db/pg/`, one event loop owns the engine. Each connection has a session.
 - With `--threads N` above 1 (the `vokdb` command's default is one per CPU the process may use), N more loops serve
   the sessions, each on its own thread. One more thread listens on the port, and one on the unix-domain socket; they run
   no statement. Each hands a new connection to the loop that has not served a stream for 20 ms or more and has the
-  fewest sessions (`admit`, `Loop.busy`), so a login answers while long statements run. A read-only statement outside a
+  fewest sessions (`place`, `Loop.busy`). When every loop is inside a statement it starts a spare one for the connection, up to
+  four times N in all (`loopsMost`; at least 8, at most 64), so a login answers while long statements run. A spare loop's
+  statements have a smaller share of the memory, and it ends after a minute without a session (`retire`);
+  `pg_stat_vokdb.spare_loops` counts the starts. A session stays on its loop, so one that shares it with a running statement
+  waits for that statement. A read-only statement outside a
   transaction runs on its session's loop, against a snapshot that the loop of the engine publishes, when that snapshot
   holds every commit that was already confirmed to a client. This includes the first run of a named statement, with the
   Close before it (`vok/sql/postgres` sends both): the loop sends both to the engine's loop before the session's next
@@ -2642,7 +2658,8 @@ pages (Umbra, LeanStore), so a resident read stays a pointer read and data past 
   checkpoint makes.
 - `pg_stat_vokdb_memory` shows where the memory of the process is, a line of `Memory.census` a row: the objects of the
   World that answers by type, the allocator's blocks of every thread by size class, and the first bytes of some live
-  blocks of the classes that hold the most (`sample`). A server whose forwarding loop ends at the memory limit writes
+  blocks of the classes that hold the most (`sample`), the live tasks, cells and channels (`handles`), and the C library's
+  heap (`c-heap`). A server whose forwarding loop ends at the memory limit writes
   the same lines to its log, at most once a minute a loop.
 - **Keys of a tree.** A tree keeps a key's bytes alone (`storage/ordered.vok` `kept`). A key built by appends holds 256
   bytes of room; kept as it came, each 18-byte key held a block of 272 bytes that no reservation counted, and the
