@@ -23,7 +23,7 @@ Please include:
 
 ## Release signing key
 
-Official releases published at `https://vok.sh/api/releases` (and detached hex Ed25519 signature at `https://vok.sh/api/releases.sig`) are signed with Ed25519:
+Official releases published at `https://vok.sh/api/releases` (and detached hex Ed25519 signature at `https://vok.sh/api/releases.sig`) are signed with Ed25519. Two keys are trusted. The first signs every release:
 
 - **Key ID:** `gizstack-linux-m0-20261012` *(pre-rename key identifier; same pinned key)*
 - **Public key (raw hex):** `77070aaa6d17e80f1609c7316476b2af2b732734df966bf02da2991b8521cc13`
@@ -33,6 +33,13 @@ Official releases published at `https://vok.sh/api/releases` (and detached hex E
   MCowBQYDK2VwAyEAdwcKqm0X6A8WCccxZHayrytzJzTflmvwLaKZG4UhzBM=
   -----END PUBLIC KEY-----
   ```
+
+The second is a recovery key, kept offline. It signs only if the first key is lost, and the release that it signs stops trusting the first:
+
+- **Key ID:** `vok-recovery-20261223`
+- **Public key (raw hex):** `76a877232273451c3a0de2266cade3ad8403c4503cddcc849faa28d9090f567f`
+
+`vok upgrade` refuses a catalog whose newest release is older than the installed one.
 
 Verify the live release catalog independently with OpenSSL 3 + `xxd` before running any downloaded binary:
 

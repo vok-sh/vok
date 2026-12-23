@@ -235,8 +235,8 @@ A C function has all the authority of the process, and the checker cannot see in
 
 - Only the application can declare a C function: its entry module, or a package module whose manifest entry grants
   the library (`"native": ["m"]`, or `"c"` for functions without `from`). Any other declaration is `E_MODULE`.
-  A library of the toolchain or of a paired workspace names its modules that read raw memory in its `package.json` (`"native": ["raw"]`
-  on the module). A library whose modules nearly all do has the grant once: `"vok": {"native": ["raw"]}`.
+- `vok/native` and `vok/target` give the same authority without a declaration, so a dependency imports them only with
+  `"native": ["c"]`. For a package that `vok get` installed, its `ffi` permission is that grant ([packages](packages.md#permissions)).
 - The manifest of a dependency can grant only what its parent granted to it (the same `"native"` on its entry in
   `dependencies`). If not, the package is `E_PACKAGE`.
 - The CLI grants an imported C or C++ file the object that it built, so its functions run. An `"imports"` limit

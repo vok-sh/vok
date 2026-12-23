@@ -78,8 +78,30 @@ templates keep `package.json` for Node/npm compatibility).
 | `entry` | Optional executable entry file for programs. |
 | `exports` | Public module map exposed to consumers (e.g. `import {area} from "@acme/geometry/shapes"`). |
 | `bin` | Optional CLI executable map for `tool` packages. |
-| `permissions` | Declared capabilities (`fs`, `net`, `gpu`, `ffi`, `process`, `env`). Install scripts never exist or run. |
+| `permissions` | What the package may reach (`fs`, `net`, `process`, `env`, `gpu`, `ffi`): see [Permissions](#permissions). Install scripts never exist or run. |
 | `dependencies` | Scoped SemVer constraints (`^1.2.0`, `>=1.0.0`, `1.2.3`, `*`). |
+
+## Permissions
+
+The compiler holds each installed package to the `permissions` of its `vok.json`. `vok get` shows them for each package that
+it installs.
+
+| `permissions` | What the package's code may do |
+| --- | --- |
+| `[]` | Compute, run tasks, and read the clock and random bytes. Any other I/O is `E_MODULE`: `sys`, and each library function that does I/O, by a call or as a value. |
+| `fs`, `net`, `process` or `env` | Reach the system. The words tell the user what the package does; the compiler does not separate them. |
+| `ffi` or `gpu` | Also declare C functions and use `vok/native` and `vok/target`. This is all the authority of the process. |
+
+A package without permissions can still work on a file or a socket: the program that calls it opens the file and gives it the
+`System`, `Dir` or `Stream` as an argument.
+
+```typescript vok
+import {System} from "vok/system";
+/** The program decides which files this reads: it gives the System. */
+export function lines(from: System, path: string): i64 {
+    return from.readText(path).valueOr("").split("\n").length;
+}
+```
 
 ## Publish your first source package
 
@@ -120,7 +142,8 @@ vok search geometry
 # 3. Resolve dependencies via PubGrub, write vok.lock, verify signatures & sum.log, and hardlink from ~/.vok/store
 vok get . @acme/geometry@^1.0.0
 
-# 4. Strict reproducible install from vok.lock (no sparse index resolution; works offline when cached in ~/.vok/store)
+# 4. Strict reproducible install from vok.lock (no sparse index resolution; works offline when cached in ~/.vok/store;
+#    a package that must be downloaded is checked against sum.log)
 vok get --frozen .
 
 # 5. Publish a source package (single deterministic .tar.zst blob, optionally Ed25519-signed via VOK_SIGNING_KEY)
