@@ -182,7 +182,9 @@ thread. A stale or foreign handle fails. Pointers never leave the runtime.
 - In a process that listens (its clients wait), when a task held the thread for 100 ms or more while other tasks or
   I/O waited, the scheduler names it on stderr at its next suspension (`task.c` held). A loop that never suspends
   reaches no suspension: once its World has spawned a task, a watchdog thread names a task that still runs after 1 s
-  while other tasks of its World wait for it (`task.c` watch). Its World still waits for it. A task that joins another
+  while other tasks of its World wait for it (`task.c` watch). After 60 s (`VOK_HELD_END_MS`) it ends that task with R016 at its
+  next loop, so one request that never ends costs its own connection, and not the server. The root task and a thread that is
+  blocked in the kernel are left alone. A task that joins another
   task waits for that task, not for the thread: a worker thread that runs each job in a task and joins it gets no line.
   On Linux the time the kernel kept the thread off a CPU (its schedstat) is not counted: a loaded machine delays every
   task, and no task held the thread. Each line first erases a line that `vok/progress` redraws in place. A tool that listens to no one

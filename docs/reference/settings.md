@@ -62,6 +62,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_WINDOWS_RESOURCE` | Path to a compiled Windows COFF resource object (`.res`) to link into the executable (icons and version metadata). | build |
 | `VOK_WINDOWS_WEBVIEW2` | Path to the extracted WebView2 SDK for native app windows. | build |
 | `VOK_LINUX_DESKTOP` | Link native Linux desktop builds from source with the system C library for GTK. | build |
+| `VOK_RUNTIME_CHECKS` | 1: the runtime's C is built so that undefined behaviour in it (an overflow, a bad shift, an index past a known bound) ends the program at once. CI runs the suites so. | build |
 
 ## Tests
 
@@ -117,6 +118,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_MEMORY_LIMIT` | The bytes that one World may own, and the resident memory of the whole process, such as 7GB or 0.5GiB. The default is 80% of the memory of the machine or of its cgroup; past it, the program faults with R011. | program |
 | `VOK_PROFILE` | File that records the profile of each program and compiler process, with %p as the process ID; unset, nothing is recorded. | program, profile |
 | `VOK_PROFILE_COUNTERS` | 0 leaves the CPU counters off in a profile. | program, profile |
+| `VOK_HELD_END_MS` | Milliseconds after which a task that holds a listening program's thread, while others wait, ends with R016 (default 60000; 0 ends none). | program |
 | `VOK_HELD_MS` | Milliseconds a task may hold its worker thread without a wait before the runtime reports it (default 100; 0 reports none). | program |
 | `VOK_PROFILE_DIR` | Folder that holds the profile sessions of vok profile, one private folder each; by default it is the profile folder in the cache. | profile |
 | `VOK_PROFILE_FILES` | The folder, relative to the profile's, that keeps the files a process runs code from. The default is files. | program, profile |
