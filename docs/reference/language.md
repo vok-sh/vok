@@ -546,6 +546,11 @@ four-byte words. The caller establishes mapped addresses and instruction availab
   that is not `mut`, or a `const` that stays a `const` ([TYPESCRIPT](typescript.md)), both are
   refused: `v.push(x)` with `E_IMMUTABLE`, and `p.items.push(x)` with `E_BORROW`. The longer Vec
   would be lost.
+- An operand has the value that it had when it was evaluated, left to right. A later operand that changes the same local
+  (`v[f(v)]`, where `f` takes `v` as `mut`) does not change it. In JavaScript a Vec is an object: when `f` writes an item in place,
+  Node reads the new item and Vok reads the old one. There are two exceptions. The place that a statement writes is read last:
+  `v.push(f(v))` appends to the `v` that `f` left. A record of more than six words passes by its address: in
+  `g(r, f(r))`, `g` reads what `f` left in `r`.
 
 ### Control flow
 

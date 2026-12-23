@@ -224,6 +224,11 @@ The emitted IR states what the language guarantees, so LLVM can drop checks that
   uniqueness check before an element write are inline (count 1: nothing to do); freeing a last reference and copying a
   shared buffer are out-of-line calls. In a loop, `p.f[i] = x` checks the uniqueness of `p.f` once before the loop
   when nothing in the loop can share it; a read of `v.length` does not share `v`.
+- **Operands.** An operand that reads a local borrows its value too. Where a later operand, or a `mut` argument of the same
+  call, can write that local, the operand takes a reference of its own, kept to the end of the statement like the result of a
+  call (`compiler/operands.vok`). Only a `mut` argument writes a local, so code without one pays nothing. A captured `let`, a
+  class field and a module `let` are read with a reference already. A record local that passes by its address takes none:
+  the callee reads the local itself.
 - **Tuples of one type.** `t[i]` of a tuple whose items have one type is a bounds check and an address in the record
   (`itemPointer` in `compiler/emit.vok`), with no buffer and no count.
 - **Faults and `finally`.** A fault is a status that the caller of each call tests; a function leaves by its one exit
