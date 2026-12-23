@@ -70,6 +70,7 @@ int32_t vok_thread_take(Vok_Context *, int64_t id, const char *key, int64_t key_
 /* Monotonic milliseconds. */
 int32_t vok_task_now(Vok_Context *, int64_t *milliseconds);
 int64_t vok_task_nanos(int32_t *status, Vok_Context *);
+bool vok_task_past(int32_t *status, Vok_Context *, int64_t at);
 /* Task.within: join ID, cancelling it once MILLISECONDS pass; its fault (0 when it returned). */
 /* Task.turn: a count that changes each time a task of this thread leaves the CPU. */
 int64_t vok_task_turn(int32_t *status, Vok_Context *);

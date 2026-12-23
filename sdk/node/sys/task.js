@@ -23,6 +23,7 @@ export function vok_task_cores_allowed() { return os.availableParallelism(); }
 export function vok_task_stack_left() { return 512 * 1024; }
 export function vok_task_stack_top() { return 0; }
 export function vok_task_nanos() { return Number(process.hrtime.bigint()); }
+export function vok_task_past(at) { return performance.now() > at; }
 
 // What tryReceive takes next: 1 when a value waits.
 export function vok_task_reserve(queue) { const c = runtime.channelOf(queue); return c !== undefined && c.items.length > 0 ? 1 : 0; }

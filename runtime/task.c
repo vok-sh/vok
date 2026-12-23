@@ -1430,6 +1430,10 @@ int64_t vok_task_turn(int32_t *status, Vok_Context *context) {
 int64_t vok_task_nanos(int32_t *status, Vok_Context *context) {
     (void)status; (void)context; vok_inputs_unseen("clock"); return vok_clock_ns();
 }
+/* Whether Task.now has passed AT, for a parallel body (sdk/core/task.vok past). */
+bool vok_task_past(int32_t *status, Vok_Context *context, int64_t at) {
+    (void)status; (void)context; return vok_clock_ns() / 1000000 > at;
+}
 int32_t vok_task_now(Vok_Context *context, int64_t *milliseconds) {
     vok_inputs_unseen("clock"); *milliseconds = vok_replay_clock(context, vok_clock_ns() / 1000000); return 0;
 }

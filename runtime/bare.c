@@ -319,6 +319,7 @@ int64_t vok_system_time(int32_t *status, Vok_Context *context, int64_t system) {
 int32_t vok_task_now(Vok_Context *context, int64_t *milliseconds) { (void)context; *milliseconds = vok_entry_clock(); return 0; }
 /* Task.nanos: the host's monotonic clock in nanoseconds, as the native runtime's (a frame's parts are timed by it). */
 int64_t vok_task_nanos(int32_t *status, Vok_Context *context) { (void)status; (void)context; return vok_entry_nanos(); }
+bool vok_task_past(int32_t *status, Vok_Context *context, int64_t at) { (void)status; (void)context; return vok_entry_clock() > at; }
 /* 64 bits from the host's random source; a host without one faults, as the native runtime does. */
 uint64_t vok_system_entropy(int32_t *status, Vok_Context *context, int64_t system) {
     (void)context; (void)system; uint64_t bits = 0;
