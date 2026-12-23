@@ -1236,16 +1236,24 @@ runtime package (`runtime/package.json`) that the compiler links, one section fo
 
 `compiler/` imports no SDK module, so it keeps its own hex, base64 and sha256 encoders; `runtime/libc/` imports only the SDK's `target`, `linux`, `time` and `math`.
 
-The seed is the only input that is not source. It is textual LLVM IR (`xz -dc bootstrap/compiler.ll.xz` prints it),
-and `bin/vok seed` writes both files from the sources of the commit that stores them, so a reviewer can rebuild them
-and compare.
+For fast daily builds, `bin/vok bootstrap` starts from the compressed LLVM IR seeds (`bootstrap/compiler.ll.xz` and
+`bootstrap/runtime.ll.xz`). To bootstrap from source without reading either `.ll.xz` file, run
+`bin/vok bootstrap --from-stage0`. That path builds the zero-dependency C99 transpiler in
+[`bootstrap/stage0/`](https://github.com/vok-sh/vok/blob/main/bootstrap/stage0/README.md) (`rt.h`, `stage0.c`,
+`host.c`), emits both `vok.ll` and `runtime.ll` directly from source, links `stage2`, and requires `stage1` and
+`stage2` to emit byte-for-byte identical IR.
+
+`bin/vok seed` writes both `.ll.xz` files from the sources of the commit that stores them, so a reviewer can rebuild
+them and compare them with either path. See
+[Verify the compiler bootstrap](https://github.com/vok-sh/vok/blob/main/bootstrap/README.md) for comparison commands.
 
 A change to code generation shows first in stage2. In that case, the bootstrap builds stage3
 with stage2, and requires that the IR of stage2 and stage3 is the same.
 
 ### Procedure to change the compiler
 
-1. Edit `compiler/*.vok`. A new file also goes in `compiler/package.json` (its path; no sha256).
+1. Edit `compiler/*.vok`. A new file also goes in `compiler/package.json` (its path; no sha256). If the change uses a
+   language feature not yet handled by `bootstrap/stage0/stage0.c`, update `stage0.c` too.
 2. Run `bin/vok bootstrap && bin/vok test`.
 3. Commit the sources. Run `bin/vok pin compiler` first only to build the compiler from the current SDK
    (it rewrites `compiler/sdk.pin`).

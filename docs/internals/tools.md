@@ -134,7 +134,7 @@ can be regenerated after a crash. User data retains durable publication by defau
 | --- | --- | --- |
 | Entry | `bin/vok`, a POSIX shell script | `bin/vok` (`@vok/core`, `tools/cli/host.vok`): single zero-glibc static-pie host with package/component manager, live-reload host, core runtime, TLS, and core SDK |
 | Developer CLI | `tools/cli/main.vok`, built once for each compiler | `lib/vok/tools/libvok_tool_dev.so` (`tools/dev/main.vok`, inside `@vok/compiler`), loaded in-process via `dlopen` |
-| Compiler | `build/vok`, made by `bin/vok bootstrap` from the seed `bootstrap/compiler.ll.xz` | `libexec/vok/compiler` (inside `@vok/compiler`) |
+| Compiler | `build/vok`, made by `bin/vok bootstrap` from the seed `bootstrap/compiler.ll.xz` (or from C99 source with `bin/vok bootstrap --from-stage0`) | `libexec/vok/compiler` (inside `@vok/compiler`) |
 | Modular tool plugins (`llm`, `db`, `lsp`, `repl`, `codec`, `storage`, `assets`, `games`, `vm`, `remote`, `ai-media`, `ai-train`) | `tools/NAME`, built at -O0 on first use (`developerTool`) | `lib/vok/tools/libvok_tool_NAME.so`, loaded in-process via `dlopen` against unified `${profileRoot}/lib/` hardlinks and native relative `RPATH` |
 | Domain libraries | `hw/`, `sdk/media/`, `model/`, `app/`, `browser/`, `vm/`, and external `@vok/*` domains | `lib/vok/domain/libvok_*.so` (`.a` on Windows, which a program links), each in its `@vok/*` component |
 | C compiler and linker | the system `clang` | `libexec/llvm` (`clang`, `ld.lld` and a few LLVM tools, inside `@vok/native`) |

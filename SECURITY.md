@@ -48,6 +48,18 @@ curl -fsSL https://vok.sh/api/releases.sig | tr -d '[:space:]' | xxd -r -p > rel
 openssl pkeyutl -verify -pubin -inkey vok-release.pub.pem -rawin -in releases.json -sigfile releases.sig
 ```
 
+## Bootstrap and supply-chain verification
+
+Daily builds use the compressed LLVM IR seeds in `bootstrap/` (`compiler.ll.xz` and `runtime.ll.xz`), verified against `bootstrap/SHA256SUMS` before use. To build and verify without trusting either `.ll.xz` file, run:
+
+```sh
+bin/vok bootstrap --from-stage0
+```
+
+This compiles the zero-dependency C99 transpiler in [`bootstrap/stage0/`](bootstrap/stage0/README.md) (`rt.h`, `stage0.c`, `host.c`, ~4,160 lines total) with a system C99 compiler, emits both `vok.ll` and `runtime.ll` directly from source, links `stage2`, and requires `stage1` and `stage2` to produce byte-for-byte identical IR for both files. See [`bootstrap/README.md`](bootstrap/README.md) for side-by-side comparison commands against the seed bootstrap and `--verify-with`.
+
+Remaining trusted inputs on the `--from-stage0` path are the system C99 compiler, `clang`/LLVM, the host C library, and the OS kernel.
+
 ## Cryptographic and runtime hardening status
 
 Vok is in Developer Preview (`0.y.z`). Its custom TLS 1.3/1.2 and X.509 verifier (`sdk/net/tls.vok`, `sdk/core/tlsengine.vok`), cryptography primitives (`sdk/core/crypto.vok`, `sdk/sys/crypto.vok`), and freestanding C library (`runtime/libc/`) are tested against RFC and NIST test vectors ([`tests/sdk/crypto/`](tests/sdk/crypto/), including [`tests/sdk/crypto/p256/SigVer.rsp`](tests/sdk/crypto/p256/SigVer.rsp), and [`tests/sdk/tls/`](tests/sdk/tls/)), and CI (`ASan/UBSan C runtime smoke`) compiles 17 C runtime files under ASan/UBSan and runs smoke tests on `base64.o`, but **they have not yet undergone an independent third-party security audit**, full sanitizer execution across TLS/crypto/libc, or continuous libFuzzer/AFL fuzzing. If you need externally audited TLS termination on untrusted public networks today, place a battle-tested proxy (such as nginx, Caddy, or Traefik) in front of Vok.

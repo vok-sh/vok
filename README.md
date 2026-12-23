@@ -187,9 +187,10 @@ bin/vok test language
 bin/vok structure
 ```
 
-The [bootstrap verification guide](bootstrap/README.md) covers both LLVM IR seeds, shallow clones
-and the byte comparison of successive compiler builds.
-This checks convergence. The initial seed and host toolchain remain trusted inputs.
+The [bootstrap verification guide](bootstrap/README.md) covers both LLVM IR seeds, shallow clones,
+the zero-dependency C99 source-only bootstrap (`bin/vok bootstrap --from-stage0`,
+[`bootstrap/stage0/`](bootstrap/stage0/README.md)), and the byte comparison of successive compiler builds.
+With `--from-stage0`, neither `.ll.xz` seed is read; only the host C99 compiler, `clang`/LLVM, and OS remain trusted inputs.
 
 The [documentation contract](docs/DOCUMENTATION.md) gives every fact one owner: user tasks in `docs/guides`, exact
 contracts in `docs/reference`, implementation in `docs/internals`, measured results in `docs/operations`, and
