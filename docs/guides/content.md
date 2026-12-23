@@ -57,3 +57,7 @@ series: Foundations
 ## Browser CMS editor
 
 Any `db` or `hybrid` collection automatically supports `/_edit` and `/_edit/{slug}` via `Content.editPatterns(col)` and `Content.edit(live, shell, name, req, access)`. Drafts use optimistic concurrency (`version`), record revision history in `content_revisions`, validate Markdown and frontmatter before review, and atomically reload the live site on publish.
+
+## Zero-build live reload
+
+Use `Content.fingerprint(dirs, paths, db)` and `Content.sync(live, stamp, last)` to detect added, edited, or deleted `.md` files (using stat metadata) as well as external VokDB `content_items` publishes. Calling `Content.sync` on a background interval reloads routes, search indices, feeds, and sitemaps atomically without rebuilding or restarting the server.
