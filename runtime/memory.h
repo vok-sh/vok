@@ -79,12 +79,13 @@ extern VOK_TLS int64_t vok_marked_bytes;
 extern _Atomic int64_t vok_shared_bytes;
 void vok_memory_settle(int64_t *context);
 /* A budget scope (memory.vok, Memory.budgeted), on the stack of the call it
- * bounds. REST is the outer budget set aside, BUDGET the outer word 1,
- * TRACED the trace depth at entry, LEFT the scope's budget while its task is
- * parked. */
+ * bounds. REST is the outer budget moved out, BUDGET the outer word 1,
+ * TRACED the trace depth at entry, LEFT what the scope may still take while
+ * its task is parked, SPAWNED whether a task was made in it, OWED what it may
+ * take past the part that it has. */
 typedef struct Vok_MemoryScope {
     struct Vok_MemoryScope *parent;
-    int64_t rest, budget, traced, left;
+    int64_t rest, budget, traced, left, spawned, owed;
 } Vok_MemoryScope;
 extern VOK_TLS Vok_MemoryScope *vok_memory_scope;
 void vok_memory_scope_enter(int64_t *context, Vok_MemoryScope *scope, int64_t bytes);

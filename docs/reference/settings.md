@@ -118,6 +118,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_MEMORY_LIMIT` | The bytes that one World may own, and the resident memory of the whole process, such as 7GB or 0.5GiB. The default is 80% of the memory of the machine or of its cgroup; past it, the program faults with R011. | program |
 | `VOK_PROFILE` | File that records the profile of each program and compiler process, with %p as the process ID; unset, nothing is recorded. | program, profile |
 | `VOK_PROFILE_COUNTERS` | 0 leaves the CPU counters off in a profile. | program, profile |
+| `VOK_REQUEST_MEMORY_MB` | The MiB that the handler of one request of a web server may own. A request past it alone ends, with 503. Unset or 0: no limit of its own, so one request may use what the World may (VOK_MEMORY_LIMIT). | program |
 | `VOK_HELD_END_MS` | Milliseconds after which a task that holds a listening program's thread, while others wait, ends with R016 (default 60000; 0 ends none). | program |
 | `VOK_HELD_MS` | Milliseconds a task may hold its worker thread without a wait before the runtime reports it (default 100; 0 reports none). | program |
 | `VOK_PROFILE_DIR` | Folder that holds the profile sessions of vok profile, one private folder each; by default it is the profile folder in the cache. | profile |

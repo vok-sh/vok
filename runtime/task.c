@@ -1250,7 +1250,7 @@ int32_t vok_task_spawn(Vok_Context *context, Vok_TaskRun run, Vok_TaskDrop drop,
     task->key = key; task->key_length = key_length; task->site = task_name ? task_name : site;
     /* A task spawned in a budget scope is part of the bounded call: it draws on the same grant (switch_to parks and
      * resumes the scope for it). Without it, a scope that took the whole budget left its own child 0 bytes (R011). */
-    task->memory_scope = vok_memory_scope;
+    task->memory_scope = vok_memory_scope; if (vok_memory_scope) vok_memory_scope->spawned = 1;
     /* Inherit any active cooperative CPU deadline so a child task cannot outlive a bounded parent. */
     task->deadline_ms = scheduler->current->deadline_ms;
     task->result_layout = result; task->closure_layout = closure; task->closure_offset = closure_offset;
@@ -1356,9 +1356,11 @@ int32_t vok_memory_budgeted(Vok_Context *context, int64_t bytes, Vok_TaskRun run
     Vok_MemoryScope scope;
     vok_memory_scope_enter((int64_t *)context, &scope, bytes);
     int32_t status = run(context, box);
-    /* The scope ends with this call: a task spawned in it that still runs goes on in the enclosing scope. */
-    Vok_Scheduler *scheduler = of(context);
+    /* The scope ends with this call: a task spawned in it that still runs goes on in the enclosing scope. A scope that made
+     * no task looks at none: a server bounds each request, beside thousands of waiting connections. */
+    Vok_Scheduler *scheduler = scope.spawned ? of(context) : NULL;
     if (scheduler) {
+        if (scope.parent) scope.parent->spawned = 1;
         for (int64_t slot = 0; slot < scheduler->next_id - 1; slot++) {
             Vok_Task *task = scheduler->table[slot];
             if (!task || task == scheduler->current) continue;
