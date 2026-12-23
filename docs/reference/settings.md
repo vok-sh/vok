@@ -90,6 +90,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_LOCAL_SLOTS` | Number of local build slots as bin/vok reads them from the slots file; the CLI's run slots count the same. | build, test |
 | `VOK_SLOTS_REMOTE` | Use only the remote build hosts with at least this many slots, and one local slot for a capability that none of them has. | build, test |
 | `VOK_SLOTS_CONFIG` | File of build hosts and their slot counts, one line each; by default ~/.config/vok/slots. | build, test |
+| `VOK_LINK_PEAK_KB` | KiB of memory that one release link needs; by default 10485760. A machine with less free sends its builds and tests to a build host first. | build, test |
 | `VOK_SLOTS_DIR` | Folder that holds the slot lock files of this machine; by default /tmp/vok-slots. | build, test |
 | `VOK_SLOT_CLASS` | Set to queue to give a process the queue's own local slot, so it does not wait behind team builds. | build, test |
 | `VOK_WORKTREES` | Directory of paired workspace worktrees (ROOT/NAME/vok). Unset: none. | build, test |
