@@ -852,6 +852,8 @@ static void *mx4_watcher_fn(void *arg) {
         last_seq = seq;
         __atomic_store_n(&p->bell[1], seq, __ATOMIC_RELEASE);
     }
+    /* A GPU step may still wait for an answer that no one will make: let it go, or the card spins forever. */
+    __atomic_store_n(&p->bell[1], INT32_MAX, __ATOMIC_RELEASE);
     return NULL;
 }
 
