@@ -1,103 +1,48 @@
 # Vok contributor guide
 
-Rules of this repository for people and coding agents alike. `CLAUDE.md` links to this file. Read only the documents
-your change needs.
+Engineering rules for people and coding agents in this repository (`CLAUDE.md` links here). Read only the documents your change needs.
 
-## Judgment
+## Principles
 
-- **Know why.** Understand why a change is needed, and let that reason decide what to change and how much to spend.
-- **Subtract first.** Remove or reuse before you add. The same value with less code and fewer features is better. No
-  speculative features, defensive layers, fallbacks or compatibility paths until 1.0, on-disk and wire formats of our
-  own included: a format change replaces the old version, and deletes its reader, its migration and its samples. Data
-  that an older build wrote is not read. Compatibility with other systems' formats and protocols stays.
-- **First principles.** Design from what developers need and from the physical limits, not from what other tools do.
-  Keep an inherited mechanism only when a measurement shows it is the best.
-- **One owner, one copy.** Each decision and fact has one place. Extend the module that owns a subject; never add a
-  parallel module, a second way or a local copy of a general helper (search first).
-- **One path.** One job has one path: one store, one protocol, one wait, one auth check. A change that adds a path
-  removes the old one in the same change. A change that leaves two paths does not land.
-- **Fix the owner, once.** A defect is one of a class. Before the fix, find every site of the same shape. More than one
-  site means copies: make them one owner, then fix there. A fix at one of several like sites, or a retry, a second
-  check or a guard beside the owner, does not land.
-- **One design system.** A screen is a `.vhtml` template of VokApp's parts (`app/components/`) and tokens (`app/theme/`).
-  A product's stylesheet holds only its own layout: no copy of a part, no raw color or size, no inline style. Add a
-  missing part to VokApp.
-- **No dead or needless code.** Delete what nothing uses, and code, docs or tests that repeat another place. Never add
-  generated or speculative text. Never wait with a sleep loop; wait on the owner's `Task.Cell`.
-- **Smallest meaningful check.** Verify with the cheapest check that answers the question: the touched tests, a small
-  input, a profile. Never relax a check to make a failure pass.
-- **Our profiler and debugger, not a one-off.** Every question of time, memory, GPU or I/O starts with `vok profile`,
-  every wrong value or fault with `vok debug`. Do not write a throwaway timing or parsing script, add timers or prints,
-  or reach for an outside profiler (`perf`, `py-spy`, `nsys`, a `nvidia-smi` loop) for what they show or could show.
-  When a view, counter or plugin lacks what you need, add it there first (`tools/perf`, its `gpu` and `llm` plugins),
-  with its test, then measure: the next team needs the same view. An outside tool is only for what our tools cannot
-  record on that host (`vok profile capabilities` says what is missing) or to check our own numbers; say which in the
-  report. A performance claim names the profile session or benchmark that shows it.
-- **Change the method, not the guess.** When fixes repeat without the root cause, improve visibility or fix the class.
-- **Smoke until the end.** While a change still improves, measure with smoke runs only: the rows in question, a few
-  seconds each, or a profile of a few seconds. Run the full benchmark once, after the last improvement, and report the
-  best of 3 runs. A full run in between is waste: the next change makes it old.
-- Write new repository tools in Vok. Existing bootstrap and installer scripts must work before a compiler is available.
-  Keep those scripts portable. Use the language of the host for integration fixtures that require it.
+- **Know why and subtract first.** Remove or reuse before adding; the same value with less code wins. No speculative features, defensive layers, fallbacks, or compatibility paths for our own on-disk/wire formats before 1.0 (replace the old version and delete its reader, migration, and samples). Compatibility with external formats and protocols stays.
+- **First principles.** Design from developer needs and physical limits, not inherited habits; keep an inherited mechanism only when measurements prove it best.
+- **One owner, one path, fix the class once.** Extend the owning module; never add a parallel path or a local helper copy (search first). A change that adds a path removes the old one in the same commit. Find every site of a defect class, unify to one owner, and fix there — never patch one copy or add retries/guards beside the owner.
+- **One design system.** Screens are `.vhtml` templates of `app/components/` and `app/theme/`. Product CSS holds layout only (no copied parts, raw colors/sizes, or inline styles). Add missing parts to VokApp.
+- **No dead code or sleep loops.** Delete unused code, docs, tests, and repetitions. Wait on the owner's `Task.Cell`, never a sleep loop.
+- **Smallest check; smoke until the end.** Verify with the cheapest check that answers the question (touched tests, small input, short profile). Run full benchmarks once after the last improvement (report best of 3). Never relax checks to pass; when fixes repeat without root cause, improve visibility or fix the class.
+- **Our profiler and debugger first.** Measure time, memory, GPU, or I/O with `vok profile` (including `gpu`/`llm` plugins, [AI-PROFILING](docs/internals/ai-profiling.md)) and diagnose faults with `vok debug`. Never write throwaway timing/parsing scripts, print timers, or use external profilers (`perf`, `py-spy`, `nsys`, `nvidia-smi` loops) for what our tools show or could show — add missing views to `tools/perf` with tests first. Cite the profile session or benchmark for performance claims. Write new repo tools in Vok (keep pre-compiler bootstrap/installer scripts portable; use host language only when integration fixtures require it).
 
-## Writing
+## Code and writing rules
 
-- All code, comments, commit messages, and documentation are strictly English in short, plain sentences. Never write or commit Korean text in documents, code comments, or error messages (except explicit unicode/locale test fixtures).
-- Documents under `docs/` state what is true today. A behavior change comes with its test in `tests/`
-  ([tests/README](tests/README.md)).
-- At easily misread code, one comment line says the intent and what breaks if it changes.
-- A function that can fail declares `T throws E`, returns its value and `throw`s; it never returns `Result.ok`/`Result.err`.
-  The compiler's workspace is the one exception ([COMPILER](docs/internals/compiler.md#workspace-and-limits)).
+- Code, comments, commit messages, and docs are strictly English in short, plain sentences (never Korean except explicit unicode/locale test fixtures). Docs under `docs/` state what is true today.
+- Fallible functions declare `T throws E` and `throw`; never return `Result.ok`/`Result.err` (exception: compiler workspace, [COMPILER](docs/internals/compiler.md#workspace-and-limits)).
+- Leave a one-line comment at easily misread code explaining intent and what breaks if changed. Copy bytes with `Stream.copyTo`; SigV4 lives only in `vok/crypto`.
+- Behavior changes include regression tests ([tests/README](tests/README.md)). Commit sources, tests, expected outputs, and docs only (`bench/results/*/*.json` via `record` is a source; test corpora live in `tests/data.lock`; builds/caches stay out of git).
 
 ## Where to read
 
 | When working on | Read |
 | --- | --- |
-| Writing Vok (differences from TypeScript) | [TYPESCRIPT](docs/reference/typescript.md), then [LANGUAGE](docs/reference/language.md) |
-| Compiler, bootstrap, goldens | [COMPILER](docs/internals/compiler.md) |
-| Runtime, memory, tasks, system | [RUNTIME](docs/internals/runtime.md), [MEMORY](docs/internals/memory.md), [SYSTEM](docs/internals/system.md) |
-| macOS: a port, a fix, tests on a Mac | [MACOS](docs/internals/macos.md) |
-| The command line and tools | [TOOLS](docs/internals/tools.md) |
-| Debugging a program: stops, values, faults, sessions for agents | [DEBUGGING](docs/guides/debugging.md) |
-| Markup files (`.vhtml`, pages) | [VHTML](docs/reference/vhtml.md) |
-| VokApp | [APP-ARCHITECTURE](docs/internals/app.md), [app/README](app/README.md) |
-| Measurements, profiles | [PERFORMANCE](docs/guides/performance.md), [BENCHMARKS](docs/operations/benchmarks.md), `bench/*/README.md` |
+| Writing Vok (differences from TypeScript) | [TYPESCRIPT](docs/reference/typescript.md), [LANGUAGE](docs/reference/language.md) |
+| Compiler, bootstrap, goldens | [COMPILER](docs/internals/compiler.md), [bootstrap/README](bootstrap/README.md) |
+| Runtime, memory, tasks, system, macOS | [RUNTIME](docs/internals/runtime.md), [MEMORY](docs/internals/memory.md), [SYSTEM](docs/internals/system.md), [MACOS](docs/internals/macos.md) |
+| CLI, tools, debugging, performance | [TOOLS](docs/internals/tools.md), [DEBUGGING](docs/guides/debugging.md), [PERFORMANCE](docs/guides/performance.md), [BENCHMARKS](docs/operations/benchmarks.md) |
+| Markup (`.vhtml`) and VokApp | [VHTML](docs/reference/vhtml.md), [APP-ARCHITECTURE](docs/internals/app.md), [app/README](app/README.md) |
 
-## Commands
+## Commands and repository checks
 
 ```sh
-bin/vok bootstrap              # build the compiler from its seed (after each change of compiler/)
-bin/vok check FILE.vok         # errors with source lines, then the tests the edit affects
-bin/vok test FILE.test.vok     # the tests of one file
-bin/vok test NAME              # the cases and suites under tests/NAME
-bin/vok FILE.vok ARG...        # run a script
-bin/vok fmt FILE.vok           # lay out FILE; --check lists and changes nothing
-bin/vok profile run -- CMD     # record CMD; then explain, phases, critical-path, top, compare (docs/guides/performance.md)
-bin/vok debug FILE.vok ARG...  # stop at a fault or a breakpoint with the values (docs/guides/debugging.md)
-bin/vok structure              # package imports, concepts and test data against structure/ (0 violations)
-bin/vok version                    # bin/vok under the installed command name vok
+bin/vok bootstrap              # build compiler from seed (after compiler/ edits)
+bin/vok check FILE.vok         # type-check FILE.vok
+bin/vok test FILE.test.vok     # run one test file (or `bin/vok test NAME` for tests/NAME)
+bin/vok FILE.vok ARG...        # run a Vok script
+bin/vok fmt FILE.vok           # format FILE (--check reports without editing)
+bin/vok profile run -- CMD     # profile CMD; then explain, phases, critical-path, top, compare
+bin/vok debug FILE.vok ARG...  # stop at a fault or breakpoint with values
+bin/vok structure              # verify package imports, concepts, duplicates, test data (0 violations)
 ```
 
-- Follow [CONTRIBUTING.md](CONTRIBUTING.md). Check the files you change and run their focused tests before opening a pull request.
-- A slow command is profiled before it is tuned (the rule is above): record it with `vok profile run` (on a host without `vok`: `VOK_PROFILE=DIR/profile.%p`, then copy
-  DIR), fix the first cause of `explain`, `compare` the two sessions. A wrong value or a fault is read in `vok debug`.
-  GPU and LLM work: `resource SESSION gpu`, `resource SESSION llm`, `compare BASE NEW --measure llm`
-  ([AI-PROFILING](docs/internals/ai-profiling.md)). Time in clang is measured with `clang -ftime-report` on the unit it builds (`build/module-parts.*`).
-- An A/B of one change builds the release program alone, in minutes, not a whole release: `build --release`, with
-  `--warmup` for a database's kernels ([PERFORMANCE](docs/guides/performance.md#a-release-build-for-an-ab)).
-- After a compiler change, the first check or test rebuilds the SDK and library units. This can take several minutes.
-- [Bootstrap](bootstrap/README.md) explains how `compiler/sdk.pin` selects SDK sources. A new SDK module is an entry in `sdk/package.json`:
-  the compiler reads the names from the bundle the host appends, so no compiler source changes.
-  Commit a new seed (`bootstrap/compiler.ll.xz`) only when the committed seed can no longer bootstrap the sources.
-- A new source file starts with the SPDX header (`Apache-2.0`). Other files take theirs from `REUSE.toml`; `reuse lint` stays compliant.
-- Copy bytes with `Stream.copyTo`, never a read-write loop; SigV4 only in `vok/crypto`.
-- `bin/vok structure` stays at 0 violations. A module another package uses goes in its package's `public`, a white-box
-  test folder in `mirrors`, a data file the repository authors or records in `sources` (`structure/packages`); test
-  data goes to the store (`tests/data.lock`). A helper both `tests/` and `bench/` use lives in `tools/`.
-
-## Commits and pull requests
-
-- Commit sources, tests, expected outputs and docs only. Builds, caches and raw measurements stay out of git; a
-  suite's published result (`bench/results/AREA/SUITE.json`, written by its `record`) is a source.
-- A subject is at most 72 characters; the body says the rest. Sign off every commit (`git commit -s`, the DCO).
-- One pull request is one change. Keep unrelated cleanup out of it.
+- Follow [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites, DCO (`git commit -s`), SPDX headers (`Apache-2.0` / `REUSE.toml`), and PR scope (≤72 char subject, one cohesive change).
+- Keep `bin/vok structure` at 0 violations (`structure/packages` declares `public`, `mirrors`, `sources`; helpers shared by `tests/` and `bench/` live in `tools/`).
+- For an A/B of one change, build only the release program (`build --release`, with `--warmup` for DB kernels; [PERFORMANCE](docs/guides/performance.md#a-release-build-for-an-ab)); clang time uses `clang -ftime-report` on `build/module-parts.*`.
+- A new SDK module is registered in `sdk/package.json` (no compiler change needed). Commit a new seed (`bootstrap/compiler.ll.xz`) only when the committed seed can no longer bootstrap.
