@@ -116,6 +116,12 @@ function wordAt(data, i, out) {
     out[0] = data[i] | (data[i + 1] << 8); out[1] = data[i + 2] | (data[i + 3] << 8);
     out[2] = data[i + 4] | (data[i + 5] << 8); out[3] = data[i + 6] | (data[i + 7] << 8);
 }
+// sdk/sys/text.vok vok_hash_secret: 32 random bits, an exact number, drawn at the first crowded Map.
+let secret = 0;
+export function vok_hash_secret() {
+    if (secret === 0) { secret = (globalThis.crypto.getRandomValues(new Uint32Array(1))[0] | 1) >>> 0; }
+    return secret;
+}
 export function hostWordHash(data, from, to) {
     if (from < 0 || to > data.length || from > to) { throw new RangeError("hash: range outside its buffer"); }
     const n = to - from;
