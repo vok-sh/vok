@@ -2145,6 +2145,7 @@ static int32_t resolve(Vok_Context *context, int32_t *status, int64_t address, i
     /* A numeric address (no zone) is its own answer: getaddrinfo runs on a pool thread (io.c), and each UDP datagram to
      * a numeric host waited for one. Other forms (127.1, fe80::1%eth0) still go to getaddrinfo. */
     struct sockaddr_in6 parsed; memset(&parsed, 0, sizeof(parsed));
+#ifdef _WIN32
     if (!strchr(host, '%') && uv_inet_pton(AF_INET6, host, &parsed.sin6_addr) == 0) {
         memset(numeric, 0, VOK_RESOLVE_MAX * 64); parsed.sin6_family = AF_INET6;
         uv_ip6_name(&parsed, numeric, 64); *count = 1; return 0;
@@ -2154,6 +2155,17 @@ static int32_t resolve(Vok_Context *context, int32_t *status, int64_t address, i
         memset(numeric, 0, VOK_RESOLVE_MAX * 64); four.sin_family = AF_INET;
         uv_ip4_name(&four, numeric, 64); *count = 1; return 0;
     }
+#else
+    if (!strchr(host, '%') && inet_pton(AF_INET6, host, &parsed.sin6_addr) == 1) {
+        memset(numeric, 0, VOK_RESOLVE_MAX * 64); parsed.sin6_family = AF_INET6;
+        if (inet_ntop(AF_INET6, &parsed.sin6_addr, numeric, 64)) { *count = 1; return 0; }
+    }
+    struct sockaddr_in four; memset(&four, 0, sizeof(four));
+    if (inet_pton(AF_INET, host, &four.sin_addr) == 1) {
+        memset(numeric, 0, VOK_RESOLVE_MAX * 64); four.sin_family = AF_INET;
+        if (inet_ntop(AF_INET, &four.sin_addr, numeric, 64)) { *count = 1; return 0; }
+    }
+#endif
     register_fs_async();
     Wait wait = {vok_task_current(context), 0, {0}}; Vok_IOOp *operation = NULL;
     int32_t error = vok_services_resolve(context->world_services, host, numeric, finished, &wait, &operation);
