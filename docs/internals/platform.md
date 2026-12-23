@@ -56,5 +56,7 @@ The table below is generated and verified by `bin/vok structure --doc` from `str
 | `CSS tokens` | `browser/syntax.vok` | CSS Syntax 3 tokens: the one tokenizer, and the token walks that the later stages share | `Token`, `tokenize` |
 | `CSS selector` | `browser/selector.vok` | Selectors (Selectors Level 4) compiled once to flat parts, and matched against the document | `Selector`, `parseList`, `matches`, `query`, `matchesText` |
 | `DOM` | `browser/dom.vok` | The document as flat columns of nodes and atoms, with the input edits and text steps of a page | `Edit`, `Step` |
+| `Content CMS` | `app/content/main.vok`, `app/content/model.vok`, `app/content/db.vok`, `app/content/syndication.vok`, `app/content/editor.vok` | The one CMS, blog and documentation engine: files, VokDB and hybrid collections, frontmatter, feeds and SEO metadata | `ContentItem`, `ContentRevision`, `PageMeta`, `ArticleMeta` |
+| `Social engine` | `app/social/main.vok`, `app/social/model.vok`, `app/social/views.vok`, `app/social/widget.vok` | The one target-polymorphic social and SNS engine: profiles, comments, reactions, configurable view counts, spaces and follows | `TargetCount`, `ViewStat`, `ViewConfig`, `SpaceMember` |
 
 <!-- /structure:concepts -->
