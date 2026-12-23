@@ -43,6 +43,7 @@ A case folder, a suite folder or a folder of test files that needs something tha
 a line, for example `node` (it starts Node: a foreign module, `vok wasm`, the edge host),
 `gdb` (the debugger on the PATH), `jit` (the LLVM shared library the live JIT loads),
 `fuse` (the mount helper `fusermount3` mounts for the slot user and sends the device back; a container whose host confines the helper lacks it),
+`gl` (OpenGL ES 3 through EGL, on a GPU or in software: Mesa's llvmpipe; a test in such a folder fails when no context opens),
 `xtensa` (Espressif's clang at `~/opt/vokos-emulators/xtensa/esp-clang`, or `VOK_XTENSA_CLANG`),
 `cuda` (an NVIDIA GPU; a host runs one cuda job at a time) or a system: `linux`, `macos` or `windows`. A system is
 needed when the subject is that system's (/proc, FUSE, glibc, ELF tools, the fleet launcher) or its test uses that
