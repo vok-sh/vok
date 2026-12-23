@@ -49,6 +49,10 @@ imports it. The back end imports in this order: `ir`, `ownership`, `managed`, `e
 then `runtimecall`, `entry` and `llvm`. None of them imports the `checker`. A question that a lower
 module asks about checked code (a type, a field, a place) lives in `types`, not in the `checker` that answers it.
 
+The suite `tests/compiler/ownership` reads the IR that the back end wrote, of the language tests and of the compiler, and checks
+on every path that each owned value is dropped once and that no collector root outlives what it names (`verify.vok`).
+A change of `ownership`, `managed` or `emit` runs it first.
+
 A builtin is one row in `builtins` (`builtinRow`): its family, shape, lanes, effect, lowering and the operation
 name that the back end spells (an LLVM intrinsic, a target instruction or a runtime function). The checker, `llvm`,
 `runtimecall`, `managed` and `projection` read the row; none of them keeps its own list of builtin names or ranges of
@@ -267,7 +271,9 @@ you read any other module.**
   first error goes to `W_ERROR`, with `W_ERROR_TOKEN`, `W_FUNCTION` and the `W_DETAIL` slots, and the call returns 0.
   The caller tests `w[W_ERROR]`. This is the one exception to the `throws` rule of the contributor guide: a check
   goes on after an error to report up to 20 (`checkBlockBody`), which an unwinding throw cannot do, and an error is
-  words of the workspace, not an allocated value. The tools and the SDK use `throws`.
+  words of the workspace, not an allocated value. A check also goes on after a declaration that does not parse
+  (`parser.parseDeclarations`, `W_RECOVERING`): it leaves the program, and what names it is not reported for it. The tools
+  and the SDK use `throws`.
 - For this reason, the compiler has its own small text, JSON, hex and Base64 readers (`text`,
   `json`, `lexer.hexValue`). The SDK readers allocate and grow values, and the workspace does
   not permit this. Each reader exists one time in the compiler.
