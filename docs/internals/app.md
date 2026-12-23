@@ -102,7 +102,7 @@ private. The web maintainers own this section. The database maintainers own the 
 | --- | --- | --- |
 | `@vok/app` | The web framework: every export of [Exports of `@vok/app`](#exports-of-vokapp) | web |
 | `@vok/app/server` | The server under an app: [Exports of `@vok/app/server`](#exports-of-vokappserver) | web |
-| `@vok/app/desktop`, `@vok/app/desktop/tray`, `@vok/app/desktop/install` | Native programs only: local windows and files (`dispatchWindow` at program entry), the tray item (`start` with a command handler, `update`, `stop`), and the launchers and start at login of a `Profile` | web |
+| `@vok/app/desktop`, `@vok/app/desktop/tray`, `@vok/app/desktop/hotkey`, `@vok/app/desktop/install` | Native programs only: local windows and files (`dispatchWindow` at program entry), the tray item (`start` with a command handler, `update`, `stop`), keys that work in every program (`listen`, on Windows and X11), and the launchers and start at login of a `Profile` | web |
 | `vokapp/state` | How the code vhtml writes reads a page's state from its form (`text`, `integer`, `number`, `flag`, `decoded`, `encoded`); an app does not import it | web |
 | `vok/http` | HTTP: the transport (`serve`, `Request`, `Response`, headers, `Exchange`, streamed replies) and the protocol policy of [Exports of `vok/http`](#exports-of-vokhttp) | language (transport), web (policy) |
 | `vok/html` | The `Html` type that VHTML markup compiles to, `escape`, `escaped`, `attribute`, `raw` (explicit trusted markup), `empty`, `each`, `when`, `Shadow`, `ShadowProps`, `plainText` (the text of markup). The `markup…` functions are the target of markup lowering, not documented API. | the language maintainers (markup lowering), the web maintainers (HTML contract) |
