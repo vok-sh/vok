@@ -657,7 +657,7 @@ export function runBoth(): i64 throws IoError {
     const output = sys.run("printf", ["hello %s", "world"]);
     const defaults = spawnOptions();
     const options: SpawnOptions = { ...defaults, stdin: Stdio.pipe(), stdout: Stdio.pipe() };
-    const child = sys.spawn("cat", [], options);
+    using child = sys.spawn("cat", [], options);
     console.log(string(output.stdout));
     return child.wait().exitCode();
 }
@@ -689,7 +689,7 @@ A program reads process signals as a stream in a task. It does not install handl
 import {System, TERM, INT, HUP} from "vok/system";
 
 function main(): void {
-    const signals = sys.signals([TERM, INT, HUP])!;
+    using signals = sys.signals([TERM, INT, HUP])!;
     // ... start the server tasks ...
     const first = signals.next()!;   // the task waits here
     // Write a checkpoint, close the listeners, then return.

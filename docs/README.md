@@ -35,7 +35,7 @@ Each lab is a complete walkthrough that you can run.
 | Run and operate the VokDB server | [VokDB server guide](guides/vokdb-server.md) |
 | Use GPUs, sensors and other devices | [Hardware and devices](guides/hardware.md) |
 | Use another language's libraries | [JavaScript, TypeScript and Python](guides/javascript-python.md), [C and C++](guides/c-cpp.md) |
-| Run AI models locally | [GPU commands and benchmarks](https://vok.sh/inference), [Language model guide](https://vok.sh/docs/platform/llm), [Image, video & media guide](https://vok.sh/docs/platform/ai-media) |
+| Run AI models locally | [GPU commands and benchmarks](https://vok.sh/inference), [Language model guide](https://vok.sh/docs/platform/llm), [Image, video & media guide](guides/ai-media.md) |
 
 ## Internals
 
