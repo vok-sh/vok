@@ -88,9 +88,9 @@ it installs.
 
 | `permissions` | What the package's code may do |
 | --- | --- |
-| `[]` | Compute, run tasks, and read the clock and random bytes. Any other I/O is `E_MODULE`: `sys`, and each library function that does I/O, by a call or as a value. |
+| `[]` | Compute, run tasks, and read the clock and random bytes. Any other I/O or console output is `E_MODULE`: `sys`, console builtins (`console.log`, etc.), library functions that do I/O (by direct call or as a value), and impure closures returned by non-pure modules. |
 | `fs`, `net`, `process` or `env` | Reach the system. The words tell the user what the package does; the compiler does not separate them. |
-| `ffi` or `gpu` | Also declare C functions and use `vok/native` and `vok/target`. This is all the authority of the process. |
+| `ffi` or `gpu` | Also declare C functions and use `vok/native` and `vok/target` (direct imports, calls, and re-exported symbols are all gated). This is all the authority of the process. |
 
 A package without permissions can still work on a file or a socket: the program that calls it opens the file and gives it the
 `System`, `Dir` or `Stream` as an argument.

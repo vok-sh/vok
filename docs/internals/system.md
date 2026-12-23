@@ -756,7 +756,7 @@ const ran = sys.ranBounded("/bin/sh", ["-lc", "make"], o, undefined, { milliseco
 
 | Field | Meaning |
 | --- | --- |
-| `reads` | Paths that the child may read and execute (Linux). On macOS and Windows every file is read; on Windows these are the folders whose Low label is taken away before and after the child, so that only `writes` are labeled while it runs. |
+| `reads` | Paths that the child may read and execute (Linux and macOS). On Windows every file is read; on Windows these are the folders whose Low label is taken away before and after the child, so that only `writes` are labeled while it runs. |
 | `writes` | Paths that the child may also write, make, remove and control. On Windows `%LOCALAPPDATA%\Temp\Low` is added and named by `TEMP` and `TMP`, as a Low process writes no other temporary folder. |
 | `network` | False: the child reaches no network. |
 
@@ -772,8 +772,8 @@ so.
 
 | System | Files | Network off | Other rules |
 | --- | --- | --- | --- |
-| Linux | Landlock (Linux 5.13 and later; renames between folders from ABI 2, truncation from ABI 3, device ioctl from ABI 5, where the kernel has them): read and execute only below the read paths, write only below the write paths. A path that does not exist is skipped. A kernel without Landlock leaves files as they were. | seccomp refuses IPv4 and IPv6 sockets (EACCES); unix sockets stay. | no_new_privs, and the seccomp filter of [Isolation](#isolation) without its socket and machine-code rules. |
-| macOS | A sandbox profile (`sandbox_init`): writes only below the write paths, the temporary folders (`/private/tmp`, `/private/var/folders`) and the terminal devices. Reads are not limited. | The profile refuses IP connections in and out. | |
+| Linux | Landlock (Linux 5.13 and later; renames between folders from ABI 2, truncation from ABI 3, device ioctl from ABI 5, where the kernel has them): read and execute only below the read paths, write only below the write paths. A path that does not exist is skipped. A kernel without Landlock refuses to start the child (exit 71) unless `VOK_CONFINE_STRICT=0` is set explicitly. | seccomp refuses IPv4 and IPv6 sockets (EACCES); unix sockets stay. | no_new_privs, and the seccomp filter of [Isolation](#isolation) without its socket and machine-code rules (`SECCOMP_RET_KILL_PROCESS` on architecture mismatch). |
+| macOS | A sandbox profile (`sandbox_init`): writes only below the write paths, the temporary folders (`/private/tmp`, `/private/var/folders`) and the terminal devices. When `reads` is non-empty, `(deny file-read-data)` restricts reads to essential system runtime paths (`/usr/lib`, `/System/Library`, `/Library/Frameworks`, `/usr/share`, `/private/etc`, `/private/var/db`, `/dev`, `/private/tmp`, `/private/var/folders`) plus the `reads` and `writes` paths. | The profile refuses IP connections in and out. | Fails closed (exit 71) if the profile exceeds buffer limits or is refused. |
 | Windows | The child starts again (or starts the command) at Low integrity, in a job that ends with its first step, and ends with its status. The read folders lose their Low label; each write folder is labeled Low, inherited below it; after the child the read folders lose it again. So a Low process writes only in the write folders. Reads are not limited. | Not available: the network stays. | When the parent kills the child, the parent takes the labels away (`runtime/io.c`). Two commands at once in one folder: the first to end takes the label away from the other, which then cannot write there (it fails safe). |
 
 If the child cannot be confined it exits with 71 without running; if the command does not

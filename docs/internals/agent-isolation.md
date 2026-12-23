@@ -83,7 +83,7 @@ the shell and all that it starts are confined:
 
 | System | Files | Network at `read` |
 | --- | --- | --- |
-| Linux | Landlock: writes only in the allowed folders; reads every file. A kernel before 5.13 has no Landlock and confines no files. | seccomp refuses IPv4 and IPv6 sockets. |
+| Linux | Landlock: writes only in the allowed folders; reads every file. A kernel without Landlock refuses to start the command (exit 71) unless `VOK_CONFINE_STRICT=0` is set. | seccomp refuses IPv4 and IPv6 sockets. |
 | macOS | The sandbox profile: writes only in the allowed folders; reads every file. | The profile refuses IP connections. |
 | Windows | Low integrity: writes only in the allowed folders, which are labeled Low only while the command runs; reads every file. | Not refused: the network stays. |
 
@@ -110,7 +110,7 @@ there, so every such command waits for the person's approval.
 - **The network at `work`.** A command may reach the network; on Windows also at `read`.
 - **Compute.** CPU, memory and the number of processes are not limited; the bounds are 600 s and
   1 MiB of output.
-- **Old kernels.** On Linux before 5.13 files are not confined.
+- **Old kernels.** On Linux before 5.13 Landlock is unavailable, so confinement fails closed (exit 71) unless `VOK_CONFINE_STRICT=0` is set explicitly.
 - **What a model is sent.** Files the agent reads go to its model's provider.
 
 For untrusted code at a service's scale, use a separate sandbox with compute limits
