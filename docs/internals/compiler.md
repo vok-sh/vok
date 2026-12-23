@@ -275,7 +275,8 @@ you read any other module.**
   The caller tests `w[W_ERROR]`. This is the one exception to the `throws` rule of the contributor guide: a check
   goes on after an error to report up to 20 (`checkBlockBody`), which an unwinding throw cannot do, and an error is
   words of the workspace, not an allocated value. A check also goes on after a declaration that does not parse
-  (`parser.parseDeclarations`, `W_RECOVERING`): it leaves the program, and what names it is not reported for it. The tools
+  (`parser.parseDeclarations`, `W_RECOVERING`): it leaves the program, and what names it is not reported for it. Inside a
+  body it goes on at the next statement (`parser.nextStatement`), so each statement that does not parse is reported. The tools
   and the SDK use `throws`.
 - For this reason, the compiler has its own small text, JSON, hex and Base64 readers (`text`,
   `json`, `lexer.hexValue`). The SDK readers allocate and grow values, and the workspace does
