@@ -130,6 +130,13 @@ security) are catalog objects of the engine, so they commit, replicate, recover 
 and `pg_dump`, `relacl` and `has_table_privilege` stay exact. The grants on application records are rows of the
 Policy's `grants` table, which runs on any SQL store. A GRANT statement writes the catalog, never `grants`.
 
+What a role that is no superuser may define, change and drop is asked in one place, before the statement runs
+(`db/sql/rights.vok`, `Conn.mayDefine`): CREATE on the schema, ownership, and the privilege of each table that a new one
+refers to. A routine has the rights of the role that calls it, and with SECURITY DEFINER those of its owner. That holds
+also in a statement that the server runs for a role past its privileges (a referential check, the test of a new CHECK):
+`Conn.serve` keeps who asked, and `Conn.acting` gives it. A row policy, a view and a routine's body are bound with the
+names of their own text: a WITH name of the statement takes the place of no table in them.
+
 ### The rule of orthogonality
 
 A new capability adds an operator to Plan or a function to Derived. It never adds a storage
