@@ -1,0 +1,107 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The experts a step leaves to the CPU: the card rings, the host pool answers, the card takes the rows.
+import {expect, mark, test, relativeError} from "vok/test";
+import * as Math from "vok/math";
+import * as G from "@vok/hw/gpu";
+import * as Q from "@vok/ai/quant";
+import {ColdMoe} from "@vok/ai/llm/state";
+import {launchColdRing, launchColdWaitMerge} from "@vok/ai/llm/cold_moe";
+import {cpuRelu2Clamp} from "@vok/ai/llm/models/mistral5/wide";
+
+const WIDTH: i64 = 128; const INNER: i64 = 192; const EXPERTS: i64 = 12; const CLAMP = 16.0; const ROWS: i64 = 8;
+
+/** Rows x inputs of weights that MX4 holds exactly, their packed codes and scales (16 rows a block). */
+type Weights = { exact: Vec<f64>; codes: bytes; scales: bytes; };
+function weights(rows: i64, k: i64, seed: i64): Weights {
+    let raw: Vec<f32> = [];
+    for (const i of range(0, rows * k)) { raw.push(0.3 * Math.sin(f64(i * 7919 % 10007 + seed)) * (1.0 + f64(i / 32 % 5))); }
+    let out: Weights = { exact: [], codes: b"", scales: b"" };
+    for (let at = 0; at < rows; at += 16) {
+        const q = Q.mxQuantized(raw, at * k, 16, k); const packed = Q.mxPacked(q.codes, q.scales, 16, k);
+        for (const r of range(0, 16)) {
+            for (const c of range(0, k)) {
+                const code = (q.codes[r * (k / 2) + c / 2] >> u64(4 * (c % 2))) & 15u;
+                out.exact.push(Q.e2m1(i64(code)) * Q.ue8m0Value(q.scales[r * (k / 32) + c / 32]));
+            }
+        }
+        for (const b of packed.codes) { out.codes.push(b); }
+        for (const b of packed.scales) { out.scales.push(b); }
+    }
+    return out;
+}
+function times(w: Vec<f64>, rows: i64, k: i64, x: Vec<f64>): Vec<f64> {
+    let out: Vec<f64> = [];
+    for (const r of range(0, rows)) {
+        let sum = 0.0;
+        for (const c of range(0, k)) { sum += w[r * k + c] * x[c]; }
+        out.push(sum);
+    }
+    return out;
+}
+
+test("the CPU's experts give the exact products in their rows, and the card's own rows stay", () => {
+    const found = G.open();
+    if (found === undefined || found!.kind !== "cuda" || found!.unified()) { mark(1, 0); return; }
+    const g = found!;
+    let ups: Vec<Weights> = []; let downs: Vec<Weights> = [];
+    for (const x of range(0, EXPERTS)) { ups.push(weights(INNER, WIDTH, 3 + x)); downs.push(weights(WIDTH, INNER, 103 + x)); }
+    const per = [ups[0].codes.length, ups[0].scales.length, downs[0].codes.length, downs[0].scales.length];
+    const maxSlots: i64 = 512; const maxUnits: i64 = 512;
+    const offX: i64 = 16; const offU = offX + ROWS * WIDTH; const offEx = offU + maxUnits; const offCnt = offEx + maxUnits;
+    const offTok = offCnt + maxUnits; const offOut = offTok + maxSlots; const offBase = offOut + maxSlots * WIDTH;
+    const slabs = g.pinnedSlab([(offBase + maxUnits) * 4, 64].concat(per.map(n => EXPERTS * n)));
+    let words: bytes = b"";
+    const put = (v: u64, size: i64): void => { for (const s of range(0, size)) { words.push((v >> u64(8 * s)) & 255u); } };
+    for (const v of [0, 0, 0, 0, 0, 0, 0, 0, offX, offU, offEx, offCnt, offTok, offOut, offBase, 0]) { put(u64(v), 4); }
+    g.writeBytes(slabs[0], words);
+    words = b"";
+    for (const s of range(2, 6)) { put(slabs[s].address(), 8); }
+    for (const n of per) { put(u64(n), 8); }
+    g.writeBytes(slabs[1], words);
+    for (const x of range(0, EXPERTS)) {
+        g.writeBytes(slabs[2], ups[x].codes, x * per[0]); g.writeBytes(slabs[3], ups[x].scales, x * per[1]);
+        g.writeBytes(slabs[4], downs[x].codes, x * per[2]); g.writeBytes(slabs[5], downs[x].scales, x * per[3]);
+    }
+    g.sync();
+    let xs: Vec<f32> = [];
+    for (const i of range(0, ROWS * WIDTH)) { xs.push(Math.sin(f64(i * 31 % 1009))); }
+    const x = g.upload(xs);
+    // Every third expert is on the card. Unit u is expert u, of `count` rows from row u.
+    const hot = (e: i64): bool => e % 3 === 1;
+    let slotOf: Vec<f32> = []; for (const e of range(0, EXPERTS)) { slotOf.push(f64(hot(e) ? e : -1 - e)); }
+    const where = g.upload(slotOf); let ids: Vec<f32> = []; for (const e of range(0, EXPERTS)) { ids.push(f64(e)); }
+    const units = g.upload(ids); const gd = g.buffer(EXPERTS * ROWS * WIDTH);
+    // Fewer experts than threads are cut in blocks between them, else each thread takes whole experts.
+    for (const threads of [1, 3, 32]) {
+        g.writeBytes(slabs[0], new Array(32).fill(0u)); g.sync();
+        const handle = Math.mx4MoeStart(slabs[0].address(), slabs[1].address(), 1, WIDTH, INNER, CLAMP, threads);
+        expect(handle !== 0).toBe(true);
+        const cold: ColdMoe = {
+            handle, bellBuf: slabs[0], layersBuf: slabs[1], maxRows: ROWS, maxUnits, maxSlots, eDim: WIDTH,
+            offX, offU, offEx, offCnt, offTok, offOut, offBase
+        };
+        try {
+            for (const count of range(1, ROWS + 1)) {
+                let slots: Vec<f32> = [];
+                for (const u of range(0, EXPERTS)) { for (const r of range(0, ROWS)) { slots.push(f64(r < count ? (u + r) % ROWS : -1)); } }
+                g.write(gd, new Array(EXPERTS * ROWS * WIDTH).fill(7.0));
+                launchColdRing(g, cold, x.address(), units.address(), g.upload(slots).address(), where.address(), 0, ROWS, EXPERTS, ROWS, 2);
+                launchColdWaitMerge(g, cold, gd.address(), EXPERTS, ROWS);
+                const got = g.download(gd);
+                for (const u of range(0, EXPERTS)) {
+                    for (const r of range(0, ROWS)) {
+                        const mine = got.slice((u * ROWS + r) * WIDTH, (u * ROWS + r + 1) * WIDTH);
+                        if (hot(u) || r >= count) { expect(mine.every(v => f64(v) === 7.0)).toBe(true); continue; }
+                        const row = (u + r) % ROWS;
+                        const mid = times(ups[u].exact, INNER, WIDTH, xs.slice(row * WIDTH, (row + 1) * WIDTH).map(v => f64(v)));
+                        let want: Vec<f32> = [];
+                        for (const v of times(downs[u].exact, WIDTH, INNER, mid.map(v => cpuRelu2Clamp(v, CLAMP)))) { want.push(v); }
+                        expect(relativeError(mine, want) < 1.0e-5).toBe(true);
+                    }
+                }
+            }
+        } finally { Math.mx4MoeStop(handle); }
+    }
+});
