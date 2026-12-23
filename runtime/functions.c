@@ -394,13 +394,13 @@ int64_t vok_function_load(int32_t *status, Vok_Context *ctx, int64_t hash, int64
     for (Loaded *found = loaded; found; found = found->next) {
         if (memcmp(found->hash, word, FUNCTION_HASH_BYTES) == 0) { int64_t entry = found->entry; pthread_mutex_unlock(&loaded_lock); return entry; }
     }
-    pthread_mutex_unlock(&loaded_lock);
     int64_t entry = static_entry(word);
-    if (entry) return entry;
+    if (!entry) entry = cached_entry(word);
+    if (entry) { remember(word, entry); pthread_mutex_unlock(&loaded_lock); return entry; }
+    pthread_mutex_unlock(&loaded_lock);
     char path[FUNCTION_PATH_CAPACITY];
-    entry = cached_entry(word);
     /* Run subprocess compilation and dlopen outside loaded_lock so vok_function_ready hits on other threads never stall. */
-    if (!entry && compile_unit(path, word, (const char *)(uintptr_t)source, (size_t)source_length, 0)) entry = entry_of(path, 0);
+    if (compile_unit(path, word, (const char *)(uintptr_t)source, (size_t)source_length, 0)) entry = entry_of(path, 0);
     if (entry) {
         pthread_mutex_lock(&loaded_lock);
         for (Loaded *found = loaded; found; found = found->next) {

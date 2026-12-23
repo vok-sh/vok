@@ -3420,9 +3420,19 @@ void vok_system_interfaces(int32_t *status, Vok_Context *context, int64_t system
         for (struct ifaddrs *b = list; b; b = b->ifa_next) {
             if (!b->ifa_addr || strcmp(b->ifa_name, a->ifa_name)) continue;
 #if defined(__linux__)
-            if (b->ifa_addr->sa_family == AF_PACKET) { memcpy(mac, ((struct sockaddr_ll *)b->ifa_addr)->sll_addr, 6); break; }
+            if (b->ifa_addr->sa_family == AF_PACKET) {
+                const struct sockaddr_ll *sll = (const struct sockaddr_ll *)b->ifa_addr;
+                size_t alen = sll->sll_halen < 6 ? sll->sll_halen : 6;
+                if (alen) memcpy(mac, sll->sll_addr, alen);
+                break;
+            }
 #elif defined(__APPLE__)
-            if (b->ifa_addr->sa_family == AF_LINK) { memcpy(mac, LLADDR((struct sockaddr_dl *)b->ifa_addr), 6); break; }
+            if (b->ifa_addr->sa_family == AF_LINK) {
+                const struct sockaddr_dl *sdl = (const struct sockaddr_dl *)b->ifa_addr;
+                size_t alen = sdl->sdl_alen < 6 ? sdl->sdl_alen : 6;
+                if (alen) memcpy(mac, LLADDR(sdl), alen);
+                break;
+            }
 #endif
         }
         used += interface_line(text + used, room - used, a->ifa_name, a->ifa_addr, a->ifa_netmask, mac, (a->ifa_flags & IFF_LOOPBACK) != 0);

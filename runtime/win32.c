@@ -136,8 +136,10 @@ int vok_win32_openat(int directory, const char *path, int flags, ...) {
     /* An appending descriptor writes only at the end, each write whole, as O_APPEND does. */
     if ((flags & O_APPEND) && access_mode != O_RDONLY) access = (access & ~GENERIC_WRITE) | (FILE_GENERIC_WRITE & ~FILE_WRITE_DATA);
     if (flags & O_DIRECTORY) access = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    DWORD disposition = (flags & O_CREAT) ? ((flags & O_EXCL) ? CREATE_NEW : (flags & O_TRUNC) ? CREATE_ALWAYS : OPEN_ALWAYS)
-                                          : (flags & O_TRUNC) ? TRUNCATE_EXISTING : OPEN_EXISTING;
+    int defer_trunc = (flags & O_NOFOLLOW) && (flags & O_TRUNC) && !((flags & O_CREAT) && (flags & O_EXCL));
+    DWORD disposition = defer_trunc ? ((flags & O_CREAT) ? OPEN_ALWAYS : OPEN_EXISTING)
+                                    : (flags & O_CREAT) ? ((flags & O_EXCL) ? CREATE_NEW : (flags & O_TRUNC) ? CREATE_ALWAYS : OPEN_ALWAYS)
+                                                        : (flags & O_TRUNC) ? TRUNCATE_EXISTING : OPEN_EXISTING;
     DWORD attributes = (flags & O_CREAT) && !(mode & 0200) ? FILE_ATTRIBUTE_READONLY : FILE_ATTRIBUTE_NORMAL;
     wchar_t *wide = entry_path(directory, path);
     if (!wide) return -1;
@@ -151,6 +153,12 @@ int vok_win32_openat(int directory, const char *path, int flags, ...) {
     if ((flags & O_NOFOLLOW) && is_link(file)) { CloseHandle(file); errno = ELOOP; return -1; }
     if ((flags & O_DIRECTORY) && !folder) { CloseHandle(file); errno = ENOTDIR; return -1; }
     if (!(flags & O_DIRECTORY) && folder && access_mode != O_RDONLY) { CloseHandle(file); errno = EISDIR; return -1; }
+    if (defer_trunc) {
+        LARGE_INTEGER zero; zero.QuadPart = 0;
+        if (!SetFilePointerEx(file, zero, NULL, FILE_BEGIN) || !SetEndOfFile(file)) {
+            error = GetLastError(); CloseHandle(file); return failed(error);
+        }
+    }
     int fd = _open_osfhandle((intptr_t)file, (access_mode == O_RDONLY ? _O_RDONLY : access_mode == O_WRONLY ? _O_WRONLY : _O_RDWR) | ((flags & O_APPEND) ? _O_APPEND : 0));
     if (fd < 0) { CloseHandle(file); errno = EMFILE; return -1; }
     return fd;

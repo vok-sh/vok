@@ -635,6 +635,7 @@ int64_t vok_native_callback(int32_t *status, Vok_Context *ctx, int64_t target, i
         Callback *c = &callbacks[i];
         c->target = (W)target; c->first = (W)first; c->size = size; c->result = result; c->tag = tag;
         c->records = (Records *)(uintptr_t)records;
+        records_retain(c->records);
         c->used = 1;
         pthread_mutex_unlock(&callbacks_lock);
         return (int64_t)(uintptr_t)slots[i];
@@ -645,6 +646,7 @@ int64_t vok_native_callback(int32_t *status, Vok_Context *ctx, int64_t target, i
 /* Frees the slot of the function at ADDRESS. */
 int64_t vok_native_uncallback(int32_t *status, Vok_Context *ctx, int64_t address) {
     (void)status; (void)ctx;
+    Records *released = NULL;
     pthread_mutex_lock(&callbacks_lock);
     for (int i = 0; i < CALLBACKS; i++) {
         if ((int64_t)(uintptr_t)slots[i] != address) continue;
@@ -652,11 +654,13 @@ int64_t vok_native_uncallback(int32_t *status, Vok_Context *ctx, int64_t address
         if (callback_current_slot != i) {
             while (callbacks[i].active > 0) pthread_cond_wait(&callbacks_cond, &callbacks_lock);
         }
+        released = callbacks[i].records;
         callbacks[i].target = 0; callbacks[i].records = NULL;
         callbacks[i].used = 0;
         break;
     }
     pthread_mutex_unlock(&callbacks_lock);
+    records_release(released);
     return 0;
 }
 /* A new, empty list of records; vok_native_unrecord frees it and what it holds. */

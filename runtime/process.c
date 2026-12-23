@@ -945,6 +945,7 @@ void vok_child_watch_remove(pid_t pid) { if (pid > 0 && watch_fd >= 0) watch_sen
 __attribute__((constructor(101))) static void exec_child(int argc,char **argv) {
     static const char mark[]="vok:exec-child:";
     if(argc<3||!argv||!argv[0]||strncmp(argv[0],mark,sizeof mark-1)!=0)return;
+    vok_limits_enter_if_asked(); /* VOK_CGROUP: join the resource cgroup before Landlock confines /sys/fs/cgroup */
     vok_confine_if_asked();  /* VOK_CONFINE_*: PROGRAM starts confined, whatever it is */
     execvp(argv[1],argv+2);
     fprintf(stderr,"vok: %s: %s\n",argv[1],strerror(errno));_exit(127);
@@ -1336,7 +1337,7 @@ static void bundle_mkdir_p(const char *dir) {
 #ifdef _WIN32
             _mkdir(tmp);
 #else
-            mkdir(tmp, 0755);
+            mkdir(tmp, 0700);
 #endif
             tmp[i] = saved;
         }
@@ -1344,7 +1345,7 @@ static void bundle_mkdir_p(const char *dir) {
 #ifdef _WIN32
     _mkdir(tmp);
 #else
-    mkdir(tmp, 0755);
+    mkdir(tmp, 0700);
 #endif
 }
 static int bundle_valid_name(const char *name, uint32_t len) {
@@ -1356,6 +1357,33 @@ static int bundle_valid_name(const char *name, uint32_t len) {
     }
     return 1;
 }
+#ifndef _WIN32
+static int bundle_safe_dir(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return 0;
+    return S_ISDIR(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & 0022) == 0;
+}
+static int bundle_read_ready(const char *ready, char *main_name, size_t room) {
+    int fd = open(ready, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0022) != 0) {
+        close(fd);
+        return 0;
+    }
+    FILE *rf = fdopen(fd, "rb");
+    if (!rf) { close(fd); return 0; }
+    int ok = 0;
+    if (fgets(main_name, (int)room, rf)) {
+        main_name[strcspn(main_name, "\r\n")] = '\0';
+        size_t n = strlen(main_name);
+        if (n <= UINT32_MAX && bundle_valid_name(main_name, (uint32_t)n)) ok = 1;
+        else main_name[0] = '\0';
+    }
+    fclose(rf);
+    return ok;
+}
+#endif
 /* A self-contained --single-binary executable embeds its generation .so and required unit .so files
  * after the host executable with a 32-byte GIZBNDL1 footer. Extracted once per hash into the user cache. */
 static int vok_live_bundle(const char *exe_path, char *generation, size_t room) {
@@ -1381,7 +1409,7 @@ static int vok_live_bundle(const char *exe_path, char *generation, size_t room) 
 #else
     if (xdg && xdg[0]) snprintf(base, sizeof base, "%s/vok/bundle", xdg);
     else if (home && home[0]) snprintf(base, sizeof base, "%s/.cache/vok/bundle", home);
-    else snprintf(base, sizeof base, "/tmp/vok-bundle");
+    else snprintf(base, sizeof base, "/tmp/vok-bundle-%lu", (unsigned long)geteuid());
 #endif
     char dir[EXECUTABLE_BYTES + 64];
     snprintf(dir, sizeof dir, "%s/%016llx", base, (unsigned long long)hash);
@@ -1389,20 +1417,34 @@ static int vok_live_bundle(const char *exe_path, char *generation, size_t room) 
     snprintf(ready, sizeof ready, "%s/.ready", dir);
     char main_name[256];
     main_name[0] = '\0';
+#ifdef _WIN32
     FILE *rf = fopen(ready, "rb");
     if (rf) {
-        if (fgets(main_name, sizeof main_name, rf)) main_name[strcspn(main_name, "\r\n")] = '\0';
+        if (fgets(main_name, sizeof main_name, rf)) {
+            main_name[strcspn(main_name, "\r\n")] = '\0';
+            if (!bundle_valid_name(main_name, (uint32_t)strlen(main_name))) main_name[0] = '\0';
+        }
         fclose(rf);
     }
+#else
+    if (bundle_safe_dir(base) && bundle_safe_dir(dir)) {
+        (void)bundle_read_ready(ready, main_name, sizeof main_name);
+    }
+#endif
     if (!main_name[0]) {
         bundle_mkdir_p(base);
+#ifndef _WIN32
+        if (!bundle_safe_dir(base)) { fclose(f); return 0; }
+#endif
         char stage[EXECUTABLE_BYTES + 96];
 #ifdef _WIN32
         snprintf(stage, sizeof stage, "%s.tmp.%lu", dir, (unsigned long)GetCurrentProcessId());
-#else
-        snprintf(stage, sizeof stage, "%s.tmp.%ld", dir, (long)getpid());
-#endif
         bundle_mkdir_p(stage);
+#else
+        snprintf(stage, sizeof stage, "%s.tmp.XXXXXX", dir);
+        if (!mkdtemp(stage)) { fclose(f); return 0; }
+        chmod(stage, 0700);
+#endif
         if (fseek(f, (long)offset, SEEK_SET) != 0) { fclose(f); return 0; }
         unsigned char buf[65536];
         for (uint64_t i = 0; i < count; i++) {
@@ -1417,7 +1459,13 @@ static int vok_live_bundle(const char *exe_path, char *generation, size_t room) 
             if (i == 0) memcpy(main_name, name, nlen + 1);
             char out_path[EXECUTABLE_BYTES + 360];
             snprintf(out_path, sizeof out_path, "%s/%s", stage, name);
+#ifdef _WIN32
             FILE *out = fopen(out_path, "wb");
+#else
+            int out_fd = open(out_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0700);
+            FILE *out = out_fd >= 0 ? fdopen(out_fd, "wb") : NULL;
+            if (!out && out_fd >= 0) close(out_fd);
+#endif
             if (!out) { fclose(f); return 0; }
             uint64_t left = dlen;
             while (left > 0) {
@@ -1428,23 +1476,37 @@ static int vok_live_bundle(const char *exe_path, char *generation, size_t room) 
                 left -= chunk;
             }
             fclose(out);
-#ifndef _WIN32
-            chmod(out_path, 0755);
-#endif
         }
         char stage_ready[EXECUTABLE_BYTES + 112];
         snprintf(stage_ready, sizeof stage_ready, "%s/.ready", stage);
+#ifdef _WIN32
         FILE *sr = fopen(stage_ready, "wb");
-        if (sr) { fprintf(sr, "%s\n", main_name); fclose(sr); }
+#else
+        int sr_fd = open(stage_ready, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        FILE *sr = sr_fd >= 0 ? fdopen(sr_fd, "wb") : NULL;
+        if (!sr && sr_fd >= 0) close(sr_fd);
+#endif
+        if (!sr) { fclose(f); return 0; }
+        fprintf(sr, "%s\n", main_name);
+        fclose(sr);
         if (rename(stage, dir) != 0) {
             /* Another process may have extracted the same immutable hash concurrently. */
+#ifdef _WIN32
             FILE *check = fopen(ready, "rb");
             if (!check) { fclose(f); return 0; }
             fclose(check);
+#else
+            char check_name[256];
+            check_name[0] = '\0';
+            if (!bundle_safe_dir(dir) || !bundle_read_ready(ready, check_name, sizeof check_name)
+                || strcmp(check_name, main_name) != 0) {
+                fclose(f); return 0;
+            }
+#endif
         }
     }
     fclose(f);
-    if (!main_name[0]) return 0;
+    if (!main_name[0] || !bundle_valid_name(main_name, (uint32_t)strlen(main_name))) return 0;
     int wrote = snprintf(generation, room, "%s/%s", dir, main_name);
     if (wrote <= 0 || (size_t)wrote >= room) return 0;
 #ifdef _WIN32
