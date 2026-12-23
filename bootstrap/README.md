@@ -20,12 +20,33 @@ generates the runtime from source. The launcher compares the compiler IR from st
 If they differ, it builds a third stage and requires stages two and three to match byte for byte.
 The successful build reports `bootstrap: fixed point`.
 
+## Source-only bootstrap (`--from-stage0`)
+
+To bootstrap without reading `bootstrap/compiler.ll.xz` or `bootstrap/runtime.ll.xz`, run:
+
+```sh
+bin/vok bootstrap --from-stage0
+```
+
+This builds the zero-dependency C99 Stage-0 transpiler in [bootstrap/stage0/](stage0/README.md),
+transpiles `compiler/package.json` to `stage1.c`, compiles `stage1` with a system C99 compiler,
+emits both `vok.ll` and `runtime.ll` directly from source, links `stage2`, and requires `stage1`
+and `stage2` to produce byte-for-byte identical IR for both files.
+
+To confirm that the source-only bootstrap and the fast `.ll.xz` bootstrap agree byte-for-byte:
+
+```sh
+VOK_BUILD="$PWD/build/verify-seed" bin/vok bootstrap
+VOK_BUILD="$PWD/build/verify-stage0" bin/vok bootstrap --from-stage0
+cmp build/verify-seed/vok.ll build/verify-stage0/vok.ll
+cmp build/verify-seed/runtime.ll build/verify-stage0/runtime.ll
+```
+
 ## Check with another compiler
 
 After the normal bootstrap, run `bin/vok bootstrap --verify-with /path/to/trusted/compiler`.
-Use a compatible compiler executable built independently of these seeds. There is no independent C or Rust stage-0
-compiler yet, so today `--verify-with` checks against a separately built or previously audited Vok revision on another
-host. The second compiler must support the package and runtime emit options. The check builds the compiler and runtime
+Use a compatible compiler executable built independently of these seeds. The second compiler must
+support the package and runtime emit options. The check builds the compiler and runtime
 from source twice in a temporary directory and compares both final IR files against the normal bootstrap. It never
 installs the result.
 Record the revision, SDK mode, host, LLVM version and provenance of the second compiler.
