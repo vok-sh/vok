@@ -25,7 +25,9 @@
  *
  * If any step fails the process exits with status 71 and runs nothing: it
  * never continues unconfined. Not reviewed independently yet (RUNTIME.md). */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
