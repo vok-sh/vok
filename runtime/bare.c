@@ -185,16 +185,6 @@ int64_t vok_native_ledger_run(int32_t *status, Vok_Context *ctx, int64_t ledger)
     return 0;
 }
 
-/* Replay (runtime/replay.h) is native only: it stays off, so generated code
- * never calls these. */
-int32_t vok_replay_mode = 0;
-void vok_replay_put(int32_t *status, Vok_Context *context, int64_t kind, const void *layout, const void *value) {
-    (void)status; (void)context; (void)kind; (void)layout; (void)value;
-}
-void vok_replay_take(int32_t *status, Vok_Context *context, int64_t kind, const void *layout, void *value) {
-    (void)context; (void)kind; (void)layout; (void)value; *status = VOK_FAULT_TASK;
-}
-
 static void put(int32_t stream, const void *bytes, uint64_t length) { vok_entry_write(stream, (int64_t)(uintptr_t)bytes, (int64_t)length); }
 static void say(int32_t stream, const char *text) { uint64_t n = 0; while (text[n]) n++; put(stream, text, n); }
 static void decimal(int32_t stream, uint64_t value, int negative) {

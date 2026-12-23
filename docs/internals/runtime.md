@@ -24,7 +24,7 @@ runtime gives storage, handles and I/O through a narrow `vok_*` C ABI.
 | `resources.vok` | One handle table of files, sockets and processes: handles checked by generation, leases, borrows, deferred disposal, owner thread. |
 | `heap.vok` | The precise, non-moving managed heap of each World, for `Ref<T>`: its own handles, typed roots, holds for values owned outside frames (task boxes, channel items, live state), collection, and the generated program's Ref and root boundary. The World binding comes only from `vok_services_heap`. [MEMORY](memory.md) owns the model. |
 | `value.vok` | Walks the layout descriptors that the compiler emits (scalars, Refs, slices, products, variants): traces Refs, counts buffers as generated dup and drop do, encodes a value independently of its position, for replay, and flattens it into words. |
-| `replay.c` | Records the inputs of a run (declared I/O results, `Task.now`, batches of woken tasks) and replays them with no I/O (`vok run --record/--replay LOG`). A different call is a divergence (status 76). |
+| `replay.vok` | Records the inputs of a run (declared I/O results, `Task.now`, batches of woken tasks) and replays them with no I/O (`vok run --record/--replay LOG`). A different call is a divergence (status 76). |
 | `services.c` | Binds one heap, one handle table and one I/O loop to a call context. |
 | `census.vok` | Allocation-free memory census formatting in Vok, including the report after a memory-limit fault. Its fixed arrays and C callback sink work in the native and Wasm runtime. |
 | `tls.vok`, `tlstrust.c` | TLS stream layer, plaintext buffering, credential and SNI alias registry, OCSP stapling, and Linux CA bundle loading in Vok (`tls.vok`), with minimal platform-native trust (`SecTrust`, `CryptoAPI`) and C vtable glue in `tlstrust.c`. |
@@ -162,7 +162,7 @@ thread. A stale or foreign handle fails. Pointers never leave the runtime.
 - The scheduler is in context word 3. It runs on the owner thread.
 - Tasks are cooperative: nothing preempts a task, and the compiler adds no yield points. A task runs until it suspends.
   Between two suspension points it is the only code of its World that runs, so its World state needs no locks, and a
-  replay (`replay.c`) delivers wakes at the same points.
+  replay (`replay.vok`) delivers wakes at the same points.
 - A task suspends at `Task.pause`, `Task.sleep`, `Task.join`, a channel send to a full channel or receive from an empty
   one, `Cell.wait`, a stream read, write, connect or accept, a child process wait, and a file read or write that misses
   the cache.

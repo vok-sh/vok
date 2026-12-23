@@ -1859,3 +1859,26 @@ int vok_program_path(const char *program,const char *cwd,char *const *env,char *
         at=end+1;
     }
 }
+/* OS open and directory-fd path helpers for runtime/replay.vok, plus startup hooks after old_settings(101). */
+int vok_replay_open(const char *path,int kind) {
+    if(kind==0)return open(path,O_RDONLY|O_CLOEXEC);
+    if(kind==1)return open(path,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0600);
+    return open(path,O_WRONLY|O_APPEND|O_CLOEXEC);
+}
+size_t vok_fd_dir_path(int dir,char *out,size_t room) {
+    if(dir<0||!out||room<2)return 0;
+#if defined(__APPLE__)
+    if(room>=1024&&fcntl(dir,F_GETPATH,out)!=-1)return strlen(out);
+    return 0;
+#elif defined(_WIN32)
+    return 0;
+#else
+    char link[32];snprintf(link,sizeof link,"/proc/self/fd/%d",dir);
+    ssize_t n=readlink(link,out,room-1);
+    return n>0?(size_t)n:0;
+#endif
+}
+__attribute__((constructor)) static void start_replay_and_inputs(void) {
+    vok_replay_start();
+    vok_inputs_start();
+}

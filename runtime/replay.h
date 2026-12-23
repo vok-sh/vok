@@ -58,7 +58,11 @@ void vok_inputs_unseen(const char *what);
  * be reached after the pivot (a replay stops with 76). Kept, a descriptor closes with the rest and its number goes to
  * the I/O loop, whose epoll a failed note then closed (tools/isolate guest: libuv abort). */
 void vok_replay_confined(void);
-/* task.c's, for replay.c. */
+/* task.c's and process.c's, for replay.vok. */
 int64_t vok_task_id_of(Vok_Context *context);
 void vok_task_wake_id(void *scheduler,int64_t id);
+void vok_replay_start(void);
+void vok_inputs_start(void);
+int vok_replay_open(const char *path,int kind);
+size_t vok_fd_dir_path(int dir,char *out,size_t room);
 #endif
