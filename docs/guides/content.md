@@ -56,7 +56,7 @@ series: Foundations
 
 ## Browser CMS editor
 
-Any `db` or `hybrid` collection automatically supports `/_edit` and `/_edit/{slug}` via `Content.editPatterns(col)` and `Content.edit(live, shell, name, req, access)`. Drafts use optimistic concurrency (`version`), record revision history in `content_revisions`, validate Markdown and frontmatter before review, and atomically reload the live site on publish.
+Any `db` or `hybrid` collection automatically supports `/_edit` and `/_edit/{slug}` via `Content.editPatterns(col)` and `Content.edit(live, shell, name, req, access)`. Drafts use optimistic concurrency (`version`), record revision history in `content_revisions`, validate Markdown and frontmatter before review, and atomically reload the live site on publish. A save or a review of a published or scheduled page does not change what readers see: the new text is a revision until a manager publishes it.
 
 ## Zero-build live reload
 
