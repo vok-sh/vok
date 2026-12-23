@@ -32,6 +32,7 @@ Flags go before the file:
 | `--jit-trace` | Reports each compile, with its code's address and size (the lines of a profiler's symbol map, such as perf's `/tmp/perf-PID.map`), and each exit; the code memory goes to `vokvm-code.bin` |
 | `--jit-mir` | Prints each graph before and after the optimizer |
 | `--vm-stats` | Counts compiled code's slow operations by opcode, native calls by id, the generic paths and the keys that take them; writes them to standard error at the end |
+| `--max-old-space-size=MB` | The most live objects, as Node has it (`Realm.limitHeap` in a program): a size that a script chose and that has no room is a RangeError, and live objects past the limit end the run with status 70. No limit by default |
 | `--dump` | Prints the bytecode and stops |
 | `--python` | The arguments after it are CPython's command line (`-c`, `-m`, a script, `-`), as `vok run --python` passes them |
 
