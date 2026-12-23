@@ -796,6 +796,8 @@ grants a maximum of 16 resources to any child, isolated or not.
 - Stream grants must keep the full access rights of the actual descriptor. A narrowed
   capability cannot export broader OS access.
 - The parent keeps its own resource.
+- A program that systemd starts from a socket unit takes the listeners of that unit in the same way (`LISTEN_FDS`, `LISTEN_PID`).
+  The unit holds the socket, so a connection made during a restart waits and is not refused.
 - Listeners stay bound to the network of the parent. Thus an isolated child can serve
   connections that it cannot open itself.
 - Until the parent calls `accept`, connections go to its children (`start_listening` in `runtime/io.c`).

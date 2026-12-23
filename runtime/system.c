@@ -2132,13 +2132,22 @@ int64_t vok_system_adopt(int32_t *status, Vok_Context *context, int64_t system, 
     if (error) { close_stream(context, stream); close((int)fd); return error; }
     return handle_of(stream);
 }
-/* The listener this process was handed at INDEX (a parent's SpawnOptions.handed:
- * descriptor 3 + INDEX, VOK_HANDED of them), taken once. */
+/* How many descriptors, from 3 up, this process was handed: VOK_HANDED by a parent program (SpawnOptions.handed), else
+ * LISTEN_FDS by a service manager (systemd socket units), which names the process it is for in LISTEN_PID. */
+static long handed_count(void) {
+    const char *count = getenv("VOK_HANDED");
+    if (count) return strtol(count, NULL, 10);
+#ifndef _WIN32
+    const char *process = getenv("LISTEN_PID"); count = getenv("LISTEN_FDS");
+    if (count && process && strtol(process, NULL, 10) == (long)getpid()) return strtol(count, NULL, 10);
+#endif
+    return 0;
+}
+/* The listener this process was handed at INDEX (descriptor 3 + INDEX of handed_count), taken once. */
 int64_t vok_system_handed(int32_t *status, Vok_Context *context, int64_t system, int64_t index) {
     if (!find(status, system, 1u << SYSTEM)) return 0;
     static _Atomic uint32_t taken;
-    const char *count = getenv("VOK_HANDED");
-    long handed = count ? strtol(count, NULL, 10) : 0;
+    long handed = handed_count();
     if (index < 0 || index >= handed || index >= VOK_HANDED_MAX) return UV_EBADF;
     uint32_t bit = 1u << index;
     if (atomic_fetch_or(&taken, bit) & bit) return UV_EBUSY;
