@@ -73,6 +73,9 @@ int64_t vok_task_nanos(int32_t *status, Vok_Context *);
 /* Task.within: join ID, cancelling it once MILLISECONDS pass; its fault (0 when it returned). */
 /* Task.turn: a count that changes each time a task of this thread leaves the CPU. */
 int64_t vok_task_turn(int32_t *status, Vok_Context *);
+/* What is live now, for a census: OUT is this World's tasks, this thread's cells and channels, and the process's crossing
+ * channels. One that only grows is a leak: each lives until its maker's task ends, unless it is disposed. */
+void vok_task_counts(uint64_t out[3]);
 int64_t vok_task_shield(int32_t *status, Vok_Context *, int64_t delta);
 /* Task.contained: RUN with the caller's PLACE, its fault held (task.c). */
 int32_t vok_task_contained(Vok_Context *, int32_t (*run)(Vok_Context *, void *box, void *place), void *box, void *place);

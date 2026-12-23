@@ -278,6 +278,7 @@ struct Vok_Task {
     Vok_Task *next_ready, *waiters, *next_waiter;
     TaskState state;
     int started, cancelled, finishing, deadlocked, taken;
+    int unjoined;        /* nothing can join it (vok_task_unjoined): it retires itself at its end */
     int shield;          /* Task.shield: while above 0, a cancel waits; the first wait after the last unshield faults (12). */
     int cell_cancelled;  /* Cell.wait has returned -1 for this task: its next wait must end it. */
     int joiners;  /* tasks parked in await_done on it: a retired record waits for them */
@@ -546,6 +547,11 @@ static const char *site_of(const Vok_Task *task) { return task->site ? task->sit
  * compiler passes before the call of vok/task's wrapper that spawns the task. */
 static VOK_TLS const char *named;
 void vok_task_named(const char *frame) { named = frame; }
+/* The next task this thread spawns is one that nothing can join: the compiler passes it before a `spawn(f);` whose Task
+ * nobody takes. Its record leaves when it ends. Kept until its spawner ended, as one that may still be joined is, a server's
+ * loop held a record of each background sync it ever started. */
+static VOK_TLS int unjoined;
+void vok_task_unjoined(void) { unjoined = 1; }
 /* Where the running task started, when it keeps old code for good: TABLE is its pin, a call's table (it started inside
  * a live call, as the task of an async call does), and no longer the newest. Said once for a task; NULL otherwise.
  * A server loop started by an async call answered with its first generation forever, and nothing said so
@@ -1137,6 +1143,7 @@ void vok_task_entry(void) {
     self->state = TASK_DONE; wake_waiters(self);
     atomic_fetch_sub_explicit(&scheduler->alive, 1, memory_order_relaxed);
     scheduler->zombie = self;
+    if (self->unjoined) retire(scheduler, self);
     schedule(scheduler);
     abort(); /* a done task is never resumed */
 }
@@ -1145,6 +1152,7 @@ int32_t vok_task_spawn(Vok_Context *context, Vok_TaskRun run, Vok_TaskDrop drop,
                            const Vok_ValueLayout *result, const Vok_ValueLayout *closure, uint64_t closure_offset,
                            void **box, int64_t *id, const char *site) {
     const char *task_name = named; named = NULL;
+    const int alone = unjoined; unjoined = 0;
     if (!vok_span_ok((uintptr_t)key, key_length)) return refuse(BAD_SPAN);
     Vok_Scheduler *scheduler = of(context);
     *box = NULL; *id = 0;
@@ -1193,6 +1201,7 @@ int32_t vok_task_spawn(Vok_Context *context, Vok_TaskRun run, Vok_TaskDrop drop,
         vok_buffer_free(context, task->box); munmap(task->stack, task->stack_size); free(task); return VOK_FAULT_MEMORY;
     }
     prepare_stack(&task->sp, task->stack, task->stack_size);
+    task->unjoined = alone;
     task->scheduler = scheduler; task->run = run; task->drop = drop; task->box_size = box_size;
     task->live_generation = task->live_base = vok_live_pin(task_name != NULL); task->live_noted = 0;
     task->key = key; task->key_length = key_length; task->site = task_name ? task_name : site;
@@ -1956,6 +1965,16 @@ static void release_closed(Vok_Context *context, Channel *channel) {
     vok_task_undefer(&channel->defer); retire_channel(context, channel);
     channel->closed_ends |= 1ull << ((channel->generation - 1) & 63);
     free_slot(channel);
+}
+void vok_task_counts(uint64_t out[3]) {
+    out[0] = out[1] = out[2] = 0;
+    for (int64_t i = 0; here && i < here->capacity; i++) if (here->table[i]) out[0]++;
+    for (uint32_t i = 0; i < channel_count; i++) if (channels[i]->live) out[1]++;
+    pthread_mutex_lock(&crossings_lock);
+    uint32_t made = crossing_count, unused = 0;
+    for (Channel *channel = crossings_free; channel; channel = channel->free) unused++;
+    pthread_mutex_unlock(&crossings_lock);
+    out[2] = made - unused;
 }
 /* A released slot of the process's crossing table, in O(1); else a new one. */
 static Channel *new_crossing(void) {

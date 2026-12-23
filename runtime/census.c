@@ -7,6 +7,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef __wasm__
+#include "task.h"
+#endif
+#ifdef __GLIBC__
+#if __GLIBC_PREREQ(2, 33)
+#include <malloc.h>
+#define CENSUS_C_HEAP 1
+#endif
+#endif
 
 /* Memory.census: lines of text, the largest first in each part. The World's Ref objects by type (a type by the
  * printable runs of its key: its names), then the allocator's blocks of all threads by size class, the pages that hold
@@ -143,6 +152,16 @@ static void census_write(CensusText *text, Vok_Heap *heap, int64_t top, CensusTy
      * given-back page keeps, stacks, the C library's own). A server stopped at a limit of 7.7 GB with 2.8 GB in them. */
     int64_t resident = vok_memory_resident();
     if (resident > 0) census_say(text, "resident %llu limit %llu\n", (unsigned long long)resident, (unsigned long long)vok_memory_limit());
+#ifndef __wasm__
+    /* The tasks, cells and channels alive: records of the C heap, which no line above counts. */
+    uint64_t handles[3]; vok_task_counts(handles);
+    census_say(text, "handles tasks %llu cells %llu crossing %llu\n", (unsigned long long)handles[0], (unsigned long long)handles[1], (unsigned long long)handles[2]);
+#endif
+#ifdef CENSUS_C_HEAP
+    /* The C library's heap, the large blocks above in it: what it holds in use, free and not given back, and mapped apart. */
+    struct mallinfo2 heap_c = mallinfo2();
+    census_say(text, "c-heap used %llu free %llu mapped %llu\n", (unsigned long long)heap_c.uordblks, (unsigned long long)heap_c.fordblks, (unsigned long long)heap_c.hblkhd);
+#endif
     /* Wasm's largest live blocks with their first bytes: a block has no type, and its size and its first words say
      * what it is (603,060 vertices of 32 bytes; a file's magic; text). */
     enum { CENSUS_LARGES = 64 }; uint64_t larges[2 * CENSUS_LARGES];
