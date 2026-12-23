@@ -507,6 +507,247 @@ export function deltaConvKernel(a: Arch, nIn: i64, layers: i64, pdl: bool = fals
     k.next();
     return k;
 }
+/** Emits gated RMSNorm (+ optional 128-pt Hadamard rotation for `!a.plain`) over all 128 value columns of head `h`
+ * inside the 1-CTA/head fused GDN kernel, writing directly to `out` (F32 or BF16) with zero intermediate `Y` traffic. */
+function emitFusedGatedNorm(
+    k: mut Kernel, a: Arch, out: i64, p: i64, redNorm: i64, rot: i64, rot2: i64,
+    r: i64, h: i64, tid: i64, warp: i64, lane: i64, j0: i64, kGrp: i64, nIn: i64,
+    val0: i64, val1: i64, gn0: i64, gn1: i64, turn: i64, arrive: i64, commitSmem: i64,
+    iCommitQk: i64, at: i64, sg: i64, kh: i64, per: i64
+): void {
+    const vd = a.vDim;
+    const isOut = k.eq(kGrp, k.long(0));
+    const zBase = k.add(k.mul(r, k.long(nIn)), k.add(k.long(a.convDim()), k.add(k.mul(h, k.long(vd)), j0)));
+    const z0 = k.variable(k.float(0.0)); const z1 = k.variable(k.float(0.0));
+    k.when(isOut);
+    k.set(z0, k.load(p, zBase));
+    k.set(z1, k.load(p, k.add(zBase, k.long(1))));
+    k.end();
+    if (per > 1) {
+        // Every sibling CTA has already consumed hist[qCh, kCh] in convStep and passed the Q/K barrier on at === 0.
+        // The last sibling to arrive resets the counter to 0 and owns the race-free Q/K history commit (zero spin).
+        k.when(k.both(k.eq(at, k.long(0)), k.eq(tid, k.long(0))));
+        const idx = k.add(k.mul(sg, k.long(a.kHeads)), kh);
+        const prev = k.atomicAddSys(arrive, idx, k.int(1));
+        const last = k.eq(prev, k.int(per - 1));
+        k.when(last); k.storeRelease(arrive, idx, k.int(0)); k.end();
+        k.sstore(commitSmem, k.long(0), k.select(last, k.int(1), k.int(0)));
+        k.end();
+    }
+    const osq = k.select(isOut, k.fma(val0, val0, k.mul(val1, val1)), k.float(0.0));
+    const wsq = k.warpSum(osq);
+    k.when(k.eq(lane, k.long(0))); k.sstore(redNorm, warp, wsq); k.end();
+    k.barrier();
+    if (per > 1) {
+        k.when(k.eq(at, k.long(0))); k.set(iCommitQk, k.sload(commitSmem, k.long(0))); k.end();
+    }
+    let ot = k.sload(redNorm, k.long(0));
+    for (const w of range(1, 8)) { ot = k.add(ot, k.sload(redNorm, k.long(w))); }
+    const scale = k.rmsScaleNear(ot, vd, a.eps);
+    const gate0 = a.sigmoidGate ? k.sigmoidNear(k.get(z0)) : k.siluNear(k.get(z0));
+    const gate1 = a.sigmoidGate ? k.sigmoidNear(k.get(z1)) : k.siluNear(k.get(z1));
+    const n0 = k.mul(k.mul(k.mul(val0, scale), gn0), gate0);
+    const n1 = k.mul(k.mul(k.mul(val1, scale), gn1), gate1);
+    const yAt = k.add(k.mul(r, k.long(a.vHeads * vd)), k.add(k.mul(h, k.long(vd)), j0));
+    if (a.plain) {
+        k.when(isOut); k.store2(out, yAt, n0, n1); k.end();
+        return;
+    }
+    k.when(isOut);
+    k.sstore(rot, j0, n0); k.sstore(rot, k.add(j0, k.long(1)), n1);
+    k.end();
+    k.barrier();
+    const isLow = k.lt(tid, k.long(128));
+    const vReg = k.variable(k.float(0.0));
+    k.when(isLow);
+    let v = k.mul(k.sload(rot, tid), turn);
+    for (const m of [1, 2, 4, 8, 16]) {
+        const partner = k.shuffleXor(v, m);
+        v = k.select(k.ne(k.and(lane, k.long(m)), k.long(0)), k.sub(partner, v), k.add(v, partner));
+    }
+    k.sstore(rot, tid, v); k.set(vReg, v);
+    k.end();
+    k.barrier();
+    k.when(isLow);
+    const p32 = k.sload(rot, k.xor(tid, k.long(32)));
+    const v32 = k.select(k.ne(k.and(tid, k.long(32)), k.long(0)), k.sub(p32, k.get(vReg)), k.add(k.get(vReg), p32));
+    k.sstore(rot2, tid, v32); k.set(vReg, v32);
+    k.end();
+    k.barrier();
+    k.when(isLow);
+    const p64 = k.sload(rot2, k.xor(tid, k.long(64)));
+    const v64 = k.select(k.ne(k.and(tid, k.long(64)), k.long(0)), k.sub(p64, k.get(vReg)), k.add(k.get(vReg), p64));
+    k.store(out, k.add(k.mul(r, k.long(a.vHeads * vd)), k.add(k.mul(h, k.long(vd)), tid)), k.mul(v64, k.float(1.0 / sqrt(f64(GROUP)))));
+    k.end();
+    k.barrier();
+}
+/** Runs BF16x2 state update, fused gated RMSNorm output, state/conv-history checkpoints, and draft stores for one row
+ * of `deltaConvFusedKernel`. */
+function emitFusedDeltaRow(
+    k: mut Kernel, a: Arch, out: i64, state: i64, hist: i64, p: i64, drafts: i64, arrive: i64,
+    s: Vec<i64>, hsQK: Vec<i64>, hsV: Vec<i64>, qs: i64, ks: i64, redNorm: i64, rot: i64, rot2: i64, commitSmem: i64,
+    iCommitQk: i64, qkBase: i64, r: i64, at: i64, stop: i64, sg: i64, h: i64, kh: i64, per: i64, tid: i64,
+    warp: i64, lane: i64, j0: i64, kGrp: i64, sBase: i64, hBase: i64, qkCh: i64, vCh: i64, hasV: i64, isK: i64,
+    qkTid: i64, base: i64, cOutQK: i64, v0: i64, v1: i64, g: i64, beta: i64, qn: i64, kn: i64, gn0: i64, gn1: i64,
+    turn: i64, nIn: i64, hwBf16: bool
+): void {
+    const kd = a.kDim; const vd = a.vDim; const cd = a.convDim(); const taps = a.conv;
+    const partK = kd / 4; const vd2 = vd / 2; const terms = deltaTerms(a);
+    const kOff = k.add(qkBase, k.mul(kGrp, k.long(partK)));
+    const sk = dotBf16x2State(k, s, ks, kOff, partK);
+    const delta0 = k.mul(k.sub(v0, k.mul(g, k.mul(sk[0], kn))), beta);
+    const delta1 = k.mul(k.sub(v1, k.mul(g, k.mul(sk[1], kn))), beta);
+    const kd0 = k.mul(kn, delta0); const kd1 = k.mul(kn, delta1);
+    let o0 = [k.float(0.0), k.float(0.0), k.float(0.0), k.float(0.0)];
+    let o1 = [k.float(0.0), k.float(0.0), k.float(0.0), k.float(0.0)];
+    for (const q4 of range(0, partK / 4)) {
+        const kv4 = k.sload4(ks, k.add(kOff, k.long(4 * q4)));
+        const qv4 = k.sload4(qs, k.add(kOff, k.long(4 * q4)));
+        for (const u of range(0, 4)) {
+            const idx = 4 * q4 + u;
+            const sp = unpackBf16Pair(k, k.get(s[idx]));
+            const kl = k.lane(kv4, u); const ql = k.lane(qv4, u);
+            const si0 = k.fma(sp[0], g, k.mul(kl, kd0));
+            const si1 = k.fma(sp[1], g, k.mul(kl, kd1));
+            k.set(s[idx], packBf16Pair(k, si0, si1, hwBf16));
+            o0[u] = k.fma(si0, ql, o0[u]);
+            o1[u] = k.fma(si1, ql, o1[u]);
+        }
+    }
+    const val0 = k.mul(reduceKGrp4(k, o0), qn); const val1 = k.mul(reduceKGrp4(k, o1), qn);
+    emitFusedGatedNorm(
+        k, a, out, p, redNorm, rot, rot2, r, h, tid, warp, lane, j0, kGrp, nIn,
+        val0, val1, gn0, gn1, turn, arrive, commitSmem, iCommitQk, at, sg, kh, per
+    );
+    k.when(k.eq(at, stop));
+    for (const i of range(0, partK)) { k.store(state, k.add(sBase, k.long(i * vd2)), k.get(s[i])); }
+    k.when(hasV);
+    for (const t of range(0, taps - 1)) { k.store(hist, k.add(hBase, k.add(k.long(t * cd), vCh)), k.get(hsV[t])); }
+    k.end();
+    if (per === 1) {
+        for (const t of range(0, taps - 1)) { k.store(hist, k.add(hBase, k.add(k.long(t * cd), qkCh)), k.get(hsQK[t])); }
+    } else {
+        k.when(k.ne(k.get(iCommitQk), k.int(0)));
+        for (const t of range(0, taps - 1)) { k.store(hist, k.add(hBase, k.add(k.long(t * cd), qkCh)), k.get(hsQK[t])); }
+        k.end();
+    }
+    k.end();
+    k.when(k.gt(at, stop));
+    const tAt = k.mul(k.add(k.mul(k.add(base, k.sub(k.sub(at, stop), k.long(1))), k.long(a.vHeads)), h), k.long(terms));
+    k.when(k.eq(kGrp, k.long(0))); k.store2(drafts, k.add(tAt, k.add(k.long(kd), j0)), delta0, delta1); k.end();
+    k.when(isK); k.store(drafts, k.add(tAt, qkTid), k.mul(cOutQK, kn)); k.end();
+    k.when(k.eq(tid, k.long(0)));
+    k.store(drafts, k.add(tAt, k.long(kd + vd)), g);
+    k.store(drafts, k.add(tAt, k.long(kd + vd + 1)), k.float(-1.0));
+    k.end();
+    k.end();
+}
+/** 1-CTA/head (256-thread) unified GDN sublayer kernel for decode/verify (`kDim = 128, vDim = 128`):
+ * prefetches the entire BF16x2 head state, conv history, and weights BEFORE `awaitGrid()` (hiding state I/O behind
+ * `in_proj` GEMV via PDL), runs parallel Q/K/V causal conv + SiLU + L2 norm + BF16x2 delta recurrence + fused gated
+ * RMSNorm (+ optional Hadamard rotation) + direct F32/BF16 output + self-resetting race-free conv history commit in
+ * one single launch (eliminating `gatedNormKernel` and intermediate `Y` DRAM round-trips). */
+export function deltaConvFusedKernel(
+    a: Arch, nIn: i64, layers: i64, pdl: bool = false, outBf16: bool = false, hwBf16: bool = false
+): Kernel {
+    const kd = a.kDim; const vd = a.vDim; const cd = a.convDim(); const taps = a.conv;
+    const partK = kd / 4; const vd2 = vd / 2; const per = a.vHeads / a.kHeads;
+    assert(kd === 128 && vd === 128 && !a.shortConv());
+    let k = K.kernel("deltaconvfused", 256);
+    const out = k.buffer("out", outBf16 ? K.E_BF16 : K.E_F32);
+    const state = k.buffer("state", K.E_I32); const hist = k.buffer("hist", K.E_F32);
+    const p = k.buffer("p", K.E_F32); const cw = k.buffer("cw", K.E_F32);
+    const decay = k.buffer("decay", K.E_F32); const dt = k.buffer("dt", K.E_F32);
+    const gn = k.buffer("gn", K.E_F32); const d = k.buffer("d", K.E_F32);
+    const segs = k.buffer("segs", K.E_F32); const drafts = k.buffer("drafts", K.E_F32);
+    const convDrafts = k.buffer("convDrafts", K.E_F32);
+    const arrive = per > 1 ? k.buffer("arrive", K.E_I32) : -1;
+    const layer = k.scalar("layer"); const depth = k.scalar("depth");
+    const qs = k.workgroup(K.E_F32, 2 * kd); const ks = k.workgroup(K.E_F32, 2 * kd);
+    const red = k.workgroup(K.E_F32, 16); const redNorm = k.workgroup(K.E_F32, 8);
+    const commitSmem = per > 1 ? k.workgroup(K.E_I32, 1) : -1;
+    const rot = a.plain ? -1 : k.workgroup(K.E_F32, GROUP);
+    const rot2 = a.plain ? -1 : k.workgroup(K.E_F32, GROUP);
+    const bAt = cd + a.vHeads * vd;
+    const b = k.gid(); const tid = k.tid(); const warp = k.ushr(tid, k.long(5)); const lane = k.and(tid, k.long(31));
+    const colPair = k.and(lane, k.long(7)); const kGrp = k.ushr(lane, k.long(3));
+    const isK = k.ge(tid, k.long(128)); const qkTid = k.and(tid, k.long(127));
+    const sg = k.udiv(b, k.long(a.vHeads)); const h = k.urem(b, k.long(a.vHeads)); const kh = keyHead(k, a, h);
+    const j0 = k.add(k.mul(warp, k.long(16)), k.mul(colPair, k.long(2)));
+    const writeQk = a.vInterleaved ? k.lt(h, k.long(a.kHeads)) : k.eq(k.urem(h, k.long(per)), k.long(0));
+    const seg = segmentOf(k, segs, sg); const first = seg.first; const end = k.add(first, seg.rows);
+    const base = draftBase(k, segs, sg, layer, depth);
+    const sl = k.add(k.mul(seg.slot, k.long(layers)), layer);
+    const sCol = k.add(k.mul(warp, k.long(8)), colPair);
+    const sBase = k.add(
+        k.mul(k.add(k.mul(sl, k.long(a.vHeads)), h), k.long(kd * vd2)),
+        k.add(k.mul(k.mul(kGrp, k.long(partK)), k.long(vd2)), sCol)
+    );
+    // Prefetch recurrent state, conv history, and weights BEFORE awaitGrid() so PDL overlaps them with in_proj GEMV.
+    let s: Vec<i64> = [];
+    for (const i of range(0, partK)) { s.push(k.variable(k.load(state, k.add(sBase, k.long(i * vd2))))); }
+    const A = k.load(decay, h); const bias = k.load(dt, h);
+    const gn0 = k.load(gn, j0); const gn1 = k.load(gn, k.add(j0, k.long(1)));
+    const turn = a.plain ? -1 : k.load(d, qkTid);
+    const hBase = k.mul(k.mul(sl, k.long(taps - 1)), k.long(cd));
+    const qkCh = k.add(k.select(isK, k.long(a.kHeads * kd), k.long(0)), k.add(k.mul(kh, k.long(kd)), qkTid));
+    const vCh = k.add(k.long(2 * a.kHeads * kd), k.add(k.mul(h, k.long(vd)), k.add(j0, k.and(kGrp, k.long(1)))));
+    const hasV = k.lt(kGrp, k.long(2));
+    let hsQK: Vec<i64> = []; let wtsQK: Vec<i64> = []; let hsV: Vec<i64> = []; let wtsV: Vec<i64> = [];
+    for (const t of range(0, taps - 1)) {
+        hsQK.push(k.variable(k.load(hist, k.add(hBase, k.add(k.long(t * cd), qkCh)))));
+        hsV.push(k.variable(k.load(hist, k.add(hBase, k.add(k.long(t * cd), vCh)))));
+    }
+    for (const t of range(0, taps)) {
+        wtsQK.push(k.load(cw, k.add(k.mul(qkCh, k.long(taps)), k.long(t))));
+        wtsV.push(k.load(cw, k.add(k.mul(vCh, k.long(taps)), k.long(t))));
+    }
+    if (pdl) { k.awaitGrid(); }
+    let held: Vec<i64> = [];
+    const offsets = [qkCh, vCh, k.add(k.long(bAt), h), k.add(k.long(bAt + a.vHeads), h)];
+    for (const _ of offsets) { held.push(k.variable(k.float(0.0))); }
+    const iCommitQk = k.variable(k.int(per === 1 ? 1 : 0));
+    const pr0 = k.mul(k.select(k.lt(first, end), first, first), k.long(nIn));
+    for (const i of range(0, offsets.length)) { k.set(held[i], k.load(p, k.add(pr0, offsets[i]))); }
+    const r = k.repeat(first, end, k.long(1));
+    const row = gets(k, held);
+    const nextR = k.add(r, k.long(1));
+    const prN = k.mul(k.select(k.lt(nextR, end), nextR, first), k.long(nIn));
+    for (const i of range(0, offsets.length)) { k.set(held[i], k.load(p, k.add(prN, offsets[i]))); }
+    const cOutQK = convStep(k, hsQK, wtsQK, row[0]);
+    const vv = convStep(k, hsV, wtsV, row[1]);
+    const at = k.sub(r, first);
+    k.when(k.gt(at, seg.stop));
+    const cAt = k.mul(k.add(base, k.sub(k.sub(at, seg.stop), k.long(1))), k.long(cd));
+    k.when(hasV); k.store(convDrafts, k.add(cAt, vCh), row[1]); k.end();
+    k.when(writeQk); k.store(convDrafts, k.add(cAt, qkCh), row[0]); k.end();
+    k.end();
+    const even = k.eq(k.and(kGrp, k.long(1)), k.long(0));
+    const vPeer = k.shuffleXor(vv, 8);
+    const v0 = k.select(even, vv, vPeer); const v1 = k.select(even, vPeer, vv);
+    const buf = k.and(at, k.long(1)); const qkBase = k.mul(buf, k.long(kd)); const redBase = k.mul(buf, k.long(8));
+    k.when(isK); k.sstore(ks, k.add(qkBase, qkTid), cOutQK); k.otherwise(); k.sstore(qs, k.add(qkBase, qkTid), cOutQK); k.end();
+    const qkW = k.warpSum(k.mul(cOutQK, cOutQK));
+    k.when(k.eq(lane, k.long(0))); k.sstore(red, k.add(redBase, warp), qkW); k.end();
+    k.barrier();
+    const qTot = k.add(k.add(k.sload(red, redBase), k.sload(red, k.add(redBase, k.long(1)))),
+        k.add(k.sload(red, k.add(redBase, k.long(2))), k.sload(red, k.add(redBase, k.long(3)))));
+    const kTot = k.add(k.add(k.sload(red, k.add(redBase, k.long(4))), k.sload(red, k.add(redBase, k.long(5)))),
+        k.add(k.sload(red, k.add(redBase, k.long(6))), k.sload(red, k.add(redBase, k.long(7)))));
+    const qn = k.divNear(k.float(1.0 / sqrt(f64(kd))), k.sqrtNear(k.add(qTot, k.float(1.0e-6))));
+    const kn = k.divNear(k.float(1.0), k.sqrtNear(k.add(kTot, k.float(1.0e-6))));
+    const beta = k.sigmoidNear(row[2]);
+    const xa = k.add(row[3], bias);
+    const soft = k.select(k.gt(xa, k.float(20.0)), xa, k.log(k.add(k.float(1.0), k.expNear(xa))));
+    const g = k.expNear(k.mul(A, soft));
+    emitFusedDeltaRow(
+        k, a, out, state, hist, p, drafts, arrive, s, hsQK, hsV, qs, ks, redNorm, rot, rot2, commitSmem, iCommitQk,
+        qkBase, r, at, seg.stop, sg, h, kh, per, tid, warp, lane, j0, kGrp, sBase, hBase, qkCh, vCh, hasV, isK,
+        qkTid, base, cOutQK, v0, v1, g, beta, qn, kn, gn0, gn1, turn, nIn, hwBf16
+    );
+    k.next();
+    return k;
+}
 /** Columns of a delta rule state a workgroup of deltaKernel holds: one warp, a column a thread. */
 export const DELTA_COLUMNS: i64 = 32;
 /** Workgroup (sequence, value head, part), thread j the state's column DELTA_COLUMNS part + j in registers: the gated
