@@ -2175,7 +2175,6 @@ to this table.
 | `W_DEADLINE_FAULT` | A warning. A `Task.within` whose deadline nothing catches: the function does not fail with `Fault` and the call is outside a try block, so a late task is a fault (R004) of the caller. | Put the call in a try block and handle the `Fault` in its catch. |
 | `W_UNHANDLED_THROW` | A warning. A call to a `throws` function inside a non-throwing function is left unhandled outside a `try` block, so a failure becomes a run-time fault (R004). | Handle the failure with `try`/`catch`, convert it at the call (`.valueOr(x)`, `.maybe()`, `.mapErr(...)`), or declare `throws` on the enclosing function. |
 | `W_UNDISPOSED` | A warning. A value that a call made, whose type has `dispose`, is not disposed and not handed on (returned, passed, stored, captured), or a `return`, `break` or `continue` leaves it before its `dispose`, or no one takes it: what it holds stays open after its block. | Write `using x = ...`. Start the name with `_` where the process keeps the value until it ends. |
-| `W_CAPTURED_STATE` | A warning. A lambda whose captures hold state (a `Ref`, or a function that reads or writes) is given to a function type whose row has no `read`. Such a type promises a value that holds no state, and a thread may take it: add `read` to the type's row, or capture plain data and make the state where the function runs. |
 
 
 ### Run-time faults
