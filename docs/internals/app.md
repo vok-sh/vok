@@ -191,7 +191,7 @@ Record schemas, queries and feeds live in `model/`. Import each module by its pa
 | --- | --- | --- |
 | `vokmodel/model` | `Shape`, `Field`, `Handler`, `Outcome`, `Rejection`, `Problem`, `Reference`, `Fields`, `Row`, `noFields`, `jsonFields`, `formFields`, `read`, `tools`, `invalid`, `forbidden`, `missing`, `unauthenticated`, `rejection`, `diagnosed` (a store failure reaches an action as `f().mapErr((e) => e.rejection())`); the annotations `Table`, `Key`, `Index`, `Unique`, `References`, `MaxLength`, `Pattern`, `Column`, `Label`, `Min`, `Max`, `Hidden`, `Multiline`, `Trim`, `Submit`, `Action`; the row: `json`, `values`, `display`, `columns`, `wireValue`, `plainField`; storage: `select` (typed queries of a Shape), `schema` (the checked `Schema.Table`), `ddl` (its SQL text), `migrate`, `migrateLocked` | `model/model.vok` |
 | `@vok/model/data` | `Db`, `open`, `connect` | `model/data.vok` |
-| `vok/sql` | `Database` (SQLite, or PostgreSQL by `postgres://`), `open`, `Rows`, `SqlError`, `sqlError`, `conflictError`, `flag`, `integer`, `poolOf`, `quota`, `POOL` | `sdk/sql/sql.vok` |
+| `vok/sql` | `Database` (SQLite, or PostgreSQL by `postgres://`), `open`, `Rows`, `SqlError`, `sqlError`, `unmetError`, `flag`, `integer`, `poolOf`, `quota`, `POOL` | `sdk/sql/sql.vok` |
 | `vokmodel/relay` | Live updates for external SQL stores: `Relay`, `Notice`, `Delta`, `relay`, `Relay.ingest` (ordered external CDC notices) | `model/relay.vok` |
 
 ### One name for each export
