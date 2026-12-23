@@ -3,13 +3,12 @@
 
 // The state of the DB actor (server.vok): its options, server, clients and backends, and the limits that bound them.
 import {STATS_TAKEN} from "../core/metrics.vok";
+import {Backend, Backends, placeOf} from "./backends.vok";
 import {DbError, dbError} from "@vok/model/error";
 import {socketFile} from "@vok/model/store";
 import {
     ColumnWire, Prepared, Portal, notices, noticeWorkBytes, status, rowDescription, rowDescriptionWorkBytes
 } from "../pg/wire.vok";
-import {pageDirectoryReservation} from "vok/collections";
-import {Ordered} from "@vok/storage/ordered";
 import {System, Stream, Listener, Ready, IoError, Dir} from "vok/system";
 import {Credentials} from "vok/tls";
 import * as Task from "vok/task";
@@ -34,7 +33,6 @@ import {Conn, Pgml} from "../sql/conn.vok";
 import {StoredStatement} from "../sql/exec/stored.vok";
 import {Rows} from "@vok/model/sql/batch";
 import {dialectOf, Dialect} from "@vok/model/sql/types/dialect";
-import {writeU32BE} from "vok/text";
 import {CopyInput, CopyFormat} from "../sql/copy.vok";
 import {Primary, ReplicationBackup, Hand} from "../pg/replica.vok";
 import {link as remoteLink} from "../pg/remote.vok";
@@ -306,7 +304,6 @@ export type Server = {
     promoted: Task.Cell<bool>;
     /** A voter's election (Options.peers), one Ref for the record limit. */
     election: Ref<Election>;
-    backendRegistry: Option<Ref<BackendRegistry>>;
     monitor: Option<Stream>;
     /** The number of the latest read view: in the engine loop the last one published, in a forwarding loop the one its
      * engine holds (0: none yet). A number, not the commit: a recovered engine can publish another view at the same commit. */
@@ -315,14 +312,6 @@ export type Server = {
     viewPin: i64;
     /** In a forwarding loop, the statistics count of its view (ReadView.stats). */
     viewStats: i64;
-};
-export type Backend = {id: i64; secret: u64; cancelled: Option<Task.Words>;};
-type BackendRegistry = {
-    scope: Ref<Resources>;
-    entries: PageDirectory<Option<Backend>>;
-    free: PageDirectory<i64>;
-    index: Ordered;
-    lease: ResourceLease;
 };
 /** Forwarding loops share scalar authentication/session admission. Every statement and
  * durable reply belongs to the original authoritative Engine connection.
@@ -345,8 +334,7 @@ export type Shared = {
     durableAt: Task.Atomic;
     stop: Task.Cell<i64>;
     loops: Vec<Loop>;
-    /** The next backend identity (the pid a client cancels by): every loop draws its own, so a login never waits for the engine loop. */
-    backendIds: Task.Atomic;
+    backends: Backends;
     /** Stored when a statement names a subscription, and at the start when the catalog holds one: the subscriptions'
      * supervisor (pg/subscriber.vok) waits for it, so a server without subscriptions runs nothing for them. */
     subscriptions: Task.Cell<i64>;
@@ -373,14 +361,7 @@ export type Loop = {
     /** Its slot of Views.pins (-1: none), which its supervisor gives back when the loop ends in a fault. */
     pin: Task.Atomic;
 };
-export const BACKEND_KEY_MAX: i64 = 2147483647;
-const BACKEND_RECORD_BYTES: i64 = 256;
-const BACKEND_MUTATION_BYTES: i64 = 65536;
 export const BACKEND_PROXY_BYTES: i64 = 8;
-export const BACKEND_CONTROL: i64 = 1195989602;
-export const BACKEND_REGISTER: i64 = 1;
-export const BACKEND_RETIRE: i64 = 2;
-export const BACKEND_CONTROL_BYTES: i64 = 12;
 export const POSTGRES: i64 = 0;
 export const KAFKA: i64 = 1;
 export const READ_BYTES: i64 = 262144;
@@ -458,27 +439,10 @@ export function serverConn(s: Server, st: Stream, dialect: string): Conn {
     c.deadline.stop = s.shared.stop;
     return c;
 }
-export function backendKey(id: i64): bytes { let key = b""; writeU32BE(key, u64(id)); return key; }
-/** A session's backend identity. A forwarding loop takes its id itself and tells the engine loop without waiting for it: the
- * engine loop may be inside a long statement, and a login that waited for it left every new connection unserved (and the
- * loop's other sessions with it) until the statement ended. */
-export function acquireBackend(s: mut Server, secret: u64): Backend throws DbError {
-    const id = s.shared.backendIds.fetchAdd(1);
-    if (s.role === FORWARD) {
-        if (id > BACKEND_KEY_MAX) { throw dbError({ kind: "limit" }, "backend identity space exhausted"); }
-        backendSend(s.inner, s.token, BACKEND_REGISTER, id, secret);
-        return {id: id, secret: secret, cancelled: undefined};
-    }
-    return registerBackend(s, id, secret);
-}
-/** Registers backend ID, taken from Shared.backendIds, in this World's registry. */
-export function registerBackend(s: mut Server, id: i64, secret: u64): Backend throws DbError {
-    Task.receive(s.shared.gate);
-    try {
-        return registerBackendLocked(s, id, secret);
-    } finally {
-        Task.send(s.shared.gate, true);
-    }
+/** The client in SLOT is the session BACKEND: a cancel of it ends the statement its connection runs. */
+export function identify(s: mut Server, slot: i64, backend: Backend): void {
+    s.clients[slot].backend = backend;
+    s.clients[slot].conn.deadline.asked = s.shared.backends.asked; s.clients[slot].conn.deadline.place = placeOf(backend);
 }
 /** Claims a connection slot for `role` when `limit >= 0`; returns false if the role is already at its CONNECTION LIMIT. */
 export function claimRoleSession(shared: Shared, role: string, limit: i64): bool {
@@ -513,82 +477,6 @@ export function releaseRoleSession(shared: Shared, role: string): void {
     }
 }
 /** Only this World owns the path-copy registry. Proxy peers exchange scalar identities. */
-function registerBackendLocked(s: mut Server, id: i64, secret: u64): Backend throws DbError {
-    if (s.stopped) { throw dbError({ kind: "stopped" }, "backend registry is closed"); }
-    if (s.backendRegistry === undefined) {
-        let lease: ResourceLease | undefined = undefined;
-        try { const value = (
-            { kind: "scoped", scope: s.transport } satisfies ResourceContext
-        ).reserve(BACKEND_MUTATION_BYTES, 0); lease = value; } catch (error) {
-            throw dbError({ kind: "limit" }, error.message());
-        }
-        const registry: BackendRegistry = {
-            scope: s.transport,
-            entries: new PageDirectory<Option<Backend>>(),
-            free: new PageDirectory<i64>(),
-            index: new Ordered(),
-            lease: lease!
-        };
-        s.backendRegistry = Memory.create(registry);
-    }
-    let registry = Memory.load(s.backendRegistry!);
-    if (id > BACKEND_KEY_MAX) {
-        throw dbError({ kind: "limit" }, "backend identity space exhausted");
-    }
-    let count = registry.entries.count(); if (registry.free.count() === 0) { count += 1; }
-    const entries = pageDirectoryReservation(count, BACKEND_RECORD_BYTES);
-    const free = pageDirectoryReservation(count, 8);
-    const index = registry.index.reservation(true);
-    let work = BACKEND_MUTATION_BYTES;
-    for (const amount of [entries, free, index]) {
-        if (amount < 0 || amount > (I64_MAX - work) / 2) {
-            throw dbError({ kind: "limit" }, "backend registry credit overflow");
-        }
-        work += amount * 2;
-    }
-    try {
-        ({ kind: "scoped", scope: registry.scope } satisfies ResourceContext).resize(registry.lease, work, 0);
-    } catch (error) {
-        throw dbError({ kind: "limit" }, error.message());
-    }
-    const backend: Backend = {id: id, secret: secret, cancelled: Task.words(1)};
-    let at = registry.entries.count();
-    if (registry.free.count() > 0) {
-        at = registry.free.pop()!;
-        assert(registry.entries.set(at, Option.some<Backend>(backend)));
-    } else {
-        registry.entries.append(Option.some<Backend>(backend))!;
-    }
-    registry.index.put(backendKey(backend.id), at);
-    s.backendRegistry = Memory.create(registry);
-    return backend;
-}
-/** Tells the engine loop's authority, over the authenticated actor transport, to register (BACKEND_REGISTER) or retire
- * (BACKEND_RETIRE) backend ID. It does not wait for an answer: the engine loop may be inside a long statement, and a request
- * reaches it in the order it was sent. Managed registry pages never leave the authoritative World. */
-export function backendSend(
-    inner: i64, token: bytes, operation: i64, id: i64, secret: u64
-): bool throws DbError {
-    let peer: Stream | undefined = undefined;
-    try {
-        const stream = sys.connect(LOOPBACK, inner);
-        peer = stream;
-    } catch (error) {
-        throw dbError({ kind: "io" }, error.message());
-    }
-    const stream = peer!;
-    let request = b"";
-    writeU32BE(request, u64(8 + token.length + BACKEND_CONTROL_BYTES));
-    writeU32BE(request, u64(BACKEND_CONTROL));
-    request += token;
-    writeU32BE(request, u64(operation));
-    writeU32BE(request, u64(id));
-    writeU32BE(request, secret);
-    try { stream.write(request); } catch (error) {
-        throw dbError({ kind: "io" }, error.message());
-    } finally { stream.dispose(); }
-    return true;
-}
 export function newClient(s: mut Server, st: Stream): i64 {
     const c: Client = {
         protocol: POSTGRES,
