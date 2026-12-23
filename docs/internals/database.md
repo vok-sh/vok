@@ -137,6 +137,11 @@ also in a statement that the server runs for a role past its privileges (a refer
 `Conn.serve` keeps who asked, and `Conn.acting` gives it. A row policy, a view and a routine's body are bound with the
 names of their own text: a WITH name of the statement takes the place of no table in them.
 
+Who a session is (the login user, the session user, the role) is held in fields of `Conn`, which only `Conn.login` and
+`Conn.setRole` write; `SHOW` and `current_setting` read them. What `BEGIN`, `SAVEPOINT` and `SET LOCAL` put back is kept as
+values (`Kept`). One function decides which settings a client may set (`settingDenied` in `model/sql/catalog/gucs.vok`):
+`SET`, `set_config`, the startup options, `ALTER ROLE ... SET` and the `SET` clause of a routine all ask it.
+
 ### The rule of orthogonality
 
 A new capability adds an operator to Plan or a function to Derived. It never adds a storage
