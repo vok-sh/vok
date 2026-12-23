@@ -238,6 +238,15 @@ vok check --costs main.vok
 main.vok:12  copy 2 drop 3 state 1 alloc 0  const t = find(name);
 ```
 
+`vok check --owners FILE...` reads the code that the compiler made of each FILE, a program or a `.ll`, and checks on every path that
+each value is dropped once and that no collector root outlives what it names. It shares no code with the compiler, so it finds a
+mistake of the compiler, not of FILE: report a defect with the IR file that its line names.
+
+```sh
+vok check --owners main.vok
+main.vok: 412 functions, 0 defects
+```
+
 `vok check --faults FILE...` lists each call of FILE that throws where neither its function nor a `try` block takes
 the failure, and each `f()!`: a failure there is a fault (R004). Compare the list before and after an edit of error
 handling: a call that the edit moved out of a `try` block is a new line.

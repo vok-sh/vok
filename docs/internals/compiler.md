@@ -49,10 +49,11 @@ imports it. The back end imports in this order: `ir`, `ownership`, `managed`, `e
 then `runtimecall`, `entry` and `llvm`. None of them imports the `checker`. A question that a lower
 module asks about checked code (a type, a field, a place) lives in `types`, not in the `checker` that answers it.
 
-The suite `tests/compiler/ownership` reads the IR that the back end wrote, of the language tests and of the compiler, and checks
-on every path that each owned value is dropped once and that no collector root outlives what it names (`verify.vok`).
-A change of `ownership`, `managed` or `emit` runs it first. For any other program,
-`bin/vok run tests/compiler/ownership/run.vok FILE.ll` prints the defects of its IR, each with the line that took the value.
+`tools/cli/owners.vok` reads the IR that the back end wrote and checks on every path that each owned value is dropped once, that none
+is lost, and that no collector root outlives what it names. The suite `tests/compiler/ownership` runs it on the language tests, two
+servers and the compiler, and takes drops out of sound IR to see that it finds them.
+A change of `ownership`, `managed` or `emit` runs the suite first. For any other program, `bin/vok check --owners FILE` prints the
+defects of its IR, each with the line that took the value.
 
 A builtin is one row in `builtins` (`builtinRow`): its family, shape, lanes, effect, lowering and the operation
 name that the back end spells (an LLVM intrinsic, a target instruction or a runtime function). The checker, `llvm`,
