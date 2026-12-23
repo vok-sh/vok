@@ -149,9 +149,13 @@ The parser lowers a class onto the forms above (compiler/parser.vok parseClass):
 - `x === "c"` and `x !== "c"`, where x reads such a place and the union has no "c", are `E_TYPE`.
 - The derived readers (`Json.decodeValue`, `Wire.decode`) of a record refuse a text that is none of the literals of the
   field's union. A union inside a type argument (`Vec<"a" | "b">`) is a `string` without these checks.
-- `[A, B]` to `[A, B, C, D, E, F]` (items may be labeled) are vok/core's `Tuple2` to `Tuple6`, records of
-  `first`, `second`, ... `sixth`. `[a, b]` where a tuple is expected makes one; `t[i]` with a literal `i` reads item i;
-  `const [a, , c] = e;` (or `let`) binds the items of a tuple or the cells of a Vec, a hole skipping one.
+- `[A, B]` to `[A, B, C, D, E, F, G, H]` (items may be labeled) are vok/core's `Tuple2` to `Tuple8`, records of
+  `first`, `second`, ... `eighth`. `[a, b]` where a tuple is expected makes one; `t[i]` with a literal `i` reads item i;
+  `const [a, , c] = e;` (or `let`) binds the items of a tuple or the cells of a Vec, a hole skipping one. `t.length` is
+  the number of items.
+- A tuple of one type (`[i32, i32, i32, i32]`) is a small array of fixed length, stored inside the record or cell that has
+  it, without an allocation: `t[i]` takes any `i64` (outside the items it faults `R001`), `t[i] = x` writes an item where
+  `t` is a place that may change, and `for (const x of t)` reads the items in order.
 
 ### Module state
 

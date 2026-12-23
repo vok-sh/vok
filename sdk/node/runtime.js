@@ -205,6 +205,10 @@ export function setByte(b, i, x) {
 }
 /** `v[i]` of a Vec or a SIMD value: an index past the end faults R001, as on the native target. */
 export function at(v, i) { if (!(i >= 0 && i < v.length)) { fault("R001", "index out of range"); } return v[i]; }
+/** Item I of a tuple of one type, a record whose fields are its items in order. */
+export function item(t, i) { return t[itemName(t, i)]; }
+export function setItem(t, i, x) { t[itemName(t, i)] = x; }
+function itemName(t, i) { const names = Object.keys(t); if (!(i >= 0 && i < names.length)) { fault("R001", "index out of range"); } return names[i]; }
 /** `v[i] = x` of a Vec or a SIMD value: it writes a cell there is, never grows V. */
 export function setAt(v, i, x) { if (!(i >= 0 && i < v.length)) { fault("R001", "index out of range"); } v[i] = x; }
 /** X as a byte of bytes: above 255 faults R003. */

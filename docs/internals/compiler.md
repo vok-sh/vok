@@ -214,12 +214,18 @@ The emitted IR states what the language guarantees, so LLVM can drop checks that
   that does. A function on a cycle compares its frame address with the stack floor.
 - **Arithmetic.** After its overflow check, an operation is `add nsw` (`nuw` for unsigned), so value ranges flow
   through it and a contract's bound removes the index checks it implies. A length is non-negative.
-- **Aliasing.** A `mut` parameter is `noalias`, so its fields stay in registers across stores.
+- **Aliasing.** A `mut` parameter is `noalias`, so its fields stay in registers across stores. A parameter that the
+  callee gets as a pointer is `nocapture` too: the callee keeps no copy of the pointer.
+- **Conditional counts.** An `if` with no `else` whose block only counts in 64-bit integer locals (`if (c) { n += 1; }`, at
+  most four statements) has no branch: each local takes its new value or keeps its own (`countsOnly`, `emitCounts` in
+  `compiler/llvm.vok`). An overflow faults only where the condition holds.
 - **Ownership.** A read takes no reference; a binding of a place borrows when nothing writes the place while it
   lives, a record with functions or Refs too (its own root slot holds a copy of the cell, never owning it, and is cleared at the end of its scope: endLocal); only a consumer (a stored field, an element, a returned value) takes one. The release on a drop and the
   uniqueness check before an element write are inline (count 1: nothing to do); freeing a last reference and copying a
   shared buffer are out-of-line calls. In a loop, `p.f[i] = x` checks the uniqueness of `p.f` once before the loop
-  when nothing in the loop can share it.
+  when nothing in the loop can share it; a read of `v.length` does not share `v`.
+- **Tuples of one type.** `t[i]` of a tuple whose items have one type is a bounds check and an address in the record
+  (`itemPointer` in `compiler/emit.vok`), with no buffer and no count.
 - **Faults and `finally`.** A fault is a status that the caller of each call tests; a function leaves by its one exit
   block, which drops its frame. Inside a `try` block with a `finally`, a fault leaves to the pad of the block's guard
   (`faultExit`): the pad holds the status, clears it and sets the guard's failed flag, so the failure copy of the block
