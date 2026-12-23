@@ -170,7 +170,8 @@ before serving.
   `Auth.personOf(db, secret, token, now)` answers the same for a token the app already has.
   `Auth.personById(db, id)` reads a person by id. A new person's id is a random UUID.
 - `Auth.signOut(db, token, now)` ends this device. `Auth.signOutEverywhere(db, person, now)`
-  ends all of them.
+  ends all of them. A last argument `true` also ends the access keys of the person: ask first, for a program that
+  uses one stops.
 - `Auth.devicesOf(db, person, now)` lists the open sessions, newest first. A row names its
   session by `digest`, and `Auth.revokeDevice(db, person, digest, now)` ends one. Another
   person's digest changes nothing.
@@ -288,15 +289,18 @@ the team that holds its domain. A team's managers set it up at `PREFIX/teams/TEA
 `app/auth/totp.vok` is RFC 6238 with HMAC-SHA1, six digits and thirty-second steps, the codes
 that common authenticator apps make.
 
-- `start(db, person, now)` makes a new secret, in base32, for the app to show. It is off
-  until `confirm(db, person, code, now)` checks a code of it. A person who has it on must turn
+- `start(db, sealing, person, now)` makes a new secret, in base32, for the app to show. It is off
+  until `confirm(db, sealing, person, code, now)` checks a code of it. A person who has it on must turn
   it off first.
 - A code is accepted once per step: a code of a step that was used already is refused.
 - `newBackupCode(db, person)` returns a backup code once; only its digest is kept, and it
   signs in once. `disable(db, person)` turns the sign-in off.
 - `challenge(key, person, now)` makes the second step's challenge, good for five minutes;
-  `complete(db, key, challenge, code, now)` checks the code or the backup code and returns the
-  person.
+  `complete(db, key, sealing, challenge, code, now)` checks the code or the backup code and
+  returns the person.
+- The authenticator secrets are kept sealed under `sealing(secret)`, a key made from the site's
+  secret. Two sites that share their accounts share this key: give it to the second site as
+  `sealing` of its `Auth.Site`, and give that site a `secret` of its own.
 
 The routes and the second page are the app's. `Auth.signIn` checks the password only.
 
