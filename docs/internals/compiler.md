@@ -264,6 +264,8 @@ you read any other module.**
 - Native layout queries use `ir.vok`'s existing `naturalSize`, `naturalAlign` and `naturalOffset`. The checker validates
   fixed unmanaged fields and contracts, and direct lowering and module-constant folding share `layoutQuery`.
   Queries remain semantic calls in canonical source; projecting a program never removes a layout contract.
+- A node's words a to d mean another thing in each kind. Code that knows the kind reads them by name (`calleeOf`,
+  `argumentsOf`, `bodyOf`: `syntax`); the bare `a`, `b`, `c` and `d` are for a walk of any tree and for internal records.
 - Nodes and types live only in the arena. A pass may keep a scratch list (`Vec`) of arena offsets or spans for
   the length of one request, such as the docs of `wasDocs`; it never holds program state across requests. The
   compiler never recurses past fixed depth limits (`E_LIMIT`).
