@@ -252,6 +252,13 @@ static int64_t engine_feed(int32_t *status, Vok_Context *context, Engine *engine
         }
         if (engine->capacity - engine->end < CHUNK) {
             if (engine->end + CHUNK > MOST_PLAIN_BYTES) {
+                if (engine->plain) {
+                    secure_zero(engine->plain, (size_t)engine->capacity);
+                    free(engine->plain);
+                    engine->plain = NULL;
+                    engine->capacity = 0;
+                }
+                engine->start = engine->end = 0;
                 engine->ended = VOK_TLS_PROTOCOL - 22;
                 return engine->ended;
             }
@@ -568,9 +575,9 @@ static int64_t engine_client(int32_t *status, Vok_Context *context, int64_t hand
     if (error) return error;
     struct timespec now;
     error = clock_gettime(CLOCK_REALTIME, &now) ? -errno : 0;
-    if (error) return error;
+    if (error) { secure_zero(random, sizeof random); return error; }
     Engine *engine = calloc(1, sizeof *engine);
-    if (!engine) return UV_ENOMEM;
+    if (!engine) { secure_zero(random, sizeof random); return UV_ENOMEM; }
     engine->unchecked = unchecked;
     int64_t judged = unchecked;
 #ifdef NATIVE_TRUST

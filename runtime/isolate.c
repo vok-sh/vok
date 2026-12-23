@@ -77,6 +77,67 @@ static int write_file(const char *path, const char *text) {
 #define ISOLATE_ARCH AUDIT_ARCH_RISCV64
 #endif
 
+/* Unified syscall numbers absent from older glibc headers (x86_64, aarch64, riscv64). */
+#ifndef __NR_fsconfig
+#define __NR_fsconfig 431
+#endif
+#ifndef __NR_fspick
+#define __NR_fspick 433
+#endif
+#ifndef __NR_pidfd_open
+#define __NR_pidfd_open 434
+#endif
+#ifndef __NR_pidfd_getfd
+#define __NR_pidfd_getfd 438
+#endif
+#ifndef __NR_process_madvise
+#define __NR_process_madvise 440
+#endif
+#ifndef __NR_quotactl_fd
+#define __NR_quotactl_fd 443
+#endif
+#ifndef __NR_memfd_secret
+#define __NR_memfd_secret 447
+#endif
+#ifndef __NR_process_mrelease
+#define __NR_process_mrelease 448
+#endif
+
+/* Per-architecture syscall numbers absent from older glibc or freestanding vok_calls.h. */
+#if defined(__x86_64__)
+#ifndef __NR_personality
+#define __NR_personality 135
+#endif
+#ifndef __NR_quotactl
+#define __NR_quotactl 179
+#endif
+#ifndef __NR_fanotify_init
+#define __NR_fanotify_init 300
+#endif
+#ifndef __NR_fanotify_mark
+#define __NR_fanotify_mark 301
+#endif
+#ifndef __NR_kcmp
+#define __NR_kcmp 312
+#endif
+#elif defined(__aarch64__) || (defined(__riscv) && (__riscv_xlen == 64))
+#ifndef __NR_quotactl
+#define __NR_quotactl 60
+#endif
+#ifndef __NR_personality
+#define __NR_personality 92
+#endif
+#ifndef __NR_fanotify_init
+#define __NR_fanotify_init 262
+#endif
+#ifndef __NR_fanotify_mark
+#define __NR_fanotify_mark 263
+#endif
+#ifndef __NR_kcmp
+#define __NR_kcmp 272
+#endif
+#endif
+
 /* Refused with EPERM; another architecture's calls kill the process. A call newer than glibc 2.27, which a release
  * builds against, has no SYS_ name there and takes the kernel's __NR_ one. */
 static const long refused[] = {
@@ -87,16 +148,63 @@ static const long refused[] = {
     SYS_open_by_handle_at, SYS_name_to_handle_at, SYS_reboot, SYS_swapon, SYS_swapoff, SYS_acct,
     SYS_setuid, SYS_setgid, SYS_setreuid, SYS_setregid, SYS_setresuid, SYS_setresgid,
     SYS_setgroups, SYS_capset, __NR_io_uring_setup, __NR_io_uring_enter, __NR_io_uring_register,
-    __NR_fsopen, __NR_fsmount, __NR_move_mount, __NR_open_tree, __NR_mount_setattr, SYS_memfd_create, SYS_pkey_mprotect,
+    __NR_fsopen, __NR_fsmount, __NR_move_mount, __NR_open_tree, __NR_mount_setattr,
+    __NR_fsconfig, __NR_fspick,
+    __NR_pidfd_open, __NR_pidfd_getfd, __NR_memfd_secret,
+    __NR_process_madvise, __NR_process_mrelease, __NR_quotactl_fd,
+    SYS_memfd_create, SYS_pkey_mprotect,
     SYS_shmget, SYS_shmat, SYS_shmctl,
-#ifdef SYS_pidfd_open
-    SYS_pidfd_open,
+#ifdef __NR_personality
+    __NR_personality,
 #endif
-#ifdef SYS_pidfd_getfd
-    SYS_pidfd_getfd,
+#ifdef __NR_kcmp
+    __NR_kcmp,
 #endif
-#ifdef __NR_memfd_secret
-    __NR_memfd_secret,
+#ifdef __NR_quotactl
+    __NR_quotactl,
+#endif
+#ifdef __NR_fanotify_init
+    __NR_fanotify_init,
+#endif
+#ifdef __NR_fanotify_mark
+    __NR_fanotify_mark,
+#endif
+    SYS_setfsuid, SYS_setfsgid,
+#ifdef SYS_modify_ldt
+    SYS_modify_ldt,
+#endif
+#ifdef SYS_uselib
+    SYS_uselib,
+#endif
+#ifdef SYS_ioperm
+    SYS_ioperm,
+#endif
+#ifdef SYS_iopl
+    SYS_iopl,
+#endif
+#ifdef SYS_lookup_dcookie
+    SYS_lookup_dcookie,
+#endif
+#ifdef SYS_msgget
+    SYS_msgget,
+#endif
+#ifdef SYS_msgsnd
+    SYS_msgsnd,
+#endif
+#ifdef SYS_msgrcv
+    SYS_msgrcv,
+#endif
+#ifdef SYS_msgctl
+    SYS_msgctl,
+#endif
+#ifdef SYS_semget
+    SYS_semget,
+#endif
+#ifdef SYS_semop
+    SYS_semop,
+#endif
+#ifdef SYS_semctl
+    SYS_semctl,
 #endif
 };
 
@@ -128,7 +236,8 @@ static int filter(int tenant, int offline) {
     }
     if (offline && !tenant) {
         /* Allow only AF_UNIX sockets when offline; refuse IPv4, IPv6, VSOCK, PACKET, NETLINK, etc. with EACCES. */
-        program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 0, 4);
+        program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 1, 0);
+        program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socketpair, 0, 4);
         program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
         program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 1, 0);
         program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EACCES & SECCOMP_RET_DATA));
@@ -162,6 +271,14 @@ static int filter(int tenant, int offline) {
     program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
     program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
     }
+#ifdef TIOCSTI
+    /* Block TIOCSTI (terminal input injection) on ioctl(). */
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_ioctl, 0, 4);
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]));
+    program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)TIOCSTI, 0, 1);
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+#endif
     /* clone3 is not available, so threads come from clone (glibc falls back
      * on ENOSYS), whose flags in arg 0 the filter can see: threads are
      * allowed, new namespaces are not. */
@@ -285,7 +402,8 @@ static int confine(const char *code, int input, int output) {
         /* CODE, inside the folder: a real directory (never a symlink), executable, and read-only from inside. */
         char path[8200];
         struct stat st;
-        snprintf(path, sizeof(path), "%s/%s", here, code);
+        int written = snprintf(path, sizeof(path), "%s/%s", here, code);
+        if (written < 0 || (size_t)written >= sizeof(path)) { errno = ENAMETOOLONG; return -1; }
         if (lstat(path, &st) || !S_ISDIR(st.st_mode)) { errno = ENOTDIR; return -1; }
         if (mount(path, path, NULL, MS_BIND, NULL)) return -1;
         if (mount(NULL, path, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL)) return -1;
@@ -299,9 +417,16 @@ static int confine(const char *code, int input, int output) {
     if (chdir("/")) return -1;
     if (setenv("TMPDIR", "/.tmp", 1)) return -1;
     /* The namespace's capabilities, which the steps above used, go. */
+    for (unsigned long cap = 0;; cap++) {
+        if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) < 0) {
+            if (errno == EINVAL) break;
+            return -1;
+        }
+    }
     struct __user_cap_header_struct header = { _LINUX_CAPABILITY_VERSION_3, 0 };
     struct __user_cap_data_struct none[2] = {{0}};
     if (syscall(SYS_capset, &header, none)) return -1;
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) return -1;
     if (filter(1, 0)) return -1;
     return separate();
 }
