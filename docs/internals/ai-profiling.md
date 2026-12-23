@@ -48,6 +48,13 @@ vok profile resource SESSION llm --phase decode --limit 25
   `llm smallunits`, ...).
 - **Host/GPU step overlap (`steps`)**: wall vs GPU time and host gaps for `llm prefill`, `llm decode`, and `llm block`
   spans, alongside inter-kernel stream gaps (`launchGap`) and recorded graph coverage (`graphedPct`).
+- **Idle GPU (`idle`, `idlePairs`; also in `resource SESSION gpu`)**: the stretches of 1 ms or more in which the GPU ran
+  nothing: where (ms, as `query --from`), the work before and after with the bytes of copies, and the host span over
+  it. `idlePairs` adds up the stretches between the same two pieces of work: a wait that each step repeats. `--phase`
+  leaves the warm-up's compiles out.
+- **Board (`board`)**: the clock, power and power limit that NVML gives each 0.1 s while a CUDA GPU works, and the share
+  of the readings at which the power limit or heat held the clock down. Read a kernel's rate against this clock: a card
+  limited to 400 W runs its matrix kernels far below its peak clock.
 - **PCIe transfers (`pcie`)**: separates `GPU_COPY` events into `h2d`, `d2h`, and `other` directions with total bytes,
   copy time, host-blocking copy stalls, achieved GB/s, and share of GPU busy time.
 - **MoE tiering and context (`moeTier`)**: summarizes `llm moe tier hit pct` (mean/min/max/last), `llm moe tier swaps`,
