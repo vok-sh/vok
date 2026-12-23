@@ -10,6 +10,8 @@ import * as G from "@vok/hw/gpu";
 import * as K from "@vok/hw/kernel";
 import * as Memory from "vok/memory";
 import * as LlmState from "@vok/ai/llm/state";
+import * as LlmStage from "@vok/ai/llm/stage";
+import * as LlmFlash from "@vok/ai/llm/flash";
 import * as LlmGemm from "@vok/ai/llm/gemm";
 import * as LlmGpu from "@vok/ai/llm/gpu";
 import {failedPiece, failedStatus} from "@vok/ai/chat";
@@ -1190,3 +1192,123 @@ function churned(): void {
     dir.dispose();
 }
 test("device qwen churned", () => { churned(); });
+test("device 1-way tiered MoE async promotion is deterministic and stages across architectures", () => {
+    const card = gpuOrFail();
+    if (card === undefined || card.unified()) { mark(1, 0); return; }
+    using dir = sys.temporaryDir();
+    const folder = convertedQwen4(dir.temporaryPath(), ["full_attention", "full_attention"], Q.F8, 8);
+    const refModel = LlmModel.load(folder, true);
+    const g = refModel.gpu!;
+    let tiered = LlmModel.loadOn(folder, g);
+    const a = tiered.arch;
+    const total = a.experts + a.sharedExperts;
+    // Keep 1 fixed shared slot + 1 dynamic slot in VRAM so the remaining 3 routed experts live in pinned RAM and promote.
+    const fixed: i64 = a.sharedExperts > 0 ? 1 : 0;
+    const vramCount: i64 = fixed + 1;
+    let slotOf: Vec<Vec<i64>> = []; let vramOwner: Vec<Vec<i64>> = []; let scores: Vec<Vec<f64>> = [];
+    let devs = tiered.device;
+    for (const l of range(0, tiered.layers.length)) {
+        let initSlot: Vec<i64> = new Array(total).fill(-1);
+        let initOwner: Vec<i64> = new Array(vramCount).fill(-1);
+        if (fixed > 0) { initSlot[total - 1] = 0; initOwner[0] = total - 1; }
+        // Place the highest-indexed routed experts in VRAM initially so hot lower-indexed experts start cold and promote.
+        const coldCount = total - vramCount;
+        for (const x of range(0, total - fixed)) {
+            if (x >= coldCount) {
+                const slot = fixed + (x - coldCount);
+                initSlot[x] = slot; initOwner[slot] = x;
+            } else {
+                initSlot[x] = -1 - x;
+            }
+        }
+        let initF32: Vec<f32> = [];
+        for (const s of initSlot) { initF32.push(f64(s)); }
+        const slotBuf = g.upload(initF32)!;
+        const ex = LlmStage.moeUpDown(tiered, l);
+        for (const idx of [ex.up, ex.down]) {
+            let w = devs[idx];
+            const cp = w.codes.bytes / total; const sp = w.scales.bytes / total;
+            const rawC = g.downloadBytes(w.codes); const rawS = g.downloadBytes(w.scales);
+            const pin = g.tryPinnedSlab([total * cp, Math.maxI64(4, total * sp)]);
+            g.writeBytes(pin[0], rawC, 0);
+            if (sp > 0) { g.writeBytes(pin[1], rawS, 0); }
+            const devC = g.bytes(vramCount * cp)!; const devS = g.bytes(Math.maxI64(4, vramCount * sp))!;
+            for (const s of range(0, vramCount)) {
+                const owner = initOwner[s];
+                g.writeBytes(devC, rawC.slice(owner * cp, (owner + 1) * cp), s * cp);
+                if (sp > 0) { g.writeBytes(devS, rawS.slice(owner * sp, (owner + 1) * sp), s * sp); }
+            }
+            w.codes = devC; w.scales = devS;
+            w.tier = {
+                vramCount, pinCount: total, pinCodes: pin[0], pinScales: pin[1], pinBook: w.book,
+                slotOf: slotBuf, codesPer: cp, scalesPer: sp, bookPer: 0
+            };
+            devs[idx] = w;
+        }
+        slotOf.push(initSlot); vramOwner.push(initOwner); scores.push(new Array(total).fill(0.0));
+    }
+    tiered.device = devs;
+    // Clear pre-tier weight spots so settled() does not restore pre-tiered expert code/scale slabs
+    // (keep tiered.weights alive because it owns the non-expert layer weight buffers).
+    tiered.spots = [];
+    tiered.pinnedExperts = tiered.layers.length * (total - vramCount);
+    const hits = g.buffer(tiered.layers.length * total)!;
+    g.zero(hits, 0, hits.count);
+    const tierHostVal: LlmState.TierHost = {
+        experts: total, fixed, vramCount, pinCount: total, slotOf, vramOwner, scores, hits,
+        steps: 0, coming: [], due: 0, diskAlignment: 0, diskFds: []
+    };
+    tiered.tierHost = Memory.create(tierHostVal);
+    // Verify model-agnostic stage.vok recognizes standard (non-mistral5) 1-way tiered MoE models.
+    expect(LlmStage.stages(tiered, 2048)).toBe(true);
+    expect(LlmStage.stageBytes(tiered, 2048) > 0).toBe(true);
+    const runSeq = (): Vec<f32> => {
+        // Reset slots to initial layout before each run so both runs start from identical tier state.
+        let th = Memory.take(tiered.tierHost!);
+        for (const l of range(0, tiered.layers.length)) {
+            let initF32: Vec<f32> = [];
+            const coldCount = total - vramCount;
+            for (const s of range(0, total)) {
+                const v = (fixed > 0 && s === total - 1) ? 0
+                    : (s >= coldCount ? fixed + (s - coldCount) : -1 - s);
+                th.slotOf[l][s] = v; initF32.push(f64(v));
+                if (v >= 0) { th.vramOwner[l][v] = s; }
+            }
+            const ex = LlmStage.moeUpDown(tiered, l);
+            const up = tiered.device[ex.up]; const dn = tiered.device[ex.down];
+            let ops: Vec<G.SwapSlice> = [];
+            for (const s of range(0, vramCount)) {
+                const owner = th.vramOwner[l][s];
+                ops.push({ dev: up.codes, devAt: s * up.tier!.codesPer, pin: up.tier!.pinCodes, pinAt: owner * up.tier!.codesPer, size: up.tier!.codesPer });
+                if (up.tier!.scalesPer > 0) { ops.push({ dev: up.scales, devAt: s * up.tier!.scalesPer, pin: up.tier!.pinScales, pinAt: owner * up.tier!.scalesPer, size: up.tier!.scalesPer }); }
+                ops.push({ dev: dn.codes, devAt: s * dn.tier!.codesPer, pin: dn.tier!.pinCodes, pinAt: owner * dn.tier!.codesPer, size: dn.tier!.codesPer });
+                if (dn.tier!.scalesPer > 0) { ops.push({ dev: dn.scales, devAt: s * dn.tier!.scalesPer, pin: dn.tier!.pinScales, pinAt: owner * dn.tier!.scalesPer, size: dn.tier!.scalesPer }); }
+            }
+            g.copyPinnedBatch(ops); g.sync(); g.write(up.tier!.slotOf, initF32);
+            th.scores[l].fill(0.0);
+        }
+        th.coming = []; th.due = 0; th.steps = 0;
+        Memory.store(tiered.tierHost!, th);
+        let e = tiered.engine({ slots: 1, context: 128, rows: 32, drafts: 0, kv: "16", exact: true })!;
+        LlmFlash.resetTierScores(e, g);
+        const p = prompt();
+        e.step(p.slice(0, 8), new Array(8).fill(0), []);
+        let last: Vec<f32> = [];
+        for (const i of range(0, 12)) { last = e.step([p[(8 + i) % p.length]], [0], [0])!; }
+        e.close();
+        expect(Memory.load(tiered.tierHost!).coming.length).toBe(0);
+        expect(e.flash.swaps > 0).toBe(true);
+        return last;
+    };
+    const r1 = runSeq();
+    const r2 = runSeq();
+    let ref = refModel.engine({ slots: 1, context: 128, rows: 32, drafts: 0, kv: "16", exact: true })!;
+    const p = prompt();
+    ref.step(p.slice(0, 8), new Array(8).fill(0), []);
+    let refLast: Vec<f32> = [];
+    for (const i of range(0, 12)) { refLast = ref.step([p[(8 + i) % p.length]], [0], [0])!; }
+    ref.close();
+    // Deterministic 1-way async promotion must produce bit-identical logits across repeated runs and match full-VRAM ref.
+    expect(relativeError(r1, r2)).toBe(0.0);
+    expect(relativeError(r1, refLast) < 5.0e-3).toBe(true);
+});
