@@ -232,6 +232,55 @@ static char *ahead_new(Stream *stream, size_t size) {
     }
     return ahead_resize(NULL, size, &stream->ahead_size);
 }
+typedef int32_t (*TcpCloseFn)(Vok_WorldServices *, Vok_TCP *, Vok_IOCallback, void *);
+typedef int32_t (*TcpIoFn)(Vok_WorldServices *, Vok_TCP *, Vok_Buffer *, uint64_t, uint64_t, Vok_IOCallback, void *, Vok_IOOp **);
+typedef int64_t (*TcpTryWriteFn)(Vok_WorldServices *, Vok_TCP *, const void *, uint64_t);
+typedef int32_t (*UdpCloseFn)(Vok_WorldServices *, Vok_UDP *, Vok_IOCallback, void *);
+typedef int32_t (*IoCancelFn)(Vok_IOOp *);
+typedef void (*StreamCloseFn)(Vok_Context *, Stream *);
+typedef void (*ReadyCloseFn)(Vok_Context *, Ready *);
+typedef void (*LeaveSetFn)(Stream *);
+typedef int32_t (*ChildKillFn)(Vok_ChildProcess *, int);
+typedef void (*ListeningFn)(int);
+typedef void (*BufferReleaseFn)(Vok_Buffer *);
+typedef int64_t (*AheadWaitFn)(int32_t *, Vok_Context *, Stream *);
+typedef void (*AheadConsumeFn)(Stream *, size_t);
+typedef int32_t (*AheadResumeFn)(Stream *);
+typedef void (*LimitedFn)(Vok_Context *, Stream *, struct Limit *);
+
+static _Atomic(TcpCloseFn) tcp_close_hook;
+static _Atomic(TcpIoFn) tcp_read_hook;
+static _Atomic(TcpIoFn) tcp_write_hook;
+static _Atomic(TcpTryWriteFn) tcp_try_write_hook;
+static _Atomic(UdpCloseFn) udp_close_hook;
+static _Atomic(IoCancelFn) io_cancel_hook;
+static _Atomic(StreamCloseFn) notice_close_hook;
+static _Atomic(ReadyCloseFn) ready_close_hook;
+static _Atomic(LeaveSetFn) leave_set_hook;
+static _Atomic(StreamCloseFn) child_close_hook;
+static _Atomic(ChildKillFn) child_kill_hook;
+static _Atomic(ListeningFn) listener_listening_hook;
+static _Atomic(BufferReleaseFn) buffer_release_hook;
+static _Atomic(AheadWaitFn) ahead_wait_hook;
+static _Atomic(AheadConsumeFn) ahead_consume_hook;
+static _Atomic(AheadResumeFn) ahead_resume_hook;
+static _Atomic(LimitedFn) limited_hook;
+
+static inline void register_tcp_ops(void) {
+    atomic_store_explicit(&tcp_close_hook, vok_services_tcp_close, memory_order_release);
+    atomic_store_explicit(&tcp_read_hook, vok_services_tcp_read, memory_order_release);
+    atomic_store_explicit(&tcp_write_hook, vok_services_tcp_write, memory_order_release);
+    atomic_store_explicit(&tcp_try_write_hook, vok_services_tcp_try_write, memory_order_release);
+}
+static inline void bind_tcp(Stream *stream, Vok_TCP *tcp) {
+    register_tcp_ops();
+    stream->tcp = tcp;
+}
+static inline void bind_udp(Stream *stream, Vok_UDP *udp) {
+    atomic_store_explicit(&udp_close_hook, vok_services_udp_close, memory_order_release);
+    stream->udp = udp;
+}
+
 static void closed_at_end(Vok_Context *context, Vok_TaskDefer *defer) { close_stream(context, (Stream *)defer); }
 static Stream *create(Vok_Context *context, int32_t *status, Kind kind) {
     Stream *stream = NULL;
@@ -251,9 +300,15 @@ static Stream *create(Vok_Context *context, int32_t *status, Kind kind) {
     uint32_t generation = stream->generation, index = stream->index;
     memset(stream, 0, sizeof(*stream));
     stream->generation = generation; stream->index = index; stream->kind = kind;
-    if (kind == LISTENER) vok_task_listening(1);
     /* Without a context (a connection a Ready set accepts) the set holds it. */
     stream->defer.run = closed_at_end; if (context) vok_task_defer(context, &stream->defer);
+    return stream;
+}
+static Stream *create_listener(Vok_Context *context, int32_t *status) {
+    Stream *stream = create(context, status, LISTENER);
+    if (!stream) return NULL;
+    atomic_store_explicit(&listener_listening_hook, vok_task_listening, memory_order_release);
+    vok_task_listening(1);
     return stream;
 }
 
@@ -302,6 +357,7 @@ static void expired(void *user, Vok_IOResult result);
 static void arm(Stream *stream, int64_t at) {
     int64_t delay = at - vok_clock_ms(); if (delay < 0) delay = 0;
     stream->due = at;
+    atomic_store_explicit(&io_cancel_hook, vok_io_cancel, memory_order_release);
     if (vok_services_timer(stream->timer_world, (uint64_t)delay, expired, stream, &stream->timer)) stream->timer = NULL;
 }
 static void expired(void *user, Vok_IOResult result) {
@@ -376,8 +432,10 @@ static int32_t await_stream(Vok_Context *context, Stream *stream, Wait *wait, Vo
     }
     int64_t deadline = deadline_of(stream);
     if (!deadline || wait->done || (stream->kind != TCP_STREAM && stream->kind != PIPE_STREAM && stream->kind != DATAGRAM)) return await(context, wait, operation);
+    LimitedFn lim = atomic_load_explicit(&limited_hook, memory_order_acquire);
+    if (!lim) return await(context, wait, operation);
     Limit limit = {NULL, operation, NULL, deadline, 0}; wait->limit = &limit;
-    limited(context, stream, &limit);
+    lim(context, stream, &limit);
     int32_t fault = await(context, wait, operation);
     unlimited(stream, &limit);
     if (limit.passed && wait->result.status == UV_ECANCELED) wait->result.status = UV_ETIMEDOUT;
@@ -388,10 +446,17 @@ static void close_tcp(Vok_Context *context, Stream *stream) {
     /* The socket leaves the stream before the wait: the close frees it, and a sibling task that runs before this one
      * resumes (the other half of a tunnel, writing) took the freed socket and the gateway crashed in try_write. */
     Vok_TCP *tcp = stream->tcp; Vok_UDP *udp = stream->udp; stream->tcp = NULL; stream->udp = NULL;
+    if (!tcp && !udp) return;
     Wait wait = {vok_task_current(context), 0, {0}};
-    if (tcp && !vok_services_tcp_close(context->world_services, tcp, finished, &wait)) while (!wait.done) vok_task_settle(context);
+    if (tcp) {
+        TcpCloseFn fn = atomic_load_explicit(&tcp_close_hook, memory_order_acquire);
+        if (fn && !fn(context->world_services, tcp, finished, &wait)) while (!wait.done) vok_task_settle(context);
+    }
     wait.done = 0;
-    if (udp && !vok_services_udp_close(context->world_services, udp, finished, &wait)) while (!wait.done) vok_task_settle(context);
+    if (udp) {
+        UdpCloseFn fn = atomic_load_explicit(&udp_close_hook, memory_order_acquire);
+        if (fn && !fn(context->world_services, udp, finished, &wait)) while (!wait.done) vok_task_settle(context);
+    }
 }
 static void ready_close(Vok_Context *context, Ready *ready);
 static void child_close(Vok_Context *context, Stream *stream);
@@ -412,18 +477,23 @@ static void close_stream(Vok_Context *context, Stream *stream) {
         stream->closer=NULL;
     }
     vok_task_undefer(&stream->defer);
-    if (stream->kind == READY && stream->group) { ready_close(context, stream->group); free(stream->group); stream->group = NULL; }
+    if (stream->kind == READY && stream->group) {
+        ReadyCloseFn fn = atomic_load_explicit(&ready_close_hook, memory_order_acquire);
+        if (fn) fn(context, stream->group);
+        free(stream->group); stream->group = NULL;
+    }
     /* The notice's callback points at this stream: take it back from the channel, or wait for the signal on its way. */
     if (stream->notice) {
-        if (vok_channel_unwatch(stream->channel, stream->notice)) vok_io_signal(stream->notice);
-        stream->closer = vok_task_current(context);
-        while (stream->notice) vok_task_settle(context);
-        stream->closer = NULL;
+        StreamCloseFn fn = atomic_load_explicit(&notice_close_hook, memory_order_acquire);
+        if (fn) fn(context, stream);
     }
-    leave_set(stream);
+    if (stream->set) {
+        LeaveSetFn fn = atomic_load_explicit(&leave_set_hook, memory_order_acquire);
+        if (fn) fn(stream);
+    }
     if (stream->kind == CHILD) {
-        child_close(context, stream);
-        if (stream->child && stream->child->cgroup) { vok_limits_remove(stream->child->cgroup); free(stream->child->cgroup); }
+        StreamCloseFn fn = atomic_load_explicit(&child_close_hook, memory_order_acquire);
+        if (fn) fn(context, stream);
         free(stream->child); stream->child = NULL;
     }
     /* The woken reader still runs its wait loop on this stream: free it only after the reader has left, or the slot
@@ -435,7 +505,9 @@ static void close_stream(Vok_Context *context, Stream *stream) {
     }
     /* The timer's callback points at this stream, which is reused after. */
     if (stream->timer) {
-        stream->closer = vok_task_current(context); vok_io_cancel(stream->timer);
+        stream->closer = vok_task_current(context);
+        IoCancelFn fn = atomic_load_explicit(&io_cancel_hook, memory_order_acquire);
+        if (fn) fn(stream->timer);
         while (stream->timer) vok_task_settle(context);
         stream->closer = NULL;
     }
@@ -452,11 +524,18 @@ static void close_stream(Vok_Context *context, Stream *stream) {
     if (stream->layer) stream->layer->release(stream->layer_state);
     stream->layer = NULL; stream->layer_state = NULL;
     free(stream->scratch); stream->scratch = NULL; stream->scratch_size = 0;
-    vok_buffer_release(stream->inbox); stream->inbox = NULL;
+    if (stream->inbox) {
+        BufferReleaseFn fn = atomic_load_explicit(&buffer_release_hook, memory_order_acquire);
+        if (fn) fn(stream->inbox);
+        stream->inbox = NULL;
+    }
     ahead_free(stream->ahead); stream->ahead = NULL; stream->ahead_size = 0;
     spare_drop(stream);
     free(stream->temporary_path);stream->temporary_path=NULL;
-    if (stream->kind == LISTENER) vok_task_listening(-1);
+    if (stream->kind == LISTENER) {
+        ListeningFn fn = atomic_load_explicit(&listener_listening_hook, memory_order_acquire);
+        if (fn) fn(-1);
+    }
     if (stream->kind == SYSTEM && handle_of(stream) == ambient_root) { ambient_root = 0; ambient_world = NULL; }
     stream->kind = FREE; stream->generation++; stream->resource = 0;
     stream->next_free = free_streams; free_streams = stream;
@@ -899,6 +978,7 @@ int64_t vok_system_import_descriptor(int32_t *status,Vok_Context *context,int64_
     if(kind==HANDLE_PIPE||(mode&polled)){
         if(!descriptor_allows((int)fd,access))return UV_EACCES;
         Stream *stream=create(context,status,PIPE_STREAM);if(!stream)return 0;
+        register_tcp_ops();
         int error=vok_services_standard(context->world_services,(int)fd,&stream->tcp);
         if(error){close_stream(context,stream);return error;}
         stream->access=access;
@@ -920,6 +1000,7 @@ int64_t vok_system_duplicate(int32_t *status,Vok_Context *context,int64_t handle
         if((source->access&mode)!=mode)return UV_EACCES;
         int fd=-1;int error=vok_services_unix_descriptor(context->world_services,source->tcp,&fd);if(error)return error;
         Stream *stream=create(context,status,PIPE_STREAM);if(!stream)return 0;
+        register_tcp_ops();
         error=vok_services_standard(context->world_services,fd,&stream->tcp);
         if(error){close_stream(context,stream);return error;}
         stream->access=mode;return handle_of(stream);
@@ -993,6 +1074,7 @@ int64_t vok_system_timeout(int32_t *status, Vok_Context *context, int64_t handle
     Stream *stream = find(status, handle, 1u << TCP_STREAM | 1u << PIPE_STREAM | 1u << DATAGRAM);
     if (!stream) return 0;
     if (milliseconds < 0) return VOK_IO_ARGUMENT;
+    if (milliseconds > 0) atomic_store_explicit(&limited_hook, limited, memory_order_release);
     stream->timeout = milliseconds; return 0;
 }
 int64_t vok_system_seek(int32_t *status, Vok_Context *context, int64_t handle, int64_t offset) {
@@ -1096,12 +1178,17 @@ static int32_t ahead_resume(Stream *stream) {
     if (error) stream->ended = error == UV_EOF ? 1 : error;
     return error;
 }
+static int64_t ahead_wait(int32_t *status, Vok_Context *context, Stream *stream);
+static void ahead_consume(Stream *stream, size_t count);
 static int32_t ahead_on(Stream *stream, Vok_WorldServices *world) {
     if (stream->reading_ahead) return 0;
     if (stream->kind != TCP_STREAM || !stream->tcp) return UV_EINVAL;
     stream->world = world;
     int32_t error = vok_services_tcp_stream(stream->world, stream->tcp, ahead_give, ahead_take, stream);
     if (error && error != UV_EOF) return error;
+    atomic_store_explicit(&ahead_wait_hook, ahead_wait, memory_order_release);
+    atomic_store_explicit(&ahead_consume_hook, ahead_consume, memory_order_release);
+    atomic_store_explicit(&ahead_resume_hook, ahead_resume, memory_order_release);
     stream->reading_ahead = 1;
     stream->ahead_paused = 0;
     if (error == UV_EOF) stream->ended = 1;
@@ -1149,6 +1236,7 @@ static void read_end(Stream *stream, const void *frame) { if (stream->reading ==
 static Vok_Buffer *inbox_for(Stream *stream, uint64_t size) {
     if (!stream->inbox || vok_buffer_size(stream->inbox) < size || !vok_buffer_data(stream->inbox)) {
         vok_buffer_release(stream->inbox);
+        atomic_store_explicit(&buffer_release_hook, vok_buffer_release, memory_order_release);
         stream->inbox = vok_buffer_create(size < 16384 ? 16384 : size);
     }
     return stream->inbox;
@@ -1163,7 +1251,10 @@ static int64_t receive_inbox(int32_t *status, Vok_Context *context, Stream *stre
     if (stream->kind == FILE_STREAM && !vok_services_fs_read_now(context->world_services, stream->resource, buffer, 0, size, stream->offset, &now)) error = 0, wait.done = 1, wait.result.transferred = now;
     else {
         if (stream->kind == FILE_STREAM) error = vok_services_fs_read(context->world_services, stream->resource, buffer, 0, size, stream->offset, finished, &wait, &operation);
-        else error = vok_services_tcp_read(context->world_services, stream->tcp, buffer, 0, size, finished, &wait, &operation);
+        else {
+            TcpIoFn read_fn = atomic_load_explicit(&tcp_read_hook, memory_order_acquire);
+            error = read_fn ? read_fn(context->world_services, stream->tcp, buffer, 0, size, finished, &wait, &operation) : UV_EBADF;
+        }
         if (error == UV_EOF) error = 0, wait.done = 1, wait.result.transferred = 0;
         else if (!error) {
             if (stream->kind != FILE_STREAM && !wait.done) { stream->read_op = operation; wait.stream = stream; }
@@ -1182,9 +1273,11 @@ static int64_t receive_inbox(int32_t *status, Vok_Context *context, Stream *stre
  * count, 0 at the end, or a negative code. */
 static int64_t receive(int32_t *status, Vok_Context *context, Stream *stream, void *into, uint64_t size) {
     if (stream->reading_ahead) {
-        int64_t count = ahead_wait(status, context, stream);
+        AheadWaitFn wait_fn = atomic_load_explicit(&ahead_wait_hook, memory_order_acquire);
+        AheadConsumeFn consume_fn = atomic_load_explicit(&ahead_consume_hook, memory_order_acquire);
+        int64_t count = wait_fn ? wait_fn(status, context, stream) : UV_EBADF;
         if (count > (int64_t)size) count = (int64_t)size;
-        if (count > 0) { memcpy(into, stream->ahead + stream->ahead_start, (size_t)count); ahead_consume(stream, (size_t)count); }
+        if (count > 0) { memcpy(into, stream->ahead + stream->ahead_start, (size_t)count); if (consume_fn) consume_fn(stream, (size_t)count); }
         return count;
     }
     int64_t count = receive_inbox(status, context, stream, size);
@@ -1203,7 +1296,10 @@ void vok_system_read(int32_t *status, Vok_Context *context, int64_t handle, int6
     int64_t count;
     if (!read_begin(stream, &count)) return;
     if (!stream->layer && stream->reading_ahead) {
-        count = ahead_wait(status, context, stream);
+        AheadWaitFn wait_fn = atomic_load_explicit(&ahead_wait_hook, memory_order_acquire);
+        AheadConsumeFn consume_fn = atomic_load_explicit(&ahead_consume_hook, memory_order_acquire);
+        AheadResumeFn resume_fn = atomic_load_explicit(&ahead_resume_hook, memory_order_acquire);
+        count = wait_fn ? wait_fn(status, context, stream) : UV_EBADF;
         if (count > limit) count = limit;
         if (!*status && count > 0) {
             /* All the bytes ahead, at the front of a buffer not much larger or holding 64 KiB or more: the program takes
@@ -1219,13 +1315,13 @@ void vok_system_read(int32_t *status, Vok_Context *context, int64_t handle, int6
                 spare_drop(stream);
                 if (count >= AHEAD_HAND) { bytes_hold(out->address); stream->spare = stream->ahead; }
                 stream->ahead = NULL; stream->ahead_size = stream->ahead_end = 0; stream->given_back = 0;
-                if (stream->ahead_paused) ahead_resume(stream);
+                if (stream->ahead_paused && resume_fn) resume_fn(stream);
             } else {
                 stream->ahead_hint /= 2;
                 if (stream->ahead_hint < AHEAD_HAND) spare_drop(stream);
                 if (count > (int64_t)size) count = (int64_t)size;
                 owned(context, status, stream->ahead + stream->ahead_start, count, out);
-                if (!*status) ahead_consume(stream, (size_t)count);
+                if (!*status && consume_fn) consume_fn(stream, (size_t)count);
             }
         }
     } else if (!stream->layer) {
@@ -1365,7 +1461,8 @@ static int64_t transmit(int32_t *status, Vok_Context *context, Stream *stream, c
     if (stream->kind == TCP_STREAM) {
         /* Most writes fit the socket buffer: written at once, without a copy,
          * an operation or suspending the task. The rest goes the queued way. */
-        int64_t sent = vok_services_tcp_try_write(context->world_services, stream->tcp, data, (uint64_t)length);
+        TcpTryWriteFn try_fn = atomic_load_explicit(&tcp_try_write_hook, memory_order_acquire);
+        int64_t sent = try_fn ? try_fn(context->world_services, stream->tcp, data, (uint64_t)length) : UV_ENOSYS;
         if (sent == length) return length;
         if (sent > 0) { data = (const char *)data + sent; length -= sent; int64_t rest = transmit(status, context, stream, data, length); return rest < 0 ? rest : sent + rest; }
         if (sent != UV_EAGAIN && sent != UV_ENOSYS) return sent;
@@ -1384,7 +1481,10 @@ static int64_t transmit(int32_t *status, Vok_Context *context, Stream *stream, c
         Wait wait = {vok_task_current(context), 0, {0}}; Vok_IOOp *operation = NULL;
         uint64_t at = (uint64_t)(written - copied), size = (uint64_t)(copied + held - written);
         if (stream->kind == FILE_STREAM) error = vok_services_fs_write(context->world_services, stream->resource, buffer, at, size, stream->offset, finished, &wait, &operation);
-        else error = vok_services_tcp_write(context->world_services, stream->tcp, buffer, at, size, finished, &wait, &operation);
+        else {
+            TcpIoFn write_fn = atomic_load_explicit(&tcp_write_hook, memory_order_acquire);
+            error = write_fn ? write_fn(context->world_services, stream->tcp, buffer, at, size, finished, &wait, &operation) : UV_EBADF;
+        }
         if (!error) *status = await_stream(context, stream, &wait, operation);
         if (!error && !*status) error = wait.result.status;
         if (!*status && wait.result.transferred > 0) {
@@ -1715,14 +1815,22 @@ static void channel_noticed(void *user, Vok_IOResult result) {
     if (stream->closer) { vok_task_wake(stream->closer); return; }
     ready_push(stream);
 }
+static void notice_close(Vok_Context *context, Stream *stream) {
+    if (vok_channel_unwatch(stream->channel, stream->notice)) vok_io_signal(stream->notice);
+    stream->closer = vok_task_current(context);
+    while (stream->notice) vok_task_settle(context);
+    stream->closer = NULL;
+}
 static int32_t channel_arm(Stream *stream) {
     if (stream->notice) return 0;
+    atomic_store_explicit(&notice_close_hook, notice_close, memory_order_release);
     if (vok_services_signal_open(stream->set->world, 0, channel_noticed, stream, &stream->notice)) { stream->notice = NULL; return UV_ENOMEM; }
     int64_t now = 0; vok_channel_watch(stream->channel, stream->notice, &now);
     if (now) vok_io_signal(stream->notice);
     return 0;
 }
 static void join_set(Ready *ready, Stream *stream) {
+    atomic_store_explicit(&leave_set_hook, leave_set, memory_order_release);
     stream->set = ready;
     stream->member_prev = NULL;
     stream->member_next = ready->member_head;
@@ -1757,7 +1865,7 @@ static void ready_accepted(void *user, Vok_IOResult result) {
     int32_t status = 0; Stream *stream = create(NULL, &status, TCP_STREAM);
     if (!stream) vok_services_tcp_close(ready->world, tcp, dropped, NULL);
     else {
-        stream->tcp = tcp; join_set(ready, stream); stream->armed = 1; stream->active = vok_clock_ms();
+        bind_tcp(stream, tcp); join_set(ready, stream); stream->armed = 1; stream->active = vok_clock_ms();
         if (ahead_on(stream, ready->world)) stream->ended = UV_EIO;
         ready_push(stream);
     }
@@ -1799,6 +1907,7 @@ int64_t vok_system_ready(int32_t *status, Vok_Context *context, int64_t idle) {
     if (!ready) { *status = VOK_FAULT_MEMORY; return 0; }
     Stream *stream = create(context, status, READY);
     if (!stream) { free(ready); return 0; }
+    atomic_store_explicit(&ready_close_hook, ready_close, memory_order_release);
     stream->group = ready; ready->self = stream; ready->world = context->world_services; ready->idle = idle;
     if (idle > 0 && vok_services_timer(ready->world, 1000, ready_tick, ready, &ready->timer)) ready->timer = NULL;
     return handle_of(stream);
@@ -1933,7 +2042,10 @@ int64_t vok_stream_receive(int32_t *status, Vok_Context *context, int64_t handle
 }
 void vok_stream_until(int32_t *status, int64_t handle, int64_t until) {
     Stream *stream = find(status, handle, 1u << TCP_STREAM);
-    if (stream) stream->until = until;
+    if (stream) {
+        if (until > 0) atomic_store_explicit(&limited_hook, limited, memory_order_release);
+        stream->until = until;
+    }
 }
 int64_t vok_stream_transmit(int32_t *status, Vok_Context *context, int64_t handle, const void *data, int64_t length) {
     Stream *stream = find(status, handle, 1u << TCP_STREAM);
@@ -1968,7 +2080,8 @@ static int32_t resolve(Vok_Context *context, int32_t *status, int64_t address, i
 }
 /* One connection attempt; 0 or a negative code, or a fault in *status. */
 static int32_t attempt(Vok_Context *context, int32_t *status, Stream *stream, const char *numeric, int64_t port) {
-    Vok_TCP *tcp = stream->tcp = vok_services_tcp_create(context->world_services);
+    Vok_TCP *tcp = vok_services_tcp_create(context->world_services);
+    bind_tcp(stream, tcp);
     if (!tcp) { *status = VOK_FAULT_MEMORY; return 0; }
     Wait wait = {vok_task_current(context), 0, {0}}; Vok_IOOp *operation = NULL;
     int32_t error = vok_services_tcp_connect(context->world_services, tcp, numeric, (uint16_t)port, finished, &wait, &operation);
@@ -2031,7 +2144,7 @@ static int64_t race(Vok_Context *context, int32_t *status, Stream *stream, const
     if (winner >= 0 && !still(stream, generation)) { drop_attempt(context, tcp[winner], &waits[winner]); return fault ? (*status = fault, 0) : UV_ECANCELED; }
     if (fault) { *status = fault; return 0; }
     if (winner < 0) return error;
-    stream->tcp = tcp[winner];
+    bind_tcp(stream, tcp[winner]);
     return 0;
 }
 static int64_t connect_address(int32_t *status, Vok_Context *context, Stream *stream, int64_t address, int64_t length, int64_t port) {
@@ -2084,9 +2197,9 @@ int64_t vok_system_listen(int32_t *status, Vok_Context *context, int64_t system,
     char numeric[VOK_RESOLVE_MAX * 64]; int64_t count = 0;
     int32_t error = resolve(context, status, address, length, numeric, &count);
     if (error || *status) return error;
-    Stream *stream = create(context, status, LISTENER);
+    Stream *stream = create_listener(context, status);
     if (!stream) return 0;
-    stream->tcp = vok_services_tcp_create(context->world_services);
+    bind_tcp(stream, vok_services_tcp_create(context->world_services));
     if (!stream->tcp) { close_stream(context, stream); *status = VOK_FAULT_MEMORY; return 0; }
     error = vok_services_tcp_listen(context->world_services, stream->tcp, numeric, (uint16_t)port, shared, &stream->port);
     if (error) { close_stream(context, stream); return error; }
@@ -2098,9 +2211,9 @@ int64_t vok_system_listen_unix(int32_t *status, Vok_Context *context, int64_t sy
     if (!find(status, system, 1u << SYSTEM)) return 0;
     char path[108];
     if (length < 1 || !vok_cstring(path, sizeof(path), address, length)) return UV_ENAMETOOLONG;
-    Stream *stream = create(context, status, LISTENER);
+    Stream *stream = create_listener(context, status);
     if (!stream) return 0;
-    stream->tcp = vok_services_unix_create(context->world_services);
+    bind_tcp(stream, vok_services_unix_create(context->world_services));
     if (!stream->tcp) { close_stream(context, stream); *status = VOK_FAULT_MEMORY; return 0; }
     int32_t error = vok_services_unix_listen(context->world_services, stream->tcp, path);
     if (error) { close_stream(context, stream); return error; }
@@ -2112,7 +2225,7 @@ int64_t vok_system_connect_unix(int32_t *status, Vok_Context *context, int64_t s
     if (length < 1 || !vok_cstring(path, sizeof(path), address, length)) return UV_ENAMETOOLONG;
     Stream *stream = create(context, status, TCP_STREAM);
     if (!stream) return 0;
-    stream->tcp = vok_services_unix_create(context->world_services);
+    bind_tcp(stream, vok_services_unix_create(context->world_services));
     if (!stream->tcp) { close_stream(context, stream); *status = VOK_FAULT_MEMORY; return 0; }
     Wait wait = {vok_task_current(context), 0, {0}}; Vok_IOOp *operation = NULL;
     int32_t error = vok_services_unix_connect(context->world_services, stream->tcp, path, finished, &wait, &operation);
@@ -2166,7 +2279,7 @@ void vok_system_stream_pair(int32_t *status, Vok_Context *context, int64_t syste
     Stream *made[2] = {NULL, NULL};
     for (int i = 0; i < 2; i++) {
         Stream *stream = create(context, status, TCP_STREAM);
-        if (stream) stream->tcp = vok_services_unix_create(context->world_services);
+        if (stream) bind_tcp(stream, vok_services_unix_create(context->world_services));
         int32_t error = !stream ? 0 : !stream->tcp ? UV_ENOMEM : vok_services_unix_open(context->world_services, stream->tcp, fds[i]);
         if (!stream || error) {
             if (stream) close_stream(context, stream);
@@ -2206,7 +2319,7 @@ int64_t vok_system_adopt(int32_t *status, Vok_Context *context, int64_t system, 
     if (fd < 0 || fd > INT32_MAX) return UV_EINVAL;
     Stream *stream = create(context, status, TCP_STREAM);
     if (!stream) return 0;
-    stream->tcp = vok_services_tcp_create(context->world_services);
+    bind_tcp(stream, vok_services_tcp_create(context->world_services));
     int32_t error = !stream->tcp ? UV_ENOMEM : vok_services_tcp_open(context->world_services, stream->tcp, (int)fd);
     if (error) { close_stream(context, stream); close((int)fd); return error; }
     return handle_of(stream);
@@ -2230,9 +2343,9 @@ int64_t vok_system_handed(int32_t *status, Vok_Context *context, int64_t system,
     if (index < 0 || index >= handed || index >= VOK_HANDED_MAX) return UV_EBADF;
     uint32_t bit = 1u << index;
     if (atomic_fetch_or(&taken, bit) & bit) return UV_EBUSY;
-    Stream *stream = create(context, status, LISTENER);
+    Stream *stream = create_listener(context, status);
     if (!stream) return 0;
-    stream->tcp = vok_services_tcp_create(context->world_services);
+    bind_tcp(stream, vok_services_tcp_create(context->world_services));
     if (!stream->tcp) { close_stream(context, stream); *status = VOK_FAULT_MEMORY; return 0; }
     int32_t error = vok_services_tcp_adopt(context->world_services, stream->tcp, 3 + (int)index, &stream->port);
     if (error) { close_stream(context, stream); return error; }
@@ -2261,7 +2374,7 @@ int64_t vok_system_accept(int32_t *status, Vok_Context *context, int64_t listene
     }
     Stream *stream = create(context, status, TCP_STREAM);
     if (!stream) { Wait closing = {vok_task_current(context), 0, {0}}; if (!vok_services_tcp_close(context->world_services, client, finished, &closing)) while (!closing.done) vok_task_settle(context); return 0; }
-    stream->tcp = client; return handle_of(stream);
+    bind_tcp(stream, client); return handle_of(stream);
 }
 /* A UDP socket bound to the first address `host` resolves to. */
 int64_t vok_system_bind(int32_t *status, Vok_Context *context, int64_t system, int64_t address, int64_t length, int64_t port) {
@@ -2272,7 +2385,7 @@ int64_t vok_system_bind(int32_t *status, Vok_Context *context, int64_t system, i
     if (error || *status) return error;
     Stream *stream = create(context, status, DATAGRAM);
     if (!stream) return 0;
-    stream->udp = vok_services_udp_create(context->world_services);
+    bind_udp(stream, vok_services_udp_create(context->world_services));
     if (!stream->udp) { close_stream(context, stream); *status = VOK_FAULT_MEMORY; return 0; }
     error = vok_services_udp_bind(context->world_services, stream->udp, numeric, (uint16_t)port, &stream->port);
     if (error) { close_stream(context, stream); return error; }
@@ -2322,7 +2435,9 @@ void vok_system_receive(int32_t *status, Vok_Context *context, int64_t handle, i
     /* One buffer per socket, as a stream's inbox: a fresh 64 KiB block per datagram was an mmap and a munmap each, and
      * their TLB shootdowns took most of a receiver's time. A cancelled wait may still hold it, so it is dropped then. */
     if (!stream->inbox || vok_buffer_size(stream->inbox) < size) {
-        vok_buffer_release(stream->inbox); stream->inbox = vok_buffer_create(65536);
+        vok_buffer_release(stream->inbox);
+        atomic_store_explicit(&buffer_release_hook, vok_buffer_release, memory_order_release);
+        stream->inbox = vok_buffer_create(65536);
         if (!stream->inbox) { *status = VOK_FAULT_MEMORY; return; }
     }
     Vok_Buffer *buffer = stream->inbox; vok_buffer_retain(buffer);
@@ -2465,7 +2580,10 @@ int64_t vok_system_standard(int32_t *status,Vok_Context *context,int64_t system,
     if(file){
         error=vok_services_file_grant(context->world_services,(int)fd,fd==0?VOK_FS_READ:VOK_FS_WRITE,&stream->resource);
         stream->offset=-1; /* Standard files share the descriptor cursor. */
-    }else error=vok_services_standard(context->world_services,(int)fd,&stream->tcp);
+    }else{
+        register_tcp_ops();
+        error=vok_services_standard(context->world_services,(int)fd,&stream->tcp);
+    }
     if(error){close_stream(context,stream);return error;}
     if(fd==1)stream->is_stdout=1;
     return handle_of(stream);
@@ -2484,6 +2602,7 @@ static void child_close(Vok_Context *context,Stream *stream) {
         while(!child->exited)vok_task_settle(context);
         ChildWait **at=&child->child_waiters;while(*at&&*at!=&wait)at=&(*at)->next;if(*at)*at=wait.next;
     }
+    if(child->cgroup){vok_limits_remove(child->cgroup);free(child->cgroup);child->cgroup=NULL;}
 }
 /* Vok packs each argument/environment entry with a trailing NUL after
  * rejecting embedded NULs. This avoids a native Vec layout dependency. */
@@ -2653,6 +2772,8 @@ int64_t vok_system_spawn(int32_t *status,Vok_Context *context,int64_t system,
     /* Runtime process grants above remain ordinary explicit additions. */
     env=environment_with(adds,inherit_environment,1,&env_block,&result);if(!env)goto done;
     Stream *handle=create(context,status,CHILD);if(!handle){result=0;goto done;}
+    atomic_store_explicit(&child_close_hook,child_close,memory_order_release);
+    atomic_store_explicit(&child_kill_hook,vok_io_process_kill,memory_order_release);
     Child *child=calloc(1,sizeof(*child));
     if(!child){close_stream(context,handle);goto done;}
     child->detached=detached;
@@ -2663,7 +2784,7 @@ int64_t vok_system_spawn(int32_t *status,Vok_Context *context,int64_t system,
     for(int i=0;i<3;i++)if(modes[i]==1){handles[i]=create(context,status,PIPE_STREAM);if(!handles[i])failed=1;}
     if(*status){failed=2;}
     int error=failed?UV_ENOMEM:vok_services_spawn(context->world_services,program,args,has_cwd?cwd:NULL,env,modes,pipes,handed,handed_count,detached,child_exited,child,&child->process,&child->pid);
-    for(int i=0;i<3;i++)if(handles[i]){handles[i]->tcp=pipes[i];child->child_pipes[i]=handle_of(handles[i]);}
+    for(int i=0;i<3;i++)if(handles[i]){bind_tcp(handles[i],pipes[i]);child->child_pipes[i]=handle_of(handles[i]);}
     if(error){
         for(int i=0;i<3;i++)if(handles[i])close_stream(context,handles[i]);
         close_stream(context,handle);result=error;
@@ -2896,6 +3017,7 @@ int64_t vok_system_watch(int32_t *status,Vok_Context *context,int64_t handle,int
     if(error)return error;
     /* The descriptor is read when epoll says it is ready, as a POLLED import is. */
     Stream *stream=create(context,status,PIPE_STREAM);if(!stream){close(fd);return 0;}
+    register_tcp_ops();
     error=vok_services_standard(context->world_services,fd,&stream->tcp);close(fd);
     if(error){close_stream(context,stream);return error;}
     stream->access=1;return handle_of(stream);
@@ -3089,7 +3211,10 @@ int64_t vok_system_exit(int32_t *status,Vok_Context *context,int64_t system,int6
      * exit skips those ends, and a failing suite's servers outlived it. */
     for(uint32_t i=0;i<stream_count;i++){
         Child *child=streams[i]->kind==CHILD?streams[i]->child:NULL;
-        if(child&&!child->detached&&!child->exited&&child->process&&child->pid>0)vok_io_process_kill(child->process,SIGKILL);
+        if(child&&!child->detached&&!child->exited&&child->process&&child->pid>0){
+            ChildKillFn fn=atomic_load_explicit(&child_kill_hook,memory_order_acquire);
+            if(fn)fn(child->process,SIGKILL);
+        }
     }
     exit((int)code);
 }

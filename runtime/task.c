@@ -553,7 +553,16 @@ static _Atomic int64_t deadlines_active;
 static pthread_mutex_t watch_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t watch_cond = PTHREAD_COND_INITIALIZER;
 static int watch_started;
+typedef int32_t (*BlockingWorkFn)(Vok_WorldServices *, Vok_NativeWork, void *, Vok_IOCallback, void *, Vok_IOOp **);
+typedef int32_t (*ParallelSignalOpenFn)(Vok_WorldServices *, int, Vok_IOCallback, void *, Vok_IOOp **);
+static _Atomic(BlockingWorkFn) blocking_work_hook;
+static _Atomic(ParallelSignalOpenFn) parallel_signal_open_hook;
+
 void vok_task_listening(int delta) {
+    if (delta > 0) {
+        atomic_store_explicit(&blocking_work_hook, vok_services_work, memory_order_release);
+        atomic_store_explicit(&parallel_signal_open_hook, vok_services_signal_open, memory_order_release);
+    }
     int64_t before = atomic_fetch_add_explicit(&listening, delta, memory_order_acq_rel);
     if (delta > 0 && before == 0) {
         pthread_mutex_lock(&watch_lock);
@@ -949,9 +958,11 @@ static void unblocked(void *user, Vok_IOResult result) {
  * since WORK reads the caller's frame. Elsewhere the call runs here: a tool's task pays no thread hop. */
 int32_t vok_task_blocking(Vok_NativeWork work, void *state) {
     Vok_Scheduler *scheduler = here;
-    if (!scheduler || atomic_load_explicit(&listening, memory_order_relaxed) <= 0 || delayed(scheduler, 1) <= 0) return work(state);
+    if (!scheduler || atomic_load_explicit(&listening, memory_order_acquire) <= 0 || delayed(scheduler, 1) <= 0) return work(state);
+    BlockingWorkFn submit = atomic_load_explicit(&blocking_work_hook, memory_order_acquire);
+    if (!submit) return work(state);
     Blocked blocked = {scheduler->current, 0, 0}; Vok_IOOp *operation = NULL;
-    if (vok_services_work(scheduler->world, work, state, unblocked, &blocked, &operation)) return work(state);
+    if (submit(scheduler->world, work, state, unblocked, &blocked, &operation)) return work(state);
     blocked.task->waits = "parked in a call that names a path";
     while (!blocked.done) park_task(scheduler, 0);
     blocked.task->waits = NULL;
@@ -965,11 +976,13 @@ static void parallel_woke(void *user, Vok_IOResult result) {
 Vok_IOOp *vok_task_parallel_open(Vok_ParallelWait *wait) {
     Vok_Scheduler *scheduler = here;
     if (!scheduler || vok_replay_mode == VOK_REPLAY_REPLAY
-        || atomic_load_explicit(&listening, memory_order_relaxed) <= 0
+        || atomic_load_explicit(&listening, memory_order_acquire) <= 0
         || delayed(scheduler, 1) <= 0) return NULL;
+    ParallelSignalOpenFn open_sig = atomic_load_explicit(&parallel_signal_open_hook, memory_order_acquire);
+    if (!open_sig) return NULL;
     wait->task = scheduler->current; wait->done = 0;
     Vok_IOOp *signal = NULL;
-    if (vok_services_signal_open(scheduler->world, 0, parallel_woke, wait, &signal)) return NULL;
+    if (open_sig(scheduler->world, 0, parallel_woke, wait, &signal)) return NULL;
     return signal;
 }
 void vok_task_parallel_park(Vok_ParallelWait *wait) {
@@ -2267,15 +2280,19 @@ int64_t vok_cell_wait(int32_t *status, Vok_Context *context, int64_t id, int64_t
 /* A live host's revision (runtime/live.vok): one more for each publication and each rejected build. Tasks that wait for
  * it (sdk/core/live.vok changed: a development page's channel) park on a loop signal each, as a crossing channel's
  * waiters do, so a publication wakes them at once and an idle page takes no CPU. */
+typedef void (*LiveSignalFn)(Vok_IOOp *);
 static pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t live_revision;
 static Waiter *live_waiters;
+static _Atomic(LiveSignalFn) live_signal_hook;
 void vok_live_notify(void) {
     pthread_mutex_lock(&live_lock);
     live_revision++;
+    LiveSignalFn signal_fn = atomic_load_explicit(&live_signal_hook, memory_order_acquire);
     while (live_waiters) {
         Waiter *waiter = live_waiters; live_waiters = waiter->next;
-        waiter->next = NULL; waiter->listed = 0; vok_io_signal(waiter->signal);
+        waiter->next = NULL; waiter->listed = 0;
+        if (signal_fn) signal_fn(waiter->signal);
     }
     pthread_mutex_unlock(&live_lock);
 }
@@ -2296,6 +2313,7 @@ int64_t vok_live_wait(int32_t *status, Vok_Context *context, int64_t seen, int64
         if (timer) { vok_io_cancel(timer); while (!sleep.fired) park_task(scheduler, 0); }
         *status = VOK_FAULT_MEMORY; return 0;
     }
+    atomic_store_explicit(&live_signal_hook, vok_io_signal, memory_order_release);
     live_waiters = &self;
     pthread_mutex_unlock(&live_lock);
     int32_t fault = 0;

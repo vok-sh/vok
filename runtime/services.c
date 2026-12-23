@@ -10,10 +10,18 @@
 #include <string.h>
 #include <limits.h>
 
+typedef struct {
+    int32_t (*can_destroy)(Vok_IO *);
+    int32_t (*destroy)(Vok_IO *);
+    int32_t (*run)(Vok_IO *, int32_t wait);
+    uint64_t (*pending)(const Vok_IO *, int standing);
+} Vok_IOOps;
+
 struct Vok_Services {
     const void *owner;
     Vok_Resources *resources;
     Vok_IO *io;
+    const Vok_IOOps *io_ops;
     Vok_WorldServices *worlds;
     Vok_ServiceCall *calls;
     Vok_ServiceLimits limits;
@@ -37,13 +45,23 @@ static int32_t owner(Vok_Services *services){
 static int32_t world_owner(Vok_WorldServices *world){
     return world?owner(world->services):VOK_SERVICES_ARGUMENT;
 }
+static Vok_IO *ensure_io(Vok_Services *services){
+    if(services->io)return services->io;
+    static const Vok_IOOps ops={
+        vok_io_can_destroy,
+        vok_io_destroy,
+        vok_io_run,
+        vok_io_pending,
+    };
+    Vok_IO *io=vok_io_create(services->limits.pending);
+    if(!io)return NULL;
+    services->io=io;services->io_ops=&ops;return io;
+}
 Vok_Services *vok_services_create(Vok_ServiceLimits limits){
     if(!limits.worlds||limits.worlds>1000000||!limits.pending)return NULL;
     Vok_Services *services=calloc(1,sizeof(*services));if(!services)return NULL;
     services->resources=vok_resources_create(limits.resources,limits.borrows);
     if(!services->resources){free(services);return NULL;}
-    services->io=vok_io_create(limits.pending);
-    if(!services->io){vok_resources_destroy(services->resources);free(services);return NULL;}
     services->owner=vok_thread();services->limits=limits;return services;
 }
 Vok_Services *vok_services_create_with_limits(const Vok_ServiceLimits *limits){
@@ -60,19 +78,21 @@ int32_t vok_services_destroy(Vok_Services **pointer){
     /* Check both owners before mutating either. No callback can interleave on
      * this thread; ordinary destructors run only after IO has been destroyed. */
     error=vok_resources_can_destroy(services->resources);if(error)return error;
-    error=vok_io_can_destroy(services->io);if(error)return error;
+    if(services->io){error=services->io_ops->can_destroy(services->io);if(error)return error;}
     services->closing=1;
     void (*hook)(void)=__atomic_load_n(&vok_services_destroy_hook,__ATOMIC_ACQUIRE);
     if(hook)hook();
-    error=vok_io_destroy(services->io);if(error){services->closing=0;return error;}
+    if(services->io){error=services->io_ops->destroy(services->io);if(error){services->closing=0;return error;}}
     error=vok_resources_destroy(services->resources);free(services);*pointer=NULL;return error;
 }
 int32_t vok_services_run(Vok_Services *services,int32_t wait){
     int32_t error=owner(services);if(error)return error;
-    return vok_io_run(services->io,wait);
+    if(!services->io)return 0;
+    return services->io_ops->run(services->io,wait);
 }
 uint64_t vok_services_io_pending(Vok_Services *services,int standing){
-    return owner(services)?0:vok_io_pending(services->io,standing);
+    if(owner(services)||!services->io)return 0;
+    return services->io_ops->pending(services->io,standing);
 }
 int32_t vok_world_services_create(Vok_Services *services,uint64_t epoch,Vok_WorldServices **output){
     if(output)*output=NULL;int32_t error=owner(services);if(error)return error;
@@ -172,17 +192,19 @@ static void completed(void *user,Vok_IOResult result){
 int32_t vok_services_signal_open(Vok_WorldServices *world,int standing,Vok_IOCallback callback,void *user,Vok_IOOp **output){
     if(output)*output=NULL;int32_t error=world_owner(world);if(error)return error;
     if(!callback||!output)return VOK_SERVICES_ARGUMENT;
+    Vok_IO *io=ensure_io(world->services);if(!io)return VOK_SERVICES_MEMORY;
     Completion *state=completion(world,callback,user);if(!state)return VOK_SERVICES_MEMORY;
     world->pending++;
-    error=vok_io_signal_open(world->services->io,world->epoch,standing,completed,state,output);
+    error=vok_io_signal_open(io,world->epoch,standing,completed,state,output);
     if(error){world->pending--;vok_block_free(state,sizeof(*state));}return error;
 }
 int32_t vok_services_timer(Vok_WorldServices *world,uint64_t delay,Vok_IOCallback callback,void *user,Vok_IOOp **output){
     if(output)*output=NULL;int32_t error=world_owner(world);if(error)return error;
     if(!callback||!output)return VOK_SERVICES_ARGUMENT;
+    Vok_IO *io=ensure_io(world->services);if(!io)return VOK_SERVICES_MEMORY;
     Completion *state=completion(world,callback,user);if(!state)return VOK_SERVICES_MEMORY;
     world->pending++;
-    error=vok_io_timer(world->services->io,delay,world->epoch,completed,state,output);
+    error=vok_io_timer(io,delay,world->epoch,completed,state,output);
     if(error){world->pending--;vok_block_free(state,sizeof(*state));}return error;
 }
 int32_t vok_services_fs_grant(Vok_WorldServices *world,int32_t fd,uint32_t permissions,Vok_FSCap *output){
@@ -285,19 +307,21 @@ int32_t vok_services_fs_sub(Vok_WorldServices *world,Vok_FSCap cap,const char *p
 int32_t vok_services_fs_control(Vok_WorldServices *world,Vok_Resource resource,uint32_t directory,uint32_t kind,int64_t length,Vok_IOCallback callback,void *user,Vok_IOOp **output){
     if(output)*output=NULL;int32_t error=world_owner(world);if(error)return error;
     if(!callback||!output)return VOK_SERVICES_ARGUMENT;
+    Vok_IO *io=ensure_io(world->services);if(!io)return VOK_SERVICES_MEMORY;
     Completion *state=completion(world,callback,user);if(!state)return VOK_SERVICES_MEMORY;
     world->pending++;
-    error=vok_fs_control(world->services->resources,world->services->io,resource,world->epoch,directory,kind,length,completed,state,output);
+    error=vok_fs_control(world->services->resources,io,resource,world->epoch,directory,kind,length,completed,state,output);
     if(error){world->pending--;vok_block_free(state,sizeof(*state));}return error;
 }
 static int32_t file_submit(Vok_WorldServices *world,Vok_File file,Vok_Buffer *buffer,
                           uint64_t start,uint64_t size,int64_t offset,Vok_IOCallback callback,void *user,Vok_IOOp **output,uint32_t write){
     if(output)*output=NULL;int32_t error=world_owner(world);if(error)return error;
     if(!callback||!output)return VOK_SERVICES_ARGUMENT;
+    Vok_IO *io=ensure_io(world->services);if(!io)return VOK_SERVICES_MEMORY;
     Completion *state=completion(world,callback,user);if(!state)return VOK_SERVICES_MEMORY;
     world->pending++;
-    if(write)error=vok_fs_write(world->services->resources,world->services->io,file,world->epoch,buffer,start,size,offset,completed,state,output);
-    else error=vok_fs_read(world->services->resources,world->services->io,file,world->epoch,buffer,start,size,offset,completed,state,output);
+    if(write)error=vok_fs_write(world->services->resources,io,file,world->epoch,buffer,start,size,offset,completed,state,output);
+    else error=vok_fs_read(world->services->resources,io,file,world->epoch,buffer,start,size,offset,completed,state,output);
     if(error){world->pending--;vok_block_free(state,sizeof(*state));}return error;
 }
 int32_t vok_services_fs_read(Vok_WorldServices *world,Vok_File file,Vok_Buffer *buffer,uint64_t start,uint64_t size,int64_t offset,Vok_IOCallback callback,void *user,Vok_IOOp **output){
@@ -334,7 +358,9 @@ int32_t vok_services_close(Vok_WorldServices *world,Vok_Resource resource){
     if(error){world->pending--;vok_block_free(state,sizeof(*state));} \
     return error;
 Vok_TCP *vok_services_tcp_create(Vok_WorldServices *world){
-    return world_owner(world)?NULL:vok_tcp_create(world->services->io,world->epoch);
+    if(world_owner(world))return NULL;
+    Vok_IO *io=ensure_io(world->services);
+    return io?vok_tcp_create(io,world->epoch):NULL;
 }
 int32_t vok_services_tcp_connect(Vok_WorldServices *world,Vok_TCP *tcp,const char *address,uint16_t port,Vok_IOCallback callback,void *user,Vok_IOOp **output){
     WORLD_SUBMIT(vok_tcp_connect(tcp,address,port,world->epoch,completed,state,output))
@@ -352,7 +378,9 @@ int32_t vok_services_tcp_backlog(Vok_WorldServices *world,Vok_TCP *tcp,int32_t b
     return vok_tcp_backlog(tcp,backlog,world->epoch);
 }
 Vok_TCP *vok_services_unix_create(Vok_WorldServices *world){
-    return world_owner(world)?NULL:vok_unix_create(world->services->io,world->epoch);
+    if(world_owner(world))return NULL;
+    Vok_IO *io=ensure_io(world->services);
+    return io?vok_unix_create(io,world->epoch):NULL;
 }
 int32_t vok_services_unix_listen(Vok_WorldServices *world,Vok_TCP *tcp,const char *path){
     int32_t error=world_owner(world);if(error)return error;
@@ -407,7 +435,9 @@ int32_t vok_services_tcp_close(Vok_WorldServices *world,Vok_TCP *tcp,Vok_IOCallb
     WORLD_SUBMIT(vok_tcp_close(tcp,world->epoch,completed,state))
 }
 Vok_UDP *vok_services_udp_create(Vok_WorldServices *world){
-    return world_owner(world)?NULL:vok_udp_create(world->services->io,world->epoch);
+    if(world_owner(world))return NULL;
+    Vok_IO *io=ensure_io(world->services);
+    return io?vok_udp_create(io,world->epoch):NULL;
 }
 int32_t vok_services_udp_bind(Vok_WorldServices *world,Vok_UDP *udp,const char *address,uint16_t port,int32_t *bound){
     int32_t error=world_owner(world);if(error)return error;
@@ -436,15 +466,28 @@ int32_t vok_services_udp_close(Vok_WorldServices *world,Vok_UDP *udp,Vok_IOCallb
     WORLD_SUBMIT(vok_udp_close(udp,world->epoch,completed,state))
 }
 int32_t vok_services_resolve(Vok_WorldServices *world,const char *host,char *address,Vok_IOCallback callback,void *user,Vok_IOOp **output){
-    WORLD_SUBMIT(vok_io_resolve(world->services->io,host,world->epoch,address,completed,state,output))
+    if(output)*output=NULL;int32_t error=world_owner(world);if(error)return error;
+    if(!callback||!output)return VOK_SERVICES_ARGUMENT;
+    Vok_IO *io=ensure_io(world->services);if(!io)return VOK_SERVICES_MEMORY;
+    Completion *state=completion(world,callback,user);if(!state)return VOK_SERVICES_MEMORY;
+    world->pending++;error=vok_io_resolve(io,host,world->epoch,address,completed,state,output);
+    if(error){world->pending--;vok_block_free(state,sizeof(*state));}
+    return error;
 }
 int32_t vok_services_work(Vok_WorldServices *world,Vok_NativeWork work,void *work_state,Vok_IOCallback callback,void *user,Vok_IOOp **output){
-    WORLD_SUBMIT(vok_io_work(world->services->io,work,work_state,world->epoch,completed,state,output))
+    if(output)*output=NULL;int32_t error=world_owner(world);if(error)return error;
+    if(!callback||!output)return VOK_SERVICES_ARGUMENT;
+    Vok_IO *io=ensure_io(world->services);if(!io)return VOK_SERVICES_MEMORY;
+    Completion *state=completion(world,callback,user);if(!state)return VOK_SERVICES_MEMORY;
+    world->pending++;error=vok_io_work(io,work,work_state,world->epoch,completed,state,output);
+    if(error){world->pending--;vok_block_free(state,sizeof(*state));}
+    return error;
 }
 
 int32_t vok_services_standard(Vok_WorldServices *world,int fd,Vok_TCP **out){
     int error=world_owner(world);if(error)return error;
-    return vok_io_standard(world->services->io,world->epoch,fd,out);
+    Vok_IO *io=ensure_io(world->services);if(!io){if(out)*out=NULL;return VOK_SERVICES_MEMORY;}
+    return vok_io_standard(io,world->epoch,fd,out);
 }
 int32_t vok_services_spawn(Vok_WorldServices *world,const char *program,char **args,
                               const char *cwd,char **env,const int modes[3],Vok_TCP *pipes[3],
@@ -453,9 +496,10 @@ int32_t vok_services_spawn(Vok_WorldServices *world,const char *program,char **a
     if(out)*out=NULL;
     int error=world_owner(world);if(error)return error;
     if(!callback||!out)return VOK_SERVICES_ARGUMENT;
+    Vok_IO *io=ensure_io(world->services);if(!io)return VOK_SERVICES_MEMORY;
     Completion *state=completion(world,callback,user);if(!state)return VOK_SERVICES_MEMORY;
     world->pending++;
-    error=vok_io_spawn(world->services->io,world->epoch,program,args,cwd,env,modes,pipes,handed,handed_count,detached,completed,state,out,pid);
+    error=vok_io_spawn(io,world->epoch,program,args,cwd,env,modes,pipes,handed,handed_count,detached,completed,state,out,pid);
     if(error&&!*out){world->pending--;vok_block_free(state,sizeof(*state));}
     return error;
 }
