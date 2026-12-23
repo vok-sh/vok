@@ -11,15 +11,15 @@
 
 [![Apache-2.0 license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Install Vok](https://img.shields.io/badge/install-native%20CLI-6361ce)](https://vok.sh/docs/quickstart)
-[![VokBench Leaderboard](https://img.shields.io/badge/VokBench-439.1%20tok%2Fs%20RTX%205090-10b981)](https://bench.vok.sh)
+[![VokBench Leaderboard](https://img.shields.io/badge/VokBench-measured%20runs-10b981)](https://bench.vok.sh)
 
 <br>
 
 <a href="https://youtu.be/SxB13uQ-HUg">
-  <img src="docs/images/demo-rtx5090.webp" alt="1.0x real-time Vok /monitor capture: 32 concurrent agents streaming Qwen4-35B-A3B NVFP4 at 9,277 tok/s on a single RTX 5090 (zero Python)" width="880">
+  <img src="docs/images/demo-rtx5090.webp" alt="1.0x real-time Vok /monitor capture: 32 concurrent agents streaming Qwen4-35B-A3B on a single RTX 5090, recorded with the package before 2026-12-23" width="880">
 </a>
 
-<sub><b>1.0× real-time capture</b> of Vok's built-in <code>/monitor</code> serving 32 concurrent agents on 1× RTX 5090 (Qwen4-35B-A3B NVFP4, 204K KV pool, single native binary, zero Python). Watch full 1.0× demos: <a href="https://youtu.be/SxB13uQ-HUg">Multi-GPU &amp; 32-agent showcase ↗</a> · <a href="https://youtu.be/voowf4LJP5M">256 concurrent agents (10,879 tok/s peak, 0 B swap) ↗</a>.</sub>
+<sub><b>1.0× real-time capture</b> of Vok's built-in <code>/monitor</code> serving 32 concurrent agents on 1× RTX 5090 (Qwen4-35B-A3B, 204K KV pool, single native binary, zero Python), recorded with the all-FP4 package that was replaced on 2026-12-23; the current one is slower and answers better. Watch full 1.0× demos: <a href="https://youtu.be/SxB13uQ-HUg">Multi-GPU &amp; 32-agent showcase ↗</a> · <a href="https://youtu.be/voowf4LJP5M">256 concurrent agents ↗</a>.</sub>
 
 </div>
 
@@ -38,7 +38,7 @@ Prefer not to pipe to `sh`? Download a release archive directly and verify its *
 
 ### Track 1 — Local LLM Serving (CUDA / ROCm / Metal / CPU)
 
-One native binary serves OpenAI, Anthropic, and MCP APIs plus a live `/monitor` dashboard — **439.1 tok/s** solo and **9,170 tok/s** (32 concurrent) / **10,879 tok/s** peak (256 concurrent, 0 B swap) on 1× RTX 5090 with Qwen4-35B-A3B NV4 ([VokBench](https://bench.vok.sh), [GPU setup](https://vok.sh/inference)):
+One native binary serves OpenAI, Anthropic, and MCP APIs plus a live `/monitor` dashboard on NVIDIA from 8 GB laptops to the H100, AMD Strix Halo and Apple Silicon ([what is verified](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4#supported-hardware--os)). Qwen4-35B-A3B on 1× RTX 5090 starts a chat's answer in **25 ms** and writes **429 to 738 tok/s** for one request, **2,689 tok/s** for 32 ([measured beside Basalt](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4#benchmarks), which is faster on throughput there; [GPU setup](https://vok.sh/inference)):
 
 ```sh
 vok serve qwen3.5-0.8b          # starter model (CPU or GPU) over OpenAI / Anthropic / MCP API + /monitor
@@ -110,7 +110,7 @@ function main(): void {
 
 ## Benchmarks
 
-Every row below matches its recorded result in [`bench/results/`](bench/results/) or [VokBench](https://bench.vok.sh), including rows where another tool wins (note: Express running on the embedded JS VM is currently 2–4× slower than Node/Deno/Bun in [`app/frameworks.json`](bench/results/app/frameworks.json), and older `source: "migrated"` JSON files predate the open-source rebrand). Reproduce runnable suites locally with `bin/vok bench` ([Benchmarks](docs/operations/benchmarks.md)).
+Every row below matches its recorded result in [`bench/results/`](bench/results/), [VokBench](https://bench.vok.sh) or a model card, including rows where another tool wins (note: Express running on the embedded JS VM is currently 2–4× slower than Node/Deno/Bun in [`app/frameworks.json`](bench/results/app/frameworks.json), and older `source: "migrated"` JSON files predate the open-source rebrand). Reproduce runnable suites locally with `bin/vok bench` ([Benchmarks](docs/operations/benchmarks.md)).
 
 | Area | Measured result & condition | Source |
 | --- | --- | --- |
@@ -119,7 +119,7 @@ Every row below matches its recorded result in [`bench/results/`](bench/results/
 | Native compute (LangArena, 50 programs) | Vok 90.7 vs Rust 90.6 — parity within noise (local Vok-vs-Rust run projected onto the 2026-10-05 board; not an official board ranking) | [`compiler/langarena.json`](bench/results/compiler/langarena.json) |
 | HTTP server vs nginx | **94–99%** of nginx on plaintext, `304`, reverse proxy; **behind** on static files (45–81%) and gzip (31%) | [`app/http.json`](bench/results/app/http.json) |
 | Cooperative tasks vs Go 1.22 | 1M switches: **29 ms** vs Go's 85 ms; memory at 100K tasks: 4.57 KB vs Go's **2.56 KB** | [`runtime/tasks.json`](bench/results/runtime/tasks.json) |
-| Local LLM serving | RTX 5090, Qwen4-35B-A3B NV4 (4-bit W4A4 vs BF16, lossless DFlash 2 drafting): **439.1 tok/s** solo, **9,170 tok/s** at 32 concurrent JSONL requests; 16-chat Qwen3-4B on 4070 TiS: vLLM leads (832 vs 732 tok/s) | [VokBench](https://bench.vok.sh) · [`ai/serving.json`](bench/results/ai/serving.json) |
+| Local LLM serving | RTX 5090, Qwen4-35B-A3B (FP4 experts, FP8 backbone, DFlash 2), Vok 0.4.16: 429 to 738 tok/s solo, 2,689 tok/s at 32 requests, 25 ms to the first chat token; **Basalt leads** on throughput (613 vs 460 tok/s on one chat, 2,908 vs 2,689 at 32). 16-chat Qwen3-4B on 4070 TiS: vLLM leads (832 vs 732 tok/s) | [Model card](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4#benchmarks) · [`ai/serving.json`](bench/results/ai/serving.json) |
 
 ## Maturity (Developer Preview `0.y.z`)
 
