@@ -1,0 +1,351 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// tests/compiler/ownership/verify.vok: reads the LLVM IR that the compiler wrote and checks who owns each value on every
+// path, a path that no test runs too. It reads only the IR, so a mistake of the code that wrote it is not repeated here.
+// Three rules, one for each kind of memory defect the compiler has had:
+//   freed-twice  a slot is dropped after its value, or a part of it, moved to another owner.
+//   freed-root   a root slot of the collector still names a value that a call took and may have freed.
+//   lent-root    a root slot still names a value lent from a place whose value was dropped or written.
+
+/** A defect: the rule, the function, the slot, the line of the IR where the slot is used too late, and for freed-twice the
+ * line where its value moved (else 0). */
+export type Finding = { rule: string; fn: string; slot: string; line: i64; moved: i64; };
+
+type Op = "store" | "load" | "zero" | "copy" | "call" | "none";
+/** An instruction: the value it makes (-1: none), the values it reads, and a call's function. */
+type Step = { op: Op; made: i64; reads: Vec<i64>; callee: string; line: i64; };
+type Block = { steps: Vec<Step>; next: Vec<string>; };
+/** What is known where a block starts. By slot: the values that are its content or a part of it (names), whether another
+ * owner has them too (shared: the line that gave them, or 0), and the rule a root slot breaks if a collection comes (stale). `given` holds the values
+ * that left their slot and have no new owner yet. */
+type State = { names: Vec<Vec<i64>>; shared: Vec<i64>; stale: Vec<string>; given: Vec<i64>; };
+
+function wordByte(ch: u64): bool {
+    return (ch >= 97u && ch <= 122u) || (ch >= 65u && ch <= 90u) || (ch >= 48u && ch <= 57u) || ch === 95u || ch === 46u;
+}
+/** The `%name` words of TEXT that name values: a type (`%r.x…`, `%vok.…`) is none. */
+function valueNames(text: bytes): Vec<string> {
+    let found: Vec<string> = []; let at = 0;
+    while (at < text.length) {
+        if (text[at] !== 37u) { at += 1; continue; }
+        let end = at + 1; while (end < text.length && wordByte(text[end])) { end += 1; }
+        const name = string(text.slice(at, end)); at = end;
+        if (!name.startsWith("%r.") && !name.startsWith("%vok.")) { found.push(name); }
+    }
+    return found;
+}
+
+/** One function of the IR: its values by number, how each was made, and its slots. */
+class Body {
+    fn: string;
+    drops: Set<string>;
+    numbers = new Map<string, i64>();
+    names: Vec<string> = [];
+    /** The values that a value was taken from or made of. */
+    parents: Vec<Vec<i64>> = [];
+    /** The slot that a pointer points into, or -1, and whether it is the slot's own address. */
+    slotOf: Vec<i64> = [];
+    whole: Vec<bool> = [];
+    slots: Vec<string> = [];
+    owned: Vec<bool> = [];
+    root: Vec<bool> = [];
+    /** Whether the slot is a place of the caller, a `ptr` parameter. */
+    given: Vec<bool> = [];
+    /** The pair that a length was taken from. */
+    lengths = new Map<i64, i64>();
+    retained: Vec<bool> = [];
+    blocks = new Map<string, Block>();
+    order: Vec<string> = [];
+    constructor(fn: string, drops: Set<string>) { this.fn = fn; this.drops = drops; }
+
+    number(name: string): i64 {
+        const known = this.numbers.get(name); if (known !== undefined) { return known; }
+        const made = this.names.length; this.numbers.set(name, made);
+        this.names.push(name); this.parents.push([]); this.slotOf.push(-1); this.whole.push(false); this.retained.push(false);
+        return made;
+    }
+    /** VALUE becomes the address of a new slot. */
+    slot(value: i64): void {
+        this.slotOf[value] = this.slots.length; this.whole[value] = true;
+        this.slots.push(this.names[value]); this.owned.push(false); this.root.push(false); this.given.push(false);
+    }
+    /** Whether VALUE is the address of a glue slot, which hands a wide value to its drop or dup. */
+    glue(value: i64): bool { return this.whole[value] && this.names[value].startsWith("%g."); }
+    /** Whether VALUE is one of KNOWN, or was taken from one. */
+    from(value: i64, known: Vec<i64>): bool {
+        if (known.length === 0) { return false; }
+        let pending = [value]; let at = 0;
+        while (at < pending.length) {
+            const one = pending[at]; at += 1;
+            if (known.includes(one)) { return true; }
+            for (const parent of this.parents[one]) { if (!pending.includes(parent)) { pending.push(parent); } }
+        }
+        return false;
+    }
+    /** Whether VALUE has a reference of its own: a `dup` or a retain of it, of what it was taken from, or of a part. */
+    counted(value: i64): bool {
+        let pending = [value]; let at = 0;
+        while (at < pending.length) {
+            const one = pending[at]; at += 1;
+            if (this.retained[one]) { return true; }
+            for (const parent of this.parents[one]) { if (!pending.includes(parent)) { pending.push(parent); } }
+        }
+        return false;
+    }
+}
+
+function isDrop(callee: string): bool { return callee.startsWith("@vok_drop") || callee.startsWith("@vok_destroy") || callee.startsWith("@vok_fndrop"); }
+function isRetain(callee: string): bool { return callee.startsWith("@vok_dup") || callee.startsWith("@vok_rc_retain") || callee.startsWith("@vok_share"); }
+/** Whether a collection can run in CALLEE: not in the counts, the fault records and LLVM's own functions. */
+function collects(callee: string): bool {
+    for (const quiet of ["@llvm.", "@vok_drop", "@vok_destroy", "@vok_fndrop", "@vok_dup", "@vok_share", "@vok_rc_", "@vok_fault", "@vok_error_frame", "@vok_services_roots"]) {
+        if (callee.startsWith(quiet)) { return false; }
+    }
+    return true;
+}
+
+/** Whether TEXT starts with a type that owns nothing: a number, or a record that no drop function of the module takes
+ * (DROPS, by the hash in its name). */
+function plain(text: string, drops: Set<string>): bool {
+    if (text.startsWith("%r.")) {
+        const word = utf8(text); let end = 3; while (end < word.length && wordByte(word[end])) { end += 1; }
+        return !drops.has(string(word.slice(3, end)));
+    }
+    for (const typ of ["i1", "i8", "i16", "i32", "i64", "float", "double"]) { if (text.startsWith(`${typ} `) || text.startsWith(`${typ},`)) { return true; } }
+    return false;
+}
+/** The types of the module that a drop function takes. */
+function dropped(lines: Vec<string>): Set<string> {
+    let found = new Set<string>();
+    for (const line of lines) {
+        const at = line.indexOf("@vok_dropx"); if (at < 0) { continue; }
+        found.add(line.slice(at + "@vok_drop".length, line.indexOf("(", at)));
+    }
+    return found;
+}
+/** The instruction LINE at line AT of the IR, with the numbers of BODY. */
+function step(body: Body, line: string, at: i64): Step {
+    const text = line.trim(); const equals = text.startsWith("%") ? text.indexOf(" = ") : -1;
+    const code = equals < 0 ? text : text.slice(equals + 3);
+    const made = equals < 0 ? -1 : body.number(text.slice(0, equals));
+    let reads: Vec<i64> = []; for (const name of valueNames(utf8(code))) { reads.push(body.number(name)); }
+    const none: Step = { op: "none", made, reads, callee: "", line: at };
+    if (code.startsWith("alloca ")) { body.slot(made); return none; }
+    if (code.startsWith("store ")) {
+        const pointer = code.lastIndexOf(", ptr %"); if (pointer < 0) { return none; }
+        if (valueNames(utf8(code.slice(0, pointer))).length === 0) { return { ...none, op: "zero" }; }
+        if (reads.length === 2 && body.slotOf[reads[1]] >= 0 && body.glue(reads[1])) { body.parents[reads[1]] = [reads[0]]; return none; }
+        // A root of one Ref is an i64: it names an object, but the count is not in it.
+        return { ...none, op: "store", callee: plain(code.slice("store ".length), body.drops) ? "plain" : "" };
+    }
+    if (code.startsWith("load ")) {
+        if (reads.length === 0) { return none; }
+        body.whole[made] = body.whole[reads[0]]; return { ...none, op: "load", callee: plain(code.slice("load ".length), body.drops) ? "plain" : "" };
+    }
+    if (code.startsWith("getelementptr ")) {
+        if (reads.length > 0) {
+            body.parents[made] = [reads[0]]; body.slotOf[made] = body.slotOf[reads[0]];
+            body.whole[made] = body.whole[reads[0]] && code.startsWith("getelementptr i8, ") && code.endsWith(", i64 0");
+        }
+        return none;
+    }
+    // The second word of a {pointer, length} pair is no reference, but it says that a union's words 0 and 1 take a pair.
+    if (code.startsWith("extractvalue {i64, i64} ") && code.endsWith(", 1")) { body.lengths.set(made, reads[0]); return none; }
+    if (code.startsWith("insertvalue ")) {
+        // What is put in: a number brings no owner with it, but the first word of a pair is its pointer.
+        const part = reads.length === 0 ? "" : code.slice(code.lastIndexOf(", ", code.lastIndexOf("%")) + 2);
+        const into = reads.length < 2 || code.includes("zeroinitializer") ? -1 : reads[0];
+        const pair = code.startsWith("insertvalue {i64, i64} ") && code.endsWith(", 0");
+        let parents: Vec<i64> = into >= 0 ? [into] : [];
+        if (part !== "" && (pair || !plain(part, body.drops))) { parents.push(reads[reads.length - 1]); }
+        // A new pair may take the length of another Vec; inside a record, word 1 is of the pair whose pointer is word 0.
+        const whole = part === "" || code.startsWith("insertvalue {i64, i64} ") || !code.endsWith(", 1") ? undefined : body.lengths.get(reads[reads.length - 1]);
+        if (whole !== undefined) { parents.push(whole); }
+        body.parents[made] = parents; return none;
+    }
+    for (const same of ["extractvalue ", "inttoptr ", "ptrtoint ", "select ", "phi ", "freeze ", "add i64 0, "]) {
+        if (code.startsWith(same)) { body.parents[made] = reads; return none; }
+    }
+    if (!code.startsWith("call ") && !code.startsWith("tail call ")) { return none; }
+    const callee = code.indexOf("@"); const name = callee < 0 ? "" : code.slice(callee, code.indexOf("(", callee));
+    if (name.startsWith("@llvm.memset")) { return { ...none, op: "zero", callee: name }; }
+    if (name.startsWith("@llvm.memcpy")) { return reads.length === 0 ? none : { ...none, op: reads.length === 1 ? "zero" : "copy", callee: name }; }
+    // A wide value goes to its drop or its dup through a glue slot (%g): the call is of the value stored there.
+    const taken = reads.map(one => body.slotOf[one] >= 0 && body.glue(one) && body.parents[one].length > 0 ? body.parents[one][0] : one);
+    if (isRetain(name)) { for (const read of taken) { body.retained[read] = true; for (const parent of body.parents[read]) { body.retained[parent] = true; } } }
+    return { ...none, op: "call", callee: name, reads: taken };
+}
+
+function copied(state: State): State {
+    return { ...state };
+}
+function added(into: mut Vec<i64>, values: Vec<i64>): bool {
+    let grew = false;
+    for (const value of values) { if (!into.includes(value)) { into.push(value); grew = true; } }
+    return grew;
+}
+/** Adds what is known on one more way into a block; whether it was new. */
+function joined(into: mut State, other: State): bool {
+    let grew = added(into.given, other.given);
+    for (const at of range(0, into.names.length)) {
+        if (added(into.names[at], other.names[at])) { grew = true; }
+        if (other.shared[at] !== 0 && into.shared[at] === 0) { into.shared[at] = other.shared[at]; grew = true; }
+        if (other.stale[at] !== "" && into.stale[at] === "") { into.stale[at] = other.stale[at]; grew = true; }
+    }
+    return grew;
+}
+
+/** Runs STEP over STATE and adds each defect to FOUND. */
+function run(body: Body, step: Step, state: mut State, found: mut Vec<Finding>): void {
+    // In a loop the value is made again: what a slot kept under its name is the value of the round before.
+    if (step.made >= 0) {
+        for (const at of range(0, state.names.length)) {
+            const old = state.names[at].indexOf(step.made); if (old >= 0) { state.names[at].splice(old, 1); }
+        }
+        const old = state.given.indexOf(step.made); if (old >= 0) { state.given.splice(old, 1); }
+    }
+    const pointer = step.reads.length === 0 ? -1 : step.op === "load" || step.op === "zero" || step.op === "copy" ? step.reads[0] : step.reads[step.reads.length - 1];
+    const slot = pointer < 0 ? -1 : body.slotOf[pointer];
+    if (step.op === "load") {
+        body.parents[step.made] = step.callee === "plain" ? [] : [pointer];
+        if (slot >= 0) {
+            // Read from a slot that owns nothing (a union taken apart in memory), it is a part of what was stored there.
+            body.parents[step.made] = body.owned[slot] || body.root[slot] || step.callee === "plain" ? [] : state.names[slot];
+            if (step.callee !== "plain") { added(state.names[slot], [step.made]); }
+        }
+        return;
+    }
+    if (step.op === "zero") {
+        if (slot < 0) { return; }
+        // A record may be cleared field by field, only those that own something: the first says that it was given.
+        if (!body.whole[pointer] && !body.owned[slot]) { return; }
+        // What the slot held has no owner until it is stored or a call takes it.
+        if (body.owned[slot] && state.shared[slot] === 0) { added(state.given, state.names[slot]); }
+        state.names[slot] = []; state.shared[slot] = 0; state.stale[slot] = "";
+        return;
+    }
+    if (step.op === "store" || step.op === "copy") {
+        const target = step.op === "copy" ? step.reads[0] : pointer; const into = body.slotOf[target]; const value = step.op === "copy" ? step.reads[1] : step.reads[0];
+        const source = step.op === "copy" ? body.slotOf[value] : -1;
+        const root = into >= 0 && body.root[into] && !body.owned[into];
+        if (!root && step.callee !== "plain") {
+            // A new owner: the value left the slot it was in, which must be cleared before its drop.
+            state.given = state.given.filter(one => !body.from(value, [one]) && !body.from(one, [value]));
+            for (const at of range(0, state.names.length)) {
+                if (at !== into && body.owned[at] && (at === source || body.from(value, state.names[at])) && !body.counted(value) && (into < 0 || body.owned[into])) { state.shared[at] = step.line; }
+            }
+        }
+        if (into >= 0) {
+            if (body.whole[target]) { state.names[into] = []; state.shared[into] = 0; state.stale[into] = ""; }
+            const parts: Vec<i64> = step.callee === "plain" ? [] : source >= 0 ? state.names[source] : [value]; added(state.names[into], parts);
+        }
+        return;
+    }
+    if (step.op !== "call") { return; }
+    if (collects(step.callee)) {
+        for (const at of range(0, state.stale.length)) {
+            if (state.stale[at] !== "") { found.push({ rule: state.stale[at], fn: body.fn, slot: body.slots[at], line: step.line, moved: 0 }); state.stale[at] = ""; }
+        }
+    }
+    if (isRetain(step.callee) || step.callee.startsWith("@llvm.")) { return; }
+    const drop = isDrop(step.callee);
+    for (const read of step.reads) {
+        const direct = body.slotOf[read];
+        for (const at of range(0, state.names.length)) {
+            // The drop of a slot: of the value just read from it, or at its address.
+            if (drop && body.owned[at] && state.shared[at] !== 0 && (direct === at || (body.whole[read] && state.names[at].includes(read)))) {
+                found.push({ rule: "freed-twice", fn: body.fn, slot: body.slots[at], line: step.line, moved: state.shared[at] }); state.shared[at] = 0;
+            }
+            if (!body.root[at] || state.names[at].length === 0) { continue; }
+            const held = state.names[at];
+            if (state.given.some(one => body.from(read, [one]) && (body.from(one, held) || held.some(name => body.from(name, [one]))))) { state.stale[at] = "freed-root"; }
+            // A place that is dropped or lent to a call as `mut`: what a root borrowed from it may be gone.
+            for (const place of range(0, state.names.length)) {
+                if (place === at || !(body.owned[place] || body.given[place]) || !(direct === place || (drop && body.from(read, state.names[place])))) { continue; }
+                const lent = state.names[place];
+                if (held.some(name => !body.counted(name) && body.from(name, lent))) { state.stale[at] = "lent-root"; }
+            }
+        }
+        if (direct >= 0 && !drop) { state.names[direct] = []; state.shared[direct] = 0; }
+    }
+}
+
+/** The slots of BODY: an owned one is dropped somewhere, a root is in the collector's frame. */
+function classify(body: Body): void {
+    for (const label of body.order) {
+        let last: Vec<i64> = []; let held: Vec<i64> = [];
+        for (const step of body.blocks.get(label)!.steps) {
+            if (step.op === "load" && body.slotOf[step.reads[0]] >= 0) { last.push(step.made); held.push(body.slotOf[step.reads[0]]); }
+            if (step.op === "store" && step.reads.length === 2 && body.whole[step.reads[0]] && body.slotOf[step.reads[1]] >= 0 && body.slots[body.slotOf[step.reads[1]]] === "%managed_roots") {
+                body.root[body.slotOf[step.reads[0]]] = true;
+            }
+            if (step.op !== "call" || !isDrop(step.callee)) { continue; }
+            for (const read of step.reads) {
+                if (body.slotOf[read] >= 0) { body.owned[body.slotOf[read]] = true; }
+                const at = last.indexOf(read); if (at >= 0) { body.owned[held[at]] = true; }
+            }
+        }
+    }
+}
+
+/** The defects of one function: each block is run again until no way into it brings more. */
+function checked(body: Body): Vec<Finding> {
+    classify(body);
+    let found: Vec<Finding> = []; if (!body.owned.includes(true) && !body.root.includes(true)) { return found; }
+    const start: State = { names: body.slots.map((name): Vec<i64> => []), shared: body.slots.map(name => 0), stale: body.slots.map(name => ""), given: [] };
+    let entries = new Map<string, State>(); entries.set(body.order[0], start);
+    let pending = [body.order[0]];
+    while (pending.length > 0) {
+        const label = pending.pop()!; const block = body.blocks.get(label)!;
+        let state = copied(entries.get(label)!); let seen: Vec<Finding> = [];
+        for (const step of block.steps) { run(body, step, state, seen); }
+        for (const one of seen) { if (!found.some(old => old.line === one.line && old.slot === one.slot)) { found.push(one); } }
+        for (const next of block.next) {
+            const known = entries.get(next);
+            if (known === undefined) { entries.set(next, copied(state)); pending.push(next); continue; }
+            let whole = known; if (joined(whole, state)) { entries.set(next, whole); if (!pending.includes(next)) { pending.push(next); } }
+        }
+    }
+    return found;
+}
+
+/** The function that LINES[first, last) of the IR write: its `define` line, then its blocks. */
+function read(lines: Vec<string>, first: i64, last: i64, drops: Set<string>): Body {
+    const head = lines[first]; const name = head.indexOf("@"); const open = head.indexOf("(", name);
+    const body = new Body(head.slice(name, open), drops);
+    // A `ptr` parameter is a place of the caller: a slot that is not dropped here.
+    for (const part of head.slice(open).split(",")) {
+        const given = valueNames(utf8(part));
+        if (part.includes("ptr ") && given.length > 0 && given[0] !== "%s" && given[0] !== "%ctx") {
+            body.slot(body.number(given[0])); body.given[body.slots.length - 1] = true;
+        }
+    }
+    let label = ""; let block: Block = { steps: [], next: [] };
+    for (const at of range(first + 1, last)) {
+        const line = lines[at];
+        if (line.endsWith(":") && !line.startsWith(" ")) {
+            if (label !== "") { body.blocks.set(label, block); }
+            label = line.slice(0, line.length - 1); block = { steps: [], next: [] }; body.order.push(label); continue;
+        }
+        if (line.includes("label %")) {
+            for (const part of line.split("label %").slice(1)) {
+                const word = utf8(part); let end = 0; while (end < word.length && wordByte(word[end])) { end += 1; }
+                block.next.push(string(word.slice(0, end)));
+            }
+        } else if (line.startsWith("  ")) { block.steps.push(step(body, line, at + 1)); }
+    }
+    if (label !== "") { body.blocks.set(label, block); }
+    return body;
+}
+/** The ownership defects of the module IR, and how many functions it read. */
+export function verify(ir: string): { found: Vec<Finding>; functions: i64; } {
+    const lines = ir.split("\n"); const drops = dropped(lines); let found: Vec<Finding> = []; let functions = 0; let first = -1;
+    for (const at of range(0, lines.length)) {
+        if (lines[at].startsWith("define ")) { first = at; }
+        if (lines[at] !== "}" || first < 0) { continue; }
+        for (const one of checked(read(lines, first, at, drops))) { found.push(one); }
+        functions += 1; first = -1;
+    }
+    return { found, functions };
+}
