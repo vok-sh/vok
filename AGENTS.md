@@ -26,6 +26,13 @@ your change needs.
   generated or speculative text. Never wait with a sleep loop; wait on the owner's `Task.Cell`.
 - **Smallest meaningful check.** Verify with the cheapest check that answers the question: the touched tests, a small
   input, a profile. Never relax a check to make a failure pass.
+- **Our profiler and debugger, not a one-off.** Every question of time, memory, GPU or I/O starts with `vok profile`,
+  every wrong value or fault with `vok debug`. Do not write a throwaway timing or parsing script, add timers or prints,
+  or reach for an outside profiler (`perf`, `py-spy`, `nsys`, a `nvidia-smi` loop) for what they show or could show.
+  When a view, counter or plugin lacks what you need, add it there first (`tools/perf`, its `gpu` and `llm` plugins),
+  with its test, then measure: the next team needs the same view. An outside tool is only for what our tools cannot
+  record on that host (`vok profile capabilities` says what is missing) or to check our own numbers; say which in the
+  report. A performance claim names the profile session or benchmark that shows it.
 - **Change the method, not the guess.** When fixes repeat without the root cause, improve visibility or fix the class.
 - **Smoke until the end.** While a change still improves, measure with smoke runs only: the rows in question, a few
   seconds each, or a profile of a few seconds. Run the full benchmark once, after the last improvement, and report the
@@ -72,10 +79,10 @@ bin/vok version                    # bin/vok under the installed command name vo
 ```
 
 - Follow [CONTRIBUTING.md](CONTRIBUTING.md). Check the files you change and run their focused tests before opening a pull request.
-- Use the profiler and the debugger first, not timers or prints you add by hand. A slow command is profiled before
-  it is tuned: record it with `vok profile run` (on a host without `vok`: `VOK_PROFILE=DIR/profile.%p`, then copy
+- A slow command is profiled before it is tuned (the rule is above): record it with `vok profile run` (on a host without `vok`: `VOK_PROFILE=DIR/profile.%p`, then copy
   DIR), fix the first cause of `explain`, `compare` the two sessions. A wrong value or a fault is read in `vok debug`.
-  When a view lacks what you needed, add it to the profiler. Time in clang is measured with `clang -ftime-report` on the unit it builds (`build/module-parts.*`).
+  GPU and LLM work: `resource SESSION gpu`, `resource SESSION llm`, `compare BASE NEW --measure llm`
+  ([AI-PROFILING](docs/internals/ai-profiling.md)). Time in clang is measured with `clang -ftime-report` on the unit it builds (`build/module-parts.*`).
 - An A/B of one change builds the release program alone, in minutes, not a whole release: `build --release`, with
   `--warmup` for a database's kernels ([PERFORMANCE](docs/guides/performance.md#a-release-build-for-an-ab)).
 - After a compiler change, the first check or test rebuilds the SDK and library units. This can take several minutes.
