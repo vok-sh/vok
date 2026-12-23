@@ -83,6 +83,11 @@ __attribute__((constructor(101))) static void old_settings(void) {
             setenv(name,eq+1,0);
 #endif
         }
+        /* The cgroup is handed to this process, it is not a setting: left in the environment, the compile worker of a
+         * live host entered the cgroup of the program and was held to its memory. */
+#ifndef _WIN32
+        if(strcmp(entry,"GIZLANG_CGROUP")==0) unsetenv(entry); /* rename: keep */
+#endif
         free(entry);
     }
     free(old);
