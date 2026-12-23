@@ -206,7 +206,7 @@ ssize_t readlink(const char *path, char *out, size_t size);
 /* The final path of an existing file (links resolved, as realpath), with / separators, in RESOLVED (4096 bytes)
  * or, when it is null, in a new block the caller frees (win32.c). */
 char *realpath(const char *path, char *resolved);
-/* signal.h: the Linux number, for the exit status of a closed console (text.c). */
+/* signal.h: the Linux number, for the exit status of a closed console (process.c vok_console_line). */
 #ifndef SIGPIPE
 #define SIGPIPE 13
 #endif

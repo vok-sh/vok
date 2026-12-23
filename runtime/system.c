@@ -109,16 +109,18 @@ struct Stream {
     uint8_t drained;  /* reported for that: wait() may give it with no bytes (vok_system_drained) */
     uint8_t is_stdout;  /* aliases fd 1: flush stdio stdout before writing so output stays ordered */
     int64_t timeout;  /* milliseconds a TCP read or write may wait; 0 waits forever */
-    int64_t deadline;  /* when the current wait times out, on the monotonic clock */
     int64_t until;  /* a deadline on the monotonic clock no wait passes (a TLS handshake's); 0 for none */
     int64_t due;  /* when the armed timer fires, on the monotonic clock */
-    Vok_IOOp *timer, *waiting;  /* the stream's armed timer; the wait it guards */
+    Vok_IOOp *timer, *waiting;  /* the stream's armed timer; the file operation in flight */
+    struct Limit *limits;  /* the waits with a deadline, each in its task's frame: a reader's and a writer's have their own */
     Vok_IOOp *read_op;  /* the socket read a task waits in, which cancelRead ends */
+    const void *reading;  /* the frame of the one task that reads: its buffer and what it copies are the stream's */
+    int64_t inside;  /* the calls of other tasks that read or write it now: close_stream waits for them before the slot is free */
     Vok_WorldServices *timer_world;
-    Vok_Task *closer;  /* a task closing the stream, waiting for its timer to end */
-    int timed_out;
+    Vok_Task *closer;  /* the task closing the stream, which waits for what still uses it */
     int controlling;  /* the wait in flight is a control operation (a sync, a truncation), which ends by itself */
     int closing;  /* close_stream runs: a second close of the handle meanwhile does nothing */
+    int connecting;  /* a task connects it (connect_stream) */
     int32_t port, sender_port;  /* bound port; a datagram socket's last sender */
     char sender[64];
     char peer_text[64]; int peer_fixed, peer_known;  /* the client address that a PROXY header gave (fix_peer), once; or the socket's, formatted once (peer_known) */
@@ -255,9 +257,15 @@ static Stream *create(Vok_Context *context, int32_t *status, Kind kind) {
     return stream;
 }
 
-typedef struct { Vok_Task *task; int done; Vok_IOResult result; } Wait;
+/* A wait that ends at DEADLINE: its operation is cancelled, or its task woken when it has none. */
+typedef struct Limit { struct Limit *next; Vok_IOOp *operation; Vok_Task *task; int64_t deadline; int passed; } Limit;
+typedef struct { Vok_Task *task; int done; Vok_IOResult result; Stream *stream; Limit *limit; } Wait;
 static void finished(void *user, Vok_IOResult result) {
-    Wait *wait = user; wait->result = result; wait->done = 1; vok_task_wake(wait->task);
+    Wait *wait = user;
+    /* The operation is freed after this call: nothing may cancel it while its task is still to run. */
+    if (wait->limit) wait->limit->operation = NULL;
+    if (wait->stream) wait->stream->read_op = NULL;
+    wait->result = result; wait->done = 1; vok_task_wake(wait->task);
 }
 /* Suspend until the operation completes; on cancellation, cancel it and still
  * wait, since its callback points into this frame. Returns 0 or the fault. */
@@ -286,39 +294,50 @@ int64_t vok_native_work(int32_t *status,Vok_Context *context,Vok_NativeWork work
     if(wait.result.cancel_requested||vok_task_cancelled(task)){*status=VOK_FAULT_CANCELLED;return 0;}
     return wait.result.status;
 }
-/* Wait deadlines are lazy, as nginx's timers: a stream arms one timer and
- * each wait only moves its deadline. When the timer fires before the deadline
- * it is armed again for the rest; past it, the pending wait is cancelled and
- * ends with UV_ETIMEDOUT. A busy connection so costs a clock read per wait
- * and a timer about once per timeout, not a timer per wait. */
+/* Wait deadlines are lazy, as nginx's timers: a stream arms one timer for the first of its waits' deadlines, and a wait
+ * that ends leaves it armed. When the timer fires, each wait past its deadline is ended (UV_ETIMEDOUT) and the timer is
+ * armed again for the first deadline left. A busy connection so costs a clock read per wait and a timer about once per
+ * timeout, not a timer per wait. */
 static void expired(void *user, Vok_IOResult result);
-static void arm(Stream *stream, int64_t delay) {
-    stream->due = vok_clock_ms() + (delay > 0 ? delay : 0);
-    if (vok_services_timer(stream->timer_world, (uint64_t)(delay > 0 ? delay : 0), expired, stream, &stream->timer)) stream->timer = NULL;
+static void arm(Stream *stream, int64_t at) {
+    int64_t delay = at - vok_clock_ms(); if (delay < 0) delay = 0;
+    stream->due = at;
+    if (vok_services_timer(stream->timer_world, (uint64_t)delay, expired, stream, &stream->timer)) stream->timer = NULL;
 }
 static void expired(void *user, Vok_IOResult result) {
-    Stream *stream = user; stream->timer = NULL;
-    if (stream->closer) { vok_task_wake(stream->closer); return; }
-    if (result.status || (!stream->waiting && !stream->reader) || (stream->timeout <= 0 && stream->until <= 0)) return;
-    int64_t left = stream->deadline - vok_clock_ms();
-    if (left > 0) { arm(stream, left); return; }
-    stream->timed_out = 1;
-    if (stream->waiting) vok_io_cancel(stream->waiting); else vok_task_wake(stream->reader);
-}
-/* A timer due by the stream's deadline. One armed for a longer wait (the timeout was made shorter since) is cancelled
- * first, as close cancels it, so a short wait after a long one ends on time. */
-static void timed(Vok_Context *context, Stream *stream) {
-    if (stream->timer && stream->due > stream->deadline) {
-        stream->closer = vok_task_current(context); vok_io_cancel(stream->timer);
-        while (stream->timer) vok_task_settle(context);
-        stream->closer = NULL;
+    (void)result; Stream *stream = user; stream->timer = NULL;
+    if (stream->closing) { if (stream->closer) vok_task_wake(stream->closer); return; }
+    if (stream->timeout <= 0 && stream->until <= 0) return;
+    int64_t now = vok_clock_ms(), first = 0;
+    for (Limit *limit = stream->limits; limit; limit = limit->next) {
+        if (limit->passed) continue;
+        if (limit->deadline > now) { if (!first || limit->deadline < first) first = limit->deadline; continue; }
+        limit->passed = 1;
+        if (limit->operation) vok_io_cancel(limit->operation); else if (limit->task) vok_task_wake(limit->task);
     }
-    if (!stream->timer) { stream->timer_world = context->world_services; arm(stream, stream->deadline - vok_clock_ms()); }
+    if (first) arm(stream, first);
 }
+/* Puts LIMIT on the stream until unlimited: a timer is due by its deadline. One armed for a later deadline is cancelled,
+ * and its end arms the next (expired). */
+static void limited(Vok_Context *context, Stream *stream, Limit *limit) {
+    limit->next = stream->limits; stream->limits = limit;
+    if (stream->closing) return;
+    if (!stream->timer) { stream->timer_world = context->world_services; arm(stream, limit->deadline); }
+    else if (stream->due > limit->deadline) vok_io_cancel(stream->timer);
+}
+static void unlimited(Stream *stream, Limit *limit) {
+    for (Limit **at = &stream->limits; *at; at = &(*at)->next) if (*at == limit) { *at = limit->next; return; }
+}
+/* A call that uses the stream across a wait: close_stream waits until each has left, so none finds the slot reused. */
+static void enter(Stream *stream) { stream->inside++; }
+static void leave(Stream *stream) { if (!--stream->inside && stream->closer) vok_task_wake(stream->closer); }
+/* Whether the stream of an earlier find is still that stream, for a call that waits for long outside it (a name to
+ * resolve), which a close does not wait for. */
+static int still(const Stream *stream, uint32_t generation) { return stream->generation == generation && !stream->closing; }
 /* When a wait that starts now times out: at the stream's timeout or its deadline (until), whichever comes first; 0
  * waits forever. */
 static int64_t deadline_of(Stream *stream) {
-    int64_t at = stream->timeout > 0 ? vok_clock_ms() + stream->timeout : 0;
+    int64_t now = vok_clock_ms(), at = stream->timeout <= 0 ? 0 : stream->timeout > INT64_MAX - now ? INT64_MAX : now + stream->timeout;
     return stream->until > 0 && (!at || stream->until < at) ? stream->until : at;
 }
 /* One control operation (a sync, a truncation) of a file or directory runs at a time; a task that finds another task's
@@ -356,12 +375,12 @@ static int32_t await_stream(Vok_Context *context, Stream *stream, Wait *wait, Vo
         return fault;
     }
     int64_t deadline = deadline_of(stream);
-    if (!deadline || (stream->kind != TCP_STREAM && stream->kind != PIPE_STREAM && stream->kind != DATAGRAM)) return await(context, wait, operation);
-    stream->deadline = deadline; stream->waiting = operation; stream->timed_out = 0;
-    timed(context, stream);
+    if (!deadline || wait->done || (stream->kind != TCP_STREAM && stream->kind != PIPE_STREAM && stream->kind != DATAGRAM)) return await(context, wait, operation);
+    Limit limit = {NULL, operation, NULL, deadline, 0}; wait->limit = &limit;
+    limited(context, stream, &limit);
     int32_t fault = await(context, wait, operation);
-    stream->waiting = NULL;
-    if (stream->timed_out && wait->result.status == UV_ECANCELED) wait->result.status = UV_ETIMEDOUT;
+    unlimited(stream, &limit);
+    if (limit.passed && wait->result.status == UV_ECANCELED) wait->result.status = UV_ETIMEDOUT;
     return fault;
 }
 /* Close the stream's socket, if any, and wait until it has closed. */
@@ -387,9 +406,9 @@ static void close_stream(Vok_Context *context, Stream *stream) {
     /* A sibling task can still borrow a file opened by this task. Deferred
      * cleanup must retain its inbox and capability until that OS operation
      * settles, just as the public close refuses a busy owner. */
-    if((stream->kind==FILE_STREAM||stream->kind==DIRECTORY)&&(stream->waiting||stream->positional)){
+    if(stream->waiting||stream->positional||(stream->kind==ENTRIES&&stream->controlling)){
         stream->closer=vok_task_current(context);
-        while(stream->waiting||stream->positional)vok_task_settle(context);
+        while(stream->waiting||stream->positional||(stream->kind==ENTRIES&&stream->controlling))vok_task_settle(context);
         stream->closer=NULL;
     }
     vok_task_undefer(&stream->defer);
@@ -420,11 +439,18 @@ static void close_stream(Vok_Context *context, Stream *stream) {
         while (stream->timer) vok_task_settle(context);
         stream->closer = NULL;
     }
-    if (stream->layer) stream->layer->release(stream->layer_state);
-    stream->layer = NULL; stream->layer_state = NULL;
     Vok_WorldServices *world = context->world_services;
     if ((stream->kind == DIRECTORY || stream->kind == FILE_STREAM || stream->kind == ENTRIES) && stream->resource) vok_services_close(world, stream->resource);
     close_tcp(context, stream);
+    /* The close ended the waits on the socket. Their tasks still read this stream, its buffers and its layer as they
+     * wake, so all of these go only after the last has left. */
+    if (stream->inside) {
+        stream->closer = vok_task_current(context);
+        while (stream->inside) vok_task_settle(context);
+        stream->closer = NULL;
+    }
+    if (stream->layer) stream->layer->release(stream->layer_state);
+    stream->layer = NULL; stream->layer_state = NULL;
     free(stream->scratch); stream->scratch = NULL; stream->scratch_size = 0;
     vok_buffer_release(stream->inbox); stream->inbox = NULL;
     ahead_free(stream->ahead); stream->ahead = NULL; stream->ahead_size = 0;
@@ -933,14 +959,11 @@ int64_t vok_system_file_lock(int32_t *status, Vok_Context *context, int64_t hand
     int32_t error = vok_services_fs_lock(context->world_services, file->resource, &taken);
     return error ? error : taken;
 }
-/* File.lockWait: waits for the file's lock on a worker thread (flock without LOCK_NB), so the task parks and its
- * thread runs others; 1 once this process holds it, or a negative code. */
-static int32_t lock_wait(void *state) {
-    int fd = *(int *)state;
-    int r;
-    do { r = flock(fd, LOCK_EX); } while (r < 0 && errno == EINTR);
-    return r == 0 ? 1 : -errno;
-}
+/* File.lockWait: waits for the file's lock; 1 once this process holds it, or a negative code. No kernel call waits for a
+ * lock and for a cancel too: a blocked flock held a pool thread and its task until the holder let go, whatever the
+ * task's limit was, and enough of them held every pool thread. So the task asks again, after 1 ms and then twice as long
+ * each time, to 64 ms. */
+enum { LOCK_LONGEST_MS = 64 };
 int64_t vok_system_file_lock_wait(int32_t *status, Vok_Context *context, int64_t handle) {
     Stream *file = find(status, handle, 1u << FILE_STREAM);
     if (!file) return 0;
@@ -948,10 +971,17 @@ int64_t vok_system_file_lock_wait(int32_t *status, Vok_Context *context, int64_t
     int fd = -1;
     int32_t error = vok_services_file_descriptor(context->world_services, file->resource, 0, &fd);
     if (error) return error;
-    /* Keep the descriptor alive across the blocking pool call so concurrent close() waits instead of closing a live fd. */
+    /* Keep the descriptor open across the waits: a close waits for this call instead. */
     file->positional++;
-    int64_t result = vok_native_work(status, context, lock_wait, &fd);
-    if (!*status && result == VOK_SERVICES_UNBOUND) result = lock_wait(&fd);
+    int64_t result = 0;
+    for (int64_t pause = 1; !*status; pause = pause < LOCK_LONGEST_MS ? pause * 2 : pause) {
+        int r;
+        do { r = flock(fd, LOCK_EX | LOCK_NB); } while (r < 0 && errno == EINTR);
+        if (r == 0) { result = 1; break; }
+        if (errno != EWOULDBLOCK) { result = -errno; break; }
+        if (file->closing) { result = UV_EBADF; break; }
+        *status = vok_task_sleep(context, pause);
+    }
     file->positional--;
     if (!file->positional && file->closer) vok_task_wake(file->closer);
     return *status ? 0 : result;
@@ -1079,17 +1109,17 @@ static int32_t ahead_on(Stream *stream, Vok_WorldServices *world) {
 }
 /* Bytes ahead, waiting for some: the count, 0 at the end, or a negative code. */
 static int64_t ahead_wait(int32_t *status, Vok_Context *context, Stream *stream) {
-    stream->timed_out = 0;
     while (stream->ahead_start == stream->ahead_end && !stream->ended) {
         if (stream->ahead_paused && ahead_resume(stream)) break;
-        int64_t deadline = deadline_of(stream);
-        if (deadline) { stream->deadline = deadline; timed(context, stream); }
+        Limit limit = {NULL, NULL, vok_task_current(context), deadline_of(stream), 0};
+        if (limit.deadline) limited(context, stream, &limit);
         stream->reader = vok_task_current(context);
         int32_t fault = vok_task_park(context);
         stream->reader = NULL;
+        if (limit.deadline) unlimited(stream, &limit);
         if (stream->closer) vok_task_wake(stream->closer);
         if (fault) { *status = fault; return 0; }
-        if (stream->timed_out) return UV_ETIMEDOUT;
+        if (limit.passed) return UV_ETIMEDOUT;
     }
     size_t count = stream->ahead_end - stream->ahead_start;
     /* At the end, an unfinished message put back will never finish: the
@@ -1106,18 +1136,27 @@ static void ahead_consume(Stream *stream, size_t count) {
             || (stream->ahead_start >= stream->ahead_size / 2) || (stream->ahead_size < AHEAD_MOST)))
         ahead_resume(stream);
 }
-/* Up to `size` bytes of the file or connection itself into `into`: the
- * count, 0 at the end, or a negative code. */
-/* Read up to `size` bytes into the stream's inbox: the count, 0 at the end,
- * or a negative code. The inbox is kept for the next read unless a cancelled
- * read still holds it. */
-static int64_t receive_inbox(int32_t *status, Vok_Context *context, Stream *stream, uint64_t size) {
+/* One task reads a socket or pipe at a time: the buffer that a read fills and the bytes it then copies are the
+ * stream's, and a second reader would replace the buffer under the first. A file has its own check (waiting). FRAME
+ * tells the reader; false when another task reads or the stream closes, with the error of the call. */
+static int read_begin(Stream *stream, const void *frame) {
+    if (stream->kind != FILE_STREAM && (stream->reading || stream->closing)) { stream->error = stream->closing ? UV_ECANCELED : UV_EBUSY; return 0; }
+    stream->reading = frame; enter(stream); return 1;
+}
+static void read_end(Stream *stream, const void *frame) { if (stream->reading == frame) stream->reading = NULL; leave(stream); }
+/* The stream's inbox with room for SIZE bytes, kept for the next read unless a cancelled read still holds it; NULL when
+ * out of memory. */
+static Vok_Buffer *inbox_for(Stream *stream, uint64_t size) {
     if (!stream->inbox || vok_buffer_size(stream->inbox) < size || !vok_buffer_data(stream->inbox)) {
         vok_buffer_release(stream->inbox);
         stream->inbox = vok_buffer_create(size < 16384 ? 16384 : size);
-        if (!stream->inbox) { *status = VOK_FAULT_MEMORY; return 0; }
     }
-    Vok_Buffer *buffer = stream->inbox;
+    return stream->inbox;
+}
+/* Read up to `size` bytes into the stream's inbox: the count, 0 at the end, or a negative code. */
+static int64_t receive_inbox(int32_t *status, Vok_Context *context, Stream *stream, uint64_t size) {
+    Vok_Buffer *buffer = inbox_for(stream, size);
+    if (!buffer) { *status = VOK_FAULT_MEMORY; return 0; }
     Wait wait = {vok_task_current(context), 0, {0}}; Vok_IOOp *operation = NULL; int32_t error;
     uint64_t now = 0;
     /* A cached file read completes here, without a pool hop. */
@@ -1127,9 +1166,8 @@ static int64_t receive_inbox(int32_t *status, Vok_Context *context, Stream *stre
         else error = vok_services_tcp_read(context->world_services, stream->tcp, buffer, 0, size, finished, &wait, &operation);
         if (error == UV_EOF) error = 0, wait.done = 1, wait.result.transferred = 0;
         else if (!error) {
-            if (stream->kind != FILE_STREAM) stream->read_op = operation;
+            if (stream->kind != FILE_STREAM && !wait.done) { stream->read_op = operation; wait.stream = stream; }
             *status = await_stream(context, stream, &wait, operation);
-            stream->read_op = NULL;
         }
     }
     if (!error && !*status) error = wait.result.status;
@@ -1140,6 +1178,8 @@ static int64_t receive_inbox(int32_t *status, Vok_Context *context, Stream *stre
     }
     return *status ? 0 : error ? error : count;
 }
+/* Up to `size` bytes of the file or connection itself into `into`: the
+ * count, 0 at the end, or a negative code. */
 static int64_t receive(int32_t *status, Vok_Context *context, Stream *stream, void *into, uint64_t size) {
     if (stream->reading_ahead) {
         int64_t count = ahead_wait(status, context, stream);
@@ -1161,6 +1201,7 @@ void vok_system_read(int32_t *status, Vok_Context *context, int64_t handle, int6
     if (limit <= 0) { stream->error = UV_EINVAL; return; }
     uint64_t size = limit > STREAM_READ_MAX_BYTES ? STREAM_READ_MAX_BYTES : (uint64_t)limit;
     int64_t count;
+    if (!read_begin(stream, &count)) return;
     if (!stream->layer && stream->reading_ahead) {
         count = ahead_wait(status, context, stream);
         if (count > limit) count = limit;
@@ -1172,7 +1213,7 @@ void vok_system_read(int32_t *status, Vok_Context *context, int64_t handle, int6
                 && (stream->ahead_size <= 2 * (size_t)count || count >= AHEAD_HAND)) {
                 stream->ahead_hint = stream->ahead_size;
                 int64_t *budget = (int64_t *)context; int64_t total = (int64_t)stream->ahead_size + 16;
-                while (total > budget[4]) if (!vok_memory_more(budget, total)) { *status = VOK_FAULT_MEMORY; return; }
+                while (total > budget[4]) if (!vok_memory_more(budget, total)) { *status = VOK_FAULT_MEMORY; read_end(stream, &count); return; }
                 budget[4] -= total;
                 out->address = (uint64_t)(uintptr_t)stream->ahead; out->length = count;
                 spare_drop(stream);
@@ -1194,13 +1235,14 @@ void vok_system_read(int32_t *status, Vok_Context *context, int64_t handle, int6
     } else {
         if (stream->scratch_size < size) {
             void *larger = realloc(stream->scratch, size);
-            if (!larger) { *status = VOK_FAULT_MEMORY; return; }
+            if (!larger) { *status = VOK_FAULT_MEMORY; read_end(stream, &count); return; }
             stream->scratch = larger; stream->scratch_size = size;
         }
         count = stream->layer->read(status, context, stream->layer_state, handle, stream->scratch, (int64_t)size);
         if (!*status && count > 0) owned(context, status, stream->scratch, count, out);
     }
     if (!*status && count < 0) stream->error = count;
+    read_end(stream, &count);
 }
 /* Ends the read another task waits in on socket or pipe HANDLE, if one waits: it fails with UV_ECANCELED, the stream
  * stays open, and later bytes go to the next read (Node's TLS wrap of a socket whose reader waits). 0, or a code. */
@@ -1208,7 +1250,8 @@ int64_t vok_system_read_cancel(int32_t *status, Vok_Context *context, int64_t ha
     (void)context;
     Stream *stream = find(status, handle, 1u << TCP_STREAM | 1u << PIPE_STREAM);
     if (!stream) return 0;
-    if (stream->read_op) vok_io_cancel(stream->read_op);
+    /* The cancelled read touches no buffer as it leaves, so another may begin before its task has run. */
+    if (stream->read_op) { vok_io_cancel(stream->read_op); stream->reading = NULL; }
     return 0;
 }
 /* At most `limit` bytes that a socket, pipe or POLLED device has now, without waiting: empty when it has none. One
@@ -1225,14 +1268,11 @@ void vok_system_read_ready(int32_t *status, Vok_Context *context, int64_t handle
     if (limit <= 0) { stream->error = UV_EINVAL; return; }
 #ifndef _WIN32
     if (stream->layer || stream->reading_ahead || !stream->tcp) return;
+    if (stream->reading || stream->closing) { stream->error = UV_EBUSY; return; }
     uint64_t size = limit > STREAM_READ_MAX_BYTES ? STREAM_READ_MAX_BYTES : (uint64_t)limit;
     int fd = -1; int32_t error = vok_services_unix_descriptor(context->world_services, stream->tcp, &fd);
     if (error) return;
-    if (!stream->inbox || vok_buffer_size(stream->inbox) < size || !vok_buffer_data(stream->inbox)) {
-        vok_buffer_release(stream->inbox);
-        stream->inbox = vok_buffer_create(size < 16384 ? 16384 : size);
-        if (!stream->inbox) { *status = VOK_FAULT_MEMORY; return; }
-    }
+    if (!inbox_for(stream, size)) { *status = VOK_FAULT_MEMORY; return; }
     ssize_t count = read(fd, vok_buffer_data(stream->inbox), (size_t)size);
     if (count > 0) owned(context, status, vok_buffer_data(stream->inbox), count, out);
     else if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) stream->error = -errno;
@@ -1363,9 +1403,12 @@ int64_t vok_system_write(int32_t *status, Vok_Context *context, int64_t handle, 
     if(stream->access&&!(stream->access&2))return UV_EBADF;
     /* print buffers in stdio: a write to a duplicated stdout must not overtake the lines printed before it. */
     if (stream->is_stdout) fflush(stdout);
+    if (stream->closing) return UV_ECANCELED;
     const void *data = (const void *)(uintptr_t)address;
-    return stream->layer ? stream->layer->write(status, context, stream->layer_state, handle, data, length)
-                         : transmit(status, context, stream, data, length);
+    enter(stream);
+    int64_t written = stream->layer ? stream->layer->write(status, context, stream->layer_state, handle, data, length)
+                                    : transmit(status, context, stream, data, length);
+    leave(stream); return written;
 }
 /* A queued write holds the program's bytes, not a copy: their buffer (count at data - 16) becomes shared, as a value
  * sent to another thread does, so its bytes leave the World's budget, and the write's reference is one more. A copy of
@@ -1460,7 +1503,8 @@ int64_t vok_system_try_write(int32_t *status, Vok_Context *context, int64_t hand
     if(stream->access&&!(stream->access&2))return UV_EBADF;
     int64_t sent = vok_services_tcp_try_write(context->world_services, stream->tcp, (const void *)(uintptr_t)address, (uint64_t)length);
     if (sent == UV_EAGAIN) return 0;
-    if (sent == UV_ENOSYS) return transmit(status, context, stream, (const void *)(uintptr_t)address, length);
+    if (sent != UV_ENOSYS) return sent;
+    enter(stream); sent = transmit(status, context, stream, (const void *)(uintptr_t)address, length); leave(stream);
     return sent;
 }
 /* Positional file I/O (pread and pwrite): each call owns its buffer and offset,
@@ -1604,7 +1648,11 @@ bool vok_system_close(int32_t *status, Vok_Context *context, int64_t handle) {
      * already be inside a non-cancellable OS read; do not invalidate its handle
      * or free its inbox. The caller resolves that operation before closing. */
     if((stream->kind==FILE_STREAM||stream->kind==DIRECTORY)&&(stream->waiting||stream->positional||stream->closer))return false;
-    if (stream->layer) stream->layer->finish(status, context, stream->layer_state, handle);
+    if (stream->layer) {
+        const uint32_t generation = stream->generation;
+        enter(stream); stream->layer->finish(status, context, stream->layer_state, handle); leave(stream);
+        if (!still(stream, generation)) return true;   /* another task closed it meanwhile */
+    }
     close_stream(context, stream); return true;
 }
 
@@ -1615,6 +1663,7 @@ int64_t vok_system_unread(int32_t *status, Vok_Context *context, int64_t handle,
     if (!vok_span_ok(address, length)) return UV_EINVAL;
     Stream *stream = find(status, handle, 1u << TCP_STREAM);
     if (!stream || length <= 0) return 0;
+    if (stream->closing) return UV_ECANCELED;
     if (stream->layer) return UV_EINVAL;
     int32_t error = ahead_on(stream, context->world_services);
     if (error) return error;
@@ -1739,7 +1788,8 @@ static void ready_close(Vok_Context *context, Ready *ready) {
     /* Connections waiting in the set close; one a task holds stays its own. */
     while (ready->member_head) {
         Stream *stream = ready->member_head;
-        if (stream->defer.task) leave_set(stream); else close_stream(context, stream);
+        /* One that another task closes now waits below its own close and leaves the set there: only take it out. */
+        if (stream->defer.task || stream->closing) leave_set(stream); else close_stream(context, stream);
     }
     ready_wake_all(ready); free(ready->waiters); ready->waiters = NULL;
 }
@@ -1779,6 +1829,7 @@ int64_t vok_system_ready_watch(int32_t *status, Vok_Context *context, int64_t ha
     Stream *self = find(status, handle, 1u << READY); Stream *stream = self ? find(status, connection, 1u << TCP_STREAM | 1u << CHANNEL) : NULL;
     if (!stream) return 0;
     Ready *ready = self->group;
+    if (stream->closing || self->closing) return UV_ECANCELED;
     if (stream->set && stream->set != ready) return UV_EBUSY;
     if (stream->kind == CHANNEL) {
         const int added = !stream->set;
@@ -1875,7 +1926,10 @@ void *vok_stream_layer_state(int32_t *status, int64_t handle, const Vok_StreamLa
 }
 int64_t vok_stream_receive(int32_t *status, Vok_Context *context, int64_t handle, void *into, int64_t limit) {
     Stream *stream = find(status, handle, 1u << TCP_STREAM);
-    return !stream ? 0 : limit <= 0 ? UV_EINVAL : receive(status, context, stream, into, (uint64_t)limit);
+    if (!stream) return 0;
+    if (limit <= 0) return UV_EINVAL;
+    enter(stream); int64_t count = receive(status, context, stream, into, (uint64_t)limit); leave(stream);
+    return count;
 }
 void vok_stream_until(int32_t *status, int64_t handle, int64_t until) {
     Stream *stream = find(status, handle, 1u << TCP_STREAM);
@@ -1883,7 +1937,9 @@ void vok_stream_until(int32_t *status, int64_t handle, int64_t until) {
 }
 int64_t vok_stream_transmit(int32_t *status, Vok_Context *context, int64_t handle, const void *data, int64_t length) {
     Stream *stream = find(status, handle, 1u << TCP_STREAM);
-    return stream ? transmit(status, context, stream, data, length) : 0;
+    if (!stream) return 0;
+    enter(stream); int64_t written = transmit(status, context, stream, data, length); leave(stream);
+    return written;
 }
 
 /* A name or numeric address as numeric addresses (64-byte slots); *count of them. */
@@ -1912,15 +1968,16 @@ static int32_t resolve(Vok_Context *context, int32_t *status, int64_t address, i
 }
 /* One connection attempt; 0 or a negative code, or a fault in *status. */
 static int32_t attempt(Vok_Context *context, int32_t *status, Stream *stream, const char *numeric, int64_t port) {
-    stream->tcp = vok_services_tcp_create(context->world_services);
-    if (!stream->tcp) { *status = VOK_FAULT_MEMORY; return 0; }
+    Vok_TCP *tcp = stream->tcp = vok_services_tcp_create(context->world_services);
+    if (!tcp) { *status = VOK_FAULT_MEMORY; return 0; }
     Wait wait = {vok_task_current(context), 0, {0}}; Vok_IOOp *operation = NULL;
-    int32_t error = vok_services_tcp_connect(context->world_services, stream->tcp, numeric, (uint16_t)port, finished, &wait, &operation);
+    int32_t error = vok_services_tcp_connect(context->world_services, tcp, numeric, (uint16_t)port, finished, &wait, &operation);
     if (error) return error;
-    /* A connect is cancelled by closing its handle (io.h); the caller closes. */
+    /* A connect is cancelled by closing its handle (io.h); the caller closes. A close of the stream by another task took
+     * the handle from it, and that close ends the connect. */
     while (!wait.done) {
         int32_t fault = vok_task_park(context);
-        if (fault && !wait.done) { *status = fault; close_tcp(context, stream); while (!wait.done) vok_task_settle(context); return 0; }
+        if (fault && !wait.done) { *status = fault; if (stream->tcp == tcp) close_tcp(context, stream); while (!wait.done) vok_task_settle(context); return 0; }
     }
     return wait.result.status;
 }
@@ -1941,7 +1998,7 @@ static void drop_attempt(Vok_Context *context, Vok_TCP *tcp, Wait *wait) {
 }
 static int64_t race(Vok_Context *context, int32_t *status, Stream *stream, const char *numeric, int64_t count, int64_t port) {
     Vok_TCP *tcp[VOK_RESOLVE_MAX] = {0}; Wait waits[VOK_RESOLVE_MAX]; int seen[VOK_RESOLVE_MAX] = {0};
-    Vok_Task *self = vok_task_current(context);
+    Vok_Task *self = vok_task_current(context); const uint32_t generation = stream->generation;
     Stagger stagger = {self, 1}; Vok_IOOp *timer = NULL;
     int64_t started = 0, failed = 0, winner = -1; int32_t error = UV_ECONNREFUSED, fault = 0;
     while (winner < 0 && !fault) {
@@ -1970,17 +2027,19 @@ static int64_t race(Vok_Context *context, int32_t *status, Stream *stream, const
     }
     if (!stagger.fired && timer) { vok_io_cancel(timer); while (!stagger.fired) vok_task_settle(context); }
     for (int64_t i = 0; i < started; i++) { if (i != winner && tcp[i]) drop_attempt(context, tcp[i], &waits[i]); }
+    /* The stream was closed meanwhile: its slot may be another's, which must not get this connection. */
+    if (winner >= 0 && !still(stream, generation)) { drop_attempt(context, tcp[winner], &waits[winner]); return fault ? (*status = fault, 0) : UV_ECANCELED; }
     if (fault) { *status = fault; return 0; }
     if (winner < 0) return error;
     stream->tcp = tcp[winner];
     return 0;
 }
-static int64_t connect_stream(int32_t *status, Vok_Context *context, Stream *stream, int64_t address, int64_t length, int64_t port) {
-    if (stream->tcp || stream->layer || stream->set) return UV_EISCONN;
-    if (port < 1 || port > 65535) return UV_EINVAL;
+static int64_t connect_address(int32_t *status, Vok_Context *context, Stream *stream, int64_t address, int64_t length, int64_t port) {
+    const uint32_t generation = stream->generation;
     char numeric[VOK_RESOLVE_MAX * 64]; int64_t count = 0;
     int32_t error = resolve(context, status, address, length, numeric, &count);
     if (error || *status) return error;
+    if (!still(stream, generation)) return UV_ECANCELED;
     if (count > 1 && vok_replay_mode == VOK_REPLAY_OFF) return race(context, status, stream, numeric, count, port);
     /* Each address in the resolver's order until one accepts (a name like
      * localhost may resolve to ::1 and 127.0.0.1). A recorded or replayed run keeps this order: its wakes are the
@@ -1988,9 +2047,21 @@ static int64_t connect_stream(int32_t *status, Vok_Context *context, Stream *str
     for (int64_t i = 0; i < count; i++) {
         error = attempt(context, status, stream, numeric + i * 64, port);
         if (*status) return 0;
+        if (!still(stream, generation)) return UV_ECANCELED;
         if (!error) return 0;
         close_tcp(context, stream);
+        if (!still(stream, generation)) return UV_ECANCELED;
     }
+    return error;
+}
+static int64_t connect_stream(int32_t *status, Vok_Context *context, Stream *stream, int64_t address, int64_t length, int64_t port) {
+    if (stream->tcp || stream->layer || stream->set) return UV_EISCONN;
+    if (stream->connecting) return UV_EALREADY;
+    if (stream->closing) return UV_ECANCELED;
+    if (port < 1 || port > 65535) return UV_EINVAL;
+    const uint32_t generation = stream->generation; stream->connecting = 1;
+    int64_t error = connect_address(status, context, stream, address, length, port);
+    if (stream->generation == generation) stream->connecting = 0;
     return error;
 }
 int64_t vok_system_socket(int32_t *status, Vok_Context *context, int64_t system) {
@@ -2082,8 +2153,12 @@ void vok_system_stream_pair(int32_t *status, Vok_Context *context, int64_t syste
         out->first = UV_EMFILE; return;
     }
 #else
-    // Close-on-exec by fcntl: macOS has no SOCK_CLOEXEC.
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) { out->first = -errno; return; }
+#ifdef SOCK_CLOEXEC
+    const int type = SOCK_STREAM | SOCK_CLOEXEC;   /* at once: a child that another thread starts now does not get it */
+#else
+    const int type = SOCK_STREAM;   /* macOS: by fcntl after */
+#endif
+    if (socketpair(AF_UNIX, type, 0, fds)) { out->first = -errno; return; }
     if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) || fcntl(fds[1], F_SETFD, FD_CLOEXEC)) {
         out->first = -errno; close(fds[0]); close(fds[1]); return;
     }
@@ -2106,7 +2181,7 @@ void vok_system_stream_pair(int32_t *status, Vok_Context *context, int64_t syste
 }
 /* A connected TCP or unix-domain stream's socket as a descriptor of its own (a duplicate), for another thread of this
  * process to take (vok_system_adopt), and the stream closed. A stream in a Ready set, with a layer (TLS) or with
- * bytes it read ahead cannot: those bytes and that state would stay here (UV_EBUSY). */
+ * bytes it read ahead or has still to send cannot: those bytes and that state would stay here (UV_EBUSY). */
 int64_t vok_system_release(int32_t *status, Vok_Context *context, int64_t handle) {
     Stream *stream = find(status, handle, 1u << TCP_STREAM);
     if (!stream) return 0;
@@ -2114,6 +2189,8 @@ int64_t vok_system_release(int32_t *status, Vok_Context *context, int64_t handle
     return UV_ENOSYS;
 #else
     if (!stream->tcp || stream->layer || stream->set || stream->ahead_end > stream->ahead_start) return UV_EBUSY;
+    /* Nor one that a task uses now, or whose queued writes the close would drop. */
+    if (stream->unsent || stream->inside || stream->closing) return UV_EBUSY;
     int fd = -1; int32_t error = vok_services_tcp_descriptor(context->world_services, stream->tcp, &fd);
     if (error) return error;
     int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
@@ -2207,11 +2284,13 @@ int64_t vok_system_send(int32_t *status, Vok_Context *context, int64_t handle, i
     Stream *stream = find(status, handle, 1u << DATAGRAM);
     if (!stream) return 0;
     if (port < 1 || port > 65535 || size < 0 || size > 65507 || !vok_span_ok(data, size)) return UV_EINVAL;
-    char numeric[VOK_RESOLVE_MAX * 64]; int64_t count = 0;
+    char numeric[VOK_RESOLVE_MAX * 64]; int64_t count = 0; const uint32_t generation = stream->generation;
     int32_t error = resolve(context, status, address, length, numeric, &count);
     if (error || *status) return error;
     Vok_Buffer *buffer = NULL;
     for (int64_t i = 0; i < count; i++) {
+        /* Closed while the name resolved or the last try waited: the slot may be another socket's. */
+        if (!still(stream, generation)) { error = UV_ECANCELED; break; }
         /* A socket with room takes the datagram now: no copy and no turn of the loop, which cost 46 us a datagram. */
         int64_t sent = vok_services_udp_try_send(context->world_services, stream->udp, numeric + i * 64, (uint16_t)port, (const void *)(uintptr_t)data, (uint64_t)size);
         if (sent >= 0) { error = 0; break; }
@@ -2691,10 +2770,18 @@ int64_t vok_system_exec(int32_t *status,Vok_Context *context,int64_t system,
         env[at]=profile_parent;if(at==count)env[at+1]=NULL;
     }
     vok_profile_exec();
-    for(int sig=1;sig<NSIG;sig++){if(sig!=SIGKILL&&sig!=SIGSTOP)signal(sig,sampled&&sig==SIGPROF?SIG_IGN:SIG_DFL);}
-    pthread_sigmask(SIG_SETMASK,&none,NULL);
+    /* A program that does not start leaves this one running: with its signals as they were, or its next write to a
+     * closed pipe ended it. */
+    struct sigaction before[NSIG];sigset_t masked;
+    for(int sig=1;sig<NSIG;sig++){
+        if(sigaction(sig,NULL,&before[sig]))before[sig].sa_handler=SIG_DFL;
+        if(sig!=SIGKILL&&sig!=SIGSTOP)signal(sig,sampled&&sig==SIGPROF?SIG_IGN:SIG_DFL);
+    }
+    pthread_sigmask(SIG_SETMASK,&none,&masked);
     vok_inputs_spawn(program,NULL,env);exec_path(program,args,env);
     result=-errno;
+    pthread_sigmask(SIG_SETMASK,&masked,NULL);
+    for(int sig=1;sig<NSIG;sig++)if(sig!=SIGKILL&&sig!=SIGSTOP)sigaction(sig,&before[sig],NULL);
 #endif
 done:
     free(program);free(argdata);free(envdata);free(args);free(adds);free(env);free(env_block);return result;
@@ -3189,6 +3276,7 @@ void vok_system_user(int32_t *status, Vok_Context *context, int64_t system, int6
     char text[2200]; int n = snprintf(text, sizeof text, "-1\n-1\n%s\n%s\n", name, home);
     system_text(status, context, text, n > 0 ? (size_t)n : 0, 0, out);
 #else
+    if (uid > UINT32_MAX) { out->error = UV_ENOENT; return; }
     struct passwd record, *found = NULL; size_t room = 4096; char *buffer = NULL; int error;
     for (;;) {
         char *grown = realloc(buffer, room); if (!grown) { free(buffer); *status = VOK_FAULT_MEMORY; return; }
@@ -3213,11 +3301,15 @@ void vok_system_credentials(int32_t *status, Vok_Context *context, int64_t syste
 #if defined(_WIN32)
     system_text(status, context, "-1 -1 -1 -1", 11, 0, out);
 #else
-    gid_t groups[1024]; int count = getgroups(1024, groups); if (count < 0) count = 0;
-    char text[64 + 1024 * 12]; int n = snprintf(text, sizeof text, "%lld %lld %lld %lld", (long long)getuid(),
+    /* As many groups as the process has (65536 at most): a fixed table of 1024 gave none past it. */
+    int most = getgroups(0, NULL); if (most < 0) { out->error = -errno; return; }
+    gid_t *groups = malloc(((size_t)most + 1) * sizeof *groups); size_t room = 128 + (size_t)most * 12; char *text = malloc(room);
+    if (!groups || !text) { free(groups); free(text); *status = VOK_FAULT_MEMORY; return; }
+    int count = getgroups(most, groups); if (count < 0) { out->error = -errno; free(groups); free(text); return; }
+    int n = snprintf(text, room, "%lld %lld %lld %lld", (long long)getuid(),
         (long long)geteuid(), (long long)getgid(), (long long)getegid());
-    for (int i = 0; i < count; i++) n += snprintf(text + n, sizeof text - (size_t)n, " %lld", (long long)groups[i]);
-    system_text(status, context, text, (size_t)n, 0, out);
+    for (int i = 0; i < count; i++) n += snprintf(text + n, room - (size_t)n, " %lld", (long long)groups[i]);
+    system_text(status, context, text, (size_t)n, 0, out); free(groups); free(text);
 #endif
 }
 /* System.userId: the id of the user (GROUP 0) or group (GROUP 1) named NAME, or a negative code. */
@@ -3240,6 +3332,8 @@ int64_t vok_system_set_credential(int32_t *status, Vok_Context *context, int64_t
 #if defined(_WIN32)
     (void)which; (void)id; return UV_ENOSYS;
 #else
+    /* An id is 32 bits, and all ones means "no change": a longer one, cut, could be 0. */
+    if (id < 0 || id >= UINT32_MAX) return UV_EINVAL;
     int done = which == 0 ? setuid((uid_t)id) : which == 1 ? seteuid((uid_t)id) : which == 2 ? setgid((gid_t)id) : setegid((gid_t)id);
     return done < 0 ? -errno : 0;
 #endif
@@ -3262,6 +3356,7 @@ int64_t vok_system_init_groups(int32_t *status, Vok_Context *context, int64_t sy
 #if defined(_WIN32)
     (void)group; return UV_ENOSYS;
 #else
+    if (group < 0 || group >= UINT32_MAX) return UV_EINVAL;
     return initgroups(name, (gid_t)group) < 0 ? -errno : 0;
 #endif
 }
@@ -3431,6 +3526,7 @@ void vok_system_priority(int32_t *status, Vok_Context *context, int64_t system, 
         : class == ABOVE_NORMAL_PRIORITY_CLASS ? -7 : class == BELOW_NORMAL_PRIORITY_CLASS ? 10
         : class == IDLE_PRIORITY_CLASS ? 19 : 0;
 #else
+    if (pid < 0 || pid > INT32_MAX) { out->error = UV_ESRCH; return; }
     /* -1 is a valid priority: only errno tells a failure. */
     errno = 0; int value = getpriority(PRIO_PROCESS, (id_t)pid);
     if (value == -1 && errno) out->error = -errno; else out->value = value;
@@ -3450,6 +3546,7 @@ int64_t vok_system_set_priority(int32_t *status, Vok_Context *context, int64_t s
     if (pid != 0) CloseHandle(process);
     return error;
 #else
+    if (pid < 0 || pid > INT32_MAX) return UV_ESRCH;
     return setpriority(PRIO_PROCESS, (id_t)pid, (int)priority) ? -errno : 0;
 #endif
 }

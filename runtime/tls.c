@@ -300,8 +300,12 @@ static int64_t engine_write(int32_t *status, Vok_Context *context, void *state, 
     int64_t error = engine_flush(status, context, engine, handle);
     return *status ? 0 : error < 0 ? error : length;
 }
+/* How long a close waits to tell a peer that does not read that the stream ends. */
+enum { CLOSE_NOTIFY_MS = 1000 };
 static void engine_finish(int32_t *status, Vok_Context *context, void *state, int64_t handle) {
     Engine *engine = state;
+    vok_stream_until(status, handle, vok_clock_ms() + CLOSE_NOTIFY_MS);
+    if (*status) return;
     vok_tls_end(status, context, engine->id, 1);
     if (!*status) engine_flush(status, context, engine, handle);
 }

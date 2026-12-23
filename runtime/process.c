@@ -675,6 +675,26 @@ void vok_fault_named(int32_t *status,Vok_Context *context,int64_t code,Vok_Owned
     void *data=vok_buffer_allocate(context,(uint64_t)length);if(!data){*status=VOK_FAULT_MEMORY;return;}
     memcpy(data,text,(size_t)length);*out=(Vok_OwnedSlice){(uint64_t)(uintptr_t)data,length};
 }
+/* A reader that closed the console (`vok work list | head -1`) ends the program as SIGPIPE ends a
+ * Unix filter: no fault (R006 was printed for every such pipe). Other write errors stay R006. */
+static int32_t console_failed(void) {
+    if (errno != EPIPE) return -1;
+#ifndef _WIN32
+    signal(SIGPIPE, SIG_DFL);
+    raise(SIGPIPE);
+#endif
+    _exit(128 + SIGPIPE);
+}
+/* A line of the program on standard output (STREAM 1) or standard error (2), checked by text.vok vok_console_print and
+ * written at once, as Node writes console.log: stdio held a file's or a pipe's output until its buffer filled or the
+ * program ended, and a training run's log stayed empty for hours. It goes through stdio, as the runtime's own reports
+ * and a loaded C library's output do, so their order stays. */
+int32_t vok_console_line(int32_t stream, const void *text, int64_t length) {
+    FILE *out = stream == 2 ? stderr : stdout;
+    if (length && fwrite(text, 1, (size_t)length, out) != (size_t)length) return console_failed();
+    return fputc('\n', out) == EOF || fflush(out) == EOF ? console_failed() : 0;
+}
+
 static int census_to_stderr(void *user,const char *bytes,size_t n){(void)user;return fwrite(bytes,1,n,stderr)==n;}
 /* After a memory-limit fault's stack, where the memory went (Memory.census): what the process holds, the World's
  * objects by type and the blocks by size, from static storage. Only the first such report prints one: each thread past

@@ -917,14 +917,16 @@ static void accept_complete(Vok_TCP *tcp,int32_t status,int fd) {
     tcp->accepting=NULL;
     if(!status){
         Vok_TCP *client=tcp->unix_socket?vok_unix_create(tcp->runtime,tcp->world):vok_tcp_create(tcp->runtime,tcp->world);
-        if(!client)status=VOK_IO_MEMORY;
-        else{
+        if(!client){
+            /* The connection of a descriptor ends; one that libuv holds stays counted for the next accept. */
+            status=VOK_IO_MEMORY;if(fd>=0)close(fd);
+        }else{
             if(fd<0)status=uv_accept((uv_stream_t *)&tcp->handle,(uv_stream_t *)&client->handle);
             else{status=tcp->unix_socket?uv_pipe_open(&client->pipe,fd):uv_tcp_open(&client->handle,fd);if(status)close(fd);}
             if(status){client->closing=1;client->close_callback=NULL;client->runtime->pending++;uv_close((uv_handle_t *)&client->handle,tcp_closed);}
             else{stream_options(client);client->connected=1;*operation->accepted=client;}
         }
-        if(fd<0)tcp->incoming--;
+        if(fd<0&&client)tcp->incoming--;
     }
     operation->status=status;complete(operation);
 }

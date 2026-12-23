@@ -24,7 +24,8 @@ static inline void *coroutine_stack_alloc(void (*on_exhausted)(void)) {
     void *stack = mmap(NULL, STACK_BYTES, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (stack == MAP_FAILED) on_exhausted();
-    mprotect(stack, coroutine_guard_bytes(), PROT_NONE);
+    /* With no guard a deep call would write below the stack. */
+    if (mprotect(stack, coroutine_guard_bytes(), PROT_NONE)) on_exhausted();
     return stack;
 }
 

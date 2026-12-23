@@ -30,7 +30,7 @@ typedef struct { Vok_OwnedSlice data; int64_t error; } Vok_SystemText;
 static inline int vok_span_ok(uint64_t address, int64_t length) {
     return length >= 0 && (length == 0 || address != 0);
 }
-/* A bounded NUL-terminated copy, or NULL for an invalid length or embedded NUL. */
+/* A bounded NUL-terminated copy, or NULL for an invalid length or embedded NUL (text.vok). */
 char *vok_cstring(char *out, size_t capacity, uint64_t address, int64_t length);
 /* count > 0 is the number of owners (generated code updates it); count < 0
  * marks an immortal buffer that is never freed (literals, host input). */

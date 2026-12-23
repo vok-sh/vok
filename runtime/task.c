@@ -52,14 +52,15 @@ void *vok_live_snapshot(void) {
  * begins with this count: the holders outside a running activation (a task's, thread's or parallel section's pin, and
  * the table a parked task resumes with). A running activation's table is its thread's vok_live_generation, which
  * vok_live_held reads directly; the frames below it hold only that table or their task's pin. */
-typedef struct { _Atomic int64_t holds; } LiveHolds;
+typedef struct { _Atomic int64_t holds; } LiveHolds;   /* the count in the low 32 bits, the releases so far above them */
+#define LIVE_RELEASED ((INT64_C(1) << 32) - 1)
 static LiveHolds *live_holds(void *publication) { return (LiveHolds *)((uintptr_t)publication & ~(uintptr_t)1); }
 static void live_hold(void *publication) {
     if (publication) atomic_fetch_add_explicit(&live_holds(publication)->holds, 1, memory_order_seq_cst);
 }
 /* Release a pin of vok_live_pin, or the hold of a parked task. */
 void vok_live_unpin(void *publication) {
-    if (publication) atomic_fetch_sub_explicit(&live_holds(publication)->holds, 1, memory_order_seq_cst);
+    if (publication) atomic_fetch_add_explicit(&live_holds(publication)->holds, LIVE_RELEASED, memory_order_seq_cst);
 }
 static void live_set(void *publication) { __atomic_store_n(&vok_live_generation, publication, __ATOMIC_RELEASE); }
 /* The threads whose vok_live_generation took a table from the newest publication (vok_live_acquire). A
@@ -103,17 +104,22 @@ void *vok_live_acquire(void) {
     } while (newest != vok_live_snapshot());
     return newest;
 }
-/* Whether PUBLICATION, no longer the newest, may still run. Threads are read before counts: a hold moves from a
- * count to a thread's table only by a store before the decrement, and back by an increment before the store. */
+/* Whether PUBLICATION, no longer the newest, may still run. A hold moves from the count to a thread's table by a store
+ * before the release, and back by an increment before the store, so a hold that the threads did not show is in the
+ * count, unless it was released between the two reads: then the count of releases changed, and both are read again. */
 int vok_live_held(void *publication) {
     atomic_thread_fence(memory_order_seq_cst);
-    int held = 0;
-    pthread_mutex_lock(&live_threads_lock);
-    held = live_untracked;
-    for (size_t i = 0; i < live_thread_count && !held; i++)
-        held = live_holds(__atomic_load_n(live_threads[i], __ATOMIC_SEQ_CST)) == publication;
-    pthread_mutex_unlock(&live_threads_lock);
-    return held || atomic_load_explicit(&live_holds(publication)->holds, memory_order_seq_cst) > 0;
+    for (;;) {
+        int64_t before = atomic_load_explicit(&live_holds(publication)->holds, memory_order_seq_cst);
+        pthread_mutex_lock(&live_threads_lock);
+        int held = live_untracked;
+        for (size_t i = 0; i < live_thread_count && !held; i++)
+            held = live_holds(__atomic_load_n(live_threads[i], __ATOMIC_SEQ_CST)) == publication;
+        pthread_mutex_unlock(&live_threads_lock);
+        int64_t after = atomic_load_explicit(&live_holds(publication)->holds, memory_order_seq_cst);
+        if (held || (uint32_t)after) return 1;
+        if (before >> 32 == after >> 32) return 0;
+    }
 }
 /* The table a task, thread or parallel frame starts with, held until vok_live_unpin. Inside a live call it is that
  * call's table. The work of the call itself (KEEP: an async call's task, a parallel frame) keeps it untagged, so it runs
@@ -139,7 +145,7 @@ int vok_live_replace(void *expected,void *publication) {
 }
 
 enum {
-    TASK_STACK_MIN_BYTES = 65536, TASK_STACK_DEFAULT_BYTES = 8 << 20,
+    TASK_STACK_MIN_BYTES = 65536, TASK_STACK_DEFAULT_BYTES = 8 << 20, TASK_STACK_MOST_BYTES = 1 << 30,
     TASK_SPARE_INITIAL_CAPACITY = 16, TASK_SPARE_IDLE_MS = 1000, TASK_TABLE_INITIAL_CAPACITY = 64,
     CHANNEL_TABLE_INITIAL_CAPACITY = 16, CHANNEL_MAX_CAPACITY = 1 << 24
 };
@@ -301,6 +307,7 @@ struct Vok_Task {
     Vok_TaskDefer *deferred;
     Vok_MemoryScope *memory_scope;  /* its innermost budget scope while it is parked */
     int64_t deadline_ms;  /* cooperative CPU deadline (coarse ms), 0 for none */
+    int64_t deadlines;    /* the Task.bounded calls it is in */
     uint64_t profile_id, profile_span;  /* its id and running span in the profile (profile.h), given when it first runs */
 #ifdef VOK_ASAN
     void *fake_stack;
@@ -369,7 +376,10 @@ static Vok_Scheduler *of(Vok_Context *context) {
 static size_t stack_bytes(void) {
     const char *text = vok_inputs_getenv("VOK_TASK_STACK");
     long long value = text ? strtoll(text, NULL, 10) : 0;
-    return value >= TASK_STACK_MIN_BYTES ? (size_t)value : (size_t)TASK_STACK_DEFAULT_BYTES;
+    if (value < TASK_STACK_MIN_BYTES) return (size_t)TASK_STACK_DEFAULT_BYTES;
+    /* Whole pages of every page size (64 KiB is the largest), or the guard below the stack could not be set. */
+    if (value > TASK_STACK_MOST_BYTES) value = TASK_STACK_MOST_BYTES;
+    return ((size_t)value + 65535) & ~(size_t)65535;
 }
 
 /* vok_module_hook: the running task counts the module initializers it runs (vok_task_defer). */
@@ -1040,7 +1050,10 @@ static int32_t await_done(Vok_Scheduler *scheduler, Vok_Task *task, int cancella
         task->joiners++; atomic_fetch_add_explicit(&scheduler->joining, 1, memory_order_relaxed);
         int32_t status = park_task(scheduler, cancellable);
         atomic_fetch_sub_explicit(&scheduler->joining, 1, memory_order_relaxed); task->joiners--;
-        if (status) { unwait(task, self); return status; }
+        /* Woken by something else than its end (a cancel, a parent that ends): left in the list, SELF would be put in
+         * it twice, and the waiters behind it lost. */
+        if (task->state != TASK_DONE) unwait(task, self);
+        if (status) return status;
     }
     return 0;
 }
@@ -1048,7 +1061,9 @@ static int32_t await_done(Vok_Scheduler *scheduler, Vok_Task *task, int cancella
  * id it had is never found again, and the next spawn reuses it. */
 static void release_slot(Vok_Scheduler *scheduler, Vok_Task *task) {
     if (task->slot < 0) return;
-    scheduler->table[task->slot] = NULL; scheduler->generations[task->slot]++;
+    scheduler->table[task->slot] = NULL; 
+    /* 31 bits, for an id is a positive i64: past them the slot's ids were refused as ended. */
+    scheduler->generations[task->slot] = (scheduler->generations[task->slot] + 1) & INT32_MAX;
     if (scheduler->free_count == scheduler->free_capacity) {
         int64_t capacity = scheduler->free_capacity ? scheduler->free_capacity * 2 : TASK_TABLE_INITIAL_CAPACITY;
         int64_t *grown = realloc(scheduler->free_slots, (size_t)capacity * sizeof(*grown));
@@ -1059,7 +1074,8 @@ static void release_slot(Vok_Scheduler *scheduler, Vok_Task *task) {
     task->slot = -1;
 }
 static void forget_children(Vok_Scheduler *scheduler, Vok_Task *parent);
-/* Free a finished record and its children's: their stacks are gone already. */
+/* Free a finished record and its children's: their stacks are gone already. A child that another task still waits for
+ * leaves its parent and is freed after that task woke (free_retired). */
 static void forget(Vok_Scheduler *scheduler, Vok_Task *child) {
     forget_children(scheduler, child);
     if (child->drop) child->drop(scheduler->context, child->box, !child->started ? VOK_TASK_DROP_CLOSURE : child->fault == 0 && !child->taken ? VOK_TASK_DROP_RESULT : VOK_TASK_DROP_EMPTY);
@@ -1081,7 +1097,14 @@ static void forget(Vok_Scheduler *scheduler, Vok_Task *child) {
 }
 static void forget_children(Vok_Scheduler *scheduler, Vok_Task *parent) {
     Vok_Task *child = parent->children; parent->children = NULL;
-    while (child) { Vok_Task *next = child->sibling; forget(scheduler, child); child = next; }
+    while (child) {
+        Vok_Task *next = child->sibling;
+        if (child->joiners) {
+            release_slot(scheduler, child);
+            child->sibling = scheduler->retired; child->previous_sibling = NULL; scheduler->retired = child;
+        } else forget(scheduler, child);
+        child = next;
+    }
 }
 /* A done record whose join or take was its last use: out of its parent's
  * list and the table now, freed at the next task call, after the caller
@@ -1152,6 +1175,8 @@ int vok_task_defer_root(Vok_Context *context, Vok_TaskDefer *defer) {
     return 1;
 }
 static void run_deferred(Vok_Scheduler *scheduler, Vok_Task *self) {
+    /* A cancelled task ran no `finally`: the bounded calls it was in end here, or the watchdog looked for them for good. */
+    if (self->deadlines) { atomic_fetch_sub_explicit(&deadlines_active, self->deadlines, memory_order_acq_rel); self->deadlines = 0; }
     while (self->deferred) { Vok_TaskDefer *defer = self->deferred; vok_task_undefer(defer); defer->run(scheduler->context, defer); }
 }
 void vok_task_entry(void) {
@@ -1479,9 +1504,9 @@ int64_t vok_task_deadline(int32_t *status, Vok_Context *context, int64_t millise
         watch(scheduler);
         int64_t prev = self->deadline_ms;
         int64_t now = vok_clock_ms();
-        int64_t target = now + milliseconds;
+        int64_t target = milliseconds > INT64_MAX - now ? INT64_MAX : now + milliseconds;
         if (prev > 0 && prev < target) target = prev;
-        self->deadline_ms = target;
+        self->deadline_ms = target; self->deadlines++;
         if (now < target) {
             atomic_fetch_and_explicit((_Atomic int64_t *)&context->grants, ~((int64_t)VOK_GRANT_TIMEOUT), memory_order_relaxed);
         }
@@ -1502,7 +1527,7 @@ int64_t vok_task_deadline(int32_t *status, Vok_Context *context, int64_t millise
     } else {
         atomic_fetch_and_explicit((_Atomic int64_t *)&context->grants, ~((int64_t)VOK_GRANT_TIMEOUT), memory_order_relaxed);
     }
-    atomic_fetch_sub_explicit(&deadlines_active, 1, memory_order_acq_rel);
+    if (self->deadlines > 0) { self->deadlines--; atomic_fetch_sub_explicit(&deadlines_active, 1, memory_order_acq_rel); }
     return 0;
 }
 /* Task.turn: changes each time a task of this thread leaves the CPU (a wait, a yield, a switch). Until it changes, the
@@ -1694,13 +1719,8 @@ static int32_t await_thread(Vok_Scheduler *scheduler, Thread *thread, int cancel
     if (!thread->charged) { thread->charged = 1; scheduler->context->memory_remaining -= thread->held; }
     return 0;
 }
-/* The spawning task's end: cancel the thread if it still runs and wait for it,
- * drop a result nobody took (one that never ran still owns its closure),
- * forget the record. */
-static void thread_at_end(Vok_Context *context, Vok_TaskDefer *defer) {
-    Thread *thread = (Thread *)defer; Vok_Scheduler *scheduler = of(context);
-    if (!thread->ended) cancel_thread(thread);
-    await_thread(scheduler, thread, 0);
+/* Drop a result nobody took (one that never ran still owns its closure) and free the record. */
+static void forget_thread(Vok_Context *context, Thread *thread) {
     /* A fault nobody joined is printed here, as main's is. */
     if (thread->report) { fflush(stdout); fputs(thread->report, stderr); free(thread->report); }
     if (!thread->taken) thread->drop(context, thread->box, thread->ran == 2 ? VOK_TASK_DROP_RESULT : thread->ran == 1 ? VOK_TASK_DROP_EMPTY : VOK_TASK_DROP_CLOSURE);
@@ -1708,7 +1728,8 @@ static void thread_at_end(Vok_Context *context, Vok_TaskDefer *defer) {
     vok_value_code_release(thread->code_layout);
     vok_live_unpin(thread->live_generation); free(thread->box); free(thread);
 }
-/* A consumed thread no longer belongs to its spawner's end. Keep its box until the next task call, as for Task.take. */
+/* A thread that a join took or whose spawner ended no longer belongs to its spawner's end. Keep its box until the next
+ * task call, as for Task.take, and its record while a task waits for it. */
 static void retire_thread(Vok_Scheduler *scheduler,Thread *thread) {
     if(thread->retired)return;
     thread->retired=1;vok_task_undefer(&thread->defer);
@@ -1720,9 +1741,18 @@ static void free_retired_threads(Vok_Scheduler *scheduler) {
     while(thread){
         Thread *next=thread->next;
         if(thread->joiners){thread->next=scheduler->retired_threads;scheduler->retired_threads=thread;}
-        else thread_at_end(scheduler->context,&thread->defer);
+        else forget_thread(scheduler->context,thread);
         thread=next;
     }
+}
+/* The spawning task's end: cancel the thread if it still runs and wait for it. The wait counts as a joiner, for a join
+ * by another task may retire the thread meanwhile. */
+static void thread_at_end(Vok_Context *context, Vok_TaskDefer *defer) {
+    Thread *thread = (Thread *)defer; Vok_Scheduler *scheduler = of(context);
+    if (!thread->ended) cancel_thread(thread);
+    thread->joiners++; await_thread(scheduler, thread, 0); thread->joiners--;
+    if (thread->retired) return;
+    if (thread->joiners) retire_thread(scheduler, thread); else forget_thread(context, thread);
 }
 int32_t vok_thread_spawn(Vok_Context *context, Vok_ThreadRun run, Vok_TaskDrop drop, uint64_t box_size,
                              const Vok_ValueLayout *result, const Vok_ValueLayout *closure_layout,
@@ -1778,7 +1808,7 @@ int32_t vok_thread_join(Vok_Context *context, int64_t id, int64_t *fault) {
     int32_t status = await_thread(scheduler, thread, 1);
     thread->joiners--;
     if (status) return status;
-    if (thread->retired) return refuse("Thread.join: another join took the thread while this one waited");
+    if (thread->retired) return refuse("Thread.join: another join took the thread, or the task that started it ended, while this one waited");
     *fault = thread->fault;
     if (thread->fault) {
         free(scheduler->joined); scheduler->joined = thread->report; thread->report = NULL;
@@ -1967,12 +1997,15 @@ static int32_t wait_local(Vok_Context *context, Channel *channel, Waiter *self, 
     self->receiving = receiving; self->handed = 0; self->next = NULL; self->listed = 1;
     waiter_append(channel, self);
     if (vok_profile_on) { vok_profile_reason = PROFILE_FOR_CHANNEL; vok_profile_resource = ((int64_t)channel->generation << 32) | channel->index; }
+    const uint32_t generation = channel->generation;
     int32_t status = vok_task_park(context);
+    /* The channel ended while SELF was parked, and its slot may serve another by now: what it counts is not SELF's. */
+    const int same = channel->generation == generation;
     if (self->listed) {
-        waiter_remove(channel, self);
+        if (same) waiter_remove(channel, self);
         self->listed = 0;
     }
-    if (status && self->handed) { self->handed = 0; channel->reserved--; wake_channel(channel); }
+    if (status && self->handed && same) { self->handed = 0; channel->reserved--; wake_channel(channel); }
     release_closed(context, channel);
     return status;
 }
@@ -1989,6 +2022,7 @@ static int32_t wait_channel_until(Vok_Context *context, Channel *channel, const 
     Vok_Scheduler *scheduler = of(context);
     if (vok_services_signal_open(scheduler->world, 0, signalled, &self, &self.signal)) return VOK_FAULT_MEMORY;
     waiter_append(channel, &self);
+    const uint32_t generation = channel->generation;
     pthread_mutex_unlock(&channel->lock);
     int32_t status = 0;
     while (!self.fired && !status && !(stop && *stop)) {
@@ -2007,7 +2041,8 @@ static int32_t wait_channel_until(Vok_Context *context, Channel *channel, const 
         while (!self.fired) park_task(scheduler, 0);
     }
     pthread_mutex_lock(&channel->lock);
-    if (status && self.handed) { self.handed = 0; channel->reserved--; wake_channel(channel); }
+    /* Another channel may have its slot by now, as in wait_local. */
+    if (status && self.handed && channel->generation == generation) { self.handed = 0; channel->reserved--; wake_channel(channel); }
     if (handed) *handed = self.handed;
     return status;
 }
@@ -2413,7 +2448,7 @@ int32_t vok_channel_exchange(Vok_Context *context, int64_t to, int64_t back, con
     if (link) {
         Waiter *waiter = *link;
         if (size > 0) memcpy(waiter->into, value, (size_t)size);
-        waiter->delivered = 1; waiter->listed = 0; *link = waiter->next;
+        waiter_remove(channel, waiter); waiter->delivered = 1; waiter->listed = 0;
         enqueue_next(waiter->task); *sent = 1;
         if (size > 0) memset(value, 0, (size_t)size);
     } else {

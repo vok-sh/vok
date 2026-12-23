@@ -1056,7 +1056,7 @@ Functions:
 | `writeF64(out, x)` | Appends the shortest digits of `string(x)` without a temporary string (Schubfach). |
 | `fixed(x, digits)` | The `%.*f` of printf: exact, with ties to even. |
 | `radix(n, base)` | `n` in base `base`. |
-| `base64Encode`, `base64Decode` | Base64. The runtime uses AVX2 when the CPU has it. |
+| `base64Encode`, `base64Decode` | Base64, 48 bytes a SIMD step. |
 | `base64UrlEncode`, `base64UrlDecode` | Unpadded URL-safe Base64. Decoding refuses noncanonical text. |
 | `hexEncode(bytes)` | Lowercase hexadecimal. |
 | `hexDecode(text)` | `Option<bytes>`. It accepts upper and lower case and whole bytes, also empty input. It rejects odd widths, white space, prefixes and non-hex characters before it allocates. |

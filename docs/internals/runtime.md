@@ -29,9 +29,7 @@ runtime gives storage, handles and I/O through a narrow `vok_*` C ABI.
 | `census.c` | Allocation-free memory census formatting, including the report after a memory-limit fault. Its fixed arrays and C callback sink work in the native and Wasm runtime. |
 | `io.c` | The only event loop, on pinned libuv 1.53.1 (commit `eb497c58`). Timers, files, TCP connect, listen and accept, DNS, cancellation tokens. |
 | `fs.c` | Files scoped by capability: attenuating grants, directory-relative opens that do not follow links, file size and time, directory creation, remove and list. |
-| `text.c` | Console output (with the console grant of the call) and the shared checked C-string boundary. Native byte and f32 copies use `text.vok`, with one width-aware count check and the existing buffer allocator. |
 | `native.c` | Library loading, C calls and callbacks, native releases and platform allocation/free. Byte and f32 copies use `text.vok`; cache-range validation and iteration use `memory.vok` and the target's cache instructions. |
-| `base64.c` | Base64. It is freestanding: the native and the Wasm runtime both link it. Refer to [Base64 in C](#base64-in-c). |
 | `isolate.c` | A process confines itself at start: `isolated` (namespaces, its folder as root, no capabilities, seccomp, no new machine code) or confined to some files and the network ([SYSTEM](system.md#confinement)). |
 | `machine.c` | `vok/machine`, the one owner of the host's CPU facts: the instruction-set features, capped at the `cpu.vok` level (no AVX-512 under `VOK_CPU=v3`), integer matrix capabilities, the CPUs of the process's affinity, each cache instance and the CPUs that share it, and the memory nodes. It reads them once a process (sysfs on Linux, sysctl on macOS). |
 | `matrix.c` | `vok/math` signed-byte matrix panels and products. One panel layout feeds portable, AVX2, AVX-VNNI, AVX-512 VNNI, AMX INT8 and Arm dot-product kernels. The caller partitions rows or columns across workers. AMX checks tile-data permission on each calling thread and releases its tile state before return. |
@@ -48,12 +46,6 @@ runtime gives storage, handles and I/O through a narrow `vok_*` C ABI.
 | `bare.c`, `bare.h` | The Wasm runtime: malloc over the runtime's blocks, one World, the console and the arguments. The runtime package and `census.c` are built with it, against the headers of `libc/include`. Refer to [Wasm](#wasm). |
 | `wasm.c`, `wasm.mjs` | The Wasm host of `bare.c` (wasm64), and its host calls. |
 | `libc/` | The C library of static Linux programs, in Vok, and its headers. Refer to [Without a system C library](#without-a-system-c-library). |
-
-### Base64 in C
-
-Base64 stays in C: a Vok version must come within 1.3 times of the AVX2 C on 30 MB and on 64 KB
-(`bench/compiler/perf`). `string()` validates its output, so an encoder that gives ASCII by construction still pays
-for that check.
 
 ### Without a system C library
 

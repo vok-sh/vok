@@ -204,12 +204,9 @@ static void decimal(int32_t stream, uint64_t value, int negative) {
     char text[24]; for (int i = 0; i < count; i++) text[i] = digits[count - 1 - i];
     put(stream, text, (uint64_t)count);
 }
-int32_t vok_console_print(Vok_Context *ctx, int32_t stream, uint64_t address, int64_t length) {
-    if (!(ctx->grants & VOK_GRANT_CONSOLE)) return VOK_FAULT_CONSOLE;
-    if (!vok_span_ok(address, length)) return VOK_FAULT_OVERFLOW;
-    put(stream, (const void *)(uintptr_t)address, (uint64_t)length);
-    put(stream, "\n", 1);
-    return 0;
+/* The console of text.vok vok_console_print. */
+int32_t vok_console_line(int32_t stream, const void *text, int64_t length) {
+    put(stream, text, (uint64_t)length); put(stream, "\n", 1); return 0;
 }
 static void code(int32_t stream, int32_t status) {
     if (status >= 0 && status < 100) put(stream, status < 10 ? "00" : "0", status < 10 ? 2 : 1);

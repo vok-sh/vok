@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // JavaScript leaf of sdk/sys/text.vok: the natives that bytes, base64 and decimal numbers need. Ranges that the C runtime
-// faults on (runtime/text.vok) throw here; the decoder accepts exactly what runtime/base64.c accepts. Node and Bun have
+// faults on (runtime/text.vok) throw here; the decoder accepts exactly what core/text.vok base64Decode accepts. Node and Bun have
 // Buffer; a browser (the page client, app/client) has none and takes the paths that need no Buffer.
 
 const Buffer = globalThis.Buffer;
@@ -52,13 +52,13 @@ export function vok_bytes_join(prefix, parts, spans) {
     }
     return out;
 }
-/** base64Encode: DATA as padded base64 text. Never fails. */
-export function vok_text_base64_encode(data) {
-    return { text: Buffer !== undefined ? view(data).toString("base64") : btoa(latin1(data)), error: 0 };
+/** sdk/sys/text.vok hostBase64Encode: DATA as padded base64 text. */
+export function hostBase64Encode(data) {
+    return Buffer !== undefined ? view(data).toString("base64") : btoa(latin1(data));
 }
 
-/** base64Decode: TEXT (UTF-8 bytes) as the bytes it encodes. error 1 when it is not padded base64. */
-export function vok_text_base64_decode(text) {
+/** sdk/sys/text.vok hostBase64Decode: TEXT (UTF-8 bytes) as the bytes it encodes. error 1 when it is not padded base64. */
+export function hostBase64Decode(text) {
     const none = { data: new Uint8Array(0), error: 1 };
     if (text.length % 4 !== 0) { return none; }
     if (text.length === 0) { return { data: new Uint8Array(0), error: 0 }; }
