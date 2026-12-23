@@ -1080,6 +1080,23 @@ static void over(int signal_number) {
     _exit(1);
 }
 #endif
+/* What a test printed (CAUGHT) to OUT as `| ` lines. */
+static void write_caught(FILE *out,int caught) {
+    lseek(caught,0,SEEK_SET);FILE *text=fdopen(dup(caught),"r");char line[4096];int start_of_line=1;
+    while(text&&fgets(line,sizeof line,text)){fprintf(out,"%s%s",start_of_line?"| ":"",line);start_of_line=strchr(line,'\n')!=NULL;}
+    if(!start_of_line)fputc('\n',out);
+    if(text)fclose(text);
+}
+/* The test that runs now, and where its verdict goes. A test that ends the program (sys.exit, sys.fail) returns to no
+ * one: its message stayed in the caught output, and the run said only that the verdict was incomplete. */
+static const Vok_Test *running_test=NULL;static FILE *running_out=NULL;static int running_caught=-1;static int64_t running_process=0;
+static void ended_in_test(void) {
+    const Vok_Test *test=running_test;
+    if(!test||running_process!=(int64_t)getpid())return;
+    running_test=NULL;fflush(stdout);fflush(stderr);
+    fprintf(running_out,"fail %lld 0 ended the program\t%s\n",(long long)test->fingerprint,test->name);
+    write_caught(running_out,running_caught);fflush(running_out);
+}
 /* One test in its own World, its output (prints and a fault's trace) caught in CAUGHT and kept only for a failure. Its
  * line, a tab and its NAME last (a vitest test's name has spaces), then the caught output as `| ` lines, go to OUT:
  * `ok|fail FINGERPRINT MILLISECONDS [reason]`, or `skip|todo FINGERPRINT 0` for a test marked so (vok/test
@@ -1090,6 +1107,8 @@ static void note_test(char kind,const Vok_Test *test) {
     char mark[32];int n=snprintf(mark,sizeof mark,"%lld",(long long)test->fingerprint);vok_inputs_note(kind,-1,mark,(size_t)n);
 }
 static int run_test(FILE *out,int caught,const Vok_Test *test) {
+    static int watched=0;
+    if(!watched){watched=1;atexit(ended_in_test);}
     fflush(stdout);fflush(stderr);
     /* A program that a test starts must not inherit these copies: a browser that outlived its test held the runner's pipe
      * open, and the runner waited for its end for hours. */
@@ -1100,6 +1119,7 @@ static int run_test(FILE *out,int caught,const Vok_Test *test) {
     atomic_store_explicit(&test_limit_slot,&vok_test_limit_ms,memory_order_release);
 #endif
     note_test('t',test);
+    running_test=test;running_out=out;running_caught=caught;running_process=(int64_t)getpid();
 #ifndef _WIN32
     over_length=snprintf(over_line,sizeof over_line,"fail %lld 0 over its time limit: split it\t%s\n",
         (long long)test->fingerprint,test->name);
@@ -1112,6 +1132,7 @@ static int run_test(FILE *out,int caught,const Vok_Test *test) {
     const int64_t compiled_before=vok_function_compile_ns();
     struct timespec start,end;clock_gettime(CLOCK_MONOTONIC,&start);
     int64_t result,leaked;int32_t status=run_once(test->run,&result,&leaked,0);
+    running_test=NULL;
     note_test('d',test);
 #ifndef _WIN32
     alarm(0);
@@ -1146,10 +1167,7 @@ static int run_test(FILE *out,int caught,const Vok_Test *test) {
     else if(!result)fprintf(out,"fail %lld %lld false\t%s\n",fingerprint,ms,name);
     else if(leaked)fprintf(out,"fail %lld %lld leaked %lld\t%s\n",fingerprint,ms,(long long)leaked,name);
     else fprintf(out,"fail %lld %lld %lld soft expectations failed\t%s\n",fingerprint,ms,(long long)vok_test_soft,name);
-    lseek(caught,0,SEEK_SET);FILE *text=fdopen(dup(caught),"r");char line[4096];int start_of_line=1;
-    while(text&&fgets(line,sizeof line,text)){fprintf(out,"%s%s",start_of_line?"| ":"",line);start_of_line=strchr(line,'\n')!=NULL;}
-    if(!start_of_line)fputc('\n',out);
-    if(text)fclose(text);
+    write_caught(out,caught);
     return 1;
 }
 #if !defined(_WIN32) && !defined(__APPLE__)
