@@ -1,6 +1,38 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+#ifdef VOK_LIVE_DISPATCH_ONLY
+/* Standalone archive member for static Linux runtime archives: live hosts
+ * (--whole-archive) extract vok_live_try_enter and dispatch into vokLiveMain,
+ * while standalone AOT executables leave the weak reference NULL so --gc-sections
+ * drops vokLiveMain, vok_live_program, vok_live_bundle, vok_test_main, and loader. */
+#include <stdint.h>
+#include <string.h>
+extern int vok_live_program(char *generation, size_t room);
+extern int32_t vokLiveMain(int32_t argc, char **argv) __attribute__((weak));
+int vok_live_try_enter(int argc, char **argv, int *status_out) {
+    static int live_entered = 0;
+    if (!live_entered && vokLiveMain) {
+        char live_gen[4096];
+        if (vok_live_program(live_gen, sizeof live_gen) == 1) {
+            live_entered = 1;
+            *status_out = vokLiveMain(argc, argv);
+            return 1;
+        }
+        if (argc >= 2 && argv && argv[1] && (strcmp(argv[1], "--prebuilt") == 0 || strcmp(argv[1], "--run-tests") == 0)) {
+            live_entered = 1;
+            *status_out = vokLiveMain(argc, argv);
+            return 1;
+        }
+        if (argc >= 4 && argv && argv[1] && strcmp(argv[1], "_live_exec") == 0) {
+            live_entered = 1;
+            *status_out = vokLiveMain(argc - 1, argv + 1);
+            return 1;
+        }
+    }
+    return 0;
+}
+#else
 /* One owner for running Vok entry points: the process main, the test
  * runner and the live host all open a World, call an entry in an activation
  * that holds the console and the memory limit, and check that every buffer
@@ -990,9 +1022,16 @@ int vok_run_main(Vok_Entry entry,int32_t kind,int argc,char **argv) {
     /* Confined children re-exec this binary with vok:confined-child; handle before live host or CLI dispatch. */
     if(argc>=3&&argv&&argv[1]&&strcmp(argv[1],"vok:confined-child")==0)return vok_win32_confined_child();
     const Vok_LiveMain vokLiveMain=live_main();
+#elif defined(VOK_LIVE_DISPATCH_SPLIT)
+    extern int vok_live_try_enter(int argc, char **argv, int *status_out) __attribute__((weak));
+    if (vok_live_try_enter) {
+        int live_status = 0;
+        if (vok_live_try_enter(argc, argv, &live_status)) return live_status;
+    }
 #else
     extern int32_t vokLiveMain(int32_t argc, char **argv) __attribute__((weak));
 #endif
+#ifndef VOK_LIVE_DISPATCH_SPLIT
     static int live_entered = 0;
     if (!live_entered && vokLiveMain) {
         char live_gen[4096];
@@ -1009,6 +1048,7 @@ int vok_run_main(Vok_Entry entry,int32_t kind,int argc,char **argv) {
             return vokLiveMain(argc - 1, argv + 1);
         }
     }
+#endif
     vok_spawn_dies_with_parent=1;
     vok_limits_enter_if_asked();  /* before any of its code: nothing starts outside */
     (void)vok_cpu_level();  /* a wrong VOK_CPU stops the program here, not at its first vector call */
@@ -1882,3 +1922,4 @@ __attribute__((constructor)) static void start_replay_and_inputs(void) {
     vok_replay_start();
     vok_inputs_start();
 }
+#endif

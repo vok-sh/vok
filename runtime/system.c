@@ -232,8 +232,14 @@ static char *ahead_new(Stream *stream, size_t size) {
     }
     return ahead_resize(NULL, size, &stream->ahead_size);
 }
+#ifdef _WIN32
+static inline int sys_errno(int e) { return uv_translate_sys_error(e); }
+#else
+static inline int sys_errno(int e) { return e > 0 ? -e : e; }
+#endif
 typedef int32_t (*TcpCloseFn)(Vok_WorldServices *, Vok_TCP *, Vok_IOCallback, void *);
 typedef int32_t (*TcpIoFn)(Vok_WorldServices *, Vok_TCP *, Vok_Buffer *, uint64_t, uint64_t, Vok_IOCallback, void *, Vok_IOOp **);
+typedef int32_t (*FsIoFn)(Vok_WorldServices *, Vok_File, Vok_Buffer *, uint64_t, uint64_t, int64_t, Vok_IOCallback, void *, Vok_IOOp **);
 typedef int64_t (*TcpTryWriteFn)(Vok_WorldServices *, Vok_TCP *, const void *, uint64_t);
 typedef int32_t (*UdpCloseFn)(Vok_WorldServices *, Vok_UDP *, Vok_IOCallback, void *);
 typedef int32_t (*IoCancelFn)(Vok_IOOp *);
@@ -251,6 +257,8 @@ typedef void (*LimitedFn)(Vok_Context *, Stream *, struct Limit *);
 static _Atomic(TcpCloseFn) tcp_close_hook;
 static _Atomic(TcpIoFn) tcp_read_hook;
 static _Atomic(TcpIoFn) tcp_write_hook;
+static _Atomic(FsIoFn) fs_read_hook;
+static _Atomic(FsIoFn) fs_write_hook;
 static _Atomic(TcpTryWriteFn) tcp_try_write_hook;
 static _Atomic(UdpCloseFn) udp_close_hook;
 static _Atomic(IoCancelFn) io_cancel_hook;
@@ -266,7 +274,16 @@ static _Atomic(AheadConsumeFn) ahead_consume_hook;
 static _Atomic(AheadResumeFn) ahead_resume_hook;
 static _Atomic(LimitedFn) limited_hook;
 
+/* Async file/cancel hooks: only registered by callers that already pull in libuv
+ * (sockets, listeners, timers, spawn, sync/truncate, descriptor imports), so sync-only
+ * programs reading/writing regular files drop libuv completely. */
+static inline void register_fs_async(void) {
+    atomic_store_explicit(&io_cancel_hook, vok_io_cancel, memory_order_release);
+    atomic_store_explicit(&fs_read_hook, vok_services_fs_read, memory_order_release);
+    atomic_store_explicit(&fs_write_hook, vok_services_fs_write, memory_order_release);
+}
 static inline void register_tcp_ops(void) {
+    register_fs_async();
     atomic_store_explicit(&tcp_close_hook, vok_services_tcp_close, memory_order_release);
     atomic_store_explicit(&tcp_read_hook, vok_services_tcp_read, memory_order_release);
     atomic_store_explicit(&tcp_write_hook, vok_services_tcp_write, memory_order_release);
@@ -277,9 +294,36 @@ static inline void bind_tcp(Stream *stream, Vok_TCP *tcp) {
     stream->tcp = tcp;
 }
 static inline void bind_udp(Stream *stream, Vok_UDP *udp) {
+    register_fs_async();
     atomic_store_explicit(&udp_close_hook, vok_services_udp_close, memory_order_release);
     stream->udp = udp;
 }
+#ifndef _WIN32
+typedef struct { int fd; char *data; size_t size; int64_t offset; int write; uint64_t transferred; } SyncFileWork;
+static int32_t sync_file_work(void *state) {
+    SyncFileWork *w = state;
+    ssize_t n;
+    if (w->write) {
+        int append = w->offset < 0 || (fcntl(w->fd, F_GETFL) & O_APPEND);
+        do { n = append ? write(w->fd, w->data, w->size) : pwrite(w->fd, w->data, w->size, (off_t)w->offset); } while (n < 0 && errno == EINTR);
+    } else {
+        do { n = w->offset < 0 ? read(w->fd, w->data, w->size) : pread(w->fd, w->data, w->size, (off_t)w->offset); } while (n < 0 && errno == EINTR);
+    }
+    if (n < 0) return -errno;
+    w->transferred = (uint64_t)n;
+    return 0;
+}
+static int32_t fs_io_sync(Vok_Context *context, Vok_File file, char *data, uint64_t size, int64_t offset, int write, uint64_t *transferred) {
+    *transferred = 0;
+    int fd = -1;
+    int32_t error = vok_services_file_descriptor(context->world_services, file, write ? VOK_FS_WRITE : VOK_FS_READ, &fd);
+    if (error) return error;
+    SyncFileWork work = {fd, data, (size_t)size, offset, write, 0};
+    error = vok_task_blocking(sync_file_work, &work);
+    if (!error) *transferred = work.transferred;
+    return error;
+}
+#endif
 
 static void closed_at_end(Vok_Context *context, Vok_TaskDefer *defer) { close_stream(context, (Stream *)defer); }
 static Stream *create(Vok_Context *context, int32_t *status, Kind kind) {
@@ -307,6 +351,7 @@ static Stream *create(Vok_Context *context, int32_t *status, Kind kind) {
 static Stream *create_listener(Vok_Context *context, int32_t *status) {
     Stream *stream = create(context, status, LISTENER);
     if (!stream) return NULL;
+    register_fs_async();
     atomic_store_explicit(&listener_listening_hook, vok_task_listening, memory_order_release);
     vok_task_listening(1);
     return stream;
@@ -330,7 +375,10 @@ static int32_t await(Vok_Context *context, Wait *wait, Vok_IOOp *operation) {
         int32_t status = vok_task_park(context);
         if (status && !wait->done) {
             fault = status;
-            if (operation) vok_io_cancel(operation);
+            if (operation) {
+                IoCancelFn cancel_fn = atomic_load_explicit(&io_cancel_hook, memory_order_acquire);
+                if (cancel_fn) cancel_fn(operation);
+            }
             while (!wait->done) vok_task_settle(context);
         }
     }
@@ -340,6 +388,7 @@ int64_t vok_native_work(int32_t *status,Vok_Context *context,Vok_NativeWork work
     Vok_WorldServices *world=vok_services_context(context);if(!world)return VOK_SERVICES_UNBOUND;
     Vok_Task *task=vok_task_current(context);if(!task)return VOK_SERVICES_UNBOUND;
     if(vok_task_cancelled(task)){*status=VOK_FAULT_CANCELLED;return 0;}
+    register_fs_async();
     Wait wait={task,0};Vok_IOOp *operation=NULL;
     int32_t error=vok_services_work(world,work,state,finished,&wait,&operation);
     if(error)return error;
@@ -583,7 +632,7 @@ int64_t vok_system_directory(int32_t *status, Vok_Context *context, int64_t syst
     char path[VOK_FS_PATH_BYTES];
     if (!vok_cstring(path, sizeof(path), address, length) || !path[0]) return UV_EINVAL;
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return uv_translate_sys_error(errno);
+    if (fd < 0) return sys_errno(errno);
     Vok_FSCap capability = 0;
     int32_t error = vok_services_fs_grant(context->world_services, fd, VOK_FS_READ | VOK_FS_WRITE | VOK_FS_CREATE | VOK_FS_TRUNCATE, &capability);
     close(fd);
@@ -987,6 +1036,7 @@ int64_t vok_system_import_descriptor(int32_t *status,Vok_Context *context,int64_
     }
     Vok_File file=0;int error=vok_services_file_grant(context->world_services,(int)fd,(uint32_t)mode,&file);
     if(error)return error;
+    register_fs_async();
     Stream *stream=create(context,status,FILE_STREAM);
     if(!stream){vok_services_close(context->world_services,file);return 0;}
     stream->resource=file;stream->offset=-1;if(fd==1)stream->is_stdout=1;return handle_of(stream);
@@ -1250,14 +1300,25 @@ static int64_t receive_inbox(int32_t *status, Vok_Context *context, Stream *stre
     /* A cached file read completes here, without a pool hop. */
     if (stream->kind == FILE_STREAM && !vok_services_fs_read_now(context->world_services, stream->resource, buffer, 0, size, stream->offset, &now)) error = 0, wait.done = 1, wait.result.transferred = now;
     else {
-        if (stream->kind == FILE_STREAM) error = vok_services_fs_read(context->world_services, stream->resource, buffer, 0, size, stream->offset, finished, &wait, &operation);
-        else {
+        if (stream->kind == FILE_STREAM) {
+#ifndef _WIN32
+            FsIoFn read_fn = atomic_load_explicit(&fs_read_hook, memory_order_acquire);
+            if (!read_fn) {
+                if (vok_task_cancelled(vok_task_current(context))) { *status = VOK_FAULT_CANCELLED; return 0; }
+                error = fs_io_sync(context, stream->resource, vok_buffer_data(buffer), size, stream->offset, 0, &now);
+                wait.done = 1; wait.result.status = error; wait.result.transferred = now;
+            } else
+#else
+            FsIoFn read_fn = vok_services_fs_read;
+#endif
+            { error = read_fn(context->world_services, stream->resource, buffer, 0, size, stream->offset, finished, &wait, &operation); }
+        } else {
             TcpIoFn read_fn = atomic_load_explicit(&tcp_read_hook, memory_order_acquire);
             error = read_fn ? read_fn(context->world_services, stream->tcp, buffer, 0, size, finished, &wait, &operation) : UV_EBADF;
         }
         if (error == UV_EOF) error = 0, wait.done = 1, wait.result.transferred = 0;
-        else if (!error) {
-            if (stream->kind != FILE_STREAM && !wait.done) { stream->read_op = operation; wait.stream = stream; }
+        else if (!error && !wait.done) {
+            if (stream->kind != FILE_STREAM) { stream->read_op = operation; wait.stream = stream; }
             *status = await_stream(context, stream, &wait, operation);
         }
     }
@@ -1480,12 +1541,24 @@ static int64_t transmit(int32_t *status, Vok_Context *context, Stream *stream, c
         }
         Wait wait = {vok_task_current(context), 0, {0}}; Vok_IOOp *operation = NULL;
         uint64_t at = (uint64_t)(written - copied), size = (uint64_t)(copied + held - written);
-        if (stream->kind == FILE_STREAM) error = vok_services_fs_write(context->world_services, stream->resource, buffer, at, size, stream->offset, finished, &wait, &operation);
-        else {
+        if (stream->kind == FILE_STREAM) {
+#ifndef _WIN32
+            FsIoFn write_fn = atomic_load_explicit(&fs_write_hook, memory_order_acquire);
+            if (!write_fn) {
+                if (vok_task_cancelled(vok_task_current(context))) { *status = VOK_FAULT_CANCELLED; break; }
+                uint64_t now = 0;
+                error = fs_io_sync(context, stream->resource, (char *)vok_buffer_data(buffer) + at, size, stream->offset, 1, &now);
+                wait.done = 1; wait.result.status = error; wait.result.transferred = now;
+            } else
+#else
+            FsIoFn write_fn = vok_services_fs_write;
+#endif
+            { error = write_fn(context->world_services, stream->resource, buffer, at, size, stream->offset, finished, &wait, &operation); }
+        } else {
             TcpIoFn write_fn = atomic_load_explicit(&tcp_write_hook, memory_order_acquire);
             error = write_fn ? write_fn(context->world_services, stream->tcp, buffer, at, size, finished, &wait, &operation) : UV_EBADF;
         }
-        if (!error) *status = await_stream(context, stream, &wait, operation);
+        if (!error && !wait.done) *status = await_stream(context, stream, &wait, operation);
         if (!error && !*status) error = wait.result.status;
         if (!*status && wait.result.transferred > 0) {
             written += wait.result.transferred;
@@ -1611,15 +1684,25 @@ int64_t vok_system_try_write(int32_t *status, Vok_Context *context, int64_t hand
  * and does not use or move the stream position, so several reads and writes
  * at offsets run at once beside sequential ones. `positional` counts them;
  * close waits for them, as for `waiting`. */
-static int32_t positional(Vok_Context *context, Stream *file, Vok_Buffer *buffer, uint64_t at, uint64_t size, int64_t offset, int write, Vok_IOResult *result) {
+static inline int32_t positional(Vok_Context *context, Stream *file, Vok_Buffer *buffer, uint64_t at, uint64_t size, int64_t offset, int write, Vok_IOResult *result) {
     /* A cached read completes here: a pool hop cost 20-60 us per small file. */
     uint64_t now = 0;
     if (!write && !vok_services_fs_read_now(context->world_services, file->resource, buffer, at, size, offset, &now)) { result->status = 0; result->transferred = now; return 0; }
     /* A small write completes here too: it takes less than the hop (vok_fs_write_now). */
     if (write && !vok_services_fs_write_now(context->world_services, file->resource, buffer, at, size, offset, &now)) { result->status = 0; result->transferred = now; return 0; }
+#ifndef _WIN32
+    FsIoFn io_fn = atomic_load_explicit(write ? &fs_write_hook : &fs_read_hook, memory_order_acquire);
+    if (!io_fn) {
+        if (vok_task_cancelled(vok_task_current(context))) return VOK_FAULT_CANCELLED;
+        int32_t error = fs_io_sync(context, file->resource, (char *)vok_buffer_data(buffer) + at, size, offset, write, &now);
+        result->status = error; result->transferred = now;
+        return 0;
+    }
+#else
+    FsIoFn io_fn = write ? vok_services_fs_write : vok_services_fs_read;
+#endif
     Wait wait = {vok_task_current(context), 0, {0}}; Vok_IOOp *operation = NULL;
-    int32_t error = write ? vok_services_fs_write(context->world_services, file->resource, buffer, at, size, offset, finished, &wait, &operation)
-                          : vok_services_fs_read(context->world_services, file->resource, buffer, at, size, offset, finished, &wait, &operation);
+    int32_t error = io_fn(context->world_services, file->resource, buffer, at, size, offset, finished, &wait, &operation);
     if (error == UV_EOF) { result->status = 0; result->transferred = 0; return 0; }
     if (error) { result->status = error; result->transferred = 0; return 0; }
     file->positional += 1;
@@ -1908,6 +1991,7 @@ int64_t vok_system_ready(int32_t *status, Vok_Context *context, int64_t idle) {
     Stream *stream = create(context, status, READY);
     if (!stream) { free(ready); return 0; }
     atomic_store_explicit(&ready_close_hook, ready_close, memory_order_release);
+    register_fs_async();
     stream->group = ready; ready->self = stream; ready->world = context->world_services; ready->idle = idle;
     if (idle > 0 && vok_services_timer(ready->world, 1000, ready_tick, ready, &ready->timer)) ready->timer = NULL;
     return handle_of(stream);
@@ -2070,6 +2154,7 @@ static int32_t resolve(Vok_Context *context, int32_t *status, int64_t address, i
         memset(numeric, 0, VOK_RESOLVE_MAX * 64); four.sin_family = AF_INET;
         uv_ip4_name(&four, numeric, 64); *count = 1; return 0;
     }
+    register_fs_async();
     Wait wait = {vok_task_current(context), 0, {0}}; Vok_IOOp *operation = NULL;
     int32_t error = vok_services_resolve(context->world_services, host, numeric, finished, &wait, &operation);
     if (error) return error;
@@ -2692,6 +2777,7 @@ int64_t vok_system_spawn(int32_t *status,Vok_Context *context,int64_t system,
     int64_t ca,int64_t cl,bool has_cwd,int64_t ea,int64_t el,bool inherit_environment) {
     if(!find(status,system,1u<<SYSTEM))return 0;
     if(!vok_span_ok(pa,pl)||!vok_span_ok(aa,al)||!vok_span_ok(ca,cl)||!vok_span_ok(ea,el))return UV_EINVAL;
+    register_fs_async();
     int64_t requested[3]={in,out,err};int modes[3]={0};
     char cgroup_entry[4300];int cgroup_made=0;  /* VOK_CGROUP=PATH; removed at the end unless the child owns it */
     for(int i=0;i<3;i++){
@@ -3178,6 +3264,7 @@ static int64_t control(int32_t *status,Vok_Context *context,Stream *stream,uint3
     stream=take_turn(status,context,handle_of(stream),1u<<FILE_STREAM|1u<<DIRECTORY,stream);
     if(!stream)return 0;
     if(stream->waiting||stream->closer)return UV_EBUSY;
+    register_fs_async();
     Wait wait={vok_task_current(context),0,{0}};Vok_IOOp *operation=NULL;
     int32_t error=vok_services_fs_control(context->world_services,stream->resource,stream->kind==DIRECTORY,kind,length,finished,&wait,&operation);
     if(!error){stream->controlling=1;*status=await_stream(context,stream,&wait,operation);}
@@ -3240,7 +3327,7 @@ void vok_system_real_path(int32_t *status,Vok_Context *context,int64_t system,in
     char path[VOK_FS_PATH_BYTES];
     if(!length||!vok_cstring(path,sizeof(path),address,length)){out->error=UV_EINVAL;return;}
     char *resolved=realpath(path,NULL);
-    if(!resolved){out->error=uv_translate_sys_error(errno);return;}
+    if(!resolved){out->error=sys_errno(errno);return;}
     const size_t size=strnlen(resolved,VOK_FS_PATH_BYTES);
     if(!size||size>=VOK_FS_PATH_BYTES){out->error=UV_ENAMETOOLONG;}else{
         owned(context,status,resolved,(int64_t)size,&out->path);
@@ -3344,7 +3431,7 @@ int64_t vok_system_errors_to(int32_t *status, Vok_Context *context, int64_t syst
     fflush(stderr);
     if (path[0] == 0) {
         if (errors_kept < 0) { pthread_mutex_unlock(&errors_lock); return 0; }
-        int error = errors_dup2(errors_kept, 2) < 0 ? uv_translate_sys_error(errno) : 0;
+        int error = errors_dup2(errors_kept, 2) < 0 ? sys_errno(errno) : 0;
         errors_close(errors_kept); errors_kept = -1;
         pthread_mutex_unlock(&errors_lock);
         return error;
@@ -3355,10 +3442,10 @@ int64_t vok_system_errors_to(int32_t *status, Vok_Context *context, int64_t syst
 #else
     int file = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 #endif
-    if (file < 0) { int error = uv_translate_sys_error(errno); pthread_mutex_unlock(&errors_lock); return error; }
+    if (file < 0) { int error = sys_errno(errno); pthread_mutex_unlock(&errors_lock); return error; }
     errors_kept = errors_dup(2);
     if (errors_kept < 0 || errors_dup2(file, 2) < 0) {
-        int error = uv_translate_sys_error(errno); errors_close(file);
+        int error = sys_errno(errno); errors_close(file);
         if (errors_kept >= 0) { errors_close(errors_kept); errors_kept = -1; }
         pthread_mutex_unlock(&errors_lock);
         return error;
