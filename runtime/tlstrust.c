@@ -29,6 +29,7 @@
 #include <string.h>
 #include <time.h>
 #ifdef __APPLE__
+#include <dlfcn.h>
 #include <sys/random.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/SecCertificate.h>
@@ -123,11 +124,30 @@ int64_t vok_tls_roots_dir(const char *path, char *into, int64_t used, int64_t li
 }
 
 /* Optional engine callbacks defined by sdk/sys/tls.vok when a program imports vok/tls. */
+#if defined(_WIN32) || defined(__APPLE__)
+typedef void (*EngineEntry)(void);
+static const char *const engine_names[15] = {
+    "vok_tls_begin", "vok_tls_accept", "vok_tls_name", "vok_tls_choose", "vok_tls_check",
+    "vok_tls_output", "vok_tls_feed", "vok_tls_plain", "vok_tls_describe", "vok_tls_send",
+    "vok_tls_end", "vok_tls_eof", "vok_tls_peer", "vok_tls_verdict", "vok_tls_mark",
+};
+static EngineEntry _Atomic engine_slots[15];
+uint64_t vok_tls_engine_fn(int32_t index) {
+    if (index < 0 || index >= 15) return 0;
+    EngineEntry found = atomic_load_explicit(&engine_slots[index], memory_order_acquire);
+    if (!found) {
 #ifdef _WIN32
-#define ENGINE_ENTRY
+        found = (EngineEntry)GetProcAddress(vok_win32_runtime(), engine_names[index]);
+#else
+        found = (EngineEntry)dlsym(RTLD_DEFAULT, engine_names[index]);
+#endif
+        if (!found) { fprintf(stderr, "vok: the runtime exports no %s (sdk/sys/tls.vok)\n", engine_names[index]); abort(); }
+        atomic_store_explicit(&engine_slots[index], found, memory_order_release);
+    }
+    return (uint64_t)(uintptr_t)found;
+}
 #else
 #define ENGINE_ENTRY __attribute__((weak))
-#endif
 ENGINE_ENTRY int64_t vok_tls_begin(int32_t *, Vok_Context *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 ENGINE_ENTRY int64_t vok_tls_accept(int32_t *, Vok_Context *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 ENGINE_ENTRY int64_t vok_tls_name(int32_t *, Vok_Context *, int64_t, int64_t, int64_t);
@@ -143,26 +163,6 @@ ENGINE_ENTRY int64_t vok_tls_eof(int32_t *, Vok_Context *, int64_t);
 ENGINE_ENTRY int64_t vok_tls_peer(int32_t *, Vok_Context *, int64_t, int64_t, int64_t, int64_t);
 ENGINE_ENTRY int64_t vok_tls_verdict(int32_t *, Vok_Context *, int64_t, int64_t, int64_t);
 ENGINE_ENTRY int64_t vok_tls_mark(int32_t *, Vok_Context *);
-
-#ifdef _WIN32
-typedef void (*EngineEntry)(void);
-static const char *const engine_names[15] = {
-    "vok_tls_begin", "vok_tls_accept", "vok_tls_name", "vok_tls_choose", "vok_tls_check",
-    "vok_tls_output", "vok_tls_feed", "vok_tls_plain", "vok_tls_describe", "vok_tls_send",
-    "vok_tls_end", "vok_tls_eof", "vok_tls_peer", "vok_tls_verdict", "vok_tls_mark",
-};
-static EngineEntry _Atomic engine_slots[15];
-uint64_t vok_tls_engine_fn(int32_t index) {
-    if (index < 0 || index >= 15) return 0;
-    EngineEntry found = atomic_load_explicit(&engine_slots[index], memory_order_acquire);
-    if (!found) {
-        found = (EngineEntry)GetProcAddress(vok_win32_runtime(), engine_names[index]);
-        if (!found) { fprintf(stderr, "vok: the runtime exports no %s (sdk/sys/tls.vok)\n", engine_names[index]); abort(); }
-        atomic_store_explicit(&engine_slots[index], found, memory_order_release);
-    }
-    return (uint64_t)(uintptr_t)found;
-}
-#else
 uint64_t vok_tls_engine_fn(int32_t index) {
     switch (index) {
         case 0: return (uint64_t)(uintptr_t)vok_tls_begin;
@@ -186,6 +186,7 @@ uint64_t vok_tls_engine_fn(int32_t index) {
 #endif
 
 #if defined(__APPLE__) || defined(_WIN32)
+typedef int64_t (*PeerFn)(int32_t *, Vok_Context *, int64_t, int64_t, int64_t, int64_t);
 enum {
     MOST_PEER_CERTIFICATES = 32, MOST_PEER_CERTIFICATE_BYTES = 65536,
     EXPIRED = 10, ALONE_SELF_SIGNED = 18, SELF_SIGNED_IN_CHAIN = 19, NO_LOCAL_ISSUER = 20, NO_LEAF_ISSUER = 21
@@ -217,12 +218,13 @@ static int unanchored(CFArrayRef chain) {
     return self ? (count == 1 ? ALONE_SELF_SIGNED : SELF_SIGNED_IN_CHAIN) : (count == 1 ? NO_LEAF_ISSUER : NO_LOCAL_ISSUER);
 }
 int64_t vok_tls_native_judge(int32_t *status, Vok_Context *context, int64_t id, int64_t unchecked, const char *host) {
+    PeerFn peer = (PeerFn)(uintptr_t)vok_tls_engine_fn(12);
     CFMutableArrayRef chain = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
     uint8_t *der = malloc(MOST_PEER_CERTIFICATE_BYTES);
     if (!chain || !der) { if (chain) CFRelease(chain); free(der); *status = VOK_FAULT_MEMORY; return 0; }
     int ready = 1;
     for (int64_t index = 0; ready && index < MOST_PEER_CERTIFICATES; index++) {
-        int64_t size = vok_tls_peer(status, context, id, index, (int64_t)(uintptr_t)der, MOST_PEER_CERTIFICATE_BYTES);
+        int64_t size = peer(status, context, id, index, (int64_t)(uintptr_t)der, MOST_PEER_CERTIFICATE_BYTES);
         if (*status || size == 0) break;
         CFDataRef data = size <= MOST_PEER_CERTIFICATE_BYTES ? CFDataCreate(kCFAllocatorDefault, der, size) : NULL;
         SecCertificateRef value = data ? SecCertificateCreateWithData(kCFAllocatorDefault, data) : NULL;
@@ -271,7 +273,6 @@ static int32_t win32_evaluate(void *data) {
         default: return VOK_TLS_VERIFY - UNTRUSTED;
     }
 }
-typedef int64_t (*PeerFn)(int32_t *, Vok_Context *, int64_t, int64_t, int64_t, int64_t);
 int64_t vok_tls_native_judge(int32_t *status, Vok_Context *context, int64_t id, int64_t unchecked, const char *host) {
     PeerFn peer = (PeerFn)(uintptr_t)vok_tls_engine_fn(12);
     Judged judged; memset(&judged, 0, sizeof judged);
