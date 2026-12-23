@@ -49,6 +49,10 @@ Vok_Services *vok_services_create(Vok_ServiceLimits limits){
 Vok_Services *vok_services_create_with_limits(const Vok_ServiceLimits *limits){
     return limits?vok_services_create(*limits):NULL;
 }
+static void (*vok_services_destroy_hook)(void) = NULL;
+void vok_services_on_destroy(void (*fn)(void)){
+    __atomic_store_n(&vok_services_destroy_hook, fn, __ATOMIC_RELEASE);
+}
 int32_t vok_services_destroy(Vok_Services **pointer){
     if(!pointer)return VOK_SERVICES_ARGUMENT;
     Vok_Services *services=*pointer;int32_t error=owner(services);if(error)return error;
@@ -58,7 +62,8 @@ int32_t vok_services_destroy(Vok_Services **pointer){
     error=vok_resources_can_destroy(services->resources);if(error)return error;
     error=vok_io_can_destroy(services->io);if(error)return error;
     services->closing=1;
-    vok_math_mx4_moe_stop_all();
+    void (*hook)(void)=__atomic_load_n(&vok_services_destroy_hook,__ATOMIC_ACQUIRE);
+    if(hook)hook();
     error=vok_io_destroy(services->io);if(error){services->closing=0;return error;}
     error=vok_resources_destroy(services->resources);free(services);*pointer=NULL;return error;
 }

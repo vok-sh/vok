@@ -903,6 +903,7 @@ int64_t vok_math_mx4_moe_start(
     p->next_active = vok_mx4_active_head;
     vok_mx4_active_head = p;
     pthread_mutex_unlock(&vok_mx4_active_mu);
+    vok_services_on_destroy(vok_math_mx4_moe_stop_all);
     return (int64_t)(uintptr_t)p;
 }
 

@@ -185,6 +185,7 @@ int32_t vok_cpu_level(void);
 int64_t vok_machine_integer_features(void);
 /* Stop and join any active host MXFP4 cold-MoE worker pools before Native GPU slabs are unmapped on teardown. */
 void vok_math_mx4_moe_stop_all(void);
+void vok_services_on_destroy(void (*fn)(void));
 
 /* A context for calls on the calling thread's stack. */
 static inline Vok_Context vok_context(void) {
