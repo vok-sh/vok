@@ -608,8 +608,10 @@ void vok_confine_if_asked(void) {
 #if defined(__linux__)
     int confined = landlock(reads, writes);
     if (confined == 1) {
+        /* Without Landlock only the system-call filter would hold it: the files stay open to it, which the one that asked
+         * must accept in words. */
         const char *strict = getenv("VOK_CONFINE_STRICT");
-        if (strict && strcmp(strict, "1") == 0) {
+        if (!strict || strcmp(strict, "0") != 0) {
             errno = ENOSYS;
             confined = -1;
         }

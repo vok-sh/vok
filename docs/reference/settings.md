@@ -130,7 +130,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_WORKERS` | N or auto: run main in N processes that share the listening sockets; auto means one per CPU. Unset or below 2: no workers. | program |
 | `FRAMERS` | Origins, separated by spaces, that may show the pages of a vokapp server in a frame (`Serving.framers`). Unset: only its own origin. | program |
 | `VOK_WEBRTC_LIBRARY` | The libdatachannel shared library that vok/webrtc opens. Unset: libdatachannel.so.0.24. | program |
-| `VOK_CONFINE_STRICT` | 1: a confined child fails to start when the kernel has no Landlock, in place of running with only its system-call filter. | program |
+| `VOK_CONFINE_STRICT` | 0: a confined child also starts on a kernel without Landlock, held only by its system-call filter. Without it, the child fails to start there. | program |
 
 ## Storage and database
 
