@@ -1539,7 +1539,7 @@ static int by_address(const void *a, const void *b) {
 /* The kept stacks, unmapped as runs of neighbours: a million of them one
  * munmap each took 2.3 s (bench/runtime/tasks). */
 static void unmap_spares(Vok_Scheduler *scheduler) {
-    qsort(scheduler->spare, (size_t)scheduler->spares, sizeof(void *), by_address);
+    if (scheduler->spares > 0) qsort(scheduler->spare, (size_t)scheduler->spares, sizeof(void *), by_address);
     for (int64_t i = 0; i < scheduler->spares;) {
         char *start = scheduler->spare[i]; size_t length = scheduler->spare_size; i++;
         while (i < scheduler->spares && (char *)scheduler->spare[i] == start + length) { length += scheduler->spare_size; i++; }
