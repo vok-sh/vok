@@ -1,0 +1,184 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The database profiler plugin: `resource SESSION db` gives each SQL statement of a recorded VokDB server its wall and CPU
+// time, the functions that took it, its file bytes and its errors, `compare BASE NEW --measure db` sets two sessions side by
+// side, and `explain` names the statements that ran twice. A statement is the span `db OP SQL` that the server
+// (db/server/server.vok runStatement) begins, and its failure the mark `db error MESSAGE` in it.
+import * as Json from "vok/json";
+import {partitionPoint} from "vok/collections";
+import {Count, ms, tally} from "../metrics.vok";
+import {Event, IO, MARK, Profile, SPAN, Sample, eid} from "../format.vok";
+import {Graph, Target} from "../graph.vok";
+import {Cause} from "../explain.vok";
+import {Plugin, PluginContext, PluginView} from "../plugin.vok";
+import {Failure} from "../session.vok";
+import {quantileOf} from "../stats.vok";
+
+const NAME = "db ";
+const FAILED = "db error ";
+/** A run of a statement that failed counts as run again when the same text starts on another thread this soon after. */
+const AGAIN_NS: i64 = 1000000000;
+/** The functions shown for a statement. */
+const FUNCTIONS: i64 = 8;
+
+/** The runs of one statement text. `cpuUs` is of every thread that worked for it, so over `totalNs` it is its parallelism. `reruns`
+ * failed and ran again elsewhere, and took `lostNs` for nothing. */
+export type Statement = {
+    name: string; count: i64; failed: i64; reruns: i64; lostNs: i64; totalNs: i64; p50: i64; p95: i64; most: i64;
+    cpuUs: i64; threads: f64; readBytes: i64; writtenBytes: i64; errors: Vec<string>; functions: Vec<Count>; slowest: Vec<string>;
+};
+/** `sharedCpuUs`: CPU on threads that name no statement while several ran; `idleCpuUs`: while none did. */
+export type DbView = { statements: Vec<Statement>; reruns: i64; lostNs: i64; sharedCpuUs: i64; idleCpuUs: i64; };
+
+/** Finds the run that a record belongs to: RUNS by start, and the latest end of the runs up to each. */
+type Runs = { runs: Vec<Event>; reach: Vec<i64>; owner: Map<i64, i64>; };
+const SHARED: i64 = -1;
+const IDLE: i64 = -2;
+function runsOf(profile: Profile): Runs {
+    let runs: Vec<Event> = []; let parents = new Map<i64, i64>();
+    for (const i of range(0, profile.events.length())) {
+        if (profile.events.kind[i] !== SPAN) { continue; }
+        const e = profile.events.at(i);
+        if (e.text.startsWith(NAME) && !e.text.startsWith(FAILED)) { runs.push(e); } else { parents.set(e.span, e.parent); }
+    }
+    runs.sort((a, b) => a.start < b.start);
+    let reach: Vec<i64> = []; let latest: i64 = 0; let owner = new Map<i64, i64>();
+    for (const i of range(0, runs.length)) {
+        if (runs[i].end > latest) { latest = runs[i].end; }
+        reach.push(latest); owner.set(runs[i].span, i);
+    }
+    // A span inside a statement is the statement's.
+    for (const span of parents.keys()) {
+        let at = span; let steps: i64 = 0;
+        while (at !== 0 && !owner.has(at) && steps < 64) { at = parents.get(at) ?? 0; steps += 1; }
+        const run = owner.get(at); if (run !== undefined) { owner.set(span, run); }
+    }
+    return { runs, reach, owner };
+}
+/** The place in RUNS of the run that SPAN is in, else of the only run of PROCESS at time NS: a pool thread names no span. */
+function Runs.at(self: Runs, process: i64, span: i64, ns: i64): i64 {
+    const known = self.owner.get(span); if (known !== undefined) { return known; }
+    let i = partitionPoint(self.runs.length, (k: i64): bool => self.runs[k].start <= ns) - 1; let found = IDLE;
+    while (i >= 0 && self.reach[i] >= ns) {
+        if (self.runs[i].end >= ns && self.runs[i].process === process) {
+            if (found >= 0) { return SHARED; }
+            found = i;
+        }
+        i -= 1;
+    }
+    return found;
+}
+/** The statements of PROFILE, the largest total first. */
+export function dbView(profile: Profile, limit: i64): DbView {
+    const all = runsOf(profile); const runs = all.runs;
+    let samples: Vec<Vec<Sample>> = []; let read: Vec<i64> = new Array(runs.length).fill(0); let written: Vec<i64> = new Array(runs.length).fill(0);
+    let errors: Vec<string> = new Array(runs.length).fill("");
+    for (const _ of runs) { samples.push([]); }
+    let shared: i64 = 0; let idle: i64 = 0;
+    for (const s of profile.samples) {
+        const at = all.at(s.process, s.span, s.ns);
+        if (at >= 0) { samples[at].push(s); } else if (at === SHARED) { shared += s.weight; } else { idle += s.weight; }
+    }
+    for (const i of range(0, profile.events.length())) {
+        const kind = profile.events.kind[i]; if (kind !== IO && kind !== MARK) { continue; }
+        const e = profile.events.at(i); const at = all.at(e.process, e.parent, e.start); if (at < 0) { continue; }
+        if (kind === MARK) { if (e.text.startsWith(FAILED)) { errors[at] = e.text.byteSlice(FAILED.byteLength, e.text.byteLength); } }
+        else if ((e.a & 255) === 2) { read[at] += e.bytes > 0 ? e.bytes : 0; }
+        else if ((e.a & 255) === 3) { written[at] += e.bytes > 0 ? e.bytes : 0; }
+    }
+    let by = new Map<string, Vec<i64>>();
+    for (const i of range(0, runs.length)) { by.push(runs[i].text.byteSlice(NAME.byteLength, runs[i].text.byteLength), i); }
+    let out: DbView = { statements: [], reruns: 0, lostNs: 0, sharedCpuUs: shared, idleCpuUs: idle };
+    for (const name of by.keys()) {
+        const list = by.get(name)!; let took: Vec<i64> = []; let mine: Vec<Sample> = [];
+        let s: Statement = {
+            name, count: list.length, failed: 0, reruns: 0, lostNs: 0, totalNs: 0, p50: 0, p95: 0, most: 0, cpuUs: 0, threads: 0.0,
+            readBytes: 0, writtenBytes: 0, errors: [], functions: [], slowest: []
+        };
+        for (const k of range(0, list.length)) {
+            const i = list[k]; const run = runs[i]; const ns = run.end - run.start;
+            took.push(ns); s.totalNs += ns; s.readBytes += read[i]; s.writtenBytes += written[i];
+            for (const x of samples[i]) { mine.push(x); s.cpuUs += x.weight; }
+            if (run.status === 0) { continue; }
+            s.failed += 1; if (errors[i] !== "" && !s.errors.includes(errors[i])) { s.errors.push(errors[i]); }
+            let next = k + 1; while (next < list.length && runs[list[next]].start < run.end) { next += 1; }
+            if (next < list.length && runs[list[next]].tid !== run.tid && runs[list[next]].start - run.end < AGAIN_NS) { s.reruns += 1; s.lostNs += ns; }
+        }
+        let order = list.slice(0); order.sort((a, b) => runs[a].end - runs[a].start > runs[b].end - runs[b].start);
+        for (const i of order.slice(0, 3)) { s.slowest.push(eid(runs[i])); }
+        took.sort((a, b) => a < b);
+        s.p50 = quantileOf(took, 500); s.p95 = quantileOf(took, 950); s.most = took[took.length - 1];
+        s.threads = s.totalNs > 0 ? f64(s.cpuUs * 1000) / f64(s.totalNs) : 0.0;
+        let functions: Vec<Count> = tally(mine, "").counts.values(); functions.sort((a, b) => a.self > b.self || (a.self === b.self && a.name < b.name));
+        s.functions = functions.slice(0, FUNCTIONS);
+        out.reruns += s.reruns; out.lostNs += s.lostNs; out.statements.push(s);
+    }
+    out.statements.sort((a, b) => a.totalNs > b.totalNs || (a.totalNs === b.totalNs && a.name < b.name));
+    if (limit > 0) { out.statements = out.statements.slice(0, limit); }
+    return out;
+}
+/** The statements that ran twice, as a cause. */
+export function analyzeDb(profile: Profile, _g: Graph, _chosen: Vec<Target>, ctx: PluginContext): Vec<Cause> {
+    let out: Vec<Cause> = [];
+    for (const s of dbView(profile, 0).statements) {
+        if (s.reruns === 0) { continue; }
+        out.push({
+            id: "", kind: "db:rerun",
+            claim: `${s.reruns} of ${s.count} runs of a statement failed and ran again on another thread: ${ms(s.lostNs / 1000)} ms for nothing (${s.name.slice(0, 80)})`,
+            costNs: s.lostNs, lowNs: 0, highNs: s.lostNs, confidence: "measured (statement spans)", evidence: s.slowest,
+            hypothesis: `the first run ended in an error that the engine's loop does not meet: ${s.errors.length > 0 ? s.errors.join("; ") : "not recorded"}`,
+            experiment: "remove the error's cause at the session's loop, then record again",
+            next: [`vok profile resource ${ctx.sessionArg} db`, `vok profile query ${ctx.sessionArg} --kind mark`]
+        });
+    }
+    return out;
+}
+/** One statement in two sessions: its runs, and its mean wall and CPU time in ms. */
+export type StatementDelta = {
+    name: string; before: i64; after: i64; beforeMs: f64; afterMs: f64; deltaPct: f64; beforeCpuMs: f64; afterCpuMs: f64; cpuDeltaPct: f64;
+};
+/** The statements that both profiles ran, the largest change of mean wall time first. */
+export function compareDb(before: Profile, after: Profile, limit: i64): Vec<StatementDelta> {
+    let old = new Map<string, Statement>(); for (const s of dbView(before, 0).statements) { old.set(s.name, s); }
+    const pct = (a: f64, b: f64): f64 => a > 0.0 ? (b - a) * 100.0 / a : 0.0;
+    let out: Vec<StatementDelta> = [];
+    for (const s of dbView(after, 0).statements) {
+        const b = old.get(s.name); if (b === undefined) { continue; }
+        const wall0 = f64(b.totalNs) / f64(b.count) / 1000000.0; const wall1 = f64(s.totalNs) / f64(s.count) / 1000000.0;
+        const cpu0 = f64(b.cpuUs) / f64(b.count) / 1000.0; const cpu1 = f64(s.cpuUs) / f64(s.count) / 1000.0;
+        out.push({
+            name: s.name, before: b.count, after: s.count, beforeMs: wall0, afterMs: wall1, deltaPct: pct(wall0, wall1),
+            beforeCpuMs: cpu0, afterCpuMs: cpu1, cpuDeltaPct: pct(cpu0, cpu1)
+        });
+    }
+    const size = (d: StatementDelta): f64 => d.afterMs > d.beforeMs ? d.afterMs - d.beforeMs : d.beforeMs - d.afterMs;
+    out.sort((a, b) => size(a) > size(b));
+    return limit > 0 ? out.slice(0, limit) : out;
+}
+
+export function dbPlugin(): Plugin {
+    return {
+        name: "db",
+        launchSkipFrames: [],
+        deviceSkipFrames: [],
+        domains: ["db", "sql"],
+        resources: [{
+            name: "db",
+            summary: "SQL statements of a VokDB server: wall and CPU time, threads, functions, file bytes, errors, and runs made twice",
+            render: (profile: Profile, ctx: PluginContext): PluginView throws Failure => ({
+                dataJson: Json.encode(dbView(profile, ctx.limit)),
+                next: [`vok profile query ${ctx.sessionArg} --kind span --sort duration`, `vok profile compare BASE ${ctx.sessionArg} --measure db`]
+            })
+        }],
+        analyzers: [{ name: "db", analyze: analyzeDb }],
+        comparators: [{
+            measure: "db",
+            summary: "Compare the mean wall and CPU time of each SQL statement between two sessions",
+            compare: (before: Profile, after: Profile, _b: string, afterArg: string, ctx: PluginContext): PluginView throws Failure => ({
+                dataJson: Json.encode(compareDb(before, after, ctx.limit)), next: [`vok profile resource ${afterArg} db`]
+            })
+        }],
+        sections: []
+    };
+}

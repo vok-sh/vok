@@ -199,6 +199,7 @@ closer; `page` the cursor of the next rows (`--cursor`, `--limit`).
 | `resource S net` | Each socket operation, TLS handshake and DNS lookup, how long the peer took to acknowledge sent bytes, the HTTP requests by route (their spans), and each socket's round trip, retransmissions, delivery rate and the time the receiver's window or the send buffer limited it. |
 | `resource S gpu` | The kernels, graph replays and copies by name, the kernels and replays by the span that submitted them (a batch step, a request), the time from each submit to its start on the GPU, the CPU's waits for the GPU, each stream's busy time, how much the streams overlapped, the device memory at its most, the clock mapping's error, and each kernel's rates (`rates`: TOP/s and GB/s of the work its launches declared). |
 | `resource S gpu --kernels [--kernel TEXT] [--against S2] [--against-kernel TEXT2]` | Each GPU kernel the runs kept, by GPU time: launches, mean time, registers, spilled (local) bytes, workgroup memory, workgroups at once on a unit and the units, its code, and its hot loop (the most matrix instructions, then fused multiply-adds, then instructions) with its instructions by kind, its global loads a turn (`loads`) and the most of them in flight (`inFlight`: issued and not yet read, across the branch back too; one or two leave memory idle while each load waits); and what each `tune` measured, each choice's fastest run and the one taken. `--kernel` gives every loop of the matching kernels. `--against` compares the hot loop of a kernel of another session (or, with `--against-kernel`, another kernel) with this one's, by kind of instruction: what a code change did to the loop. On NVIDIA the loops are machine code (SASS): the PTX compiled by `ptxas -O3` for its target and read by `nvdisasm`, where a CUDA toolkit is on PATH, in `CUDA_HOME` or under `/usr/local/cuda*` on the host that reads the session (kept as `NAME-HASH.sass`). It is the driver's compiler; a toolkit of another version may schedule a little differently. Without a toolkit the loops are the PTX, which the driver still unrolls and schedules (`code` says which). |
+| `resource S db` | The SQL statements of a recorded VokDB server, by total time: runs, failures, p50, p95 and the longest, CPU time and threads used, the functions that took it, file bytes and errors. `reruns` and `lostNs` are the runs that failed on a session thread and ran again on the engine's. `compare S S2 --measure db` compares the mean time of each statement. Build the server with `--release --debug` to keep function names |
 | `resource S memory` | Each process's resident bytes at the most and at the end, its owners and NUMA nodes at the most, the malloc bytes held at the most and never freed by stack, how long freed blocks lived by function, and the device buffers held at their most by stack. |
 | `timeline S [--bucket MS]` | Each slice: CPUs busy, threads, tasks running, I/O, file and network operations in flight, GPU busy, the largest resident reading and the hottest function. `resident` is absent when that slice has no memory reading. GPU busy is wall time covered by at least one recorded device interval, with overlapping streams counted once. File/network counts include work without a named span; they describe concurrent operations, not device utilization. The next-page command preserves the bucket, run and time filters. |
 | `compare BASE NEW [--measure wall\|cpu\|function:NAME]` | The change of the mean with its 95% interval (Welch's t over the runs) and Hedges' g, each side's median, p95 and p99, the runs far from the rest (beyond 3.5 median absolute deviations, with the command that reads them), and each function's change. `--phase`, `--from`, `--to` and span `--target` select the same time windows as other views, for both `compare` and `regress`; wall time is their union, excluding gaps and counting overlaps once. Cold-cache and other-process evidence still describes the whole recording. A run is cold by its evidence, never by its place: most of its reads came from a device (`/proc/self/io`), or it is a first run beyond 3.5 median absolute deviations of the others; cold runs are compared apart, each with its reason (`coldBefore`, `coldAfter`). A run whose program failed is left out and named (`failedBefore`, `failedAfter`), and a side that only failed is an error (4). Each run records the machine around it (load, CPUs, clock, governor, the CPU the machine was busy), and a run during which other processes used more than half a CPU is named (`disturbedBefore`, `disturbedAfter`). With one run a side, the interval is the sampling noise alone, and says so. |
@@ -399,23 +400,25 @@ Domain packages can extend `vok profile` without modifying the core profiler eng
   `gpu`).
 
 A custom profiler entry point imports `runProfile` from `@vok/tools/perf/profile`, optionally includes the built-in
-`gpuPlugin` (`@vok/tools/perf/gpu/plugin`) and `llmPlugin` (`@vok/tools/perf/llm/plugin`), and passes its plugin list:
+`gpuPlugin` (`@vok/tools/perf/gpu/plugin`), `llmPlugin` (`@vok/tools/perf/llm/plugin`) and `dbPlugin`
+(`@vok/tools/perf/db/plugin`), and passes its plugin list:
 
 ```vok
 import {runProfile} from "@vok/tools/perf/profile";
 import {gpuPlugin} from "@vok/tools/perf/gpu/plugin";
 import {llmPlugin} from "@vok/tools/perf/llm/plugin";
+import {dbPlugin} from "@vok/tools/perf/db/plugin";
 import {Plugin} from "@vok/tools/perf/plugin";
 
 export function main(): i64 {
-    const plugins: Vec<Plugin> = [gpuPlugin(), llmPlugin()];
+    const plugins: Vec<Plugin> = [gpuPlugin(), llmPlugin(), dbPlugin()];
     return runProfile(sys.arguments(), plugins);
 }
 ```
 
-The default entry point (`tools/perf/profile.vok`) exports `defaultPlugins()` returning `[gpuPlugin(), llmPlugin()]`,
+The default entry point (`tools/perf/profile.vok`) exports `defaultPlugins()` returning `[gpuPlugin(), llmPlugin(), dbPlugin()]`,
 so `resource SESSION gpu`, `resource SESSION gpu --kernels`, `compare --measure gpu`, `resource SESSION llm`,
-`compare --measure llm`, GPU and LLM causes in `explain`, the `llmSummary` section on `gpu`, and GPU/LLM wrapper frame
+`compare --measure llm`, `resource SESSION db`, `compare --measure db`, GPU, LLM and database causes in `explain`, the `llmSummary` section on `gpu`, and GPU/LLM wrapper frame
 skipping work out of the box in both checkouts and shipped toolchains. `runProfile(args, plugins)` remains generic and
 can run with `[]` (pure CPU/host profiling) or additional domain plugins via `VOK_PROFILE_RUNNER`. `vok profile`
 resolves its runner in order: `VOK_PROFILE_RUNNER`, `tools/perf/profile.vok` in a checkout, or the shipped profiler in
