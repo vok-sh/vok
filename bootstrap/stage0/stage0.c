@@ -3025,7 +3025,10 @@ static void emit_stmt(SB *out, FnCtx *ctx, Node *s, int indent) {
             else sb_puts(out, "break;\n");
             return;
         case NK_CONTINUE: sb_puts(out, "continue;\n"); return;
-        default:          sb_puts(out, "/* unsupported stmt */\n"); return;
+        default:
+            fprintf(stderr, "%s:%d:%d: unsupported stmt (kind=%d)\n",
+                    g_mods[ctx->mod_idx].path, s->line, s->col, (int)s->kind);
+            exit(1);
     }
 }
 
