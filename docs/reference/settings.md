@@ -71,6 +71,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_CI` | Folder of the CI runner, where results and locks are kept; unset, it is ~/.cache/vok-ci. | ci |
 | `VOK_LIVE_TESTS` | Set to 1 to run the test files of each live edit in --fast mode, which otherwise skips them. | live |
 | `VOK_STACK` | Path of a second checkout whose tests and ci rules run with this toolchain; by default, none. | test, ci, structure |
+| `VOK_TEST_DATA_DIR` | The data folder of the programs under test; by default, each run gets a new one that is removed at its end. | test |
 | `VOK_TESTDATA_PUBLIC` | Public base URL of the test data that tests/data.lock names; by default the vok-testdata repository on GitHub. | data, test |
 | `VOK_TESTDATA_STORE` | Folder or https base URL that holds test data objects missing from the cache; by default ~/vok-testdata if it exists, else the public store. | data, test |
 | `VOK_SUITE_MEMORY_MAX` | The memory limit of each suite's scope, such as 16G; a suite over it is stopped alone. The default is 16G. | test |
@@ -109,6 +110,9 @@ fails when the code reads a variable that the table does not have.
 | `VOK_GPU_RECORD` | 0 records no GPU work (Gpu.record): each replay launches the work again, kernel by kernel, to tell a recording's fault from the work's. | program |
 | `VOK_FAULT_STOP` | 1 stops the program in the frame where a fault starts, before anything unwinds, by a trap: a debugger stops there with the stack as it was (`gdb --args PROGRAM`, `run`, `bt`); without one the system ends the program and can write a core. | program |
 | `VOK_TILE_CHECK` | A bound such as 1e-4 (1 means 1e-4): each Tile kernel that runs on a GPU also runs on the CPU, and the first output whose relative error passes the bound stops the program with the kernel, its sizes, the worst element and the IR with each node's layout. Unset, nothing is checked. Kernels launched by address (`runAt`) are not checked. | program |
+| `VOK_USER_MEMORY_LIMIT` | VOK_MEMORY_LIMIT of the program that vok run starts; the vok command itself keeps its own limit. | run |
+| `VOK_GATEWAY_REUSE` | Set to 1 so that a gateway starts on ports that another gateway still holds, for a hand-over without a stop. | program |
+| `VOK_GATEWAY_HANDOFF` | Set to 1 on a gateway that takes over from a running one: it leaves the metrics port to that one. | program |
 | `VOK_MEMORY_LIMIT` | The bytes that one World may own, and the resident memory of the whole process, such as 7GB or 0.5GiB. The default is 80% of the memory of the machine or of its cgroup; past it, the program faults with R011. | program |
 | `VOK_PROFILE` | File that records the profile of each program and compiler process, with %p as the process ID; unset, nothing is recorded. | program, profile |
 | `VOK_PROFILE_COUNTERS` | 0 leaves the CPU counters off in a profile. | program, profile |
