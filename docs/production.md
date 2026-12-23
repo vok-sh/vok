@@ -21,7 +21,7 @@ refactor the code ([Why Vok](why-vok.md#origin)). Every change is gated by two-s
 | Device interfaces (`hw/`) | **Hardware-specific** | NPU discovery supports AMD XDNA. RDMA inspects adapter and port attributes through libibverbs. TPM supports random bytes, properties and PCR reads. |
 | Live web, WebGPU surfaces and game host (`app/`) | **In daily production use** on `vok.sh`, `bench.vok.sh` and `giz.ai/ai-game/` | Component APIs and the `.vhtml` / `Surface` contracts still tighten before `1.0`. |
 | Polyglot VM and C/C++ import (`vm/`) | **Preview** (Node-API, CPython 3.15 wheels, Wasm SIMD, Lua, C/C++) | Corner cases of the Node and CPython C APIs remain; load-test third-party packages before you roll them out. |
-| Security boundary | Process isolation required | Run untrusted workloads in separate OS containers or VMs. Keep secrets out of those processes. |
+| Security boundary | Process isolation required | Run untrusted workloads in separate OS containers or VMs. Keep secrets out of those processes ([Security architecture](internals/security.md)). |
 
 Use a pinned version for evaluation. During `0.y.z`, check release notes and run your tests before upgrading.
 The source language, libraries and binary interfaces can change. Rebuild native extensions with the matching toolchain.

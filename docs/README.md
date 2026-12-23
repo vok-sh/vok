@@ -43,7 +43,7 @@ Each lab is a complete walkthrough that you can run.
 | --- | --- |
 | Platform and repository architecture | [Platform architecture](internals/platform.md), [repository structure](internals/repository.md) |
 | Compiler and language runtime | [Compiler](internals/compiler.md), [runtime](internals/runtime.md), [VM](internals/vm.md) |
-| System and tools | [System](internals/system.md), [tools](internals/tools.md), [memory](internals/memory.md), [macOS](internals/macos.md) |
+| System, security and tools | [System](internals/system.md), [security](internals/security.md), [tools](internals/tools.md), [memory](internals/memory.md), [macOS](internals/macos.md) |
 | Web | [Web](internals/app.md), [localization](internals/localization.md) |
 | Measurement | [Measure and improve performance](guides/performance.md), [Benchmarks](operations/benchmarks.md) |
 

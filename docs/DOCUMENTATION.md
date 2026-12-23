@@ -43,6 +43,7 @@ The same rule is never copied between roles. A page may explain a concept briefl
 | AI model files, APIs and profiling | [`internals/ai-protocols.md`](internals/ai-protocols.md) | [`internals/ai-profiling.md`](internals/ai-profiling.md) |
 | Platform concepts and repository structure | [`internals/platform.md`](internals/platform.md), [`internals/repository.md`](internals/repository.md) | [`internals/tools.md`](internals/tools.md) |
 | Runtime and system contracts | [`internals/runtime.md`](internals/runtime.md), [`internals/system.md`](internals/system.md) | [`reference/settings.md`](reference/settings.md) |
+| Security architecture and threat model | [`internals/security.md`](internals/security.md) | [`SECURITY.md`](https://github.com/vok-sh/vok/blob/main/SECURITY.md), [`internals/system.md`](internals/system.md#isolation), [`internals/agent-isolation.md`](internals/agent-isolation.md) |
 | Measuring and improving performance | [`guides/performance.md`](guides/performance.md) | [`internals/runtime.md`](internals/runtime.md) (`profile.vok`) |
 | Measurements | [`operations/benchmarks.md`](operations/benchmarks.md) | `bench/*/README.md` |
 
