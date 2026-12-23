@@ -1,0 +1,127 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/stage: a long prompt step's experts on a card that holds only part of them. The experts of a layer that
+// are not in its hot slots go to the card once a step, one layer ahead of their use, to one of two halves of device
+// memory. Read in place from host memory instead, each unit of rows reads its expert's weights over the bus again.
+import * as Math from "vok/math";
+import * as Memory from "vok/memory";
+import * as G from "@vok/hw/gpu";
+import {Buffer, Gpu} from "@vok/hw/gpu";
+import {STAGE_ROWS} from "./plan.vok";
+import {DeviceLinear, Engine, ExpertStage, Model, StageHalf} from "./state.vok";
+
+/** The rows of a staged step that run a layer's experts at once: their work buffers grow with it, 0.7 GB for 1,024. */
+const EXPERT_ROWS: i64 = 1024;
+
+/** Whether an engine of steps of `big` rows stages the experts of m: all are mirrored in page-locked host memory. */
+export function stages(m: Model, big: i64): bool {
+    if (big < STAGE_ROWS || m.mistral5 === undefined || m.gpu === undefined || m.tierHost === undefined) {
+        return false;
+    }
+    const th = Memory.load(m.tierHost!);
+    return m.gpu!.kind === "cuda" && !m.gpu!.unified() && th.diskAlignment === 0 && th.pinCount === th.experts;
+}
+/** The most rows that run a layer's experts at once in an engine of steps of `big` rows. */
+export function expertRows(m: Model, big: i64): i64 { return stages(m, big) ? EXPERT_ROWS : big; }
+
+/** The model's layers with tiered experts, in the order a step runs them, with their two linears. */
+function stagedLayers(m: Model): Vec< { at: i64; up: i64; down: i64; }> {
+    let out: Vec< { at: i64; up: i64; down: i64; }> = [];
+    const blocks = m.mistral5!.blocks;
+    for (const i of range(0, blocks.length)) {
+        const b = blocks[i];
+        if (b.hasMoe && m.device[b.exUp].tier !== undefined && m.device[b.exDown].tier !== undefined) {
+            out.push({ at: i, up: b.exUp, down: b.exDown });
+        }
+    }
+    return out;
+}
+/** The experts one half holds: the most that a layer keeps out of its hot slots. */
+function stageSlots(m: Model): i64 {
+    const th = Memory.load(m.tierHost!); let most: i64 = 0;
+    for (const l of stagedLayers(m)) { most = Math.maxI64(most, th.experts - th.vramOwner[l.at].length); }
+    return most;
+}
+/** The device bytes of the two halves in an engine of steps of `big` rows (0: it stages none). */
+export function stageBytes(m: Model, big: i64): i64 {
+    if (!stages(m, big)) { return 0; }
+    const layers = stagedLayers(m);
+    if (layers.length === 0) { return 0; }
+    const u = m.device[layers[0].up].tier!; const d = m.device[layers[0].down].tier!;
+    return 2 * (stageSlots(m) * (u.codesPer + u.scalesPer + d.codesPer + d.scalesPer) + (8 << 20));
+}
+/** The two halves, made with the engine's other work buffers. */
+export function makeStage(m: Model, g: Gpu, big: i64): Option<ExpertStage> throws string {
+    if (stageBytes(m, big) === 0) { return undefined; }
+    const layers = stagedLayers(m); const slots = stageSlots(m); const experts = Memory.load(m.tierHost!).experts;
+    const u = m.device[layers[0].up].tier!; const d = m.device[layers[0].down].tier!;
+    let halves: Vec<StageHalf> = [];
+    for (const _ of range(0, 2)) {
+        halves.push({
+            upCodes: g.bytes(slots * u.codesPer)!, upScales: g.bytes(Math.maxI64(4, slots * u.scalesPer))!,
+            downCodes: g.bytes(slots * d.codesPer)!, downScales: g.bytes(Math.maxI64(4, slots * d.scalesPer))!,
+            slotOf: g.buffer(experts)!
+        });
+    }
+    return { halves, turn: 0, queued: -1, active: -1 };
+}
+/** Starts the copy of layer l's missing experts to half h, after the work launched so far, and writes where each is. */
+function fill(m: Model, g: Gpu, l: { at: i64; up: i64; down: i64; }, h: StageHalf): void {
+    const slots = Memory.load(m.tierHost!).slotOf[l.at];
+    const u = m.device[l.up].tier!; const d = m.device[l.down].tier!;
+    let where: Vec<f32> = []; let copies: Vec<G.SwapSlice> = [];
+    let first: i64 = -1; let at: i64 = 0; let start: i64 = 0;
+    const run = (count: i64): void => {
+        const piece = (dev: Buffer, pin: Buffer, per: i64): void => {
+            if (per > 0) { copies.push({ dev, devAt: start * per, pin, pinAt: first * per, size: count * per }); }
+        };
+        piece(h.upCodes, u.pinCodes, u.codesPer); piece(h.upScales, u.pinScales, u.scalesPer);
+        piece(h.downCodes, d.pinCodes, d.codesPer); piece(h.downScales, d.pinScales, d.scalesPer);
+    };
+    for (const x of range(0, slots.length)) {
+        if (slots[x] >= 0) {
+            where.push(f64(slots[x]));
+            if (first >= 0) { run(at - start); first = -1; }
+            continue;
+        }
+        if (first < 0) { first = x; start = at; }
+        where.push(f64(-1 - at)); at += 1;
+    }
+    if (first >= 0) { run(at - start); }
+    g.write(h.slotOf, where);
+    g.copyAheadBatch(copies);
+}
+/** Before a staged step runs layer `at`'s experts: they are on the card when its kernels start, and the next layer's
+ * copy runs beside them. */
+export function enterStage(e: mut Engine, g: Gpu, at: i64): void {
+    const m = e.model; let s = e.flash.stage!; const layers = stagedLayers(m);
+    let i: i64 = 0; while (i < layers.length && layers[i].at !== at) { i += 1; }
+    if (i === layers.length) { return; }
+    if (i === 0 || s.queued !== at) { fill(m, g, layers[i], s.halves[s.turn]); }
+    // The order matters: the wait covers this layer's copy alone, for the next one's is not asked for yet.
+    g.awaitCopies();
+    s.active = s.turn; s.turn = 1 - s.turn; s.queued = -1;
+    if (i + 1 < layers.length) { fill(m, g, layers[i + 1], s.halves[s.turn]); s.queued = layers[i + 1].at; }
+    e.flash.stage = s;
+}
+/** After a staged step's experts of a layer were launched. */
+export function leaveStage(e: mut Engine): void {
+    let s = e.flash.stage!; s.active = -1; e.flash.stage = s;
+}
+/** Linear w of a layer's experts (its first, or its second where `down`) with the staged half in place of the host's
+ * copy, while a stage is active; else w. */
+export function staged(e: Engine, w: DeviceLinear, down: bool): DeviceLinear {
+    const s = e.flash.stage;
+    if (s === undefined || s.active < 0 || w.tier === undefined) { return w; }
+    const h = s.halves[s.active];
+    return {
+        ...w,
+        tier: {
+            ...w.tier!,
+            slotOf: h.slotOf,
+            pinCodes: down ? h.downCodes : h.upCodes,
+            pinScales: down ? h.downScales : h.upScales
+        }
+    };
+}

@@ -16,9 +16,10 @@ function sigmoidF64(x: f64): f64 { return 1.0 / (1.0 + Math.exp(-x)); }
 
 /** Single-pass GPU DeltaProduct decode/prefill kernel: 1 warp per `(seq, head, vRow)` holds the full 128-float FP32
  * state row `S[h, vRow, 0..127]` in registers (4 floats/lane), runs all `H=3` Householder updates via warp sums,
- * checkpoints `S` at the segment's committed `stop` row, and records draft rows into `W_DRAFT_DELTA` for rollback. */
+ * checkpoints `S` at the segment's committed `stop` row, and records draft rows into `W_DRAFT_DELTA` for rollback.
+ * With `onlyDrafting` it leaves the segments without drafts to gdpPromptKernel. */
 export function gdpScanKernel(
-    heads: i64, dk: i64, dv: i64, nh: i64, eps: f64, pdl: bool = false
+    heads: i64, dk: i64, dv: i64, nh: i64, eps: f64, pdl: bool = false, onlyDrafting: bool = false
 ): Kernel {
     assert(dk === 128 && nh === 3);
     const terms = 4 + nh * (dk + dv);
@@ -46,6 +47,7 @@ export function gdpScanKernel(
     const count = k.to(K.I64, k.load(segs, k.add(segAt, k.long(2))));
     const draft = k.to(K.I64, k.load(segs, k.add(segAt, k.long(3))));
     const stop = k.sub(k.sub(count, k.long(1)), draft);
+    if (onlyDrafting) { k.when(k.gt(draft, k.long(0))); }
     let base = k.variable(k.mul(layer, depth));
     const sj = k.repeat(k.long(0), seg, k.long(1));
     k.set(base, k.add(k.get(base), k.to(K.I64, k.load(segs, k.add(k.mul(sj, k.long(4)), k.long(3))))));
@@ -119,7 +121,128 @@ export function gdpScanKernel(
     k.store2(state, k.add(k.add(stBase, laneOff), k.long(2)), k.get(s[2]), k.get(s[3]));
     k.end();
     k.next();
+    if (onlyDrafting) { k.end(); }
 
+    return k;
+}
+
+/** The workgroups that share a head's state rows, and the rows whose keys and values a workgroup holds at once. */
+const PROMPT_PARTS: i64 = 4;
+const PROMPT_ROWS: i64 = 8;
+/** The least rows of a step that gdpPromptKernel runs. */
+const PROMPT_LEAST: i64 = 64;
+
+/** The DeltaProduct over a prompt's rows, with gdpScanKernel's arithmetic in its order. A workgroup holds a quarter of a
+ * head's 64 state rows, two a warp, and reads the head's keys, queries, values and rates once into its shared memory.
+ * gdpScanKernel reads them again for each state row: 64 times, which past the L2 cache took 0.31 of the 0.82 s of a
+ * step of 4,096 rows on an RTX 5090. Segments with drafts are left to it. */
+export function gdpPromptKernel(heads: i64, dk: i64, dv: i64, nh: i64): Kernel {
+    assert(dk === 128 && nh === 3 && dv === 64);
+    const own = dv / PROMPT_PARTS; const perWarp = own / 8;
+    let k = K.kernel("m5_gdp_prompt", 256);
+    const out = k.buffer("out", K.E_F32);
+    const state = k.buffer("state", K.E_F32);
+    const qkv = k.buffer("qkv", K.E_F32);
+    const ab = k.buffer("ab", K.E_F32);
+    const segs = k.buffer("segs", K.E_F32);
+    const layer = k.scalar("layer");
+    const layers = k.scalar("layers");
+    // Per held row: nh keys and the query (dk each), nh times this workgroup's values, then the decay and nh rates.
+    const vectors = nh + 1; const vectorsAt: i64 = 0; const valuesAt = PROMPT_ROWS * vectors * dk;
+    const ratesAt = valuesAt + PROMPT_ROWS * nh * own;
+    const held = k.workgroup(K.E_F32, ratesAt + PROMPT_ROWS * (1 + nh));
+    const gid = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const part = k.urem(gid, k.long(PROMPT_PARTS));
+    const head = k.urem(k.udiv(gid, k.long(PROMPT_PARTS)), k.long(heads));
+    const seg = k.udiv(gid, k.long(PROMPT_PARTS * heads));
+    const segAt = k.mul(seg, k.long(4));
+    const slot = k.to(K.I64, k.load(segs, segAt));
+    const first = k.to(K.I64, k.load(segs, k.add(segAt, k.long(1))));
+    const count = k.to(K.I64, k.load(segs, k.add(segAt, k.long(2))));
+    const draft = k.to(K.I64, k.load(segs, k.add(segAt, k.long(3))));
+    k.when(k.eq(draft, k.long(0)));
+    const headAt = k.mul(k.add(k.mul(k.add(k.mul(slot, layers), layer), k.long(heads)), head), k.long(dv * dk));
+    const rowOf = (j: i64): i64 => k.add(k.mul(part, k.long(own)), k.add(k.mul(warp, k.long(perWarp)), k.long(j)));
+    let ats: Vec<i64> = []; let s: Vec<Vec<i64>> = [];
+    for (const v of range(0, perWarp)) {
+        const at = k.add(headAt, k.add(k.mul(rowOf(v), k.long(dk)), k.mul(lane, k.long(4))));
+        const from = k.load4(state, at, k.truth(true));
+        ats.push(at); s.push([0, 1, 2, 3].map((c): i64 => k.variable(k.lane(from, c))));
+    }
+    const rowWidth = heads * (dk + nh * dk + nh * dv + dv);
+    const kOff = heads * dk; const vOff = kOff + heads * nh * dk;
+    const scale = k.float(1.0 / sqrt(f64(dk)));
+    const base = k.repeat(k.long(0), count, k.long(PROMPT_ROWS));
+    // 1. The held rows' vectors: 4 values a load, each thread PROMPT_ROWS * vectors * dk / 1024 loads.
+    for (const turn of range(0, PROMPT_ROWS * vectors * dk / 1024)) {
+        const at = k.add(k.long(turn * 1024), k.mul(t, k.long(4)));
+        const r = k.udiv(at, k.long(vectors * dk)); const rest = k.urem(at, k.long(vectors * dk));
+        const j = k.udiv(rest, k.long(dk)); const d = k.urem(rest, k.long(dk));
+        const inside = k.lt(k.add(base, r), count);
+        const row = k.mul(k.add(first, k.add(base, r)), k.long(rowWidth));
+        const key = k.add(k.long(kOff), k.mul(k.add(k.mul(head, k.long(nh)), j), k.long(dk)));
+        const query = k.mul(head, k.long(dk));
+        const v = k.load4(qkv, k.add(k.add(row, k.select(k.lt(j, k.long(nh)), key, query)), d), inside);
+        k.sstore4(held, k.add(k.long(vectorsAt), at), v);
+    }
+    const values = PROMPT_ROWS * nh * own;
+    for (const turn of range(0, (values + 255) / 256)) {
+        const at = k.add(k.long(turn * 256), t);
+        const r = k.udiv(at, k.long(nh * own)); const rest = k.urem(at, k.long(nh * own));
+        const j = k.udiv(rest, k.long(own)); const d = k.urem(rest, k.long(own));
+        k.when(k.both(k.lt(at, k.long(values)), k.lt(k.add(base, r), count)));
+        const row = k.mul(k.add(first, k.add(base, r)), k.long(rowWidth));
+        const value = k.add(k.long(vOff), k.mul(k.add(k.mul(head, k.long(nh)), j), k.long(dv)));
+        const v = k.load(qkv, k.add(k.add(row, value), k.add(k.mul(part, k.long(own)), d)));
+        k.sstore(held, k.add(k.long(valuesAt), at), v);
+        k.end();
+    }
+    const rate = k.udiv(t, k.long(1 + nh));
+    k.when(k.both(k.lt(t, k.long(PROMPT_ROWS * (1 + nh))), k.lt(k.add(base, rate), count)));
+    const rateAt = k.add(k.mul(k.add(first, k.add(base, rate)), k.long(heads * (1 + nh))), k.mul(head, k.long(1 + nh)));
+    k.sstore(held, k.add(k.long(ratesAt), t), k.load(ab, k.add(rateAt, k.urem(t, k.long(1 + nh)))));
+    k.end();
+    k.barrier();
+    // 2. The rows in turn.
+    for (const r of range(0, PROMPT_ROWS)) {
+        const step = k.add(base, k.long(r));
+        k.when(k.lt(step, count));
+        const vector = (j: i64): Vec<i64> => {
+            const four = k.sload4(held, k.add(k.long(vectorsAt + (r * vectors + j) * dk), k.mul(lane, k.long(4))));
+            return [0, 1, 2, 3].map((c): i64 => k.lane(four, c));
+        };
+        const dotOf = (v: i64, w: Vec<i64>): i64 => {
+            let dot = k.float(0.0);
+            for (const c of range(0, 4)) { dot = k.fma(k.get(s[v][c]), w[c], dot); }
+            return dot;
+        };
+        const decay = k.sload(held, k.long(ratesAt + r * (1 + nh)));
+        for (const v of range(0, perWarp)) { for (const c of range(0, 4)) { k.set(s[v][c], k.mul(k.get(s[v][c]), decay)); } }
+        for (const j of range(0, nh)) {
+            const key = vector(j); const beta = k.sload(held, k.long(ratesAt + r * (1 + nh) + 1 + j));
+            for (const v of range(0, perWarp)) {
+                const value = k.sload(held, k.add(k.long(valuesAt + (r * nh + j) * own + v), k.mul(warp, k.long(perWarp))));
+                const delta = k.mul(beta, k.sub(value, k.warpSum(dotOf(v, key))));
+                for (const c of range(0, 4)) { k.set(s[v][c], k.fma(delta, key[c], k.get(s[v][c]))); }
+            }
+        }
+        const query = vector(nh); const outAt = k.add(k.mul(k.add(first, step), k.long(heads * dv)), k.mul(head, k.long(dv)));
+        for (const v of range(0, perWarp)) {
+            const o = k.mul(k.warpSum(dotOf(v, query)), scale);
+            k.when(k.eq(lane, k.long(0)));
+            k.store(out, k.add(outAt, rowOf(v)), o);
+            k.end();
+        }
+        k.end();
+    }
+    k.barrier();
+    k.next();
+    for (const v of range(0, perWarp)) {
+        k.store2(state, ats[v], k.get(s[v][0]), k.get(s[v][1]));
+        k.store2(state, k.add(ats[v], k.long(2)), k.get(s[v][2]), k.get(s[v][3]));
+    }
+    k.end();
     return k;
 }
 
@@ -210,8 +333,13 @@ export function launchGdpScan(
     out: u64, y: u64, state: u64, qkv: u64, ab: u64, oNorm: u64, segs: u64, drafts: u64,
     segments: i64, rows: i64, layer: i64, layers: i64, depth: i64
 ): void {
-    const sk = g.compile(`m5 gdp_scan_d ${heads} ${dk} ${dv} ${nh} ${eps}${pdl ? " pdl" : ""}`, (): Kernel => {
-        return gdpScanKernel(heads, dk, dv, nh, eps, pdl);
+    const prompt = rows >= PROMPT_LEAST;
+    if (prompt) {
+        const pk = g.compile(`m5 gdp_prompt ${heads} ${dk} ${dv} ${nh}`, (): Kernel => gdpPromptKernel(heads, dk, dv, nh));
+        g.launch(pk, segments * heads * PROMPT_PARTS, 256, [out, state, qkv, ab, segs, u64(layer), u64(layers)])!;
+    }
+    const sk = g.compile(`m5 gdp_scan_d ${heads} ${dk} ${dv} ${nh} ${eps}${pdl ? " pdl" : ""}${prompt ? " drafting" : ""}`, (): Kernel => {
+        return gdpScanKernel(heads, dk, dv, nh, eps, pdl, prompt);
     });
     g.launch(sk, segments * heads * dv, 32, [out, state, qkv, ab, segs, drafts, u64(layer), u64(layers), u64(depth)])!;
     const rowWidth = heads * (dk + nh * dk + nh * dv + dv);

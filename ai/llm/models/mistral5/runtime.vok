@@ -13,7 +13,7 @@ import {linear} from "../../gemm.vok";
 import {Arch, BLOCK_DENSE, BLOCK_GDP, BLOCK_SDSA} from "../../shape.vok";
 import {
     Engine, F_H, F_IP, F_IQ, F_O, F_PICK, F_SCORE, Layer, Mistral5Block, Mistral5Model, W_C, W_CONV, W_DESC,
-    W_DRAFT_CONV, W_DRAFT_DELTA, W_MAP, W_P, W_POOL, W_Q, W_STATE, W_TABLE, W_X, W_Y, addressAt, descRows,
+    W_DRAFT_CONV, W_DRAFT_DELTA, W_MAP, W_P, W_PARTS, W_POOL, W_Q, W_STATE, W_TABLE, W_X, W_Y, addressAt, descRows,
     descSegments, draftRows, indexPool, kvGroup
 } from "../../state.vok";
 export {Mistral5Block, Mistral5Model} from "../../state.vok";
@@ -77,8 +77,9 @@ export function loadMistral5Model(
 }
 
 /** GPU DeltaProduct causal 4-tap depthwise conv + SiLU over `[Q, K0..2, V0..2]`, parallelized across all channel
- * tiles (`ceil(convDim / 256)` workgroups per segment so all SMs saturate instead of 1 workgroup per segment). */
-export function gdpConvKernel(heads: i64, dk: i64, dv: i64, nh: i64, taps: i64): Kernel {
+ * tiles (`ceil(convDim / 256)` workgroups per segment so all SMs saturate instead of 1 workgroup per segment). With
+ * `parts` over 1, as many workgroups share a tile's rows and start from the rows gdpCarryKernel kept in `carry`. */
+export function gdpConvKernel(heads: i64, dk: i64, dv: i64, nh: i64, taps: i64, parts: i64 = 1): Kernel {
     const qDim = heads * dk;
     const kDim = heads * nh * dk;
     const vDim = heads * nh * dv;
@@ -94,11 +95,13 @@ export function gdpConvKernel(heads: i64, dk: i64, dv: i64, nh: i64, taps: i64):
     const cv = k.buffer("cv", K.E_F32);
     const segs = k.buffer("segs", K.E_F32);
     const drafts = k.buffer("drafts", K.E_F32);
+    const carry = parts > 1 ? k.buffer("carry", K.E_F32) : -1;
     const layer = k.scalar("layer");
     const layers = k.scalar("layers");
     const depth = k.scalar("depth");
 
-    const gid = k.gid(); const t = k.tid();
+    const whole = k.gid(); const t = k.tid();
+    const gid = parts > 1 ? k.udiv(whole, k.long(parts)) : whole;
     const seg = k.udiv(gid, k.long(cTiles));
     const tile = k.urem(gid, k.long(cTiles));
     const c = k.add(k.mul(tile, k.long(256)), t);
@@ -120,7 +123,13 @@ export function gdpConvKernel(heads: i64, dk: i64, dv: i64, nh: i64, taps: i64):
     const isK = k.both(k.ge(c, k.long(qDim)), k.lt(c, k.long(qDim + kDim)));
     const cLoc = k.select(isQ, c, k.select(isK, k.sub(c, k.long(qDim)), k.sub(c, k.long(qDim + kDim))));
     let hv: Vec<i64> = []; let wv: Vec<i64> = [];
-    for (const tp of range(0, taps - 1)) { hv.push(k.variable(k.load(hist, k.add(hAt, k.long(tp * convDim))))); }
+    const part = parts > 1 ? k.urem(whole, k.long(parts)) : -1;
+    const each = parts > 1 ? k.udiv(k.add(count, k.long(parts - 1)), k.long(parts)) : count;
+    const from = parts > 1 ? k.mul(part, each) : k.long(0); const to = parts > 1 ? k.min(count, k.add(from, each)) : count;
+    const kept = parts > 1 ? k.add(k.mul(k.add(k.mul(seg, k.long(parts)), part), k.long((taps - 1) * convDim)), c) : -1;
+    for (const tp of range(0, taps - 1)) {
+        hv.push(k.variable(parts > 1 ? k.load(carry, k.add(kept, k.long(tp * convDim))) : k.load(hist, k.add(hAt, k.long(tp * convDim)))));
+    }
     for (const tp of range(0, taps)) {
         wv.push(k.select(
             isQ, k.load(cq, k.add(k.mul(cLoc, k.long(taps)), k.long(tp))),
@@ -130,7 +139,7 @@ export function gdpConvKernel(heads: i64, dk: i64, dv: i64, nh: i64, taps: i64):
             )
         ));
     }
-    const cStep = k.repeat(k.long(0), count, k.long(1));
+    const cStep = k.repeat(from, to, k.long(1));
     const cRow = k.add(first, cStep);
     const curX = k.load(raw, k.add(k.mul(cRow, k.long(rowWidth)), c));
     let acc = k.mul(curX, wv[taps - 1]);
@@ -149,6 +158,43 @@ export function gdpConvKernel(heads: i64, dk: i64, dv: i64, nh: i64, taps: i64):
     k.end();
     return k;
 }
+
+/** The rows before each of gdpConvKernel's `parts` of a segment, to `carry`, before that kernel writes over them: the
+ * segment's own rows, and before its first row the history's. */
+export function gdpCarryKernel(convDim: i64, rowWidth: i64, taps: i64, parts: i64): Kernel {
+    const cTiles = (convDim + 255) / 256;
+    let k = K.kernel("m5_gdp_carry", 256);
+    const carry = k.buffer("carry", K.E_F32);
+    const raw = k.buffer("raw", K.E_F32);
+    const hist = k.buffer("hist", K.E_F32);
+    const segs = k.buffer("segs", K.E_F32);
+    const layer = k.scalar("layer");
+    const layers = k.scalar("layers");
+    const t = k.tid(); const part = k.urem(k.gid(), k.long(parts)); const gid = k.udiv(k.gid(), k.long(parts));
+    const seg = k.udiv(gid, k.long(cTiles)); const c = k.add(k.mul(k.urem(gid, k.long(cTiles)), k.long(256)), t);
+    k.when(k.lt(c, k.long(convDim)));
+    const segAt = k.mul(seg, k.long(4));
+    const slot = k.to(K.I64, k.load(segs, segAt));
+    const first = k.to(K.I64, k.load(segs, k.add(segAt, k.long(1))));
+    const count = k.to(K.I64, k.load(segs, k.add(segAt, k.long(2))));
+    const from = k.min(count, k.mul(part, k.udiv(k.add(count, k.long(parts - 1)), k.long(parts))));
+    const history = k.add(k.mul(k.mul(k.add(k.mul(slot, layers), layer), k.long(taps - 1)), k.long(convDim)), c);
+    const kept = k.add(k.mul(k.add(k.mul(seg, k.long(parts)), part), k.long((taps - 1) * convDim)), c);
+    for (const tp of range(0, taps - 1)) {
+        const row = k.sub(k.add(from, k.long(tp)), k.long(taps - 1)); const own = k.ge(row, k.long(0));
+        const past = k.load(hist, k.add(history, k.mul(k.select(own, k.long(0), k.add(row, k.long(taps - 1))), k.long(convDim))));
+        const now = k.load(raw, k.add(k.mul(k.add(first, k.select(own, row, k.long(0))), k.long(rowWidth)), c));
+        k.store(carry, k.add(kept, k.long(tp * convDim)), k.select(own, now, past));
+    }
+    k.end();
+    return k;
+}
+
+/** The parts of a prompt step's convolution (gdpConvKernel), and the fewest rows and most segments that take them: one
+ * workgroup a tile took 1.9 ms a layer for 4,096 rows on an RTX 5090. The kept rows fit in W_PARTS. */
+const CONV_PARTS: i64 = 16;
+const CONV_LEAST: i64 = 64;
+const CONV_SEGMENTS: i64 = 4;
 
 /** GPU DeltaProduct per-row prep kernel (1 workgroup per row): L2-norms `Q` and `K0..2` vectors in place, copies gate
  * channels, and computes `decay_h = exp(-exp(A_log) * softplus(a + dt_bias))` + `beta_{h,j} = sigmoid(beta_raw)`. */
@@ -244,7 +290,7 @@ function runSdsaBlock(
     linear(e, g, m.device[b.qkv], yAddr, pAddr, n, false);
     launchSdsaPaged(
         g, group.arch, e.device.maxPages, group.layers, group.format,
-        yAddr, pAddr, pool, rowsAt, table, poolIdx, n, pickedAt, a.ixBudget
+        yAddr, pAddr, pool, rowsAt, table, poolIdx, n, pickedAt, a.ixBudget, e.device.work[W_PARTS].address()
     );
     linear(e, g, m.device[b.o], yAddr, outAddr, n, addOut);
 }
@@ -321,15 +367,25 @@ export function launchMistral5Main(
             linear(e, g, m.device[b.abW], Y, C, n, false);
             const convDim = a.kHeads * a.kDim * (1 + a.gdpHouseholder) + a.kHeads * a.gdpHouseholder * a.vDim;
             const cTiles = (convDim + 255) / 256;
-            const ck = g.compile(`m5 gdp_conv_t ${a.kHeads} ${a.kDim} ${a.vDim} ${a.gdpHouseholder} ${a.conv}`, (): Kernel => {
-                return gdpConvKernel(a.kHeads, a.kDim, a.vDim, a.gdpHouseholder, a.conv);
+            const parts = n >= CONV_LEAST && segments <= CONV_SEGMENTS ? CONV_PARTS : 1;
+            if (parts > 1) {
+                const rowWidth = convDim + a.kHeads * a.vDim;
+                const rk = g.compile(`m5 gdp_carry ${convDim} ${rowWidth} ${a.conv} ${parts}`, (): Kernel => {
+                    return gdpCarryKernel(convDim, rowWidth, a.conv, parts);
+                });
+                g.launch(rk, segments * cTiles * parts, 256, [
+                    e.device.work[W_PARTS].address(), P, e.device.work[W_CONV].address(), segsAt, u64(b.mixIdx), u64(m5.gdpLayers)
+                ])!;
+            }
+            const ck = g.compile(`m5 gdp_conv_t ${a.kHeads} ${a.kDim} ${a.vDim} ${a.gdpHouseholder} ${a.conv}${parts > 1 ? ` p${parts}` : ""}`, (): Kernel => {
+                return gdpConvKernel(a.kHeads, a.kDim, a.vDim, a.gdpHouseholder, a.conv, parts);
             });
-            g.launch(ck, segments * cTiles, 256, [
+            g.launch(ck, segments * cTiles * parts, 256, [
                 P, P, e.device.work[W_CONV].address(),
                 m.deviceSmall[b.convQ].address(), m.deviceSmall[b.convK].address(), m.deviceSmall[b.convV].address(),
-                segsAt, e.device.work[W_DRAFT_CONV].address(),
-                u64(b.mixIdx), u64(m5.gdpLayers), u64(draftRows(e))
-            ])!;
+                segsAt, e.device.work[W_DRAFT_CONV].address()
+            ].concat(parts > 1 ? [e.device.work[W_PARTS].address()] : [])
+                .concat([u64(b.mixIdx), u64(m5.gdpLayers), u64(draftRows(e))]))!;
             const nk = g.compile(`m5 gdp_norm_ab ${a.kHeads} ${a.kDim} ${a.vDim} ${a.gdpHouseholder}`, (): Kernel => {
                 return gdpNormAbKernel(a.kHeads, a.kDim, a.vDim, a.gdpHouseholder);
             });
