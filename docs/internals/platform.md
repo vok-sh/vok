@@ -58,5 +58,6 @@ The table below is generated and verified by `bin/vok structure --doc` from `str
 | `DOM` | `browser/dom.vok` | The document as flat columns of nodes and atoms, with the input edits and text steps of a page | `Edit`, `Step` |
 | `Content CMS` | `app/content/main.vok`, `app/content/model.vok`, `app/content/db.vok`, `app/content/syndication.vok`, `app/content/editor.vok` | The one CMS, blog and documentation engine: files, VokDB and hybrid collections, frontmatter, feeds and SEO metadata | `ContentItem`, `ContentRevision`, `PageMeta`, `ArticleMeta` |
 | `Social engine` | `app/social/main.vok`, `app/social/model.vok`, `app/social/views.vok`, `app/social/widget.vok` | The one target-polymorphic social and SNS engine: profiles, comments, reactions, configurable view counts, spaces and follows | `TargetCount`, `ViewStat`, `ViewConfig`, `SpaceMember` |
+| `Raw memory` | `runtime/**`, `sdk/core/native.vok`, `sdk/core/linux-abi.vok`, `vm/heap.vok`, `vm/object.vok` | Memory by its address and machine operations: the floor below the bounds checks. Everything above works on bytes, or on the bounded views of vok/layout | `vok/target` |
 
 <!-- /structure:concepts -->

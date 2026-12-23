@@ -428,18 +428,22 @@ function main(): void {
 }
 ```
 
-`@Packed` (vok/target) on a fixed record removes the padding of its layout: each field follows the one before
+`@Packed` (vok/layout) on a fixed record removes the padding of its layout: each field follows the one before
 it and the alignment is 1, as a C packed struct. `sizeOf`, `alignOf`, `offsetOf`, `assertLayout` and a view's fields
 use this layout, so a field may be unaligned. A packed record inside a natural one keeps its own packing and aligns
 to 1. A value of the record in a variable keeps its natural form; only the memory behind a view is packed.
 
 ```typescript vok
-import {Packed} from "vok/target";
+import {Packed} from "vok/layout";
 @Packed type Request = { kind: u8; size: u16; value: u32; };
 function main(): void { assertLayout<Request>(7, 1); assert(offsetOf<Request, u32>("value") === 3); }
 ```
 
-`vok/target` provides distinct `PhysicalAddress` values and bounded `VirtualAddress<T>` views. There is one
+Two modules share the work. `vok/layout` has the layout types and the bounded `VirtualAddress<T>` view, whose every
+access is checked; it cannot make a view from an address or follow a `Pointer`, so a module that imports only it
+works on the memory it is given and no other. `vok/target` adds that raw authority, `PhysicalAddress` values and the
+machine operations. A program that calls C keeps a call's structs in a native block and takes a bounded view of it
+(`native().block(64).view<Header>()`, `.row<u32>(0, 16)`), so it needs no address either. There is one
 virtual address representation; the former untyped `VirtualAddress` and separate `Address<T>` are removed.
 `unsafeRegion<T>(rawAddress, byteCount)` requires the caller to establish the mapping and lifetime, and checks byte count, overflow and
 natural alignment. `project<T, U>` checks a byte projection; `element` and `slice` check element ranges before
@@ -458,7 +462,7 @@ view of the first bytes of a `T`, for a message of the length its sender gave: a
 `Target.bytes(view)` tells which fields it holds.
 
 `at[i]` is element `i` of a view's region, checked against the region's size: the value of a scalar element, read
-or written, and the view of a record element (`ring[i].control = v`). A field of type `Fixed<T, N>` (vok/target)
+or written, and the view of a record element (`ring[i].control = v`). A field of type `Fixed<T, N>` (vok/layout)
 is `N` values of `T` in a row, as a C array in a struct; through a view it is the region of those values, so
 `at.name[i]` is checked against `N`. `Target.view<T>(address)` is the view of the one `T` at an address.
 
@@ -466,7 +470,7 @@ An update of a field of a call's view, `entry(at).holders -= 1u`, calls once: th
 written. A constant whose value is a layout query (`const SIZE = offsetOf<Entry>("size");`) is a constant
 everywhere a literal is: a list of such constants is one global, with no allocation.
 
-A number of wire data in big-endian order is a field of type `Big16`, `Big32` or `Big64` (vok/target): the field
+A number of wire data in big-endian order is a field of type `Big16`, `Big32` or `Big64` (vok/layout): the field
 is its bytes, `Target.big16(header.length)` reads its value and `Target.setBig16(header.length, n)` writes it. A
 union of C is a second view of the same bytes: `Target.project<A, B>(view, 0)`.
 
