@@ -462,10 +462,11 @@ void vok_isolate_if_asked(const char *code, int input, int output) {
  *   tracing or reading another process, no namespaces or mounts, no bpf, perf, userfaultfd, keyrings or io_uring; and,
  *   offline, no IPv4 or IPv6 socket;
  * - macOS: a sandbox profile (sandbox_init): files are written only below the WRITE paths, the temporary folders and
- *   the terminal devices; offline, no IP connection is made or taken. Files are read everywhere;
+ *   the terminal devices; when READ paths are named, file-read-data is denied outside the READ/WRITE and system paths;
+ *   offline, no IP connection is made or taken;
  * - Windows: the process starts itself again at Low integrity and ends with its status, so it writes only where Low
- *   may: each WRITE folder is labeled Low first (inherited by what is below it). Files are read everywhere, and the
- *   network stays.
+ *   may: each WRITE folder is labeled Low first (inherited by what is below it). Because Low integrity cannot confine
+ *   reads or network, requesting READ paths or offline fails closed with status 71 unless VOK_CONFINE_STRICT=0.
  *
  * A child that a Vok program starts with these variables, whatever its program, is confined before its program
  * starts: the start goes through this executable first (io.c vok_io_spawn; process.c exec_child on Linux and
@@ -729,11 +730,24 @@ static int confined_low(const char *reads, const char *writes, const wchar_t *li
     fprintf(stderr, "vok: cannot confine this process: Windows error %lu\n", (unsigned long)GetLastError());
     return 71;
 }
+/* Fail closed when Windows Low integrity cannot enforce requested read or network confinement unless VOK_CONFINE_STRICT=0. */
+static int win32_refuse_unconfined(const char *reads, int offline) {
+    const char *strict = getenv("VOK_CONFINE_STRICT");
+    if (strict && strcmp(strict, "0") == 0) return 0;
+    if (offline || (reads && *reads)) {
+        fprintf(stderr, "vok: cannot confine file reads or network on Windows (set VOK_CONFINE_STRICT=0 for write-only Low integrity)\n");
+        return 1;
+    }
+    return 0;
+}
 /* The first step of a child that vok_io_spawn starts confined on Windows: this executable, as `SELF
  * vok:confined-child PROGRAM ARGS...`. Called from vok_run_main (outside DllMain and after UTF-8 argv setup)
  * so DLL loader lock and uninitialized __argc/__argv never skip confinement. */
 int vok_win32_confined_child(void) {
     const char *r = getenv("VOK_CONFINE_READ"); const char *w = getenv("VOK_CONFINE_WRITE");
+    const char *net = getenv("VOK_CONFINE_NETWORK");
+    int offline = net && strcmp(net, "0") == 0;
+    if (win32_refuse_unconfined(r, offline)) return 71;
     char *reads = r ? _strdup(r) : NULL; char *writes = w ? _strdup(w) : NULL;
     _putenv("VOK_CONFINE_READ="); _putenv("VOK_CONFINE_WRITE="); _putenv("VOK_CONFINE_NETWORK=");
     int status = confined_low(reads, writes, after_word(after_word(GetCommandLineW())));
@@ -769,7 +783,7 @@ void vok_confine_if_asked(void) {
     }
     fprintf(stderr, "vok: cannot confine this process: the sandbox profile was refused\n");
 #elif defined(_WIN32)
-    (void)offline;
+    if (win32_refuse_unconfined(reads, offline)) exit(71);
     /* A program started with the variables by another program: verify actual token integrity level
      * instead of trusting an inherited environment variable. */
     char *kept = writes ? _strdup(writes) : NULL; char *places = reads ? _strdup(reads) : NULL;
