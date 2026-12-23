@@ -94,6 +94,7 @@ export function vok_atomic_compare_exchange(handle, expected, desired, order) {
 function words(data) { return new DataView(data.buffer, data.byteOffset, data.byteLength); }
 export function vok_words_aligned(data) { return data.byteOffset % 8 === 0; }
 export function vok_words_load(data, index) { return Number(words(data).getBigInt64(index * 8, true)); }
+export const vok_words_peek = vok_words_load;
 export function vok_words_store(data, index, value) { words(data).setBigInt64(index * 8, BigInt(value), true); return true; }
 export function vok_words_compare_exchange(data, index, expected, desired) {
     if (vok_words_load(data, index) !== expected) { return false; }
