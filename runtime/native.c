@@ -58,6 +58,10 @@ void vok_native_error(int32_t *status, Vok_Context *ctx, Vok_OwnedSlice *out) {
     if (length) memcpy(data, native_failure, length);
     *out = (Vok_OwnedSlice){(uint64_t)(uintptr_t)data, (int64_t)length};
 }
+/* The mark of a program that loads libraries, in each function by which its code does: the link reads it in what it made
+ * (tools/cli/build.vok LOADS_LIBRARIES) and then gives those libraries the names of the C library. A program that loads none
+ * keeps neither. */
+static inline void loads_libraries(void) { const char *mark = "vok: this program loads shared libraries"; __asm__ volatile("" : : "r"(mark)); }
 /* Opens the library NAME: a bare file name first beside the program, where a program ships the libraries it loads
  * (vok/webgpu's wgpu-native; tools/cli/libraries.vok puts them there), then as the system's loader finds it. A path
  * is opened as it is. Every native load goes through here, so a declaration and vok/native find the same file. */
@@ -81,7 +85,7 @@ static void *native_load(const char *name, int flags) {
 }
 /* A library by path (as dlopen finds it), or 0 when it is not there. */
 int64_t vok_native_open(int32_t *status, Vok_Context *ctx, int64_t address, int64_t length, int64_t global) {
-    (void)status; (void)ctx;
+    (void)status; (void)ctx; loads_libraries();
     char small[256]; char *path = terminated((const void *)(uintptr_t)address, length, small, sizeof(small));
     if (!path) return 0;
     /* What a foreign library reads is not noted: a run that loads one keeps no pass (tools/cli/test.vok recordedInputs). */
@@ -260,7 +264,7 @@ void *vok_native_find(const char *text) {
 /* The function TEXT names (vok_native_find), bound at its first call: SLOT keeps it. Fault 15 when no library
  * defines it. */
 void *vok_native_bind(int32_t *status, Vok_Context *ctx, _Atomic(void *) *slot, const char *text) {
-    (void)ctx;
+    (void)ctx; loads_libraries();
     void *bound = atomic_load_explicit(slot, memory_order_acquire);
     if (bound) return bound;
     bound = vok_native_find(text);
