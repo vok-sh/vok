@@ -500,7 +500,7 @@ export function secure(): Stream throws IoError {
 
 ### System roots
 
-`Tls.client` and `clientUnchecked` without an authority use the trust of the system (`runtime/tls.c` `engines_init`):
+`Tls.client` and `clientUnchecked` without an authority use the trust of the system (`runtime/tls.vok` `ensureInit`, `runtime/tlstrust.c`):
 
 - Linux and other Unix systems: `SSL_CERT_FILE` and `SSL_CERT_DIR` when set, else the first CA bundle the
   distribution has (`/etc/ssl/certs/ca-certificates.crt` and its kin), read once per process, at most 4 MiB.

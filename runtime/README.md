@@ -5,9 +5,9 @@ The Vok native runtime (`runtime/*.c`, `runtime/*.h`, `runtime/*.vok`) and frees
 ## Layout
 
 - `runtime/memory.vok`, `runtime/memory.h`: mimalloc-style sharded page allocator, per-thread free lists, orphan adoption, and reference-counted buffer management (`vok_buffer_take`, `vok_buffer_grow`).
-- `runtime/heap.vok`, `runtime/value.vok`: precise, non-moving, generational garbage collector and native Ref boundary with generation-stamped handles and zero conservative stack scanning. `runtime/census.c` formats its allocation-free fault census.
+- `runtime/heap.vok`, `runtime/value.vok`, `runtime/census.vok`: precise, non-moving, generational garbage collector, native Ref boundary with generation-stamped handles and zero conservative stack scanning, and allocation-free fault census formatting.
 - `runtime/task.c`, `runtime/parallel.c`, `runtime/atomic.vok`: M:N cooperative task scheduler, bounded channels, cancellation, timers, and work-stealing `Task.parallel` thread pool.
-- `runtime/io.c`, `runtime/fs.c`, `runtime/system.c`, `runtime/uring.vok`, `runtime/tls.c`: asynchronous I/O engine over `libuv` and Linux `io_uring`, plus TLS 1.3 client/server session management.
+- `runtime/io.c`, `runtime/fs.c`, `runtime/system.c`, `runtime/uring.vok`, `runtime/tls.vok`, `runtime/tlstrust.c`: asynchronous I/O engine over `libuv` and Linux `io_uring`, plus Vok TLS 1.3/1.2 client/server session management and minimal platform trust bridge.
 - `runtime/state.vok`, `runtime/live.vok`, `runtime/jit.vok`, `runtime/functions.c`: live code reload state migration (`vok_live_bind`), background kernel compilation, and LLVM JIT symbol loading.
 - `runtime/isolate.c`, `runtime/process.c`: Linux user/mount/network/PID namespaces (`pivot_root`), Landlock filesystem confinement, seccomp-BPF syscall filtering, and cgroup v2 per-tenant resource limits.
 - `runtime/cpython.c`, `runtime/napi.c`, `runtime/coroutine.h`: 8 MiB guarded coroutine bridges for CPython C extensions (`libvokpython`) and Node-API native addons (`libvoknapi`).

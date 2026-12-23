@@ -26,7 +26,8 @@ runtime gives storage, handles and I/O through a narrow `vok_*` C ABI.
 | `value.vok` | Walks the layout descriptors that the compiler emits (scalars, Refs, slices, products, variants): traces Refs, counts buffers as generated dup and drop do, encodes a value independently of its position, for replay, and flattens it into words. |
 | `replay.c` | Records the inputs of a run (declared I/O results, `Task.now`, batches of woken tasks) and replays them with no I/O (`vok run --record/--replay LOG`). A different call is a divergence (status 76). |
 | `services.c` | Binds one heap, one handle table and one I/O loop to a call context. |
-| `census.c` | Allocation-free memory census formatting, including the report after a memory-limit fault. Its fixed arrays and C callback sink work in the native and Wasm runtime. |
+| `census.vok` | Allocation-free memory census formatting in Vok, including the report after a memory-limit fault. Its fixed arrays and C callback sink work in the native and Wasm runtime. |
+| `tls.vok`, `tlstrust.c` | TLS stream layer, plaintext buffering, credential and SNI alias registry, OCSP stapling, and Linux CA bundle loading in Vok (`tls.vok`), with minimal platform-native trust (`SecTrust`, `CryptoAPI`) and C vtable glue in `tlstrust.c`. |
 | `io.c` | The only event loop, on pinned libuv 1.53.1 (commit `eb497c58`). Timers, files, TCP connect, listen and accept, DNS, cancellation tokens. |
 | `fs.c` | Files scoped by capability: attenuating grants, directory-relative opens that do not follow links, file size and time, directory creation, remove and list. |
 | `native.c` | Library loading, C calls and callbacks, native releases and platform allocation/free. Byte and f32 copies use `text.vok`; cache-range validation and iteration use `memory.vok` and the target's cache instructions. |
@@ -43,7 +44,7 @@ runtime gives storage, handles and I/O through a narrow `vok_*` C ABI.
 | `live.vok`, `jit.vok` | The `vok live` host, in Vok (`livehost.vok` is its program; `jit.vok` compiles missing units with LLVM, caches their objects and loads each generation with ORC for `--engine jit`). A builder builds generations when sources change. A forked host loads a complete immutable function table and publishes it through the execution owner. |
 | `profile.vok` | `VOK_PROFILE`: the recorder of every Vok executable, programs and the compiler alike. A timer on each thread's own CPU clock samples its stack; the scheduler, the I/O loop, the parallel pool, child processes and `vok/profile` record events (task runs and wakes, operations, spans, GPU work). Each thread writes into a ring of its own with no lock or system call, and a sampler thread drains the rings, reads memory and its NUMA nodes, schedstat, `/proc/self/io` and TCP acknowledgements, and writes the file (mode 0600). An end record at exit gives the process's CPU, the recorder's own cost (on each thread's CPU clock) and what was lost. Refer to [Measure and improve performance](../guides/performance.md). |
 | `compiler.json`, `compiler.vok`, `transport.vok` | The compiler's runtime package: the runtime package's modules and the main of the compiler executable, which reads the input and the SDK bundle beside the executable, allocates the workspace, runs the compile entry, writes the result and serves the resident compiler (`--serve`, `--serve-socket`). `transport.vok` reads the package files that the compiler asks for. The compiler links no runtime C; `bootstrap/runtime.ll.xz` holds the seed's copy, and `bin/vok bootstrap --from-stage0` builds it directly from source via `bootstrap/stage0/`. `compiler.json` lists every module of `package.json` too: a module added there is added here (tests/tools/runtime-packages checks it). |
-| `bare.c`, `bare.h` | The Wasm runtime: malloc over the runtime's blocks, one World, the console and the arguments. The runtime package and `census.c` are built with it, against the headers of `libc/include`. Refer to [Wasm](#wasm). |
+| `bare.c`, `bare.h` | The Wasm runtime: malloc over the runtime's blocks, one World, the console and the arguments. The runtime package (including `census.vok`) is built with it, against the headers of `libc/include`. Refer to [Wasm](#wasm). |
 | `wasm.c`, `wasm.mjs` | The Wasm host of `bare.c` (wasm64), and its host calls. |
 | `libc/` | The C library of static Linux programs, in Vok, and its headers. Refer to [Without a system C library](#without-a-system-c-library). |
 
@@ -85,9 +86,9 @@ keys from it. A client checks the chain with `vok/crypto` `verifyChain` against
 out of order, twice or across a key change, a duplicate extension, an empty record and a handshake message over 64 KiB;
 they wipe the handshake secrets once open and rotate a 1.3 AES-GCM write key before 2^24 records. A handshake ends
 within 30 s (`HANDSHAKE_MS`, a deadline on the stream beside its timeout). A peer that closes without close_notify
-between records ends a read like a close; one that stops inside a record fails it. `runtime/tls.c` calls the
-entries by name: a top-level function named `vok_*` keeps that linker name. A server engine with server name
-aliases stops after the ClientHello until `runtime/tls.c` gives it the credentials of the name, and it staples the
+between records ends a read like a close; one that stops inside a record fails it. `runtime/tls.vok` calls the
+entries by name through `runtime/tlstrust.c`: a top-level function named `vok_*` keeps that linker name. A server engine with server name
+aliases stops after the ClientHello until `runtime/tls.vok` gives it the credentials of the name, and it staples the
 OCSP answer of `Credentials.staple` to its certificate. `vok/quic` runs the same engines in QUIC mode and reads the
 credentials of a name through `vok_tls_identity`.
 
