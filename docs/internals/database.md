@@ -381,15 +381,19 @@ Branch identity:
   off alone therefore never raises the term. The term's first commit marks the term in the log, so
   the peers confirm the new leader's log at once, and drops the new leader's own slot. A voter that
   granted a vote waits a whole wait before it runs itself. A primary also asks its peers, and steps
-  down for a primary of a later term: it then takes no writes until it rejoins as a standby.
+  down for a primary of a later term: it then takes no writes until it rejoins as a standby, which
+  it does by itself.
   `pg_promote()` takes the same path at the next term; a node without peers writes no term commit.
 - **Rejoin** (a rewind): a voter never checkpoints past the LSN that a majority of the voters holds
   (a primary counts its peers' confirmations; a standby takes the leader's `committed`, which each
-  LOG answer carries). At its start a voter asks its peers; when one is the primary of a later term
-  whose terms part from its own, it cuts its log where they part (`forkOf`), asks that primary for a
-  slot from there (`REPLICATION JOIN lsn 'node'`, which drops the node's older slots), and follows
-  it. An old primary's unacknowledged tail is gone, and its directory stays. A checkpoint past the
-  fork, or a leader that no longer has the log there, needs a new base.
+  LOG answer carries). When a voter finds the primary of a later term whose terms part from its own,
+  it asks that primary for a slot from where they part (`forkOf`; `REPLICATION JOIN lsn 'node'`, which
+  drops the node's older slots), cuts its log there, and follows it. It does so at its start, and
+  while it runs: a primary that stepped down, a standby that holds entries the new leader lacks, and
+  a standby whose slot the leader has no record of (the leader that made it ended first) open their
+  database again in the process, which ends their sessions, and no one restarts them. An old
+  primary's unacknowledged tail is gone, and its directory stays. A checkpoint past the fork, or a
+  leader that no longer has the log there, needs a new base.
 - **Membership**: `REPLICATION ADD 'host:port'` and `REPLICATION REMOVE 'host:port'` on the leader
   change the voters by one. The voters are then a record of the log, which every node replays; until
   the first change, `--node` and `--peer` name them. A change waits until a majority holds the last
