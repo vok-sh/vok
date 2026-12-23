@@ -308,6 +308,7 @@ struct Vok_Task {
     Vok_MemoryScope *memory_scope;  /* its innermost budget scope while it is parked */
     int64_t deadline_ms;  /* cooperative CPU deadline (coarse ms), 0 for none */
     int64_t deadlines;    /* the Task.bounded calls it is in */
+    int64_t fuel_remaining; /* deterministic cooperative loop fuel (context word 72), 0 for unlimited */
     uint64_t profile_id, profile_span;  /* its id and running span in the profile (profile.h), given when it first runs */
 #ifdef VOK_ASAN
     void *fake_stack;
@@ -506,6 +507,9 @@ static void switch_to(Vok_Scheduler *scheduler, Vok_Task *next) {
     /* A budget scope bounds its own task only: the next one runs on the World's budget, or its own scope. */
     vok_memory_scope_park((int64_t *)scheduler->context); previous->memory_scope = vok_memory_scope;
     vok_memory_scope = next->memory_scope; next->memory_scope = NULL; vok_memory_scope_resume((int64_t *)scheduler->context);
+    /* Deterministic loop fuel follows the task (context word 72). */
+    previous->fuel_remaining = scheduler->context->fuel_remaining;
+    scheduler->context->fuel_remaining = next->fuel_remaining;
     /* The limit follows the task: what ended for one task (its deadline, or a held thread) does not end the next. */
     atomic_store_explicit(&scheduler->deadline_ms, 0, memory_order_release);
     if (next->deadline_ms > 0 && vok_clock_ms() >= next->deadline_ms) {
@@ -1289,8 +1293,9 @@ int32_t vok_task_spawn(Vok_Context *context, Vok_TaskRun run, Vok_TaskDrop drop,
     /* A task spawned in a budget scope is part of the bounded call: it draws on the same grant (switch_to parks and
      * resumes the scope for it). Without it, a scope that took the whole budget left its own child 0 bytes (R011). */
     task->memory_scope = vok_memory_scope; if (vok_memory_scope) vok_memory_scope->spawned = 1;
-    /* Inherit any active cooperative CPU deadline so a child task cannot outlive a bounded parent. */
+    /* Inherit any active cooperative CPU deadline and step fuel so a child task cannot outlive or escape a bounded parent. */
     task->deadline_ms = scheduler->current->deadline_ms;
+    task->fuel_remaining = scheduler->current->fuel_remaining;
     task->result_layout = result; task->closure_layout = closure; task->closure_offset = closure_offset;
     vok_value_code_retain(closure);
     if (closure && scheduler->heap)
@@ -1542,6 +1547,27 @@ int64_t vok_task_deadline(int32_t *status, Vok_Context *context, int64_t millise
     }
     if (self->deadlines > 0) { self->deadlines--; atomic_fetch_sub_explicit(&deadlines_active, 1, memory_order_acq_rel); }
     return 0;
+}
+/* Deterministic per-task cooperative loop fuel (context word 72, byte offset 576):
+ * ticks > 0 sets the active fuel (clamped to any tighter active budget) and returns the previous value (>= 0);
+ * ticks == 0 clears fuel to unlimited (0) and returns the remaining value (>= 0);
+ * ticks < 0 sets fuel to -ticks and returns the previous remaining value (>= 0). */
+int64_t vok_task_fuel(int32_t *status, Vok_Context *context, int64_t ticks) {
+    (void)status;
+    if (!context) return 0;
+    int64_t prev = context->fuel_remaining;
+    if (ticks > 0) {
+        int64_t next = (prev > 0 && prev < ticks) ? prev : ticks;
+        context->fuel_remaining = next;
+        return prev;
+    }
+    int64_t next = ticks < 0 ? -ticks : 0;
+    context->fuel_remaining = next;
+    Vok_Scheduler *scheduler = of(context);
+    if (!scheduler || scheduler->current->deadline_ms == 0 || vok_clock_ms() < scheduler->current->deadline_ms) {
+        atomic_fetch_and_explicit((_Atomic int64_t *)&context->grants, ~((int64_t)VOK_GRANT_TIMEOUT), memory_order_relaxed);
+    }
+    return prev;
 }
 /* Task.turn: changes each time a task of this thread leaves the CPU (a wait, a yield, a switch). Until it changes, the
  * running task has received nothing, so what it read of the world before still stands for it (sqlite Database.version). */

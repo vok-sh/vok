@@ -32,6 +32,7 @@ let turns = 0; let turning = false;
 // Node runs no task that a cancel stops mid-wait: a shield has nothing to hold.
 export function vok_task_shield(delta) { return 0; }
 export function vok_task_deadline(milliseconds) { return 0; }
+export function vok_task_fuel(ticks) { return 0; }
 export function vok_task_turn() {
     if (!turning) { turning = true; queueMicrotask(() => { turns += 1; turning = false; }); }
     return turns;

@@ -45,7 +45,7 @@ struct Vok_WorldServices;
  * first; a task's frames are dropped when it ends (runtime/task.c). */
 enum { VOK_TRACE = 16 };
 enum { VOK_TRACE_ARGUMENTS = 6, VOK_TRACE_TEXT_BYTES = 32 };
-enum { VOK_GRANT_CONSOLE = 1, VOK_GRANT_TIMEOUT = 2 };
+enum { VOK_GRANT_CONSOLE = 1, VOK_GRANT_TIMEOUT = 2, VOK_GRANT_NO_ALLOC = 4 };
 /* Fault codes are part of the generated/native call ABI. Native adapters
  * report the same codes as generated checks; they do not own another map. */
 enum {
@@ -81,6 +81,10 @@ typedef struct {
     const char *arguments;
     int64_t argument_bits[VOK_TRACE_ARGUMENTS];
     char argument_text[VOK_TRACE_ARGUMENTS][VOK_TRACE_TEXT_BYTES];
+    /* Deterministic per-task cooperative loop fuel (word 72, byte offset 576).
+     * 0 = unlimited; > 0 = remaining loop ticks, faulting VOK_FAULT_TIMEOUT
+     * (R016) when decremented to 0. */
+    int64_t fuel_remaining;
 } Vok_Context;
 
 VOK_ABI_ASSERT(sizeof(void *) == 8, "Vok native ABI requires 64-bit pointers");
@@ -90,7 +94,8 @@ VOK_ABI_ASSERT(offsetof(Vok_Context, world_services) == 40, "context ABI mismatc
 VOK_ABI_ASSERT(offsetof(Vok_Context, traced) == 48, "context ABI mismatch");
 VOK_ABI_ASSERT(offsetof(Vok_Context, arguments) == 41 * 8, "context ABI mismatch");
 VOK_ABI_ASSERT(offsetof(Vok_Context, argument_text) == 48 * 8, "context ABI mismatch");
-VOK_ABI_ASSERT(sizeof(Vok_Context) == 72 * 8, "context ABI mismatch");
+VOK_ABI_ASSERT(offsetof(Vok_Context, fuel_remaining) == 72 * 8, "context ABI mismatch");
+VOK_ABI_ASSERT(sizeof(Vok_Context) == 73 * 8, "context ABI mismatch");
 
 /* Borrowed immutable publication of the executing activation. The scheduler
  * saves it per coroutine; threads and pure workers inherit it explicitly.

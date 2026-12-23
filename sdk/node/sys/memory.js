@@ -11,8 +11,8 @@ import { stub } from "./handles.js";
 
 export const {
     vok_memory_pin, vok_memory_collections, vok_memory_minor_collections, vok_memory_region_end,
-    vok_memory_scope_failed, vok_memory_expand, vok_memory_census, vok_memory_limit_bytes,
-    vok_memory_room_bytes, vok_memory_set_essential,
+    vok_memory_defer_collections, vok_memory_scope_failed, vok_memory_expand, vok_memory_census,
+    vok_memory_limit_bytes, vok_memory_room_bytes, vok_memory_set_essential,
 } = stub("not on node");
 /** The resident set of the process, as the native runtime reads it. */
 export function vok_memory_resident_bytes() { return process.memoryUsage.rss(); }

@@ -96,6 +96,7 @@ int64_t vok_memory_pin(int32_t *status,Vok_Context *,int64_t reference,int64_t p
  * an owned value as is and gives the old bits to OLD (the caller drops them;
  * zero after Memory.update's take). */
 int64_t vok_memory_region_end(int32_t *status,Vok_Context *);
+int64_t vok_memory_defer_collections(int32_t *status,Vok_Context *,int64_t delta);
 int64_t vok_memory_minor_collections(int32_t *status,Vok_Context *);
 int64_t vok_memory_flat(int32_t *status,Vok_Context *);
 void vok_memory_object(int32_t *status,Vok_Context *,int64_t address,int64_t length,Vok_OwnedSlice *out);
