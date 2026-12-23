@@ -425,6 +425,8 @@ export function slice(v, start, end = undefined) {
     return v.slice(start, end);
 }
 export function _truncate(v, n) { v.length = Math.min(v.length, n); return v; }
+export function _zeroize(b) { if (b && typeof b.fill === "function") b.fill(0); return 0n; }
+export function _ct_barrier(v) { return v; }
 export function _rotate(v, from, to, shift) {
     const part = v.slice(from, to); const n = part.length; if (n === 0) { return v; }
     const k = ((shift % n) + n) % n;

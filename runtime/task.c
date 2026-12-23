@@ -300,6 +300,8 @@ struct Vok_Task {
     Vok_HeapHold result_hold, closure_hold;
     Vok_TaskDefer *deferred;
     Vok_MemoryScope *memory_scope;  /* its innermost budget scope while it is parked */
+    int64_t deadline_ms;  /* cooperative CPU deadline (coarse ms), 0 for none */
+    int timed_out;        /* VOK_GRANT_TIMEOUT saved while this task is parked */
     uint64_t profile_id, profile_span;  /* its id and running span in the profile (profile.h), given when it first runs */
 #ifdef VOK_ASAN
     void *fake_stack;
@@ -321,7 +323,7 @@ struct Vok_Scheduler {
     Vok_TaskDefer *root_mark;  /* the outermost Task.contained mark in the root task's list, NULL when none runs there */
     int32_t contained;  /* the fault the last Task.contained held (vok_task_contained_fault), 0 when it returned */
     /* When the running task got the thread, in coarse ms (held), and its id; the watchdog thread reads both. */
-    _Atomic int64_t slice_at, running;
+    _Atomic int64_t slice_at, running, deadline_ms;
     _Atomic(const char *) running_site;  /* the running task's site, for the watchdog */
     _Atomic int64_t alive;  /* spawned tasks not done: with none, the root delays no other task */
     /* Tasks parked in a join of another task. Such a task waits for that task alone, so the running task delays it only
@@ -495,6 +497,17 @@ static void switch_to(Vok_Scheduler *scheduler, Vok_Task *next) {
     /* A budget scope bounds its own task only: the next one runs on the World's budget, or its own scope. */
     vok_memory_scope_park((int64_t *)scheduler->context); previous->memory_scope = vok_memory_scope;
     vok_memory_scope = next->memory_scope; next->memory_scope = NULL; vok_memory_scope_resume((int64_t *)scheduler->context);
+    /* Save and restore per-task cooperative deadline state so a timed-out task never affects sibling tasks. */
+    atomic_store_explicit(&scheduler->deadline_ms, 0, memory_order_release);
+    int64_t prev_grants = atomic_load_explicit((_Atomic int64_t *)&scheduler->context->grants, memory_order_relaxed);
+    if (prev_grants & VOK_GRANT_TIMEOUT) previous->timed_out = 1;
+    if (next->timed_out || (next->deadline_ms > 0 && vok_clock_ms() >= next->deadline_ms)) {
+        next->timed_out = 1;
+        atomic_fetch_or_explicit((_Atomic int64_t *)&scheduler->context->grants, VOK_GRANT_TIMEOUT, memory_order_relaxed);
+    } else {
+        atomic_fetch_and_explicit((_Atomic int64_t *)&scheduler->context->grants, ~((int64_t)VOK_GRANT_TIMEOUT), memory_order_relaxed);
+    }
+    atomic_store_explicit(&scheduler->deadline_ms, next->deadline_ms, memory_order_release);
     scheduler->current = next; next->state = TASK_RUNNING; scheduler->context->stack_floor = next->stack_floor;
     live_set(next->live_generation);
     if (next->live_parked) { next->live_parked = 0; vok_live_unpin(next->live_generation); }
@@ -530,6 +543,7 @@ static int64_t held_limit_ms(void) {
     return v;
 }
 static _Atomic int64_t listening;
+static _Atomic int64_t deadlines_active;
 static pthread_mutex_t watch_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t watch_cond = PTHREAD_COND_INITIALIZER;
 static int watch_started;
@@ -730,17 +744,26 @@ static void *watch_loop(void *unused) {
     (void)unused; vok_signal_stack();
     pthread_mutex_lock(&watch_lock);
     for (;;) {
-        /* Park with zero CPU wakeups whenever no server is listening or no multi-task World is active. */
-        while (!watch_list || atomic_load_explicit(&listening, memory_order_acquire) <= 0) {
+        /* Park with zero CPU wakeups whenever no server is listening and no bounded deadline is active. */
+        while (!watch_list || (atomic_load_explicit(&listening, memory_order_acquire) <= 0
+            && atomic_load_explicit(&deadlines_active, memory_order_acquire) <= 0)) {
             pthread_cond_wait(&watch_cond, &watch_lock);
         }
+        int64_t active_dl = atomic_load_explicit(&deadlines_active, memory_order_acquire);
         struct timespec until; clock_gettime(CLOCK_REALTIME, &until);
-        until.tv_nsec += 250 * 1000000;
+        until.tv_nsec += (active_dl > 0 ? 10 : 250) * 1000000;
         if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
         pthread_cond_timedwait(&watch_cond, &watch_lock, &until);
-        if (!watch_list || atomic_load_explicit(&listening, memory_order_acquire) <= 0) continue;
+        int64_t is_listening = atomic_load_explicit(&listening, memory_order_acquire);
+        active_dl = atomic_load_explicit(&deadlines_active, memory_order_acquire);
+        if (!watch_list || (is_listening <= 0 && active_dl <= 0)) continue;
         int64_t now = vok_clock_ms();
         for (Vok_Scheduler *each = watch_list; each; each = each->watch_next) {
+            int64_t dl = atomic_load_explicit(&each->deadline_ms, memory_order_acquire);
+            if (dl > 0 && now >= dl && each->context) {
+                atomic_fetch_or_explicit((_Atomic int64_t *)&each->context->grants, VOK_GRANT_TIMEOUT, memory_order_relaxed);
+            }
+            if (is_listening <= 0) continue;
             int64_t at = atomic_load_explicit(&each->slice_at, memory_order_relaxed);
             /* A slice long enough to be reported: what its thread is blocked in or running, seen once (held says it). */
             if (at <= now && now - at >= HELD_REPORT_MS) {
@@ -1208,6 +1231,8 @@ int32_t vok_task_spawn(Vok_Context *context, Vok_TaskRun run, Vok_TaskDrop drop,
     /* A task spawned in a budget scope is part of the bounded call: it draws on the same grant (switch_to parks and
      * resumes the scope for it). Without it, a scope that took the whole budget left its own child 0 bytes (R011). */
     task->memory_scope = vok_memory_scope;
+    /* Inherit any active cooperative CPU deadline so a child task cannot outlive a bounded parent. */
+    task->deadline_ms = scheduler->current->deadline_ms;
     task->result_layout = result; task->closure_layout = closure; task->closure_offset = closure_offset;
     vok_value_code_retain(closure);
     if (closure && scheduler->heap)
@@ -1284,6 +1309,10 @@ int32_t vok_task_contained(Vok_Context *context, Vok_PlacedRun run, void *box, v
         Vok_TaskDefer *defer = self->deferred; vok_task_undefer(defer); defer->run(context, defer);
     }
     vok_task_undefer(&mark);
+    if (status == VOK_FAULT_TIMEOUT) {
+        self->timed_out = 0;
+        atomic_fetch_and_explicit((_Atomic int64_t *)&context->grants, ~((int64_t)VOK_GRANT_TIMEOUT), memory_order_relaxed);
+    }
     scheduler->contained = status;
     return 0;
 }
@@ -1418,6 +1447,45 @@ int64_t vok_task_shield(int32_t *status, Vok_Context *context, int64_t delta) {
     self->shield += (int)delta;
     if (self->shield < 0) self->shield = 0;
     return self->shield;
+}
+/* Task.bounded deadline control: positive MS enters a cooperative deadline scope (returning the previous deadline,
+ * >= 0); non-positive MS restores the previous deadline (-MS) and clears any timeout flag. */
+int64_t vok_task_deadline(int32_t *status, Vok_Context *context, int64_t milliseconds) {
+    Vok_Scheduler *scheduler = of(context);
+    if (!scheduler) { *status = refuse(NO_TASKS); return 0; }
+    Vok_Task *self = scheduler->current;
+    if (milliseconds > 0) {
+        watch(scheduler);
+        int64_t prev = self->deadline_ms;
+        int64_t now = vok_clock_ms();
+        int64_t target = now + milliseconds;
+        if (prev > 0 && prev < target) target = prev;
+        self->deadline_ms = target;
+        self->timed_out = 0;
+        if (now < target) {
+            atomic_fetch_and_explicit((_Atomic int64_t *)&context->grants, ~((int64_t)VOK_GRANT_TIMEOUT), memory_order_relaxed);
+        }
+        atomic_store_explicit(&scheduler->deadline_ms, target, memory_order_release);
+        int64_t before = atomic_fetch_add_explicit(&deadlines_active, 1, memory_order_acq_rel);
+        if (before == 0) {
+            pthread_mutex_lock(&watch_lock);
+            pthread_cond_signal(&watch_cond);
+            pthread_mutex_unlock(&watch_lock);
+        }
+        return prev;
+    }
+    int64_t prev = -milliseconds;
+    self->deadline_ms = prev;
+    self->timed_out = 0;
+    atomic_store_explicit(&scheduler->deadline_ms, prev, memory_order_release);
+    if (prev > 0 && vok_clock_ms() >= prev) {
+        self->timed_out = 1;
+        atomic_fetch_or_explicit((_Atomic int64_t *)&context->grants, VOK_GRANT_TIMEOUT, memory_order_relaxed);
+    } else {
+        atomic_fetch_and_explicit((_Atomic int64_t *)&context->grants, ~((int64_t)VOK_GRANT_TIMEOUT), memory_order_relaxed);
+    }
+    atomic_fetch_sub_explicit(&deadlines_active, 1, memory_order_acq_rel);
+    return 0;
 }
 /* Task.turn: changes each time a task of this thread leaves the CPU (a wait, a yield, a switch). Until it changes, the
  * running task has received nothing, so what it read of the world before still stands for it (sqlite Database.version). */

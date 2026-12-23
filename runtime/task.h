@@ -78,6 +78,7 @@ int64_t vok_task_turn(int32_t *status, Vok_Context *);
  * channels. One that only grows is a leak: each lives until its maker's task ends, unless it is disposed. */
 void vok_task_counts(uint64_t out[3]);
 int64_t vok_task_shield(int32_t *status, Vok_Context *, int64_t delta);
+int64_t vok_task_deadline(int32_t *status, Vok_Context *, int64_t milliseconds);
 /* Task.contained: RUN with the caller's PLACE, its fault held (task.c). */
 int32_t vok_task_contained(Vok_Context *, int32_t (*run)(Vok_Context *, void *box, void *place), void *box, void *place);
 /* Task.contained: the fault that the last contained call held, taken once; 0 when it returned. */

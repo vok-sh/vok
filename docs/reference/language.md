@@ -2056,6 +2056,7 @@ Use `assert` for a condition that must hold. It is the only contract form: a fai
 | `console` | Prints. |
 | `io` | Tasks, time, files, the network and waiting. A row with `io` admits `alloc`. |
 | `alloc` | Makes a heap value: builds a string, bytes or Vec, copies one before a write, or makes a `Ref` or a closure. |
+| `raw` | Accesses raw memory (`vok/target`), machine operations, or foreign C code. Requires caller authority (`rawAuthority`). |
 
 - An effect row can also contain the rows of callable parameters: `effects {f, fail}`.
 - A process `main` holds the console. The compiler and library calls do not. A `console.log` there
@@ -2086,7 +2087,6 @@ different meaning silently.
 - Inheritance (`extends`) and abstract classes ([Classes](#classes)).
 - Runtime decorators. Annotations are only metadata.
 - Type-level computation: conditional, mapped or template types.
-- `using`.
 
 [TYPESCRIPT](typescript.md) owns the differences from TypeScript and the TypeScript forms that lower onto this core.
 
@@ -2231,6 +2231,7 @@ large 1000 bytes 266240000 kept 0
 | R013 | Deadlock: a task waits for something that nothing can cause. |
 | R014 | A task, thread, channel or handle used after it ended or closed, or a reference (an object, a `Ref`) in a value that goes to another thread. |
 | R015 | No library a declaration names (`from "libNAME.so.0 libNAME.dylib"`) is on the system, or none has the function. |
+| R016 | Time limit exceeded: a task inside `Task.bounded` exceeded its cooperative CPU deadline. |
 
 A fault that the runtime starts says its reason after its name: what it refused, and what to do instead. A value
 refused at a thread's edge also says where its reference is, from the reference out (`the reference in field 2 in

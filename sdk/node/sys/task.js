@@ -12,7 +12,7 @@ const FAULTS = new Map([
     [1, "index out of bounds"], [2, "division by zero"], [3, "integer overflow or conversion"], [4, "assertion failed"],
     [5, "shift out of range"], [6, "console"], [9, "stack exhausted"], [10, "no variant matched"], [11, "memory limit"],
     [12, "task cancelled"], [13, "deadlock"], [14, "used after it ended or closed"],
-    [15, "no library has the declared function"],
+    [15, "no library has the declared function"], [16, "time limit exceeded"],
 ]);
 export function vok_fault_named(code) { return `R${String(code).padStart(3, "0")} ${FAULTS.get(code) ?? "fault"}`; }
 export function vok_task_fault_report() { return runtime.faultReport(); }
@@ -31,6 +31,7 @@ export function vok_task_reserve(queue) { const c = runtime.channelOf(queue); re
 let turns = 0; let turning = false;
 // Node runs no task that a cancel stops mid-wait: a shield has nothing to hold.
 export function vok_task_shield(delta) { return 0; }
+export function vok_task_deadline(milliseconds) { return 0; }
 export function vok_task_turn() {
     if (!turning) { turning = true; queueMicrotask(() => { turns += 1; turning = false; }); }
     return turns;

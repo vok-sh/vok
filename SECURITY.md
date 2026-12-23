@@ -62,7 +62,16 @@ Remaining trusted inputs on the `--from-stage0` path are the system C99 compiler
 
 ## Cryptographic and runtime hardening status
 
-Vok is in Developer Preview (`0.y.z`). Its custom TLS 1.3/1.2 and X.509 verifier (`sdk/net/tls.vok`, `sdk/core/tlsengine.vok`), cryptography primitives (`sdk/core/crypto.vok`, `sdk/sys/crypto.vok`), and freestanding C library (`runtime/libc/`) are tested against RFC and NIST test vectors ([`tests/sdk/crypto/`](tests/sdk/crypto/), including [`tests/sdk/crypto/p256/SigVer.rsp`](tests/sdk/crypto/p256/SigVer.rsp), and [`tests/sdk/tls/`](tests/sdk/tls/)), and CI (`ASan/UBSan C runtime smoke`) compiles 17 C runtime files under ASan/UBSan and runs smoke tests on `base64.o`, but **they have not yet undergone an independent third-party security audit**, full sanitizer execution across TLS/crypto/libc, or continuous libFuzzer/AFL fuzzing. If you need externally audited TLS termination on untrusted public networks today, place a battle-tested proxy (such as nginx, Caddy, or Traefik) in front of Vok.
+Vok is in Developer Preview (`0.y.z`). Its custom TLS 1.3/1.2 and X.509 verifier (`sdk/net/tls.vok`, `sdk/core/tlsengine.vok`), cryptography primitives (`sdk/core/crypto.vok`, `sdk/sys/crypto.vok`), and freestanding C library (`runtime/libc/`) are tested against RFC and NIST test vectors ([`tests/sdk/crypto/`](tests/sdk/crypto/), including [`tests/sdk/crypto/p256/SigVer.rsp`](tests/sdk/crypto/p256/SigVer.rsp), and [`tests/sdk/tls/`](tests/sdk/tls/)). Security defenses enforced by the compiler and toolchain include:
+
+- **Raw memory authority & effects (`effects { raw }`):** raw memory and hardware operations in `vok/target` carry the `raw` effect and require caller `rawAuthority`; pure (`effects {}`) and restricted-import modules cannot call them.
+- **Constant-time secrets (`Crypto.Secret<T>`, `Crypto.zeroize`, `Crypto.ctBarrier`):** the compiler rejects branches, memory indexing, and direct field reads on `Secret<T>`, wraps constant-time masks in an opaque LLVM register barrier, and emits volatile `memset` (`i1 true`) on `Secret<bytes>` drop and `Crypto.zeroize`.
+- **Typed TLS trust separation:** `Tls.connectVerified` returns `VerifiedStream` while `Tls.connectUnchecked` returns `UnverifiedStream` requiring an explicit `trust()` check (`verify === 0`).
+- **Bounded cooperative tasks (`Task.bounded`):** combines per-call `Memory.budgeted` (R011) with a cooperative loop-backedge CPU deadline check (R016) so memory exhaustion and infinite loops unwind only the bounded call.
+- **Independent IR audit (`vok check --owners`):** checks emitted LLVM IR for RC/GC ownership defects (`freed-twice`, `freed-root`, `lent-root`, `never-dropped`) plus secret-branch, secret-index, and volatile-wipe invariants.
+- **CI sanitizers and security suites:** CI (`ASan/UBSan C runtime smoke`) compiles 17 C runtime files under ASan/UBSan, exercises `base64`, `text`, and `census` boundaries under ASan/UBSan, and runs protocol, TLS, crypto, HTTP, libc, and security fuzz test suites (`tests/sdk/security/`).
+
+However, Vok's TLS, cryptography, and libc **have not yet undergone an independent third-party security audit** or continuous external libFuzzer/AFL fuzzing. If you need externally audited TLS termination on untrusted public networks today, place a battle-tested proxy (such as nginx, Caddy, or Traefik) in front of Vok.
 
 ## Isolation model
 

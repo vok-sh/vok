@@ -45,7 +45,7 @@ struct Vok_WorldServices;
  * first; a task's frames are dropped when it ends (runtime/task.c). */
 enum { VOK_TRACE = 16 };
 enum { VOK_TRACE_ARGUMENTS = 6, VOK_TRACE_TEXT_BYTES = 32 };
-enum { VOK_GRANT_CONSOLE = 1 };
+enum { VOK_GRANT_CONSOLE = 1, VOK_GRANT_TIMEOUT = 2 };
 /* Fault codes are part of the generated/native call ABI. Native adapters
  * report the same codes as generated checks; they do not own another map. */
 enum {
@@ -54,7 +54,8 @@ enum {
     VOK_FAULT_SHIFT = 5, VOK_FAULT_CONSOLE = 6,
     VOK_FAULT_STACK = 9, VOK_FAULT_VARIANT = 10,
     VOK_FAULT_MEMORY = 11, VOK_FAULT_CANCELLED = 12,
-    VOK_FAULT_DEADLOCK = 13, VOK_FAULT_TASK = 14, VOK_FAULT_LIBRARY = 15
+    VOK_FAULT_DEADLOCK = 13, VOK_FAULT_TASK = 14, VOK_FAULT_LIBRARY = 15,
+    VOK_FAULT_TIMEOUT = 16
 };
 typedef struct {
     /* Ambient authority of this call: VOK_GRANT_* bits. A process main
