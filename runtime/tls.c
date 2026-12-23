@@ -40,6 +40,12 @@
 #endif
 #include <uv.h>
 enum { VOK_TLS_PROTOCOL = -46000, VOK_TLS_VERIFY = -47000, VOK_TLS_LAST = -47999 };
+/* Portable volatile wipe that compilers cannot eliminate before freeing keys or plaintext. */
+static void secure_zero(void *ptr, size_t n) {
+    if (!ptr || n == 0) return;
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    while (n--) *p++ = 0;
+}
 /* Server names: other credentials that answer for a name (RFC 6066 server_name) a client asks for. A name is exact or "*.suffix" (one label or
  * more before the suffix). They are looked up by id at each handshake, so a renewal of either credentials is seen at once. */
 typedef struct Alias { char *pattern; int64_t id; struct Alias *next; } Alias;
@@ -251,8 +257,13 @@ static int64_t engine_feed(int32_t *status, Vok_Context *context, Engine *engine
             }
             int64_t capacity = engine->capacity ? engine->capacity * 2 : 2 * CHUNK;
             if (capacity > MOST_PLAIN_BYTES) capacity = MOST_PLAIN_BYTES;
-            uint8_t *grown = realloc(engine->plain, (size_t)capacity);
+            uint8_t *grown = malloc((size_t)capacity);
             if (!grown) { *status = VOK_FAULT_MEMORY; return 0; }
+            if (engine->plain) {
+                if (engine->end > 0) memcpy(grown, engine->plain, (size_t)engine->end);
+                secure_zero(engine->plain, (size_t)engine->capacity);
+                free(engine->plain);
+            }
             engine->plain = grown; engine->capacity = capacity;
         }
         int64_t count = vok_tls_plain(status, context, engine->id, (int64_t)(uintptr_t)(engine->plain + engine->end),
@@ -311,7 +322,7 @@ static void engine_finish(int32_t *status, Vok_Context *context, void *state, in
 }
 static void engine_release(void *state) {
     Engine *engine = state;
-    free(engine->plain); engine->plain = NULL;
+    if (engine->plain) { secure_zero(engine->plain, (size_t)engine->capacity); free(engine->plain); engine->plain = NULL; engine->capacity = 0; }
     pthread_mutex_lock(&engines_lock); engine->next = released; released = engine; pthread_mutex_unlock(&engines_lock);
 }
 static int engine_pending(void *state) { Engine *engine = state; return engine->start < engine->end; }
@@ -535,7 +546,8 @@ static int64_t engine_start(int32_t *status, Vok_Context *context, int64_t handl
         vok_stream_until(&cleanup_status, handle, 0);
         if (!*status) vok_tls_end(status, context, engine->id, 0);
         else { engine_release(engine); return 0; }
-        free(engine->plain); free(engine);
+        if (engine->plain) { secure_zero(engine->plain, (size_t)engine->capacity); free(engine->plain); }
+        free(engine);
         return progress == ENGINE_ENDED ? UV_ECONNRESET : progress;
     }
     return 0;
@@ -572,6 +584,7 @@ static int64_t engine_client(int32_t *status, Vok_Context *context, int64_t hand
                                    (int64_t)(uintptr_t)system_roots, system_roots_length,
                                    (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000, (int64_t)(uintptr_t)random, judged, protocols,
                                    protocols_length);
+    secure_zero(random, sizeof random);
     if (*status || engine->id == 0) { free(engine); return *status ? 0 : VOK_TLS_VERIFY - 20; }
     engine->world = vok_tls_mark(status, context);
     return engine_start(status, context, handle, engine, 0, (const char *)(uintptr_t)host_address, (size_t)host_length);
@@ -622,9 +635,15 @@ typedef struct Credentials {
 } Credentials;
 static Credentials *credentials_head;
 static int64_t credentials_id;
+static void pem_free(Pem *pem) {
+    if (!pem) return;
+    size_t total = (size_t)(pem->chain_length + pem->key_length + pem->staple_length);
+    secure_zero(pem->data, total);
+    free(pem);
+}
 static void pem_retain(Pem *pem) { atomic_fetch_add_explicit(&pem->refs, 1, memory_order_relaxed); }
 static void pem_release(Pem *pem) {
-    if (atomic_fetch_sub_explicit(&pem->refs, 1, memory_order_acq_rel) == 1) free(pem);
+    if (atomic_fetch_sub_explicit(&pem->refs, 1, memory_order_acq_rel) == 1) pem_free(pem);
 }
 static void credentials_end(Vok_Context *context, Vok_TaskDefer *end) {
     (void)context; Credentials *value = (Credentials *)end;
@@ -690,7 +709,7 @@ int64_t vok_tls_ocsp_staple(int32_t *status, Vok_Context *context, int64_t crede
     // Only the bytes the answer was checked against take it: a replacement in between keeps its own.
     if (stapled && at && at->pem == pem) { at->pem = stapled; stapled = NULL; pem_release(pem); result = 0; }
     pthread_mutex_unlock(&engines_lock);
-    if (stapled) free(stapled);
+    if (stapled) pem_free(stapled);
     pem_release(pem);
     return result;
 }
@@ -737,13 +756,13 @@ int64_t vok_tls_credentials(int32_t *status, Vok_Context *context, int64_t chain
     pthread_mutex_lock(&engines_lock);
     if (previous) {
         Credentials *at = credentials_head; while (at && at->id != previous) at = at->next;
-        if (!at) { pthread_mutex_unlock(&engines_lock); free(pem); *status = vok_fault_because(VOK_FAULT_TASK, "the TLS credentials to replace are not there (they were disposed)"); return 0; }
+        if (!at) { pthread_mutex_unlock(&engines_lock); pem_free(pem); *status = vok_fault_because(VOK_FAULT_TASK, "the TLS credentials to replace are not there (they were disposed)"); return 0; }
         Pem *old = at->pem; at->pem = pem;
         pthread_mutex_unlock(&engines_lock); pem_release(old); return previous;
     }
     Credentials *value = calloc(1, sizeof *value);
     if (!value || credentials_id == INT64_MAX) {
-        pthread_mutex_unlock(&engines_lock); free(value); free(pem); *status = VOK_FAULT_MEMORY; return 0;
+        pthread_mutex_unlock(&engines_lock); free(value); pem_free(pem); *status = VOK_FAULT_MEMORY; return 0;
     }
     value->id = ++credentials_id; value->pem = pem; value->next = credentials_head; credentials_head = value;
     pthread_mutex_unlock(&engines_lock);
@@ -769,6 +788,7 @@ int64_t vok_tls_server(int32_t *status, Vok_Context *context, int64_t handle, in
                                         (int64_t)(uintptr_t)pem_staple(pem), pem->staple_length, (int64_t)(uintptr_t)random,
                                         named);
     }
+    secure_zero(random, sizeof random);
     pem_release(pem);
     if (error) return error;
     if (!engine) return UV_ENOMEM;

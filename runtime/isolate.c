@@ -416,7 +416,7 @@ void vok_refuse_calls_if_asked(void) {
     struct sock_filter program[4 + 2 * 32 + 1]; int n = 0;
     program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch));
     program[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ISOLATE_ARCH, 1, 0);
-    program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    program[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
     program[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
     int count = 0;
     const char *at = asked;
@@ -462,23 +462,39 @@ static int sbpl_quoted(char *out, size_t size, const char *path, size_t length) 
     out[at++] = '"'; out[at] = 0;
     return 0;
 }
-static int sandboxed(const char *writes, int offline) {
-    static char profile[65536];
-    snprintf(profile, sizeof(profile), "(version 1)(allow default)(deny file-write*)(allow file-write* "
-        "(subpath \"/private/tmp\") (subpath \"/private/var/folders\") (literal \"/dev/null\") (literal \"/dev/zero\") "
-        "(literal \"/dev/tty\") (regex #\"^/dev/ttys[0-9]+$\") (literal \"/dev/dtracehelper\")");
-    for (const char *at = writes; at && *at;) {
+static int sbpl_append_paths(char *profile, size_t size, const char *paths) {
+    for (const char *at = paths; at && *at;) {
         const char *end = strchr(at, ':'); size_t length = end ? (size_t)(end - at) : strlen(at);
         if (length > 0) {
-            if (strlen(profile) + 12 >= sizeof(profile) - 2) return -1;
+            if (strlen(profile) + 12 >= size - 2) return -1;
             strcat(profile, " (subpath ");
-            if (sbpl_quoted(profile, sizeof(profile) - 3, at, length)) return -1;
+            if (sbpl_quoted(profile, size - 3, at, length)) return -1;
             strcat(profile, ")");
         }
         at = end ? end + 1 : NULL;
     }
+    return 0;
+}
+static int sandboxed(const char *reads, const char *writes, int offline) {
+    static char profile[65536];
+    snprintf(profile, sizeof(profile), "(version 1)(allow default)(deny file-write*)(allow file-write* "
+        "(subpath \"/private/tmp\") (subpath \"/private/var/folders\") (literal \"/dev/null\") (literal \"/dev/zero\") "
+        "(literal \"/dev/tty\") (regex #\"^/dev/ttys[0-9]+$\") (literal \"/dev/dtracehelper\")");
+    if (sbpl_append_paths(profile, sizeof(profile), writes) != 0) return -1;
     if (strlen(profile) + 1 >= sizeof(profile)) return -1;
     strcat(profile, ")");
+    if (reads && *reads) {
+        const char *read_head = "(deny file-read-data)(allow file-read-data "
+            "(subpath \"/usr/lib\") (subpath \"/System/Library\") (subpath \"/Library/Frameworks\") "
+            "(subpath \"/usr/share\") (subpath \"/private/etc\") (subpath \"/private/var/db\") "
+            "(subpath \"/dev\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\")";
+        if (strlen(profile) + strlen(read_head) + 2 >= sizeof(profile)) return -1;
+        strcat(profile, read_head);
+        if (sbpl_append_paths(profile, sizeof(profile), reads) != 0) return -1;
+        if (sbpl_append_paths(profile, sizeof(profile), writes) != 0) return -1;
+        if (strlen(profile) + 1 >= sizeof(profile)) return -1;
+        strcat(profile, ")");
+    }
     if (offline) {
         if (strlen(profile) + 68 >= sizeof(profile)) return -1;
         strcat(profile, "(deny network-outbound (remote ip))(deny network-inbound (local ip))");
@@ -622,8 +638,7 @@ void vok_confine_if_asked(void) {
     }
     fprintf(stderr, "vok: cannot confine this process: %s\n", strerror(errno));
 #elif defined(__APPLE__)
-    (void)reads;
-    if (sandboxed(writes, offline) == 0) {
+    if (sandboxed(reads, writes, offline) == 0) {
         unsetenv("VOK_CONFINE_READ"); unsetenv("VOK_CONFINE_WRITE"); unsetenv("VOK_CONFINE_NETWORK");
         return;
     }
