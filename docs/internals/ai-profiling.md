@@ -52,6 +52,8 @@ vok profile resource SESSION llm --phase decode --limit 25
   copy time, host-blocking copy stalls, achieved GB/s, and share of GPU busy time.
 - **MoE tiering and context (`moeTier`)**: summarizes `llm moe tier hit pct` (mean/min/max/last), `llm moe tier swaps`,
   `llm moe tier swap` span durations and bytes, and `llm context tokens` (steps, max, last).
+  `tierKernelNs`, `tierKernelSharePct` and `tierKernelGbs` are the kernels that read experts where these are, on the
+  card or in host memory. No copy event shows what they read over the bus: a rate far below the other stages' does.
 - **Callers (`callers`)**: launch stack attribution skips `ai__tensor__`, `ai__tile__`, and `ai__netops__` wrapper
   frames so model layers, attention, norms, and MoE launchers appear under their own function names.
 
@@ -73,6 +75,8 @@ causes:
 - `llm:stage`: flags the dominant semantic stage and calls out roofline under-utilization when its achieved GB/s or
   TOP/s trails the session's peak stage.
 - `llm:pcie`: flags PCIe transfer overhead, synchronous host-blocking copy stalls, or low MoE tier hit rates (< 80%).
+- `llm:host-experts`: flags kernels that read experts in place for 20% or more of the kernel time, at less than half the
+  best other stage's GB/s.
 - `llm:launch-gap`: flags inter-kernel gaps or `llm prefill`/`llm decode` host step gaps and low graph coverage.
 - `llm:draft`: flags speculative drafting overhead (`draft` stage or `llm block drafts` span >= 15% of LLM GPU time).
 
