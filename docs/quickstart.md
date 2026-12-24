@@ -132,7 +132,8 @@ vok live main.vok
 ```
 
 `vok live` runs the program and replaces its code each time you save a file. Named state stays, and a function that
-is running finishes on the code that it started with.
+is running finishes on the code that it started with. When you change a type of which a running server holds a value, the
+terminal tells you to restart the program.
 
 ## 6. Check, format and build it
 

@@ -997,6 +997,14 @@ A loop is the exception, since it can run for the life of the process: in a `whi
 of a spawned task follows each swap, but the loop's own statements stay as they were when it began. A loop in a
 function that `main` calls directly, without `Task.spawn`, is part of that one call and keeps its code: spawn it.
 
+When the newest generation has no function for such a closure or loop, its old code goes on, and it calls the old code of all
+that it calls by name. Later edits do not reach it either: restart the program. The host says so once for each generation:
+
+```text
+vok-live: listened_closure still runs older code, not generation 2: that generation has none of this name with the
+same types, and new code cannot take a value of a type that changed. Restart the program to run generation 2
+```
+
 The task of an `async` call is part of its call: under `vok live` it keeps that call's code until it ends, even
 when a newer generation runs. A spawned task or thread (`Task.spawn`, `Task.thread`) is work of its own: wherever
 it starts, even inside a call, it takes the newest code at each request boundary. Thus work that lives as long as
