@@ -192,8 +192,9 @@ fails when the code reads a variable that the table does not have.
 | --- | --- | --- |
 | `VOK_BENCH_MACHINE` | Machine name that a benchmark row records, for runs made on another machine; unset, a row names this machine. | bench |
 | `VOK_BENCH_REPORTED` | Lines file that a benchmark host wrote on another machine, which bench record merges instead of measuring here; unset, record measures here. | bench |
-| `VOK_BENCH_SITE` | Address of the benchmark site that bench publish sends the published files to; unset, https://bench.vok.sh. | bench |
-| `VOK_BENCH_TOKEN` | Token of an administrator of the benchmark site; bench publish requires it. | bench |
+| `VOK_BENCH_SITE` | Address of the benchmark site that bench signs in to and sends results to; unset, https://bench.vok.sh. | bench |
+| `VOK_BENCH_CONFIG` | File that keeps the sign-in of bench login; unset, ~/.config/vok-bench/credentials.json. | bench |
+| `VOK_BENCH_TOKEN` | Token for the benchmark site, in place of the sign-in of bench login; bench publish requires one of an administrator. | bench |
 
 ## Set by the toolchain for its own processes
 
