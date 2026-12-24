@@ -17,7 +17,7 @@ bin/vok FILE.js|FILE.ts ARG...                        # a JavaScript or TypeScri
 bin/vok build FILE.js -o app                          # the VM with the script's project, see below
 bin/vok build --fast vm/package.json -o /tmp/vokvm    # a fast build of the VM
 /tmp/vokvm FILE.js|FILE.py ARG...
-bin/vok test vm                                       # tests/vm/run.vok
+bin/vok test vm                                       # tests/vm/run.vok and the suites below it
 ```
 
 Flags go before the file:
@@ -217,11 +217,17 @@ Strict global identifier stores check binding existence before writing, in the i
 
 ## 4. Tests
 
-`tests/vm/run.vok` runs each program in `tests/vm/cases` in four modes (`--no-jit`, `--jit-eager`, `--exit-stress`,
-`--exit-stress --gc-stress --rope-stress`) and compares the output with `NAME.expected`, what Node 24 or CPython 3.12 prints
-(`PYTHONHASHSEED=0`). A program named `fail.*` ends with an uncaught error. `tests/vm/node` holds the programs that
-start Node's lib (`--node`: modules, event loop, `structuredClone`, `net` and `http`); they run in three modes.
-`napi/addon.js` loads `napi/addon.c`, a Node-API addon the suite builds with clang.
+The programs in `tests/vm/cases` and `tests/vm/capi` run in four modes, and each output is compared with `NAME.expected`, what
+Node 24 or CPython 3.12 prints (`PYTHONHASHSEED=0`). A program named `fail.*` ends with an uncaught error. `tests/vm/node`
+holds the programs that start Node's lib (`--node`: modules, event loop, `structuredClone`, `net` and `http`); they run in
+the first three modes. The suites share `tests/vm/programs.vok` and one VM build in the machine's store:
+
+- `tests/vm/run.vok`: `--no-jit`, `--jit-eager` and `--exit-stress`, and the checks of the VM's own flags and pipes.
+- `tests/vm/gc-stress/javascript` and `tests/vm/gc-stress/python`: `--exit-stress --gc-stress --rope-stress`.
+- `tests/vm/speed`: the programs of `bench/vm` against the stored counts of slow work (`speed.tsv`; `VM_SPEED=write` stores new ones).
+- `tests/vm/embed`: a Vok program that calls JavaScript, TypeScript and Python.
+
+`napi/addon.js` loads `napi/addon.c`, a Node-API addon that `tests/vm/run.vok` builds with clang.
 
 ## 5. Performance
 
