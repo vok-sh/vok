@@ -675,7 +675,7 @@ static int64_t read_ring(void){
     pthread_once(&read_ring_once,read_ring_key_make);
     void *ring=pthread_getspecific(read_ring_key);
     if(ring)return ring==(void *)-1?0:(int64_t)(uintptr_t)ring;
-    int32_t s=0;int64_t made=vok_uring_reader(&s,NULL);
+    int32_t s=0;int64_t made=vok_uring_on()?vok_uring_reader(&s,NULL):0;
     pthread_setspecific(read_ring_key,made?(void *)(uintptr_t)made:(void *)-1);
     return made;
 }

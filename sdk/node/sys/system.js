@@ -831,6 +831,16 @@ export function vok_system_ready_time(ready) {
     const set = handleOf(ready, READY);
     return set.listener || set.members > 0 ? Date.now() : 0;
 }
+// The bytes kept for this second of the clock, else none.
+export function vok_system_ready_stamp(ready) {
+    const set = handleOf(ready, READY);
+    return set.stamp && Math.floor(vok_system_ready_time(ready) / 1000) === set.stampSecond ? set.stamp : new Uint8Array(0);
+}
+export function vok_system_ready_keep_stamp(ready, second, data) {
+    const set = handleOf(ready, READY);
+    set.stamp = data; set.stampSecond = second;
+    return 0;
+}
 // The read timeout of a connection in ms (0: none). A read with no bytes for that long ends with TIMED_OUT.
 export function vok_system_timeout(stream, milliseconds) {
     const entry = handleOf(stream, TCP);

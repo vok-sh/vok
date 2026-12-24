@@ -427,10 +427,11 @@ int64_t vok_services_tcp_try_write(Vok_WorldServices *world,Vok_TCP *tcp,const v
     int32_t error=world_owner(world);if(error)return error;
     return vok_tcp_try_write(tcp,data,size,world->epoch);
 }
-int64_t vok_services_tcp_send_soon(Vok_WorldServices *world,Vok_TCP *tcp,const void *data,uint64_t size,Vok_TCPRest rest,void *user){
+int64_t vok_services_tcp_send_soon(Vok_WorldServices *world,Vok_TCP *tcp,const void *data,uint64_t size,int32_t last,Vok_TCPRest rest,void *user){
     int32_t error=world_owner(world);if(error)return error;
-    return vok_tcp_send_soon(tcp,data,size,world->epoch,rest,user);
+    return vok_tcp_send_soon(tcp,data,size,world->epoch,last,rest,user);
 }
+void vok_services_sends_flush(Vok_WorldServices *world){if(!world_owner(world))vok_io_sends_flush(world->services->io);}
 int32_t vok_services_tcp_shutdown(Vok_WorldServices *world,Vok_TCP *tcp){
     int32_t error=world_owner(world);if(error)return error;
     return vok_tcp_shutdown(tcp,world->epoch);

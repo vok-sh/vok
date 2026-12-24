@@ -109,6 +109,7 @@ struct Vok_IO {
      * file_ring_state. */
     struct Vok_Sends *sends;
     struct Vok_Arrivals *arrivals;  /* the connections with bytes to read in this turn of the loop (arrivals_take) */
+    int32_t arrivals_off;  /* VOK_IO_URING=0 */
     int32_t sends_state;
     int64_t file_ring;
     int32_t file_ring_state;
@@ -432,6 +433,7 @@ static void file_ring_ready(uv_poll_t *poll,int status,int events){
 static int64_t file_ring(Vok_IO *runtime){
     if(runtime->file_ring_state)return runtime->file_ring_state>0?runtime->file_ring:0;
     runtime->file_ring_state=-1;
+    if(!vok_uring_on())return 0;
     int event=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);if(event<0)return 0;
     int32_t s=0;int64_t ring=vok_file_ring(&s,NULL,event);
     if(!ring||uv_poll_init(&runtime->loop,&runtime->file_poll,event)){vok_file_ring_close(&s,NULL,ring);close(event);return 0;}
@@ -746,6 +748,7 @@ static void sends_setup(void){atexit(sends_exit);}
 static struct Vok_Sends *sends_of(Vok_IO *runtime) {
     if(runtime->sends_state)return runtime->sends_state>0?runtime->sends:NULL;
     runtime->sends_state=-1;
+    if(!vok_uring_on())return NULL;
     int32_t s=0;int64_t ring=vok_send_ring(&s,NULL);if(!ring)return NULL;
     struct Vok_Sends *sends=malloc(sizeof *sends);if(!sends){vok_file_ring_close(&s,NULL,ring);return NULL;}
     sends->ring=ring;sends->used=0;sends->first=sends->last=0;sends->count=sends->direct=0;
@@ -881,7 +884,11 @@ static int arrival_add(Vok_TCP *tcp,size_t size) {
     Vok_IO *runtime=tcp->runtime;
     if(tcp->arrived)return 1;
     if(tcp->bulk||size<ARRIVAL_BYTES||tcp->handle.type!=UV_TCP||!runtime->running||vok_replay_mode!=VOK_REPLAY_OFF)return 0;
-    if(!runtime->arrivals){runtime->arrivals=malloc(sizeof *runtime->arrivals);if(!runtime->arrivals)return 0;runtime->arrivals->count=0;}
+    if(!runtime->arrivals){
+        if(runtime->arrivals_off)return 0;
+        if(!vok_uring_on()){runtime->arrivals_off=1;return 0;}
+        runtime->arrivals=malloc(sizeof *runtime->arrivals);if(!runtime->arrivals)return 0;runtime->arrivals->count=0;
+    }
     struct Vok_Arrivals *arrivals=runtime->arrivals;
     if(arrivals->count==VOK_SENDS_MOST)return 0;
     arrivals->tcps[arrivals->count++]=tcp;tcp->arrived=arrivals->count;return 1;
@@ -1003,10 +1010,14 @@ int32_t vok_tcp_stream(Vok_TCP *tcp,uint64_t world,Vok_TCPAllocate allocate,Vok_
     if(!tcp->watching){error=uv_read_start((uv_stream_t *)&tcp->handle,read_allocate,read_done);if(error){if(!was_streaming){tcp->streaming=0;tcp->runtime->pending--;}return error;}tcp->watching=1;}
     return 0;
 }
-int64_t vok_tcp_send_soon(Vok_TCP *tcp,const void *data,uint64_t size,uint64_t world,Vok_TCPRest rest,void *user) {
+void vok_io_sends_flush(Vok_IO *runtime) {if(runtime&&runtime->sends)sends_flush(runtime);}
+int64_t vok_tcp_send_soon(Vok_TCP *tcp,const void *data,uint64_t size,uint64_t world,int32_t last,Vok_TCPRest rest,void *user) {
     int32_t error=tcp_owner(tcp,world);if(error)return error;
 #if defined(__linux__)
-    Vok_IO *runtime=tcp->runtime;struct Vok_Sends *sends=sends_of(runtime);
+    Vok_IO *runtime=tcp->runtime;
+    /* Alone: no ring is made for a server that never has two answers at once. */
+    if(last&&(!runtime->sends||!runtime->sends->count))return UV_EAGAIN;
+    struct Vok_Sends *sends=sends_of(runtime);
     if(!sends||!size||size>SENDS_COPY||!tcp->connected||tcp->handle.type!=UV_TCP)return UV_EAGAIN;
     if(sends->direct){sends->direct--;return UV_EAGAIN;}
     if(tcp->sending||sends->count==VOK_SENDS_MOST||sends->used+size>SENDS_BYTES)sends_flush(runtime);
@@ -1018,10 +1029,10 @@ int64_t vok_tcp_send_soon(Vok_TCP *tcp,const void *data,uint64_t size,uint64_t w
     uint32_t i=sends->count++;char *at=sends->bytes+sends->used;memcpy(at,data,(size_t)size);sends->used+=size;
     sends->parts[i]=(SendPart){tcp->handle.io_watcher.fd,(int64_t)(uintptr_t)at,(int64_t)size,0};
     sends->from[i].tcp=tcp;sends->from[i].rest=rest;sends->from[i].user=user;tcp->sending=1;
-    if(now-sends->first>SENDS_AGE)sends_flush(runtime);
+    if(last||now-sends->first>SENDS_AGE)sends_flush(runtime);
     return (int64_t)size;
 #else
-    (void)data;(void)size;(void)rest;(void)user;return UV_EAGAIN;
+    (void)data;(void)size;(void)last;(void)rest;(void)user;return UV_EAGAIN;
 #endif
 }
 int64_t vok_tcp_try_write(Vok_TCP *tcp,const void *data,uint64_t size,uint64_t world) {

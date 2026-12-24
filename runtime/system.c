@@ -125,7 +125,7 @@ struct Stream {
     int connecting;  /* a task connects it (connect_stream) */
     int32_t port, sender_port;  /* bound port; the port of a datagram socket's last sender */
     char *sender;  /* that sender's address (SENDER_BYTES), made at the first receive */
-    char *peer_text;  /* the client address, for each request: the socket's, formatted once, or the one that a PROXY header gave */
+    uint64_t peer_text; int64_t peer_length;  /* the client address, for each request, as program bytes: the socket's, formatted once, or the one that a PROXY header gave */
     int peer_fixed;  /* a PROXY header gave it (fix_peer), once */
     int proxy;  /* a listener whose connections start with a PROXY header (listener_proxy) */
     Vok_Buffer *inbox;  /* the I/O buffer every read reuses */
@@ -156,6 +156,7 @@ struct Ready {
     Stream *listener; Vok_IOOp *accepting; Vok_TCP *incoming;
     uint32_t members, paused;  /* connections held; accepting waits while out of descriptors */
     int64_t idle, failed;  /* idle limit in ms (0: none); why accepting stopped */
+    uint64_t stamp; int64_t stamp_length, stamp_second;  /* bytes kept for one second of the wall clock (vok_system_ready_stamp) */
     int asked;  /* a request for more workers waits for its answer (vok_system_ready_short) */
     Vok_IOOp *timer;
     Vok_Task *closer;
@@ -532,6 +533,7 @@ static void close_tcp(Vok_Context *context, Stream *stream) {
 static void ready_close(Vok_Context *context, Ready *ready);
 static void child_close(Vok_Context *context, Stream *stream);
 static void leave_set(Stream *stream);
+static void bytes_drop(uint64_t data);
 static void close_stream(Vok_Context *context, Stream *stream) {
     /* This close waits below (a file operation, the reader, the socket). A second close of the same handle meanwhile,
      * from a sibling task, freed the stream twice, and two later streams then shared one slot (the database maintainers, the faults
@@ -551,6 +553,7 @@ static void close_stream(Vok_Context *context, Stream *stream) {
     if (stream->kind == READY && stream->group) {
         ReadyCloseFn fn = atomic_load_explicit(&ready_close_hook, memory_order_acquire);
         if (fn) fn(context, stream->group);
+        if (stream->group->stamp) bytes_drop(stream->group->stamp);
         free(stream->group); stream->group = NULL;
     }
     /* The notice's callback points at this stream: take it back from the channel, or wait for the signal on its way. */
@@ -602,7 +605,7 @@ static void close_stream(Vok_Context *context, Stream *stream) {
     ahead_free(stream->ahead); stream->ahead = NULL; stream->ahead_size = 0;
     spare_drop(stream);
     free(stream->temporary_path);stream->temporary_path=NULL;
-    free(stream->sender); stream->sender = NULL; free(stream->peer_text); stream->peer_text = NULL;
+    free(stream->sender); stream->sender = NULL; if (stream->peer_text) bytes_drop(stream->peer_text); stream->peer_text = 0;
     if (stream->kind == LISTENER) {
         ListeningFn fn = atomic_load_explicit(&listener_listening_hook, memory_order_acquire);
         if (fn) fn(-1);
@@ -2090,7 +2093,8 @@ static void answer_rest(void *user, const void *data, uint64_t size, int32_t err
     ready_push(stream);
 }
 /* Writes LENGTH bytes to the connection and watches it (vok_system_ready_watch). While another connection of the set is
- * ready too, a small answer leaves with the others' in one system call (vok_tcp_send_soon), before this thread waits. 0, or a
+ * ready too, a small answer waits for the others' and leaves with them in one system call (vok_tcp_send_soon): the answer
+ * to the last ready one sends them all, and so does a wait for the next, so no other work of the thread holds them. 0, or a
  * negative code. */
 int64_t vok_system_ready_answer(int32_t *status, Vok_Context *context, int64_t handle, int64_t connection, int64_t address, int64_t length) {
     if (!vok_span_ok(address, length)) return UV_EINVAL;
@@ -2098,9 +2102,9 @@ int64_t vok_system_ready_answer(int32_t *status, Vok_Context *context, int64_t h
     if (!stream) return 0;
     if (length > 0) {
         int64_t written = UV_EAGAIN;
-        if (stream->kind == TCP_STREAM && self->group->head && stream->tcp && !stream->layer && !stream->access && !stream->unsent
+        if (stream->kind == TCP_STREAM && stream->tcp && !stream->layer && !stream->access && !stream->unsent
             && !stream->inside && !stream->closing && vok_replay_mode == VOK_REPLAY_OFF)
-            written = vok_services_tcp_send_soon(context->world_services, stream->tcp, (const void *)(uintptr_t)address, (uint64_t)length, answer_rest, stream);
+            written = vok_services_tcp_send_soon(context->world_services, stream->tcp, (const void *)(uintptr_t)address, (uint64_t)length, !self->group->head, answer_rest, stream);
         if (written == UV_EAGAIN) written = vok_system_write(status, context, connection, address, length);
         if (*status) return 0;
         if (written < 0) return written;
@@ -2132,10 +2136,7 @@ int64_t vok_system_ready_queued(int32_t *status, Vok_Context *context, int64_t h
 /* The wall clock in milliseconds for a set serving connections that came from a System (the listener it accepts, or
  * the TCP streams it watches): an HTTP server's Date (RFC 9110 6.6.1) without a System of its own. 0 for a set that
  * has neither, so the clock stays behind the System capability. */
-int64_t vok_system_ready_time(int32_t *status, Vok_Context *context, int64_t handle) {
-    (void)context; Stream *self = find(status, handle, 1u << READY);
-    if (!self) return 0;
-    Ready *ready = self->group;
+static int64_t ready_clock(const Ready *ready) {
     if (!ready->listener && !ready->members) return 0;
 #if defined(CLOCK_REALTIME_COARSE)
     struct timespec now; clock_gettime(CLOCK_REALTIME_COARSE, &now);
@@ -2143,6 +2144,26 @@ int64_t vok_system_ready_time(int32_t *status, Vok_Context *context, int64_t han
     struct timespec now; clock_gettime(CLOCK_REALTIME, &now); // macOS has no coarse clock
 #endif
     return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+int64_t vok_system_ready_time(int32_t *status, Vok_Context *context, int64_t handle) {
+    (void)context; Stream *self = find(status, handle, 1u << READY);
+    return self ? ready_clock(self->group) : 0;
+}
+/* The bytes that vok_system_ready_keep_stamp kept for this second of the wall clock, else none: a server's Date line. */
+void vok_system_ready_stamp(int32_t *status, Vok_Context *context, int64_t handle, Vok_OwnedSlice *out) {
+    (void)context; out->address = 0; out->length = 0;
+    Stream *self = find(status, handle, 1u << READY); if (!self) return;
+    Ready *ready = self->group;
+    if (!ready->stamp || ready_clock(ready) / 1000 != ready->stamp_second) return;
+    bytes_hold(ready->stamp); out->address = ready->stamp; out->length = ready->stamp_length;
+}
+int64_t vok_system_ready_keep_stamp(int32_t *status, Vok_Context *context, int64_t handle, int64_t second, int64_t address, int64_t length) {
+    (void)context; if (!vok_span_ok(address, length)) return UV_EINVAL;
+    Stream *self = find(status, handle, 1u << READY); if (!self || length <= 0) return 0;
+    Ready *ready = self->group;
+    bytes_hold((uint64_t)address); if (ready->stamp) bytes_drop(ready->stamp);
+    ready->stamp = (uint64_t)address; ready->stamp_length = length; ready->stamp_second = second;
+    return 0;
 }
 /* The next ready connection's handle, now the caller's; a negative code once
  * the set stops (its listener failed or it was closed). */
@@ -2165,6 +2186,7 @@ int64_t vok_system_ready_wait(int32_t *status, Vok_Context *context, int64_t han
             if (!grown) { *status = VOK_FAULT_MEMORY; return 0; }
             ready->waiters = grown; ready->waiter_capacity = capacity;
         }
+        vok_services_sends_flush(context->world_services);
         Vok_Task *me = vok_task_current(context);
         ready->waiters[ready->waiter_count++] = me;
         int32_t fault = vok_task_park(context);
@@ -2661,22 +2683,23 @@ void vok_system_sender(int32_t *status, Vok_Context *context, int64_t handle, Vo
 void vok_system_peer(int32_t *status, Vok_Context *context, int64_t handle, Vok_OwnedSlice *out) {
     out->address = 0; out->length = 0;
     Stream *stream = find(status, handle, 1u << TCP_STREAM | 1u << PIPE_STREAM | 1u << FILE_STREAM);
-    if (stream && stream->kind == TCP_STREAM && stream->peer_text) { owned(context, status, stream->peer_text, (int64_t)strlen(stream->peer_text), out); return; }
+    if (stream && stream->peer_text) { bytes_hold(stream->peer_text); out->address = stream->peer_text; out->length = stream->peer_length; return; }
     if (!stream || stream->kind != TCP_STREAM) return;
     char text[64];
     int32_t error = vok_services_tcp_peer(context->world_services, stream->tcp, text, sizeof(text));
     if (error) return;
-    stream->peer_text = strdup(text);  /* without memory for it, it is formatted again next time */
     owned(context, status, text, (int64_t)strlen(text), out);
+    if (*status || out->length <= 0) return;
+    bytes_hold(out->address); stream->peer_text = out->address; stream->peer_length = out->length;
 }
 /* The client address of a connection behind a proxy, set once from its PROXY header: 1 when set, 0 when it was set before. */
 int64_t vok_system_fix_peer(int32_t *status, Vok_Context *context, int64_t handle, int64_t address, int64_t length) {
     (void)context; Stream *stream = find(status, handle, 1u << TCP_STREAM);
     if (!stream || stream->peer_fixed || !vok_span_ok(address, length)
         || length >= SENDER_BYTES) return 0;
-    char *given = malloc((size_t)length + 1); if (!given) return 0;
-    memcpy(given, (const char *)(uintptr_t)address, (size_t)length); given[length] = 0;
-    free(stream->peer_text); stream->peer_text = given; stream->peer_fixed = 1;
+    if (stream->peer_text) bytes_drop(stream->peer_text);
+    stream->peer_text = 0; stream->peer_length = length; stream->peer_fixed = 1;
+    if (length > 0) { bytes_hold((uint64_t)address); stream->peer_text = (uint64_t)address; }
     return 1;
 }
 /* Whether the listener of a Ready set expects a PROXY header at the start of each connection. */
