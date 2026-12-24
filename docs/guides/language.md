@@ -510,7 +510,7 @@ true
 - `function Point.add(self: Point, ...)` declares a method. Call it as `a.add(b)`.
 - An operator on a record is its method of that name: `a + b` is `a.add(b)`. The others are `- * /` (sub, mul,
   div), `< <= > >=` (lt, le, gt, ge) and unary `-` (neg).
-- `{ ...c, y: 0 }` copies `c` and replaces one field. The spread source must be a name, a field or an element, not a call.
+- `{ ...c, y: 0 }` copies `c` and replaces one field. The spread source is a name, a field, an element or a call.
 - A union is a set of cases. The string field `kind` names the case. Make a case with an object literal that has an expected type, such as `{ kind: "circle", radius: 1.0 }`.
 - `===` compares records by their fields.
 - A `class` is an object with methods, as in TypeScript. There is no inheritance ([classes](../reference/typescript.md)).

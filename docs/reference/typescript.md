@@ -59,9 +59,9 @@ A `const` made from an object or array literal can change one step in: `o.f = x`
 allowed only when nothing else holds the value: no other name, argument or lambda. A `return` or a spread may hold it.
 Otherwise the `const` stays constant, because a copy would not see the change that TypeScript shows.
 
-An object spread can call a function. The call runs once. It must be the first
-expression that runs in the statement and must run unconditionally. The compiler
-rejects a call spread when holding it before the statement would change this order.
+An object spread can call a function: `{ ...defaults(), b: 5 }`. The call runs once, in its place, as in TypeScript.
+The compiler refuses it after a field of the same object that calls something or that holds `&&`, `||`, `??` or `?:`. Bind
+the call to a `const` first there.
 
 **Classes** are objects, as in TypeScript: every name of an instance shares it, and `===` compares identity. A constructor sets its fields in any order, an initialized one before one with no initializer too. The rules are in [LANGUAGE: Classes](language.md#classes). `extends` and `abstract` are refused.
 
