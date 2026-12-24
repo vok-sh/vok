@@ -2095,8 +2095,8 @@ static void answer_rest(void *user, const void *data, uint64_t size, int32_t err
 }
 /* Writes LENGTH bytes to the connection and watches it (vok_system_ready_watch). While another connection of the set is
  * ready too, a small answer waits for the others' and leaves with them in one system call (vok_tcp_send_soon): the answer
- * to the last ready one sends them all, and so does a wait for the next, so no other work of the thread holds them. 0, or a
- * negative code. */
+ * to the last ready one sends them all, and so does a wait for the next. When the thread does other work first, a thread of the
+ * runtime sends them after a millisecond or two (io.c guard_loop). 0, or a negative code. */
 int64_t vok_system_ready_answer(int32_t *status, Vok_Context *context, int64_t handle, int64_t connection, int64_t address, int64_t length) {
     if (!vok_span_ok(address, length)) return UV_EINVAL;
     Stream *self = find(status, handle, 1u << READY); Stream *stream = self ? find(status, connection, 1u << TCP_STREAM | 1u << CHANNEL) : NULL;

@@ -23,6 +23,8 @@
 #else
 #include <unistd.h>
 #include <pthread.h>
+#include <sched.h>
+#include <signal.h>
 #endif
 #ifndef _WIN32
 #include <sys/socket.h>
@@ -711,28 +713,100 @@ static int32_t address_name(const struct sockaddr *address,char *name,int32_t *p
 static int64_t send_now(Vok_TCP *tcp,const void *data,uint64_t size);
 #if defined(__linux__)
 /* SENDS_COPY: a larger write goes at once. SENDS_FEWEST: fewer go with a call each, which is cheaper than one of the ring.
- * SENDS_AGE: nanoseconds the first may wait for the others. SENDS_SLOW: a program that takes longer than this between two
+ * SENDS_AGE: nanoseconds after which an answer more sends them all (guard_loop does it when none comes). SENDS_SLOW: a program that takes longer than this between two
  * writes keeps the first waiting for more than the shared call saves, so its next SENDS_DIRECT writes go at once. */
 enum { SENDS_COPY = 4096, SENDS_BYTES = 256 << 10, SENDS_FEWEST = 3, SENDS_AGE = 200000, SENDS_SLOW = 50000, SENDS_DIRECT = 1024 };
 typedef struct { int64_t fd, address, size, result; } SendPart;
+/* Who may touch a batch. Its loop adds to it and ends it: SENDS_MINE meanwhile. Between two calls it is SENDS_HELD, and
+ * the guard may take it with one exchange (SENDS_TAKEN), send it and give it back with its results (SENDS_GONE). */
+enum { SENDS_NONE, SENDS_MINE, SENDS_HELD, SENDS_TAKEN, SENDS_GONE };
+/* GUARD_NS: the age at which the guard sends a batch, and how often it looks. GUARD_IDLE: looks with no batch before it sleeps. */
+enum { GUARD_NS = 1000000, GUARD_IDLE = 64 };
 struct Vok_Sends {
-    int64_t ring; uint64_t used; int64_t first, last; uint32_t count, direct;
+    int64_t ring; uint64_t used; int64_t last; uint32_t count, direct;
+    _Atomic int64_t first; _Atomic uint32_t state; struct Vok_Sends *next;
     SendPart parts[VOK_SENDS_MOST];
     struct { Vok_TCP *tcp; Vok_TCPRest rest; void *user; } from[VOK_SENDS_MOST];
     char bytes[SENDS_BYTES];
 };
-static void sends_flush(Vok_IO *runtime) {
-    struct Vok_Sends *sends=runtime->sends;uint32_t count=sends?sends->count:0;if(!count)return;
+/* The guard: a thread of the process that sends a batch whose loop does not. A program that computes for a second after an
+ * answer, or a slow handler after quick ones, would keep the answers before it for as long. It sleeps while no loop holds one. */
+static pthread_mutex_t guard_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t guard_wake=PTHREAD_COND_INITIALIZER;
+static struct Vok_Sends *guard_list;
+static _Atomic uint32_t guard_awake;
+static int guard_started;
+static void guard_send(struct Vok_Sends *sends) {
+    uint32_t held=SENDS_HELD;
+    if(!atomic_compare_exchange_strong(&sends->state,&held,SENDS_TAKEN))return;
+    /* The connections are open: their loop closes none and gives no number away before it has the batch back. */
+    for(uint32_t i=0;i<sends->count;i++){
+        SendPart *part=&sends->parts[i];ssize_t sent;
+        do sent=send((int)part->fd,(const void *)(uintptr_t)part->address,(size_t)part->size,MSG_DONTWAIT|MSG_NOSIGNAL);while(sent<0&&errno==EINTR);
+        part->result=sent>=0?(int64_t)sent:-errno;
+    }
+    atomic_store_explicit(&sends->state,SENDS_GONE,memory_order_release);
+}
+static void *guard_loop(void *unused) {
+    (void)unused;uint32_t idle=0;
+    pthread_mutex_lock(&guard_lock);
+    for(;;){
+        int64_t now=vok_clock_ns();int held=0;
+        for(struct Vok_Sends *each=guard_list;each;each=each->next){
+            uint32_t state=atomic_load(&each->state);if(state!=SENDS_MINE&&state!=SENDS_HELD)continue;
+            held=1;if(now-atomic_load_explicit(&each->first,memory_order_relaxed)>=GUARD_NS)guard_send(each);
+        }
+        idle=held?0:idle+1;
+        if(idle==GUARD_IDLE)atomic_store(&guard_awake,0);  /* and looks once more: a batch that began just before saw it awake */
+        else if(idle>GUARD_IDLE){while(!atomic_load(&guard_awake))pthread_cond_wait(&guard_wake,&guard_lock);idle=0;}
+        else{
+            if(held)atomic_store(&guard_awake,1);
+            pthread_mutex_unlock(&guard_lock);
+            struct timespec pause={0,GUARD_NS};nanosleep(&pause,NULL);
+            pthread_mutex_lock(&guard_lock);
+        }
+    }
+    return NULL;
+}
+/* Wakes the guard, or starts it: 0 when there is none, and then no batch may be held. */
+static int guard_call(void) {
+    pthread_mutex_lock(&guard_lock);
+    if(!guard_started){
+        pthread_t thread;sigset_t all,before;sigfillset(&all);pthread_sigmask(SIG_SETMASK,&all,&before);
+        if(!pthread_create(&thread,NULL,guard_loop,NULL)){pthread_detach(thread);guard_started=1;}
+        pthread_sigmask(SIG_SETMASK,&before,NULL);
+    }
+    if(guard_started){atomic_store(&guard_awake,1);pthread_cond_signal(&guard_wake);}
+    int on=guard_started;pthread_mutex_unlock(&guard_lock);return on;
+}
+/* A child of fork has no guard: its first batch starts one. */
+static void guard_fork_prepare(void){pthread_mutex_lock(&guard_lock);}
+static void guard_fork_parent(void){pthread_mutex_unlock(&guard_lock);}
+static void guard_fork_child(void){pthread_mutex_init(&guard_lock,NULL);pthread_cond_init(&guard_wake,NULL);guard_started=0;atomic_store(&guard_awake,0);}
+/* Makes the batch the loop's own (SENDS_MINE): 1 when the guard has sent it. */
+static int sends_take(struct Vok_Sends *sends) {
+    for(;;){
+        uint32_t state=atomic_load(&sends->state);
+        /* The guard is in its calls, none of which waits. */
+        if(state==SENDS_TAKEN){sched_yield();continue;}
+        if(atomic_compare_exchange_weak(&sends->state,&state,SENDS_MINE))return state==SENDS_GONE;
+    }
+}
+/* Ends a batch that is the loop's: sent here unless it is GONE, then each connection learns what became of its bytes. */
+static void sends_end(Vok_IO *runtime,int gone) {
+    struct Vok_Sends *sends=runtime->sends;uint32_t count=sends->count;
     sends->count=0;sends->used=0;
-    if(count<SENDS_FEWEST)for(uint32_t i=0;i<count;i++)sends->parts[i].result=send_now(sends->from[i].tcp,(const void *)(uintptr_t)sends->parts[i].address,(uint64_t)sends->parts[i].size);
+    if(gone){}
+    else if(count<SENDS_FEWEST)for(uint32_t i=0;i<count;i++)sends->parts[i].result=send_now(sends->from[i].tcp,(const void *)(uintptr_t)sends->parts[i].address,(uint64_t)sends->parts[i].size);
     else{
         /* A ring that fails is not used again: what it did not take goes the way of a full socket. */
         int32_t s=0;if(vok_send_ring_run(&s,NULL,sends->ring,(int64_t)(uintptr_t)sends->parts,count,0))runtime->sends_state=-1;
     }
+    atomic_store_explicit(&sends->state,SENDS_NONE,memory_order_release);
     for(uint32_t i=0;i<count;i++)sends->from[i].tcp->sending=0;
     for(uint32_t i=0;i<count;i++){
         SendPart *part=&sends->parts[i];int64_t taken=part->result==UV_EAGAIN||part->result==-EINTR?0:part->result;
-        if(taken>0&&count>=SENDS_FEWEST&&vok_profile_on){
+        if(taken>0&&(gone||count>=SENDS_FEWEST)&&vok_profile_on){
             profile_flow(sends->from[i].tcp,6,(uint64_t)taken,vok_profile_ns());vok_profile_sent((int)part->fd,(uint64_t)taken);
         }
         if(taken==part->size)continue;
@@ -740,25 +814,32 @@ static void sends_flush(Vok_IO *runtime) {
         else sends->from[i].rest(sends->from[i].user,(const char *)(uintptr_t)part->address+taken,(uint64_t)(part->size-taken),0);
     }
 }
+static void sends_flush(Vok_IO *runtime) {struct Vok_Sends *sends=runtime->sends;if(sends&&sends->count)sends_end(runtime,sends_take(sends));}
 /* A program that ends itself (exit) while writes wait: those of its thread leave first. */
 static VOK_TLS Vok_IO *sends_loop;
 static void sends_exit(void){if(sends_loop)sends_flush(sends_loop);}
 static pthread_once_t sends_once=PTHREAD_ONCE_INIT;
-static void sends_setup(void){atexit(sends_exit);}
+static void sends_setup(void){atexit(sends_exit);pthread_atfork(guard_fork_prepare,guard_fork_parent,guard_fork_child);}
 static struct Vok_Sends *sends_of(Vok_IO *runtime) {
     if(runtime->sends_state)return runtime->sends_state>0?runtime->sends:NULL;
     runtime->sends_state=-1;
     if(!vok_uring_on())return NULL;
     int32_t s=0;int64_t ring=vok_send_ring(&s,NULL);if(!ring)return NULL;
     struct Vok_Sends *sends=malloc(sizeof *sends);if(!sends){vok_file_ring_close(&s,NULL,ring);return NULL;}
-    sends->ring=ring;sends->used=0;sends->first=sends->last=0;sends->count=sends->direct=0;
+    sends->ring=ring;sends->used=0;sends->last=0;sends->count=sends->direct=0;
+    atomic_init(&sends->first,0);atomic_init(&sends->state,SENDS_NONE);
     runtime->sends=sends;runtime->sends_state=1;sends_loop=runtime;pthread_once(&sends_once,sends_setup);
+    pthread_mutex_lock(&guard_lock);sends->next=guard_list;guard_list=sends;pthread_mutex_unlock(&guard_lock);
     return sends;
 }
 static void sends_free(Vok_IO *runtime) {
     if(!runtime->sends)return;
     sends_flush(runtime);if(sends_loop==runtime)sends_loop=NULL;
-    int32_t s=0;vok_file_ring_close(&s,NULL,runtime->sends->ring);free(runtime->sends);runtime->sends=NULL;
+    struct Vok_Sends *sends=runtime->sends;runtime->sends=NULL;
+    pthread_mutex_lock(&guard_lock);
+    for(struct Vok_Sends **at=&guard_list;*at;at=&(*at)->next)if(*at==sends){*at=sends->next;break;}
+    pthread_mutex_unlock(&guard_lock);
+    int32_t s=0;vok_file_ring_close(&s,NULL,sends->ring);free(sends);
 }
 #else
 static void sends_flush(Vok_IO *runtime){(void)runtime;}
@@ -1030,12 +1111,15 @@ int64_t vok_tcp_send_soon(Vok_TCP *tcp,const void *data,uint64_t size,uint64_t w
     if(tcp->handle.write_queue_size)return UV_EAGAIN;
     int64_t now=vok_clock_ns();
     if(sends->count&&now-sends->last>SENDS_SLOW){sends->direct=SENDS_DIRECT;sends_flush(runtime);return UV_EAGAIN;}
-    if(!sends->count)sends->first=now;
+    if(sends->count&&sends_take(sends)){sends_end(runtime,1);if(tcp->handle.write_queue_size)return UV_EAGAIN;}
+    if(!sends->count)atomic_store_explicit(&sends->first,now,memory_order_relaxed);
     sends->last=now;
     uint32_t i=sends->count++;char *at=sends->bytes+sends->used;memcpy(at,data,(size_t)size);sends->used+=size;
     sends->parts[i]=(SendPart){tcp->handle.io_watcher.fd,(int64_t)(uintptr_t)at,(int64_t)size,0};
     sends->from[i].tcp=tcp;sends->from[i].rest=rest;sends->from[i].user=user;tcp->sending=1;
-    if(last||now-sends->first>SENDS_AGE)sends_flush(runtime);
+    atomic_store(&sends->state,SENDS_HELD);
+    if(last||now-atomic_load_explicit(&sends->first,memory_order_relaxed)>SENDS_AGE)sends_flush(runtime);
+    else if(sends->count==1&&!atomic_load(&guard_awake)&&!guard_call())sends_flush(runtime);
     return (int64_t)size;
 #else
     (void)data;(void)size;(void)last;(void)rest;(void)user;return UV_EAGAIN;

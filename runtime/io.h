@@ -115,7 +115,7 @@ int32_t vok_tcp_write(Vok_TCP *, Vok_Buffer *, uint64_t start, uint64_t size,
  * negative code (UV_EAGAIN when nothing could be written or writes are queued). */
 int64_t vok_tcp_try_write(Vok_TCP *, const void *data, uint64_t size, uint64_t world);
 /* A small write that leaves with those of other connections in one system call (io_uring): with the one that is LAST, at
- * vok_io_sends_flush, or when the loop next runs. DATA is copied. SIZE, or UV_EAGAIN when the caller must write it itself. REST gets the bytes that the socket did not take, valid
+ * vok_io_sends_flush, or when the loop next runs, and after a millisecond or two if the loop does none of these. DATA is copied. SIZE, or UV_EAGAIN when the caller must write it itself. REST gets the bytes that the socket did not take, valid
  * for the call, with 0, or the error that ended the connection. A direct write, a shutdown or a close of the
  * connection sends what waits first. */
 typedef void (*Vok_TCPRest)(void *user, const void *data, uint64_t size, int32_t error);
