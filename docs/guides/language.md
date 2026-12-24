@@ -240,9 +240,9 @@ A test is `test("name", () => { ... })` of `vok/test`, and `expect` checks a val
 To see a failure, change `17` to `18` and run the tests:
 
 ```text
-✗ cart.vok  1 failed, 1 passed
-  ✗ cart total  R004
-    vok: R004 thrown expected 17 to be 18 // Object.is equality
+✗ cart.vok  1 failed, 1 cached
+  ✗ cart total
+    expected 17 to be 18 // Object.is equality
 
     - Expected
     + Received
@@ -926,7 +926,7 @@ vok files.vok alpha beta
 ```text
 arguments: 2
 lines: 2
-io error: no such file or directory
+io error: cannot open ./missing.txt: no such file or directory
 ```
 
 - `sys.files()` gives the working directory as a `Dir`. A `Dir` opens only paths below it: no `..`, no absolute paths.

@@ -1069,8 +1069,8 @@ is every address, port 0 any) with the certificate of the TLS credentials and it
 answers every request with `reply: (Http.Request) => Http.ReplyPlan`, the same reply plans as HTTP/2 (`Http.replyOn`), until
 `server.dispose()`. A request body streams through `head` (`Http.RequestHead`) like an HTTP/2 upload, or is read whole up to
 `Http.MOST_BODY` without it. Header fields use QPACK with the static table only (the server announces a dynamic table of capacity
-0). `Server.listen` with a domain opens HTTP/3 on the same port number over UDP, and the TLS answers carry
-`alt-svc: h3=":PORT"; ma=86400`. A certificate that is renewed (`Credentials.replace`) reaches an open listener: the next
+0). `Server.listen` with a domain does not serve HTTP/3 yet: `Http3.serveTls`
+cannot open its UDP port, and serves HTTP/1.1 and HTTP/2 alone. A certificate that is renewed (`Credentials.replace`) reaches an open listener: the next
 handshake offers it. `tests/sdk/http/http3.vok` runs a client and a server of its own against each other.
 
 ### Gateway

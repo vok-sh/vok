@@ -229,10 +229,12 @@ import * as Data from "@vok/model/data";
 type Task = { @Model.Key id: string; title: string; done: bool; };
 
 function main(): void {
-    const db = Data.open(":memory:")!;
+    const db = Data.open(":memory:", { live: true })!;
     db.install([Model.shape<Task>()])!;
     let watch = db.from<Task>().filter((t) => !t.done).watch()!;
+    db.insert({ id: "1", title: "Milk", done: false } satisfies Task)!;
     const change = watch.wait(30000)!;      // { keys, whole, lost }
+    console.log(`${change.keys.length} changed`);    // 1 changed
     watch.dispose()!;
 }
 ```
@@ -241,7 +243,7 @@ function main(): void {
   `lost` means the watch was retired and followed again: read again.
 - A watch means what a read means. On a scoped `Db` a change is always `whole`, so no key of a hidden row is
   told; read again through the Gate.
-- A SQL store needs `{ live: true }`: the `Db` then writes a change notice
+- A SQL store needs `{ live: true }`, as above; without it `watch()` is refused. With it, the `Db` writes a change notice
   in the same transaction as each write. A client that writes to that database another way is not seen. A server
   that receives an external change stream keeps its own feed (`@vok/model/relay`, `Relay.ingest` after the source
   commits) and passes it to `Data.connect`. Inside a transaction that such a server holds itself,

@@ -116,7 +116,7 @@ Open `http://127.0.0.1:8080` in two tabs. The first start makes the table:
 
 The database file `data/app.db` (SQLite), the WebSocket channel and the page renderer all run in this one native
 process with zero `node_modules`. To run the same files on Node or Bun instead, link or publish the runtime package
-(`vok publish --npm`, see [VHTML on Node, Bun and Deno](../reference/vhtml.md#10-on-node-bun-deno-and-vok)) and run
+(`bin/vok publish --npm` in a checkout of the Vok source, see [VHTML on Node, Bun and Deno](../reference/vhtml.md#10-on-node-bun-deno-and-vok)) and run
 `node app.ts` or `bun app.ts`.
 
 ## An agent uses the table tools

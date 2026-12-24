@@ -341,6 +341,7 @@ test:
 
 - `vok test FILE...` runs only the tests in each FILE, in turn, and fails when one of them fails. `vok test greet.vok` does not run
   `greet.test.vok`. Use `vok check greet.vok` to run both.
+- A `*.test.vok` file with no `test(...)` in it fails with `no tests`, as in vitest.
 - `vok test package.json` runs the tests of the package sources.
 - `vok test` with no argument runs every `*.test.vok` file under the current folder, outside
   hidden folders and `node_modules`. With more than one file, the totals follow:
