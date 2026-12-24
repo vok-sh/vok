@@ -5,4 +5,4 @@
 import { createHash } from "node:crypto";
 
 export function area(size: number): number { return size * size; }
-export function digest(text: string): string { return createHash("sha256").update(text).digest("hex").slice(0, 16); }
+export function digest(text: string): string { return createHash("sha256")!.update(text).digest("hex").slice(0, 16); }
