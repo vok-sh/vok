@@ -2689,7 +2689,10 @@ Limits: every key of a resident segment, every `begin` stamp of an unsettled seg
 inner pages stay in memory; a scan reads a named column of a segment whole, not only the blocks that its zone maps
 keep.
 A `MANIFEST` starts with `GIZMANI3`; one of another format is refused, but for `GIZMANI2`, the mark of the
-releases to 0.6.0 over the same layout: a writable open puts the new mark on it, and those releases then refuse the folder. Each segment records its logical columns' slots
+releases to 0.6.0 over the same layout: a writable open puts the new mark on it, and those releases then refuse the folder. With
+`VOKDB_KEEP_FORMAT=1` in its environment a server leaves that mark and writes only what those releases read. An update sets it for the
+first start: when the new server fails its check, the last release serves the folder again with every row, and the first start
+without it ends the way back. Each segment records its logical columns' slots
 in the immutable file. Removing a non-key column changes these slots and the schema without reading or sorting the
 stored rows. Snapshots share the original file cache; compaction writes only the retained columns. The bounded delta
 keeps every version location while its columns change. Removing a primary key still rewrites hidden row numbers.
