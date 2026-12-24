@@ -49,6 +49,7 @@ int vok_live_try_enter(int argc, char **argv, int *status_out) {
 #if defined(__linux__)
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <sys/resource.h>
@@ -1455,35 +1456,67 @@ static int bundle_read_ready(const char *ready, char *main_name, size_t room) {
     return ok;
 }
 #endif
-/* A self-contained --single-binary executable embeds its generation .so and required unit .so files
- * after the host executable with a 32-byte GIZBNDL1 footer. Extracted once per hash into the user cache. */
-static int vok_live_bundle(const char *exe_path, char *generation, size_t room) {
-    FILE *f = fopen(exe_path, "rb");
-    if (!f) return 0;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
-    long total = ftell(f);
-    if (total < 32) { fclose(f); return 0; }
-    if (fseek(f, total - 32, SEEK_SET) != 0) { fclose(f); return 0; }
-    unsigned char footer[32];
-    if (fread(footer, 1, 32, f) != 32 || memcmp(footer + 24, "GIZBNDL1", 8) != 0) { fclose(f); return 0; }
-    uint64_t offset = read_u64_le(footer);
-    uint64_t count = read_u64_le(footer + 8);
-    uint64_t hash = read_u64_le(footer + 16);
-    if (count == 0 || count > 256 || offset >= (uint64_t)(total - 32)) { fclose(f); return 0; }
-    char base[EXECUTABLE_BYTES];
-    const char *xdg = getenv("XDG_CACHE_HOME");
-    const char *home = getenv("HOME");
+/* The files of a --single-binary executable: COUNT of them from OFFSET of FILE, the first one its generation. */
+typedef struct { FILE *file; uint64_t offset, count, hash; } Bundle;
+/* Writes the files of BUNDLE into STAGE, and .ready with the first one's name, which goes to MAIN_NAME. */
+static int bundle_write(const Bundle *bundle, const char *stage, char *main_name) {
+    FILE *f = bundle->file;
+    if (fseek(f, (long)bundle->offset, SEEK_SET) != 0) return 0;
+    unsigned char buf[65536];
+    for (uint64_t i = 0; i <= bundle->count; i++) {
+        /* The last file is .ready: with it, all the others are whole. */
+        int ready = i == bundle->count;
+        char name[256];
+        uint64_t left = 0;
+        if (ready) snprintf(name, sizeof name, ".ready");
+        else {
+            unsigned char hdr[12];
+            if (fread(hdr, 1, 12, f) != 12) return 0;
+            uint32_t nlen = read_u32_le(hdr);
+            left = read_u64_le(hdr + 4);
+            if (nlen >= sizeof name || fread(name, 1, nlen, f) != nlen) return 0;
+            name[nlen] = '\0';
+            if (!bundle_valid_name(name, nlen)) return 0;
+            if (i == 0) memcpy(main_name, name, nlen + 1);
+        }
+        char path[EXECUTABLE_BYTES + 360];
+        snprintf(path, sizeof path, "%s/%s", stage, name);
 #ifdef _WIN32
-    const char *local = getenv("LOCALAPPDATA");
-    if (local && local[0]) snprintf(base, sizeof base, "%s/vok/bundle", local);
-    else snprintf(base, sizeof base, "./.vok-bundle");
+        FILE *out = fopen(path, "wb");
 #else
-    if (xdg && xdg[0]) snprintf(base, sizeof base, "%s/vok/bundle", xdg);
-    else if (home && home[0]) snprintf(base, sizeof base, "%s/.cache/vok/bundle", home);
-    else snprintf(base, sizeof base, "/tmp/vok-bundle-%lu", (unsigned long)geteuid());
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, ready ? 0600 : 0700);
+        FILE *out = fd >= 0 ? fdopen(fd, "wb") : NULL;
+        if (!out && fd >= 0) close(fd);
 #endif
+        if (!out) return 0;
+        int whole = !ready || fprintf(out, "%s\n", main_name) > 0;
+        while (whole && left > 0) {
+            size_t chunk = left > sizeof buf ? sizeof buf : (size_t)left;
+            whole = fread(buf, 1, chunk, f) == chunk && fwrite(buf, 1, chunk, out) == chunk;
+            left -= chunk;
+        }
+        /* A full disk can show only when the last bytes go out. */
+        if (fclose(out) != 0 || !whole) return 0;
+    }
+    return 1;
+}
+#ifndef _WIN32
+/* Removes the flat folder STAGE of a write that failed: a full disk gets its space back. errno stays. */
+static void bundle_drop(const char *stage) {
+    int why = errno;
+    DIR *dir = opendir(stage);
+    if (dir) {
+        for (struct dirent *entry; (entry = readdir(dir));) (void)unlinkat(dirfd(dir), entry->d_name, 0);
+        closedir(dir);
+    }
+    rmdir(stage);
+    errno = why;
+}
+#endif
+/* The generation of BUNDLE in BASE, written there once per hash; 0 when BASE cannot hold it. */
+static int bundle_in(const Bundle *bundle, const char *base, char *generation, size_t room) {
     char dir[EXECUTABLE_BYTES + 64];
-    snprintf(dir, sizeof dir, "%s/%016llx", base, (unsigned long long)hash);
+    snprintf(dir, sizeof dir, "%s/%016llx", base, (unsigned long long)bundle->hash);
     char ready[EXECUTABLE_BYTES + 80];
     snprintf(ready, sizeof ready, "%s/.ready", dir);
     char main_name[256];
@@ -1498,88 +1531,76 @@ static int vok_live_bundle(const char *exe_path, char *generation, size_t room) 
         fclose(rf);
     }
 #else
-    if (bundle_safe_dir(base) && bundle_safe_dir(dir)) {
-        (void)bundle_read_ready(ready, main_name, sizeof main_name);
-    }
+    if (bundle_safe_dir(base) && bundle_safe_dir(dir)) (void)bundle_read_ready(ready, main_name, sizeof main_name);
 #endif
     if (!main_name[0]) {
         bundle_mkdir_p(base);
-#ifndef _WIN32
-        if (!bundle_safe_dir(base)) { fclose(f); return 0; }
-#endif
         char stage[EXECUTABLE_BYTES + 96];
 #ifdef _WIN32
         snprintf(stage, sizeof stage, "%s.tmp.%lu", dir, (unsigned long)GetCurrentProcessId());
         bundle_mkdir_p(stage);
-#else
-        snprintf(stage, sizeof stage, "%s.tmp.XXXXXX", dir);
-        if (!mkdtemp(stage)) { fclose(f); return 0; }
-        chmod(stage, 0700);
-#endif
-        if (fseek(f, (long)offset, SEEK_SET) != 0) { fclose(f); return 0; }
-        unsigned char buf[65536];
-        for (uint64_t i = 0; i < count; i++) {
-            unsigned char hdr[12];
-            if (fread(hdr, 1, 12, f) != 12) { fclose(f); return 0; }
-            uint32_t nlen = read_u32_le(hdr);
-            uint64_t dlen = read_u64_le(hdr + 4);
-            char name[256];
-            if (nlen >= sizeof name || fread(name, 1, nlen, f) != nlen) { fclose(f); return 0; }
-            name[nlen] = '\0';
-            if (!bundle_valid_name(name, nlen)) { fclose(f); return 0; }
-            if (i == 0) memcpy(main_name, name, nlen + 1);
-            char out_path[EXECUTABLE_BYTES + 360];
-            snprintf(out_path, sizeof out_path, "%s/%s", stage, name);
-#ifdef _WIN32
-            FILE *out = fopen(out_path, "wb");
-#else
-            int out_fd = open(out_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0700);
-            FILE *out = out_fd >= 0 ? fdopen(out_fd, "wb") : NULL;
-            if (!out && out_fd >= 0) close(out_fd);
-#endif
-            if (!out) { fclose(f); return 0; }
-            uint64_t left = dlen;
-            while (left > 0) {
-                size_t chunk = left > sizeof buf ? sizeof buf : (size_t)left;
-                if (fread(buf, 1, chunk, f) != chunk || fwrite(buf, 1, chunk, out) != chunk) {
-                    fclose(out); fclose(f); return 0;
-                }
-                left -= chunk;
-            }
-            fclose(out);
-        }
-        char stage_ready[EXECUTABLE_BYTES + 112];
-        snprintf(stage_ready, sizeof stage_ready, "%s/.ready", stage);
-#ifdef _WIN32
-        FILE *sr = fopen(stage_ready, "wb");
-#else
-        int sr_fd = open(stage_ready, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-        FILE *sr = sr_fd >= 0 ? fdopen(sr_fd, "wb") : NULL;
-        if (!sr && sr_fd >= 0) close(sr_fd);
-#endif
-        if (!sr) { fclose(f); return 0; }
-        fprintf(sr, "%s\n", main_name);
-        fclose(sr);
+        if (!bundle_write(bundle, stage, main_name)) return 0;
         if (rename(stage, dir) != 0) {
             /* Another process may have extracted the same immutable hash concurrently. */
-#ifdef _WIN32
             FILE *check = fopen(ready, "rb");
-            if (!check) { fclose(f); return 0; }
+            if (!check) return 0;
             fclose(check);
+        }
 #else
+        if (!bundle_safe_dir(base)) return 0;
+        snprintf(stage, sizeof stage, "%s.tmp.XXXXXX", dir);
+        if (!mkdtemp(stage)) return 0;
+        if (!bundle_write(bundle, stage, main_name)) { bundle_drop(stage); return 0; }
+        if (rename(stage, dir) != 0) {
+            /* Another process may have extracted the same immutable hash concurrently. */
             char check_name[256];
             check_name[0] = '\0';
+            bundle_drop(stage);
             if (!bundle_safe_dir(dir) || !bundle_read_ready(ready, check_name, sizeof check_name)
-                || strcmp(check_name, main_name) != 0) {
-                fclose(f); return 0;
-            }
-#endif
+                || strcmp(check_name, main_name) != 0) return 0;
         }
+#endif
     }
-    fclose(f);
-    if (!main_name[0] || !bundle_valid_name(main_name, (uint32_t)strlen(main_name))) return 0;
     int wrote = snprintf(generation, room, "%s/%s", dir, main_name);
-    if (wrote <= 0 || (size_t)wrote >= room) return 0;
+    return wrote > 0 && (size_t)wrote < room;
+}
+/* A self-contained --single-binary executable embeds its generation .so and required unit .so files after the host
+ * executable with a 32-byte GIZBNDL1 footer. They are extracted once per hash: into the user's cache, else (a service
+ * account without a home) into a folder of this user in TMPDIR or /tmp. A program that can write neither says so and ends: it was
+ * taken for the bare host, and a deployed server answered as the vok command (12/24). */
+static int vok_live_bundle(const char *exe_path, char *generation, size_t room) {
+    FILE *f = fopen(exe_path, "rb");
+    if (!f) return 0;
+    unsigned char footer[32];
+    long total = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : 0;
+    if (total < 32 || fseek(f, total - 32, SEEK_SET) != 0 || fread(footer, 1, 32, f) != 32
+        || memcmp(footer + 24, "GIZBNDL1", 8) != 0) { fclose(f); return 0; }
+    Bundle bundle = { f, read_u64_le(footer), read_u64_le(footer + 8), read_u64_le(footer + 16) };
+    char base[3][EXECUTABLE_BYTES];
+    int bases = 0;
+#ifdef _WIN32
+    const char *local = getenv("LOCALAPPDATA");
+    if (local && local[0]) snprintf(base[bases++], EXECUTABLE_BYTES, "%s/vok/bundle", local);
+    else snprintf(base[bases++], EXECUTABLE_BYTES, "./.vok-bundle");
+#else
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    const char *home = getenv("HOME");
+    if (xdg && xdg[0]) snprintf(base[bases++], EXECUTABLE_BYTES, "%s/vok/bundle", xdg);
+    if (home && home[0]) snprintf(base[bases++], EXECUTABLE_BYTES, "%s/.cache/vok/bundle", home);
+    const char *temporary = getenv("TMPDIR");
+    snprintf(base[bases++], EXECUTABLE_BYTES, "%s/vok-bundle-%lu", temporary && temporary[0] ? temporary : "/tmp", (unsigned long)geteuid());
+#endif
+    int found = 0;
+    if (bundle.count > 0 && bundle.count <= 256 && bundle.offset < (uint64_t)(total - 32)) {
+        for (int i = 0; i < bases && !found; i++) { errno = 0; found = bundle_in(&bundle, base[i], generation, room); }
+    }
+    int why = errno;
+    fclose(f);
+    if (!found) {
+        fprintf(stderr, "%s: cannot unpack its own files into %s%s%s: set XDG_CACHE_HOME to a folder that it can write\n",
+            exe_path, base[bases - 1], why ? ": " : "", why ? strerror(why) : "");
+        exit(1);
+    }
 #ifdef _WIN32
     _putenv_s("VOK_LIVE_JIT", "0");
 #else
