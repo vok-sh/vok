@@ -871,8 +871,9 @@ typedef struct {char from[VOK_FS_PATH_CAPACITY],to[VOK_FS_PATH_CAPACITY];int sou
 /* The blocking half of a clone, on descriptors already opened under the grants: for an immutable file a hard link, else
  * FICLONE, then the clone and its folder made durable. It touches no resource table, so it runs on the I/O pool.
  * The hard link goes first: it names the same blocks at once. A clone of a file just written waits until the filesystem
- * has written it out (ZFS: 0.25 to 8 s for each 1 MB run of a database log, 2026-11-11). */
-typedef struct {int input,output,source_parent,target_parent;const char *source_name,*target_name;uint32_t linkable;struct stat original;bool created;int kind;} CloneWork;
+ * has written it out (ZFS: 0.25 to 8 s for each 1 MB run of a database log, 2026-11-11). With DURABLE 0 nothing waits for
+ * the disk: no sync, and a file of the last 30 s is not cloned (ENOTSUP; the caller copies its bytes, which are in memory). */
+typedef struct {int input,output,source_parent,target_parent;const char *source_name,*target_name;uint32_t linkable,durable;struct stat original;bool created;int kind;} CloneWork;
 static int32_t clone_work(void *state){
     CloneWork *w=state;int32_t error=0;
     if(w->linkable){
@@ -892,19 +893,20 @@ static int32_t clone_work(void *state){
     }
     if(!error&&w->kind!=1){
 #if defined(__linux__)
-        if(ioctl(w->output,FICLONE,w->input)<0)error=-errno;
+        if(!w->durable&&time(NULL)-w->original.st_mtime<30)error=-ENOTSUP;
+        else if(ioctl(w->output,FICLONE,w->input)<0)error=-errno;
 #else
         error=-ENOTSUP;
 #endif
     }
-    if(!error&&w->output>=0){if(fchmod(w->output,w->original.st_mode&0777)<0||fsync(w->output)<0)error=-errno;}
-    if(!error&&fsync(w->target_parent)<0)error=-errno;
+    if(!error&&w->output>=0){if(fchmod(w->output,w->original.st_mode&0777)<0||(w->durable&&fsync(w->output)<0))error=-errno;}
+    if(!error&&w->durable&&fsync(w->target_parent)<0)error=-errno;
     return error;
 }
 /* No full copy. Only the caller can certify lifetime immutability for link fallback.
  * Exclusive creation and retained parent descriptors preserve capability confinement. OFFLOAD runs the blocking half
  * (clone_work) so that the calling task, not its thread, waits; NULL runs it here. */
-int32_t vok_fs_clone_file(Vok_Resources *resources,Vok_FSCap cap,Vok_FSCap destination,uint64_t world,const char *from,uint32_t from_length,const char *to,uint32_t to_length,uint32_t immutable,Vok_FSOffload offload,void *offload_state){
+int32_t vok_fs_clone_file(Vok_Resources *resources,Vok_FSCap cap,Vok_FSCap destination,uint64_t world,const char *from,uint32_t from_length,const char *to,uint32_t to_length,uint32_t immutable,uint32_t durable,Vok_FSOffload offload,void *offload_state){
     if(immutable>1)return -EINVAL;
     if(!valid_path(from,from_length)||!valid_path(to,to_length))return VOK_FS_PATH;
     RenameWork work;memcpy(work.from,from,from_length);work.from[from_length]=0;memcpy(work.to,to,to_length);work.to[to_length]=0;
@@ -921,7 +923,7 @@ int32_t vok_fs_clone_file(Vok_Resources *resources,Vok_FSCap cap,Vok_FSCap desti
     if(!error){input=open_entry(source_parent,source_name,O_RDONLY|O_NOFOLLOW|O_CLOEXEC,0);if(input<0)error=-errno;else if(fstat(input,&original)<0)error=-errno;else if(!S_ISREG(original.st_mode))error=VOK_FS_DENIED;}
     if(!error){output=openat(target_parent,target_name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);if(output<0)error=-errno;else created=true;}
     if(!error){
-        CloneWork work={input,output,source_parent,target_parent,source_name,target_name,immutable&&(source_grant->permissions&VOK_FS_WRITE),original,created,kind};
+        CloneWork work={input,output,source_parent,target_parent,source_name,target_name,immutable&&(source_grant->permissions&VOK_FS_WRITE),durable,original,created,kind};
         error=offload?offload(offload_state,clone_work,&work):clone_work(&work);
         output=work.output;created=work.created;kind=work.kind;
     }

@@ -3377,12 +3377,12 @@ static int32_t offloaded(void *state, Vok_NativeWork work, void *work_state) {
     if (*offload->status) return -ECANCELED;
     return result == VOK_SERVICES_UNBOUND ? work(work_state) : (int32_t)result;
 }
-int64_t vok_system_clone_file(int32_t *status,Vok_Context *context,int64_t handle,int64_t target,int64_t from,int64_t length,int64_t to,int64_t size,bool immutable){
+int64_t vok_system_clone_file(int32_t *status,Vok_Context *context,int64_t handle,int64_t target,int64_t from,int64_t length,int64_t to,int64_t size,bool immutable,bool durable){
     Stream *source=find(status,handle,1u<<DIRECTORY),*destination=find(status,target,1u<<DIRECTORY);
     if(!source||!destination){*status=0;return UV_EBADF;}
     if(!vok_span_ok(from,length)||length<=0||length>VOK_FS_PATH_BYTES||!vok_span_ok(to,size)||size<=0||size>VOK_FS_PATH_BYTES)return VOK_FS_PATH;
     Offload offload = {status, context};
-    return vok_services_fs_clone_file(context->world_services,source->resource,destination->resource,(const char *)(uintptr_t)from,(uint32_t)length,(const char *)(uintptr_t)to,(uint32_t)size,immutable,offloaded,&offload);
+    return vok_services_fs_clone_file(context->world_services,source->resource,destination->resource,(const char *)(uintptr_t)from,(uint32_t)length,(const char *)(uintptr_t)to,(uint32_t)size,immutable,durable,offloaded,&offload);
 }
 /* Dir.info of PATH by the process's authority (System), without a grant of its directory for one call. */
 void vok_system_path_info(int32_t *status,Vok_Context *context,int64_t system,int64_t address,int64_t length,SystemFileInfo *out){

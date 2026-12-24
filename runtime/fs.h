@@ -67,7 +67,7 @@ int32_t vok_fs_watch(Vok_Resources *,Vok_FSCap,uint64_t world,const char *path,u
 int32_t vok_fs_watch_add(Vok_Resources *,Vok_FSCap,uint64_t world,const char *path,uint32_t length,int into,int *wd);
 /* Runs WORK(STATE) to completion for a caller that must not block its thread (vok_native_work); its result. */
 typedef int32_t (*Vok_FSOffload)(void *offload_state,Vok_NativeWork work,void *state);
-int32_t vok_fs_clone_file(Vok_Resources *,Vok_FSCap,Vok_FSCap,uint64_t,const char *,uint32_t,const char *,uint32_t,uint32_t,
+int32_t vok_fs_clone_file(Vok_Resources *,Vok_FSCap,Vok_FSCap,uint64_t,const char *,uint32_t,const char *,uint32_t,uint32_t immutable,uint32_t durable,
                               Vok_FSOffload,void *);
 /* An open file's size in bytes and last modification in milliseconds since 1970 UTC. */
 int32_t vok_fs_info(Vok_Resources *,Vok_File,uint64_t world,uint64_t *size,int64_t *modified);

@@ -256,9 +256,9 @@ int32_t vok_services_fs_watch(Vok_WorldServices *world,Vok_FSCap cap,const char 
 int32_t vok_services_fs_watch_add(Vok_WorldServices *world,Vok_FSCap cap,const char *path,uint32_t length,int into,int *wd){
     *wd=-1;int32_t error=world_owner(world);if(error)return error;return vok_fs_watch_add(world->services->resources,cap,world->epoch,path,length,into,wd);
 }
-int32_t vok_services_fs_clone_file(Vok_WorldServices *world,Vok_FSCap cap,Vok_FSCap target,const char *from,uint32_t length,const char *to,uint32_t size,uint32_t immutable,Vok_FSOffload offload,void *offload_state){
+int32_t vok_services_fs_clone_file(Vok_WorldServices *world,Vok_FSCap cap,Vok_FSCap target,const char *from,uint32_t length,const char *to,uint32_t size,uint32_t immutable,uint32_t durable,Vok_FSOffload offload,void *offload_state){
     int32_t error=world_owner(world);if(error)return error;
-    return vok_fs_clone_file(world->services->resources,cap,target,world->epoch,from,length,to,size,immutable,offload,offload_state);
+    return vok_fs_clone_file(world->services->resources,cap,target,world->epoch,from,length,to,size,immutable,durable,offload,offload_state);
 }
 int32_t vok_services_fs_info(Vok_WorldServices *world,Vok_File file,uint64_t *size,int64_t *modified){
     *size=0;*modified=0;int32_t error=world_owner(world);if(error)return error;
