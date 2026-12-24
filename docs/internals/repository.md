@@ -65,7 +65,7 @@ The table below is generated and verified by `bin/vok structure --doc` from `str
 | `db-app` | `db/app.vok` | A VokApp app's records in a VokDB folder that the app's own process serves (`@vok/db/app`): the one unit that knows both | @vok-sh/data | `db`, `app`, `model`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk` | `db/app.vok` |
 | `ai-tools` | `tools/ai/`, `tools/ai-media/`, `tools/ai-train/`, `tools/db/`, `tools/db-ml/`, `tools/llm/`, `tools/fs/`, `tools/storage/`, `tools/vokdb-node.vok` | Developer tools of the AI, LLM, FS and DB packages: `vok ai`, training, media, `vok llm`, VokFS, DB-ML and storage commands, and the vokdb Node.js binding | @vok-sh/ai | `release`, `cli`, `tools`, `ai`, `ai-train`, `ai-agent`, `ai-llm`, `ai-ml`, `ai-core`, `hw`, `sdk-media`, `sdk-sql`, `sdk-net`, `sdk-format`, `sdk`, `compiler`, `fs`, `db`, `db-ml` | `tools/ai/command.vok`, `tools/fs/fixture.vok`, `tools/ai/tiny.vok`, `tools/ai/repos.vok`, `tools/vokdb-node.vok`, `tools/ai/registry.vok`, `tools/ai/train.vok` |
 | `tests` | `tests/` | The specification: golden cases, test files and scenario suites | @vok-sh/maintainers | every package | `tests/app/pages/.routes`, `tests/app/i18n/pages/.routes` |
-| `bench` | `bench/` | Benchmarks against other languages and systems | @vok-sh/maintainers | every package | `bench/boards.vok` |
+| `bench` | `bench/` | Benchmarks against other languages and systems | @vok-sh/maintainers | every package | `bench/boards.vok`, `bench/host.vok` |
 | `examples` | `examples/` | Programs that must build and run | @vok-sh/docs | every package | none |
 
 <!-- /structure:packages -->
