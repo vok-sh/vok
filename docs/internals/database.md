@@ -495,8 +495,10 @@ VokDB or PostgreSQL: both speak the same replication protocol.
   (`pg_get_publication_tables`, `pg_get_replica_identity_index`) are functions in SQL over the catalog, made with a
   database's first publication (`publication.vok` `SUBSCRIBER_FUNCTIONS`). A stored function that
   gives rows is a column of one ROWS FROM in a select list, beside the built-in ones (`bindset.vok` `Binder.markedSets`,
-  `Binder.zipOf`). One that is no inlined query runs in the session before the statement, wherever the query reads it, once for
-  each distinct argument tuple (`select.vok` `Conn.routinesOf`).
+  `Binder.zipOf`). One that is no inlined query, and a function of one value that is no inlined
+  expression, runs in the session before the statement, wherever the query calls it, once for each distinct argument tuple
+  (`select.vok` `Conn.routinesOf`). One that acts (`Binder.acts`: it writes, draws from a sequence or reads a clock) runs once
+  for each row of a select list, after the rest of the query (`Binder.actsLast`).
 - **An exported snapshot.** `CREATE_REPLICATION_SLOT` exports the slot's snapshot by default, as PostgreSQL does:
   the walsender's session opens the transaction that holds it and ends it at the connection's next command. Another
   session reads it with `SET TRANSACTION SNAPSHOT 'name'` before its first query (`Engine.snapshotAt`): the name is
