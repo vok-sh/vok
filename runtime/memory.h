@@ -138,6 +138,8 @@ int64_t vok_clock_ns(void);
  * what generated code's vok_rc_alloc (compiler/ownership.vok) and runtime.h's vok_buffer_allocate take. The
  * data address, or 0 when the budget or the system refuses. */
 uint64_t vok_buffer_take(int64_t *context, uint64_t bytes, int32_t zeroed);
+/* vok_buffer_take of BYTES, more than 0, with the bytes at FROM in it. */
+uint64_t vok_buffer_piece(int64_t *context, const void *from, uint64_t bytes);
 /* Bit 62 of the capacity word marks a buffer whose bytes are all ASCII (compiler/ownership.vok vok_rc_ascii). Only
  * generated code sets it, so a compiler built by an older seed never meets it. Every reader of the capacity masks it
  * here: an unmasked read frees a wrong size and corrupts the heap. */
