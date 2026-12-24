@@ -9,7 +9,7 @@ is a submission. Its results are self-measured until ClickBench accepts them.
 bin/vok bench/db/clickbench/official.vok WORK MACHINE vokdb duckdb
 ```
 
-`official.vok` checks out ClickBench at a pinned commit in WORK, puts these files into it, runs the driver for DuckDB 1.5.6
+`official.vok` checks out ClickBench at a pinned commit in WORK, puts these files into it, runs the driver for DuckDB 2.0.1
 (ClickBench's own `duckdb/` folder, with the DuckDB of `tools/duckdb.vok`) and then for VokDB, and writes
 `results/YYYYMMDD/MACHINE.json` in each system's folder from its log. It writes no result for a run with a failed or
 missing query, or a failed query in the concurrent test. Nor does it for VokDB when one of its 43 answers differs from
