@@ -790,7 +790,8 @@ static int32_t inspect_entry(int root,void *state) {
     if(result<0)return -errno;
     stat_values(&info,work->info);return 0;
 }
-/* The facts of PATH below GRANT, without a wait: 1 when INFO has them, 0 when the caller asks the blocking way. The kernel
+/* The facts of PATH below GRANT, without a wait: 1 when INFO has them, -ENOENT when the kernel knows that it is not there, 0 when
+ * the caller asks the blocking way. The kernel
  * answers a lookup from its cache or not at all (RESOLVE_CACHED, Linux 5.12), never leaves the folder or follows a link,
  * and stays on one file system, a local one, whose facts of an open file are in memory. A static file server asks this for
  * each request: a hop to the I/O pool cost it more than the reply. */
@@ -810,7 +811,11 @@ static int path_at_hand(FileGrant *grant,const char *path,struct stat *info) {
     /* RESOLVE_CACHED | BENEATH | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV; a link at the end is opened as itself. */
     struct {uint64_t flags,mode,resolve;} how={O_PATH|O_NOFOLLOW|O_CLOEXEC,0,0x20|0x08|0x04|0x02|0x01};
     int fd=(int)syscall(SYS_openat2,grant->fd,path,&how,sizeof how);
-    if(fd<0){if(errno==ENOSYS||errno==EPERM||errno==EINVAL)atomic_store_explicit(&grant->at_hand,-1,memory_order_relaxed);return 0;}
+    if(fd<0){
+        if(errno==ENOENT)return -ENOENT;
+        if(errno==ENOSYS||errno==EPERM||errno==EINVAL)atomic_store_explicit(&grant->at_hand,-1,memory_order_relaxed);
+        return 0;
+    }
     int found=fstat(fd,info)==0;close(fd);return found;
 #else
     (void)grant;(void)path;(void)info;return 0;
@@ -823,8 +828,10 @@ int32_t vok_fs_path_info(Vok_Resources *resources,Vok_FSCap cap,uint64_t world,c
     Vok_Borrow borrow={0};int32_t error=vok_resource_borrow(resources,cap,FS_CAP_KIND,world,0,&borrow);if(error)return error;
     FileGrant *grant=borrow.value;vok_inputs_note('i',grant->fd,path,length);struct stat info;
     if((grant->permissions&VOK_FS_READ)!=VOK_FS_READ)error=VOK_FS_DENIED;
-    else if(length&&path_at_hand(grant,work.path,&info))stat_values(&info,out);
-    else error=at_root(grant->fd,inspect_entry,&work);
+    else{
+        int known=length?path_at_hand(grant,work.path,&info):0;
+        if(known>0)stat_values(&info,out);else error=known<0?known:at_root(grant->fd,inspect_entry,&work);
+    }
     int32_t returned=vok_resource_return(resources,&borrow);return error?error:returned;
 }
 int32_t vok_fs_file_info(Vok_Resources *resources,Vok_File file,uint64_t world,int64_t out[4]) {

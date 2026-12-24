@@ -31,6 +31,7 @@
 #endif
 #if defined(__linux__)
 #include <sys/eventfd.h>
+#include <sys/timerfd.h>
 #endif
 #if UV_VERSION_HEX < 0x013500
 #error "Vok common I/O requires libuv 1.53+ write cancellation accounting"
@@ -86,6 +87,8 @@ struct Vok_Buffer {
     unsigned char bytes[];
 };
 #define BUFFER_BYTES(b) ((b)->borrowed ? (b)->borrowed : (b)->bytes)
+/* A timer in a loop's heap: when it ends, in nanoseconds of the monotonic clock, and its place among those of one time. */
+struct Vok_Due { uint64_t at, order; Vok_IOOp *operation; };
 struct Vok_IO {
     uv_loop_t loop;
     const void *owner;
@@ -113,6 +116,14 @@ struct Vok_IO {
     struct Vok_Arrivals *arrivals;  /* the connections with bytes to read in this turn of the loop (arrivals_take) */
     int32_t arrivals_off;  /* VOK_IO_URING=0 */
     int32_t sends_state;
+    /* The timers (due_add): a heap by the time they end, and a timerfd that wakes the loop for the first of them, made at the
+     * first timer; due_state is as file_ring_state. DUE_ARMED is the time it is set to, 0 when it is not. */
+    struct Vok_Due *due;
+    uint32_t due_count, due_room;
+    int32_t due_state;
+    int due_fd;
+    uint64_t due_armed, due_order;
+    uv_poll_t due_poll;
     int64_t file_ring;
     int32_t file_ring_state;
     int file_event;
@@ -164,6 +175,8 @@ struct Vok_IOOp {
     void *user;
     uint64_t world;
     uint32_t kind, cancel_requested, finishing, buffer_write, standing;
+    uint32_t due;            /* a timer in the loop's heap (due_add), at due_place */
+    uint32_t due_place;
     uint32_t ringed;         /* a file call on the loop's ring (file_ring_submit): it cannot be cancelled */
     Vok_TCP *tcp;
     Vok_UDP *udp;
@@ -287,6 +300,10 @@ int32_t vok_io_destroy(Vok_IO *runtime) {
         uv_close((uv_handle_t *)&runtime->pool_async,NULL);runtime->pool_initialized=0;uv_run(&runtime->loop,UV_RUN_NOWAIT);
     }
 #if defined(__linux__)
+    if(runtime->due_state>0){
+        uv_close((uv_handle_t *)&runtime->due_poll,NULL);uv_run(&runtime->loop,UV_RUN_NOWAIT);
+        close(runtime->due_fd);free(runtime->due);runtime->due_state=0;
+    }
     if(runtime->file_ring){
         uv_close((uv_handle_t *)&runtime->file_poll,NULL);uv_run(&runtime->loop,UV_RUN_NOWAIT);
         int32_t s=0;vok_file_ring_close(&s,NULL,runtime->file_ring);close(runtime->file_event);runtime->file_ring=0;
@@ -297,6 +314,8 @@ int32_t vok_io_destroy(Vok_IO *runtime) {
 }
 static void sends_flush(Vok_IO *runtime);
 static void arrivals_take(Vok_IO *runtime);
+static int32_t due_wait(Vok_IO *runtime);
+static void due_run(Vok_IO *runtime);
 int32_t vok_io_run(Vok_IO *runtime,int32_t wait) {
     int32_t error=owner(runtime);if(error)return error;
     if(runtime->running)return VOK_IO_BUSY;
@@ -308,7 +327,9 @@ int32_t vok_io_run(Vok_IO *runtime,int32_t wait) {
     if(wait){fflush(stdout);vok_memory_idle(0);reclaim_join(runtime);atomic_store_explicit(&runtime->waiting,1,memory_order_release);}
     /* wait: block until at least one completion, so a scheduler can resume
      * that task while longer operations stay pending. */
+    if(wait&&due_wait(runtime))wait=0;
     uv_run(&runtime->loop,wait?UV_RUN_ONCE:UV_RUN_NOWAIT);
+    if(runtime->due_count)due_run(runtime);
     if(runtime->arrivals)arrivals_take(runtime);
     atomic_store_explicit(&runtime->waiting,0,memory_order_release);
     int result=uv_loop_alive(&runtime->loop);
@@ -418,6 +439,75 @@ static void timer_done(uv_timer_t *timer) {
     operation->finishing=1;uv_timer_stop(timer);uv_close((uv_handle_t *)timer,timer_closed);
 }
 #if defined(__linux__)
+/* The timers of a loop. libuv counts whole milliseconds from a loop time that lags, so a wait of 10 ms took 12. These end at
+ * the first step of DUE_STEP nanoseconds after their time, and those of one step end together: many tasks that wait for the same
+ * time wake the loop once. */
+enum { DUE_STEP = 250000, DUE_WAYS = 4 };
+static int due_before(struct Vok_Due a,struct Vok_Due b){return a.at<b.at||(a.at==b.at&&a.order<b.order);}
+static void due_put(Vok_IO *runtime,uint32_t place,struct Vok_Due one){runtime->due[place]=one;one.operation->due_place=place;}
+static void due_up(Vok_IO *runtime,uint32_t place,struct Vok_Due one){
+    while(place){uint32_t above=(place-1)/DUE_WAYS;if(!due_before(one,runtime->due[above]))break;due_put(runtime,place,runtime->due[above]);place=above;}
+    due_put(runtime,place,one);
+}
+static void due_down(Vok_IO *runtime,uint32_t place,struct Vok_Due one){
+    for(;;){
+        uint32_t first=place*DUE_WAYS+1,least=first,end=first+DUE_WAYS<runtime->due_count?first+DUE_WAYS:runtime->due_count;
+        if(first>=runtime->due_count)break;
+        for(uint32_t i=first+1;i<end;i++)if(due_before(runtime->due[i],runtime->due[least]))least=i;
+        if(!due_before(runtime->due[least],one))break;
+        due_put(runtime,place,runtime->due[least]);place=least;
+    }
+    due_put(runtime,place,one);
+}
+/* The timerfd is there to end the wait: due_run ends the timers. */
+static void due_ready(uv_poll_t *poll,int status,int events){(void)poll;(void)status;(void)events;}
+/* OPERATION ends DELAY milliseconds from now: 0, or nonzero when libuv must keep its time. */
+static int due_add(Vok_IO *runtime,Vok_IOOp *operation,uint64_t delay){
+    if(!runtime->due_state){
+        runtime->due_state=-1;
+        int fd=timerfd_create(CLOCK_MONOTONIC,TFD_CLOEXEC|TFD_NONBLOCK);if(fd<0)return -1;
+        if(uv_poll_init(&runtime->loop,&runtime->due_poll,fd)){close(fd);return -1;}
+        runtime->due_poll.data=runtime;runtime->due_fd=fd;runtime->due_state=1;
+        if(uv_poll_start(&runtime->due_poll,UV_READABLE,due_ready)){runtime->due_state=2;return -1;}
+        uv_unref((uv_handle_t *)&runtime->due_poll);
+    }
+    if(runtime->due_state!=1)return -1;
+    if(runtime->due_count==runtime->due_room){
+        uint32_t room=runtime->due_room?runtime->due_room*2:16;
+        struct Vok_Due *grown=realloc(runtime->due,room*sizeof *grown);if(!grown)return -1;
+        runtime->due=grown;runtime->due_room=room;
+    }
+    uint64_t at=uv_hrtime(),most=(UINT64_C(1)<<62)/1000000;
+    if(delay)at=(at+(delay<most?delay:most)*1000000+DUE_STEP-1)/DUE_STEP*DUE_STEP;
+    operation->due=1;
+    if(runtime->due_count++==0)uv_ref((uv_handle_t *)&runtime->due_poll);
+    due_up(runtime,runtime->due_count-1,(struct Vok_Due){at,runtime->due_order++,operation});
+    return 0;
+}
+/* A cancelled timer ends in the loop's next turn, not here. Its time is 1, as 0 is a timerfd that is not set. */
+static void due_cancel(Vok_IOOp *operation){
+    struct Vok_Due one=operation->runtime->due[operation->due_place];one.at=1;due_up(operation->runtime,operation->due_place,one);
+}
+/* Before the loop waits: nonzero when a timer ends now, so that it must not; else the timerfd is set to the first. */
+static int32_t due_wait(Vok_IO *runtime){
+    uint64_t first=runtime->due_count?runtime->due[0].at:0;
+    if(!runtime->due_count&&!runtime->due_armed)return 0;
+    if(runtime->due_count){if(first==runtime->due_armed)return 0;if(uv_hrtime()>=first)return 1;}
+    struct itimerspec time={{0,0},{(time_t)(first/1000000000),(long)(first%1000000000)}};
+    runtime->due_armed=first;
+    /* The time is one that the system takes: this cannot fail. */
+    (void)timerfd_settime(runtime->due_fd,TFD_TIMER_ABSTIME,&time,NULL);
+    return 0;
+}
+/* Ends the timers whose time is over. */
+static void due_run(Vok_IO *runtime){
+    uint64_t now=uv_hrtime();
+    while(runtime->due_count&&runtime->due[0].at<=now){
+        Vok_IOOp *operation=runtime->due[0].operation;struct Vok_Due last=runtime->due[--runtime->due_count];
+        if(runtime->due_count)due_down(runtime,0,last);else uv_unref((uv_handle_t *)&runtime->due_poll);
+        complete(operation);
+    }
+}
 /* The ring's completions: the eventfd is read first, so a completion after the last one taken signals it again. */
 static void file_ring_ready(uv_poll_t *poll,int status,int events){
     Vok_IO *runtime=poll->data;(void)status;(void)events;
@@ -452,6 +542,10 @@ static int file_ring_submit(Vok_IO *runtime,Vok_IOOp *operation,int op,int32_t f
     return 0;
 }
 #else
+static int due_add(Vok_IO *runtime,Vok_IOOp *operation,uint64_t delay){(void)runtime;(void)operation;(void)delay;return -1;}
+static void due_cancel(Vok_IOOp *operation){(void)operation;}
+static int32_t due_wait(Vok_IO *runtime){(void)runtime;return 0;}
+static void due_run(Vok_IO *runtime){(void)runtime;}
 static int file_ring_submit(Vok_IO *runtime,Vok_IOOp *operation,int op,int32_t fd,void *data,unsigned size,int64_t offset){
     (void)runtime;(void)operation;(void)op;(void)fd;(void)data;(void)size;(void)offset;return -1;
 }
@@ -473,7 +567,9 @@ static int32_t validate(Vok_IO *runtime,Vok_IOCallback callback,Vok_IOOp **outpu
 int32_t vok_io_timer(Vok_IO *runtime,uint64_t delay,uint64_t world,Vok_IOCallback callback,void *user,Vok_IOOp **output) {
     int32_t error=validate(runtime,callback,output);if(error)return error;
     Vok_IOOp *operation=allocate(runtime,world,callback,user);if(!operation)return VOK_IO_MEMORY;
-    operation->kind=1;error=uv_timer_init(&runtime->loop,&operation->request.timer);
+    operation->kind=1;
+    if(!due_add(runtime,operation,delay)){runtime->pending++;*output=operation;return 0;}
+    error=uv_timer_init(&runtime->loop,&operation->request.timer);
     if(error){release(operation);return error;}
     operation->request.timer.data=operation;runtime->pending++;
     /* libuv counts from its cached, possibly coarse loop time, which can lag the
@@ -1628,6 +1724,7 @@ int32_t vok_io_cancel(Vok_IOOp *operation) {
     int32_t error=owner(operation->runtime);if(error)return error;
     operation->cancel_requested=1;
     if(operation->kind==1){
+        if(operation->due){if(!operation->finishing){operation->finishing=1;operation->status=UV_ECANCELED;due_cancel(operation);}return 0;}
         if(!operation->finishing){operation->status=UV_ECANCELED;timer_done(&operation->request.timer);}return 0;
     }
     if(operation->kind==5){read_complete(operation->tcp,UV_ECANCELED,0);return 0;}

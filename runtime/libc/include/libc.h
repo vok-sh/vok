@@ -1705,6 +1705,7 @@ int timerfd_create(int clock, int flags);
 int timerfd_settime(int fd, int flags, const struct itimerspec *value, struct itimerspec *old);
 #define TFD_CLOEXEC O_CLOEXEC
 #define TFD_NONBLOCK O_NONBLOCK
+#define TFD_TIMER_ABSTIME 1
 int pidfd_open(pid_t pid, unsigned flags);
 
 /* sys/ioctl.h, termios.h: the kernel's termios record and requests (TCGETS), the same on x86-64, AArch64 and RISC-V. */
