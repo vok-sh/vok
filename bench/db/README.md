@@ -154,7 +154,8 @@ Two more measurements take their own forms:
 - **ClickBench's own harness**: `bench/db/clickbench/vokdb/` is VokDB's folder in ClickBench's layout, and
   `bench/db/clickbench/official.vok WORK MACHINE vokdb duckdb` runs ClickBench's driver on the full 100M rows for VokDB
   and DuckDB 1.5.6 on one machine ([its README](clickbench/vokdb/README.md)). Nothing is submitted; its results are
-  self-measured until ClickBench accepts them.
+  self-measured until ClickBench accepts them. `bench/db/clickbench/board.vok data.generated.js MACHINE [RESULT.json]`
+  scores a result against the board of a ClickBench checkout as its page does, and lists the queries where it is behind.
 - **pgbench** (`db/pgbench`) has no venue that publishes results, so its rows are self-measured: the suite starts VokDB
   and a private PostgreSQL 16 itself, with the script, scale, client counts and duration of its method.
 
