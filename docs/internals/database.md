@@ -493,8 +493,10 @@ VokDB or PostgreSQL: both speak the same replication protocol.
   connection is to the first that answers and, with that attribute, is no standby (`db/pg/remote.vok` `reach`). LSNs are the same on every voter.
 - **A subscriber's catalog queries** run as PostgreSQL writes them. The two catalog functions they call
   (`pg_get_publication_tables`, `pg_get_replica_identity_index`) are functions in SQL over the catalog, made with a
-  database's first publication (`publication.vok` `SUBSCRIBER_FUNCTIONS`). A select list of one set-returning
-  routine, also as `(f(...)).*` and over an aggregate, reads it as a LATERAL item (`select.vok` `selectListSet`).
+  database's first publication (`publication.vok` `SUBSCRIBER_FUNCTIONS`). A stored function that
+  gives rows is a column of one ROWS FROM in a select list, beside the built-in ones (`bindset.vok` `Binder.markedSets`,
+  `Binder.zipOf`). One that is no inlined query runs in the session before the statement, wherever the query reads it, once for
+  each distinct argument tuple (`select.vok` `Conn.routinesOf`).
 - **An exported snapshot.** `CREATE_REPLICATION_SLOT` exports the slot's snapshot by default, as PostgreSQL does:
   the walsender's session opens the transaction that holds it and ends it at the connection's next command. Another
   session reads it with `SET TRANSACTION SNAPSHOT 'name'` before its first query (`Engine.snapshotAt`): the name is
