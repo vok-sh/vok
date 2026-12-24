@@ -206,6 +206,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_BENCH_RECORD` | Folder where bench record writes published results, set by vok bench for a record only; empty means record refuses to run. | bench |
 | `VOK_BENCH_RESULTS` | Folder of the published benchmark results, set by vok bench; unset, it is bench/results in the checkout. | bench |
 | `VOK_BENCH_SUITES` | Folder that holds the benchmark suites, set by vok bench; unset, it is bench in the checkout. | bench |
+| `VOK_BENCH_COMMAND` | Command that a benchmark record names, for a program that is no suite; unset, the record names the suite. | bench |
 | `VOK_BENCH_TREE` | State of the measured tree, clean or changed-HASH for uncommitted edits, set by vok bench for its suite programs. | bench |
 | `VOK_CAPS` | Capabilities of the test host from its slots file, set by bin/vok for a placed test; unset, no test needs are checked. | test |
 | `VOK_CGROUP` | Cgroup path that a child started with resource limits enters before its code runs; the runtime sets it, not a person. | program |
