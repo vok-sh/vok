@@ -66,6 +66,7 @@ int32_t vok_world_services_retain(Vok_WorldServices *);
  * is BUSY with calls, IO, live ordinary resources, precise roots or borrows.
  * It does not cancel or invalidate older Worlds to admit a new one. */
 int32_t vok_world_services_release(Vok_WorldServices **);
+void vok_world_services_settle(Vok_WorldServices *);
 int32_t vok_world_services_barrier(Vok_WorldServices *,Vok_ServiceBarrier *);
 /* Borrowed trusted ABI pointer; the service owner alone destroys this heap. */
 Vok_Heap *vok_world_services_heap(Vok_WorldServices *);
@@ -217,6 +218,7 @@ int32_t vok_services_tcp_write(Vok_WorldServices *,Vok_TCP *,Vok_Buffer *,uint64
 int64_t vok_services_tcp_try_write(Vok_WorldServices *,Vok_TCP *,const void *data,uint64_t size);
 int32_t vok_services_tcp_stream(Vok_WorldServices *,Vok_TCP *,Vok_TCPAllocate,Vok_TCPDeliver,void *user);
 int32_t vok_services_tcp_close(Vok_WorldServices *,Vok_TCP *,Vok_IOCallback,void *);
+int32_t vok_services_tcp_leave(Vok_WorldServices *,Vok_TCP *);
 int32_t vok_services_tcp_shutdown(Vok_WorldServices *,Vok_TCP *);
 Vok_UDP *vok_services_udp_create(Vok_WorldServices *);
 int32_t vok_services_udp_bind(Vok_WorldServices *,Vok_UDP *,const char *address,uint16_t port,int32_t *bound);

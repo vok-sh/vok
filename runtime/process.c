@@ -482,6 +482,7 @@ int32_t vok_process_open(Vok_Process *process) {
     return error;
 }
 int32_t vok_process_close(Vok_Process *process) {
+    if(process->world)vok_world_services_settle(process->world);
     vok_scheduler_destroy(process->scheduler);process->scheduler=NULL;
     int32_t error=process->world?vok_world_services_release(&process->world):0;
     int32_t destroyed=process->services?vok_services_destroy(&process->services):0;

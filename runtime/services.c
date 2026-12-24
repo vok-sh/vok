@@ -32,6 +32,7 @@ struct Vok_WorldServices {
     Vok_WorldServices *previous,*next;
     Vok_Heap *heap;
     uint64_t epoch,references,active_calls,pending;
+    uint64_t leaving;  /* of pending: the closes that nothing waits for (vok_services_tcp_leave) */
 };
 /* Generated code links its root frame onto ctx->world_services->heap->roots itself (compiler/managed.vok
  * enterManaged), at these offsets. */
@@ -433,6 +434,18 @@ int32_t vok_services_tcp_shutdown(Vok_WorldServices *world,Vok_TCP *tcp){
 int32_t vok_services_tcp_close(Vok_WorldServices *world,Vok_TCP *tcp,Vok_IOCallback callback,void *user){
     Vok_IOOp *unused=NULL;Vok_IOOp **output=&unused;
     WORLD_SUBMIT(vok_tcp_close(tcp,world->epoch,completed,state))
+}
+/* Close TCP with nothing waiting for it: its descriptor closes in the call, its handle at the loop's next turn. */
+static void left(void *user,Vok_IOResult result){(void)result;Vok_WorldServices *world=user;world->pending--;world->leaving--;}
+int32_t vok_services_tcp_leave(Vok_WorldServices *world,Vok_TCP *tcp){
+    int32_t error=world_owner(world);if(error)return error;
+    error=vok_tcp_close(tcp,world->epoch,left,world);if(!error){world->pending++;world->leaving++;}
+    return error;
+}
+/* Before the World is released: when only such closes are left, one turn of the loop ends them. Anything else still
+ * pending may point at a task that is gone, so the loop does not run and the release refuses. */
+void vok_world_services_settle(Vok_WorldServices *world){
+    if(!world_owner(world)&&world->leaving&&world->pending==world->leaving)vok_services_run(world->services,0);
 }
 Vok_UDP *vok_services_udp_create(Vok_WorldServices *world){
     if(world_owner(world))return NULL;

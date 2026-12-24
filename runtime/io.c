@@ -134,8 +134,8 @@ struct Vok_TCP {
     Vok_IOCallback close_callback;
     void *close_user;
     /* The profile's sums of a stream's reads and of its direct writes (vok_tcp_try_write) since their first: one
-     * event a millisecond, never one a packet. */
-    uint64_t profile_read_since,profile_read_bytes,profile_read_count,profile_write_since,profile_write_bytes,profile_write_count;
+     * event a millisecond, never one a packet. Made while a profile records: a held connection keeps none. */
+    struct Vok_Flow *flows;
 };
 struct Vok_UDP {
     Vok_IO *runtime;
@@ -374,13 +374,16 @@ static void profile_complete(Vok_IOOp *operation){
 }
 /* The sums of a stream's reads or direct writes as one event, once a millisecond passed since their first (or at
  * NOW = 0, the close). KIND 5 or 6; 1024 marks a sum. */
-static void profile_flow(Vok_TCP *tcp,int kind,uint64_t *since,uint64_t *bytes,uint64_t *count,uint64_t added,uint64_t now){
-    if(added){if(!*count)*since=now;*bytes+=added;(*count)++;}
-    if(!*count||(now&&now-*since<1000000))return;
+typedef struct Vok_Flow { uint64_t since,bytes,count; } Vok_Flow;
+static void profile_flow(Vok_TCP *tcp,int kind,uint64_t added,uint64_t now){
+    if(!tcp->flows&&(!added||!(tcp->flows=calloc(2,sizeof(*tcp->flows)))))return;
+    Vok_Flow *flow=&tcp->flows[kind-5];
+    if(added){if(!flow->count)flow->since=now;flow->bytes+=added;flow->count++;}
+    if(!flow->count||(now&&now-flow->since<1000000))return;
     const uint64_t end=now?now:vok_profile_ns();
-    vok_profile_event(PROFILE_IO,*since,end,0,vok_profile_span,profile_descriptor(tcp,NULL,-1),(int64_t)*bytes,0,
-        kind|1024|profile_piped(tcp),(int64_t)*count,NULL,0);
-    *bytes=*count=0;
+    vok_profile_event(PROFILE_IO,flow->since,end,0,vok_profile_span,profile_descriptor(tcp,NULL,-1),(int64_t)flow->bytes,0,
+        kind|1024|profile_piped(tcp),(int64_t)flow->count,NULL,0);
+    flow->bytes=flow->count=0;
 }
 static void complete(Vok_IOOp *operation) {
     if(operation->profile_id&&vok_profile_on)profile_complete(operation);
@@ -812,7 +815,7 @@ static void read_done(uv_stream_t *stream,ssize_t count,const uv_buf_t *bytes) {
         if(count==UV_ENOBUFS){uv_read_stop(stream);tcp->watching=0;return;}
         if(!count)return;
         if(count<0){uv_read_stop(stream);tcp->watching=0;tcp->terminal_read=1;tcp->stream_deliver(tcp->stream_user,count==UV_EOF?0:count);return;}
-        if(vok_profile_on)profile_flow(tcp,5,&tcp->profile_read_since,&tcp->profile_read_bytes,&tcp->profile_read_count,(uint64_t)count,vok_profile_ns());
+        if(vok_profile_on)profile_flow(tcp,5,(uint64_t)count,vok_profile_ns());
         tcp->stream_deliver(tcp->stream_user,count);return;
     }
     /* Reading stays on between reads, so a connection that answers each
@@ -893,7 +896,7 @@ int64_t vok_tcp_try_write(Vok_TCP *tcp,const void *data,uint64_t size,uint64_t w
      * per-send suppression flag use it too. A broken pipe remains an IoError. */
     do sent=send(tcp->handle.io_watcher.fd,data,(size_t)size,flags);while(sent<0&&errno==EINTR);
     if(sent>0&&vok_profile_on){
-        profile_flow(tcp,6,&tcp->profile_write_since,&tcp->profile_write_bytes,&tcp->profile_write_count,(uint64_t)sent,vok_profile_ns());
+        profile_flow(tcp,6,(uint64_t)sent,vok_profile_ns());
         vok_profile_sent(tcp->handle.io_watcher.fd,(uint64_t)sent);
     }
     return sent>=0?(int64_t)sent:errno==EAGAIN||errno==EWOULDBLOCK?UV_EAGAIN:-errno;
@@ -1336,14 +1339,14 @@ static void tcp_closed(uv_handle_t *handle) {
     Vok_IOCallback callback=tcp->close_callback;void *user=tcp->close_user;
     Vok_IOResult result={0,0,0,tcp->world};
     /* A closing handle counts as pending I/O, so the loop is run until it closes. */
-    tcp->runtime->pending--;tcp->runtime->handles--;free(tcp);if(callback)callback(user,result);
+    tcp->runtime->pending--;tcp->runtime->handles--;free(tcp->flows);free(tcp);if(callback)callback(user,result);
 }
 int32_t vok_tcp_close(Vok_TCP *tcp,uint64_t world,Vok_IOCallback callback,void *user) {
     int32_t error=tcp_owner(tcp,world);if(error)return error;
     if(!callback)return VOK_IO_ARGUMENT;
     if(vok_profile_on){
-        profile_flow(tcp,5,&tcp->profile_read_since,&tcp->profile_read_bytes,&tcp->profile_read_count,0,0);
-        profile_flow(tcp,6,&tcp->profile_write_since,&tcp->profile_write_bytes,&tcp->profile_write_count,0,0);
+        profile_flow(tcp,5,0,0);
+        profile_flow(tcp,6,0,0);
         if(tcp->connected&&!tcp->unix_socket)vok_profile_socket(profile_descriptor(tcp,NULL,-1));
     }
     tcp->closing=1;tcp->close_callback=callback;tcp->close_user=user;tcp->runtime->pending++;

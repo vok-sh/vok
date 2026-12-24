@@ -71,7 +71,7 @@ extern char **environ;
 enum {
     STREAM_TABLE_INITIAL_CAPACITY = 16, STREAM_READ_MAX_BYTES = 1 << 20, READ_WHOLE_BYTES = 64 << 20,
     RANDOM_READ_MAX_BYTES = 256, DNS_HOST_CAPACITY = 256,
-    PROCESS_EXIT_MAX = 255
+    PROCESS_EXIT_MAX = 255, SENDER_BYTES = 64
 };
 
 typedef enum { FREE, SYSTEM, DIRECTORY, FILE_STREAM, TCP_STREAM, LISTENER, DATAGRAM, READY, PIPE_STREAM, CHILD, ENTRIES, CHANNEL } Kind;
@@ -121,9 +121,10 @@ struct Stream {
     int controlling;  /* the wait in flight is a control operation (a sync, a truncation), which ends by itself */
     int closing;  /* close_stream runs: a second close of the handle meanwhile does nothing */
     int connecting;  /* a task connects it (connect_stream) */
-    int32_t port, sender_port;  /* bound port; a datagram socket's last sender */
-    char sender[64];
-    char peer_text[64]; int peer_fixed, peer_known;  /* the client address that a PROXY header gave (fix_peer), once; or the socket's, formatted once (peer_known) */
+    int32_t port, sender_port;  /* bound port; the port of a datagram socket's last sender */
+    char *sender;  /* that sender's address (SENDER_BYTES), made at the first receive */
+    char *peer_text;  /* the client address, for each request: the socket's, formatted once, or the one that a PROXY header gave */
+    int peer_fixed;  /* a PROXY header gave it (fix_peer), once */
     int proxy;  /* a listener whose connections start with a PROXY header (listener_proxy) */
     Vok_Buffer *inbox;  /* the I/O buffer every read reuses */
     void *scratch;          /* a layer's (TLS) plaintext before it is copied out */
@@ -238,6 +239,7 @@ static inline int sys_errno(int e) { return uv_translate_sys_error(e); }
 static inline int sys_errno(int e) { return e > 0 ? -e : e; }
 #endif
 typedef int32_t (*TcpCloseFn)(Vok_WorldServices *, Vok_TCP *, Vok_IOCallback, void *);
+typedef int32_t (*TcpLeaveFn)(Vok_WorldServices *, Vok_TCP *);
 typedef int32_t (*TcpIoFn)(Vok_WorldServices *, Vok_TCP *, Vok_Buffer *, uint64_t, uint64_t, Vok_IOCallback, void *, Vok_IOOp **);
 typedef int32_t (*FsIoFn)(Vok_WorldServices *, Vok_File, Vok_Buffer *, uint64_t, uint64_t, int64_t, Vok_IOCallback, void *, Vok_IOOp **);
 typedef int64_t (*TcpTryWriteFn)(Vok_WorldServices *, Vok_TCP *, const void *, uint64_t);
@@ -255,6 +257,7 @@ typedef int32_t (*AheadResumeFn)(Stream *);
 typedef void (*LimitedFn)(Vok_Context *, Stream *, struct Limit *);
 
 VOK_HOOK(TcpCloseFn) tcp_close_hook;
+VOK_HOOK(TcpLeaveFn) tcp_leave_hook;
 VOK_HOOK(TcpIoFn) tcp_read_hook;
 VOK_HOOK(TcpIoFn) tcp_write_hook;
 VOK_HOOK(FsIoFn) fs_read_hook;
@@ -285,6 +288,7 @@ static inline void register_fs_async(void) {
 static inline void register_tcp_ops(void) {
     register_fs_async();
     atomic_store_explicit(&tcp_close_hook, vok_services_tcp_close, memory_order_release);
+    atomic_store_explicit(&tcp_leave_hook, vok_services_tcp_leave, memory_order_release);
     atomic_store_explicit(&tcp_read_hook, vok_services_tcp_read, memory_order_release);
     atomic_store_explicit(&tcp_write_hook, vok_services_tcp_write, memory_order_release);
     atomic_store_explicit(&tcp_try_write_hook, vok_services_tcp_try_write, memory_order_release);
@@ -490,12 +494,23 @@ static int32_t await_stream(Vok_Context *context, Stream *stream, Wait *wait, Vo
     if (limit.passed && wait->result.status == UV_ECANCELED) wait->result.status = UV_ETIMEDOUT;
     return fault;
 }
-/* Close the stream's socket, if any, and wait until it has closed. */
+/* Close the stream's socket, if any. A connection that no other task reads or writes, with no send queued, needs no wait:
+ * its descriptor is closed in the call, and only the loop's own handle goes at its next turn. A wait there held the task
+ * for that turn, so a server whose clients all left at once had no task waiting for a connection and started a worker for
+ * each (10,000 connections: 177 MB of stacks). Otherwise, and on Windows, where the loop closes it, wait until it has
+ * closed: the operations that end with it still point at this stream. */
 static void close_tcp(Vok_Context *context, Stream *stream) {
     /* The socket leaves the stream before the wait: the close frees it, and a sibling task that runs before this one
      * resumes (the other half of a tunnel, writing) took the freed socket and the gateway crashed in try_write. */
     Vok_TCP *tcp = stream->tcp; Vok_UDP *udp = stream->udp; stream->tcp = NULL; stream->udp = NULL;
     if (!tcp && !udp) return;
+#ifndef _WIN32
+    if (tcp && !udp && stream->kind == TCP_STREAM && !stream->inside && !stream->unsent && !stream->connecting) {
+        TcpLeaveFn fn = atomic_load_explicit(&tcp_leave_hook, memory_order_acquire);
+        if (fn) fn(context->world_services, tcp);
+        return;
+    }
+#endif
     Wait wait = {vok_task_current(context), 0, {0}};
     if (tcp) {
         TcpCloseFn fn = atomic_load_explicit(&tcp_close_hook, memory_order_acquire);
@@ -581,6 +596,7 @@ static void close_stream(Vok_Context *context, Stream *stream) {
     ahead_free(stream->ahead); stream->ahead = NULL; stream->ahead_size = 0;
     spare_drop(stream);
     free(stream->temporary_path);stream->temporary_path=NULL;
+    free(stream->sender); stream->sender = NULL; free(stream->peer_text); stream->peer_text = NULL;
     if (stream->kind == LISTENER) {
         ListeningFn fn = atomic_load_explicit(&listener_listening_hook, memory_order_acquire);
         if (fn) fn(-1);
@@ -2538,6 +2554,7 @@ void vok_system_receive(int32_t *status, Vok_Context *context, int64_t handle, i
         if (!stream->inbox) { *status = VOK_FAULT_MEMORY; return; }
     }
     Vok_Buffer *buffer = stream->inbox; vok_buffer_retain(buffer);
+    if (!stream->sender && !(stream->sender = calloc(1, SENDER_BYTES))) { *status = VOK_FAULT_MEMORY; vok_buffer_release(buffer); return; }
     /* A datagram already there is taken now; the loop waits only for one that is not. */
     int64_t taken = vok_services_udp_try_receive(context->world_services, stream->udp, vok_buffer_data(buffer), size, stream->sender, &stream->sender_port);
     if (taken >= 0) { owned(context, status, vok_buffer_data(buffer), taken, out); vok_buffer_release(buffer); return; }
@@ -2563,26 +2580,28 @@ int64_t vok_system_datagram_option(int32_t *status, Vok_Context *context, int64_
 void vok_system_sender(int32_t *status, Vok_Context *context, int64_t handle, Vok_OwnedSlice *out) {
     out->address = 0; out->length = 0;
     Stream *stream = find(status, handle, 1u << DATAGRAM);
-    if (stream) owned(context, status, stream->sender, (int64_t)strnlen(stream->sender, sizeof(stream->sender)), out);
+    if (stream && stream->sender) owned(context, status, stream->sender, (int64_t)strnlen(stream->sender, SENDER_BYTES), out);
 }
 /* The address of the peer of an accepted connection, as text. */
 void vok_system_peer(int32_t *status, Vok_Context *context, int64_t handle, Vok_OwnedSlice *out) {
     out->address = 0; out->length = 0;
     Stream *stream = find(status, handle, 1u << TCP_STREAM | 1u << PIPE_STREAM | 1u << FILE_STREAM);
-    if (stream && stream->kind == TCP_STREAM && (stream->peer_fixed || stream->peer_known)) { owned(context, status, stream->peer_text, (int64_t)strlen(stream->peer_text), out); return; }
+    if (stream && stream->kind == TCP_STREAM && stream->peer_text) { owned(context, status, stream->peer_text, (int64_t)strlen(stream->peer_text), out); return; }
     if (!stream || stream->kind != TCP_STREAM) return;
     char text[64];
     int32_t error = vok_services_tcp_peer(context->world_services, stream->tcp, text, sizeof(text));
     if (error) return;
-    memcpy(stream->peer_text, text, strlen(text) + 1); stream->peer_known = 1;
+    stream->peer_text = strdup(text);  /* without memory for it, it is formatted again next time */
     owned(context, status, text, (int64_t)strlen(text), out);
 }
 /* The client address of a connection behind a proxy, set once from its PROXY header: 1 when set, 0 when it was set before. */
 int64_t vok_system_fix_peer(int32_t *status, Vok_Context *context, int64_t handle, int64_t address, int64_t length) {
     (void)context; Stream *stream = find(status, handle, 1u << TCP_STREAM);
     if (!stream || stream->peer_fixed || !vok_span_ok(address, length)
-        || length >= (int64_t)sizeof(stream->peer_text)) return 0;
-    memcpy(stream->peer_text, (const char *)(uintptr_t)address, (size_t)length); stream->peer_text[length] = 0; stream->peer_fixed = 1;
+        || length >= SENDER_BYTES) return 0;
+    char *given = malloc((size_t)length + 1); if (!given) return 0;
+    memcpy(given, (const char *)(uintptr_t)address, (size_t)length); given[length] = 0;
+    free(stream->peer_text); stream->peer_text = given; stream->peer_fixed = 1;
     return 1;
 }
 /* Whether the listener of a Ready set expects a PROXY header at the start of each connection. */
