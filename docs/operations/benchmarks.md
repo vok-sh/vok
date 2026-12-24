@@ -32,6 +32,8 @@ View the rendered [live tables on vok.sh](https://vok.sh/docs/operations/benchma
 - Each row gives the value of each subject, the day, the machine and the vok commit it was measured at.
 - A comparison is one run that measured every side on one machine. Scaled and estimated values are no rows.
 - A row marked `migrated` comes from an older page, without a commit. VokBench shows it, and does not compare or count it.
+- A row marked `cited` comes from a public board, which measured it on its own machine. It links to the board, and it is not
+  compared with a row of ours.
 - On a shared machine, treat a difference under 15% as noise.
 - A row where another subject is faster stays in the table.
 

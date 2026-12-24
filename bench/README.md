@@ -18,6 +18,16 @@ See [Benchmarks](../docs/operations/benchmarks.md) for results and reproduction 
   of different days, and never publish a value that is scaled, projected or estimated. The site refuses a new comparison
   that `record` did not write.
 
+## Citing a public board
+
+A board that publishes the results of many products on one machine can be a suite too: `bench/AREA/NAME/board/suite.vok` calls
+`Bench.mainOfBoard`, reads the board and answers the whole file. `vok bench record AREA/NAME/board` refreshes it.
+
+- Read the license of the data first. Cite it only when the license lets a company publish it, and name the license in the row.
+- Each row has the source `cited`, a link to the board, the revision that was read, and the machine and the day of the board.
+- A row holds the values that the board measured together. A cited value is never compared with one of ours.
+- One product has the same `id` in every suite.
+
 `vok bench publish` then makes [VokBench](https://bench.vok.sh) show what `main` holds. It also withdraws a suite whose
 file is gone.
 
