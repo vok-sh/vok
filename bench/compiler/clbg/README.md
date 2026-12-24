@@ -75,8 +75,8 @@ bin/vok run bench/compiler/clbg/rivals.vok SITE RUN ivybridge      # SITE: the u
 bin/vok build --release bench/compiler/clbg/nbody.vok -o RUN/nbody-vok-1        # and so on, TASK-vok-NUMBER
 RUN/fasta-gcc-3 25000000 > RUN/fasta-25000000.txt
 RUN/fasta-gcc-3 5000000 > RUN/fasta-5000000.txt
-taskset -c 0-3 bin/vok run bench/compiler/clbg/rounds.vok 12 RUN > runs.txt
-bin/vok run bench/compiler/clbg/table.vok runs.txt
+VOK_BENCH_BUILD=COMMIT taskset -c 0-3 bin/vok run bench/compiler/clbg/rounds.vok 12 RUN > runs.txt
+VOK_BENCH_REPORTED=runs.txt bin/vok bench record compiler/clbg
 ```
 
 The C and C++ programs need GMP, APR, TBB, Boost, PCRE2 and klib's `khash.h`; `CC`, `CXX`, `CARGO` and `GO` name the
