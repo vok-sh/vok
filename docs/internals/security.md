@@ -47,6 +47,7 @@ The checker performs control-flow-sensitive disposal analysis (`W_UNDISPOSED`) s
 - `Crypto.Secret<T>` rejects secret-dependent branches (`if`/`while`/`switch`), memory indexing (`table[secret]`), and direct `._value` reads at compile time.
 - Constant-time primitives emit an inline optimization barrier (`Crypto.ctBarrier`) so LLVM cannot fold secret arithmetic into conditional branches.
 - `Crypto.secretBytes` copies input into a uniquely owned allocation so copy-on-write sharing cannot leave key material in unzeroized buffers, and `Secret<bytes>` automatically runs a volatile `memset` (`i1 true`) on `dispose()` and on drop.
+- The TLS engine (`sdk/core/tlsengine.vok`) holds the secret of its key share, its handshake and master secrets and both traffic secrets as `Secret<bytes>`, so an engine that is dropped in the middle of a handshake leaves none of them in memory.
 - The TLS stream layer (`runtime/tls.vok`, `runtime/tlstrust.c`) volatile-zeroizes server private key PEM buffers, decrypted plaintext buffers (on release, error, and buffer growth), and handshake entropy buffers before freeing.
 
 ### Execution budgets and independent IR verification

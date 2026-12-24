@@ -1171,6 +1171,11 @@ SHA-256 uses the CPU's SHA instructions when it has them, chosen at run time.
 - Keys and seeds are 32 bytes. ChaCha nonces are 12 bytes and must be unique for each key.
   Signatures are 64 bytes.
 - Get secure key bytes from `System.randomBytes(n)`.
+- Hold a key that lives longer than one call in a `Secret<bytes>`: `const key = Crypto.secretBytes(data);`. The compiler refuses a
+  branch on it, an index by it and its text in a string. Its buffer is overwritten with zeros when nothing holds it any
+  more, on every way out, or at once by `key.dispose()`. Give it to a function of this module with `key.declassify()`:
+  `Crypto.hmacSha256(key.declassify(), message)`. `secretU64`, `add`, `xor`, `equalU64` and `secretSelect` compute on
+  secret words with no branch. `data` itself stays as it was: overwrite it with `Crypto.zeroize(data)`.
 
 Named algorithms go through the system's libcrypto (OpenSSL 3), which their first call loads (R015 when the system
 has none). The Node `crypto` binding is a thin adapter of these. `randomBytes(n)` reads the OS, as `System.randomBytes`
