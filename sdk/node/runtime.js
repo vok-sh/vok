@@ -384,7 +384,13 @@ export function wrappingSub(a, b) { return wide(BigInt(a) - BigInt(b)); }
 export function wrappingSubU(a, b) { return unsigned(BigInt.asUintN(64, BigInt(a) - BigInt(b))); }
 export function wrappingMul(a, b) { return wide(BigInt(a) * BigInt(b)); }
 export function wrappingMulU(a, b) { return unsigned(BigInt.asUintN(64, BigInt(a) * BigInt(b))); }
-export function mulHigh(a, b) { return wide((BigInt(a) * BigInt(b)) >> 64n); }
+/** The high half of the product, or of each lane of BITS bits; a lane below 64 bits is a number. */
+export function mulHigh(a, b, bits = 64, signed = true) {
+    return lanes2(a, b, (x, y) => {
+        const high = (BigInt(x) * BigInt(y)) >> BigInt(bits);
+        return bits < 64 ? Number(high) : signed ? wide(high) : unsigned(high);
+    });
+}
 export function mulHighU(a, b) { return unsigned((BigInt(a) * BigInt(b)) >> 64n); }
 export function vec(...items) { return items; }
 export function emptyVec() { return []; }
@@ -503,6 +509,26 @@ export function simdBits(lanes, width, kind, fromWidth, fromKind, v) {
     }
     return out;
 }
+/** The lanes of V as lanes of WIDTH bytes and KIND (1 signed, 2 unsigned, 3 float): an integer wraps, a float saturates
+ * and NaN is 0. A comparison's lane is a bool, all ones as an integer. */
+export function simdCast(v, width, kind, fromWidth, fromKind) {
+    const bits = width * 8;
+    return v.map((lane) => {
+        const x = lane === true ? (fromKind === 1 ? -1 : unsigned(BigInt.asUintN(fromWidth * 8, -1n))) : lane === false ? 0 : lane;
+        if (kind === 3) { return width === 4 ? Math.fround(Number(x)) : Number(x); }
+        if (fromKind === 3) {
+            const least = kind === 1 ? -(2 ** (bits - 1)) : 0; const most = kind === 1 ? 2 ** (bits - 1) : 2 ** bits;
+            const whole = Number.isNaN(x) ? 0 : Math.trunc(x);
+            if (bits === 64) {
+                if (whole >= most) { return kind === 1 ? wide((1n << 63n) - 1n) : unsigned((1n << 64n) - 1n); }
+                return kind === 1 ? wide(BigInt(Math.max(least, whole))) : unsigned(BigInt(Math.max(0, whole)));
+            }
+            return whole <= least ? least : whole >= most ? most - 1 : whole;
+        }
+        const wrapped = kind === 1 ? BigInt.asIntN(bits, BigInt(x)) : BigInt.asUintN(bits, BigInt(x));
+        return bits < 64 ? Number(wrapped) : kind === 1 ? wide(wrapped) : unsigned(wrapped);
+    });
+}
 export function simd(lanes, ...values) {
     // One Array is the lanes themselves (`u8x16([1u, 2u, ...])`); one scalar fills every lane.
     if (values.length === 1) { return Array.isArray(values[0]) ? values[0].slice() : filled(lanes, values[0]); }
@@ -573,6 +599,15 @@ export function lookup(table, index) {
 /** The lanes at INDEX of A, then of B: `shuffle(a, [k...])` or `shuffle(a, b, [k...])` (language.md). */
 export function shuffle(a, b, index = undefined) {
     const lanes = index === undefined ? a : [...a, ...b]; return (index ?? b).map((i) => lanes[Number(i)]);
+}
+/** The products of each two lanes side by side, added: BITS 8 to saturating i16 lanes, 16 to i32 lanes that wrap. */
+export function dotPairs(a, b, bits) {
+    const out = [];
+    for (let i = 0; i < a.length; i += 2) {
+        const sum = Number(a[i]) * Number(b[i]) + Number(a[i + 1]) * Number(b[i + 1]);
+        out.push(bits === 8 ? saturate(sum, 16, true) : sum | 0);
+    }
+    return out;
 }
 export function reduceAdd(v) { return v.reduce((x, y) => x + y); }
 export function reduceMin(v) { return v.reduce((x, y) => (y < x ? y : x)); }
@@ -761,7 +796,7 @@ export async function _channel_close(id) {
     c.closed = true; changed(c, true); return true;
 }
 export async function _channel_exchange(to, back, value) { await _channel_send(to, value); await _channel_wait(back); return _channel_take(back); }
-export { _channel_send as _channel_respond, _channel_take as _channel_take_local };
+export { _channel_send as _channel_respond, _channel_take as _channel_take_local, string as _ascii };
 /** Runs FN once, later, at the next send to channel ID or its close, or at once (later) when a value waits or it is
  * closed (runtime/task.c vok_channel_watch). False when there is no channel ID. */
 export function onSend(id, fn) {

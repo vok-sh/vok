@@ -953,6 +953,7 @@ copies. On ARM64, the baseline (ARMv8-A) has NEON.
 | `shuffle(a, [k, ...])`, `shuffle(a, b, [k, ...])` | The lanes at constant indexes of `a`, then of `b`. The result has as many lanes as indexes. |
 | `lookup(table, i)` | For a table of any lanes of any type, its lane at each lane of `i` modulo its lane count, with as many lanes as `i`. One instruction: a `u8x16` table with any index `pshufb` or NEON `tbl`; a table that fills one register and is as wide as the index `vpermb` (`u8x64`, AVX-512 VBMI, else lane by lane, so prefer 32 lanes there), `vpermw` (`u16x32`), `vpermps` (`f32x16`, a 4-bit codebook) or `vpermd`. Tables wider than 512 bits split into smaller lookups selected by index bits; a `u16x64` table holds a 64-entry codebook without a dynamic stack table. |
 | `reduceAdd`, `reduceMin`, `reduceMax` | One lane value. A float sum can add in any order. |
+| `dotPairs(a, b)` | The sum of the products of two neighbours: `u8xN` with `i8xN` gives `i16x(N/2)`, which saturates; `i16xN` with `i16xN` gives `i32x(N/2)`, which wraps. One instruction on x86-64: `pmaddubsw`, `pmaddwd`. It joins bit fields (base64, hexadecimal, decimal digits) and adds up quantized products. |
 | `aesRound(state, key)`, `aesRoundLast(state, key)`, `clmul(a, b)` | One AES encryption round of a `u8x16` (SubBytes, ShiftRows, MixColumns except in the last round, then the key), and the 128-bit carry-less product of lane 0 of two `u64x2`. One instruction each: AES-NI and PCLMULQDQ, or ARMv8 AES and PMULL. Call them only where `cryptoInstructions()` of `vok/machine` is true. |
 | `min`, `max`, `abs`, `fma`, `saturatingAdd`, `saturatingSub`, `floor`, `ceil`, `round` | Lane by lane. `round` rounds to even. Float `min` and `max` ignore a NaN. `fma`, `floor`, `ceil` and `round` also take an `f64`. |
 | `len`, `sqrt`, `wrappingAdd/sub/mul`, `mulHigh`, `trailingZeros`, `leadingZeros`, `countOnes` | The scalar built-ins, lane by lane. `len` is the lane count. |
@@ -1061,7 +1062,7 @@ Functions:
 | `writeF64(out, x)` | Appends the shortest digits of `string(x)` without a temporary string (Schubfach). |
 | `fixed(x, digits)` | The `%.*f` of printf: exact, with ties to even. |
 | `radix(n, base)` | `n` in base `base`. |
-| `base64Encode`, `base64Decode` | Base64, 48 bytes a SIMD step. |
+| `base64Encode`, `base64Decode` | Base64, 48 bytes or more a SIMD step. |
 | `base64UrlEncode`, `base64UrlDecode` | Unpadded URL-safe Base64. Decoding refuses noncanonical text. |
 | `hexEncode(bytes)` | Lowercase hexadecimal. |
 | `hexDecode(text)` | `Option<bytes>`. It accepts upper and lower case and whole bytes, also empty input. It rejects odd widths, white space, prefixes and non-hex characters before it allocates. |
