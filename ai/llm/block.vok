@@ -698,7 +698,7 @@ export function fuseNeuralAndRecall(
 /** Emits thread-0 sampled or greedy selection + writeback for one step of `selectorWalkKernel`. */
 function emitSelectorPick(
     k: mut Kernel, sampled: bool, seq: i64, row: i64, bestS: i64, bestId: i64,
-    sScore: i64, sTopId: i64, sBefore: i64, out: i64, invTemps: i64, uDraws: i64
+    sScore: i64, sTopId: i64, tops: i64, sBefore: i64, out: i64, invTemps: i64, uDraws: i64
 ): void {
     if (sampled) {
         const invT = k.load(invTemps, seq);
@@ -709,7 +709,7 @@ function emitSelectorPick(
         const scaleT = k.select(isSamp, invT, k.float(1.0));
         for (const c of range(0, 16)) {
             const sc = k.sload(sScore, k.long(c));
-            const cid = k.sload(sTopId, k.long(c));
+            const cid = k.sload(sTopId, k.add(tops, k.long(c)));
             const okC = k.both(k.gt(sc, k.float(-1.0e29)), k.lt(cid, k.int(0x7fffffff)));
             const wv = k.select(okC, k.exp(k.mul(k.sub(sc, bestS), scaleT)), k.float(0.0));
             ws.push(wv); sumW = k.add(sumW, wv);
@@ -721,7 +721,7 @@ function emitSelectorPick(
         let sConf = k.select(k.gt(sumW, k.float(0.0)), k.div(k.float(1.0), sumW), k.float(1.0));
         let picked = k.truth(false);
         for (const c of range(0, 16)) {
-            const cid = k.sload(sTopId, k.long(c));
+            const cid = k.sload(sTopId, k.add(tops, k.long(c)));
             const nextCum = k.add(cum, ws[c]);
             const hit = k.both(k.not(picked), k.both(k.lt(cid, k.int(0x7fffffff)), k.gt(nextCum, target)));
             sPick = k.select(hit, cid, sPick);
@@ -750,6 +750,51 @@ function emitSelectorPick(
     k.sstore(sBefore, k.long(0), pickTok);
 }
 export const SELECTOR_SAMPLED_ROW: i64 = 34;
+/** Extracts top-16 candidates per draft step `0..width-1` from the rows of `cand` from `first` on into shared memory
+ * (`sCandVal`/`sCandId`).
+ * Assigns 1 warp per step (8 steps in parallel, pure warp-shuffle reductions, 1 CTA barrier total vs 480). */
+function emitExtractTopK(
+    k: mut Kernel, cand: i64, sCandVal: i64, sCandId: i64, first: i64, width: i64,
+    warp: i64, lane: i64, negInf: i64
+): void {
+    const perLane = RowOps.CANDIDATE_ROW / 64;
+    const step = k.repeat(warp, width, k.long(8));
+    const cBase = k.mul(k.add(first, step), k.long(RowOps.CANDIDATE_ROW));
+    let lv: Vec<i64> = []; let li: Vec<i64> = [];
+    for (const p of range(0, perLane)) {
+        const idx = k.add(k.mul(lane, k.long(perLane)), k.long(p));
+        const rawV = k.load(cand, k.add(cBase, k.mul(idx, k.long(2))));
+        const rawId = k.to(K.I32, k.load(cand, k.add(cBase, k.add(k.mul(idx, k.long(2)), k.long(1)))));
+        const valid = k.gt(rawV, k.float(-1.0e29));
+        lv.push(k.variable(k.select(valid, rawV, negInf)));
+        li.push(k.variable(k.select(valid, rawId, k.int(0x7fffffff))));
+    }
+    const dstBase = k.mul(step, k.long(16));
+    for (const slot of range(0, 16)) {
+        let bv = k.get(lv[0]); let bi = k.get(li[0]);
+        for (const p of range(1, perLane)) {
+            const vp = k.get(lv[p]); const ip = k.get(li[p]);
+            const take = k.or(k.gt(vp, bv), k.both(k.eq(vp, bv), k.lt(ip, bi)));
+            bv = k.select(take, vp, bv); bi = k.select(take, ip, bi);
+        }
+        for (const m of [16, 8, 4, 2, 1]) {
+            const ov = k.shuffleXor(bv, m); const oi = k.shuffleXor(bi, m);
+            const take = k.or(k.gt(ov, bv), k.both(k.eq(ov, bv), k.lt(oi, bi)));
+            bv = k.select(take, ov, bv); bi = k.select(take, oi, bi);
+        }
+        k.when(k.eq(lane, k.long(0)));
+        k.sstore(sCandVal, k.add(dstBase, k.long(slot)), bv);
+        k.sstore(sCandId, k.add(dstBase, k.long(slot)), bi);
+        k.end();
+        for (const p of range(0, perLane)) {
+            const hit = k.eq(k.get(li[p]), bi);
+            k.set(lv[p], k.select(hit, negInf, k.get(lv[p])));
+            k.set(li[p], k.select(hit, k.int(0x7fffffff), k.get(li[p])));
+        }
+    }
+    k.next();
+    k.barrier();
+}
 /** GPU-resident DFlash 2 selector kernel (1 CTA / sequence, 256 threads = 8 warps): extracts exact top-`top`
  * candidates from `W_CAND` (1024 pairs/row), evaluates BF16 bilinear `dot(cb0[before] * hp, cb1[cand])` across 8 warps,
  * and emits `[token, conf]` (greedy) or `[token, conf, id0, w0, ..., id15, w15]` (`sampled`, 34 floats/row) into `out`. */
@@ -757,8 +802,6 @@ function selectorWalkKernel(
     rank: i64, top: i64, logitScale: f64, logitCap: f64, capAfter: bool, block: i64, sampled: bool = false
 ): Kernel {
     assert(rank % 32 === 0 && top === 16);
-    const pairs = RowOps.CANDIDATE_ROW / 2;
-    const perT = pairs / 256;
     const halfRank = rank / 2;
     const pairsPerLane = halfRank / 32;
     let k = K.kernel(sampled ? "block_select_samp" : "block_select_walk", 256);
@@ -771,65 +814,20 @@ function selectorWalkKernel(
     const invTemps = sampled ? k.buffer("invTemps", K.E_F32) : -1;
     const uDraws = sampled ? k.buffer("uDraws", K.E_F32) : -1;
     const width = k.scalar("width");
-    const sTopVal = k.workgroup(K.E_F32, 16);
-    const sTopId = k.workgroup(K.E_I32, 16);
+    const sTopVal = k.workgroup(K.E_F32, 16 * (block - 1));
+    const sTopId = k.workgroup(K.E_I32, 16 * (block - 1));
     const sScore = k.workgroup(K.E_F32, 16);
-    const sWVal = k.workgroup(K.E_F32, 8);
-    const sWId = k.workgroup(K.E_I32, 8);
     const sBefore = k.workgroup(K.E_I32, 1);
     const seq = k.gid(); const t = k.tid();
     const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
     k.when(k.eq(t, k.long(0)));
     k.sstore(sBefore, k.long(0), k.to(K.I32, k.load(meta, k.mul(seq, k.long(block)))));
     k.end();
-    k.barrier();
     const negInf = k.float(-1.0e30);
+    emitExtractTopK(k, cand, sTopVal, sTopId, k.mul(seq, width), width, warp, lane, negInf);
     const step = k.repeat(k.long(0), width, k.long(1));
     const row = k.add(k.mul(seq, width), step);
-        const cBase = k.mul(row, k.long(RowOps.CANDIDATE_ROW));
-        let lv: Vec<i64> = []; let li: Vec<i64> = [];
-        for (const p of range(0, perT)) {
-            const idx = k.add(k.mul(t, k.long(perT)), k.long(p));
-            const rawV = k.load(cand, k.add(cBase, k.mul(idx, k.long(2))));
-            const rawId = k.to(K.I32, k.load(cand, k.add(cBase, k.add(k.mul(idx, k.long(2)), k.long(1)))));
-            // Filter -inf / NaN entries cleanly.
-            const valid = k.gt(rawV, k.float(-1.0e29));
-            lv.push(k.variable(k.select(valid, rawV, negInf)));
-            li.push(k.variable(k.select(valid, rawId, k.int(0x7fffffff))));
-        }
-        for (const slot of range(0, 16)) {
-            let bv = k.get(lv[0]); let bi = k.get(li[0]);
-            for (const p of range(1, perT)) {
-                const vp = k.get(lv[p]); const ip = k.get(li[p]);
-                const take = k.or(k.gt(vp, bv), k.both(k.eq(vp, bv), k.lt(ip, bi)));
-                bv = k.select(take, vp, bv); bi = k.select(take, ip, bi);
-            }
-            for (const m of [16, 8, 4, 2, 1]) {
-                const ov = k.shuffleXor(bv, m); const oi = k.shuffleXor(bi, m);
-                const take = k.or(k.gt(ov, bv), k.both(k.eq(ov, bv), k.lt(oi, bi)));
-                bv = k.select(take, ov, bv); bi = k.select(take, oi, bi);
-            }
-            k.when(k.eq(lane, k.long(0)));
-            k.sstore(sWVal, warp, bv); k.sstore(sWId, warp, bi);
-            k.end();
-            k.barrier();
-            k.when(k.eq(t, k.long(0)));
-            let mv = k.sload(sWVal, k.long(0)); let mi = k.sload(sWId, k.long(0));
-            for (const w of range(1, 8)) {
-                const ov = k.sload(sWVal, k.long(w)); const oi = k.sload(sWId, k.long(w));
-                const take = k.or(k.gt(ov, mv), k.both(k.eq(ov, mv), k.lt(oi, mi)));
-                mv = k.select(take, ov, mv); mi = k.select(take, oi, mi);
-            }
-            k.sstore(sTopVal, k.long(slot), mv); k.sstore(sTopId, k.long(slot), mi);
-            k.end();
-            k.barrier();
-            const winId = k.sload(sTopId, k.long(slot));
-            for (const p of range(0, perT)) {
-                const hit = k.eq(k.get(li[p]), winId);
-                k.set(lv[p], k.select(hit, negInf, k.get(lv[p])));
-                k.set(li[p], k.select(hit, k.int(0x7fffffff), k.get(li[p])));
-            }
-        }
+        const tops = k.mul(step, k.long(16));
         const before = k.to(K.I64, k.sload(sBefore, k.long(0)));
         const bBase = k.mul(before, k.long(halfRank));
         const hBase = k.mul(row, k.long(rank));
@@ -845,7 +843,7 @@ function selectorWalkKernel(
         }
         for (const cSub of range(0, 2)) {
             const c = k.add(k.mul(warp, k.long(2)), k.long(cSub));
-            const cid = k.to(K.I64, k.sload(sTopId, c));
+            const cid = k.to(K.I64, k.sload(sTopId, k.add(tops, c)));
             const validC = k.lt(cid, k.long(0x7fffffff));
             const safeCid = k.select(validC, cid, k.long(0));
             const c1Base = k.mul(safeCid, k.long(halfRank));
@@ -859,7 +857,7 @@ function selectorWalkKernel(
             }
             const corr = k.warpSum(acc);
             k.when(k.eq(lane, k.long(0)));
-            let val = k.mul(k.sload(sTopVal, c), k.float(logitScale));
+            let val = k.mul(k.sload(sTopVal, k.add(tops, c)), k.float(logitScale));
             if (capAfter) { val = k.add(val, corr); }
             if (logitCap > 0.0) { val = k.mul(k.float(logitCap), k.tanh(k.div(val, k.float(logitCap)))); }
             const finalScore = capAfter ? val : k.add(val, corr);
@@ -868,13 +866,13 @@ function selectorWalkKernel(
         }
         k.barrier();
         k.when(k.eq(t, k.long(0)));
-        let bestS = k.sload(sScore, k.long(0)); let bestId = k.sload(sTopId, k.long(0));
+        let bestS = k.sload(sScore, k.long(0)); let bestId = k.sload(sTopId, tops);
         for (const c of range(1, 16)) {
-            const sc = k.sload(sScore, k.long(c)); const id = k.sload(sTopId, k.long(c));
+            const sc = k.sload(sScore, k.long(c)); const id = k.sload(sTopId, k.add(tops, k.long(c)));
             const take = k.gt(sc, bestS);
             bestS = k.select(take, sc, bestS); bestId = k.select(take, id, bestId);
         }
-        emitSelectorPick(k, sampled, seq, row, bestS, bestId, sScore, sTopId, sBefore, out, invTemps, uDraws);
+        emitSelectorPick(k, sampled, seq, row, bestS, bestId, sScore, sTopId, tops, sBefore, out, invTemps, uDraws);
         k.end();
         k.barrier();
     k.next();
@@ -942,50 +940,6 @@ export function launchSelectorWalkSampled(
         out, e.device.work[W_CAND].address(), e.device.work[W_P].address(),
         cbs[0].address(), cbs[1].address(), e.block!.meta.address(), invTemps, uDraws, u64(width)
     ])!;
-}
-/** Extracts top-16 candidates per draft step `0..width-1` from `cand` into shared memory (`sCandVal`/`sCandId`).
- * Assigns 1 warp per step (8 steps in parallel, pure warp-shuffle reductions, 1 CTA barrier total vs 480). */
-function emitTreeExtractTopK(
-    k: mut Kernel, cand: i64, sCandVal: i64, sCandId: i64, _sWVal: i64, _sWId: i64,
-    width: i64, perT: i64, _t: i64, warp: i64, lane: i64, negInf: i64
-): void {
-    const perLane = 8 * perT;
-    const step = k.repeat(warp, k.long(width), k.long(8));
-    const cBase = k.mul(step, k.long(RowOps.CANDIDATE_ROW));
-    let lv: Vec<i64> = []; let li: Vec<i64> = [];
-    for (const p of range(0, perLane)) {
-        const idx = k.add(k.mul(lane, k.long(perLane)), k.long(p));
-        const rawV = k.load(cand, k.add(cBase, k.mul(idx, k.long(2))));
-        const rawId = k.to(K.I32, k.load(cand, k.add(cBase, k.add(k.mul(idx, k.long(2)), k.long(1)))));
-        const valid = k.gt(rawV, k.float(-1.0e29));
-        lv.push(k.variable(k.select(valid, rawV, negInf)));
-        li.push(k.variable(k.select(valid, rawId, k.int(0x7fffffff))));
-    }
-    const dstBase = k.mul(step, k.long(16));
-    for (const slot of range(0, 16)) {
-        let bv = k.get(lv[0]); let bi = k.get(li[0]);
-        for (const p of range(1, perLane)) {
-            const vp = k.get(lv[p]); const ip = k.get(li[p]);
-            const take = k.or(k.gt(vp, bv), k.both(k.eq(vp, bv), k.lt(ip, bi)));
-            bv = k.select(take, vp, bv); bi = k.select(take, ip, bi);
-        }
-        for (const m of [16, 8, 4, 2, 1]) {
-            const ov = k.shuffleXor(bv, m); const oi = k.shuffleXor(bi, m);
-            const take = k.or(k.gt(ov, bv), k.both(k.eq(ov, bv), k.lt(oi, bi)));
-            bv = k.select(take, ov, bv); bi = k.select(take, oi, bi);
-        }
-        k.when(k.eq(lane, k.long(0)));
-        k.sstore(sCandVal, k.add(dstBase, k.long(slot)), bv);
-        k.sstore(sCandId, k.add(dstBase, k.long(slot)), bi);
-        k.end();
-        for (const p of range(0, perLane)) {
-            const hit = k.eq(k.get(li[p]), bi);
-            k.set(lv[p], k.select(hit, negInf, k.get(lv[p])));
-            k.set(li[p], k.select(hit, k.int(0x7fffffff), k.get(li[p])));
-        }
-    }
-    k.next();
-    k.barrier();
 }
 /** Expands tree `node` into the candidate pool via bilinear log-prob scoring over `sCandVal`/`sCandId`. */
 function emitTreeExpandNode(
@@ -1067,8 +1021,6 @@ function selectorTreeKernel(
     rank: i64, top: i64, logitScale: f64, logitCap: f64, capAfter: bool, width: i64, block: i64, nNodes: i64 = 16
 ): Kernel {
     assert(rank % 32 === 0 && top === 16 && width >= 1 && width <= 15 && nNodes >= 2 && nNodes <= 24);
-    const pairs = RowOps.CANDIDATE_ROW / 2;
-    const perT = pairs / 256;
     const halfRank = rank / 2;
     const pairsPerLane = halfRank / 32;
     let k = K.kernel("block_select_tree", 256);
@@ -1093,7 +1045,7 @@ function selectorTreeKernel(
     const t = k.tid();
     const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
     const negInf = k.float(-1.0e30);
-    emitTreeExtractTopK(k, cand, sCandVal, sCandId, sWVal, sWId, width, perT, t, warp, lane, negInf);
+    emitExtractTopK(k, cand, sCandVal, sCandId, k.long(0), k.long(width), warp, lane, negInf);
     for (const off of [0, 256]) {
         if (off < nNodes * 16) {
             const pIdx = k.add(t, k.long(off));
