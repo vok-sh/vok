@@ -22,8 +22,8 @@ cc (system C99 compiler)
   -> bootstrap/stage0/stage0.c      (human-auditable C99, zero external deps)
   -> stage0 compiler/package.json   -> stage1.c
   -> cc stage1.c host.c -lm         -> stage1
-  -> stage1 --emit-llvm-package     -> stage1.ll   (matches vok.ll byte-for-byte)
-  -> stage1 --emit-runtime-package  -> runtime1.ll (matches runtime.ll byte-for-byte)
+  -> stage1 --emit-llvm-package     -> stage1.ll   (matches stage2.ll byte-for-byte)
+  -> stage1 --emit-runtime-package  -> runtime1.ll (matches the runtime IR of stage2 byte-for-byte)
   -> clang link                     -> stage2
   -> stage2                         -> stage2.ll, runtime.ll (fixed point check)
 ```

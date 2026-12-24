@@ -30,16 +30,18 @@ bin/vok bootstrap --from-stage0
 
 This builds the zero-dependency C99 Stage-0 transpiler in [bootstrap/stage0/](stage0/README.md),
 transpiles `compiler/package.json` to `stage1.c`, compiles `stage1` with a system C99 compiler,
-emits both `vok.ll` and `runtime.ll` directly from source, links `stage2`, and requires `stage1`
+emits the IR of the compiler and of its runtime directly from source, links `stage2`, and requires `stage1`
 and `stage2` to produce byte-for-byte identical IR for both files.
+
+A bootstrap leaves `vok.ir` in its build folder. Its last line is the SHA-256 of the compiler's IR followed by the
+runtime's IR, and its other lines are the digests that name the compiler for what it builds.
 
 To confirm that the source-only bootstrap and the fast `.ll.xz` bootstrap agree byte-for-byte:
 
 ```sh
 VOK_BUILD="$PWD/build/verify-seed" bin/vok bootstrap
 VOK_BUILD="$PWD/build/verify-stage0" bin/vok bootstrap --from-stage0
-cmp build/verify-seed/vok.ll build/verify-stage0/vok.ll
-cmp build/verify-seed/runtime.ll build/verify-stage0/runtime.ll
+cmp build/verify-seed/vok.ir build/verify-stage0/vok.ir
 ```
 
 ## Check with another compiler
@@ -58,8 +60,7 @@ For a second build on the same host, use the same checkout, LLVM tools and SDK m
 ```sh
 VOK_BUILD="$PWD/build/verify-a" bin/vok bootstrap
 VOK_BUILD="$PWD/build/verify-b" bin/vok bootstrap
-cmp build/verify-a/vok.ll build/verify-b/vok.ll
-cmp build/verify-a/runtime.ll build/verify-b/runtime.ll
+cmp build/verify-a/vok.ir build/verify-b/vok.ir
 ```
 
 Full clones use Git objects named by `compiler/sdk.pin`. Shallow clones and source archives
