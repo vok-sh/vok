@@ -1812,7 +1812,7 @@ one typed handler, not a configuration file.
 | `compressed(request, response)` | Compresses a response with gzip, as the nginx `gzip on` does. |
 | `setCookie(name, value, maxAge, secure): string throws string` | Makes a cookie with `Path=/`, `HttpOnly` and `SameSite=Lax`. `maxAge` is `Option<i64>` in seconds. `none` makes a session cookie. Zero clears the value and adds `Max-Age=0`. `secure` adds `Secure`. Rejects negative ages, invalid RFC 6265 token names and values outside unquoted cookie-octets. |
 | `setCookieAt(path, name, value, maxAge, secure): string throws string` | The same cookie for the pages under `path` (an absolute path without `;`); `setCookie` is it at `/`. |
-| `decodeForm`, `query` | Decode forms and query parameters. See [Form decoding](#form-decoding). |
+| `decodeForm`, `query`, `queryValue`, `queryInteger` | Decode forms and query parameters. See [Form decoding](#form-decoding). |
 | `text(status, body)`, `json(status, body)`, `html(status, body)` | A plain text, JSON or HTML answer that no cache keeps (`no-store`). |
 | `bearer(request)` | The token of `Authorization: Bearer`, or `""`. |
 | `mediaType(request)` | The content's `type/subtype` in lower case, without parameters. |
@@ -1835,6 +1835,10 @@ percent-encoded, joined by `&`. `withQuery(path, params)` adds them to the query
 
 The decoder returns `HttpError` with status 400 and code 0 for a malformed percent escape,
 invalid decoded UTF-8 in a name or value, or input above a limit. It returns no partial result.
+
+`queryValue(request, name): Option<string>` and `queryInteger(request, name): Option<i64>` read the first value of one
+name, as `query(request).get(name)` gives it, without a list of all of them; none when the query does not have it (or it
+is not a decimal integer). A malformed query throws the same 400.
 
 `query(request): Params throws HttpError` uses `decodeForm` on the text after `?`. A request
 without `?` gives empty `Params`. Decode the query one time for each request.
