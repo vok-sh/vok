@@ -12,7 +12,13 @@ const db = open(process.env.DATABASE_URL ?? "data/visits.db");
 db.exec("CREATE TABLE IF NOT EXISTS visits (path TEXT)");
 // Port 8080 on this machine, or PORT on LISTEN where a host sets them (VokCloud, a container).
 serve(bind(8080)!, (request: Request) => {
-  db.query("INSERT INTO visits VALUES ($1)", [request.path]);
-  const count = db.query("SELECT count(*) FROM visits", []).rows[0][0];
-  return text(200, `Hello! You are visitor ${count}.\n`);
+  try {
+    db.query("INSERT INTO visits VALUES ($1)", [request.path]);
+    const count = db.query("SELECT count(*) FROM visits", []).rows[0][0];
+    return text(200, `Hello! You are visitor ${count}.\n`);
+  } catch (why) {
+    // The visitor gets an answer, and the server goes on. The log says why.
+    console.error(`visits: ${why.message}`);
+    return text(503, "The visits cannot be counted now.\n");
+  }
 });
