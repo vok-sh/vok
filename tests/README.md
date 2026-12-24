@@ -57,7 +57,13 @@ all of them. When no one build host serves every set of needs well, the run is o
 first host in the slots file that has it, one where no person works when one has it, and the parts run at once
 (`test_split`). A run already placed on a host (a CI execution) sends each set that its host lacks to a host that
 has it the same way. A set that no build host has but the `local` line has (a device of this machine, such as `npu`) runs here; the
-health run gives this machine one slot for those capabilities only. When no host has them, it fails at once and names them. On a host that
+health run gives this machine one slot for those capabilities only. When no host has them, it fails at once and names them.
+`bin/vok test AREA` (and `--cases AREA`, several areas, or no word) shares the tests of the area among the build slots
+(`test_share`): each slot that comes free takes some of the tests that are left, the longest first by `tests/seconds`, until
+none is left. One worker waits in the line of the slots at a time, so other commands keep their turn. The tests run on a copy
+of the tree as it was at the start, the output of each slot comes when it ends, and the counts are one sum. A test that no slot
+ran makes the run fail. A suite that takes minutes ends the run late whatever else is free: split it, as `tests/tools/bare`.
+On a host that
 `bin/vok` placed for a test's needs and that lacks one, the runner fails it with `needs CAP: not on this host`. A run
 kept on this machine (`VOK_LOCAL=1`, or a machine with no fleet) does not run the tests whose needs it lacks: the
 run names each (`not run: tests/fs/mounted: needs linux`), counts it as not run, and exits 75 (not run) unless a test
