@@ -110,7 +110,7 @@ as a geometric mean over the queries that take DuckDB 1 ms or more, hot:
 | SSB SF10, 13 queries | {{bench.db-ssb.sf10-geomean.vokdb}} |
 | TPC-H SF10, 22 queries | {{bench.db-tpch.sf10-geomean.vokdb}} |
 
-Each value is the best of 3 rounds. A second set of 3 rounds on the same machine is in each row's note, and the
+Each value of 2026-12-23 is the best of 3 rounds. A second set of 3 rounds on the same machine is in each row's note, and the
 difference between the two sets is the spread. The TPC-H SF1 table also includes PostgreSQL 16.
 
 The full ClickBench driver (`bench/db/clickbench/official.vok`) records no result unless every query has three finite

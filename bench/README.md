@@ -20,6 +20,16 @@ See [Benchmarks](../docs/operations/benchmarks.md) for results and reproduction 
   of different days, and never publish a value that is scaled, projected or estimated. The site refuses a new comparison
   that `record` did not write.
 
+## What a complete record has
+
+`vok bench check` says what each published file lacks. A row of our own needs two or more products, a version for each, the machine, the
+day, a clean commit, the exact command, and three or more runs of each value. A cited row needs its link, day, machine and license.
+`vok bench record` writes the command itself; a program that is no suite takes it from `VOK_BENCH_COMMAND`.
+
+[`comparisons/`](comparisons) explains four comparisons to a reader who does not know them: each product's version, newest release and
+settings, how it ran, a plain name for each row, what must be measured again, and what the numbers do not tell. A value that was not
+kept is `null`.
+
 ## Citing a public board
 
 A board that publishes the results of many products on one machine can be a suite too: `bench/AREA/NAME/board/suite.vok` calls
