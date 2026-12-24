@@ -396,13 +396,19 @@ export function vec(...items) { return items; }
 export function emptyVec() { return []; }
 /** A value stored in a new place (compiler projection storedValue): a Vok Vec, bytes, record or union is a value and
  * a JavaScript Array or object is shared, so it is copied to its depth. Other objects (a host's handle) stay shared. What
- * a copy may keep, the program that writes it decides (projection keptField): a class compiled in another unit cannot. */
+ * a copy may keep, the program that writes it decides (projection keptField): a class compiled in another unit cannot. An object that a
+ * Ref holds, as each instance of a class is, is no value: a place that holds it names that one object, so a copy names it too. */
 export function copy(v) {
     if (v === null || typeof v !== "object") { return v; }
     if (v instanceof Uint8Array) { return v.slice(); }
     if (Array.isArray(v)) { return v.map(copy); }
     if (v instanceof Some) { return new Some(copy(v.some)); }
-    if (v.constructor === undefined || v.constructor.$record !== true) { return v; }
+    if (v.constructor === undefined || v.constructor.$record !== true || v.constructor.$class === true || referred.has(v)) { return v; }
+    return copyRecord(v);
+}
+/** A copy of the record or union V itself, also of the one a Ref holds: what `_ref_load` and `_ref_take` give is a value. */
+export function copyRecord(v) {
+    if (v === null || typeof v !== "object" || v.constructor === undefined || v.constructor.$record !== true) { return copy(v); }
     // A generated class copies itself (projection scriptFields `$copy`): its constructor, a copy only where one is needed.
     if (v.constructor.$copy !== undefined) { return v.constructor.$copy(v, copy); }
     const out = Object.create(Object.getPrototypeOf(v));
@@ -701,7 +707,9 @@ export function round(a) {
 // Memory: a Ref of an object is the object, and of another value a box; the collector is JavaScript's.
 class Box { constructor(v) { this.v = v; } }
 function boxed(x) { return x === null || typeof x !== "object" || Array.isArray(x) || x instanceof Uint8Array; }
-export function _ref_create(x) { return boxed(x) ? new Box(x) : x; }
+/** The records that a Ref holds and that are no instances of a class (`$class`): copy names them. */
+const referred = new WeakSet();
+export function _ref_create(x) { if (boxed(x)) { return new Box(x); } if (x.constructor?.$class !== true) { referred.add(x); } return x; }
 export function _ref_load(r) { return r instanceof Box ? r.v : r; }
 // A taken object is the object itself (_ref_take), so storing it back changes nothing: only another value is copied in.
 export function _ref_store(r, x) { if (r instanceof Box) { r.v = x; } else if (r !== x) { Object.assign(r, x); } return true; }
