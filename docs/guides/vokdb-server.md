@@ -407,7 +407,9 @@ After stopping the service, run:
 "$VOKDB_HOME/bin/vok" db verify --dir "$VOKDB_HOME/data"
 ```
 
-`verify` checks log replay, stray files and constraints without changing the stopped data.
+`verify` checks log replay, stray files, every column block and the constraints without changing the stopped data. It exits with 0 when
+all is sound, with 1 and a `PROBLEM:` line for each damage, and with 3 when it found no damage but had too little memory for a check
+(`NOT CHECKED:`).
 `vok db salvage --dir DIR --keep COPY` copies the damaged database and truncates the log at
 the first bad frame. **Salvage can discard transactions.** Preserve the original, backups
 and archived WAL before starting; compare the recovered state.
