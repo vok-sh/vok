@@ -58,14 +58,12 @@ Use the recorded results for tables in the documentation.
 
 ## The VokDB of the ClickBench, TPC-H and SSB rows
 
-The server is built from the source of the release with the release's own `vok`, no compiled query loop comes with it, and every start has a
-new, empty function cache:
+The server is the `vok db` of the release, as everyone installs it, and each round starts it with a new, empty function cache:
 
 ```sh
-git clone --depth 1 -b v0.6.0 https://github.com/vok-sh/vok && cd vok
-vok build --release db/pg/main.vok -o ../vokdb
-VOK_STORE=off VOK_CACHE=$(mktemp -d) VOK_CLI=$(command -v vok) ../vokdb --dir ../data --port 5433
+VOK_STORE=off VOK_CACHE=$(mktemp -d) vok db --dir data --port 5433
 ```
 
-`SELECT kernel_units_linked FROM pg_stat_vokdb` gives 0 there. `db/engine/hot.vok` asks for it in each round
-and stops when it is not 0. The first run of a query and its hot runs are separate rows, for both products.
+`SELECT kernel_units_linked FROM pg_stat_vokdb` gives 0 there: no compiled query loop comes with it.
+`db/engine/hot.vok` asks for it in each round and stops when it is not 0. The server compiles the loops of a query in the background when it
+first meets it, and its interpreter runs the query until they are ready, so the first run of a query includes the interpreter. The first run of a query and its hot runs are separate rows, for both products.
