@@ -244,6 +244,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_SOURCE` | Source file that vok run or vok test built the program from, so a fault names its lines; the program removes it at start. | run, test |
 | `VOK_TESTDATA_RESTORED` | Set to the tree's path once its test data is restored, so that nested test runs do not restore it again. | test |
 | `VOK_TEST_JOBS` | The job tokens of a test run, as FOLDER:N: a test of a test file and an item of a suite each hold one while it runs; the test runner sets it. | test |
+| `VOK_TEST_SLOWER` | How many times slower this machine is than the ones that the time limits of tests are set for (1 to 20): each limit is that many times longer. The hosted CI sets 4. | test |
 | `VOK_TEST_ALONE` | 1 runs each test of a file in a process of its own, so one test's GPU context does not stay for the next; the test runner sets it for a GPU test file. | test |
 | `VOK_UPDATE_NOTICED` | Set to 1 by the launcher after checking for updates so child invocations do not repeat the check. | upgrade |
 | `VOK_WORKER` | Set to 1 by the runtime in each worker process, so a worker starts no workers and shares the listening port. | program |

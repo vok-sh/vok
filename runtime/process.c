@@ -1102,6 +1102,12 @@ static char over_line[512];static int over_length,over_out=-1;
 /* The start of the running test and the compile time before it (ns): the limit leaves out the time the test waited on
  * kernel compiles (vok_function_compile_ns), so it measures the test, not the compiler. */
 static int64_t test_began_ns,test_compiled_ns,test_began_cpu_ns;
+/* VOK_TEST_SLOWER=N (1 to 20): this machine is N times slower than the ones that the limits are set for, so each limit is N
+ * times longer. Read with getenv, not as an input: it changes no outcome of a test that ends. */
+static int64_t test_slower=1;
+static void read_test_slower(void) {
+    const char *text=getenv("VOK_TEST_SLOWER");long n=text?strtol(text,NULL,10):1;test_slower=n>=1&&n<=20?n:1;
+}
 /* Pointer to the main test thread's TLS vok_test_limit_ms so SIGALRM delivered to any worker thread still sees it. */
 static _Atomic(int64_t *) test_limit_slot;
 /* Each second: a test's own limit is set as it runs, and may be shorter than the default. A test is over when both its
@@ -1115,7 +1121,7 @@ static void over(int signal_number) {
     const int64_t worked=process_cpu_ns()-test_began_cpu_ns-compiled;
     int64_t *slot=atomic_load_explicit(&test_limit_slot,memory_order_acquire);
     const int64_t ms=slot?__atomic_load_n(slot,__ATOMIC_RELAXED):vok_test_limit_ms;
-    const int64_t limit=ms>0?ms*1000000:(int64_t)TEST_MOST_SECONDS*1000000000;
+    const int64_t limit=test_slower*(ms>0?ms*1000000:(int64_t)TEST_MOST_SECONDS*1000000000);
     if((spent<limit||worked<limit)&&spent<6*limit){alarm(1);return;}
     if(over_out>=0&&over_length>0){ssize_t wrote=write(over_out,over_line,(size_t)over_length);(void)wrote;}
     _exit(1);
@@ -1150,6 +1156,9 @@ static void note_test(char kind,const Vok_Test *test) {
 static int run_test(FILE *out,int caught,const Vok_Test *test) {
     static int watched=0;
     if(!watched){watched=1;atexit(ended_in_test);}
+#ifndef _WIN32
+    read_test_slower();
+#endif
     fflush(stdout);fflush(stderr);
     /* A program that a test starts must not inherit these copies: a browser that outlived its test held the runner's pipe
      * open, and the runner waited for its end for hours. */

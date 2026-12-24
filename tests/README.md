@@ -80,6 +80,7 @@ A suite folder whose `budget` file holds a positive number of seconds gets that 
   tests beside it do not make it fail; one that waits (a hang) has six times that. A slower one fails as `over` and
   stops its worker, on every host and in a live run. Split a slow test; a scenario suite (`run.vok`) is for
   a tool or system end to end, not for many checks in one program.
+  A machine slower than our hosts says so with `VOK_TEST_SLOWER=N`: each limit is N times longer (the hosted CI: 4).
 - The limit leaves out the time a test waits on a kernel compile (`vok/functions`, `runtime/functions.c`). A new
   kernel source compiles once per host, which is the compiler's time and not the test's. In a test runner these compiles
   run at normal priority. `vok test` prints the time it left out for each test (`kernel compiles, outside the limit`).
