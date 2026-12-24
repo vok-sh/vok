@@ -6,8 +6,9 @@ projects it onto the board. This README owns the results.
 | File | Owns |
 | --- | --- |
 | `server.vok` | The entry: every H/1.1 route on 8080 and over TLS on 8081, cleartext HTTP/2 and gRPC on 8082, and HTTP/2, HTTP/3 and gRPC over TLS on 8443. |
-| `arena.vok` | Runs the scored profiles with the load generators and arguments of the board, scaled to this machine: half of its CPUs serve and half load, and the fixed rates and the connections shrink by 64 / server CPUs (the board has 64 and 64). `SECONDS` shortens a quick comparison. It runs in a private network namespace, so that every framework keeps ports 8080 and 8081. The best of `RUNS` runs goes to `results/FRAMEWORK.json`. |
-| `score.vok` | Projects the results of Vok onto the board, through the references measured at the same time (actix, bun, dusty), and calculates the default composite of the board again. |
+| `arena.vok` | Runs the scored profiles with the load generators and arguments of the board, scaled to this machine: half of its CPUs serve and half load, and the fixed rates and the connections shrink by 64 / server CPUs (the board has 64 and 64). `SECONDS` shortens a quick comparison. It runs in a private network namespace, so that every framework keeps ports 8080 and 8081. The frameworks take turns in each of `RUNS` rounds. The load generators' own output stays in `results/raw/`, and the best run of each goes to `results/FRAMEWORK.json`. |
+| `suite.vok` | The rows of the record, and the run of `vok bench`. |
+| `score.vok` | Estimates for our own planning (no record has it): projects the results of Vok onto the board, through the references measured at the same time (actix, bun, dusty), and calculates the default composite of the board again. |
 | `data.vok` | What both read and write: JSON as the board has it, durations, bandwidths. |
 
 ## Work directory
@@ -17,20 +18,29 @@ projects it onto the board. This README owns the results.
 - `arena/`: an HttpArena checkout;
 - `tools/`: gcannon, wrk, zrk and liburing;
 - `hrun/`: `data/` and `certs/`;
-- `happ/vok-arena` and `ref/`: the built reference servers.
+- `happ/vok-arena`, and `ref/`: the built reference servers. velvet, viltrum and zix are each the root folder of the
+  image that its own Dockerfile builds, in `ref/NAME/`.
 
 It receives `results/`.
 
 ## Run
 
 ```sh
-bin/vok build bench/app/httparena/server.vok -o "$HTTPARENA_WORK/happ/vok-arena"
-for fw in vok actix bun dusty; do
-  unshare -rn bin/vok bench/app/httparena/arena.vok $fw baseline limited-conn async json-tls \
-    json-comp-4096 json-comp-16384 latency-10k latency-1m 8gbit
-done
-bin/vok bench/app/httparena/score.vok
+bin/vok build --release bench/app/httparena/server.vok -o "$HTTPARENA_WORK/happ/vok-arena"
+bin/vok bench run app/httparena            # vok, viltrum, velvet and zix in turn; HTTPARENA_FRAMEWORKS names others
 ```
+
+On a benchmark host, keep the output of the runner and record it in a checkout. VOK_BENCH_BUILD is the commit of the
+server:
+
+```sh
+VOK_BENCH_BUILD=COMMIT unshare -rn vok bench/app/httparena/arena.vok vok,viltrum,velvet,zix \
+  baseline limited-conn async json json-tls json-comp-4096 json-comp-16384 latency-10k latency-1m 8gbit connections > runs.txt
+VOK_BENCH_REPORTED=runs.txt bin/vok bench record app/httparena
+```
+
+A server that fails one run of a profile has no value there, and the note of the row names it as not measured on this
+machine: the fault can be the machine's.
 
 The comparison sources are in the external HttpArena checkout and `ref/`.
 `arena.vok` uses `bench/app/lib/serve.vok` for CPU selection, server startup, and server shutdown.
