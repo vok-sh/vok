@@ -156,6 +156,7 @@ struct Ready {
     Stream *listener; Vok_IOOp *accepting; Vok_TCP *incoming;
     uint32_t members, paused;  /* connections held; accepting waits while out of descriptors */
     int64_t idle, failed;  /* idle limit in ms (0: none); why accepting stopped */
+    int asked;  /* a request for more workers waits for its answer (vok_system_ready_short) */
     Vok_IOOp *timer;
     Vok_Task *closer;
 };
@@ -2112,6 +2113,16 @@ int64_t vok_system_ready_answer(int32_t *status, Vok_Context *context, int64_t h
 int64_t vok_system_ready_idle(int32_t *status, Vok_Context *context, int64_t handle) {
     (void)context; Stream *self = find(status, handle, 1u << READY);
     return self ? (int64_t)self->group->waiter_count : 0;
+}
+/* How many tasks more should wait in wait(): 0 while one waits or a request for more is not answered yet, else 4 when a
+ * connection is ready now and 1 when none is, and that is the request. ANSWERED ends the request. */
+int64_t vok_system_ready_short(int32_t *status, Vok_Context *context, int64_t handle, int64_t answered) {
+    (void)context; Stream *self = find(status, handle, 1u << READY);
+    if (!self) return 0;
+    Ready *ready = self->group;
+    if (answered) { ready->asked = 0; return 0; }
+    if (ready->waiter_count || ready->asked) return 0;
+    ready->asked = 1; return ready->head ? 4 : 1;
 }
 /* 1 when a connection is reported next at once (wait() returns it without parking), else 0. */
 int64_t vok_system_ready_queued(int32_t *status, Vok_Context *context, int64_t handle) {

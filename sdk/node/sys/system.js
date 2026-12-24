@@ -814,6 +814,14 @@ export function vok_system_ready_wait(ready) {
 export function vok_system_ready_idle(ready) {
     return handleOf(ready, READY).waiters.length;
 }
+// How many tasks more should wait: 0 while one does or a request is not answered, else 4 with a ready connection and 1 without.
+export function vok_system_ready_short(ready, answered) {
+    const set = handleOf(ready, READY);
+    if (answered) { set.asked = false; return 0; }
+    if (set.waiters.length > 0 || set.asked) { return 0; }
+    set.asked = true;
+    return set.queue.length > 0 ? 4 : 1;
+}
 // 1 when wait() would return a connection at once, else 0.
 export function vok_system_ready_queued(ready) {
     return handleOf(ready, READY).queue.length > 0 ? 1 : 0;
