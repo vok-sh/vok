@@ -176,6 +176,7 @@ faults. `Number(x)` of a number is that number.
 - An integer literal beside an `f64` is an `f64`: `x / 2`, `n === 0`.
 - A string beside a number or bool in `+` joins its text: `"n=" + 5`. An Option, a string or a number is a test as in
   TypeScript (`if (user)`, `!name`, `n ? a : b`): it holds when the value is present, not `""` and not 0, and it narrows.
+  An `i64` is not a test: write `xs.length > 0`.
   `a - b || c` of numbers gives a when it is not 0, else c.
 
 **Errors** work as in TypeScript, with the type in the signature: `function f(x: T): R throws E`. The rules are in [LANGUAGE: Errors](language.md#errors). In a `.ts` file every failure is also an `Error`, as JavaScript sees each rejection: a function that throws `Error` may call one that fails with another type, whose `toError()` gives the Error (vok/core `Failure`; `SqlError` is one, named "SqlError"). One difference: a function says in its signature that it fails. A call that can fail in a function without `throws`, with no `try` block around it, is an error (`E_UNHANDLED_THROW`): declare `throws E`, handle it, or write `f()!` where a failure is a defect. In a `.ts` file it is a warning (`W_UNHANDLED_THROW`), as `tsc` accepts the code, and the failure is a fault (R004) here.
@@ -210,7 +211,7 @@ or `undefined`.
 
 **Destructuring**: `const { a, b: c } = e;` and `const [a, , c] = e;` (also with `let`) and a parameter `{ x, y }: Point`
 bind fields or items; `e` runs once. A last parameter `...xs: T[]` takes the rest of the arguments as one array, and
-`f(...v)` passes an array whole. `let a = 0, b = 1;` declares both. Numbers take `_` between digits: `1_000_000`.
+`f(...v)` passes an array whole. `let a = 0, b = 1;` in a function declares both. Numbers take `_` between digits: `1_000_000`.
 
 **Interfaces** of fields (`interface User { id: i64; email?: string; }`) are record types, as `type User = { ... }`.
 Interfaces of methods are the interfaces of TypeScript, with `self: Self` written first. As a type,
@@ -233,8 +234,8 @@ A module constant that is an arrow function (`const inc = (x: i64) => x + 1;`) i
 - `process.argv` (the arguments from index 2), `process.env.NAME` (`undefined` when it is not set), `process.cwd()`,
   `process.platform` and `process.exit(code)`.
 - The Web platform's `URL`, `URLSearchParams`, `Request`, `Response`, `Headers`, `TextEncoder`, `TextDecoder`,
-  `Uint8Array`, `performance` and `Date` (`Date.now()`), as values with `new` and as types (`new Uint8Array(n)` is n
-  zero bytes); `Response.json(data, init)` (a JSON answer); `decodeURIComponent` (a URIError for a malformed escape).
+  `Uint8Array` and `performance`, as values with `new` and as types (`new Uint8Array(n)` is n zero bytes); `Date.now()`,
+  without `new Date()`; `Response.json(data, init)` (a JSON answer); `decodeURIComponent` (a URIError for a malformed escape).
 - `import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs"` (also `"fs"`), and `readFile` and
   `writeFile` from `"node:fs/promises"`, read and write text files; `statSync` (`isDirectory()`, `isFile()`, `size`,
   `mtimeMs`), `readdirSync` (names), `mkdirSync` (`recursive`), `renameSync` and `rmSync` (`recursive`, `force`) handle
@@ -369,8 +370,14 @@ unit reads can differ from Node and Bun when their boundary splits a surrogate p
 
 `i64`, `u64`, `i32`, `u32`, `i16`, `u16`, `i8`, `u8`, `f64`, `f32`, `f16`, `bool`, `bytes`, `Vec<T>`, `Throws<T, E>` and
 `Mut<T>` need no import: `sdk/core/globals.d.ts` declares them for Node, Bun and editors, which read an `i64` as a
-`number`. A program that runs here without a fault prints the same on Node and Bun; a program that faults here (an
-overflow, a bad index) is wrong, and Node may give another value there.
+`number`. Most programs print the same here and on Node and Bun. A program that faults here (an overflow, a bad index) is
+wrong, and Node may give another value there. These differ without an error:
+
+- A list, a map or a record is a value: `let items = this.items; items.push(x)` changes the copy. Change `this.items`.
+- `JSON.stringify` leaves out a field that is `null`, writes a tuple as `{"first":...,"second":...}`, and writes the fields
+  in the order of the type.
+- `split` with a pattern drops the groups, and `replace` takes `$$` and `$&` as they are written.
+- `Number("0x1f")` and `Number("Infinity")` are `NaN`, and `trim()` keeps U+FEFF and U+00A0.
 
 A type-only import is `import type {T} from "..."` or `import {type T, f} from "..."`: Node fails at load on a type
 name that a module does not export as a value. Imports name a package as Node resolves it: `vok/json`, `@vok/app`,

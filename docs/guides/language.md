@@ -71,8 +71,7 @@ pen: 6
 
 - `type Item = { ... }` declares an object type with fixed fields.
 - Each parameter and each result has a type. `number` is a number, as in TypeScript.
-- A template literal (`${x}`) converts a value to text. Vok does not convert types in other places:
-  `"a" + 1` is a compile error.
+- A template literal (`${x}`) converts a value to text. `"a" + 1` also makes text, `"a1"`.
 
 ## Step 3: A list of items
 
@@ -311,7 +310,7 @@ Vok has 3 characters
 
 - `string` stores valid UTF-8 bytes in memory: `.length` and character methods count **UTF-16 code units** for TypeScript compatibility (`"한글".length === 2`, `"😀".length === 2`), while `.byteLength` and `byte*` methods (`byteSlice`, `byteIndexOf`, `byteAt`) operate in O(1) on **UTF-8 bytes** (`"한글".byteLength === 6`, `"😀".byteLength === 4`).
 - Integer `/` truncates.
-- There are no implicit conversions. Use `i64(x)`, `u64(x)`, `f64(x)` and `string(x)`.
+- An integer beside an `f64` becomes an `f64`. For other conversions, use `i64(x)`, `u64(x)`, `f64(x)` and `string(x)`.
 - Integer overflow, division by zero and a bad index are faults. A fault stops the program. It is not a value.
 
 ```typescript vok

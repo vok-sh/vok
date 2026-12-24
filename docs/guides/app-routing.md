@@ -73,7 +73,7 @@ import * as Http from "vok/http";
 import * as Pages from "@vok/app/pages";
 
 export function handle(props: Pages.Props): Http.Response {
-    return Http.json(200, JSON.stringify({ method: props.request.method, id: props.params.get("id") }));
+    return Http.json(200, utf8(JSON.stringify({ method: props.request.method, id: props.params.get("id") })));
 }
 ```
 
