@@ -3,7 +3,7 @@ description: "Threat model, language and compiler security guarantees, runtime T
 ---
 # Security architecture
 
-This document is the canonical description of Vok's security model, compiler and runtime defenses, Trusted Computing Base (TCB), and supply-chain verification. For vulnerability reporting, disclosure timelines, and release signing keys, see [`SECURITY.md`](../../SECURITY.md).
+This document is the canonical description of Vok's security model, compiler and runtime defenses, Trusted Computing Base (TCB), and supply-chain verification. For vulnerability reporting, disclosure timelines, and release signing keys, see [`SECURITY.md`](https://github.com/vok-sh/vok/blob/main/SECURITY.md).
 
 ## Contents
 
@@ -80,8 +80,8 @@ Vok minimizes raw memory and C code by keeping low-level operations in a narrow 
   ```sh
   bin/vok bootstrap --from-stage0
   ```
-  This compiles the zero-dependency C99 transpiler in [`bootstrap/stage0/`](../../bootstrap/stage0/README.md) (`rt.h`, `stage0.c`, `host.c`), emits `stage1.ll` and `runtime1.ll` directly from source, links `stage2`, and requires byte-for-byte identical IR between `stage1` and `stage2`. See [`bootstrap/README.md`](../../bootstrap/README.md) for side-by-side comparison against the seed build and `--verify-with`. Remaining trusted inputs on `--from-stage0` are the system C99 compiler, `clang`/LLVM, the host C library, and the OS kernel.
-- **Packages and releases:** `vok get --frozen` checks downloaded packages against the transparency log (`sum.log`). Official release catalogs are signed with Ed25519 (with an offline recovery key) and reject version downgrades ([`SECURITY.md`](../../SECURITY.md#release-signing-keys)).
+  This compiles the zero-dependency C99 transpiler in [`bootstrap/stage0/`](https://github.com/vok-sh/vok/blob/main/bootstrap/stage0/README.md) (`rt.h`, `stage0.c`, `host.c`), emits `stage1.ll` and `runtime1.ll` directly from source, links `stage2`, and requires byte-for-byte identical IR between `stage1` and `stage2`. See [`bootstrap/README.md`](https://github.com/vok-sh/vok/blob/main/bootstrap/README.md) for side-by-side comparison against the seed build and `--verify-with`. Remaining trusted inputs on `--from-stage0` are the system C99 compiler, `clang`/LLVM, the host C library, and the OS kernel.
+- **Packages and releases:** `vok get --frozen` checks downloaded packages against the transparency log (`sum.log`). Official release catalogs are signed with Ed25519 (with an offline recovery key) and reject version downgrades ([`SECURITY.md`](https://github.com/vok-sh/vok/blob/main/SECURITY.md#release-signing-keys)).
 - **CI gates:** GitHub Actions pin every action by commit SHA, run `--from-stage0` fixed-point verification against the seed build, compile runtime C under ASan/UBSan, run independent IR verification (`vok check --owners`) on security-critical crypto, TLS, HTTP, and security test modules, and run TLS, crypto, HTTP, libc, security, and deterministic fuzz suites (`tests/sdk/fuzz/`) under `VOK_RUNTIME_CHECKS=1`.
 
 ## OS isolation, confinement, and limits
