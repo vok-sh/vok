@@ -14,6 +14,8 @@ See [Benchmarks](../docs/operations/benchmarks.md) for results and reproduction 
   the build `COMMIT+changed-HASH`. Only the commit is public; commit and record again for a row anyone can repeat.
 - A run on another machine (a benchmark host) writes the file there. The checkout then records it:
   `VOK_BENCH_REPORTED=FILE bin/vok bench record SUITE`.
+- A suite that measures by itself writes that file with `run --size full --lines FILE`. Build the suite with `vok build --release` to run it
+  on a machine without a toolchain; VOK_BENCH_BUILD names the commit of the measured programs.
 - Every value of a row comes from the same run, in which the programs took turns on one machine. Never put together values
   of different days, and never publish a value that is scaled, projected or estimated. The site refuses a new comparison
   that `record` did not write.
