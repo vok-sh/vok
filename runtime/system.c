@@ -2265,6 +2265,11 @@ void vok_stream_give(int32_t *status, Vok_Context *context, uint64_t into, int64
 void vok_stream_adopt(int32_t *status, Vok_Context *context, int64_t address, int64_t length, Vok_OwnedSlice *out) {
     (void)status; (void)context; out->address = (uint64_t)address; out->length = length;
 }
+/* The program's bytes of LENGTH at ADDRESS that a write was given, for a layer in Vok: with one more reference, which the layer
+ * ends as it ends any value. */
+void vok_stream_borrow(int32_t *status, Vok_Context *context, int64_t address, int64_t length, Vok_OwnedSlice *out) {
+    vok_stream_give(status, context, (uint64_t)(uintptr_t)out, address, length, 0);
+}
 void vok_stream_drop(int64_t address) { bytes_drop((uint64_t)address); }
 void vok_stream_until(int32_t *status, int64_t handle, int64_t until) {
     Stream *stream = find(status, handle, 1u << TCP_STREAM);
