@@ -12,6 +12,24 @@ catalog response. It does not use the external HttpArena dataset.
 | `escaped` | Write quotes, a backslash, a newline and UTF-8 text. |
 | `small`, `gzip`, `large` | Gzip responses with 20, 50 and 80 items. |
 | `deflate` | Write the raw DEFLATE stream for 50 items. |
+| `gunzip` | Unpack the gzip of 50 items. |
+| `parse` | Parse the document of 50 items. |
+| `sha256`, `crc32` | Hash the document of 50 items. |
+
+## Beside Go and Rust
+
+`suite.vok` runs the same operations in `run.vok`, `go/main.go` (the standard library) and `rust/` (the crates that Rust programs use
+for them). `vok bench run sdk/hot` builds the three with the tools on this machine. On a machine without Go or Rust, give it the
+programs, and take the lines file home:
+
+```sh
+vok build --release bench/sdk/hot/suite.vok -o suite
+vok build --release bench/sdk/hot/run.vok -o hot-vok
+CGO_ENABLED=0 go build -C bench/sdk/hot/go -o "$PWD/hot-go" .
+cargo build --release --locked --manifest-path bench/sdk/hot/rust/Cargo.toml --target-dir rust    # rust/release/hot
+SDK_HOT="vok=$PWD/hot-vok go=$PWD/hot-go rust=$PWD/hot-rust" VOK_BENCH_BUILD=COMMIT ./suite run --size full --lines hot.lines
+VOK_BENCH_REPORTED=hot.lines vok bench record sdk/hot    # in the checkout
+```
 
 ## Run
 
