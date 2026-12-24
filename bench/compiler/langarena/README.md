@@ -37,5 +37,5 @@ VOK_BENCH_REPORTED=runs.txt bin/vok bench record compiler/langarena
 
 ## Results
 
-The suite has no published record now. The one of 2026-10-09 was a projection onto the board, and the programs have changed
-since. The next record is one run of all 50 programs in Vok, Rust, C and Goose in turn, on one machine.
+[`bench/results/compiler/langarena.json`](../../results/compiler/langarena.json) holds the last measurement with every round,
+and [VokBench](https://bench.vok.sh/suites/compiler/langarena) shows it. It is our own measurement, not a result of the board.

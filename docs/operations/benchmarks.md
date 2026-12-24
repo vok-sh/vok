@@ -16,6 +16,8 @@ View the rendered [live tables on vok.sh](https://vok.sh/docs/operations/benchma
 | --- | --- | --- | --- |
 | Toolchain (`tools/firstrun`) | Cold check, run, and release build latencies | [`tools/firstrun.json`](https://github.com/vok-sh/vok/blob/main/bench/results/tools/firstrun.json) | [`bench/tools/firstrun/`](https://github.com/vok-sh/vok/tree/main/bench/tools/firstrun/) |
 | Live native reload (`compiler/live`) | 37 ms (800 lines), 154 ms (12.5K lines), 680 ms (100K lines) | [`compiler/live.json`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/live.json) | [`bench/compiler/live/`](https://github.com/vok-sh/vok/tree/main/bench/compiler/live/) |
+| Native compute (`compiler/langarena`) | The 50 programs of LangArena beside Goose, C and Rust, our own measurement | [`compiler/langarena.json`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/langarena.json) | [`bench/compiler/langarena/`](https://github.com/vok-sh/vok/tree/main/bench/compiler/langarena/) |
+| LLM on one RTX 5090 (`ai/serving/questions`) | Qwen4-35B-A3B on Vok and Basalt, 1 to 32 chats | [`ai/serving/questions.json`](https://github.com/vok-sh/vok/blob/main/bench/results/ai/serving/questions.json) | [`bench/ai/serving/questions/`](https://github.com/vok-sh/vok/tree/main/bench/ai/serving/questions/) |
 | JS/TS VM (`compiler/js`) | Vok JS/TS compatibility VM vs Node.js and Bun | [`compiler/js.json`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/js.json) | [`bench/compiler/js/`](https://github.com/vok-sh/vok/tree/main/bench/compiler/js/) |
 | Task scheduling (`runtime/tasks`) | 1M switches in 29 ms vs Go 85 ms; 4.6 KB vs Go 2.6 KB/task | [`runtime/tasks.json`](https://github.com/vok-sh/vok/blob/main/bench/results/runtime/tasks.json) | [`bench/runtime/tasks/`](https://github.com/vok-sh/vok/tree/main/bench/runtime/tasks/) |
 | Whole web app (`app/todos`) | VokApp vs Next.js and Rust + React on identical todo app | [`app/todos.json`](https://github.com/vok-sh/vok/blob/main/bench/results/app/todos.json) | [`bench/app/`](https://github.com/vok-sh/vok/tree/main/bench/app/) |
@@ -69,6 +71,9 @@ of the same tests ([README](https://github.com/vok-sh/vok/blob/main/bench/app/fr
 :::
 
 ### Language
+
+:::bench{suite="compiler/langarena"}
+:::
 
 :::bench{suite="runtime/tasks"}
 :::
