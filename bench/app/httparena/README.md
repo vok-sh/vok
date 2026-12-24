@@ -5,8 +5,8 @@ projects it onto the board. This README owns the results.
 
 | File | Owns |
 | --- | --- |
-| `server.vok` | The H/1.1 entry: every scored route on 8080, and over TLS on 8081. |
-| `arena.vok` | Runs the scored profiles with the load generators and arguments of the board, scaled to 8 server CPUs and 8 load CPUs. It runs in a private network namespace, so that every framework keeps ports 8080 and 8081. The best of `RUNS` runs goes to `results/FRAMEWORK.json`. |
+| `server.vok` | The entry: every H/1.1 route on 8080 and over TLS on 8081, cleartext HTTP/2 and gRPC on 8082, and HTTP/2, HTTP/3 and gRPC over TLS on 8443. |
+| `arena.vok` | Runs the scored profiles with the load generators and arguments of the board, scaled to this machine: half of its CPUs serve and half load, and the fixed rates and the connections shrink by 64 / server CPUs (the board has 64 and 64). `SECONDS` shortens a quick comparison. It runs in a private network namespace, so that every framework keeps ports 8080 and 8081. The best of `RUNS` runs goes to `results/FRAMEWORK.json`. |
 | `score.vok` | Projects the results of Vok onto the board, through the references measured at the same time (actix, bun, dusty), and calculates the default composite of the board again. |
 | `data.vok` | What both read and write: JSON as the board has it, durations, bandwidths. |
 
