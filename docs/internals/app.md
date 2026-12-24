@@ -120,7 +120,7 @@ These exports are protocol policy, not framework. They have no page, session or 
 | --- | --- | --- |
 | Routing | `Route`, `Route.href`, `Router`, `Routed`, `Params`, `router`, `mount`, `MAX_ROUTES`, `MAX_ROUTE_DEPTH`, `MAX_ROUTE_NODES`, `MAX_ROUTE_PATH`, `MAX_ROUTE_SEGMENTS` | `sdk/net/http.vok` |
 | URLs and forms | `pathOf`, `search`, `hostOf`, `mediaType`, `under`, `query`, `encode`, `decode`, `encodeForm`, `decodeForm`, `MAX_FORM_FIELDS`, `MAX_FORM_BYTES`, `multipart`, `Multipart`, `Part`, `PartEvent`, `PartLimits`, `partLimits`, `encodeMultipart`, `FormPart`, `Encoded`, `Exchange.multipart`, `Exchange.parts` | `sdk/net/http.vok` |
-| Replies and caching | `text`, `json`, `html`, `redirect`, `toHttps`, `withHeader`, `httpDate`, `parseHttpDate`, `mimeType`, `file`, `fileReply`, `Files`, `files`, `Kept`, `MOST_KEPT_FILE`, `MOST_KEPT_BYTES`, `KEPT_VALID_MS`, `Span`, `ByteRange`, `parseByteRange`, `notModified`, `entityTagMatches`, `precondition`, `rangeValidatorMatches`, `logLine` | `sdk/net/http.vok` |
+| Replies and caching | `text`, `json`, `html`, `redirect`, `toHttps`, `withHeader`, `httpDate`, `parseHttpDate`, `mimeType`, `file`, `fileReply`, `Files`, `files`, `Kept`, `MOST_KEPT_FILE`, `MOST_KEPT_BYTES`, `Span`, `ByteRange`, `parseByteRange`, `notModified`, `entityTagMatches`, `precondition`, `rangeValidatorMatches`, `logLine` | `sdk/net/http.vok` |
 | Compression | `compressed`, `acceptsEncoding`, `gzip`, `MIN_COMPRESS` | `sdk/net/http.vok` |
 | Proxy | `proxy`, `proxied`, `returned`, `balancer`, `Balancer.send` | `sdk/net/http.vok` |
 | Cookies and credentials | `cookie`, `setCookie`, `bearer` | `sdk/net/http.vok` |
