@@ -49,7 +49,7 @@ function buildExports(): void {
 
 | Module | Protocol / capability | Notes |
 | --- | --- | --- |
-| `vok/http` · `vok/http3` | HTTP/1.1, HTTP/2, HTTP/3 routing, pre-compressed assets, progressive streaming | Default web and RPC transport (`Http.compressed`, `Http.assetReply`) |
+| `vok/http` · `vok/http3` | HTTP/1.1, HTTP/2, HTTP/3 routing, pre-compressed assets, progressive streaming | Default web and RPC transport over HTTP/1.1 and HTTP/2 (`Http.compressed`, `Http.assetReply`); a program opens HTTP/3 itself (`Http3.open`) |
 | `vok/quic` | Pure-Vok QUIC framing, varints (`putVar`/`takeVar`), loss recovery (`vok/recovery`), TLS 1.3 (`vok/tls`) | Backing transport for `vok/http3` and low-latency streams |
 | `vok/webrtc` | ICE/SDP signaling, encrypted SRTP media & data channel peer (`Webrtc.answer`) | Real-time peer media and telemetry without native C++ libwebrtc |
 | `vok/webpush` | RFC 8291 / VAPID encrypted Web Push delivery (`Webpush.vapid`, `Webpush.push`) | Standards-compliant browser push notifications |
