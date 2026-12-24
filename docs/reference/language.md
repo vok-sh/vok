@@ -746,8 +746,23 @@ function describe(n: i64): string {
   TypeScript 5.2 runs it: `x` is disposed at every exit of the block, and two of them in reverse order. A class names
   the method `[Symbol.dispose]()`, which is its method `dispose`.
 - `return v;` in a function that throws returns `v`. `: void throws E` returns no value.
-- A call that throws is a fault (R004, as `x!`) when its caller does not throw and no `try` block catches it. The fault
-  report says what was thrown first: a string, or a record with a `message: string` field (an `Error`), by its text
+- A call that throws in a function that does not throw, with no `try` block around it, is an error
+  (`E_UNHANDLED_THROW`): its callers would not know that it can fail. Declare `throws E`, take the failure (`try`/`catch`,
+  `f().valueOr(x)`, `f().maybe()`), or write `f()!` where a failure is a defect of the program: it is then a fault (R004).
+  An arrow with no written result type throws what its body throws. In `main`, in a script's statements and in a test, a
+  failure that nothing takes is that fault without the `!`. In a `.ts` file it is a warning.
+  ```ts
+  function port(text: string): i64 throws string {
+      const n = parseInt(text); if (n === undefined) { throw `no port: ${text}`; }
+      return n;
+  }
+  function told(text: string): i64 throws string { return port(text); } // its caller decides
+  function kept(text: string): i64 { return port(text).valueOr(8080); } // answered here
+  function fixed(): i64 { return port("8080")!; }                       // a failure is a defect: R004
+  ```
+- When the value of the call is an Option, `f()!` is the value inside it. In a function that throws, a failure of f goes
+  on to the caller; in another function, a failure and an absent value are both a fault.
+- The report of a fault says what was thrown first: a string, or a record with a `message: string` field (an `Error`), by its text
   (`vok: R004 thrown odd 7`), or a record whose type has the method `message(): string` (an `IoError`), by what it
   says (`thrown cannot open x: no such file or directory`), or a record with a `code: i64` field and no such method,
   by its type and code, or another type by its name (`thrown a Refused`). `x!` of an absent Option says
@@ -2133,7 +2148,9 @@ enclosing declaration.
 
 - Types, constants, function bodies and effect rows are checked one declaration at a time.
   When many fail, `errors` lists each (a maximum of 20) after the first in `error`.
-- A function that names a failed declaration is not checked, because its errors follow from it.
+- A statement that names a failed declaration is not checked, because its errors follow from it. The other statements of
+  the function are. A function whose body failed keeps its written signature, so its callers are checked. An import of a
+  name that does not exist is one error, and the check goes on.
 - When the check passes, it runs the tests of the program and of the test files of its
   sources (`X.test.vok` beside `X.vok`), as for a live generation. It runs each test only
   when its meaning changed after its last pass. Thus an edit that breaks a fact that the tests
@@ -2178,6 +2195,7 @@ to this table.
 | `E_SYS_PRIVATE` | A program or library imports a sys module (`vok/sys/AREA`), which holds what differs by host. | Import the SDK module above it (`vok/system`, `vok/math`, ...). |
 | `E_EXPR` | A lambda passed as a `vok/expr` Expr holds a statement, a call that is not known, or another form that is no expression tree. | Write one expression of the row's fields, constants, operators, casts and the known calls; compute other values outside the lambda. |
 | `E_DEAD_CATCH` | A try block in which nothing can fail: its catch never runs, and a catch takes no fault. A generic function and its instances are not checked. | Remove the try and the catch. A call that should fail there needs `throws` on its function. |
+| `E_UNHANDLED_THROW` | A call that can fail in a function that does not declare `throws`, outside a try block: its callers would not know. The message names the type of the failure. | Declare `throws E` on the function, take the failure (`try`/`catch`, `f().valueOr(x)`, `f().maybe()`, `f().mapErr(g)`), or write `f()!` where a failure is a defect: it is then a fault (R004). The JSON `fix` writes that `!`. |
 | `E_PORTABLE` | A module that `javascript` writes holds a `declare function` outside a sys module, or a memory, code-call or layout builtin. | Move the native into the package's `sys/` module, whose Node leaf takes its place, or write the code without the builtin. |
 | `E_DOC` | A doc comment tag is unknown, repeated, or names no parameter. | Fix the tag, or the parameter name it gives. |
 | `E_INTERNAL` | A compiler fault with no code of its own. | Report it with the source that causes it. |
@@ -2185,7 +2203,7 @@ to this table.
 | `W_RESULT_VALUE`, `W_CLEANUP_SKIPPED`, `W_STOREBACK_SKIPPED`, `W_STALE_STORE` | Warnings. They never cause a failure. The first is a call that throws read as its `Result` (see Errors). The second and third are a cleanup, or a store back of a loaded or taken box, in a function that throws, after a statement whose call can throw: a throw skips it. | Use try/catch, try/finally or `using`, a thunk `() => f()`, or Task.Reply; write `using x = ...` or the cleanup in a `finally`. |
 | `W_EMPTY_CATCH` | A warning. It never causes a failure. A catch that reads nothing around a return or more than one statement, or with a name it does not read. | Give each fallback at its call (`f().valueOr(x)`, `f().maybe()`), handle the failure, or say why in a comment in the catch. `vok fmt` writes the fallback of one assignment. |
 | `W_DEADLINE_FAULT` | A warning. A `Task.within` whose deadline nothing catches: the function does not fail with `Fault` and the call is outside a try block, so a late task is a fault (R004) of the caller. | Put the call in a try block and handle the `Fault` in its catch. |
-| `W_UNHANDLED_THROW` | A warning. A call to a `throws` function inside a non-throwing function is left unhandled outside a `try` block, so a failure becomes a run-time fault (R004). | Handle the failure with `try`/`catch`, convert it at the call (`.valueOr(x)`, `.maybe()`, `.mapErr(...)`), or declare `throws` on the enclosing function. |
+| `W_UNHANDLED_THROW` | A warning. `E_UNHANDLED_THROW` in a `.ts` file, which `tsc` accepts: Node and Bun pass the failure on to the caller, and here it is a fault (R004). | As for `E_UNHANDLED_THROW`. The type of a function that throws is `Throws<T, E>`. |
 | `W_UNDISPOSED` | A warning. A value that a call made, whose type has `dispose`, is not disposed and not handed on (returned, passed, stored, captured), or a `return`, `break` or `continue` leaves it before its `dispose`, or no one takes it: what it holds stays open after its block. | Write `using x = ...`. Start the name with `_` where the process keeps the value until it ends. |
 
 

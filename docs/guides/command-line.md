@@ -221,8 +221,7 @@ For JSON diagnostics without tests, use `vok check --json FILE`
 ([agents](#source-diagnostics-as-json)). Use `vok check --fix FILE...` to apply verified compiler fixes
 (such as `const` to `let` in `.vok` files) and to auto-patch raw CSS values to theme tokens and missing WCAG attributes
 in `.vhtml` files. To check many files and run no tests, use
-`vok check --types FILE...`. To fail CI on any compiler warning in your project (including unhandled
-`throws` calls reported as `W_UNHANDLED_THROW`), pass `--deny-warnings` (combinable with `--types` or `--json`):
+`vok check --types FILE...`. To fail CI on any compiler warning in your project, pass `--deny-warnings` (combinable with `--types` or `--json`):
 
 ```sh
 vok check --deny-warnings main.vok
@@ -247,8 +246,8 @@ vok check --owners main.vok
 main.vok: 412 functions, 0 defects
 ```
 
-`vok check --faults FILE...` lists each call of FILE that throws where neither its function nor a `try` block takes
-the failure, and each `f()!`: a failure there is a fault (R004). Compare the list before and after an edit of error
+`vok check --faults FILE...` lists each `f()!` of FILE, and each call in `main` or in a `.ts` file whose failure
+nothing takes: a failure there is a fault (R004). Compare the list before and after an edit of error
 handling: a call that the edit moved out of a `try` block is a new line.
 
 ```sh
