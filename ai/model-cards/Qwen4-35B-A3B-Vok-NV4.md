@@ -78,6 +78,7 @@ Offline SHA-256-verified release archives are published at [vok.sh/packages](htt
 | --- | --- | --- |
 | **Default** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4` | Auto KV, 4 slots, port 8000 |
 | **32 GB NVIDIA (RTX 5090)** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 64 --kv 8` | High-concurrency VRAM-resident |
+| **32 GB NVIDIA shared with other programs (about 23 GB free)** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4` | No flags needed from Vok 0.5.3: the engine sizes itself to the free memory and moves some experts to RAM below about 23.4 GiB free |
 | **24 GB NVIDIA (RTX 4090)** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 4 --kv 8` | 100% VRAM-resident at 4 slots |
 | **16 GB NVIDIA (4070 TiS / 5080)** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 32 --kv 4` | Automatic VRAM/RAM tiering with 4-bit KV |
 | **8 GB Laptop (RTX 4060M)** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 2 --context 8192 --kv 4 --rows 512` | `19–23 tok/s` single chat (DFlash-2, 28 GB free RAM) |
