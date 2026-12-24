@@ -1833,7 +1833,7 @@ one typed handler, not a configuration file.
 | `file(dir, request, path)` | Serves static files, as the nginx `root` does: index, directory redirect, media types, ETag and Last-Modified revalidation, one byte range. |
 | `proxy(pool, upstream, request)` | Forwards, as `proxy_pass` with upstream `keepalive` does: on a kept connection of the `Pool` to the `Origin`. It drops hop-by-hop headers and sends the authority of the upstream as Host. A failure is 502. |
 | `under(path, prefix)` | Routes by whole path segments. |
-| `compressed(request, response)` | Compresses a response with gzip, as the nginx `gzip on` does. |
+| `compressed(request, response)` | Compresses a response with Brotli or gzip, as `Accept-Encoding` admits. |
 | `setCookie(name, value, maxAge, secure): string throws string` | Makes a cookie with `Path=/`, `HttpOnly` and `SameSite=Lax`. `maxAge` is `Option<i64>` in seconds. `none` makes a session cookie. Zero clears the value and adds `Max-Age=0`. `secure` adds `Secure`. Rejects negative ages, invalid RFC 6265 token names and values outside unquoted cookie-octets. |
 | `setCookieAt(path, name, value, maxAge, secure): string throws string` | The same cookie for the pages under `path` (an absolute path without `;`); `setCookie` is it at `/`. |
 | `decodeForm`, `query`, `queryValue`, `queryInteger` | Decode forms and query parameters. See [Form decoding](#form-decoding). |
