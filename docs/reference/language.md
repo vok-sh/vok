@@ -549,8 +549,9 @@ four-byte words. The caller establishes mapped addresses and instruction availab
 - An operand has the value that it had when it was evaluated, left to right. A later operand that changes the same local
   (`v[f(v)]`, where `f` takes `v` as `mut`) does not change it. In JavaScript a Vec is an object: when `f` writes an item in place,
   Node reads the new item and Vok reads the old one. There are two exceptions. The place that a statement writes is read last:
-  `v.push(f(v))` appends to the `v` that `f` left. A record of more than six words passes by its address: in
-  `g(r, f(r))`, `g` reads what `f` left in `r`.
+  `v.push(f(v))` appends to the `v` that `f` left. A `Map`, or a record of more than six words, passes by its address:
+  in `g(r, f(r))`, `g` reads what `f` left in `r`, as in Node. A variable that a closure captures is copied first, but not in a loop,
+  and JavaScript output may copy where a native program does not. To pass the value from before, name it: `const before = r; g(before, f(r));`.
 
 ### Control flow
 
