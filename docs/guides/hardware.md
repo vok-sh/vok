@@ -31,6 +31,36 @@ import * as K from "@vok/hw/kernel";
 const gpu = Gpu.open(0)!; // selects first available GPU backend
 ```
 
+### Record work and replay it
+
+`gpu.record(work)` runs `work` once and keeps the kernels that it launches as one `Recording`. `gpu.replay(rec)` starts them
+all with one driver call, on the values that the same buffers hold then. A host loop that launches the same kernels at
+each step spends less time in the driver this way. `gpu.release(rec)` frees the recording.
+
+A loop whose end depends on a value on the GPU (a solver that stops when it converges, a decoder that stops at an end
+token) must otherwise read that value back at each step. `gpu.recordWhile(work)` records the loop itself: `work` gets a
+handle, a kernel in it says with `setGraphConditional` whether to run again, and one replay runs all the steps with no
+read by the host:
+
+```typescript vok sketch
+// `state` holds the step count and the limit. The kernel adds 1 and asks for another step while it is below the limit.
+const step = gpu.compile("count up", (): K.Kernel => {
+    let k = K.kernel("count_up", 32);
+    const state = k.buffer("state", K.E_I32); const handle = k.scalar("handle");
+    k.when(k.eq(k.tid(), k.long(0)));
+    const next = k.add(k.load(state, k.long(0)), k.int(1));
+    k.store(state, k.long(0), next);
+    k.setGraphConditional(handle, k.select(k.lt(next, k.load(state, k.long(1))), k.int(1), k.int(0)));
+    k.end();
+    return k;
+});
+const loop = gpu.recordWhile((handle: u64): void => { gpu.launch(step, 1, 32, [state.address(), handle])!; });
+if (loop !== undefined) { gpu.replay(loop); gpu.sync(); }   // else: launch the steps from a host loop
+```
+
+`recordWhile` needs a CUDA driver of version 12.4 or later and gives `undefined` elsewhere; `gpu.supportsWhile()` says so
+before any work. Keep a host loop for the other GPUs. The loop has no step limit of its own: let the kernel count the steps and stop.
+
 ## Choose an API
 
 | Task | Owner | Next step |
