@@ -1026,6 +1026,25 @@ int64_t vok_task_phase(int64_t phase) {
     const char *prev = atomic_exchange_explicit(&scheduler->phase, (const char *)(uintptr_t)phase, memory_order_relaxed);
     return (int64_t)(uintptr_t)prev;
 }
+typedef void (*Vok_HeapHookFn)(int64_t, int64_t, int64_t);
+static _Atomic(Vok_HeapHookFn) heap_collect_hook;
+void vok_heap_register_collect(Vok_HeapHookFn fn) {
+    atomic_store_explicit(&heap_collect_hook, fn, memory_order_release);
+}
+int32_t vok_heap_collect_if_used(Vok_Heap *heap, Vok_Context *context, uint64_t *reclaimed) {
+    if (reclaimed) *reclaimed = 0;
+    if (!heap) return 0;
+    Vok_HeapHookFn fn = atomic_load_explicit(&heap_collect_hook, memory_order_acquire);
+    if (!fn) return 0;
+    struct { int32_t status; uint32_t pad; uint64_t reclaimed; } out = {0, 0, 0};
+    fn((int64_t)(intptr_t)heap, (int64_t)(intptr_t)context, (int64_t)(intptr_t)&out);
+    if (reclaimed) *reclaimed = out.reclaimed;
+    return out.status;
+}
+void vok_heap_call_visit_fields(Vok_HeapHookFn fn, int64_t heap, int64_t type, uint64_t each, int64_t user) {
+    uint64_t pair[2] = {each, (uint64_t)user};
+    fn(heap, type, (int64_t)(intptr_t)pair);
+}
 void vok_task_running(char *text, size_t size) {
     Vok_Scheduler *scheduler = here;
     if (size) text[0] = 0;
@@ -1353,7 +1372,7 @@ int32_t vok_task_join(Vok_Context *context, int64_t id, int64_t *fault) {
      * so the budget is given back here: a join is a safepoint, every frame
      * is rooted. A refused collection (an open borrow) changes nothing. */
     if (*fault == VOK_FAULT_MEMORY && scheduler->heap) {
-        uint64_t reclaimed = 0; (void)vok_heap_collect(scheduler->heap, context, &reclaimed);
+        uint64_t reclaimed = 0; (void)vok_heap_collect_if_used(scheduler->heap, context, &reclaimed);
     }
     return 0;
 }

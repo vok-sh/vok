@@ -110,6 +110,11 @@ int32_t vok_services_ref_swap(Vok_Context *,Vok_Ref,const Vok_HeapType *,const v
 int32_t vok_services_ref_same(Vok_Context *,Vok_Ref,Vok_Ref,const Vok_HeapType *,uint32_t *same);
 int32_t vok_services_collect(Vok_Context *,uint64_t *reclaimed);
 int32_t vok_services_live_objects(Vok_Context *,uint64_t *count);
+/* Optional GC registration so programs that never allocate a managed object
+ * can dead-strip collectWith and value traversal via --gc-sections. */
+void vok_heap_register_collect(void (*fn)(int64_t, int64_t, int64_t));
+int32_t vok_heap_collect_if_used(Vok_Heap *,Vok_Context *,uint64_t *reclaimed);
+void vok_heap_call_visit_fields(void (*fn)(int64_t, int64_t, int64_t),int64_t heap,int64_t type,uint64_t each,int64_t user);
 /* Compiled function frames share the bound call's depth and memory budget. Only
  * their precise roots are pushed; no nested service call, quota reset or new
  * heap is created. Pop on every normal/status-failure return before releasing

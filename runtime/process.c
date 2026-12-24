@@ -491,7 +491,7 @@ int32_t vok_process_close(Vok_Process *process) {
  * budget, so what is still taken after a call is what it leaked. */
 static int32_t collect_world(Vok_WorldServices *world,Vok_Context *context){
     Vok_Heap *heap=vok_world_services_heap(world);uint64_t reclaimed=0;
-    return heap?vok_heap_collect(heap,context,&reclaimed):0;
+    return heap?vok_heap_collect_if_used(heap,context,&reclaimed):0;
 }
 int32_t vok_process_call(Vok_Process *process,Vok_Entry entry,int64_t *result,int64_t *leaked) {
     Vok_ServiceCall call;memset(&call,0,sizeof(call));*result=0;*leaked=0;
