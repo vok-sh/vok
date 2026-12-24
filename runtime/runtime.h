@@ -184,6 +184,9 @@ enum {
     VOK_CPU_AVXVNNI = VOK_CPU_FEATURE(2, 0, 4, 1),
     VOK_CPU_AMXTILE = VOK_CPU_FEATURE(1, 3, 24, 2), VOK_CPU_AMXINT8 = VOK_CPU_FEATURE(1, 3, 25, 2),
     VOK_CPU_AMXBF16 = VOK_CPU_FEATURE(1, 3, 22, 2),
+    /* ARM64: the bit in AT_HWCAP. */
+    VOK_CPU_ARM_AES = 1 << 11 | 3, VOK_CPU_ARM_PMULL = 1 << 11 | 4, VOK_CPU_ARM_SHA2 = 1 << 11 | 6,
+    VOK_CPU_ARM_CRC32 = 1 << 11 | 7, VOK_CPU_ARM_DOT = 1 << 11 | 20,
 };
 /* Whether this CPU, and the OS for vector state, has FEATURE, a VOK_CPU_*; 0 on another CPU. */
 int32_t vok_cpu_has(int64_t feature);

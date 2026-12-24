@@ -121,10 +121,8 @@ int64_t vok_machine_integer_features(void) {
         if (amx_tiles() && vok_cpu_has(VOK_CPU_AMXINT8)) found |= 8;
     }
     return found;
-#elif defined(__aarch64__) && defined(__linux__)
-    return (getauxval(AT_HWCAP) & (1UL << 20)) ? 16 : 0;
-#elif defined(__aarch64__) && defined(__APPLE__)
-    return 16;
+#elif defined(__aarch64__)
+    return vok_cpu_has(VOK_CPU_ARM_DOT) ? 16 : 0;
 #else
     return 0;
 #endif
@@ -320,10 +318,8 @@ int64_t vok_machine_crypto(int32_t *status, Vok_Context *ctx) {
     (void)status; (void)ctx;
 #if defined(__x86_64__)
     return vok_cpu_has(VOK_CPU_AES) && vok_cpu_has(VOK_CPU_PCLMUL);
-#elif defined(__aarch64__) && defined(__linux__)
-    return (getauxval(AT_HWCAP) & 24) == 24; /* HWCAP_AES (1 << 3) and HWCAP_PMULL (1 << 4) */
-#elif defined(__aarch64__) && defined(__APPLE__)
-    return 1;
+#elif defined(__aarch64__)
+    return vok_cpu_has(VOK_CPU_ARM_AES) && vok_cpu_has(VOK_CPU_ARM_PMULL);
 #else
     return 0;
 #endif
