@@ -932,6 +932,8 @@ target), and a build that finds it does not compile it again. The store is `$VOK
   with it, without the line numbers of the runtime's functions and the table of unit keys; `compiler_ir` is their name.
   The IR itself, 63 MB, is made in memory and ends with the command: `bin/vok seed` makes it again.
   The tools and the prebuilt SDK are keyed by it, not by the compiler sources, so a comment change rebuilds neither.
+  An IR defines only the record types that its text names (prune.vok), so an SDK type that the runtime does not use is not
+  part of the name either, and one source has one name whatever SDK the last compiler was built with.
 - **An SDK module stays one object.** `moduleObjects` joins the parts of a module with `ld.lld -r` and makes local
   again the symbols that the split made global (`llvm-objcopy --localize-hidden`). Thus each module keeps its
   internal helpers, and an archive of the modules links as before.
