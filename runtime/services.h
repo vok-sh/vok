@@ -164,7 +164,7 @@ int32_t vok_services_fs_attribute(Vok_WorldServices *,Vok_FSCap,const char *,uin
 int32_t vok_services_fs_set_attribute(Vok_WorldServices *,Vok_FSCap,const char *,uint32_t,const char *,uint32_t,const char *,uint32_t);
 int32_t vok_services_fs_watch(Vok_WorldServices *,Vok_FSCap,const char *,uint32_t,int *fd);
 int32_t vok_services_fs_watch_add(Vok_WorldServices *,Vok_FSCap,const char *,uint32_t,int into,int *wd);
-int32_t vok_services_fs_clone_file(Vok_WorldServices *,Vok_FSCap,Vok_FSCap,const char *,uint32_t,const char *,uint32_t,uint32_t,Vok_FSOffload,void *);
+int32_t vok_services_fs_clone_file(Vok_WorldServices *,Vok_FSCap,Vok_FSCap,const char *,uint32_t,const char *,uint32_t,uint32_t immutable,uint32_t durable,Vok_FSOffload,void *);
 int32_t vok_services_fs_info(Vok_WorldServices *,Vok_File,uint64_t *size,int64_t *modified);
 int32_t vok_services_fs_lock(Vok_WorldServices *,Vok_File,int32_t *taken);
 int32_t vok_services_fs_entries(Vok_WorldServices *,Vok_FSCap,const char *,uint32_t length,Vok_Resource *);
