@@ -2101,6 +2101,23 @@ static void answer_rest(void *user, const void *data, uint64_t size, int32_t err
     if (stream->ended >= 0) stream->ended = error;
     ready_push(stream);
 }
+/* DATA with the next writes of this thread (vok_tcp_send_soon), or UV_EAGAIN when it must go by vok_system_write: its layer, a
+ * write in progress or the socket does not allow it, or a replay runs. LAST sends all that wait. */
+static int64_t send_soon(Vok_Context *context, Stream *stream, int64_t address, int64_t length, int last) {
+    if (stream->kind != TCP_STREAM || !stream->tcp || stream->layer || stream->access || stream->unsent || stream->inside
+        || stream->closing || vok_replay_mode != VOK_REPLAY_OFF) return UV_EAGAIN;
+    return vok_services_tcp_send_soon(context->world_services, stream->tcp, (const void *)(uintptr_t)address, (uint64_t)length, last, answer_rest, stream);
+}
+/* Writes LENGTH bytes to the connection with the next ones of this thread, at once when no other task is ready and no MORE
+ * of its own follows. LENGTH, 0 when the caller must write them itself, or a negative code. */
+int64_t vok_system_write_soon(int32_t *status, Vok_Context *context, int64_t handle, int64_t address, int64_t length, int64_t more) {
+    if (!vok_span_ok(address, length)) return UV_EINVAL;
+    Stream *stream = find(status, handle, 1u << FILE_STREAM | 1u << TCP_STREAM | 1u << PIPE_STREAM);
+    if (!stream || length <= 0) return 0;
+    if (stream->send_error) return stream->send_error;
+    int64_t written = send_soon(context, stream, address, length, !more && !vok_task_others(context));
+    return written == UV_EAGAIN ? 0 : written;
+}
 /* Writes LENGTH bytes to the connection and watches it (vok_system_ready_watch). While another connection of the set is
  * ready too, a small answer waits for the others' and leaves with them in one system call (vok_tcp_send_soon): the answer
  * to the last ready one sends them all, and so does a wait for the next. When the thread does other work first, a thread of the
@@ -2110,10 +2127,7 @@ int64_t vok_system_ready_answer(int32_t *status, Vok_Context *context, int64_t h
     Stream *self = find(status, handle, 1u << READY); Stream *stream = self ? find(status, connection, 1u << TCP_STREAM | 1u << CHANNEL) : NULL;
     if (!stream) return 0;
     if (length > 0) {
-        int64_t written = UV_EAGAIN;
-        if (stream->kind == TCP_STREAM && stream->tcp && !stream->layer && !stream->access && !stream->unsent
-            && !stream->inside && !stream->closing && vok_replay_mode == VOK_REPLAY_OFF)
-            written = vok_services_tcp_send_soon(context->world_services, stream->tcp, (const void *)(uintptr_t)address, (uint64_t)length, !self->group->head, answer_rest, stream);
+        int64_t written = send_soon(context, stream, address, length, !self->group->head);
         if (written == UV_EAGAIN) written = vok_system_write(status, context, connection, address, length);
         if (*status) return 0;
         if (written < 0) return written;

@@ -321,6 +321,7 @@ struct Vok_Scheduler {
     Vok_Heap *heap;
     Vok_Context *context;
     Vok_Task root, *current, *ready, *ready_tail, *zombie;
+    size_t stack_size;  /* of each task's stack (stack_bytes), from the first one on */
     /* Task ids: slot + 1, plus the slot's generation << 32, so a slot freed
      * and reused never answers for an id that ended (lookup). Records leave
      * when joined to a fault or taken (retire), not only when their parent
@@ -423,6 +424,7 @@ static void enqueue_next(Vok_Task *task) {
     vok_replay_woke(task->id);
     enqueue_first(task);
 }
+int vok_task_others(Vok_Context *context) { Vok_Scheduler *scheduler = (Vok_Scheduler *)(uintptr_t)context->reserved3; return scheduler && scheduler->ready; }
 static Vok_Task *dequeue(Vok_Scheduler *scheduler) {
     Vok_Task *task = scheduler->ready;
     if (task) { scheduler->ready = task->next_ready; if (!scheduler->ready) scheduler->ready_tail = NULL; task->next_ready = NULL; }
@@ -1305,7 +1307,9 @@ int32_t vok_task_spawn(Vok_Context *context, Vok_TaskRun run, Vok_TaskDrop drop,
      * another value there, whose buffers were dropped again (the db suite
      * crashed once records and boxes were freed at join). */
     if (task->box) memset(task->box, 0, box_size ? box_size : 1);
-    task->stack_size = stack_bytes();
+    /* Read once: a search of the environment for each task was a tenth of opening a WebSocket. */
+    if (!scheduler->stack_size) scheduler->stack_size = stack_bytes();
+    task->stack_size = scheduler->stack_size;
     int fresh = !(scheduler->spares && scheduler->spare_size == task->stack_size);
     if (!fresh && scheduler->cold >= scheduler->spares) scheduler->cold = scheduler->spares - 1;
     task->stack = !fresh ? scheduler->spare[--scheduler->spares] : stack_cut(scheduler, task->stack_size);

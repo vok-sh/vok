@@ -95,6 +95,8 @@ Vok_Task *vok_task_current(Vok_Context *);
  * its thread delays, so only then does the scheduler name one (task.c held, watch). */
 void vok_task_listening(int delta);
 int32_t vok_task_park(Vok_Context *);
+/* Whether another task of this thread is ready to run. */
+int vok_task_others(Vok_Context *);
 /* Park without observing cancellation: for settling an operation that was
  * already cancelled. */
 void vok_task_settle(Vok_Context *);

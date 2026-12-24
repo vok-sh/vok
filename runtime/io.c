@@ -1107,6 +1107,15 @@ int64_t vok_tcp_send_soon(Vok_TCP *tcp,const void *data,uint64_t size,uint64_t w
     struct Vok_Sends *sends=sends_of(runtime);
     if(!sends||!size||size>SENDS_COPY||!tcp->connected||tcp->handle.type!=UV_TCP)return UV_EAGAIN;
     if(sends->direct){sends->direct--;return UV_EAGAIN;}
+    if(tcp->sending&&sends->from[sends->count-1].tcp==tcp&&(uint64_t)sends->parts[sends->count-1].size+size<=SENDS_COPY&&sends->used+size<=SENDS_BYTES){
+        /* The last write that waits is of this connection: the two are one. The age of the first bounds the wait of both (guard_loop). */
+        if(sends_take(sends))sends_end(runtime,1);
+        else{
+            memcpy(sends->bytes+sends->used,data,(size_t)size);sends->used+=size;sends->parts[sends->count-1].size+=(int64_t)size;
+            atomic_store(&sends->state,SENDS_HELD);if(last)sends_flush(runtime);
+            return (int64_t)size;
+        }
+    }
     if(tcp->sending||sends->count==VOK_SENDS_MOST||sends->used+size>SENDS_BYTES)sends_flush(runtime);
     if(tcp->handle.write_queue_size)return UV_EAGAIN;
     int64_t now=vok_clock_ns();
