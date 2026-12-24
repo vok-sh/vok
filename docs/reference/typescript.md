@@ -217,7 +217,7 @@ bind fields or items; `e` runs once. A last parameter `...xs: T[]` takes the res
 Interfaces of methods are the interfaces of TypeScript, with `self: Self` written first. As a type,
 an interface holds any value that implements it. Arrow functions `(x: T): R => { ... }`
 capture `const` values by value. A `let` that an arrow function names is shared, as in TypeScript: a change on
-either side is seen by both, and each pass of a loop has its own; a changing method of it in an arrow
+either side is seen by both, and each pass of a loop has its own, also the `let` of a `for (;;)`; a changing method of it in an arrow
 (`v => seen.push(v)`, `() => cursor.next()`) changes the shared `let`. A block body with no `return` of a value is
 `void`, and so is an arrow of no result type where a `void` function is expected: its value is dropped. Function types `(x: T) => R` and `=> void` are value types:
 fields, `Vec` elements, parameters and results. An arrow may take fewer parameters than the function type it is given,
