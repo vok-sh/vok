@@ -38,4 +38,5 @@ func main() {
 		done += v
 	}
 	fmt.Printf("goroutines %d spawn %d ms, run+join %d ms\n", done, t1.Sub(t0).Milliseconds(), t2.Sub(t1).Milliseconds())
+	fmt.Printf("version=%s\n", runtime.Version())
 }
