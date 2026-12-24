@@ -19,6 +19,7 @@ import {
     keeps,
     assignAs,
     keepsInt,
+    textWithin,
     KEEP_DATE,
     KEEP_TIMESTAMP,
     KEEP_INT4,
@@ -34,7 +35,7 @@ import {StatementBacking} from "./exec/stored.vok";
 import {Conn, noRows, SourceStream} from "./conn.vok";
 import {Table} from "../core/table.vok";
 import {Fk, foreignKeys, referencing} from "./catalog/keys.vok";
-import {Column, builder} from "@vok/model/core/column";
+import {Column, Builder, builder} from "@vok/model/core/column";
 import {parallel, contained} from "vok/task";
 import {decFloat} from "@vok/model/decimal";
 import {CopyPage, CopyFields, Converted, pageOf, copyFieldsOf} from "./copy.vok";
@@ -147,6 +148,10 @@ export function Conn.bulkLoad(
 }
 /** The most rows a load's chunk holds, one key run (DuckDB's row group is 122,880). */
 const CHUNK_ROWS: i64 = 131072;
+/** The rows whose fields a part of a COPY reads together, column by column: their bounds and bytes stay in a core's cache. */
+const FIELD_ROWS: i64 = 128;
+/** What a part read of a column: integers of WIDTH bytes (0: none), MOMENTS (dates or timestamps) or the codes of TEXTS in B, the rows that go by value. */
+type FieldColumn = { width: i64; texts: bool; moments: bool; b: Builder; parsed: Vec<i64>; misses: Vec<i64>; };
 /** Whether every value of COL, a column of type FROM, goes into a column of type TO as it is (keeps K; kept): the same type,
  * stored as that type is, and a column that takes any value of it. */
 function passesWhole(col: Column, from: Type, to: Type, k: i64): bool {
@@ -258,8 +263,39 @@ function Conn.bulkChunks(
         }
         // A column no target names is NULL, a wire byte; a hidden ROWID, numbered after, takes at most ten.
         let sizes: Vec<i64>= new Array(n).fill(base); let columns: Vec<Column>= [];
+        // The integers and the texts' codes of a part with spans, read FIELD_ROWS rows at a time over every column: a column at once
+        // over the whole part, each field's bounds and bytes missed the cache (20 ns an integer of ClickBench's 105 columns).
+        let read: Vec<FieldColumn>= [];
+        if (spanned) {
+            for (const c of range(0, schema.columns.length)) {
+                const j = column[c]; const ty = schema.columns[c].ty; let width: i64 = 0; let texts = false;
+                if (j >= 0 && keepsInt(keeps[j]) && ty.kind === "int") { width = keeps[j] === KEEP_INT4 ? 4 : keeps[j] === KEEP_INT2 ? 2 : 8; }
+                if (j >= 0 && textWithin(keeps[j]) >= 0 && ty.kind === "text") { texts = true; }
+                const moments = j >= 0 && ty.kind === "temporal" && (keeps[j] === KEEP_DATE || keeps[j] === KEEP_TIMESTAMP);
+                const room = width > 0 || texts || moments ? n : 0;
+                read.push({ width, texts, moments, b: builder(ty), parsed: Vec.withCapacity<i64>(room), misses: [] });
+            }
+            let done: i64 = 0;
+            while (done < n) {
+                const end = done + FIELD_ROWS < n ? done + FIELD_ROWS : n;
+                for (const c of range(0, read.length)) {
+                    if (read[c].width > 0) { part.ints(column[c], read[c].width, done, end, read[c].parsed, read[c].misses); }
+                    else if (read[c].texts) { part.textCodes(column[c], done, end, textWithin(keeps[column[c]]), read[c].b, read[c].parsed, read[c].misses); }
+                    else if (read[c].moments) {
+                        part.moments(column[c], keeps[column[c]] === KEEP_TIMESTAMP, done, end, read[c].parsed, read[c].misses);
+                    }
+                }
+                done = end;
+            }
+        }
         for (const c of range(0, schema.columns.length)) {
             let b = builder(schema.columns[c].ty); const j = column[c];
+            let ints = false; let texts = false; let parsed: Vec<i64> = []; let misses: Vec<i64> = [];
+            if (spanned) {
+                ints = read[c].width > 0 || read[c].moments; texts = read[c].texts; parsed = read[c].parsed; misses = read[c].misses; b = read[c].b;
+                // The column owns them now, so its builder grows with no copy.
+                read[c] = { width: 0, texts: false, moments: false, b: builder(schema.columns[c].ty), parsed: [], misses: [] };
+            }
             if (j < 0) {
                 if (n > 0 && !schema.columns[c].nullable && schema.columns[c].declared !== "ROWID") {
                     throw dbError(
@@ -319,55 +355,36 @@ function Conn.bulkChunks(
                     continue;
                 }
                 // A field of a part with spans goes to an integer or text column from its bytes when it is kept as it is.
-                const k = keeps[j];
-                const ints = spanned && keepsInt(k) && schema.columns[c].ty.kind === "int";
-                const texts = spanned && k === 3 && schema.columns[c].ty.kind === "text";
-                const floats = spanned && k === 2 && schema.columns[c].ty.kind === "float";
-                // An integer column's fields go a column at once (CopyFields.ints), and a text column's codes (CopyFields.textCodes);
-                // the others, by value below.
-                let parsed: Vec<i64> = []; let misses: Vec<i64> = []; let m: i64 = 0;
-                if (ints) { part.ints(j, k === KEEP_INT4 ? 4 : k === KEEP_INT2 ? 2 : 8, parsed, misses); }
-                if (texts) { part.textCodes(j, b, parsed); }
-                if (ints && misses.length === 0) { b.addInts(parsed); }
-                else {
-                    for (const i of range(0, n)) {
-                        if (ints) {
-                            if (m < misses.length && misses[m] === i) {
-                                m += 1;
-                            } else {
-                                b.addInt(parsed[i]);
-                                continue;
-                            }
+                const floats = spanned && keeps[j] === 2 && schema.columns[c].ty.kind === "float";
+                // An integer's fields and a text's codes were read above (FieldColumn), all but the misses; those and the other
+                // columns' values go by value.
+                const whole = ints || texts; let added: i64 = 0;
+                for (const k of range(0, whole ? misses.length : n)) {
+                    let i = k;
+                    if (whole) { i = misses[k]; b.addRange(parsed, added, i, texts); added = i + 1; }
+                    if (floats) {
+                        const x = part.float(i, j);
+                        if (x !== undefined) {
+                            b.addFloat(x);
+                            continue;
                         }
-                        else if (texts) {
-                            if (parsed[i] >= 0) {
-                                b.addCode(parsed[i]);
-                                continue;
-                            }
-                        }
-                        else if (floats) {
-                            const x = part.float(i, j);
-                            if (x !== undefined) {
-                                b.addFloat(x);
-                                continue;
-                            }
-                        }
-                        let v: Value = { kind: "null" };
-                        if (spanned) {
-                            v = part.value(i, j);
-                        } else if (from !== undefined) {
-                            v = cell(from, j, lo + i);
-                        }
-                        else { v = input[i][j]; }
-                        if (!kept(v, keeps[j])) { v = assignAs(v, schema.columns[c], assigns[j], dialect); }
-                        if (v.isNull() && !schema.columns[c].nullable) {
-                            throw dbError(
-                                { kind: "null" }, `NOT NULL constraint failed: ${schema.name}.${schema.columns[c].name}`
-                            );
-                        }
-                        b.add(v);
                     }
+                    let v: Value = { kind: "null" };
+                    if (spanned) {
+                        v = part.value(i, j);
+                    } else if (from !== undefined) {
+                        v = cell(from, j, lo + i);
+                    }
+                    else { v = input[i][j]; }
+                    if (!kept(v, keeps[j])) { v = assignAs(v, schema.columns[c], assigns[j], dialect); }
+                    if (v.isNull() && !schema.columns[c].nullable) {
+                        throw dbError(
+                            { kind: "null" }, `NOT NULL constraint failed: ${schema.name}.${schema.columns[c].name}`
+                        );
+                    }
+                    b.add(v);
                 }
+                if (whole) { b.addRange(parsed, added, n, texts); }
             }
             // Each row's wire bytes, a column at once: valueWireSize a cell was 4% of a ClickBench load.
             const built = b.finish(false);
