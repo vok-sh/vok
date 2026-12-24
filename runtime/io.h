@@ -26,10 +26,10 @@ int64_t vok_file_ring_close(int32_t *status, void *context, int64_t ring);
 int64_t vok_file_ring_submit(int32_t *status, void *context, int64_t ring, int64_t op, int64_t fd, int64_t data,
                                  int64_t size, int64_t offset, int64_t user);
 int64_t vok_file_ring_next(int32_t *status, void *context, int64_t ring, int64_t into);
-/* runtime/uring.vok: many sends in one system call, at most VOK_SENDS_MOST. */
+/* runtime/uring.vok: many sends, or receives, in one system call, at most VOK_SENDS_MOST. */
 enum { VOK_SENDS_MOST = 256 };
 int64_t vok_send_ring(int32_t *status, void *context);
-int64_t vok_send_ring_run(int32_t *status, void *context, int64_t ring, int64_t parts, int64_t count);
+int64_t vok_send_ring_run(int32_t *status, void *context, int64_t ring, int64_t parts, int64_t count, int64_t receives);
 typedef struct {
     int32_t status;             /* 0 or the exact platform backend error */
     uint32_t cancel_requested;  /* does not imply no side effects */

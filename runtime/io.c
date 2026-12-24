@@ -108,6 +108,7 @@ struct Vok_IO {
     /* The small writes that wait to leave together (vok_tcp_send_soon), made at the first one; sends_state is as
      * file_ring_state. */
     struct Vok_Sends *sends;
+    struct Vok_Arrivals *arrivals;  /* the connections with bytes to read in this turn of the loop (arrivals_take) */
     int32_t sends_state;
     int64_t file_ring;
     int32_t file_ring_state;
@@ -132,6 +133,8 @@ struct Vok_TCP {
     uint32_t unix_socket;  /* a unix-domain socket: the union holds a uv_pipe_t */
     uint32_t watching;  /* uv_read_start is in effect (read_done) */
     uint32_t streaming;  /* vok_tcp_stream is in effect */
+    uint32_t arrived;  /* its place + 1 in the loop's arrivals */
+    uint32_t bulk;  /* its last read filled an arrival: it reads into its own buffer, a call each */
     uint32_t sending;  /* a write of it waits in the loop's sends (vok_tcp_send_soon) */
     Vok_TCPAllocate stream_allocate;
     Vok_TCPDeliver stream_deliver;
@@ -267,7 +270,7 @@ int32_t vok_io_can_destroy(Vok_IO *runtime) {
 static void sends_free(Vok_IO *runtime);
 int32_t vok_io_destroy(Vok_IO *runtime) {
     int32_t error=vok_io_can_destroy(runtime);if(error)return error;
-    sends_free(runtime);
+    sends_free(runtime);free(runtime->arrivals);runtime->arrivals=NULL;
     if(runtime->reclaim_initialized){reclaim_leave(runtime);uv_run(&runtime->loop,UV_RUN_NOWAIT);}
     if(runtime->signal_initialized){
         /* No signal is pending; the lock waits out any sender still inside vok_io_signal's uv_async_send. */
@@ -290,6 +293,7 @@ int32_t vok_io_destroy(Vok_IO *runtime) {
     free(runtime);return 0;
 }
 static void sends_flush(Vok_IO *runtime);
+static void arrivals_take(Vok_IO *runtime);
 int32_t vok_io_run(Vok_IO *runtime,int32_t wait) {
     int32_t error=owner(runtime);if(error)return error;
     if(runtime->running)return VOK_IO_BUSY;
@@ -302,6 +306,7 @@ int32_t vok_io_run(Vok_IO *runtime,int32_t wait) {
     /* wait: block until at least one completion, so a scheduler can resume
      * that task while longer operations stay pending. */
     uv_run(&runtime->loop,wait?UV_RUN_ONCE:UV_RUN_NOWAIT);
+    if(runtime->arrivals)arrivals_take(runtime);
     atomic_store_explicit(&runtime->waiting,0,memory_order_release);
     int result=uv_loop_alive(&runtime->loop);
     runtime->running=0;return result;
@@ -720,7 +725,7 @@ static void sends_flush(Vok_IO *runtime) {
     if(count<SENDS_FEWEST)for(uint32_t i=0;i<count;i++)sends->parts[i].result=send_now(sends->from[i].tcp,(const void *)(uintptr_t)sends->parts[i].address,(uint64_t)sends->parts[i].size);
     else{
         /* A ring that fails is not used again: what it did not take goes the way of a full socket. */
-        int32_t s=0;if(vok_send_ring_run(&s,NULL,sends->ring,(int64_t)(uintptr_t)sends->parts,count))runtime->sends_state=-1;
+        int32_t s=0;if(vok_send_ring_run(&s,NULL,sends->ring,(int64_t)(uintptr_t)sends->parts,count,0))runtime->sends_state=-1;
     }
     for(uint32_t i=0;i<count;i++)sends->from[i].tcp->sending=0;
     for(uint32_t i=0;i<count;i++){
@@ -862,9 +867,64 @@ int32_t vok_unix_connect(Vok_TCP *tcp,const char *path,uint64_t world,Vok_IOCall
     char named[256];uv_pipe_connect(&operation->request.connect,&tcp->pipe,pipe_path(path,named,sizeof(named)),connected);
     tcp->connecting=1;tcp->runtime->pending++;*output=operation;return 0;
 }
+/* A stream of small messages reads with the others that have bytes in the same turn of the loop, in one system call:
+ * the loop only notes it, and arrivals_take reads when the turn ends. ARRIVAL_BYTES is the most of one read there; a
+ * connection that fills it reads by itself into its larger buffer until its reads are short again. */
+enum { ARRIVAL_BYTES = 2048 };
+#if defined(__linux__)
+struct Vok_Arrivals {
+    uint32_t count; Vok_TCP *tcps[VOK_SENDS_MOST]; SendPart parts[VOK_SENDS_MOST];
+    char bytes[VOK_SENDS_MOST][ARRIVAL_BYTES];
+};
+/* Whether TCP, whose buffer has SIZE bytes of room, is noted. */
+static int arrival_add(Vok_TCP *tcp,size_t size) {
+    Vok_IO *runtime=tcp->runtime;
+    if(tcp->arrived)return 1;
+    if(tcp->bulk||size<ARRIVAL_BYTES||tcp->handle.type!=UV_TCP||!runtime->running||vok_replay_mode!=VOK_REPLAY_OFF)return 0;
+    if(!runtime->arrivals){runtime->arrivals=malloc(sizeof *runtime->arrivals);if(!runtime->arrivals)return 0;runtime->arrivals->count=0;}
+    struct Vok_Arrivals *arrivals=runtime->arrivals;
+    if(arrivals->count==VOK_SENDS_MOST)return 0;
+    arrivals->tcps[arrivals->count++]=tcp;tcp->arrived=arrivals->count;return 1;
+}
+/* A connection that closes is not read. */
+static void arrival_drop(Vok_TCP *tcp) {if(tcp->arrived){tcp->runtime->arrivals->tcps[tcp->arrived-1]=NULL;tcp->arrived=0;}}
+static void arrivals_take(Vok_IO *runtime) {
+    struct Vok_Arrivals *arrivals=runtime->arrivals;uint32_t count=arrivals->count;if(!count)return;
+    arrivals->count=0;
+    for(uint32_t i=0;i<count;i++){
+        Vok_TCP *tcp=arrivals->tcps[i];
+        arrivals->parts[i]=(SendPart){tcp?tcp->handle.io_watcher.fd:-1,(int64_t)(uintptr_t)arrivals->bytes[i],ARRIVAL_BYTES,UV_EAGAIN};
+    }
+    struct Vok_Sends *sends=count<SENDS_FEWEST?NULL:sends_of(runtime);int32_t s=0;
+    if(!sends)for(uint32_t i=0;i<count;i++){
+        if(!arrivals->tcps[i])continue;
+        ssize_t got;do got=recv((int)arrivals->parts[i].fd,arrivals->bytes[i],ARRIVAL_BYTES,MSG_DONTWAIT);while(got<0&&errno==EINTR);
+        arrivals->parts[i].result=got<0?-errno:got;
+    }
+    else if(vok_send_ring_run(&s,NULL,sends->ring,(int64_t)(uintptr_t)arrivals->parts,count,1))runtime->sends_state=-1;
+    for(uint32_t i=0;i<count;i++){
+        Vok_TCP *tcp=arrivals->tcps[i];if(!tcp)continue;
+        int64_t got=arrivals->parts[i].result;tcp->arrived=0;
+        /* Not read: the loop reports it again. */
+        if(got==UV_EAGAIN||got==-EINTR)continue;
+        if(got<=0){uv_read_stop((uv_stream_t *)&tcp->handle);tcp->watching=0;tcp->terminal_read=1;tcp->stream_deliver(tcp->stream_user,got);continue;}
+        if(got==ARRIVAL_BYTES)tcp->bulk=1;
+        /* The room is as arrival_add saw it: no task ran since. */
+        char *base=NULL;size_t size=0;tcp->stream_allocate(tcp->stream_user,&base,&size);
+        if(!base||size<(size_t)got){uv_read_stop((uv_stream_t *)&tcp->handle);tcp->watching=0;tcp->terminal_read=1;tcp->stream_deliver(tcp->stream_user,UV_ENOMEM);continue;}
+        memcpy(base,arrivals->bytes[i],(size_t)got);
+        if(vok_profile_on)profile_flow(tcp,5,(uint64_t)got,vok_profile_ns());
+        tcp->stream_deliver(tcp->stream_user,got);
+    }
+}
+#else
+static int arrival_add(Vok_TCP *tcp,size_t size){(void)tcp;(void)size;return 0;}
+static void arrival_drop(Vok_TCP *tcp){(void)tcp;}
+static void arrivals_take(Vok_IO *runtime){(void)runtime;}
+#endif
 static void read_allocate(uv_handle_t *handle,size_t suggested,uv_buf_t *bytes) {
     (void)suggested;Vok_TCP *tcp=handle->data;Vok_IOOp *operation=tcp->reading;
-    if(tcp->stream_deliver){char *base=NULL;size_t size=0;tcp->stream_allocate(tcp->stream_user,&base,&size);*bytes=uv_buf_init(base,(unsigned int)(size>UINT_MAX?UINT_MAX:size));return;}
+    if(tcp->stream_deliver){char *base=NULL;size_t size=0;tcp->stream_allocate(tcp->stream_user,&base,&size);if(base&&arrival_add(tcp,size)){*bytes=uv_buf_init(NULL,0);return;}*bytes=uv_buf_init(base,(unsigned int)(size>UINT_MAX?UINT_MAX:size));return;}
     *bytes=operation?uv_buf_init((char *)BUFFER_BYTES(operation->buffer)+operation->start,(unsigned int)operation->size):uv_buf_init(NULL,0);
 }
 static void read_complete(Vok_TCP *tcp,int32_t status,int64_t transferred) {
@@ -876,8 +936,10 @@ static void read_complete(Vok_TCP *tcp,int32_t status,int64_t transferred) {
 static void read_done(uv_stream_t *stream,ssize_t count,const uv_buf_t *bytes) {
     (void)bytes;Vok_TCP *tcp=stream->data;
     if(tcp->stream_deliver){
+        if(count==UV_ENOBUFS&&tcp->arrived)return;
         if(count==UV_ENOBUFS){uv_read_stop(stream);tcp->watching=0;return;}
         if(!count)return;
+        tcp->bulk=count>=ARRIVAL_BYTES;
         if(count<0){uv_read_stop(stream);tcp->watching=0;tcp->terminal_read=1;tcp->stream_deliver(tcp->stream_user,count==UV_EOF?0:count);return;}
         if(vok_profile_on)profile_flow(tcp,5,(uint64_t)count,vok_profile_ns());
         tcp->stream_deliver(tcp->stream_user,count);return;
@@ -1436,6 +1498,7 @@ int32_t vok_tcp_close(Vok_TCP *tcp,uint64_t world,Vok_IOCallback callback,void *
     int32_t error=tcp_owner(tcp,world);if(error)return error;
     if(!callback)return VOK_IO_ARGUMENT;
     if(tcp->sending)sends_flush(tcp->runtime);
+    arrival_drop(tcp);
     if(vok_profile_on){
         profile_flow(tcp,5,0,0);
         profile_flow(tcp,6,0,0);
