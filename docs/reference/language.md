@@ -1675,8 +1675,9 @@ Decoders. Two streaming decoders read DEFLATE (RFC 1951, 1950 and 1952) and zstd
 - `inflate(data, framing, limit)`, `gunzip(data, limit)`, `unzstd(data, limit)` and
   `unzstdWith(data, dictionary, limit)` decode all of the data in one call.
 - `lz4(data)` gives one LZ4 block (the block format, no frame) and `unlz4(block, limit)` decodes one. The
-  encoder is fast, not small (about 300 MB/s on text, more on data that does not compress); decode is about
-  700 MB/s.
+  encoder is fast, not small (300 to 500 MB/s on text, more on data that does not compress); decode is 1 to 2 GB/s.
+  `lz4Blocks(data, from, to, size)` cuts data into blocks that each decode alone, and `unlz4Into` decodes one to its place
+  in a buffer of its size.
 - `limit` is the maximum number of output bytes. More output is the error `TOO_LARGE`. A zstd
   frame with a window larger than `windowLimit` is also `TOO_LARGE`.
 - Errors have a `code`, the input `offset` and a `message`. The codes are `CORRUPT`,
