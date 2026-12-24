@@ -556,7 +556,44 @@ const LANEWISE = {
         "===": (x, y) => x === y, "!==": (x, y) => x !== y, "<": (x, y) => x < y, "<=": (x, y) => x <= y,
         ">": (x, y) => x > y, ">=": (x, y) => x >= y, "&&": (x, y) => x && y, "||": (x, y) => x || y,
 };
-export function lanewise(operator, a, b) {
+/** The integer operators of lanes of WIDTH bytes and KIND (simdCast): each wraps, and a shift takes its count modulo the
+ * width. A comparison's lane is a bool, all ones as a lane: `&` with it keeps the other lane, `|` gives it. */
+function laneOperators(width, kind) {
+    const signed = kind === 1; const bits = width * 8;
+    const and1 = (f) => (x, y) => (x === true ? y : y === true ? x : f(x, y)); const or1 = (f) => (x, y) => (x === true || y === true ? true : f(x, y));
+    if (width === 8) {
+        const wrap = (r) => (signed ? wide(r) : unsigned(BigInt.asUintN(64, r)));
+        const near = (r, big) => (typeof r === "number" && Number.isSafeInteger(r) && (signed || r >= 0) ? r : wrap(big()));
+        const both = (x, y) => typeof x === "number" && typeof y === "number";
+        return {
+            "+": (x, y) => near(both(x, y) ? x + y : undefined, () => BigInt(x) + BigInt(y)),
+            "-": (x, y) => near(both(x, y) ? x - y : undefined, () => BigInt(x) - BigInt(y)),
+            "*": (x, y) => near(both(x, y) ? x * y : undefined, () => BigInt(x) * BigInt(y)),
+            "&": and1(signed ? and : andU), "|": or1(signed ? or : orU), "^": signed ? xor : xorU,
+            "<<": (x, y) => wrap(BigInt(x) << (BigInt(y) & 63n)), ">>": (x, y) => wrap(BigInt(x) >> (BigInt(y) & 63n)),
+        };
+    }
+    const spare = 32 - bits; const wrap = signed ? (r) => (r << spare) >> spare : (r) => (r << spare) >>> spare;
+    return {
+        "+": (x, y) => wrap(x + y), "-": (x, y) => wrap(x - y), "*": (x, y) => wrap(Math.imul(x, y)),
+        "&": and1((x, y) => wrap(x & y)), "|": or1((x, y) => wrap(x | y)), "^": (x, y) => wrap(x ^ y),
+        "<<": (x, y) => wrap(x << (Number(y) & (bits - 1))), ">>": (x, y) => (signed ? x >> (Number(y) & (bits - 1)) : x >>> (Number(y) & (bits - 1))),
+    };
+}
+const FLOAT32 = {
+    "+": (x, y) => Math.fround(x + y), "-": (x, y) => Math.fround(x - y), "*": (x, y) => Math.fround(x * y), "/": (x, y) => Math.fround(x / y),
+};
+const LANE_OPERATORS = new Map();
+/** What `$.lanewise(OPERATOR, a, b, WIDTH, KIND)` does to a pair of lanes: a comparison, which gives a bool, is the same
+ * for every lane type. */
+function laneOperator(operator, width, kind) {
+    if (kind === 3) { return (width === 4 ? FLOAT32[operator] : undefined) ?? LANEWISE[operator]; }
+    const key = width * 4 + kind; let made = LANE_OPERATORS.get(key);
+    if (made === undefined) { made = laneOperators(width, kind); LANE_OPERATORS.set(key, made); }
+    return made[operator] ?? LANEWISE[operator];
+}
+export function lanewise(operator, a, b, width = 8, kind = 1) {
+    if (!Array.isArray(a)) { a = filled(b.length, a); }
     // The two that byte scans use most (a compare, then `|` of the masks) run as plain loops.
     if (Array.isArray(a)) {
         const n = a.length; const out = new Array(n);
@@ -568,8 +605,34 @@ export function lanewise(operator, a, b) {
             for (let i = 0; i < n; i++) { out[i] = a[i] || b[i]; } return out;
         }
     }
-    return lanes2(a, b, LANEWISE[operator]);
+    return lanes2(a, b, laneOperator(operator, width, kind));
 }
+/** The bytes of the lanes V, each WIDTH bytes of KIND (simdCast), little-endian. */
+function laneBytes(v, width, kind) { return width === 1 && kind === 2 ? v : simdBits(v.length * width, 1, 2, width, kind, v); }
+/** LANES lanes of WIDTH bytes and KIND from index AT of V: bytes, or a Vec of lanes. */
+export function simdRead(lanes, width, kind, v, at) {
+    const from = Number(at); const count = v instanceof Uint8Array ? lanes * width : lanes;
+    if (from < 0 || from + count > v.length) { fault("R001", "index out of range"); }
+    const part = Array.from(v.slice(from, from + count));
+    return v instanceof Uint8Array && !(width === 1 && kind === 2) ? simdBits(lanes, width, kind, 1, 2, part) : part;
+}
+/** V with the lanes X at its end: their bytes in bytes, else each as a cell. */
+export function pushLanes(v, x, width, kind) {
+    if (v instanceof Uint8Array) { return push(v, laneBytes(x, width, kind)); }
+    for (const lane of x) { v.push(lane); }
+    return v;
+}
+/** Writes the lanes X into V from index AT. */
+export function setLanes(v, at, x, width, kind) {
+    const from = Number(at); const cells = v instanceof Uint8Array ? laneBytes(x, width, kind) : x;
+    if (from < 0 || from + cells.length > v.length) { fault("R001", "index out of range"); }
+    for (let i = 0; i < cells.length; i++) { v[from + i] = cells[i]; }
+}
+export function lanesNot(v, width, kind) {
+    const ones = kind === 1 ? -1 : unsigned(BigInt.asUintN(width * 8, -1n)); const xor = laneOperator("^", width, kind);
+    return v.map((x) => (typeof x === "boolean" ? !x : xor(x, ones)));
+}
+export function lanesNegated(v, width, kind) { const minus = laneOperator("-", width, kind); return v.map((x) => (kind === 3 ? -x : minus(0, x))); }
 export function select(mask, a, b) { return mask.map((m, i) => (m ? a[i] : b[i])); }
 export function any(mask) { return mask.some((m) => m); }
 export function all(mask) { return mask.every((m) => m); }
