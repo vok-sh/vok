@@ -116,7 +116,7 @@ fails with fault 11 on the thread that asks (the table below).
   moves back when `f` returns. Meanwhile the object is busy: a load, store or update of it
   faults, and a collection marks it without tracing it (the caller's frame roots the value). If
   `f` faults, the object stays busy: valid to trace and to sweep, never readable again.
-- A web server bounds each request with it when `VOK_REQUEST_MEMORY_MB` is set (`sdk/net/http.vok` `bounded`): a request past it
+- A web server bounds each request with it when `VOK_REQUEST_MEMORY_MB` is set (`sdk/net/http.vok` `bounded`, once for a server): a request past it
   alone ends, with 503. A scope is a limit, not a reserve (`runtime/memory.vok` `scopePark`): what a waiting call did not use is
   the World's, so the limits of the requests in flight may add up to more than the World has.
 - `Memory.budgeted(bytes, f)` runs `f` on the calling task with at most `bytes` of the running
