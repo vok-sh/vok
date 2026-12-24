@@ -701,6 +701,7 @@ static int32_t address_name(const struct sockaddr *address,char *name,int32_t *p
     if(address->sa_family==AF_INET6){*port=ntohs(((const struct sockaddr_in6 *)address)->sin6_port);return uv_ip6_name((const struct sockaddr_in6 *)address,name,64);}
     *port=ntohs(((const struct sockaddr_in *)address)->sin_port);return uv_ip4_name((const struct sockaddr_in *)address,name,64);
 }
+static int64_t send_now(Vok_TCP *tcp,const void *data,uint64_t size);
 #if defined(__linux__)
 /* SENDS_COPY: a larger write goes at once. SENDS_FEWEST: fewer go with a call each, which is cheaper than one of the ring.
  * SENDS_AGE: nanoseconds the first may wait for the others. SENDS_SLOW: a program that takes longer than this between two
@@ -713,7 +714,6 @@ struct Vok_Sends {
     struct { Vok_TCP *tcp; Vok_TCPRest rest; void *user; } from[VOK_SENDS_MOST];
     char bytes[SENDS_BYTES];
 };
-static int64_t send_now(Vok_TCP *tcp,const void *data,uint64_t size);
 static void sends_flush(Vok_IO *runtime) {
     struct Vok_Sends *sends=runtime->sends;uint32_t count=sends?sends->count:0;if(!count)return;
     sends->count=0;sends->used=0;
