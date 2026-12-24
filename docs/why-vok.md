@@ -180,7 +180,6 @@ table.
 
 | Claim | Measured result & condition | Result |
 | --- | --- | --- |
-| C and Rust speed without lifetimes | LangArena runtime score, 50 programs (higher is better): Vok 90.7 vs Rust 90.6 — parity within noise (local Vok-vs-Rust run projected onto the 2026-10-05 board; not an official board ranking) | [`compiler/langarena`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/langarena.json) |
 | Live native reload | Edit to response, p50: **37 ms** at 800 lines, 154 ms at 12,500 lines, 680 ms at 100,000 lines; a production deploy reaches an open page in **1.86 s** | [`compiler/live`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/live.json) |
 | Cheap task switches | 1M switches among 100 hot tasks: **29 ms** vs Go 1.22's 85 ms. Memory per task at 100K tasks: 4.6 KB vs Go's **2.6 KB** | [`runtime/tasks`](https://github.com/vok-sh/vok/blob/main/bench/results/runtime/tasks.json) |
 | Native server vs JS frameworks | Vok native server (no JS framework) vs TechEmpower Express, Fastify and Nest on Node, Bun and Deno: **2.0–5.6×** JSON, **3.4–24.6×** one-row DB. Running Express/Fastify/Nest on Vok's JS VM (`subject: vok`, Preview) is currently **2–8× slower** than Node/Bun/Deno | [`app/frameworks`](https://github.com/vok-sh/vok/blob/main/bench/results/app/frameworks.json) |

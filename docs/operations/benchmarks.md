@@ -16,7 +16,6 @@ View the rendered [live tables on vok.sh](https://vok.sh/docs/operations/benchma
 | --- | --- | --- | --- |
 | Toolchain (`tools/firstrun`) | Cold check, run, and release build latencies | [`tools/firstrun.json`](https://github.com/vok-sh/vok/blob/main/bench/results/tools/firstrun.json) | [`bench/tools/firstrun/`](https://github.com/vok-sh/vok/tree/main/bench/tools/firstrun/) |
 | Live native reload (`compiler/live`) | 37 ms (800 lines), 154 ms (12.5K lines), 680 ms (100K lines) | [`compiler/live.json`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/live.json) | [`bench/compiler/live/`](https://github.com/vok-sh/vok/tree/main/bench/compiler/live/) |
-| Native compute (`compiler/langarena`) | Vok 90.7 vs Rust 90.6 across 50 programs (parity within noise) | [`compiler/langarena.json`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/langarena.json) | [`bench/compiler/langarena/`](https://github.com/vok-sh/vok/tree/main/bench/compiler/langarena/) |
 | JS/TS VM (`compiler/js`) | Vok JS/TS compatibility VM vs Node.js and Bun | [`compiler/js.json`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/js.json) | [`bench/compiler/js/`](https://github.com/vok-sh/vok/tree/main/bench/compiler/js/) |
 | Task scheduling (`runtime/tasks`) | 1M switches in 29 ms vs Go 85 ms; 4.6 KB vs Go 2.6 KB/task | [`runtime/tasks.json`](https://github.com/vok-sh/vok/blob/main/bench/results/runtime/tasks.json) | [`bench/runtime/tasks/`](https://github.com/vok-sh/vok/tree/main/bench/runtime/tasks/) |
 | Whole web app (`app/todos`) | VokApp vs Next.js and Rust + React on identical todo app | [`app/todos.json`](https://github.com/vok-sh/vok/blob/main/bench/results/app/todos.json) | [`bench/app/`](https://github.com/vok-sh/vok/tree/main/bench/app/) |
@@ -29,7 +28,8 @@ View the rendered [live tables on vok.sh](https://vok.sh/docs/operations/benchma
 ## Reading a table
 
 - Each row gives the value of each subject, the day, the machine and the vok commit it was measured at.
-- A row marked `migrated` comes from a recorded run before automated suite capture and omits a commit hash.
+- A comparison is one run that measured every side on one machine. Scaled and estimated values are no rows.
+- A row marked `migrated` comes from an older page, without a commit. VokBench shows it, and does not compare or count it.
 - On a shared machine, treat a difference under 15% as noise.
 - A row where another subject is faster stays in the table.
 
@@ -69,9 +69,6 @@ of the same tests ([README](https://github.com/vok-sh/vok/blob/main/bench/app/fr
 :::
 
 ### Language
-
-:::bench{suite="compiler/langarena"}
-:::
 
 :::bench{suite="runtime/tasks"}
 :::

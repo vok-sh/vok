@@ -30,5 +30,5 @@ bin/vok run bench/compiler/langarena/score.vok runs.txt LangArena/results/2026-1
 
 ## Results
 
-[`bench/results/compiler/langarena.json`](../../results/compiler/langarena.json) holds the last measurement, and
-[Benchmarks](https://vok.sh/docs/operations/benchmarks) shows it.
+The suite has no published record now. The one of 2026-10-09 was a projection onto the board, and the programs have changed
+since. The next record is one run of all 50 programs in Vok, Rust, C and Goose in turn, on one machine.
