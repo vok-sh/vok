@@ -888,9 +888,9 @@ target), and a build that finds it does not compile it again. The store is `$VOK
 | `units/KEY-RECIPE.library` | the answer of a library's sources in development: its joined object, link libraries and whether it loads kernels | the library's files, the compiler, the SDK interfaces it reaches and the recipe |
 | `linked/KEY` | a linked program (`storedLink`) | the bytes of everything that the link reads, and its arguments |
 | `tests/generation-KEY.so`, `.tests` | a test file as a live generation, and its tests' names and keys (`inputTests`) | the compiler, the runtime, the library units and each source |
-| `outcomes/KIND-KEY` | the pass of a suite, a case or a test: the inputs its run observed (`passPaths`); a run that started the compiler or the vok command holds for that toolchain | the code that ran (`made-KEY`), the runtime, clang and GC stress |
+| `outcomes/KIND-KEY` | the pass of a suite, a case or a test: the inputs its run observed (`passPaths`); a run that started the compiler or the vok command holds for that toolchain | the code that ran (`made-KEY`), clang, GC stress and, where a fast program loads the runtime as a shared object, that file (`besideCode`) |
 | `outcomes/KIND-KEY.why` | why that run keeps no pass (`refused`): the note that refused it | the same key |
-| `outcomes/made-KEY` | the digest of the code that a case, a test or a suite's runner runs: its own, the live host's (`HOST.code`) and its library units' (`hostCode`, `builtDigest`). Unchanged sources find a pass with nothing built, and another compiler that makes the same code keeps it (`madePath`) | a case or a test: its IR or meaning, the compiler, the SDK sources it reaches and its library units; a suite: the toolchain, the runtime, the library units' files, the runner's sources and the programs the suite owns |
+| `outcomes/made-KEY` | the digest of the code that a case, a test or a suite's runner runs: its own, the live host's (`HOST.code`) and its library units' (`hostCode`, `builtDigest`). Unchanged sources find a pass with nothing built, and another compiler that makes the same code keeps it (`madePath`) | a case or a test: its IR or meaning, the compiler, the runtime, the SDK sources it reaches and its library units; a suite: the toolchain, the runtime, the library units' files, the runner's sources and the programs the suite owns |
 | `compilers/`, `tools/` | the compiler and the toolchain programs ([Shared caches](#shared-caches)) | their sources |
 
 - **Keys hold content, not paths.** A key holds the digest of the backend binary, never the path of a build folder.
@@ -922,7 +922,8 @@ target), and a build that finds it does not compile it again. The store is `$VOK
 - **The compiler links in units too.** bin/vok `ir_objects` cuts the compiler's IR (33 MB) with `tools/split`, one
   unit for each function (split.vok EACH), each with the bodies of the small functions it calls. A compiler code
   change compiles the units that hold the changed function and links.
-- **The compiler is its IR.** bin/vok `compiler_ir` hashes `build/vok.ll` and the runtime compiler C files.
+- **The compiler is its IR.** bin/vok `compiler_ir` hashes `build/vok.ll` and `build/vok.runtime`, the digest of the runtime IR
+  linked with it without the line numbers of its functions (`place_ir`).
   The tools and the prebuilt SDK are keyed by it, not by the compiler sources, so a comment change rebuilds neither.
 - **An SDK module stays one object.** `moduleObjects` joins the parts of a module with `ld.lld -r` and makes local
   again the symbols that the split made global (`llvm-objcopy --localize-hidden`). Thus each module keeps its
