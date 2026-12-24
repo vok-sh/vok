@@ -122,8 +122,8 @@ To add a file, write it and import it by its path: `import {name} from "./name.v
 vok test
 ```
 
-`vok test` runs each function whose name starts with `test` in the `.test.vok` files under the folder. It keeps a pass
-until the code that the test covers changes.
+`vok test` runs each `test("name", () => { ... })` of the `.test.vok` files under the folder. It keeps a pass until the code that
+the test covers changes. A `.test.vok` file with no such test fails.
 
 ## 5. Change it live
 

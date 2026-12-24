@@ -474,7 +474,7 @@ attributes such as `title`, `alt`, `placeholder` and `aria-label`) is a message 
 
 An app in TypeScript runs from its sources on a JavaScript runtime, with no build: `node app.ts` (Node 24 or later),
 `bun app.ts`, `deno run -A app.ts`, or `vok run --on node app.ts`. One source of VokApp serves it on each of them:
-the `.vok` framework, which `vok publish --npm` generates as ES modules. `vok app.ts` runs the same files as native code
+the `.vok` framework, which `bin/vok publish --npm` of a checkout of the Vok source generates as ES modules. `vok app.ts` runs the same files as native code
 (below). [examples/apps/todo](https://github.com/vok-sh/vok/tree/main/examples/apps/todo/) is such an app:
 
 ```

@@ -132,9 +132,8 @@ Hello over TLS. q=two words
 
 - The test used a self-signed certificate, thus `curl -k`. Use a certificate from a certificate
   authority on a public server.
-- The server speaks HTTP/1.1, and HTTP/2 when the browser asks for it in the TLS handshake (ALPN). With
-  `TLS_DOMAINS` set, `Server.listen` also serves HTTP/3 (QUIC, UDP on the same port number) to a browser that has seen the
-  `alt-svc` header. A handler does not change. Several requests of a browser share one connection and do not wait for each other.
+- The server speaks HTTP/1.1, and HTTP/2 when the browser asks for it in the TLS handshake (ALPN). It does
+  not speak HTTP/3 yet. Several requests of a browser share one connection and do not wait for each other.
   `vok/acme` gets certificates from an ACME authority such as Let's Encrypt.
 ## Share requests among servers
 
