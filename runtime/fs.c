@@ -55,7 +55,9 @@
 #define FS_ENTRIES_KIND UINT32_C(0xfffffff2)
 /* NOWAIT_REFUSED: the file system refused RWF_NOWAIT for this file (ZFS: EOPNOTSUPP), so vok_fs_read_now no longer
  * tries it: each try cost a failed syscall before the pool read. */
-typedef struct {int fd;uint32_t permissions;int temporary_parent;char temporary_name[32];_Atomic int nowait_refused;} FileGrant;
+/* AT_HAND: whether a path below this folder may be looked up on the caller's thread (path_at_hand): 0 not known, 1 yes,
+ * -1 no. */
+typedef struct {int fd;uint32_t permissions;int temporary_parent;char temporary_name[32];_Atomic int nowait_refused,at_hand;} FileGrant;
 /* fchmodat(PARENT, NAME, MODE, AT_SYMLINK_NOFOLLOW). glibc before 2.32 refuses that flag without a call (EOPNOTSUPP),
  * and a release runs on 2.27: every installer publish failed there. This is 2.32's own emulation, on all versions. */
 static int chmod_entry(int parent,const char *name,mode_t mode) {
@@ -121,7 +123,7 @@ static int32_t close_grant(void *value) {
 }
 static int32_t add_grant(Vok_Resources *resources,int fd,uint32_t permissions,uint32_t kind,uint64_t world,Vok_Resource *output) {
     FileGrant *grant=malloc(sizeof(*grant));if(!grant){close(fd);return VOK_IO_MEMORY;}
-    grant->fd=fd;grant->permissions=permissions;grant->temporary_parent=-1;atomic_init(&grant->nowait_refused,0);
+    grant->fd=fd;grant->permissions=permissions;grant->temporary_parent=-1;atomic_init(&grant->nowait_refused,0);atomic_init(&grant->at_hand,0);
     int32_t error=vok_resource_add(resources,grant,kind,world,close_grant,output);
     if(error){close_grant(grant);return error;}return 0;
 }
@@ -788,11 +790,42 @@ static int32_t inspect_entry(int root,void *state) {
     if(result<0)return -errno;
     stat_values(&info,work->info);return 0;
 }
+/* The facts of PATH below GRANT, without a wait: 1 when INFO has them, 0 when the caller asks the blocking way. The kernel
+ * answers a lookup from its cache or not at all (RESOLVE_CACHED, Linux 5.12), never leaves the folder or follows a link,
+ * and stays on one file system, a local one, whose facts of an open file are in memory. A static file server asks this for
+ * each request: a hop to the I/O pool cost it more than the reply. */
+static int path_at_hand(FileGrant *grant,const char *path,struct stat *info) {
+#if defined(__linux__)
+    int known=atomic_load_explicit(&grant->at_hand,memory_order_relaxed);
+    if(known<0)return 0;
+    if(!known){
+        int64_t system[15];int local=syscall(SYS_fstatfs,grant->fd,system)==0;  /* struct statfs: its type is first */
+        /* ext, XFS, Btrfs, tmpfs, overlayfs, ZFS, F2FS: the kinds known to keep an open file's facts in memory. */
+        if(local)switch((uint32_t)system[0]){
+            case 0xef53u:case 0x58465342u:case 0x9123683eu:case 0x01021994u:case 0x794c7630u:case 0x2fc12fc1u:case 0xf2f52010u:break;
+            default:local=0;
+        }
+        atomic_store_explicit(&grant->at_hand,local?1:-1,memory_order_relaxed);if(!local)return 0;
+    }
+    /* RESOLVE_CACHED | BENEATH | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV; a link at the end is opened as itself. */
+    struct {uint64_t flags,mode,resolve;} how={O_PATH|O_NOFOLLOW|O_CLOEXEC,0,0x20|0x08|0x04|0x02|0x01};
+    int fd=(int)syscall(SYS_openat2,grant->fd,path,&how,sizeof how);
+    if(fd<0){if(errno==ENOSYS||errno==EPERM||errno==EINVAL)atomic_store_explicit(&grant->at_hand,-1,memory_order_relaxed);return 0;}
+    int found=fstat(fd,info)==0;close(fd);return found;
+#else
+    (void)grant;(void)path;(void)info;return 0;
+#endif
+}
 int32_t vok_fs_path_info(Vok_Resources *resources,Vok_FSCap cap,uint64_t world,const char *path,uint32_t length,int64_t out[4]) {
     memset(out,0,4*sizeof(*out));
     if(length&&!valid_path(path,length))return VOK_FS_PATH;
     MetadataWork work;if(length)memcpy(work.path,path,length);work.path[length]=0;work.info=out;
-    return with_directory(resources,cap,world,VOK_FS_READ,'i',path,length,inspect_entry,&work);
+    Vok_Borrow borrow={0};int32_t error=vok_resource_borrow(resources,cap,FS_CAP_KIND,world,0,&borrow);if(error)return error;
+    FileGrant *grant=borrow.value;vok_inputs_note('i',grant->fd,path,length);struct stat info;
+    if((grant->permissions&VOK_FS_READ)!=VOK_FS_READ)error=VOK_FS_DENIED;
+    else if(length&&path_at_hand(grant,work.path,&info))stat_values(&info,out);
+    else error=at_root(grant->fd,inspect_entry,&work);
+    int32_t returned=vok_resource_return(resources,&borrow);return error?error:returned;
 }
 int32_t vok_fs_file_info(Vok_Resources *resources,Vok_File file,uint64_t world,int64_t out[4]) {
     memset(out,0,4*sizeof(*out));Vok_Borrow borrow={0};
@@ -1001,7 +1034,7 @@ int32_t vok_fs_temporary(Vok_Resources *resources,uint64_t world,Vok_FSCap *out,
     FileGrant *grant=malloc(sizeof(*grant));
     if(!grant){close(fd);close(parent);rmdir(path);return VOK_IO_MEMORY;}
     grant->fd=fd;grant->permissions=15;grant->temporary_parent=parent;strcpy(grant->temporary_name,name);
-    atomic_init(&grant->nowait_refused,0);
+    atomic_init(&grant->nowait_refused,0);atomic_init(&grant->at_hand,0);
     int32_t error=vok_resource_add(resources,grant,FS_CAP_KIND,world,close_grant,out);
     if(error)close_grant(grant);return error;
 }
