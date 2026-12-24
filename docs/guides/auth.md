@@ -137,8 +137,9 @@ routes.push(...Auth.routes(site));
 - With `email: false`, a person signs in only with a provider, a passkey or a team's single sign-on: the panel has no
   email form, and the link, sign-up, verify and reset pages are not served.
 - `vouched` makes the account of a provider's identity, when the app does more than `Auth.signInWithIdentity` (a
-  workspace for a new account, the provider's token). `admit` is the app's own check of a person whom any sign-in found,
-  before the second step and the session: a response stops the sign-in.
+  workspace for a new account, the provider's token). `joins` does the same around the account that a sign-up or a first
+  mailed link makes: it calls `make`, or throws a refusal, which the page shows. `admit` is the app's own check of a
+  person whom any sign-in found, before the second step and the session: a response stops the sign-in.
 - `Auth.person(site, context, request, now)` is the signed-in person of a request, or nothing. A page checks it.
 
 The link starts with `origin`, never with the request's `Host`, which a client chooses. Call `Auth.install(db)` once
