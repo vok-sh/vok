@@ -15,18 +15,25 @@ the checksum in `run.js` or `test.js`.
 
 ## Measure
 
-One run of one program says little: a run on a busy machine can be 20% off. A number that we publish comes from these
-two programs.
+One run of one program says little: a run on a busy machine can be 20% off. `rounds.vok` runs each test with each program in
+turn, and moves the first place on in each round. RUST, C and GOOSE are the programs of the suite, built with its own Docker
+files and `prod` flags.
 
 ```sh
-bin/vok run bench/compiler/langarena/rounds.vok 5 LangArena/run.js vok=/tmp/langarena rust=RUST c=C goose=GOOSE > runs.txt
-bin/vok run bench/compiler/langarena/score.vok runs.txt LangArena/results/2026-11-28-kostya-ms7c37.js
+export LANGARENA_CONFIG=LangArena/run.js LANGARENA_PROGRAMS="vok=/tmp/langarena rust=RUST c=C goose=GOOSE"
+bin/vok bench run compiler/langarena
 ```
 
-- `rounds.vok` runs each test with each program in turn, and moves the first place on in each round. RUST, C and GOOSE are
-  the programs of the suite, built with its own Docker files and `prod` flags.
-- `score.vok` takes the median of the rounds and applies the formula of the suite's `docs/gen.rb`. It scales each local time
-  by Rust, measured beside it, to the machine of the board. The result is a projection. It is not a rank on the board.
+On a benchmark host, keep the output of `rounds.vok` and record it in a checkout. VOK_BENCH_BUILD is the commit of the Vok
+program:
+
+```sh
+VOK_BENCH_BUILD=COMMIT vok run bench/compiler/langarena/rounds.vok 5 $LANGARENA_CONFIG $LANGARENA_PROGRAMS > runs.txt
+VOK_BENCH_REPORTED=runs.txt bin/vok bench record compiler/langarena
+```
+
+`score.vok runs.txt LangArena/results/FILE.js` estimates the place on the board: it applies the formula of the suite's
+`docs/gen.rb` to times that it scales by Rust to the machine of the board. It is for our own planning. No record has it.
 
 ## Results
 
