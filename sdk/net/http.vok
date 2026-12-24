@@ -990,7 +990,9 @@ export function bounded(handler: (request: Request) => ReplyPlan): (request: Req
  * the caller's span when the request carries a traceparent. It ends with the plan: the writes and the peer's
  * acknowledgement that follow are the I/O records of the task. */
 export function answered(request: Request, handler: (request: Request) => ReplyPlan): ReplyPlan {
-    if (!Profile.recording()) { return handler(request); }
+    return Profile.recording() ? recorded(request, handler) : handler(request);
+}
+function recorded(request: Request, handler: (request: Request) => ReplyPlan): ReplyPlan {
     const name = `${request.method} ${pathOf(request)}`;
     const t = traceOf(request.headers);
     let span: Profile.Span;
@@ -1047,9 +1049,104 @@ export function dateField(name: string, ms: i64, kept: Ref<Dated>): bytes {
 export function chunkHead(out: mut bytes, size: i64): void { out += utf8(Text.radix(u64(size), 16)); out += b"\r\n"; }
 /** The bytes a turn's reply buffer starts with. */
 const REPLY_ROOM: i64 = 496;
+/** The next request of C into REQUEST, read whole for a handler; no method when the client closed cleanly. How its body is framed
+ * goes into FRAMING, and into RECEIVE the exchange that takes it instead of the handler. FLUSHED: no earlier reply waits to be
+ * written. The results are written where the turn keeps them: a record of them was copied three times. */
+function received(
+    c: mut Connection, request: mut Request, framing: mut Framing, receive: mut Option<ExchangeHandler>, peer: string, descriptor: i64,
+    head: Option<RequestHead>, flushed: bool
+): void throws HttpError {
+    const found = readHead(c, peer);
+    if (found.start === found.stop) { return; }
+    const first = requestLine(c, found.start, found.stop, hasOption(found.headers, "close"));
+    // A server's HTTP/1.1 request names its host once (RFC 9112 3.2). The head reader does not ask it: a
+    // Feed's reader decides for itself, as Node's server does in its own code.
+    if (found.hosts !== 1 && !c.http10) { throw failure(STATUS_BAD_REQUEST, "HTTP/1.1 request must have a single Host header"); }
+    request.method = first.method; request.path = first.path; request.headers = found.headers;
+    if (descriptor >= 0) { request.client = descriptor; }
+    // A request without either framing header has no body (RFC 9112 6.3).
+    if (found.framed || head !== undefined) {
+        const rest = admitted(c, request, head, flushed); request.body = rest.body; framing = rest.framing; receive = rest.receive;
+    }
+}
+/** What a turn does after `received` failed: it ends the connection, reads on where the request starts, or left the request to the
+ * connection's next turn. */
+const ENDS: i64 = 0; const READS_ON: i64 = 1; const LEFT: i64 = 2;
+function interrupted(stream: Stream, c: mut Connection, out: mut bytes, start: i64, error: HttpError): i64 {
+    if (error.code !== MORE) {
+        if (error.status > 0) { appendResponse(out, text(error.status, error.message), false, true, c.date); }
+        return ENDS;
+    }
+    // A full read cannot make progress if it is put back unchanged. A layered stream (TLS) cannot take bytes back: wait here.
+    if (c.buffer.length - start < READ_PIECE) { try { stream.unread(c.buffer.slice(start, c.buffer.length)); return LEFT; } catch {} }
+    try { stream.timeout(IDLE_MS); } catch {}
+    c.waits = true; c.at = start; return READS_ON;
+}
+/** The balancer's PROXY header at the start of a proxied connection, once: whether the turn goes on. Without it the first turn is
+ * refused; a header later is not HTTP. */
+function unproxied(set: Ready, stream: Stream, c: mut Connection): bool {
+    const h = proxyHeader(c.buffer);
+    if (h !== undefined) {
+        if (stream.fixPeer(h.address === "" ? stream.peer() : h.address)) {
+            c.buffer = c.buffer.slice(h.size, c.buffer.length);
+            if (c.buffer.length === 0) {
+                try { set.watch(stream); return false; } catch { /* not watched: the stream is closed below */ }
+                stream.dispose(); return false;
+            }
+        }
+    } else { if (stream.fixPeer(stream.peer())) { stream.dispose(); return false; } }
+    return true;
+}
+/** Writes what OUT has, with RESPONSE when that has a large body: from its own bytes after the head, as copying it behind the
+ * head cost a copy of every body (the 8gbit profile). False when the connection failed: it is closed. */
+function written(stream: Stream, c: Connection, out: mut bytes, response: Response, direct: bool): bool {
+    if (direct) { appendResponseStart(out, response.status, response.headers, response.body.length, c.closing, c.date); }
+    try { stream.write(out); out = b""; if (direct) { stream.write(response.body); } return true; } catch { stream.dispose(); return false; }
+}
+/** Runs RENDER, the streamed reply to REQUEST, on the connection C, after the replies in OUT, which it cannot overtake. Whether C is
+ * the turn's again; if not, it is closed or a session's. SERVED counts the reply. */
+function streamed(
+    stream: Stream, c: mut Connection, out: mut bytes, request: Request, framing: Framing, render: ExchangeHandler, served: mut i64
+): bool {
+    if (out.length > 0) { try { stream.write(out); out = b""; } catch { stream.dispose(); return false; } }
+    try { stream.timeout(IDLE_MS); } catch {}
+    c.waits = true; const head = request.method === "HEAD";
+    let exchange: Exchange = {
+        request, _c: c, _f: framing, _started: false, _size: 0, _written: 0, _head: head, _finished: false, _mux: undefined, _defaults: []
+    };
+    let done = false;
+    try { done = render(exchange); } catch (error) {
+        // An uncommitted failure can answer once. A committed failure only truncates; never append another status.
+        if (!exchange._started && error.status >= STATUS_BAD_REQUEST && error.status <= MAX_RESPONSE_STATUS) {
+            appendResponse(out, text(error.status, error.message), head, true, c.date);
+            try { stream.write(out); } catch {}
+        }
+        if (!exchange._c.left()) { stream.dispose(); } return false;
+    }
+    if (exchange._c.left()) { served += 1; return false; }
+    if (!done || !exchange._finished) { stream.dispose(); return false; }
+    served += 1; c = exchange._c;
+    if (!exchange._f.done) { c.closing = true; }
+    c.waits = false; return true;
+}
+/** The reply to REQUEST, by RECEIVE or by HANDLER, into OUT or on the connection C. Whether C is the turn's still. */
+function replied(
+    stream: Stream, c: mut Connection, out: mut bytes, request: Request, framing: Framing, receive: Option<ExchangeHandler>,
+    handler: (request: Request) => ReplyPlan, served: mut i64
+): bool {
+    const plan = receive !== undefined ? progressive(receive) : answered(request, handler);
+    if (plan.kind === "buffered") {
+        served += 1; const response = plan.response; const head = request.method === "HEAD";
+        const direct = response.body.length >= DIRECT_BODY && !head && !noBody(response.status);
+        if (!direct) { appendResponse(out, response, head, c.closing, c.date); if (out.length < MOST_PIECE) { return true; } }
+        return written(stream, c, out, response, direct);
+    }
+    try { return streamed(stream, c, out, request, framing, plan.render, served); } finally { plan.dispose(); }
+}
 /** Batch buffered replies in one write. A progressive reply flushes the batch
  * and borrows the same connection. Return unfinished input to the Ready set,
- * or wait here for a large body, with the idle limit. */
+ * or wait here for a large body, with the idle limit. What few requests need stands in functions of its own: each turn
+ * makes and drops every value that this one names. */
 function turn(
     set: Ready,
     stream: Stream,
@@ -1057,157 +1154,36 @@ function turn(
     head: Option<RequestHead>,
     sockets: Ref<Sockets>
 ): i64 {
-    let c: Connection = {
-        stream, buffer: b"", at: 0, closing: false, waits: false, http10: false, date: dateLine(set),
-        since: -1, got: 0, sockets
-    };
     let limit = MOST_HEAD + MOST_BODY;
     if (head !== undefined) { limit = READ_PIECE; try { stream.timeout(IDLE_MS); } catch {} }
-    c.buffer = stream.read(limit).valueOr(c.buffer);
-    if (set.proxied()) {
-        // The balancer's PROXY header starts the connection, once. Without it the first turn is refused; a header later is not HTTP.
-        const h = proxyHeader(c.buffer);
-        if (h !== undefined) {
-            if (stream.fixPeer(h.address === "" ? stream.peer() : h.address)) {
-                c.buffer = c.buffer.slice(h.size, c.buffer.length);
-                if (c.buffer.length === 0) {
-                    try { set.watch(stream); return 0; } catch { /* not watched: the stream is closed below */ }
-                    stream.dispose();
-                    return 0;
-                }
-            }
-        } else { if (stream.fixPeer(stream.peer())) { stream.dispose(); return 0; } }
-    }
+    let c: Connection = {
+        stream, buffer: stream.read(limit).valueOr(b""), at: 0, closing: false, waits: false, http10: false, date: dateLine(set),
+        since: -1, got: 0, sockets
+    };
+    if (set.proxied() && !unproxied(set, stream, c)) { return 0; }
     if (c.buffer.length === 0) { stream.dispose(); return 0; }
     if (prefaced(c)) { return serveH2(c, handler, head, (): bytes => { return dateOf(dateLine(set)); }); }
     // The same for every request of the connection, and each a call.
     const peer = stream.peer(); const descriptor = stream.descriptor();
     // Room for a head and a small body, so a reply is not moved as its lines are appended.
     let out: bytes = Vec.withCapacity<u8>(REPLY_ROOM);
-    let served: i64 = 0;
-    let open = true;
-    let more = true;
+    let served: i64 = 0; let open = true; let more = true;
     while (open && more) {
         if (c.since === 0) { c.since = -1; c.got = 0; }
-        const start = c.at;
-        let request: Request = { method: "", path: "", headers: [], body: b"" };
+        const start = c.at; let request: Request = { method: "", path: "", headers: [], body: b"" };
         let framing = Framing(false, false, 0, false, true); let receive: Option<ExchangeHandler> = undefined;
-        let taken = false;
-        try {
-            const found = readHead(c, peer);
-            if (found.start !== found.stop) {
-                const first = requestLine(c, found.start, found.stop, hasOption(found.headers, "close"));
-                // A server's HTTP/1.1 request names its host once (RFC 9112 3.2). The head reader does not ask it: a
-                // Feed's reader decides for itself, as Node's server does in its own code.
-                if (found.hosts !== 1 && !c.http10) {
-                    throw failure(STATUS_BAD_REQUEST, "HTTP/1.1 request must have a single Host header");
-                }
-                request = { method: first.method, path: first.path, headers: found.headers, body: b"" };
-                if (descriptor >= 0) { request.client = descriptor; }
-                // A request without either framing header has no body (RFC 9112 6.3).
-                if (found.framed || head !== undefined) {
-                    const rest = admitted(c, request, head, out.length === 0);
-                    framing = rest.framing; receive = rest.receive; request.body = rest.body;
-                }
-            }
-            // The request is read: only its handler limits what it still takes, with IDLE_MS for each read and write.
-            if (c.since > 0 && c.got > 0) { try { stream.timeout(IDLE_MS); } catch {} }
-            c.since = 0;
-            taken = true;
-        } catch (error) {
-            if (error.code !== MORE) {
-                if (error.status > 0) {
-                    appendResponse(out, text(error.status, error.message), false, true, c.date);
-                }
-                open = false;
-            } else if (c.buffer.length - start >= READ_PIECE) {
-                // A full read cannot make progress if it is put back unchanged.
-                try { stream.timeout(IDLE_MS); } catch {}
-                c.waits = true;
-                c.at = start;
-            } else {
-                try { stream.unread(c.buffer.slice(start, c.buffer.length)); more = false; } catch {
-                    // A layered stream (TLS) cannot take bytes back: wait here.
-                    try { stream.timeout(IDLE_MS); } catch {}
-                    c.waits = true;
-                    c.at = start;
-                }
-            }
+        try { received(c, request, framing, receive, peer, descriptor, head, out.length === 0); } catch (error) {
+            const next = interrupted(stream, c, out, start, error);
+            if (next === ENDS) { open = false; } else if (next === LEFT) { more = false; }
+            continue;
         }
-        if (!taken) { continue; }
-        if (request.method.length === 0) { more = false; } else {
-            const exchanger = receive;
-            const plan = exchanger !== undefined ? progressive(exchanger) : answered(request, handler);
-            try { match (plan) {
-                ReplyPlan.buffered(response) => {
-                    served += 1;
-                    if (
-                        request.method !== "HEAD"
-                            && !noBody(response.status)
-                            && response.body.length >= DIRECT_BODY
-                    ) {
-                        // A large body goes from its own bytes after the head: copying it behind the head cost
-                        // a copy of every body (the 8gbit profile).
-                        appendResponseStart(
-                            out, response.status, response.headers, response.body.length, c.closing, c.date
-                        );
-                        try { stream.write(out); out = b""; } catch { stream.dispose(); return served; }
-                        try { stream.write(response.body); } catch { stream.dispose(); return served; }
-                    } else { appendResponse(out, response, request.method === "HEAD", c.closing, c.date); }
-                    if (out.length >= MOST_PIECE) {
-                        try { stream.write(out); out = b""; } catch { stream.dispose(); return served; }
-                    }
-                }
-                ReplyPlan.progressive(render, released) => {
-                    // A progressive reply cannot overtake earlier pipelined replies.
-                    if (out.length > 0) {
-                        try { stream.write(out); out = b""; } catch { stream.dispose(); return served; }
-                    }
-                    try { stream.timeout(IDLE_MS); } catch {}
-                    c.waits = true;
-                    let exchange: Exchange = {
-                        request,
-                        _c: c,
-                        _f: framing,
-                        _started: false,
-                        _size: 0,
-                        _written: 0,
-                        _head: request.method === "HEAD",
-                        _finished: false,
-                        _mux: undefined,
-                        _defaults: []
-                    };
-                    let done = false;
-                    try { done = render(exchange); } catch (error) {
-                        // An uncommitted failure can answer once. A committed
-                        // failure only truncates; never append another status.
-                        if (
-                            !exchange._started
-                                && error.status >= STATUS_BAD_REQUEST
-                                && error.status <= MAX_RESPONSE_STATUS
-                        ) {
-                            appendResponse(
-                                out,
-                                text(error.status, error.message),
-                                request.method === "HEAD",
-                                true,
-                                c.date
-                            );
-                            try { stream.write(out); } catch {}
-                        }
-                        if (!exchange._c.left()) { stream.dispose(); } return served;
-                    }
-                    if (exchange._c.left()) { return served + 1; }
-                    if (!done || !exchange._finished) { stream.dispose(); return served; }
-                    served += 1;
-                    c = exchange._c;
-                    if (!exchange._f.done) { c.closing = true; }
-                    c.waits = false;
-                }
-            } } finally { plan.dispose(); }
-            open = !c.closing;
-            more = c.at < c.buffer.length;
-        }
+        // The request is read: only its handler limits what it still takes, with IDLE_MS for each read and write.
+        if (c.since > 0 && c.got > 0) { try { stream.timeout(IDLE_MS); } catch {} }
+        c.since = 0;
+        if (request.method.length === 0) { break; }
+        if (!replied(stream, c, out, request, framing, receive, handler, served)) { return served; }
+        open = !c.closing;
+        more = c.at < c.buffer.length;
     }
     if (open) { try { set.answer(stream, out); return served; } catch { stream.dispose(); return served; } }
     if (out.length > 0) { try { stream.write(out); } catch {} }
@@ -2802,16 +2778,40 @@ export function query(request: Request): Params throws HttpError {
     if (at < 0) { return { names: [], values: [] }; }
     return decodePairs(request.path, at + 1);
 }
+/** The place of the "?" that starts the query of the path DATA, or -1: most stand in the first block. */
+function queryMark(data: bytes): i64 {
+    const n = data.length; if (JAVASCRIPT || n === 0) { return data.indexOf(b"?", 0); }
+    let hits = bitmask(blockAt(data, 0, n) === u8x32(63u)); if (n < 32) { hits = hits & ((1u << u64(n)) - 1u); }
+    if (hits !== 0u) { return hits.trailingZeros(); }
+    return n <= 32 ? -1 : data.indexOf(b"?", 32);
+}
+/** valueAt for a query DATA[FROM, N) of fewer than 32 bytes: the bytes that start a part, begin as WANTED does and have a "=" or the
+ * part's end after its length are few, so mostly one place is compared. */
+function valueInBlock(data: bytes, from: i64, n: i64, wanted: bytes): ValuePlace {
+    const v = blockAt(data, from, n); const size = u64(n - from); const inside = (1u << size) - 1u; const m = u64(wanted.length);
+    if ((bitmask((v === u8x32(37u)) | (v === u8x32(43u))) & inside) !== 0u) { return { from: -2, to: -2 }; }
+    const ends = bitmask(v === u8x32(38u)) & inside | 1u << size; const equals = bitmask(v === u8x32(61u)) & inside;
+    let places = bitmask(v === u8x32(wanted[0])) & (ends << 1u | 1u) & (equals | ends) >> m & inside;
+    while (places !== 0u) {
+        const lane = u64(places.trailingZeros()); places = places & (places - 1u);
+        // A name ends at the first "=" and at a "&", so a WANTED with one matches nothing.
+        if (((equals | ends) >> lane & (1u << m) - 1u) !== 0u || !data.startsWith(wanted, from + i64(lane))) { continue; }
+        const stop = lane + m; const to = stop + u64((ends >> stop).trailingZeros());
+        return { from: from + i64(stop === to ? stop : stop + 1u), to: from + i64(to) };
+    }
+    return { from: -1, to: -1 };
+}
 /** Where the first value of NAME lies in the query of PATH: its bytes FROM..TO, or FROM -1 when the query does not have
  * it, or -2 when the query must be decoded whole: it has an escape or a "+", or is long. */
 type ValuePlace = { from: i64; to: i64; };
 function valueAt(data: bytes, wanted: bytes): ValuePlace {
-    const n = data.length; const at = data.indexOf(b"?", 0);
+    const n = data.length; const at = queryMark(data);
     if (at < 0) { return { from: -1, to: -1 }; }
     if (n - at > MAX_FORM_FIELDS || JAVASCRIPT) { return { from: -2, to: -2 }; }
+    const m = wanted.length; if (n - at <= 32 && m > 0 && m < 32) { return valueInBlock(data, at + 1, n, wanted); }
     let found: ValuePlace = { from: -1, to: -1 }; let start = at + 1; let equals: i64 = -1; let block = at + 1;
     // A name of one block is compared in one step.
-    const m = wanted.length; const name = blockAt(wanted, 0, m); const all = m < 32 ? (1u << u64(m)) - 1u : 0u;
+    const name = blockAt(wanted, 0, m); const all = m < 32 ? (1u << u64(m)) - 1u : 0u;
     while (true) {
         const v = blockAt(data, block, n);
         if (bitmask((v === u8x32(37u)) | (v === u8x32(43u))) !== 0u) { return { from: -2, to: -2 }; }
@@ -4775,11 +4775,12 @@ export type Routed<T> = { target: T; params: Params; };
 type RoutePart = { literal: string; name: string; rest: bool; };
 type RouteSpec = { method: string; pattern: string; };
 type RoutePlan = { declaration: RouteSpec; parts: Vec<RoutePart>; };
-type RouteNode = { literals: Map<string, i64>; parameter: i64; rest: i64; methods: Map<string, i64>; allow: string; };
-/** _exact: the node of each pattern without a parameter or an escape, by its whole text. */
-type RouteGraph = {
-    _plans: Vec<RoutePlan>; _nodes: Vec<RouteNode>; _registered: Map<string, i64>; _exact: Map<string, i64>;
-};
+/** METHODS: the few methods of the node's routes, and ROUTES their indexes. */
+type RouteNode = { literals: Map<string, i64>; parameter: i64; rest: i64; methods: Vec<string>; routes: Vec<i64>; allow: string; };
+/** The patterns without a parameter or an escape, each with its node, and SLOTS, the table that finds one by the bytes of a
+ * request's path where they stand (exactNode): 1 more than its index, or 0. */
+type ExactRoutes = { patterns: Vec<string>; nodes: Vec<i64>; slots: Vec<i64>; };
+type RouteGraph = { _plans: Vec<RoutePlan>; _nodes: Vec<RouteNode>; _registered: Map<string, i64>; _exact: ExactRoutes; };
 type RouteSelection = { index: i64; params: Params; };
 /** The compiled routes. Make it once with `router` before serving. */
 export type Router<T> = { _targets: Vec<T>; _graph: RouteGraph; };
@@ -4795,7 +4796,39 @@ export const MAX_ROUTE_PATH: i64 = 8192;
 /** The most segments in one request path. */
 export const MAX_ROUTE_SEGMENTS: i64 = 128;
 
-function routeNode(): RouteNode { return RouteNode(new Map<string, i64>(), -1, -1, new Map<string, i64>(), ""); }
+function routeNode(): RouteNode { return RouteNode(new Map<string, i64>(), -1, -1, [], [], ""); }
+/** The route of METHOD at NODE, or -1. */
+function methodRoute(node: RouteNode, method: string): i64 {
+    for (const k of range(0, node.methods.length)) { if (node.methods[k] === method) { return node.routes[k]; } }
+    return -1;
+}
+/** A hash of the first N bytes of DATA by the first and the last eight: the routes are the server's own, so no peer chooses them. */
+function pathHash(data: bytes, n: i64): u64 {
+    let word = u64(n);
+    if (n >= 8) { word = data.readU64LE(0) ^ data.readU64LE(n - 8).wrappingMul(0x9e3779b97f4a7c15u) ^ word; }
+    else { for (const k of range(0, n)) { word = word << 8u ^ data[k]; } }
+    return word.wrappingMul(0xd6e8feb86659fd93u) >> 32u;
+}
+/** The node of the pattern that is the first N bytes of DATA, or -1. */
+function exactNode(exact: ExactRoutes, data: bytes, n: i64): i64 {
+    const mask = exact.slots.length - 1; let at = i64(pathHash(data, n)) & mask;
+    while (exact.slots[at] !== 0) {
+        const k = exact.slots[at] - 1; const pattern = utf8(exact.patterns[k]);
+        if (pattern.length === n && data.startsWith(pattern, 0)) { return exact.nodes[k]; }
+        at = (at + 1) & mask;
+    }
+    return -1;
+}
+/** SLOTS of EXACT from its patterns: at most half are taken, so each search ends. */
+function exactSlots(exact: mut ExactRoutes): void {
+    let size: i64 = 8; while (size < 2 * exact.patterns.length) { size *= 2; }
+    exact.slots = new Array(size).fill(0);
+    for (const k of range(0, exact.patterns.length)) {
+        const data = utf8(exact.patterns[k]); let at = i64(pathHash(data, data.length)) & (size - 1);
+        while (exact.slots[at] !== 0) { at = (at + 1) & (size - 1); }
+        exact.slots[at] = k + 1;
+    }
+}
 function routeKey(method: string, pattern: string): string { return `${method}\n${pattern}`; }
 function routeMethod(method: string): bool {
     const data = utf8(method);
@@ -4910,7 +4943,7 @@ export function mount<T, U>(prefix: string, declarations: Vec<Route<T>>, target:
 /** Type-independent compilation remains private native code. Public generic
  * glue carries only target values, never parser or graph construction source. */
 function routeCompile(declarations: Vec<RouteSpec>): RouteGraph throws string {
-    let compiled = RouteGraph([], [routeNode()], new Map<string, i64>(), new Map<string, i64>());
+    let compiled = RouteGraph([], [routeNode()], new Map<string, i64>(), ExactRoutes([], [], []));
     for (const declaration of declarations) {
         if (!routeMethod(declaration.method)) {
             throw `Invalid uppercase route method: ${declaration.method}`;
@@ -4939,25 +4972,27 @@ function routeCompile(declarations: Vec<RouteSpec>): RouteGraph throws string {
             }
             node = next;
         }
-        if (compiled._nodes[node].methods.has(declaration.method)) {
+        if (methodRoute(compiled._nodes[node], declaration.method) >= 0) {
             throw `Ambiguous route: ${declaration.method} ${declaration.pattern}`;
         }
         const index = compiled._plans.length;
-        compiled._nodes[node].methods.set(declaration.method, index);
+        compiled._nodes[node].methods.push(declaration.method); compiled._nodes[node].routes.push(index);
         compiled._registered.set(key, index);
         if (parts.every(p => p.name.byteLength === 0) && !declaration.pattern.includes("%")) {
-            compiled._exact.set(declaration.pattern, node);
+            if (!compiled._exact.patterns.includes(declaration.pattern)) {
+                compiled._exact.patterns.push(declaration.pattern); compiled._exact.nodes.push(node);
+            }
         }
         compiled._plans.push({ declaration, parts });
     }
     for (const index of range(0, compiled._nodes.length)) {
-        let methods = compiled._nodes[index].methods.keys();
-        if (compiled._nodes[index].methods.has("GET") && !compiled._nodes[index].methods.has("HEAD")) {
+        let methods = compiled._nodes[index].methods;
+        if (methods.includes("GET") && !methods.includes("HEAD")) {
             methods.push("HEAD");
         }
         compiled._nodes[index].allow = methods.toSorted((a, b) => { return a < b; }).join(", ");
     }
-    return compiled;
+    exactSlots(compiled._exact); return compiled;
 }
 
 type RouteCursor = { node: i64; position: i64; };
@@ -4975,7 +5010,7 @@ function routeTerminal(nodes: Vec<RouteNode>, segments: Vec<string>): i64 {
         used -= 1;
         const cursor = stack[used];
         const node = nodes[cursor.node];
-        if (cursor.position === segments.length && node.methods.size() > 0) { return cursor.node; }
+        if (cursor.position === segments.length && node.methods.length > 0) { return cursor.node; }
         // LIFO order: literal first, then a nonempty capture, then the rest.
         if (node.rest >= 0) { routePush(stack, used, node.rest, segments.length); }
         if (cursor.position < segments.length) {
@@ -5009,10 +5044,11 @@ export function Router.resolve<T>(self: Router<T>, request: Request): Routed<T> 
     return Routed<T>(self._targets[selected.index], selected.params);
 }
 function routeResolve(graph: RouteGraph, request: Request): RouteSelection throws Response {
+    // The literal of a segment wins over a parameter, so a path that is a whole pattern needs no search, and no copy.
+    const whole = utf8(request.path); const query = queryMark(whole);
+    const exact = exactNode(graph._exact, whole, query < 0 ? whole.length : query);
+    if (exact >= 0) { return { index: routeSelect(graph, exact, request), params: { names: [], values: [] } }; }
     const path = pathOf(request);
-    // The literal of a segment wins over a parameter, so a path that is a whole pattern needs no search.
-    const exact = graph._exact.get(path);
-    if (exact !== undefined) { return routeSelect(graph, exact, request, []); }
     if (path.byteLength > MAX_ROUTE_PATH) { throw text(414, "URI too long"); }
     if (!path.startsWith("/") || path.includes("#") || !routeBytes(path)) {
         throw text(400, "Invalid request path");
@@ -5032,16 +5068,14 @@ function routeResolve(graph: RouteGraph, request: Request): RouteSelection throw
     }
     const terminal = routeTerminal(graph._nodes, segments);
     if (terminal < 0) { throw text(404, "not found"); }
-    return routeSelect(graph, terminal, request, segments);
+    const index = routeSelect(graph, terminal, request);
+    return { index, params: routeParams(graph._plans[index].parts, segments) };
 }
-/** The route of the request's method at the node AT, whose path has SEGMENTS. */
-function routeSelect(graph: RouteGraph, at: i64, request: Request, segments: Vec<string>): RouteSelection throws Response {
-    let selected = graph._nodes[at].methods.get(request.method);
-    if (request.method === "HEAD" && selected === undefined) { selected = graph._nodes[at].methods.get("GET"); }
-    const index = selected;
-    if (index !== undefined) {
-        return { index, params: routeParams(graph._plans[index].parts, segments) };
-    } else { throw withHeader(text(405, "method not allowed"), "allow", graph._nodes[at].allow); }
+/** The route of the request's method at the node AT. */
+function routeSelect(graph: RouteGraph, at: i64, request: Request): i64 throws Response {
+    let index = methodRoute(graph._nodes[at], request.method);
+    if (index < 0 && request.method === "HEAD") { index = methodRoute(graph._nodes[at], "GET"); }
+    if (index >= 0) { return index; } else { throw withHeader(text(405, "method not allowed"), "allow", graph._nodes[at].allow); }
 }
 /** The path of this route with PARAMS: the declaration is the one source of
  * a link, not a second pattern string. Capture values are decoded values: a
