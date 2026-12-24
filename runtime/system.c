@@ -160,6 +160,7 @@ struct Ready {
     int64_t idle, failed;  /* idle limit in ms (0: none); why accepting stopped */
     uint64_t stamp; int64_t stamp_length, stamp_second;  /* bytes kept for one second of the wall clock (vok_system_ready_stamp) */
     int64_t looked, timed; int64_t taken, pace;  /* when the loop last ran for wait() and when the clock was last read, the connections taken since, and after how many it is read (ready_look) */
+    uint32_t idle_least, spare; int64_t idle_since;  /* the fewest tasks that waited in wait() since IDLE_SINCE, and how many of the time before may end (vok_system_ready_spare) */
     int asked;  /* a request for more workers waits for its answer (vok_system_ready_short) */
     Vok_IOOp *timer;
     Vok_Task *closer;
@@ -1928,7 +1929,9 @@ static void ready_push(Stream *stream) {
     stream->queued = 1; stream->next_ready = NULL;
     if (ready->tail) ready->tail->next_ready = stream; else ready->head = stream;
     ready->tail = stream;
-    if (ready->waiter_count) vok_task_wake(ready->waiters[--ready->waiter_count]);
+    if (!ready->waiter_count) return;
+    vok_task_wake(ready->waiters[--ready->waiter_count]);
+    if (ready->waiter_count < ready->idle_least) ready->idle_least = ready->waiter_count;
 }
 static void ready_accept_next(Ready *ready);
 /* A crossing channel in a set (Ready.channel) is reported when another thread changes it: its send signals the set's
@@ -2119,7 +2122,7 @@ int64_t vok_system_write_soon(int32_t *status, Vok_Context *context, int64_t han
     return written == UV_EAGAIN ? 0 : written;
 }
 /* Writes LENGTH bytes to the connection and watches it (vok_system_ready_watch). While another connection of the set is
- * ready too, a small answer waits for the others' and leaves with them in one system call (vok_tcp_send_soon): the answer
+ * ready too, or another task of the thread is (handlers that waited for the same time), a small answer waits for the others' and leaves with them in one system call (vok_tcp_send_soon): the answer
  * to the last ready one sends them all, and so does a wait for the next. When the thread does other work first, a thread of the
  * runtime sends them after a millisecond or two (io.c guard_loop). 0, or a negative code. */
 int64_t vok_system_ready_answer(int32_t *status, Vok_Context *context, int64_t handle, int64_t connection, int64_t address, int64_t length) {
@@ -2127,7 +2130,7 @@ int64_t vok_system_ready_answer(int32_t *status, Vok_Context *context, int64_t h
     Stream *self = find(status, handle, 1u << READY); Stream *stream = self ? find(status, connection, 1u << TCP_STREAM | 1u << CHANNEL) : NULL;
     if (!stream) return 0;
     if (length > 0) {
-        int64_t written = send_soon(context, stream, address, length, !self->group->head);
+        int64_t written = send_soon(context, stream, address, length, !self->group->head && !vok_task_others(context));
         if (written == UV_EAGAIN) written = vok_system_write(status, context, connection, address, length);
         if (*status) return 0;
         if (written < 0) return written;
@@ -2140,6 +2143,23 @@ int64_t vok_system_ready_answer(int32_t *status, Vok_Context *context, int64_t h
 int64_t vok_system_ready_idle(int32_t *status, Vok_Context *context, int64_t handle) {
     (void)context; Stream *self = find(status, handle, 1u << READY);
     return self ? (int64_t)self->group->waiter_count : 0;
+}
+/* 1 when the caller, a task that serves a set, may end: LEAST others wait, and they were more than the set used at its busiest
+ * in the last READY_SPARE_NS, or they are more than READY_SPARE_MOST. Handlers that wait together end together too: by the number
+ * that waits now alone, a third of the requests ended a task and started another. */
+enum { READY_SPARE_NS = 1000000000, READY_SPARE_MOST = 1024 };
+int64_t vok_system_ready_spare(int32_t *status, Vok_Context *context, int64_t handle, int64_t least) {
+    (void)context; Stream *self = find(status, handle, 1u << READY);
+    if (!self || self->group->waiter_count < least) return 0;
+    Ready *ready = self->group;
+    if (ready->waiter_count >= READY_SPARE_MOST) return 1;
+    int64_t now = vok_clock_ns();
+    if (now - ready->idle_since >= READY_SPARE_NS) {
+        ready->spare = ready->idle_since && ready->idle_least > least / 2 ? ready->idle_least - (uint32_t)(least / 2) : 0;
+        ready->idle_least = ready->waiter_count; ready->idle_since = now;
+    }
+    if (!ready->spare) return 0;
+    ready->spare--; return 1;
 }
 /* How many tasks more should wait in wait(): 0 while one waits or a request for more is not answered yet, else 4 when a
  * connection is ready now and 1 when none is, and that is the request. ANSWERED ends the request. */
@@ -2230,7 +2250,8 @@ int64_t vok_system_ready_wait(int32_t *status, Vok_Context *context, int64_t han
             if (!grown) { *status = VOK_FAULT_MEMORY; return 0; }
             ready->waiters = grown; ready->waiter_capacity = capacity;
         }
-        vok_services_sends_flush(context->world_services);
+        /* The answers of the tasks that run next go with these; the loop sends them before it waits (vok_io_run). */
+        if (!vok_task_others(context)) vok_services_sends_flush(context->world_services);
         Vok_Task *me = vok_task_current(context);
         ready->waiters[ready->waiter_count++] = me;
         int32_t fault = vok_task_park(context);
