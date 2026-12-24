@@ -62,7 +62,11 @@ health run gives this machine one slot for those capabilities only. When no host
 (`test_share`): each slot that comes free takes some of the tests that are left, the longest first by `tests/seconds`, until
 none is left. One worker waits in the line of the slots at a time, so other commands keep their turn. The tests run on a copy
 of the tree as it was at the start, the output of each slot comes when it ends, and the counts are one sum. A test that no slot
-ran makes the run fail. A suite that takes minutes ends the run late whatever else is free: split it, as `tests/tools/bare`.
+ran makes the run fail. A command on a host ends with a line of its seconds (`slot_run`): the wait and the copy, then the tools, test programs, clang,
+links, compiler requests, store and locks, and the cores in use; `~/vok-remote/seconds.log` on the host keeps these lines. A slot
+uses every core that the others leave, and its share of them is how many tests it runs at once. One that uses less than 0.15 core
+for ten minutes is ended and names its processes (`VOK_SLOT_IDLE_MAX_SEC`).
+A suite that takes minutes ends the run late whatever else is free: split it, as `tests/tools/bare`.
 On a host that
 `bin/vok` placed for a test's needs and that lacks one, the runner fails it with `needs CAP: not on this host`. A run
 kept on this machine (`VOK_LOCAL=1`, or a machine with no fleet) does not run the tests whose needs it lacks: the
