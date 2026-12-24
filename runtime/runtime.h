@@ -123,6 +123,9 @@ static inline int32_t vok_fault_because(int32_t fault, const char *why) {
     vok_fault_reason(fault, (int64_t)(intptr_t)why, (int64_t)strlen(why)); return fault;
 }
 static inline void vok_fault_adding(const char *more) { vok_fault_more((int64_t)(intptr_t)more, (int64_t)strlen(more), -1); }
+/* A function that one part of the runtime sets when a program uses that part, and others call through it. `used`: LLVM 23 sees
+ * that such a variable only ever holds one function and calls that directly, and then every program links the part. */
+#define VOK_HOOK(type) static __attribute__((used)) _Atomic(type)
 /* What runs where a fault starts, in its innermost frame, before anything unwinds (fault.vok vok_fault_frame):
  * a function (context, the frame's name), or 0. */
 extern int64_t vok_fault_hook;

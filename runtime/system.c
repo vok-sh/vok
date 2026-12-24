@@ -254,25 +254,25 @@ typedef void (*AheadConsumeFn)(Stream *, size_t);
 typedef int32_t (*AheadResumeFn)(Stream *);
 typedef void (*LimitedFn)(Vok_Context *, Stream *, struct Limit *);
 
-static _Atomic(TcpCloseFn) tcp_close_hook;
-static _Atomic(TcpIoFn) tcp_read_hook;
-static _Atomic(TcpIoFn) tcp_write_hook;
-static _Atomic(FsIoFn) fs_read_hook;
-static _Atomic(FsIoFn) fs_write_hook;
-static _Atomic(TcpTryWriteFn) tcp_try_write_hook;
-static _Atomic(UdpCloseFn) udp_close_hook;
-static _Atomic(IoCancelFn) io_cancel_hook;
-static _Atomic(StreamCloseFn) notice_close_hook;
-static _Atomic(ReadyCloseFn) ready_close_hook;
-static _Atomic(LeaveSetFn) leave_set_hook;
-static _Atomic(StreamCloseFn) child_close_hook;
-static _Atomic(ChildKillFn) child_kill_hook;
-static _Atomic(ListeningFn) listener_listening_hook;
-static _Atomic(BufferReleaseFn) buffer_release_hook;
-static _Atomic(AheadWaitFn) ahead_wait_hook;
-static _Atomic(AheadConsumeFn) ahead_consume_hook;
-static _Atomic(AheadResumeFn) ahead_resume_hook;
-static _Atomic(LimitedFn) limited_hook;
+VOK_HOOK(TcpCloseFn) tcp_close_hook;
+VOK_HOOK(TcpIoFn) tcp_read_hook;
+VOK_HOOK(TcpIoFn) tcp_write_hook;
+VOK_HOOK(FsIoFn) fs_read_hook;
+VOK_HOOK(FsIoFn) fs_write_hook;
+VOK_HOOK(TcpTryWriteFn) tcp_try_write_hook;
+VOK_HOOK(UdpCloseFn) udp_close_hook;
+VOK_HOOK(IoCancelFn) io_cancel_hook;
+VOK_HOOK(StreamCloseFn) notice_close_hook;
+VOK_HOOK(ReadyCloseFn) ready_close_hook;
+VOK_HOOK(LeaveSetFn) leave_set_hook;
+VOK_HOOK(StreamCloseFn) child_close_hook;
+VOK_HOOK(ChildKillFn) child_kill_hook;
+VOK_HOOK(ListeningFn) listener_listening_hook;
+VOK_HOOK(BufferReleaseFn) buffer_release_hook;
+VOK_HOOK(AheadWaitFn) ahead_wait_hook;
+VOK_HOOK(AheadConsumeFn) ahead_consume_hook;
+VOK_HOOK(AheadResumeFn) ahead_resume_hook;
+VOK_HOOK(LimitedFn) limited_hook;
 
 /* Async file/cancel hooks: only registered by callers that already pull in libuv
  * (sockets, listeners, timers, spawn, sync/truncate, descriptor imports), so sync-only

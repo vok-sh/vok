@@ -57,11 +57,14 @@ void *memchr(const void *s, int c, size_t n) {
     return 0;
 }
 /* 128-bit products (i64 overflow checks, mul_high), from 32-bit halves so the
- * compiler does not call this again. */
+ * compiler does not call this again. LLVM 23 knows a product of halves as a 128-bit
+ * one and called this from itself: the empty asm hides the first half from it. */
 typedef unsigned __int128 u128;
 static uint64_t high64(uint64_t a, uint64_t b) {
     uint64_t a0 = (uint32_t)a, a1 = a >> 32, b0 = (uint32_t)b, b1 = b >> 32;
-    uint64_t low = a0 * b0, middle1 = a1 * b0 + (low >> 32), middle2 = a0 * b1 + (uint32_t)middle1;
+    uint64_t low = a0 * b0;
+    __asm__("" : "+r"(low));
+    uint64_t middle1 = a1 * b0 + (low >> 32), middle2 = a0 * b1 + (uint32_t)middle1;
     return a1 * b1 + (middle1 >> 32) + (middle2 >> 32);
 }
 u128 __multi3(u128 a, u128 b) {

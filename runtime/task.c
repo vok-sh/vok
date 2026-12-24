@@ -568,8 +568,8 @@ static pthread_cond_t watch_cond = PTHREAD_COND_INITIALIZER;
 static int watch_started;
 typedef int32_t (*BlockingWorkFn)(Vok_WorldServices *, Vok_NativeWork, void *, Vok_IOCallback, void *, Vok_IOOp **);
 typedef int32_t (*ParallelSignalOpenFn)(Vok_WorldServices *, int, Vok_IOCallback, void *, Vok_IOOp **);
-static _Atomic(BlockingWorkFn) blocking_work_hook;
-static _Atomic(ParallelSignalOpenFn) parallel_signal_open_hook;
+VOK_HOOK(BlockingWorkFn) blocking_work_hook;
+VOK_HOOK(ParallelSignalOpenFn) parallel_signal_open_hook;
 
 void vok_task_listening(int delta) {
     if (delta > 0) {
@@ -1035,7 +1035,7 @@ int64_t vok_task_phase(int64_t phase) {
     return (int64_t)(uintptr_t)prev;
 }
 typedef void (*Vok_HeapHookFn)(int64_t, int64_t, int64_t);
-static _Atomic(Vok_HeapHookFn) heap_collect_hook;
+VOK_HOOK(Vok_HeapHookFn) heap_collect_hook;
 void vok_heap_register_collect(Vok_HeapHookFn fn) {
     atomic_store_explicit(&heap_collect_hook, fn, memory_order_release);
 }
@@ -2352,7 +2352,7 @@ typedef void (*LiveSignalFn)(Vok_IOOp *);
 static pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t live_revision;
 static Waiter *live_waiters;
-static _Atomic(LiveSignalFn) live_signal_hook;
+VOK_HOOK(LiveSignalFn) live_signal_hook;
 void vok_live_notify(void) {
     pthread_mutex_lock(&live_lock);
     live_revision++;
