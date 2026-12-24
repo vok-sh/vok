@@ -934,8 +934,10 @@ as AVX2, NEON, SSE or scalar code on other CPUs.
 Every build is for any x86-64 or ARM64 Linux, static with the Vok C library in it. No build is for the CPU
 of the machine that builds it, so a program built on one machine runs on all others. On x86-64,
 each function that uses SIMD types wider than 64 bits also has copies for x86-64-v3 (AVX2, FMA) and v4 (AVX-512),
-and its first call takes the copy for the highest level that the CPU has. All other code is
-compiled once, for the baseline. `VOK_CPU=x86-64|v3|v4` selects one level. A `-O0` program
+and its first call takes the copy for the highest level that the CPU has. The levels name no instruction after 2017, so
+two more tiers have the newer ones: `v3x` adds VAES, VPCLMULQDQ and SHA (Zen 3, Alder Lake), and `v4x` also VBMI, VBMI2,
+VNNI, IFMA, BITALG, VPOPCNTDQ and GFNI (Ice Lake, Zen 4). Only a function that these change has their copies. All other
+code is compiled once, for the baseline. `VOK_CPU=x86-64|v3|v3x|v4|v4x` selects one tier. A `-O0` program
 (`--fast`, tests) has only baseline code of its own, and the SDK kernels that it links have their
 copies. On ARM64, the baseline (ARMv8-A) has NEON.
 
@@ -954,7 +956,7 @@ copies. On ARM64, the baseline (ARMv8-A) has NEON.
 | `lookup(table, i)` | For a table of any lanes of any type, its lane at each lane of `i` modulo its lane count, with as many lanes as `i`. One instruction: a `u8x16` table with any index `pshufb` or NEON `tbl`; a table that fills one register and is as wide as the index `vpermb` (`u8x64`, AVX-512 VBMI, else lane by lane, so prefer 32 lanes there), `vpermw` (`u16x32`), `vpermps` (`f32x16`, a 4-bit codebook) or `vpermd`. Tables wider than 512 bits split into smaller lookups selected by index bits; a `u16x64` table holds a 64-entry codebook without a dynamic stack table. |
 | `reduceAdd`, `reduceMin`, `reduceMax` | One lane value. A float sum can add in any order. |
 | `dotPairs(a, b)` | The sum of the products of two neighbours: `u8xN` with `i8xN` gives `i16x(N/2)`, which saturates; `i16xN` with `i16xN` gives `i32x(N/2)`, which wraps. One instruction on x86-64: `pmaddubsw`, `pmaddwd`. It joins bit fields (base64, hexadecimal, decimal digits) and adds up quantized products. |
-| `aesRound(state, key)`, `aesRoundLast(state, key)`, `clmul(a, b)` | One AES encryption round of a `u8x16` (SubBytes, ShiftRows, MixColumns except in the last round, then the key), and the 128-bit carry-less product of lane 0 of two `u64x2`. One instruction each: AES-NI and PCLMULQDQ, or ARMv8 AES and PMULL. Call them only where `cryptoInstructions()` of `vok/machine` is true. |
+| `aesRound(state, key)`, `aesRoundLast(state, key)`, `clmul(a, b)` | One AES encryption round of a `u8x16` (SubBytes, ShiftRows, MixColumns except in the last round, then the key), and the 128-bit carry-less product of lane 0 of two `u64x2`. One instruction each: AES-NI and PCLMULQDQ, or ARMv8 AES and PMULL. A `u8x32` or `u8x64` (`u64x4`, `u64x8`) is two or four such parts, in one instruction where the CPU has VAES and VPCLMULQDQ. Call them only where `cryptoInstructions()` of `vok/machine` is true. |
 | `min`, `max`, `abs`, `fma`, `saturatingAdd`, `saturatingSub`, `floor`, `ceil`, `round` | Lane by lane. `round` rounds to even. Float `min` and `max` ignore a NaN. `fma`, `floor`, `ceil` and `round` also take an `f64`. |
 | `len`, `sqrt`, `wrappingAdd/sub/mul`, `mulHigh`, `trailingZeros`, `leadingZeros`, `countOnes` | The scalar built-ins, lane by lane. `len` is the lane count. |
 | `prefetch(data, i)` | Starts to load cell `i` of a Vec, bytes or view into the cache, for a walk that reads it soon (`llvm.prefetch`). With a `u64` it is byte `i` at that raw address, as `_mem_load` reads it. It never faults, also past the end. True. |

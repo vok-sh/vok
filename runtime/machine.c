@@ -4,7 +4,7 @@
 /* vok/machine (sdk/core/machine.vok): what this machine is, detected, never inferred from a model name.
  *
  * vok_machine_cpu gives the architecture, then the instruction-set features as LLVM names them, separated by
- * spaces. On x86-64 the features stop at the level that code runs at (runtime/levels.c, VOK_CPU): a program
+ * spaces. On x86-64 the features stop at the level that code runs at (runtime/cpu.vok, VOK_CPU): a program
  * capped at v3 sees no AVX-512, so every choice made from the list (a kernel, a unit's -march) obeys the one cap.
  *
  * vok_machine_topology gives lines of text that sdk/core/machine.vok reads:
@@ -171,7 +171,7 @@ static void cpu_text(Text *t0) {
     *t0 = t;
 }
 
-/* The x86-64 level code runs at (runtime/levels.c): 4, 3 or 2; 0 on another architecture. */
+/* The x86-64 level code runs at (runtime/cpu.vok): 4, 3 or 2; 0 on another architecture. */
 int64_t vok_machine_level(int32_t *status, Vok_Context *ctx) {
     (void)status; (void)ctx;
 #if defined(__x86_64__)
