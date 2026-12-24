@@ -2640,13 +2640,13 @@ pages (Umbra, LeanStore), so a resident read stays a pointer read and data past 
   conjuncts (comparisons, AND, OR, NOT, IS NULL) on the other columns first; a part where they keep at most one row in 8
   decodes the text at the kept rows only (`lateParts`; `pg_stat_vokdb.late_rows` counts the rows it skips). A sort with
   a LIMIT whose first key is an integer, date, time or decimal column
-  of its scan bounds that key first (`zoneCut`, DuckDB's Top-N dynamic filter): the zone maps' best blocks, about a
-  thousand rows a kept row and at least one block a kept row, set a bound, and the scan reads only the blocks that
+  of its scan bounds that key first (`zoneCut`, DuckDB's Top-N dynamic filter): the bound is the value that about a
+  thousand rows a kept row reach by the zone maps, and the scan tests it before its other conditions, on only the blocks that
   can pass it. A key whose NULLs sort first is bounded only when a condition of the scan rejects them.
   A block whose best value is past the scan's own bound on the key is read whatever the cut sets, so it counts toward
   the quarter (`keyBound`).
   When those rows hold the
-  whole top the sort is done; else it reads four times as many, or twice what the rate of the rows it found asks, and
+  whole top the sort is done; else it reads four times as many (sixteen when it found none), or twice what the rate of the rows it found asks, and
   past a quarter of the rows it scans them all. `pg_stat_vokdb.zone_rounds` counts the cuts. A scan holds only the parts
   whose zones may match, so its reads, its kernel's lanes and params and its tasks cost the parts it reads. Sorts,
   joins, aggregates and windows past their statement credit spill to temporary pages.
