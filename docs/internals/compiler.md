@@ -925,6 +925,9 @@ target), and a build that finds it does not compile it again. The store is `$VOK
 - **The compiler links in units too.** bin/vok `ir_objects` cuts the compiler's IR (33 MB) with `tools/split`, one
   unit for each function (split.vok EACH), each with the bodies of the small functions it calls. A compiler code
   change compiles the units that hold the changed function and links.
+- **A step says why it runs again.** The key of a library, the SDK archive and a program is made from the names and digests
+  of what the step reads (tools/cli/stepkey.vok), kept in `build/inputs/`. The line of a step that runs again names what
+  changed since this build folder last made it: `building the db library: the compiler, db/access.vok changed`.
 - **The compiler is its IR.** `build/vok.ir` (bin/vok `place_ir`) holds the digests of its IR and of the runtime IR linked
   with it, without the line numbers of the runtime's functions and the table of unit keys; `compiler_ir` is their name.
   The IR itself, 63 MB, is made in memory and ends with the command: `bin/vok seed` makes it again.
