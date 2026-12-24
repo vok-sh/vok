@@ -247,6 +247,12 @@ fails when the code reads a variable that the table does not have.
 | `VOK_SOURCE` | Source file that vok run or vok test built the program from, so a fault names its lines; the program removes it at start. | run, test |
 | `VOK_TESTDATA_RESTORED` | Set to the tree's path once its test data is restored, so that nested test runs do not restore it again. | test |
 | `VOK_TEST_JOBS` | The job tokens of a test run, as FOLDER:N: a test of a test file and an item of a suite each hold one while it runs; the test runner sets it. | test |
+| `VOK_TEST_PART` | The tests of an area that this process runs, separated by semicolons: `suite NAME`, a test file, or FOLDER/ for the golden cases in it. bin/vok sets it when it shares an area among the build slots; unset, every test runs. | test |
+| `VOK_TEST_QUEUE` | The folder with the tests of an area that no build slot took yet; bin/vok sets it for the workers that take them. | test |
+| `VOK_TEST_WORKER` | The number of a worker of VOK_TEST_QUEUE. | test |
+| `VOK_TEST_HOSTS` | The hosts that a worker of VOK_TEST_QUEUE waits for. | test |
+| `VOK_TEST_NEEDS` | The capabilities that the tests of a worker of VOK_TEST_QUEUE need. | test |
+| `VOK_TEST_SLOTS` | The number of build slots that share VOK_TEST_QUEUE. | test |
 | `VOK_TEST_SLOWER` | How many times slower this machine is than the ones that the time limits of tests are set for (1 to 20): each limit is that many times longer. The hosted CI sets 4. | test |
 | `VOK_TEST_ALONE` | 1 runs each test of a file in a process of its own, so one test's GPU context does not stay for the next; the test runner sets it for a GPU test file. | test |
 | `VOK_UPDATE_NOTICED` | Set to 1 by the launcher after checking for updates so child invocations do not repeat the check. | upgrade |
