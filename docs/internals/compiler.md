@@ -880,7 +880,7 @@ target), and a build that finds it does not compile it again. The store is `$VOK
 
 | Store | Holds | Key |
 | --- | --- | --- |
-| `units/KEY-sdk.ll` | the IR of one SDK module (`sdkModuleIRs`) | the compiler binary, the SDK manifest, the module and its SDK closure |
+| `units/KEY-sdk.ll.gz` | the IR of one SDK module (`sdkModuleIRs`), compressed | the compiler binary, the SDK manifest, the module and its SDK closure |
 | `units/KEY-sdk.o`, `units/KEY-release.o` | the object of one SDK module (`moduleObjects`) | the IR bytes, the optimization, the flags, the backend and the target |
 | `units/KEY-O2-TARGET.o` | one optimized object (`partObjects`) | the part bytes, the flags, the backend and the target |
 | `units/KEY-runtime.o`, `runtime/libuv-KEY.a` | one C file of the runtime, and libuv (`bin/vok` `runtime_archive`) | the preprocessed source, the flags and the compiler binary; for libuv, its pin, the flags and the compiler |
@@ -924,8 +924,9 @@ target), and a build that finds it does not compile it again. The store is `$VOK
 - **The compiler links in units too.** bin/vok `ir_objects` cuts the compiler's IR (33 MB) with `tools/split`, one
   unit for each function (split.vok EACH), each with the bodies of the small functions it calls. A compiler code
   change compiles the units that hold the changed function and links.
-- **The compiler is its IR.** bin/vok `compiler_ir` hashes `build/vok.ll` and `build/vok.runtime`, the digest of the runtime IR
-  linked with it without the line numbers of its functions (`place_ir`).
+- **The compiler is its IR.** `build/vok.ir` (bin/vok `place_ir`) holds the digests of its IR and of the runtime IR linked
+  with it, without the line numbers of the runtime's functions and the table of unit keys; `compiler_ir` is their name.
+  The IR itself, 63 MB, is made in memory and ends with the command: `bin/vok seed` makes it again.
   The tools and the prebuilt SDK are keyed by it, not by the compiler sources, so a comment change rebuilds neither.
 - **An SDK module stays one object.** `moduleObjects` joins the parts of a module with `ld.lld -r` and makes local
   again the symbols that the split made global (`llvm-objcopy --localize-hidden`). Thus each module keeps its
@@ -1257,7 +1258,7 @@ For fast daily builds, `bin/vok bootstrap` starts from the compressed LLVM IR se
 `bootstrap/runtime.ll.xz`). To bootstrap from source without reading either `.ll.xz` file, run
 `bin/vok bootstrap --from-stage0`. That path builds the zero-dependency C99 transpiler in
 [`bootstrap/stage0/`](https://github.com/vok-sh/vok/blob/main/bootstrap/stage0/README.md) (`rt.h`, `stage0.c`,
-`host.c`), emits both `vok.ll` and `runtime.ll` directly from source, links `stage2`, and requires `stage1` and
+`host.c`), emits the IR of the compiler and of its runtime directly from source, links `stage2`, and requires `stage1` and
 `stage2` to emit byte-for-byte identical IR.
 
 `bin/vok seed` writes both `.ll.xz` files from the sources of the commit that stores them, so a reviewer can rebuild
