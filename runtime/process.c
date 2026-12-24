@@ -1325,6 +1325,9 @@ int vok_test_main(int argc,char **argv,const Vok_Test *tests,int32_t count) {
     for(int64_t w=0;w<workers;w++){
         if(sizes[w])fwrite(kept[w],1,sizes[w],stdout);
         free(kept[w]);int state=0;while(waitpid(pids[w],&state,0)<0&&errno==EINTR){}
+        /* A killed worker leaves no verdict of its test: the line has no tab, so the cli shows it with the incomplete verdict. */
+        if(WIFSIGNALED(state))printf("a test worker was killed by signal %d%s\n",WTERMSIG(state),
+            WTERMSIG(state)==SIGKILL?" (the kernel, when the tests pass the memory of their scope)":"");
         if(!WIFEXITED(state)||WEXITSTATUS(state))failures=1;
     }
     munmap((void*)next,2*sizeof(int32_t));
