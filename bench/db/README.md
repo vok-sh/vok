@@ -130,12 +130,12 @@ bin/vok bench record db/clickbench # measure and merge into bench/results/db/cli
 | `VOKDB` | `$VOKDB_BENCH_DATA/bin/vokdb` | the server measured: `$VOKDB.commit` names its commit, or a toolchain release's `release.json` beside its `bin/` |
 | `DUCKDB` | DuckDB 2.0.1 of `tools/duckdb.vok`, in `$VOK_CACHE/tools` | the DuckDB compared with (pinned by SHA-256) |
 | `VOK_CPUS` | every CPU | the CPUs both engines run on |
-| `VOKDB_BENCH_ROUNDS` | 3 | the rounds of one set of `bench/db/engine/hot.vok` |
+| `VOKDB_BENCH_ROUNDS` | 5 | the rounds of `bench/db/engine/hot.vok` |
 
 `bench/db/engine/hot.vok clickbench|ssb10|tpch10` times each query of a suite's `queries.sql` on VokDB and DuckDB. A
 round starts a fresh server and runs each query 4 times in one session of each engine: one warm run, then the best of 3.
-A value is the best of 3 rounds. A second set of 3 rounds then runs on the same host, and each row's note gives its
-value: that is the spread of the number.
+The engines take turns to go first. A value is the median of 5 rounds, and the row keeps each round (`runs`): that is the
+spread of the number. DuckDB's timer counts whole milliseconds, so its times under about 10 ms are coarse.
 
 A record merges a lines file only: the `bench-head` lines (the commit the server was built from, whether its tree was
 clean, the machine and the day), then the `bench` lines. `vok bench record` refuses a file whose commit is not on
@@ -170,8 +170,8 @@ Two traps of these numbers:
 
 The numbers of a suite are in one place, `bench/results/db/SUITE.json`: `vok bench show db/tpch` prints them, and
 [vok.sh/docs/operations/benchmarks](https://vok.sh/docs/operations/benchmarks) shows them. Each row there has its date, its
-commit and its host. In the hot suites (ClickBench, SSB, TPC-H SF10) a value is the best of 3 rounds, and the row's note gives
-a second best of 3 on the same host, so that the spread is known. Two rows of different dates are not a comparison of two
+commit and its host. In the rows of the hot suites (ClickBench, SSB, TPC-H SF10) of 2026-12-23 a value is the best of 3 rounds,
+and the note gives a second best of 3. Later rows hold the median and every round. Two rows of different dates are not a comparison of two
 builds: the disk and the other work of the host change. To compare builds, run them in turn on the same day.
 
 `db/studio` needs 100 million rows and has its own data. The sections below hold what a suite does not measure.
