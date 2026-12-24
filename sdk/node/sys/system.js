@@ -785,6 +785,15 @@ export function vok_system_ready_watch(ready, stream) {
     watchEntry(set, entry);
     return 0;
 }
+// Writes the answer, then watches the connection.
+export function vok_system_ready_answer(ready, stream, data) {
+    if (data.length > 0) {
+        const written = vok_system_write(stream, data);
+        if (written < 0) { return written; }
+        if (written !== data.length) { return -os.constants.errno.EIO; }
+    }
+    return vok_system_ready_watch(ready, stream);
+}
 // A stream for a channel, in the set: watch() it, and wait() returns it once per watch when the channel changes. Close it to remove it.
 export function vok_system_ready_channel(ready, channel) {
     const set = handleOf(ready, READY);

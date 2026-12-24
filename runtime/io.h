@@ -26,6 +26,10 @@ int64_t vok_file_ring_close(int32_t *status, void *context, int64_t ring);
 int64_t vok_file_ring_submit(int32_t *status, void *context, int64_t ring, int64_t op, int64_t fd, int64_t data,
                                  int64_t size, int64_t offset, int64_t user);
 int64_t vok_file_ring_next(int32_t *status, void *context, int64_t ring, int64_t into);
+/* runtime/uring.vok: many sends in one system call, at most VOK_SENDS_MOST. */
+enum { VOK_SENDS_MOST = 256 };
+int64_t vok_send_ring(int32_t *status, void *context);
+int64_t vok_send_ring_run(int32_t *status, void *context, int64_t ring, int64_t parts, int64_t count);
 typedef struct {
     int32_t status;             /* 0 or the exact platform backend error */
     uint32_t cancel_requested;  /* does not imply no side effects */
@@ -106,6 +110,12 @@ int32_t vok_tcp_write(Vok_TCP *, Vok_Buffer *, uint64_t start, uint64_t size,
 /* Write what the socket takes now, without queueing: bytes written, or a
  * negative code (UV_EAGAIN when nothing could be written or writes are queued). */
 int64_t vok_tcp_try_write(Vok_TCP *, const void *data, uint64_t size, uint64_t world);
+/* A small write that leaves with those of other connections in one system call (io_uring) when the loop next runs: DATA is
+ * copied. SIZE, or UV_EAGAIN when the caller must write it itself. REST gets the bytes that the socket did not take, valid
+ * for the call, with 0, or the error that ended the connection. A direct write, a shutdown or a close of the
+ * connection sends what waits first. */
+typedef void (*Vok_TCPRest)(void *user, const void *data, uint64_t size, int32_t error);
+int64_t vok_tcp_send_soon(Vok_TCP *, const void *data, uint64_t size, uint64_t world, Vok_TCPRest rest, void *user);
 int32_t vok_tcp_shutdown(Vok_TCP *, uint64_t world);
 /* Continuous reading for servers that parse in C (http.c): whenever data
  * arrives, `allocate` names where it goes and `deliver` gets the count (0 at

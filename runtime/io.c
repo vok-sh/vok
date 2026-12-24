@@ -105,6 +105,10 @@ struct Vok_IO {
     /* File calls on the loop's own io_uring (uring.vok), made at the first one: file_ring_state is 0 untried, 1 ready, -1
      * none (they go to the pool). Its completions signal file_event, which file_poll watches, referenced while calls
      * are in flight. */
+    /* The small writes that wait to leave together (vok_tcp_send_soon), made at the first one; sends_state is as
+     * file_ring_state. */
+    struct Vok_Sends *sends;
+    int32_t sends_state;
     int64_t file_ring;
     int32_t file_ring_state;
     int file_event;
@@ -128,6 +132,7 @@ struct Vok_TCP {
     uint32_t unix_socket;  /* a unix-domain socket: the union holds a uv_pipe_t */
     uint32_t watching;  /* uv_read_start is in effect (read_done) */
     uint32_t streaming;  /* vok_tcp_stream is in effect */
+    uint32_t sending;  /* a write of it waits in the loop's sends (vok_tcp_send_soon) */
     Vok_TCPAllocate stream_allocate;
     Vok_TCPDeliver stream_deliver;
     void *stream_user;
@@ -259,8 +264,10 @@ int32_t vok_io_can_destroy(Vok_IO *runtime) {
     if(runtime->pending||runtime->running||runtime->handles)return VOK_IO_BUSY;
     return 0;
 }
+static void sends_free(Vok_IO *runtime);
 int32_t vok_io_destroy(Vok_IO *runtime) {
     int32_t error=vok_io_can_destroy(runtime);if(error)return error;
+    sends_free(runtime);
     if(runtime->reclaim_initialized){reclaim_leave(runtime);uv_run(&runtime->loop,UV_RUN_NOWAIT);}
     if(runtime->signal_initialized){
         /* No signal is pending; the lock waits out any sender still inside vok_io_signal's uv_async_send. */
@@ -282,9 +289,11 @@ int32_t vok_io_destroy(Vok_IO *runtime) {
     error=uv_loop_close(&runtime->loop);if(error)return error;
     free(runtime);return 0;
 }
+static void sends_flush(Vok_IO *runtime);
 int32_t vok_io_run(Vok_IO *runtime,int32_t wait) {
     int32_t error=owner(runtime);if(error)return error;
     if(runtime->running)return VOK_IO_BUSY;
+    if(runtime->sends)sends_flush(runtime);
     runtime->running=1;
     /* Output printed so far is written before the process waits: a server or a
      * long study logging to a file shows its lines as it goes, while a busy
@@ -692,6 +701,61 @@ static int32_t address_name(const struct sockaddr *address,char *name,int32_t *p
     if(address->sa_family==AF_INET6){*port=ntohs(((const struct sockaddr_in6 *)address)->sin6_port);return uv_ip6_name((const struct sockaddr_in6 *)address,name,64);}
     *port=ntohs(((const struct sockaddr_in *)address)->sin_port);return uv_ip4_name((const struct sockaddr_in *)address,name,64);
 }
+#if defined(__linux__)
+/* SENDS_COPY: a larger write goes at once. SENDS_FEWEST: fewer go with a call each, which is cheaper than one of the ring.
+ * SENDS_AGE: nanoseconds the first may wait for the others. SENDS_SLOW: a program that takes longer than this between two
+ * writes keeps the first waiting for more than the shared call saves, so its next SENDS_DIRECT writes go at once. */
+enum { SENDS_COPY = 4096, SENDS_BYTES = 256 << 10, SENDS_FEWEST = 3, SENDS_AGE = 200000, SENDS_SLOW = 50000, SENDS_DIRECT = 1024 };
+typedef struct { int64_t fd, address, size, result; } SendPart;
+struct Vok_Sends {
+    int64_t ring; uint64_t used; int64_t first, last; uint32_t count, direct;
+    SendPart parts[VOK_SENDS_MOST];
+    struct { Vok_TCP *tcp; Vok_TCPRest rest; void *user; } from[VOK_SENDS_MOST];
+    char bytes[SENDS_BYTES];
+};
+static int64_t send_now(Vok_TCP *tcp,const void *data,uint64_t size);
+static void sends_flush(Vok_IO *runtime) {
+    struct Vok_Sends *sends=runtime->sends;uint32_t count=sends?sends->count:0;if(!count)return;
+    sends->count=0;sends->used=0;
+    if(count<SENDS_FEWEST)for(uint32_t i=0;i<count;i++)sends->parts[i].result=send_now(sends->from[i].tcp,(const void *)(uintptr_t)sends->parts[i].address,(uint64_t)sends->parts[i].size);
+    else{
+        /* A ring that fails is not used again: what it did not take goes the way of a full socket. */
+        int32_t s=0;if(vok_send_ring_run(&s,NULL,sends->ring,(int64_t)(uintptr_t)sends->parts,count))runtime->sends_state=-1;
+    }
+    for(uint32_t i=0;i<count;i++)sends->from[i].tcp->sending=0;
+    for(uint32_t i=0;i<count;i++){
+        SendPart *part=&sends->parts[i];int64_t taken=part->result==UV_EAGAIN||part->result==-EINTR?0:part->result;
+        if(taken>0&&count>=SENDS_FEWEST&&vok_profile_on){
+            profile_flow(sends->from[i].tcp,6,(uint64_t)taken,vok_profile_ns());vok_profile_sent((int)part->fd,(uint64_t)taken);
+        }
+        if(taken==part->size)continue;
+        if(taken<0)sends->from[i].rest(sends->from[i].user,NULL,0,(int32_t)taken);
+        else sends->from[i].rest(sends->from[i].user,(const char *)(uintptr_t)part->address+taken,(uint64_t)(part->size-taken),0);
+    }
+}
+/* A program that ends itself (exit) while writes wait: those of its thread leave first. */
+static VOK_TLS Vok_IO *sends_loop;
+static void sends_exit(void){if(sends_loop)sends_flush(sends_loop);}
+static pthread_once_t sends_once=PTHREAD_ONCE_INIT;
+static void sends_setup(void){atexit(sends_exit);}
+static struct Vok_Sends *sends_of(Vok_IO *runtime) {
+    if(runtime->sends_state)return runtime->sends_state>0?runtime->sends:NULL;
+    runtime->sends_state=-1;
+    int32_t s=0;int64_t ring=vok_send_ring(&s,NULL);if(!ring)return NULL;
+    struct Vok_Sends *sends=malloc(sizeof *sends);if(!sends){vok_file_ring_close(&s,NULL,ring);return NULL;}
+    sends->ring=ring;sends->used=0;sends->first=sends->last=0;sends->count=sends->direct=0;
+    runtime->sends=sends;runtime->sends_state=1;sends_loop=runtime;pthread_once(&sends_once,sends_setup);
+    return sends;
+}
+static void sends_free(Vok_IO *runtime) {
+    if(!runtime->sends)return;
+    sends_flush(runtime);if(sends_loop==runtime)sends_loop=NULL;
+    int32_t s=0;vok_file_ring_close(&s,NULL,runtime->sends->ring);free(runtime->sends);runtime->sends=NULL;
+}
+#else
+static void sends_flush(Vok_IO *runtime){(void)runtime;}
+static void sends_free(Vok_IO *runtime){(void)runtime;}
+#endif
 static int32_t tcp_owner(Vok_TCP *tcp, uint64_t world) {
     if(!tcp)return VOK_IO_ARGUMENT;
     int32_t error=owner(tcp->runtime);if(error)return error;
@@ -863,6 +927,7 @@ int32_t vok_tcp_read(Vok_TCP *tcp,Vok_Buffer *buffer,uint64_t start,uint64_t siz
     return tcp_submit(tcp,buffer,start,size,world,callback,user,output,5);
 }
 int32_t vok_tcp_write(Vok_TCP *tcp,Vok_Buffer *buffer,uint64_t start,uint64_t size,uint64_t world,Vok_IOCallback callback,void *user,Vok_IOOp **output) {
+    if(tcp&&tcp->sending&&!tcp_owner(tcp,world))sends_flush(tcp->runtime);
     return tcp_submit(tcp,buffer,start,size,world,callback,user,output,6);
 }
 int32_t vok_tcp_stream(Vok_TCP *tcp,uint64_t world,Vok_TCPAllocate allocate,Vok_TCPDeliver deliver,void *user) {
@@ -876,9 +941,34 @@ int32_t vok_tcp_stream(Vok_TCP *tcp,uint64_t world,Vok_TCPAllocate allocate,Vok_
     if(!tcp->watching){error=uv_read_start((uv_stream_t *)&tcp->handle,read_allocate,read_done);if(error){if(!was_streaming){tcp->streaming=0;tcp->runtime->pending--;}return error;}tcp->watching=1;}
     return 0;
 }
+int64_t vok_tcp_send_soon(Vok_TCP *tcp,const void *data,uint64_t size,uint64_t world,Vok_TCPRest rest,void *user) {
+    int32_t error=tcp_owner(tcp,world);if(error)return error;
+#if defined(__linux__)
+    Vok_IO *runtime=tcp->runtime;struct Vok_Sends *sends=sends_of(runtime);
+    if(!sends||!size||size>SENDS_COPY||!tcp->connected||tcp->handle.type!=UV_TCP)return UV_EAGAIN;
+    if(sends->direct){sends->direct--;return UV_EAGAIN;}
+    if(tcp->sending||sends->count==VOK_SENDS_MOST||sends->used+size>SENDS_BYTES)sends_flush(runtime);
+    if(tcp->handle.write_queue_size)return UV_EAGAIN;
+    int64_t now=vok_clock_ns();
+    if(sends->count&&now-sends->last>SENDS_SLOW){sends->direct=SENDS_DIRECT;sends_flush(runtime);return UV_EAGAIN;}
+    if(!sends->count)sends->first=now;
+    sends->last=now;
+    uint32_t i=sends->count++;char *at=sends->bytes+sends->used;memcpy(at,data,(size_t)size);sends->used+=size;
+    sends->parts[i]=(SendPart){tcp->handle.io_watcher.fd,(int64_t)(uintptr_t)at,(int64_t)size,0};
+    sends->from[i].tcp=tcp;sends->from[i].rest=rest;sends->from[i].user=user;tcp->sending=1;
+    if(now-sends->first>SENDS_AGE)sends_flush(runtime);
+    return (int64_t)size;
+#else
+    (void)data;(void)size;(void)rest;(void)user;return UV_EAGAIN;
+#endif
+}
 int64_t vok_tcp_try_write(Vok_TCP *tcp,const void *data,uint64_t size,uint64_t world) {
     int32_t error=tcp_owner(tcp,world);if(error)return error;
     if(!tcp->connected||size>UINT_MAX||!vok_span_ok((uintptr_t)data,(int64_t)size))return VOK_IO_ARGUMENT;
+    if(tcp->sending)sends_flush(tcp->runtime);
+    return send_now(tcp,data,size);
+}
+static int64_t send_now(Vok_TCP *tcp,const void *data,uint64_t size) {
 #ifndef _WIN32
     /* Straight to the socket, as uv_try_write does after its checks, unless
      * queued writes must leave first: the one system call and no layers. */
@@ -910,6 +1000,7 @@ int64_t vok_tcp_try_write(Vok_TCP *tcp,const void *data,uint64_t size,uint64_t w
 int32_t vok_tcp_shutdown(Vok_TCP *tcp,uint64_t world) {
     int32_t error=tcp_owner(tcp,world);if(error)return error;
     if(!tcp->connected)return UV_ENOTCONN;
+    if(tcp->sending)sends_flush(tcp->runtime);
     if(((uv_stream_t *)&tcp->handle)->write_queue_size)return UV_EBUSY;
 #ifndef _WIN32
     uv_os_fd_t fd;error=uv_fileno((uv_handle_t *)&tcp->handle,&fd);if(error)return error;
@@ -1344,6 +1435,7 @@ static void tcp_closed(uv_handle_t *handle) {
 int32_t vok_tcp_close(Vok_TCP *tcp,uint64_t world,Vok_IOCallback callback,void *user) {
     int32_t error=tcp_owner(tcp,world);if(error)return error;
     if(!callback)return VOK_IO_ARGUMENT;
+    if(tcp->sending)sends_flush(tcp->runtime);
     if(vok_profile_on){
         profile_flow(tcp,5,0,0);
         profile_flow(tcp,6,0,0);

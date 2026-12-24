@@ -97,6 +97,7 @@ struct Stream {
     char *temporary_path;
     Child *child;
     Vok_TCP *tcp;
+    int socket;  /* its descriptor + 1 once asked for (vok_system_descriptor), else 0 */
     int64_t access;  /* an imported socket or pipe: the access its import or duplicate grants (1 read, 2 write); 0 is all */
     Vok_UDP *udp;
     const Vok_StreamLayer *layer;  /* TLS and the like over a TCP stream */
@@ -106,6 +107,7 @@ struct Stream {
     uint64_t unsent;  /* bytes vok_system_write_queued queued and the socket has not taken yet; later sends queue behind them */
     int64_t send_error;  /* the failure of a queued write, which the next one reports */
     uint8_t sent_watch;  /* its set reports it once its queued writes are all sent (vok_system_watch_sent) */
+    uint8_t resting;  /* the rest of an answer (vok_system_ready_answer) waits for its socket: its set does not report it before */
     uint8_t drained;  /* reported for that: wait() may give it with no bytes (vok_system_drained) */
     uint8_t is_stdout;  /* aliases fd 1: flush stdio stdout before writing so output stays ordered */
     int64_t timeout;  /* milliseconds a TCP read or write may wait; 0 waits forever */
@@ -161,6 +163,7 @@ struct Ready {
  * belongs to the thread that opened it. */
 static VOK_TLS Stream **streams;
 static VOK_TLS uint32_t stream_count, stream_capacity;
+static VOK_TLS uint32_t streams_tag;  /* vok_thread_tag() of the thread, set with its first stream */
 /* FREE entries to reuse, so opening a handle does not scan the table (a
  * server with 80,000 connections scanned 80,000 entries per accept). */
 static VOK_TLS Stream *free_streams;
@@ -182,17 +185,21 @@ void vok_system_arguments_get(int *count, char ***values) {
 static int64_t handle_of(Stream *stream) {
     return ((int64_t)stream->generation << VOK_HANDLE_GENERATION_SHIFT) | ((int64_t)vok_thread_tag() << VOK_HANDLE_INDEX_BITS) | (stream->index + 1);
 }
-static Stream *find(int32_t *status, int64_t handle, unsigned kinds) {
-    uint64_t index = (uint64_t)(handle & VOK_HANDLE_INDEX_MASK), tag = (uint64_t)(handle >> VOK_HANDLE_INDEX_BITS) & VOK_HANDLE_THREAD_MASK, generation = (uint64_t)handle >> VOK_HANDLE_GENERATION_SHIFT;
-    if (tag != vok_thread_tag()) index = 0;
-    Stream *stream = index >= 1 && index <= stream_count ? streams[index - 1] : NULL;
-    if (!stream || stream->kind == FREE || stream->generation != generation || !(kinds & (1u << stream->kind))) {
-        *status = vok_fault_because(VOK_FAULT_TASK, tag != vok_thread_tag()
-            ? "a handle (a file, a socket, a listener, a System) was used in another thread than the one that made it: a handle stays in its thread"
-            : "a handle (a file, a socket, a listener) was used after it was closed, or by a call for another kind of handle");
-        return NULL;
-    }
-    return stream;
+static Stream *find_none(int32_t *status, int64_t handle);
+static inline Stream *find(int32_t *status, int64_t handle, unsigned kinds) {
+    uint64_t index = (uint64_t)(handle & VOK_HANDLE_INDEX_MASK) - 1;
+    Stream *stream = index < stream_count ? streams[index] : NULL;
+    if (stream && stream->kind != FREE && kinds & 1u << stream->kind
+        && (uint64_t)handle >> VOK_HANDLE_INDEX_BITS
+            == ((uint64_t)stream->generation << (VOK_HANDLE_GENERATION_SHIFT - VOK_HANDLE_INDEX_BITS) | streams_tag)) return stream;
+    return find_none(status, handle);
+}
+__attribute__((noinline, cold)) static Stream *find_none(int32_t *status, int64_t handle) {
+    const uint64_t tag = (uint64_t)(handle >> VOK_HANDLE_INDEX_BITS) & VOK_HANDLE_THREAD_MASK;
+    *status = vok_fault_because(VOK_FAULT_TASK, tag != vok_thread_tag()
+        ? "a handle (a file, a socket, a listener, a System) was used in another thread than the one that made it: a handle stays in its thread"
+        : "a handle (a file, a socket, a listener) was used after it was closed, or by a call for another kind of handle");
+    return NULL;
 }
 static void close_stream(Vok_Context *context, Stream *stream);
 /* The read-ahead buffer is a program buffer (vok_buffer_take's 16-byte header, then the bytes), from the thread's
@@ -293,7 +300,7 @@ static inline void register_tcp_ops(void) {
 }
 static inline void bind_tcp(Stream *stream, Vok_TCP *tcp) {
     register_tcp_ops();
-    stream->tcp = tcp;
+    stream->tcp = tcp; stream->socket = 0;
 }
 static inline void bind_udp(Stream *stream, Vok_UDP *udp) {
     register_fs_async();
@@ -341,6 +348,7 @@ static Stream *create(Vok_Context *context, int32_t *status, Kind kind) {
         }
         stream = calloc(1, sizeof(*stream));
         if (!stream) { *status = VOK_FAULT_MEMORY; return NULL; }
+        if (!streams_tag) streams_tag = vok_thread_tag();
         stream->index = stream_count; streams[stream_count++] = stream;
     }
     uint32_t generation = stream->generation, index = stream->index;
@@ -1454,9 +1462,12 @@ int64_t vok_system_descriptor(int32_t *status, Vok_Context *context, int64_t han
     (void)status; int32_t quiet = 0; Stream *stream = find(&quiet, handle, 1u << TCP_STREAM);
     int fd = -1;
     if (!stream || !stream->tcp) return -1;
-    if (!vok_services_unix_descriptor(context->world_services, stream->tcp, &fd)) return fd;
-    if (!vok_services_tcp_descriptor(context->world_services, stream->tcp, &fd)) return fd;
-    return -1;
+    /* Asked for each request: kept, as a connection has one socket until it closes. */
+    if (stream->socket) return stream->socket - 1;
+    if (vok_services_unix_descriptor(context->world_services, stream->tcp, &fd)
+        && vok_services_tcp_descriptor(context->world_services, stream->tcp, &fd)) return -1;
+    if (fd >= 0) stream->socket = fd + 1;
+    return fd;
 }
 /* The process at the other end of unix-domain stream HANDLE as it connected (Linux SO_PEERCRED, macOS LOCAL_PEERCRED and
  * LOCAL_PEERPID): its uid << 32 | its pid, or a negative code. A server reads who asks from the kernel, not from what
@@ -1621,9 +1632,13 @@ static void sent(void *user, Vok_IOResult result) {
     Stream *stream = sending->stream;
     stream->unsent -= sending->size;
     if (!stream->unsent && stream->sent_watch) { stream->sent_watch = 0; stream->drained = 1; ready_push(stream); }
-    if (result.status && !sending->stream->send_error) sending->stream->send_error = result.status;
+    if (result.status && !stream->send_error) stream->send_error = result.status;
+    if (!stream->unsent && stream->resting) {
+        stream->resting = 0; if (result.status && stream->ended >= 0) stream->ended = result.status;
+        ready_push(stream);
+    }
     vok_buffer_release(sending->buffer);
-    bytes_drop(sending->data);
+    if (sending->data) bytes_drop(sending->data);
     free(sending);
 }
 /* Writes LENGTH bytes to a TCP connection without waiting: what its socket takes now goes at once, the rest is held
@@ -1894,7 +1909,7 @@ static void ready_wake_all(Ready *ready) {
 }
 static void ready_push(Stream *stream) {
     Ready *ready = stream->set;
-    if (!ready || stream->queued || !stream->armed) return;
+    if (!ready || stream->queued || !stream->armed || (stream->resting && stream->ended >= 0)) return;
     /* Bytes put back are not news: only more bytes, the end, or bytes its layer holds (stream.h pending) report it. */
     int held = stream->kind == CHANNEL || stream->drained || (stream->layer && stream->layer->pending && stream->layer->pending(stream->layer_state));
     if (stream->ahead_end - stream->ahead_start <= stream->given_back && !stream->ended && !held) return;
@@ -2053,6 +2068,44 @@ int64_t vok_system_ready_watch(int32_t *status, Vok_Context *context, int64_t ha
     stream->armed = 1; if (!stream->given_back) stream->active = vok_clock_ms();
     ready_push(stream);
     return 0;
+}
+/* What the socket did not take of an answer that left with others: queued, and the set reports the connection when it is
+ * sent, so a client that does not read is not answered more, as when the answer waits in its own write. ERROR ended it. */
+static void answer_rest(void *user, const void *data, uint64_t size, int32_t error) {
+    Stream *stream = user; Sending *sending = NULL; Vok_Buffer *buffer = NULL;
+    if (!error) {
+        buffer = vok_buffer_create(size); sending = buffer ? malloc(sizeof *sending) : NULL;
+        if (!sending) error = UV_ENOMEM;
+        else {
+            memcpy(vok_buffer_data(buffer), data, (size_t)size); *sending = (Sending){stream, buffer, size, 0};
+            Vok_IOOp *operation = NULL;
+            error = vok_services_tcp_write(stream->set ? stream->set->world : stream->world, stream->tcp, buffer, 0, size, sent, sending, &operation);
+            if (!error) { stream->unsent += size; stream->resting = 1; return; }
+        }
+    }
+    free(sending); if (buffer) vok_buffer_release(buffer);
+    if (!stream->send_error) stream->send_error = error;
+    if (stream->ended >= 0) stream->ended = error;
+    ready_push(stream);
+}
+/* Writes LENGTH bytes to the connection and watches it (vok_system_ready_watch). While another connection of the set is
+ * ready too, a small answer leaves with the others' in one system call (vok_tcp_send_soon), before this thread waits. 0, or a
+ * negative code. */
+int64_t vok_system_ready_answer(int32_t *status, Vok_Context *context, int64_t handle, int64_t connection, int64_t address, int64_t length) {
+    if (!vok_span_ok(address, length)) return UV_EINVAL;
+    Stream *self = find(status, handle, 1u << READY); Stream *stream = self ? find(status, connection, 1u << TCP_STREAM | 1u << CHANNEL) : NULL;
+    if (!stream) return 0;
+    if (length > 0) {
+        int64_t written = UV_EAGAIN;
+        if (stream->kind == TCP_STREAM && self->group->head && stream->tcp && !stream->layer && !stream->access && !stream->unsent
+            && !stream->inside && !stream->closing && vok_replay_mode == VOK_REPLAY_OFF)
+            written = vok_services_tcp_send_soon(context->world_services, stream->tcp, (const void *)(uintptr_t)address, (uint64_t)length, answer_rest, stream);
+        if (written == UV_EAGAIN) written = vok_system_write(status, context, connection, address, length);
+        if (*status) return 0;
+        if (written < 0) return written;
+        if (written != length) return UV_EIO;
+    }
+    return vok_system_ready_watch(status, context, handle, connection);
 }
 /* Tasks waiting in wait() now: 0 means a connection reported next would wait
  * for one of them to finish (a server adds a worker then). */
