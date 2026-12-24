@@ -125,7 +125,7 @@ objects and release bitcode remain distinct artifacts because they have differen
 
 A `build -o` that a build host made is not sent again while nothing changed: the launcher records one hash of the
 tree's file sizes and times, the command and its settings beside the program's own size and time (`BUILD/built`). The
-same hash, the same program and every unit library it loads in the cache answer at once, with no slot and no host.
+same hash and the same program answer at once, with no slot and no host.
 
 Compiler snapshots and generated cache files use the SDK's atomic publication owner with durability disabled. They
 can be regenerated after a crash. User data retains durable publication by default.

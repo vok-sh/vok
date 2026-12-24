@@ -889,6 +889,7 @@ target), and a build that finds it does not compile it again. The store is `$VOK
 | `units/kKEY-TAG-O1….o`, `.needs` | one unit of a library in development (`keyedLibrary`) | the unit key; TAG is the compiler, the runtime interface, the library recipe and the interfaces the library compiles against |
 | `units/KEY-RECIPE.library` | the answer of a library's sources in development: its joined object, link libraries and whether it loads kernels | the library's files, the compiler, the SDK interfaces it reaches and the recipe |
 | `linked/KEY` | a linked program (`storedLink`) | the bytes of everything that the link reads, and its arguments |
+| `linked/KEY.so` | a unit library as a shared object, for a live host (`unitShared`) | the bytes of its object, the names of the shared objects before it, which are keys like this one, and the link's arguments |
 | `tests/generation-KEY.so`, `.tests` | a test file as a live generation, and its tests' names and keys (`inputTests`) | the compiler, the runtime, the library units and each source |
 | `outcomes/KIND-KEY` | the pass of a suite, a case or a test: the inputs its run observed (`passPaths`); a run that started the compiler or the vok command holds for that toolchain | the code that ran (`made-KEY`), clang, GC stress and, where a fast program loads the runtime as a shared object, that file (`besideCode`) |
 | `outcomes/KIND-KEY.why` | why that run keeps no pass (`refused`): the note that refused it | the same key |
