@@ -55,3 +55,17 @@ Use the recorded results for tables in the documentation.
 - `tests/bench/run.vok` builds every benchmark program, so a benchmark that no longer builds fails a test.
 - Answers are compared in Vok. A client for another system speaks its protocol (for example
   PostgreSQL's wire protocol), not a program in another language.
+
+## The VokDB of the ClickBench, TPC-H and SSB rows
+
+The shipped `vokdb` holds loops prepared from these same queries, so it is not used in these rows. The server is built from the same source,
+without them, with the release's own `vok`, and every start has a new, empty function cache:
+
+```sh
+git clone --depth 1 -b v0.6.0 https://github.com/vok-sh/vok && cd vok
+vok build --release db/pg/main.vok -o ../vokdb
+VOK_STORE=off VOK_CACHE=$(mktemp -d) VOK_CLI=$(command -v vok) ../vokdb --dir ../data --port 5433
+```
+
+`SELECT kernel_units_linked FROM pg_stat_vokdb` gives 0 there: no loop came with the program. `db/engine/hot.vok` asks for it in each round
+and stops when it is not 0. The first run of a query and its hot runs are separate rows, for both products.
