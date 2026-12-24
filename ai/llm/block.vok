@@ -15,6 +15,7 @@ import {} from "../tensor/kops.vok";
 import * as RowOps from "../netops/rows.vok";
 import {NV4} from "../quant.vok";
 import {adapted, launchGemvMmaPack, linear} from "./gemm.vok";
+import * as Kv from "./kv.vok";
 import {bf16s} from "../netops/safetensors.vok";
 import {Dist, Sampling, draw, candidateTop} from "./sample.vok";
 import {DraftShape, SILU} from "./shape.vok";
@@ -30,8 +31,8 @@ function windowSplits(d: DraftShape): i64 { return (d.window + WINDOW_SPAN - 1) 
 
 /** The floats of BlockState.meta for `slots` sequences: per row its token, per sequence its slot, anchor position and
  * first readable position (and one spare), then per drafted row (each but the first of a block) its row. */
-function blockMetaSize(d: DraftShape, slots: i64): i64 { return d.block * slots + 4 * slots + d.block * slots; }
-function metaSeqs(d: DraftShape, slots: i64): i64 { return d.block * slots; }
+export function blockMetaSize(d: DraftShape, slots: i64): i64 { return d.block * slots + 4 * slots + d.block * slots; }
+export function metaSeqs(d: DraftShape, slots: i64): i64 { return d.block * slots; }
 function metaMap(d: DraftShape, slots: i64): i64 { return d.block * slots + 4 * slots; }
 /** The floats of each of BlockState's buffers, in its order (ring as F16 pairs): for an engine of `slots` slots and
  * `rows` rows a step. */
@@ -326,25 +327,47 @@ function convKernel(dim: i64, block: i64, group: i64, prepare: bool): Kernel {
  * the block's rows and the kv head's q heads, then their sum (joinKernel). */
 function attend(e: Engine, g: Gpu, count: i64, qn: i64, kn: i64, layer: i64): void {
     const m = e.model; const r = m.drafter!; const b = e.block!; const d = r.shape; const a = d.arch;
-    const n = d.block * count; const Q = e.device.work[W_Q].address(); const splits = windowSplits(d) + 1;
+    const n = d.block * count; const Q = e.device.work[W_Q].address();
     const prep = g.compile(`llm block qk ${a.heads} ${a.kv} ${a.headDim} ${a.eps}`, (): Kernel => {
         return qkKernel(a.heads, a.kv, a.headDim, a.eps);
     });
     g.launch(prep, n * (a.heads + a.kv), 32, [
         Q, m.deviceSmall[qn].address(), m.deviceSmall[kn].address(), b.rope.address()
     ])!;
-    const positions = ringPositions(d, e.draft.depth);
-    const key = `${a.layers} ${a.heads} ${a.kv} ${a.headDim} ${d.block} ${d.window} ${positions} ${e.slots} ${d.causal}`;
-    const kernel = g.compile(`llm block attend ${key}`, (): Kernel => {
-        return attendKernel(d, e.slots, positions);
-    });
-    g.launch(kernel, count * a.kv * splits, 32 * d.block, [
-        b.parts.address(), Q, b.ring.address(), b.meta.address(), u64(layer)
-    ])!;
+    attendRows(
+        g, d, e.slots, ringPositions(d, e.draft.depth), count, layer, e.plan.mmaPack && !e.exact,
+        { q: Q, ring: b.ring.address(), meta: b.meta.address(), parts: b.parts.address(), signs: m.signs[0].address() },
+        b.mixed.address()
+    );
+}
+/** What attendRows reads: W_Q's rows, BlockState's ring and meta, room for the parts, and any floats (`signs`). */
+export type AttendInputs = { q: u64; ring: u64; meta: u64; parts: u64; signs: u64; };
+/** The attention of `count` blocks from their normed and turned q, k and v into `mixed`: on matrix cores where
+ * `products` and the heads fit (attendMmaKernel), else a key at a time (attendKernel). */
+export function attendRows(
+    g: Gpu, d: DraftShape, slots: i64, positions: i64, count: i64, layer: i64, products: bool, at: AttendInputs, mixed: u64
+): void {
+    const a = d.arch; const n = d.block * count; const inputs = [at.parts, at.q, at.ring, at.meta, u64(layer)];
+    const key = `${a.layers} ${a.heads} ${a.kv} ${a.headDim} ${d.block} ${d.window} ${positions} ${slots} ${d.causal}`;
+    if (products && a.heads / a.kv === 8 && a.headDim === 128) {
+        const kernel = g.compile(`llm block attend mma ${key}`, (): Kernel => attendMmaKernel(d, slots, positions));
+        g.launch(kernel, n * a.kv * MMA_SPLITS, 128, inputs)!;
+        // The parts lie as the target's: its join gives a drafter's rows as those of a plain model.
+        let own = a; own.plain = true; own.gated = false; own.oNorm = false;
+        const join = g.compile(`llm block join mma ${a.heads} ${a.headDim}`, (): Kernel => {
+            return Kv.joinKernel(own, 0, false, MMA_SPLITS);
+        });
+        const warps = n * a.heads * a.headDim / 128;
+        g.launch(join, (warps + 3) / 4, 128, [mixed, at.parts, at.q, at.signs, u64(warps)])!;
+        return;
+    }
+    const splits = windowSplits(d) + 1;
+    const kernel = g.compile(`llm block attend ${key}`, (): Kernel => attendKernel(d, slots, positions));
+    g.launch(kernel, count * a.kv * splits, 32 * d.block, inputs)!;
     const join = g.compile(`llm block join ${a.heads} ${a.kv} ${a.headDim} ${d.block} ${splits}`, (): Kernel => {
         return joinKernel(d, splits);
     });
-    g.launch(join, n * a.heads, a.headDim, [b.mixed.address(), b.parts.address()])!;
+    g.launch(join, n * a.heads, a.headDim, [mixed, at.parts])!;
 }
 /** Warp (row, head) of the rows of W_Q (q heads, then kv heads of keys, then of values): a q head normed with qn, a
  * key head with kn, each turned by its row's rotary pairs (BlockState.rope). */
@@ -467,6 +490,88 @@ function attendKernel(d: DraftShape, slots: i64, positions: i64): Kernel {
     k.store(parts, k.add(out, k.long(a.headDim)), k.get(best));
     k.store(parts, k.add(out, k.long(a.headDim + 1)), k.get(total));
     k.end();
+    return k;
+}
+/** The parts of a row's keys that attendMmaKernel's workgroups read at once. */
+const MMA_SPLITS: i64 = 4;
+/** attendKernel on matrix cores, for 8 q heads a kv head: workgroup (row, kv head, split) reads its split of the row's
+ * keys, those of the ring's window and then the block's own up to the row, in warps of 16 keys. A short context fills the
+ * first splits only. The scores, their softmax and the parts are those of the target's attention (kv.vok). */
+function attendMmaKernel(d: DraftShape, slots: i64, positions: i64): Kernel {
+    const a = d.arch; const hd = a.headDim; const hs = hd + 8; const kvWidth = a.kv * hd;
+    const qkvWidth = (a.heads + 2 * a.kv) * hd;
+    assert(a.heads / a.kv === 8 && hd === 128);
+    let k = K.kernel("block_attend_mma", 128);
+    const parts = k.buffer("parts", K.E_F32); const q = k.buffer("q", K.E_F32); const ring = k.buffer("ring", K.E_F16);
+    const meta = k.buffer("meta", K.E_F32); const layer = k.scalar("layer");
+    // The keys' room holds the warps' parts at the end (reduceSparseParts).
+    const ks = k.workgroup(K.E_F16, Math.maxI64(4 * 16 * hs, 4 * 8 * partFloats(hd) * 2));
+    const vs = k.workgroup(K.E_F16, 4 * 16 * hs);
+    const w = k.gid(); const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const g = k.ushr(lane, k.long(2)); const tg = k.and(lane, k.long(3));
+    const pSrc = k.to(K.I32, k.add(k.mul(tg, k.long(8)), k.ushr(g, k.long(1)))); const pSrc4 = k.add(pSrc, k.int(4));
+    const pSel = k.select(k.ne(k.and(g, k.long(1)), k.long(0)), k.int(0x7632), k.int(0x5410));
+    const split = k.urem(w, k.long(MMA_SPLITS)); const kvh = k.urem(k.udiv(w, k.long(MMA_SPLITS)), k.long(a.kv));
+    const row = k.udiv(w, k.long(MMA_SPLITS * a.kv));
+    const seq = k.udiv(row, k.long(d.block)); const i = k.urem(row, k.long(d.block));
+    const seqAt = k.add(k.long(metaSeqs(d, slots)), k.mul(seq, k.long(4)));
+    const slot = k.to(K.I64, k.load(meta, seqAt));
+    const anchor = k.to(K.I64, k.load(meta, k.add(seqAt, k.long(1))));
+    const lowest = k.to(K.I64, k.load(meta, k.add(seqAt, k.long(2))));
+    // Row i reads positions from max(lowest, anchor + i - (window - 1)) on.
+    const low = k.max(lowest, k.sub(k.add(anchor, i), k.long(d.window - 1)));
+    const last = k.add(anchor, d.causal ? k.add(i, k.long(1)) : k.long(d.block));
+    const span = k.max(k.udiv(k.add(k.sub(last, low), k.long(MMA_SPLITS - 1)), k.long(MMA_SPLITS)), k.long(64));
+    const start = k.add(low, k.mul(split, span)); const end = k.min(k.add(start, span), last);
+    const qAt = k.add(k.mul(row, k.long(qkvWidth)), k.mul(k.add(k.mul(kvh, k.long(8)), g), k.long(hd)));
+    let qb0: Vec<i64> = []; let qb1: Vec<i64> = [];
+    const query = (at: i64): i64 => k.mul(k.load(q, at), k.float(a.scale));
+    for (const c of range(0, hd / 16)) {
+        const at = k.add(qAt, k.add(k.long(16 * c), k.mul(tg, k.long(2))));
+        qb0.push(k.halfPair(query(at), query(k.add(at, k.long(1)))));
+        qb1.push(k.halfPair(query(k.add(at, k.long(8))), query(k.add(at, k.long(9)))));
+    }
+    let o: Vec<i64> = [];
+    for (const _ of range(0, hd / 32)) { o.push(k.variable(k.mmaZero())); }
+    const m0 = k.variable(k.float(-1.0e30)); const m1 = k.variable(k.float(-1.0e30));
+    const l0 = k.variable(k.float(0.0)); const l1 = k.variable(k.float(0.0));
+    const warpBase = k.mul(warp, k.long(16 * hs));
+    const ringAt = k.mul(k.add(k.mul(slot, k.long(a.layers)), layer), k.long(positions));
+    // A lane stages 64 of the 128 values of one of the warp's 16 keys, and of that key's value.
+    const j = k.and(lane, k.long(15)); const from = k.mul(k.ushr(lane, k.long(4)), k.long(64));
+    const dimAt = k.add(k.mul(kvh, k.long(hd)), from);
+    const key = k.repeat(k.add(start, k.mul(warp, k.long(16))), end, k.long(64));
+    const pos = k.min(k.add(key, j), k.sub(end, k.long(1)));
+    const to = k.add(warpBase, k.add(k.mul(j, k.long(hs)), from));
+    k.when(k.lt(pos, anchor));
+    const kept = k.add(k.mul(k.add(ringAt, k.urem(pos, k.long(positions))), k.long(2 * kvWidth)), dimAt);
+    for (const u of range(0, 8)) {
+        k.copy(ks, k.add(to, k.long(8 * u)), ring, k.add(kept, k.long(8 * u)), k.truth(true));
+        k.copy(vs, k.add(to, k.long(8 * u)), ring, k.add(kept, k.long(kvWidth + 8 * u)), k.truth(true));
+    }
+    k.otherwise();
+    const own = k.add(k.mul(k.add(k.mul(seq, k.long(d.block)), k.sub(pos, anchor)), k.long(qkvWidth)), k.add(k.long(a.heads * hd), dimAt));
+    for (const part of range(0, 2)) {
+        for (const u of range(0, 8)) {
+            const at = k.add(own, k.long(part * kvWidth + 8 * u));
+            const x = k.load4(q, at, k.truth(true)); const y = k.load4(q, k.add(at, k.long(4)), k.truth(true));
+            const words = [
+                k.halfPair(k.lane(x, 0), k.lane(x, 1)), k.halfPair(k.lane(x, 2), k.lane(x, 3)),
+                k.halfPair(k.lane(y, 0), k.lane(y, 1)), k.halfPair(k.lane(y, 2), k.lane(y, 3))
+            ];
+            k.sstorePacked4(part === 0 ? ks : vs, k.shl(k.add(to, k.long(8 * u)), k.long(1)), words);
+        }
+    }
+    k.end();
+    k.commit(); k.wait(0); k.warpBarrier();
+    const live0 = k.lt(k.add(key, g), end); const live1 = k.lt(k.add(key, k.add(g, k.long(8))), end);
+    const scores = Kv.sparseQkScores(k, ks, warpBase, hs, qb0, qb1, live0, live1);
+    const weights = Kv.sparseSoftmax16(k, scores, live0, live1, o, m0, m1, l0, l1, pSrc, pSrc4, pSel);
+    Kv.sparsePvReg(k, vs, warpBase, hs, weights[0], weights[1], o);
+    k.next();
+    Kv.reduceSparseParts(
+        k, a, ks, parts, o, m0, m1, l0, l1, t, warp, g, tg, row, k.mul(kvh, k.long(8)), split, MMA_SPLITS, k.lt(start, end)
+    );
     return k;
 }
 /** One staged F16 key/value pair in shared memory (ks, vs at sbase): 16-byte shared loads decoded to F32. */
