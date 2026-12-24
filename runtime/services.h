@@ -218,6 +218,7 @@ int32_t vok_services_tcp_write(Vok_WorldServices *,Vok_TCP *,Vok_Buffer *,uint64
 int64_t vok_services_tcp_try_write(Vok_WorldServices *,Vok_TCP *,const void *data,uint64_t size);
 int64_t vok_services_tcp_send_soon(Vok_WorldServices *,Vok_TCP *,const void *data,uint64_t size,int32_t last,Vok_TCPRest rest,void *user);
 void vok_services_sends_flush(Vok_WorldServices *);
+void vok_services_look(Vok_WorldServices *);
 int32_t vok_services_tcp_stream(Vok_WorldServices *,Vok_TCP *,Vok_TCPAllocate,Vok_TCPDeliver,void *user);
 int32_t vok_services_tcp_close(Vok_WorldServices *,Vok_TCP *,Vok_IOCallback,void *);
 int32_t vok_services_tcp_leave(Vok_WorldServices *,Vok_TCP *);

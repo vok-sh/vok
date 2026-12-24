@@ -920,6 +920,12 @@ static void arrivals_take(Vok_IO *runtime) {
         char *base=NULL;size_t size=0;tcp->stream_allocate(tcp->stream_user,&base,&size);
         if(!base||size<(size_t)got){uv_read_stop((uv_stream_t *)&tcp->handle);tcp->watching=0;tcp->terminal_read=1;tcp->stream_deliver(tcp->stream_user,UV_ENOMEM);continue;}
         memcpy(base,arrivals->bytes[i],(size_t)got);
+        /* More waits than a shared read takes: the rest now, or the request waits for a whole turn of the others. An end or
+         * an error here is reported by the next read. */
+        if(got==ARRIVAL_BYTES&&size>(size_t)got){
+            ssize_t rest;do rest=recv((int)arrivals->parts[i].fd,base+got,size-(size_t)got,MSG_DONTWAIT);while(rest<0&&errno==EINTR);
+            if(rest>0)got+=rest;
+        }
         if(vok_profile_on)profile_flow(tcp,5,(uint64_t)got,vok_profile_ns());
         tcp->stream_deliver(tcp->stream_user,got);
     }

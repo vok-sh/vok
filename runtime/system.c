@@ -157,6 +157,7 @@ struct Ready {
     uint32_t members, paused;  /* connections held; accepting waits while out of descriptors */
     int64_t idle, failed;  /* idle limit in ms (0: none); why accepting stopped */
     uint64_t stamp; int64_t stamp_length, stamp_second;  /* bytes kept for one second of the wall clock (vok_system_ready_stamp) */
+    int64_t looked, timed; int64_t taken, pace;  /* when the loop last ran for wait() and when the clock was last read, the connections taken since, and after how many it is read (ready_look) */
     int asked;  /* a request for more workers waits for its answer (vok_system_ready_short) */
     Vok_IOOp *timer;
     Vok_Task *closer;
@@ -2165,6 +2166,21 @@ int64_t vok_system_ready_keep_stamp(int32_t *status, Vok_Context *context, int64
     ready->stamp = (uint64_t)address; ready->stamp_length = length; ready->stamp_second = second;
     return 0;
 }
+/* While connections are ready the loop does not run, so a request that comes just after it ran would wait for all of
+ * them and then for the others that came: two turns, where each waits one (the 99th percentile of a JSON server was twice its
+ * 90th). So the loop looks for new ones when READY_LOOK_NS have passed. The clock is read after as many connections as take
+ * about half of that, READY_PACE at most: for each one where a handler is slow, and seldom where it is quick. A replay runs
+ * the loop only where the record did. */
+enum { READY_PACE = 4, READY_LOOK_NS = 1000000 };
+static int ready_look(Ready *ready) {
+    if (++ready->taken < ready->pace) return 0;
+    int64_t now = vok_clock_ns(), spent = now - ready->timed;
+    int64_t pace = spent > 0 ? ready->taken * (READY_LOOK_NS / 2) / spent : READY_PACE;
+    ready->pace = pace > READY_PACE ? READY_PACE : pace < 1 ? 1 : pace;
+    ready->timed = now; ready->taken = 0;
+    if (now - ready->looked < READY_LOOK_NS) return 0;
+    ready->looked = now; return 1;
+}
 /* The next ready connection's handle, now the caller's; a negative code once
  * the set stops (its listener failed or it was closed). */
 int64_t vok_system_ready_wait(int32_t *status, Vok_Context *context, int64_t handle) {
@@ -2172,6 +2188,12 @@ int64_t vok_system_ready_wait(int32_t *status, Vok_Context *context, int64_t han
         Stream *self = find(status, handle, 1u << READY);
         if (!self) { *status = 0; return UV_ECANCELED; }
         Ready *ready = self->group;
+        if (ready->head && vok_replay_mode == VOK_REPLAY_OFF && ready_look(ready)) {
+            vok_services_look(context->world_services);
+            self = find(status, handle, 1u << READY);
+            if (!self) { *status = 0; return UV_ECANCELED; }
+            ready = self->group;
+        }
         Stream *stream = ready->head;
         if (stream) {
             ready->head = stream->next_ready; if (!ready->head) ready->tail = NULL;
@@ -2192,6 +2214,8 @@ int64_t vok_system_ready_wait(int32_t *status, Vok_Context *context, int64_t han
         int32_t fault = vok_task_park(context);
         /* The set may be closed meanwhile: found again by its handle. */
         self = find(status, handle, 1u << READY);
+        /* The loop has just run. */
+        if (self) { self->group->looked = self->group->timed = vok_clock_ns(); self->group->taken = 0; }
         /* A wake took the waiter off the list; a cancelled one is still on it. */
         if (!self) *status = 0;
         else if (fault) { ready = self->group; for (uint32_t i = 0; i < ready->waiter_count; i++) if (ready->waiters[i] == me) { ready->waiters[i] = ready->waiters[--ready->waiter_count]; break; } }

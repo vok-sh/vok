@@ -432,6 +432,8 @@ int64_t vok_services_tcp_send_soon(Vok_WorldServices *world,Vok_TCP *tcp,const v
     return vok_tcp_send_soon(tcp,data,size,world->epoch,last,rest,user);
 }
 void vok_services_sends_flush(Vok_WorldServices *world){if(!world_owner(world))vok_io_sends_flush(world->services->io);}
+/* One turn of the loop with no wait, from a task that has more to do. */
+void vok_services_look(Vok_WorldServices *world){if(!world_owner(world))vok_services_run(world->services,0);}
 int32_t vok_services_tcp_shutdown(Vok_WorldServices *world,Vok_TCP *tcp){
     int32_t error=world_owner(world);if(error)return error;
     return vok_tcp_shutdown(tcp,world->epoch);
