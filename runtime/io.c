@@ -116,6 +116,7 @@ struct Vok_IO {
     struct Vok_Arrivals *arrivals;  /* the connections with bytes to read in this turn of the loop (arrivals_take) */
     int32_t arrivals_off;  /* VOK_IO_URING=0 */
     int32_t sends_state;
+    Vok_IOOp *timers_ended,*timers_ended_last;  /* timers that ended and wait for their close (timer_closed) */
     /* The timers (due_add): a heap by the time they end, and a timerfd that wakes the loop for the first of them, made at the
      * first timer; due_state is as file_ring_state. DUE_ARMED is the time it is set to, 0 when it is not. */
     struct Vok_Due *due;
@@ -204,7 +205,12 @@ struct Vok_IOOp {
             Vok_IOOp *next;
             uint32_t sent;
         } signal;
-        uv_timer_t timer; uv_connect_t connect; uv_write_t write; uv_udp_send_t send;
+        struct Vok_TimerCall {
+            uv_timer_t handle;
+            Vok_IOOp *next;           /* in its loop's timers_ended */
+            uint32_t closed;
+        } timer;
+        uv_connect_t connect; uv_write_t write; uv_udp_send_t send;
     } request;
 };
 /* The pool: one queue for the process, served first in, first out. */
@@ -433,10 +439,23 @@ static void complete(Vok_IOOp *operation) {
     unlease(operation);operation->runtime->pending--;release(operation);callback(user,result);
     vok_profile_completing=completing;
 }
-static void timer_closed(uv_handle_t *handle) {complete(handle->data);}
+/* libuv closes the handles of one turn from the last to the first. The timers complete in the order they ended: each that is
+ * closed waits for those before it, which close in the same turn. */
+static void timer_closed(uv_handle_t *handle) {
+    Vok_IOOp *operation=handle->data,*first;Vok_IO *runtime=operation->runtime;operation->request.timer.closed=1;
+    while((first=runtime->timers_ended)&&first->request.timer.closed){
+        runtime->timers_ended=first->request.timer.next;if(!runtime->timers_ended)runtime->timers_ended_last=NULL;
+        complete(first);
+    }
+}
+static void timer_end(Vok_IOOp *operation) {
+    Vok_IO *runtime=operation->runtime;operation->finishing=1;
+    if(runtime->timers_ended_last)runtime->timers_ended_last->request.timer.next=operation;else runtime->timers_ended=operation;
+    runtime->timers_ended_last=operation;uv_close((uv_handle_t *)&operation->request.timer.handle,timer_closed);
+}
 static void timer_done(uv_timer_t *timer) {
     Vok_IOOp *operation=timer->data;if(operation->finishing)return;
-    operation->finishing=1;uv_timer_stop(timer);uv_close((uv_handle_t *)timer,timer_closed);
+    uv_timer_stop(timer);timer_end(operation);
 }
 #if defined(__linux__)
 /* The timers of a loop. libuv counts whole milliseconds from a loop time that lags, so a wait of 10 ms took 12. These end at
@@ -569,16 +588,16 @@ int32_t vok_io_timer(Vok_IO *runtime,uint64_t delay,uint64_t world,Vok_IOCallbac
     Vok_IOOp *operation=allocate(runtime,world,callback,user);if(!operation)return VOK_IO_MEMORY;
     operation->kind=1;
     if(!due_add(runtime,operation,delay)){runtime->pending++;*output=operation;return 0;}
-    error=uv_timer_init(&runtime->loop,&operation->request.timer);
+    error=uv_timer_init(&runtime->loop,&operation->request.timer.handle);
     if(error){release(operation);return error;}
-    operation->request.timer.data=operation;runtime->pending++;
+    operation->request.timer.handle.data=operation;runtime->pending++;
     /* libuv counts from its cached, possibly coarse loop time, which can lag the
      * precise clock of Task.now: add the lag, so no timer ends early on that clock. */
     uv_update_time(&runtime->loop); /* a wait computed from an old loop time would add the task's whole time away from the loop */
     uint64_t precise=uv_hrtime()/1000000,cached=uv_now(&runtime->loop);if(precise>cached)delay+=precise-cached;
-    error=uv_timer_start(&operation->request.timer,timer_done,delay,0);
+    error=uv_timer_start(&operation->request.timer.handle,timer_done,delay,0);
     if(error){/* Initialized handles always need a close completion. */
-        operation->status=error;operation->finishing=1;uv_close((uv_handle_t *)&operation->request.timer,timer_closed);
+        operation->status=error;timer_end(operation);
     }
     *output=operation;return 0;
 }
@@ -1725,7 +1744,7 @@ int32_t vok_io_cancel(Vok_IOOp *operation) {
     operation->cancel_requested=1;
     if(operation->kind==1){
         if(operation->due){if(!operation->finishing){operation->finishing=1;operation->status=UV_ECANCELED;due_cancel(operation);}return 0;}
-        if(!operation->finishing){operation->status=UV_ECANCELED;timer_done(&operation->request.timer);}return 0;
+        if(!operation->finishing){operation->status=UV_ECANCELED;timer_done(&operation->request.timer.handle);}return 0;
     }
     if(operation->kind==5){read_complete(operation->tcp,UV_ECANCELED,0);return 0;}
     if(operation->kind==7){accept_complete(operation->tcp,UV_ECANCELED,-1);return 0;}
