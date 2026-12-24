@@ -207,7 +207,7 @@ Three hot, pure functions of real packages, in different styles:
 | cookie 0.7.2 (110M; cookie 1 and 2 are TypeScript) | `parse(header)` | string scan, `decodeURIComponent`, object with dynamic keys | parse 200 `Cookie` headers of 5–25 pairs: quoted, percent-encoded JSON, spaces, repeated names, 1 in 50 malformed `%` |
 
 - [b/bench.mjs](b/bench.mjs) requires the packages from npm unmodified. The inputs come from LangArena's
-  generator (the LCG of [helper.vok](../langarena/helper.vok)), so [b/bench.vok](b/bench.vok) builds the
+  generator (the LCG of [bench.vok](../langarena/bench.vok)), so [b/bench.vok](b/bench.vok) builds the
   same ones. The checksums of Vok, Node and Bun agree (see the end of the tables).
 - [b/bench.vok](b/bench.vok) is what the compiler would make mechanically from the feedback, done by hand:
   - The same steps and the same allocations. Only what the observed types prove is gone. For
