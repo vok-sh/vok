@@ -403,7 +403,7 @@ export function copy(v) {
     if (v instanceof Uint8Array) { return v.slice(); }
     if (Array.isArray(v)) { return v.map(copy); }
     if (v instanceof Some) { return new Some(copy(v.some)); }
-    if (v.constructor === undefined || v.constructor.$record !== true || v.constructor.$class === true || referred.has(v)) { return v; }
+    if (v.constructor === undefined || v.constructor.$record !== true || v.constructor.$class === true) { return v; }
     return copyRecord(v);
 }
 /** A copy of the record or union V itself, also of the one a Ref holds: what `_ref_load` and `_ref_take` give is a value. */
@@ -417,6 +417,8 @@ export function copyRecord(v) {
 }
 /** The items of Vec V, each a copy: a loop binding that changes its item in place (projection changedItems). */
 export function copies(v) { return v.map(copy); }
+/** The items of V, each a copy as it comes: the loop's body changes V in place (compiler kept.vok). */
+export function* each(v) { for (const x of v) { yield copy(x); } }
 export function withCapacity(n) { return []; }
 /** bytes of capacity N: a buffer of N bytes, of which none is used yet, so `+=` and push fill it in place (grown). */
 export function withCapacityBytes(n) { const memory = new ArrayBuffer(Math.max(n, 1)); memory.$used = 0; return new Uint8Array(memory, 0, 0); }
@@ -704,12 +706,12 @@ export function round(a) {
     return lanes1(a, (x) => { const r = Math.round(x); return Math.abs(x % 1) === 0.5 && r % 2 !== 0 ? r - 1 : r; });
 }
 
-// Memory: a Ref of an object is the object, and of another value a box; the collector is JavaScript's.
+// Memory: a Ref is a box, but the object of a class is its own Ref (`_ref_create` of its record, which `C.new$` calls); the
+// collector is JavaScript's. So a store into a cell puts another value in it and leaves the value before as it is, and a cell
+// that holds an object of a class names it.
 class Box { constructor(v) { this.v = v; } }
-function boxed(x) { return x === null || typeof x !== "object" || Array.isArray(x) || x instanceof Uint8Array; }
-/** The records that a Ref holds and that are no instances of a class (`$class`): copy names them. */
-const referred = new WeakSet();
-export function _ref_create(x) { if (boxed(x)) { return new Box(x); } if (x.constructor?.$class !== true) { referred.add(x); } return x; }
+export function cell(x) { return new Box(x); }
+export function _ref_create(x) { return x; }
 export function _ref_load(r) { return r instanceof Box ? r.v : r; }
 // A taken object is the object itself (_ref_take), so storing it back changes nothing: only another value is copied in.
 export function _ref_store(r, x) { if (r instanceof Box) { r.v = x; } else if (r !== x) { Object.assign(r, x); } return true; }
@@ -721,7 +723,7 @@ export function _gc_live() { return 0; }
 const cells = new Map();
 /** The cell of module `let` NAME (core moduleGet), made with INITIAL on its first use. */
 export function _live_bind(name, initial) {
-    if (!cells.has(name)) { cells.set(name, _ref_create(initial)); }
+    if (!cells.has(name)) { cells.set(name, cell(initial)); }
     return cells.get(name);
 }
 // Task.contained (a third argument, the state f changes): f's fault is held, with its report, for containedFault and faultReport.

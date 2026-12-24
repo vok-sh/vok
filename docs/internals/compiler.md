@@ -650,16 +650,17 @@ stays the one original: nothing generated is kept in git.
 - A record is a class. A union is a class with a subclass for each case. A `namespace` is an object of its members.
   An annotation is nothing. A method is a free function `Owner$name`
   that the runtime puts on the class.
-- A Vec, bytes, record or union is a value, and a JavaScript Array or object is shared, so a store into a new place
-  copies it (runtime `copy`). No copy is made when no one can see the sharing (`markChanged`): a value of a record
-  type that nothing changes in place, a value from a binding that nothing changes in place into another such binding,
-  and the items of a Vec written as the iterable of a `for ... of` whose binding nothing changes. A local binding that
-  the program changes in place owns its value: a name, field, cell or call result enters it as a copy, and a store
-  from it copies, and so does an argument of it to a call whose result may hold a value (not a `mut` or View
-  argument, which lends it); a callee copies a parameter it stores, since the caller may change it later; a
-  `for ... of` binding that changes its item gets a copy of each. A class copies itself (`$copy`,
+- A Vec, bytes, record or union is a value, and a JavaScript Array or object is shared and changed in place. One pass
+  (`compiler/kept.vok`) marks every read that is written as a copy (runtime `copy`), before anything is written. A store
+  into a place of its own copies. A `const` or `let` name copies when its place may change before the last use of the
+  name, or when a closure keeps it; else it borrows the place. An operand copies when a later operand, or the call it is
+  given to, may change its place. No copy is made of a value of a record type that nothing changes in place
+  (`markChanged`). Changes are found by place: a local, or the type of a `Ref`'''s content and the first field of the path,
+  through every function that a call reaches; where the pass does not know, it copies. A class copies itself (`$copy`,
   its constructor): it keeps the fields of a type that nothing changes through a field, a cell or a module binding,
   and copies only the cells of a Vec of such values.
+- An object of a class is named, never copied: it is its own `Ref`. Every other `Ref`, a captured `let` too, is a box, so
+  a store into it leaves the value before as it is.
 - A function that can suspend is `async`, and each call of it is awaited (`markSuspending`): one that waits on a task,
   a channel, a live cell or a leaf that returns a Promise (a stream, TLS), or calls such a function. Other I/O answers
   at once on Node (a file, the clock, a module `let`'s cell) and stays sync. A call of a function value whose type
