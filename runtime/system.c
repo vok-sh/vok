@@ -220,6 +220,7 @@ static char *ahead_resize(char *data, size_t size, size_t *room) {
 static void ahead_free(char *data) {
     if (data) { int64_t *block = (int64_t *)(void *)data - 2; vok_block_free(block, (uint64_t)vok_buffer_capacity(block) + 16); }
 }
+int64_t vok_code_retain(int64_t cell); void vok_code_release(int64_t owner);  /* memory.vok */
 static void bytes_hold(uint64_t data);
 static void bytes_drop(uint64_t data);
 static void spare_drop(Stream *stream) { if (stream->spare) bytes_drop((uint64_t)(uintptr_t)stream->spare); stream->spare = NULL; }
@@ -1615,15 +1616,19 @@ int64_t vok_system_write(int32_t *status, Vok_Context *context, int64_t handle, 
 /* A queued write holds the program's bytes, not a copy: their buffer (count at data - 16) becomes shared, as a value
  * sent to another thread does, so its bytes leave the World's budget, and the write's reference is one more. A copy of
  * the rest cost a fresh buffer each time: a KV reply of 16 values of 64 KB spent most of its time faulting one in. */
+/* A live program's constant has the count 0: a reference to it is a lease of its code (value.vok retainBuffer), whose cell
+ * stands before the count. */
 static void bytes_hold(uint64_t data) {
     int64_t *block = (int64_t *)(uintptr_t)data - 2; int64_t count = __atomic_load_n(block, __ATOMIC_RELAXED);
     if (count == -1) return;
-    if (count >= 0) { vok_marked_bytes += vok_buffer_capacity(block) + 16; block[0] = -1 - count; }
+    if (count == 0) { vok_code_retain(block[-1]); return; }
+    if (count > 0) { vok_marked_bytes += vok_buffer_capacity(block) + 16; block[0] = -1 - count; }
     __atomic_fetch_sub(block, 1, __ATOMIC_RELAXED);
 }
 static void bytes_drop(uint64_t data) {
-    int64_t *block = (int64_t *)(uintptr_t)data - 2;
-    if (__atomic_load_n(block, __ATOMIC_RELAXED) == -1) return;
+    int64_t *block = (int64_t *)(uintptr_t)data - 2; int64_t count = __atomic_load_n(block, __ATOMIC_RELAXED);
+    if (count == -1) return;
+    if (count == 0) { if (block[-1]) vok_code_release(*(int64_t *)(uintptr_t)block[-1]); return; }
     if (__atomic_fetch_add(block, 1, __ATOMIC_ACQ_REL) != -2) return;
     int64_t total = vok_buffer_capacity(block) + 16;
     atomic_fetch_sub_explicit(&vok_shared_bytes, total, memory_order_relaxed);
@@ -2254,7 +2259,7 @@ void vok_stream_give(int32_t *status, Vok_Context *context, uint64_t into, int64
     (void)status; (void)context; Vok_OwnedSlice *out = (Vok_OwnedSlice *)(uintptr_t)into;
     out->address = (uint64_t)address; out->length = length;
     int64_t *block = (int64_t *)(uintptr_t)address - 2;
-    if (shared || __atomic_load_n(block, __ATOMIC_RELAXED) < 0) bytes_hold((uint64_t)address); else block[0]++;
+    if (shared || __atomic_load_n(block, __ATOMIC_RELAXED) <= 0) bytes_hold((uint64_t)address); else block[0]++;
 }
 /* A buffer that a read gave (vok_stream_receive), as program bytes: the caller owns them. */
 void vok_stream_adopt(int32_t *status, Vok_Context *context, int64_t address, int64_t length, Vok_OwnedSlice *out) {
