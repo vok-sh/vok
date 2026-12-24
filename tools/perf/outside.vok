@@ -1,0 +1,212 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// `vok profile attach PID`: records a running program from outside, whatever it was written in. A Vok program records
+// itself (runtime/profile.vok); a server in C or V, to compare one with, has no recorder. The kernel counts and samples
+// each thread of PID (perf_event_open, user space only: perf_event_paranoid 2 or less, a process of this user), and
+// this writes the same recording as the runtime does, so top, compare and export read it as any other.
+// - A sample comes at --hz a second of the thread's cycles, with its cycles, instructions, cache misses and branch
+//   misses so far and its stack by frame pointers (a program built without them has only its innermost frame right).
+// - The kernel lets this user see no stack of its own. The time there is one sample of each thread, named [kernel]: the
+//   thread's system time (/proc/PID/task/TID/stat, in ticks of 10 ms). The user time is shared out by cycles.
+import {native, Block} from "vok/native";
+import {linuxAbi} from "vok/linux/abi";
+import {X86_64} from "vok/linux";
+import {machine_atomicLoad as loadAcquire, machine_atomicStore as storeRelease} from "vok/target";
+import {Wire} from "vok/profile/format";
+import * as Task from "vok/task";
+import * as Json from "vok/json";
+import {parseRadix, unsigned, signed} from "vok/text";
+import {Failure, failure, privateFolder, alive, EXIT_NOT_FOUND, EXIT_UNSUPPORTED, EXIT_INTERNAL} from "./session.vok";
+
+const PAGE: i64 = 4096;
+/** The ring of a thread: 20 ms of samples at 1000 a second with full stacks. */
+const RING: i64 = 16 * PAGE;
+/** Where struct perf_event_mmap_page holds the ring's head and tail. */
+const HEAD: i64 = 1024;
+const TAIL: i64 = 1032;
+const LOOK_MS: i64 = 20;
+/** The addresses that stand for the kernel in a recording: no program maps its first pages. */
+const KERNEL: i64 = 4096;
+const DEPTH: i64 = 127;
+const EACCES: i64 = 13;
+const EPERM: i64 = 1;
+const ESRCH: i64 = 3;
+
+type Taken = { ns: i64; cycles: i64; instructions: i64; misses: i64; branches: i64; frames: Vec<i64>; };
+/** One thread: its counters, its ring, its user and system ticks when it was first seen and last seen, and its samples. */
+type Watched = {
+    tid: i64; fds: Vec<i64>; ring: Block; from: Vec<i64>; to: Vec<i64>; taken: Vec<Taken>; lost: i64; gone: bool;
+};
+
+function put32(out: mut bytes, at: i64, value: i64): void { for (const k of range(0, 4)) { out[at + k] = u64(value >> 8 * k & 255); } }
+function put64(out: mut bytes, value: i64): void {
+    const bits = unsigned(value, 64); for (const k of range(0, 8)) { out.push(bits >> u64(8 * k) & 255u); }
+}
+function word64(data: bytes, at: i64): i64 { return signed(data.readU64LE(at), 64); }
+/** The user and system ticks of thread TID of PID, none when it ended. */
+function ticks(pid: i64, tid: i64): Option<Vec<i64>> {
+    const stat = string(sys.readFile(`/proc/${pid}/task/${tid}/stat`).valueOr(b""));
+    const close = stat.byteLastIndexOf(")"); if (close < 0) { return undefined; }
+    const fields = stat.byteSlice(close + 2, stat.byteLength).split(" "); if (fields.length < 13) { return undefined; }
+    return [parseRadix(fields[11], 10).valueOr(0), parseRadix(fields[12], 10).valueOr(0)];
+}
+function threads(pid: i64): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const name of sys.directory(`/proc/${pid}`).list("task").valueOr([])) {
+        const tid = parseRadix(name, 10).valueOr(-1); if (tid > 0) { out.push(tid); }
+    }
+    return out;
+}
+/** Hardware counter CONFIG of TID in the group of LEADER (-1: it leads, and samples HZ times a second); the fd, or minus
+ * the errno. The struct perf_event_attr of the kernel, by its offsets. */
+function counter(tid: i64, config: i64, leader: i64, hz: i64): i64 {
+    let attr: bytes = Vec.withCapacity<u8>(128); for (const _k of range(0, 128)) { attr.push(0u); }
+    put32(attr, 4, 128); put32(attr, 8, config);
+    // Read as one group: the count, each value.
+    put32(attr, 32, 8);
+    // exclude_kernel, exclude_hv, and CLOCK_MONOTONIC as every recording has (the kernel wants one clock in a group).
+    let flags: i64 = 1 << 5 | 1 << 6 | 1 << 25;
+    put32(attr, 92, 1);
+    if (leader < 0) {
+        put32(attr, 16, hz);
+        // PERF_SAMPLE_IP, TID, TIME, READ and CALLCHAIN.
+        put32(attr, 24, 1 | 2 | 4 | 16 | 32);
+        // freq (HZ is a rate, not a period), exclude_callchain_kernel.
+        flags = flags | 1 << 10 | 1 << 21;
+    }
+    put32(attr, 40, flags);
+    const block = native().blockOf(attr);
+    // PERF_FLAG_FD_CLOEXEC.
+    return native().syscall(linuxAbi() === X86_64 ? 298 : 241, [block.address(), u64(tid), unsigned(-1, 64), unsigned(leader, 64), 8u]);
+}
+function refused(error: i64): Failure {
+    if (error === EACCES || error === EPERM) {
+        const paranoid = string(sys.readFile("/proc/sys/kernel/perf_event_paranoid").valueOr(b"?")).trim();
+        return failure("unsupported", `the kernel counts no other process for this user (perf_event_paranoid ${paranoid}; 2 or less does, for a process of this user)`, EXIT_UNSUPPORTED);
+    }
+    return failure("unsupported", `this machine gives no hardware counters (perf_event_open: errno ${error})`, EXIT_UNSUPPORTED);
+}
+/** Starts to count and sample thread TID; none when it ended meanwhile. */
+function watch(pid: i64, tid: i64, hz: i64): Option<Watched> throws Failure {
+    const began = ticks(pid, tid); if (began === undefined) { return undefined; }
+    let fds: Vec<i64> = [];
+    // Cycles, instructions, cache misses and branch misses, as the runtime's recorder.
+    for (const config of [0, 1, 3, 5]) {
+        const fd = counter(tid, config, fds.length === 0 ? -1 : fds[0], hz);
+        if (fd < 0) {
+            for (const open of fds) { try { sys.closeFd(open); } catch {} }
+            if (-fd === ESRCH) { return undefined; }
+            throw refused(-fd);
+        }
+        fds.push(fd);
+    }
+    try {
+        const ring = native().map(fds[0], PAGE + RING, true);
+        return { tid, fds, ring, from: began, to: began, taken: [], lost: 0, gone: false };
+    } catch (e) {
+        for (const open of fds) { try { sys.closeFd(open); } catch {} }
+        throw failure("io", `the ring of thread ${tid}: ${e.message()} (perf_event_mlock_kb bounds them)`, EXIT_INTERNAL);
+    }
+}
+/** Takes what the kernel wrote to the ring of W since the last look. */
+function drain(w: mut Watched): void {
+    const base = i64(w.ring.address());
+    const head = signed(loadAcquire(base + HEAD), 64); const tail = signed(loadAcquire(base + TAIL), 64);
+    if (head === tail) { return; }
+    const from = tail % RING; const size = head - tail; const first = size < RING - from ? size : RING - from;
+    let data = w.ring.read(PAGE + from, first);
+    if (first < size) { data += w.ring.read(PAGE, size - first); }
+    storeRelease(base + TAIL, unsigned(head, 64));
+    let at: i64 = 0;
+    while (at + 8 <= data.length) {
+        const header = data.readU64LE(at); const kind = header & 0xffffffffu; const length = i64(header >> 48u);
+        if (length < 8 || at + length > data.length) { break; }
+        // PERF_RECORD_LOST: an id and how many.
+        if (kind === 2u && length >= 24) { w.lost += word64(data, at + 16); }
+        // PERF_RECORD_SAMPLE: ip, pid and tid, time, the group (its count, four values), the call chain.
+        if (kind === 9u && length >= 80) {
+            const depth = word64(data, at + 72); let frames: Vec<i64> = [];
+            for (const k of range(0, depth)) {
+                if (at + 88 + 8 * k > at + length || frames.length === DEPTH) { break; }
+                // A marker of the kernel says whose frames follow (PERF_CONTEXT_USER), not an address.
+                const address = word64(data, at + 80 + 8 * k); if (address > 0) { frames.push(address); }
+            }
+            if (frames.length === 0) { frames.push(word64(data, at + 8)); }
+            w.taken.push({
+                ns: word64(data, at + 24), cycles: word64(data, at + 40), instructions: word64(data, at + 48),
+                misses: word64(data, at + 56), branches: word64(data, at + 64), frames
+            });
+        }
+        at += length;
+    }
+}
+function sampleRecord(out: mut bytes, tid: i64, cpu: i64, s: Taken): void {
+    const words = Wire.PROFILE_SAMPLE_WORDS + Wire.PROFILE_COUNTER_WORDS + s.frames.length;
+    put64(out, Wire.PROFILE_SAMPLE | 1 << 8 | words << 32);
+    for (const value of [tid, s.ns, cpu, 0, 0, 0, 0, 0, 0, s.cycles, s.instructions, s.misses, s.branches]) { put64(out, value); }
+    for (const frame of s.frames) { put64(out, frame); }
+}
+/** The files whose code PID runs, copied beside the recording under their device and inode, as the runtime's recorder
+ * keeps them: a program in a container, or one built again, is named by the file that ran. */
+function keepFiles(pid: i64, maps: string, folder: string): void throws Failure {
+    privateFolder(folder);
+    for (const line of maps.split("\n")) {
+        const parts = line.split(" ").filter((p) => p !== "");
+        if (parts.length < 6 || !parts[5].startsWith("/") || !parts[1].includes("x")) { continue; }
+        const to = `${folder}/${parts[3].replaceAll(":", ".")}-${parts[4]}`;
+        if (sys.exists(to)) { continue; }
+        // The kernel names a file of a container by the path this process sees, or by the container's own when this one
+        // cannot see it. A file that cannot be copied is named by its path, if that path still has it.
+        const seen = sys.exists(parts[5]) ? parts[5] : `/proc/${pid}/root${parts[5]}`;
+        try { sys.copyFile(seen, to, false); } catch {}
+    }
+}
+/** Records process PID for SECONDS, or until it ends, into the file FOLDER/profile.PID. The number of samples. */
+export function observe(pid: i64, folder: string, hz: i64, seconds: i64): i64 throws Failure {
+    if (!alive(pid)) { throw failure("not found", `no process ${pid}`, EXIT_NOT_FOUND); }
+    const maps = string(sys.readFile(`/proc/${pid}/maps`).valueOr(b""));
+    if (maps === "") { throw failure("unsupported", `process ${pid} is not this user's: its memory map cannot be read`, EXIT_UNSUPPORTED); }
+    keepFiles(pid, maps, `${folder}/files`);
+    let program = `process ${pid}`; try { program = sys.readSymlink(`/proc/${pid}/exe`); } catch {}
+    const began = Task.nanos(); const realtime = sys.time() * 1000000;
+    let watched: Vec<Watched> = []; let known = new Map<i64, bool>();
+    let running = true;
+    while (running) {
+        running = alive(pid) && Task.nanos() - began < seconds * 1000000000;
+        for (const tid of threads(pid)) {
+            if (known.has(tid)) { continue; }
+            const one = watch(pid, tid, hz); if (one !== undefined) { known.set(tid, true); watched.push(one); }
+        }
+        for (const i of range(0, watched.length)) {
+            if (watched[i].gone) { continue; }
+            const now = ticks(pid, watched[i].tid);
+            if (now !== undefined) { watched[i].to = now; } else { watched[i].gone = true; }
+            drain(watched[i]);
+        }
+        if (running) { Task.sleep(LOOK_MS); }
+    }
+    const ended = Task.nanos();
+    let out: bytes = utf8(`vok-profile ${Wire.PROFILE_VERSION} {"hz":${hz},"page":${PAGE},"heap":524288,"depth":${DEPTH + 1},"instance":"${
+        (began & 0xffffffffffff).toString(16).padStart(16, "0")}","parent":"","pid":${pid},"ppid":0,"start":${began},"threadCpu":0,"realtime":${
+        realtime},"resolution":1,"program":${Json.quote(program)},"counters":1,"tick":${LOOK_MS * 1000000},"look":${LOOK_MS * 1000000},"files":"files"}\n`);
+    out += utf8(`${maps.trimEnd()}\n1000-2000 r-xp 00001000 00:00 0 [kernel]\nsamples\n`);
+    let samples: i64 = 0; let lost: i64 = 0; let cpu: i64 = 0;
+    for (const w of watched) {
+        const user = (w.to[0] - w.from[0]) * 10000000; const system = (w.to[1] - w.from[1]) * 10000000;
+        const all = w.taken.length === 0 ? 0 : w.taken[w.taken.length - 1].cycles;
+        for (const s of w.taken) { sampleRecord(out, w.tid, all === 0 ? 0 : i64(f64(user) * (f64(s.cycles) / f64(all))), s); }
+        if (system > 0) {
+            const last: Taken = w.taken.length === 0 ? { ns: ended, cycles: 0, instructions: 0, misses: 0, branches: 0, frames: [] } : w.taken[w.taken.length - 1];
+            sampleRecord(out, w.tid, user + system, { ...last, ns: ended, frames: [KERNEL] });
+        }
+        samples += w.taken.length; lost += w.lost; cpu += user + system;
+        for (const fd of w.fds) { try { sys.closeFd(fd); } catch {} }
+    }
+    // The end record, as the runtime's: the CPU, the sampler's, the samples, the events and what was lost.
+    put64(out, Wire.PROFILE_END | 160 << 16 | Wire.PROFILE_EVENT_WORDS << 32);
+    for (const value of [pid, ended, ended, 0, 0, 0, 0, 0, 0, 0, 0]) { put64(out, value); }
+    for (const value of [cpu, 0, samples, 0, lost, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, out.length, 0, 0, 0, 0]) { put64(out, value); }
+    try { sys.replaceFile(`${folder}/profile.${pid}`, out); } catch (e) { throw failure("io", e.message(), EXIT_INTERNAL); }
+    return samples;
+}

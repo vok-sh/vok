@@ -39,6 +39,7 @@ vok profile run --until listening -- ./server    # a server's start, up to its r
 vok profile start -- ./server --port 8080        # record a server that outlives this command
 vok profile start --paused -- ./server           # ... recording only from `attach` on
 vok profile attach latest                        # (and `pause`)
+vok profile attach 4242 --seconds 5              # a running process of any language, from outside
 vok profile stop latest                          # end the recording, then the program (--keep: not the program)
 vok profile status latest                        # recording state and every process
 vok profile list                                 # recorded sessions
@@ -430,9 +431,11 @@ an installed toolchain. `vok profile capabilities` lists each loaded plugin alon
   and Windows, `run` and `start` exit 6, and `VOK_PROFILE` writes nothing.
 - The profile shows no kernel stacks and no GPU hardware counters: those need perf, eBPF, CUPTI or rocprofiler, which
   it does not use. `capabilities` lists each feature this host records, how exactly, and what it lacks.
-- It cannot attach to a process that it did not start (`attach PID` exits 6). Start the program with `vok profile
-  start` (with `--paused`, to record only from `attach` on), or set `VOK_PROFILE`
-  ([Settings](../reference/settings.md)).
+- A process that it did not start records only from outside: `attach PID` samples its threads through the kernel
+  (`perf_event_open`), for any native program. It needs `perf_event_paranoid` 2 or less and a process of the same user
+  (else exit 6), and it sees the CPU, stacks and counters but no tasks, I/O or spans. The kernel's time is one row,
+  `[kernel]`, from the thread's system time; a program built without frame pointers has only its innermost frame. For
+  the rest, start a Vok program with `vok profile start`, or set `VOK_PROFILE` ([Settings](../reference/settings.md)).
 - Programs that are not Vok write no profile and have no stacks: the recorder reads their scheduler counters and wait channel each 10 ms (`kin` records), so their CPU, run-queue and waits are on the critical path, and the descendant a program waited for is followed. A child that ends within 10 ms has no look.
 - A thread's wait shorter than 10 ms counts as neither CPU nor wait; a task's waits are exact.
 - A process that is killed (SIGKILL, or a signal it does not handle) writes no end record, and the records of its last
