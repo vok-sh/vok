@@ -127,8 +127,6 @@ struct Stream {
     int peer_fixed;  /* a PROXY header gave it (fix_peer), once */
     int proxy;  /* a listener whose connections start with a PROXY header (listener_proxy) */
     Vok_Buffer *inbox;  /* the I/O buffer every read reuses */
-    void *scratch;          /* a layer's (TLS) plaintext before it is copied out */
-    size_t scratch_size;
     /* Read ahead (a connection of a Ready set, or one given bytes back): the
      * runtime reads whenever data arrives into ahead[start, end). */
     char *ahead; size_t ahead_start, ahead_end, ahead_size;  /* a program buffer's data (ahead_resize) */
@@ -587,7 +585,6 @@ static void close_stream(Vok_Context *context, Stream *stream) {
     }
     if (stream->layer) stream->layer->release(stream->layer_state);
     stream->layer = NULL; stream->layer_state = NULL;
-    free(stream->scratch); stream->scratch = NULL; stream->scratch_size = 0;
     if (stream->inbox) {
         BufferReleaseFn fn = atomic_load_explicit(&buffer_release_hook, memory_order_acquire);
         if (fn) fn(stream->inbox);
@@ -1361,18 +1358,11 @@ static int64_t receive(int32_t *status, Vok_Context *context, Stream *stream, vo
     if (count > 0) memcpy(into, vok_buffer_data(stream->inbox), (size_t)count);
     return count;
 }
-/* Up to `limit` bytes; empty at the end or on failure, which `failure` reports. */
-void vok_system_read(int32_t *status, Vok_Context *context, int64_t handle, int64_t limit, Vok_OwnedSlice *out) {
-    out->address = 0; out->length = 0;
-    Stream *stream = find(status, handle, 1u << FILE_STREAM | 1u << TCP_STREAM | 1u << PIPE_STREAM);
-    if (!stream) return;
-    if(stream->kind==FILE_STREAM&&(stream->waiting||stream->closer)){stream->error=UV_EBUSY;return;}
-    if(stream->access&&!(stream->access&1)){stream->error=UV_EBADF;return;}
-    if (limit <= 0) { stream->error = UV_EINVAL; return; }
-    uint64_t size = limit > STREAM_READ_MAX_BYTES ? STREAM_READ_MAX_BYTES : (uint64_t)limit;
+/* Up to LIMIT bytes of STREAM without its layer, as program bytes in OUT: their count, 0 at the end, or a negative code.
+ * SIZE is LIMIT within the cap of a copy. */
+static int64_t read_owned(int32_t *status, Vok_Context *context, Stream *stream, int64_t limit, uint64_t size, Vok_OwnedSlice *out) {
     int64_t count;
-    if (!read_begin(stream, &count)) return;
-    if (!stream->layer && stream->reading_ahead) {
+    if (stream->reading_ahead) {
         AheadWaitFn wait_fn = atomic_load_explicit(&ahead_wait_hook, memory_order_acquire);
         AheadConsumeFn consume_fn = atomic_load_explicit(&ahead_consume_hook, memory_order_acquire);
         AheadResumeFn resume_fn = atomic_load_explicit(&ahead_resume_hook, memory_order_acquire);
@@ -1386,7 +1376,7 @@ void vok_system_read(int32_t *status, Vok_Context *context, int64_t handle, int6
                 && (stream->ahead_size <= 2 * (size_t)count || count >= AHEAD_HAND)) {
                 stream->ahead_hint = stream->ahead_size;
                 int64_t *budget = (int64_t *)context; int64_t total = (int64_t)stream->ahead_size + 16;
-                while (total > budget[4]) if (!vok_memory_more(budget, total)) { *status = VOK_FAULT_MEMORY; read_end(stream, &count); return; }
+                while (total > budget[4]) if (!vok_memory_more(budget, total)) { *status = VOK_FAULT_MEMORY; return 0; }
                 budget[4] -= total;
                 out->address = (uint64_t)(uintptr_t)stream->ahead; out->length = count;
                 spare_drop(stream);
@@ -1401,19 +1391,26 @@ void vok_system_read(int32_t *status, Vok_Context *context, int64_t handle, int6
                 if (!*status && consume_fn) consume_fn(stream, (size_t)count);
             }
         }
-    } else if (!stream->layer) {
+    } else {
         /* One copy: from the inbox into the program's bytes. */
         count = receive_inbox(status, context, stream, size);
         if (!*status && count > 0) owned(context, status, vok_buffer_data(stream->inbox), count, out);
-    } else {
-        if (stream->scratch_size < size) {
-            void *larger = realloc(stream->scratch, size);
-            if (!larger) { *status = VOK_FAULT_MEMORY; read_end(stream, &count); return; }
-            stream->scratch = larger; stream->scratch_size = size;
-        }
-        count = stream->layer->read(status, context, stream->layer_state, handle, stream->scratch, (int64_t)size);
-        if (!*status && count > 0) owned(context, status, stream->scratch, count, out);
     }
+    return count;
+}
+/* Up to `limit` bytes; empty at the end or on failure, which `failure` reports. */
+void vok_system_read(int32_t *status, Vok_Context *context, int64_t handle, int64_t limit, Vok_OwnedSlice *out) {
+    out->address = 0; out->length = 0;
+    Stream *stream = find(status, handle, 1u << FILE_STREAM | 1u << TCP_STREAM | 1u << PIPE_STREAM);
+    if (!stream) return;
+    if(stream->kind==FILE_STREAM&&(stream->waiting||stream->closer)){stream->error=UV_EBUSY;return;}
+    if(stream->access&&!(stream->access&1)){stream->error=UV_EBADF;return;}
+    if (limit <= 0) { stream->error = UV_EINVAL; return; }
+    uint64_t size = limit > STREAM_READ_MAX_BYTES ? STREAM_READ_MAX_BYTES : (uint64_t)limit;
+    int64_t count;
+    if (!read_begin(stream, &count)) return;
+    count = stream->layer ? stream->layer->read(status, context, stream->layer_state, handle, (int64_t)size, out)
+        : read_owned(status, context, stream, limit, size, out);
     if (!*status && count < 0) stream->error = count;
     read_end(stream, &count);
 }
@@ -2133,13 +2130,27 @@ void *vok_stream_layer_state(int32_t *status, int64_t handle, const Vok_StreamLa
     Stream *stream = find(status, handle, 1u << TCP_STREAM);
     return stream && stream->layer == layer ? stream->layer_state : NULL;
 }
-int64_t vok_stream_receive(int32_t *status, Vok_Context *context, int64_t handle, void *into, int64_t limit) {
+int64_t vok_stream_receive(int32_t *status, Vok_Context *context, int64_t handle, int64_t limit, Vok_OwnedSlice *out) {
+    out->address = 0; out->length = 0;
     Stream *stream = find(status, handle, 1u << TCP_STREAM);
     if (!stream) return 0;
     if (limit <= 0) return UV_EINVAL;
-    enter(stream); int64_t count = receive(status, context, stream, into, (uint64_t)limit); leave(stream);
+    enter(stream); int64_t count = read_owned(status, context, stream, limit, (uint64_t)limit, out); leave(stream);
     return count;
 }
+/* DATA, LENGTH bytes of the program, to the slice at INTO with one more reference: the taker owns that one. SHARED, it is
+ * out of the World's budget as a queued write's bytes are (bytes_hold), and vok_stream_drop ends it. */
+void vok_stream_give(int32_t *status, Vok_Context *context, uint64_t into, int64_t address, int64_t length, int64_t shared) {
+    (void)status; (void)context; Vok_OwnedSlice *out = (Vok_OwnedSlice *)(uintptr_t)into;
+    out->address = (uint64_t)address; out->length = length;
+    int64_t *block = (int64_t *)(uintptr_t)address - 2;
+    if (shared || __atomic_load_n(block, __ATOMIC_RELAXED) < 0) bytes_hold((uint64_t)address); else block[0]++;
+}
+/* A buffer that a read gave (vok_stream_receive), as program bytes: the caller owns them. */
+void vok_stream_adopt(int32_t *status, Vok_Context *context, int64_t address, int64_t length, Vok_OwnedSlice *out) {
+    (void)status; (void)context; out->address = (uint64_t)address; out->length = length;
+}
+void vok_stream_drop(int64_t address) { bytes_drop((uint64_t)address); }
 void vok_stream_until(int32_t *status, int64_t handle, int64_t until) {
     Stream *stream = find(status, handle, 1u << TCP_STREAM);
     if (stream) {

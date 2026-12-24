@@ -13,7 +13,8 @@
 #include <stdint.h>
 
 typedef struct {
-    int64_t (*read)(int32_t *status, Vok_Context *, void *state, int64_t handle, void *into, int64_t limit);
+    /* Up to LIMIT bytes, a program buffer that OUT then owns. */
+    int64_t (*read)(int32_t *status, Vok_Context *, void *state, int64_t handle, int64_t limit, Vok_OwnedSlice *out);
     int64_t (*write)(int32_t *status, Vok_Context *, void *state, int64_t handle, const void *data, int64_t length);
     void (*finish)(int32_t *status, Vok_Context *, void *state, int64_t handle);
     void (*release)(void *state);
@@ -31,7 +32,7 @@ int64_t vok_stream_layer(int32_t *status, int64_t handle, const Vok_StreamLayer 
 void *vok_stream_layer_state(int32_t *status, int64_t handle, const Vok_StreamLayer *layer);
 /* LAYER gives the text of its codes (vok_system_layer_describe), from its module's start. */
 void vok_stream_describes(const Vok_StreamLayer *layer);
-int64_t vok_stream_receive(int32_t *status, Vok_Context *, int64_t handle, void *into, int64_t limit);
+int64_t vok_stream_receive(int32_t *status, Vok_Context *, int64_t handle, int64_t limit, Vok_OwnedSlice *out);
 int64_t vok_stream_transmit(int32_t *status, Vok_Context *, int64_t handle, const void *data, int64_t length);
 /* A deadline on the monotonic clock (vok_clock_ms) that no read or write of a TCP stream passes; 0 removes it. */
 void vok_stream_until(int32_t *status, int64_t handle, int64_t until);

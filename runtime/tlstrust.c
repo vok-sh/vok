@@ -47,7 +47,7 @@ void vok_tls_secure_zero(void *ptr, int64_t n) {
 }
 
 /* Layer and task-defer callbacks implemented in runtime/tls.vok. */
-int64_t vok_tls_layer_read(int32_t *status, Vok_Context *context, void *state, int64_t handle, void *into, int64_t limit);
+int64_t vok_tls_layer_read(int32_t *status, Vok_Context *context, void *state, int64_t handle, int64_t limit, Vok_OwnedSlice *out);
 int64_t vok_tls_layer_write(int32_t *status, Vok_Context *context, void *state, int64_t handle, const void *data, int64_t length);
 void vok_tls_layer_finish(int32_t *status, Vok_Context *context, void *state, int64_t handle);
 void vok_tls_layer_release(void *state);
@@ -153,7 +153,7 @@ ENGINE_ENTRY int64_t vok_tls_accept(int32_t *, Vok_Context *, int64_t, int64_t, 
 ENGINE_ENTRY int64_t vok_tls_name(int32_t *, Vok_Context *, int64_t, int64_t, int64_t);
 ENGINE_ENTRY int64_t vok_tls_choose(int32_t *, Vok_Context *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 ENGINE_ENTRY int64_t vok_tls_check(int32_t *, Vok_Context *, int64_t, int64_t, int64_t, int64_t);
-ENGINE_ENTRY int64_t vok_tls_output(int32_t *, Vok_Context *, int64_t, int64_t, int64_t);
+ENGINE_ENTRY int64_t vok_tls_output(int32_t *, Vok_Context *, int64_t, int64_t);
 ENGINE_ENTRY int64_t vok_tls_feed(int32_t *, Vok_Context *, int64_t, int64_t, int64_t);
 ENGINE_ENTRY int64_t vok_tls_plain(int32_t *, Vok_Context *, int64_t, int64_t, int64_t);
 ENGINE_ENTRY int64_t vok_tls_describe(int32_t *, Vok_Context *, int64_t, int64_t, int64_t);
