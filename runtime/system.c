@@ -141,7 +141,9 @@ struct Stream {
     Ready *set;  /* the Ready set holding the connection, if any */
     int armed, queued;  /* watched (reported once when ready); in the ready queue */
     size_t given_back;  /* bytes at the front of ahead put back by unread */
-    int64_t active;  /* when it last became idle or its unfinished message began, for the set's idle limit */
+    int touched;  /* it became idle or its unfinished message began since the set's last tick, which sets active then: a clock
+                   * read for each request was a fortieth of an HTTP server's instructions */
+    int64_t active;  /* the tick after that, for the set's idle limit */
     Stream *next_ready;
     Stream *member_prev, *member_next;  /* intrusive list in Ready.member_head for O(members) tick/close */
     Stream *next_free;  /* in free_streams while FREE */
@@ -1245,7 +1247,7 @@ static void ahead_take(void *user, int64_t count) {
     } else if (count > 0) stream->ahead_end += (size_t)count; else stream->ended = count < 0 ? count : 1;
     /* More of a message put back is not a new start: the idle limit runs from its first bytes, so a client that sends
      * a byte at a time does not hold the connection (vok/http IDLE_MS). */
-    if (!stream->given_back) stream->active = vok_clock_ms();
+    if (!stream->given_back) stream->touched = 1;
     if (stream->reader) vok_task_wake(stream->reader);
     ready_push(stream);
 }
@@ -2003,9 +2005,10 @@ static void ready_tick(void *user, Vok_IOResult result) {
     Ready *ready = user; ready->timer = NULL;
     if (ready->closer) { vok_task_wake(ready->closer); return; }
     if (result.status) return;
-    int64_t limit = vok_clock_ms() - ready->idle;
+    int64_t now = vok_clock_ms(), limit = now - ready->idle;
     for (Stream *stream = ready->member_head; stream; stream = stream->member_next) {
-        if (stream->kind != CHANNEL && stream->armed && !stream->queued && !stream->ended && stream->active < limit) { stream->ended = UV_ETIMEDOUT; ready_push(stream); }
+        if (stream->touched) { stream->touched = 0; stream->active = now; }
+        else if (stream->kind != CHANNEL && stream->armed && !stream->queued && !stream->ended && stream->active < limit) { stream->ended = UV_ETIMEDOUT; ready_push(stream); }
     }
     if (vok_services_timer(ready->world, 1000, ready_tick, ready, &ready->timer)) ready->timer = NULL;
 }
@@ -2075,7 +2078,7 @@ int64_t vok_system_ready_watch(int32_t *status, Vok_Context *context, int64_t ha
     if (error) return error;
     vok_task_undefer(&stream->defer);
     if (!stream->set) join_set(ready, stream);
-    stream->armed = 1; if (!stream->given_back) stream->active = vok_clock_ms();
+    stream->armed = 1; if (!stream->given_back) stream->touched = 1;
     ready_push(stream);
     return 0;
 }
