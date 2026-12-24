@@ -883,7 +883,8 @@ target), and a build that finds it does not compile it again. The store is `$VOK
 | `units/KEY-sdk.o`, `units/KEY-release.o` | the object of one SDK module (`moduleObjects`) | the IR bytes, the optimization, the flags, the backend and the target |
 | `units/KEY-O2-TARGET.o` | one optimized object (`partObjects`) | the part bytes, the flags, the backend and the target |
 | `units/KEY-runtime.o`, `runtime/libuv-KEY.a` | one C file of the runtime, and libuv (`bin/vok` `runtime_archive`) | the preprocessed source, the flags and the compiler binary; for libuv, its pin, the flags and the compiler |
-| `units/kKEY-COMPILER-O0.o` | one live unit ([Live units](#live-units)) | the unit key |
+| `units/KEY-O0…-live.o` | one live unit ([Live units](#live-units)), native or JIT | the IR bytes, the flags, the backend and the level |
+| `units/kKEY-COMPILER-O0….o` | the same object (a hard link) by its unit key, for a generation that does not emit the unit | the unit key |
 | `units/kKEY-TAG-O1….o`, `.needs` | one unit of a library in development (`keyedLibrary`) | the unit key; TAG is the compiler, the runtime interface, the library recipe and the interfaces the library compiles against |
 | `units/KEY-RECIPE.library` | the answer of a library's sources in development: its joined object, link libraries and whether it loads kernels | the library's files, the compiler, the SDK interfaces it reaches and the recipe |
 | `linked/KEY` | a linked program (`storedLink`) | the bytes of everything that the link reads, and its arguments |
@@ -991,7 +992,9 @@ The compiler compiles the functions of a live generation in units (`compiler/uni
 - Both live engines use this split, the unit keys and the dependency lists. For `--engine jit`, the CLI writes a
   manifest of cached objects and missing units. The host compiles only those misses through LLVM's target machine,
   atomically caches their relocatable objects, and loads the objects into a separate ORC namespace per generation.
-  Its cache level includes the selected LLVM library and the JIT implementation. Indirect TLS keeps JIT objects
+  A miss is named by its IR, as a native unit is, so a compiler change that leaves the IR as it was compiles nothing.
+  Its cache level includes the content of the selected LLVM library (never its path or time, which differ between hosts)
+  and the JIT implementation. Indirect TLS keeps JIT objects
   separate from native objects. No whole-generation IR module is compiled by ORC on symbol lookup.
   ORC uses RTDyld's SectionMemoryManager, which releases every mapped section when a generation closes.
   LLVM 18's default JITLink memory manager skips allocations with no deallocation actions.
