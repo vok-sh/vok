@@ -496,6 +496,14 @@ static void *stack_cut(Vok_Scheduler *scheduler, size_t size) {
 static void reap(Vok_Scheduler *scheduler) {
     if (scheduler->zombie && scheduler->zombie != scheduler->current) { release_stack(scheduler->zombie); scheduler->zombie = NULL; }
 }
+/* The running task may take TICKS more loop ticks, 0 for no limit. A loop reads the grant bit, and the count only with it. */
+static void set_fuel(Vok_Context *context, int64_t ticks) {
+    _Atomic int64_t *grants = (_Atomic int64_t *)&context->grants;
+    context->fuel_remaining = ticks;
+    if (ticks) atomic_fetch_or_explicit(grants, VOK_GRANT_FUEL, memory_order_relaxed);
+    else if (atomic_load_explicit(grants, memory_order_relaxed) & VOK_GRANT_FUEL)
+        atomic_fetch_and_explicit(grants, ~((int64_t)VOK_GRANT_FUEL), memory_order_relaxed);
+}
 /* Leave the current task for `next`; returns when the current task resumes. */
 static void switch_to(Vok_Scheduler *scheduler, Vok_Task *next) {
     Vok_Task *previous = scheduler->current;
@@ -510,7 +518,7 @@ static void switch_to(Vok_Scheduler *scheduler, Vok_Task *next) {
     vok_memory_scope = next->memory_scope; next->memory_scope = NULL; vok_memory_scope_resume((int64_t *)scheduler->context);
     /* Deterministic loop fuel follows the task (context word 72). */
     previous->fuel_remaining = scheduler->context->fuel_remaining;
-    scheduler->context->fuel_remaining = next->fuel_remaining;
+    set_fuel(scheduler->context, next->fuel_remaining);
     /* The limit follows the task: what ended for one task (its deadline, or a held thread) does not end the next. */
     atomic_store_explicit(&scheduler->deadline_ms, 0, memory_order_release);
     if (next->deadline_ms > 0 && vok_clock_ms() >= next->deadline_ms) {
@@ -1592,11 +1600,11 @@ int64_t vok_task_fuel(int32_t *status, Vok_Context *context, int64_t ticks) {
     int64_t prev = context->fuel_remaining;
     if (ticks > 0) {
         int64_t next = (prev > 0 && prev < ticks) ? prev : ticks;
-        context->fuel_remaining = next;
+        set_fuel(context, next);
         return prev;
     }
     int64_t next = ticks < 0 ? -ticks : 0;
-    context->fuel_remaining = next;
+    set_fuel(context, next);
     Vok_Scheduler *scheduler = of(context);
     if (!scheduler || scheduler->current->deadline_ms == 0 || vok_clock_ms() < scheduler->current->deadline_ms) {
         atomic_fetch_and_explicit((_Atomic int64_t *)&context->grants, ~((int64_t)VOK_GRANT_TIMEOUT), memory_order_relaxed);

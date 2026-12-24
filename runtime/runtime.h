@@ -45,7 +45,7 @@ struct Vok_WorldServices;
  * first; a task's frames are dropped when it ends (runtime/task.c). */
 enum { VOK_TRACE = 16 };
 enum { VOK_TRACE_ARGUMENTS = 6, VOK_TRACE_TEXT_BYTES = 32 };
-enum { VOK_GRANT_CONSOLE = 1, VOK_GRANT_TIMEOUT = 2, VOK_GRANT_NO_ALLOC = 4 };
+enum { VOK_GRANT_CONSOLE = 1, VOK_GRANT_TIMEOUT = 2, VOK_GRANT_NO_ALLOC = 4, VOK_GRANT_FUEL = 8 };
 /* Fault codes are part of the generated/native call ABI. Native adapters
  * report the same codes as generated checks; they do not own another map. */
 enum {
@@ -83,7 +83,7 @@ typedef struct {
     char argument_text[VOK_TRACE_ARGUMENTS][VOK_TRACE_TEXT_BYTES];
     /* Deterministic per-task cooperative loop fuel (word 72, byte offset 576).
      * 0 = unlimited; > 0 = remaining loop ticks, faulting VOK_FAULT_TIMEOUT
-     * (R016) when decremented to 0. */
+     * (R016) when decremented to 0. Loops read it only while VOK_GRANT_FUEL is set. */
     int64_t fuel_remaining;
 } Vok_Context;
 
