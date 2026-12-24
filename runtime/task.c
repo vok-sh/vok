@@ -12,6 +12,7 @@
 #include "replay.h"
 #include "value_layout.h"
 #include "profile.h"
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -622,8 +623,18 @@ static const char *over_live(void) {
 static int64_t cpu_wait_ns(void) {
 #ifdef __linux__
     FILE *file = fopen("/proc/thread-self/schedstat", "re");
-    long long ran = 0, waited = -1;
-    if (file) { if (fscanf(file, "%lld %lld", &ran, &waited) != 2) waited = -1; fclose(file); }
+    if (!file) return -1;
+    char line[128];
+    char *got = fgets(line, sizeof line, file);
+    fclose(file);
+    if (!got) return -1;
+    char *end; errno = 0;
+    (void)strtoll(line, &end, 10);
+    if (errno || end == line || (*end != ' ' && *end != '\t')) return -1;
+    errno = 0;
+    char *start = end;
+    long long waited = strtoll(start, &end, 10);
+    if (errno || end == start || (*end != 0 && *end != '\n' && *end != '\r' && *end != ' ' && *end != '\t')) return -1;
     return waited;
 #else
     return -1;
@@ -654,10 +665,14 @@ static void blocked_in(int tid, char *out, size_t capacity) {
     snprintf(path, sizeof path, "/proc/self/task/%d/wchan", tid);
     file = fopen(path, "re");
     if (file) { if (!fgets(at, sizeof at, file) || !strcmp(at, "0")) at[0] = 0; fclose(file); }
-    if (sscanf(line, "%ld %lx", &number, &first) < 1 || number < 0) {
+    char *end = line;
+    errno = 0;
+    number = strtol(line, &end, 10);
+    if (errno || end == line || number < 0) {
         if (at[0]) snprintf(out, capacity, "in a page fault, at the kernel's %s", at);
         return;
     }
+    first = strtoul(end, NULL, 16);
     const char *name = NULL; int of_file = 0;
     switch (number) {
         case SYS_futex: name = "futex (a lock, or a wait for another thread)"; break;

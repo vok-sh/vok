@@ -376,16 +376,16 @@ int vok_pool_run(int (*run)(void *), void *argument) {
 static int64_t cgroup_quota(const char *path) {
     FILE *file = fopen(path, "r");
     if (!file) return 0;
-    char quota[32], period_text[32];
-    int read = fscanf(file, "%31s %31s", quota, period_text);
+    char line[128];
+    char *got = fgets(line, sizeof line, file);
     fclose(file);
-    if (read != 2) return 0;
+    if (!got) return 0;
     char *end; errno = 0;
-    long long amount = strtoll(quota, &end, 10);
-    if (errno || *end != 0 || amount <= 0) return 0; /* "max": unlimited */
+    long long amount = strtoll(line, &end, 10);
+    if (errno || end == line || amount <= 0 || (*end != ' ' && *end != '\t')) return 0; /* "max": unlimited */
     errno = 0;
-    long long period = strtoll(period_text, &end, 10);
-    if (errno || *end != 0 || period <= 0) return 0;
+    long long period = strtoll(end, &end, 10);
+    if (errno || period <= 0 || (*end != 0 && *end != '\n' && *end != '\r' && *end != ' ' && *end != '\t')) return 0;
     return (int64_t)(amount / period + (amount % period != 0));
 }
 static int64_t cgroup_cpus(void) {

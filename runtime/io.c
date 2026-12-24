@@ -54,7 +54,15 @@ static int pool_limit(void) {
         char path[sizeof(folder) + 16];
         snprintf(path, sizeof(path), "%s/pids.max", folder);
         FILE *limit = fopen(path, "r"); long tasks = -1;
-        if (limit) { if (fscanf(limit, "%ld", &tasks) != 1) tasks = -1; fclose(limit); }
+        if (limit) {
+            char buf[64];
+            if (fgets(buf, sizeof buf, limit)) {
+                char *end = buf; errno = 0;
+                long parsed = strtol(buf, &end, 10);
+                if (!errno && end != buf) tasks = parsed;
+            }
+            fclose(limit);
+        }
         if (tasks > 0 && (lowest < 0 || tasks < lowest)) lowest = tasks;
         if (strlen(folder) <= root) break;
         char *slash = strrchr(folder, '/');
