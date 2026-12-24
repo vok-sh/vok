@@ -1951,6 +1951,7 @@ with `hash` (interface `Key`).
 - `m.get(k)` (an `Option`), `m.has(k)`, `m.delete(k)`, `m.size`, `m.keys()`, `m.values()`.
 - `m.merge(k, v, combine)` sets `v` for a new key, else `combine(old, v)`, in one lookup:
   `counts.merge(word, 1, (a, b) => a + b)`.
+- `m.reserve(n)` makes room for `n` entries in all, for a map whose size is known before it is filled.
 - `const s = new Set<string>(); s.add(k);`, with `has`, `delete`, `size` and `values`.
 
 #### Hash tries
