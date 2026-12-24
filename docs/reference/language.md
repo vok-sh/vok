@@ -1137,7 +1137,8 @@ backreferences and no lookaround.
 - Then use `test`, `matchAt(text, from)` (the spans), `exec(text)` (the texts, as in TypeScript), `matchAll`,
   `count`, `replaceAll` (`$1`, `$&`, `$$`)
   and `split`. Offsets are byte offsets. `m.group(i)` gives a group.
-- Flags: `i` (ASCII), `s`. `g` and `u` have no effect.
+- Flags: `i` (ASCII), `s`, `m`, `y`, `g` and `u`. A pattern always reads whole characters; `u` adds `\u{1F600}`. There is
+  no `\p{...}`: with `u` it is an error.
 - Literal prefixes and required substrings skip starts that cannot match. Small literal
   alternatives use selective byte scans. Lazy loops with literal delimiters record captures
   directly. Other patterns use a bounded lazy DFA and capture replay, without an allocation
