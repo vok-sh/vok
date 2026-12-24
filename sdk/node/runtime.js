@@ -439,7 +439,6 @@ export function _map(v, f, bits = 0, kind = 0) {
     return v.map((x) => (kind === 3 ? Math.fround(f(x)) : narrow(f(x), bits, kind === 1)));
 }
 export function slice(v, start, end = undefined) {
-    if (start < 0 || (end !== undefined && (end < start || end > v.length))) { fault("R001", "slice out of range"); }
     return v.slice(start, end);
 }
 export function _truncate(v, n) { v.length = Math.min(v.length, n); return v; }
