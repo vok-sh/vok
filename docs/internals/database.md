@@ -2688,7 +2688,8 @@ pages (Umbra, LeanStore), so a resident read stays a pointer read and data past 
 Limits: every key of a resident segment, every `begin` stamp of an unsettled segment and each tree's
 inner pages stay in memory; a scan reads a named column of a segment whole, not only the blocks that its zone maps
 keep.
-A `MANIFEST` starts with `GIZMANI2`; one of another format is refused. Each segment records its logical columns' slots
+A `MANIFEST` starts with `GIZMANI3`; one of another format is refused, but for `GIZMANI2`, the mark of the
+releases to 0.5.3 over the same layout: a writable open puts the new mark on it, and those releases then refuse the folder. Each segment records its logical columns' slots
 in the immutable file. Removing a non-key column changes these slots and the schema without reading or sorting the
 stored rows. Snapshots share the original file cache; compaction writes only the retained columns. The bounded delta
 keeps every version location while its columns change. Removing a primary key still rewrites hidden row numbers.
