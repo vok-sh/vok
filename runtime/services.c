@@ -459,9 +459,9 @@ Vok_UDP *vok_services_udp_create(Vok_WorldServices *world){
     Vok_IO *io=ensure_io(world->services);
     return io?vok_udp_create(io,world->epoch):NULL;
 }
-int32_t vok_services_udp_bind(Vok_WorldServices *world,Vok_UDP *udp,const char *address,uint16_t port,int32_t *bound){
+int32_t vok_services_udp_bind(Vok_WorldServices *world,Vok_UDP *udp,const char *address,uint16_t port,bool shared,int32_t *bound){
     int32_t error=world_owner(world);if(error)return error;
-    return vok_udp_bind(udp,address,port,world->epoch,bound);
+    return vok_udp_bind(udp,address,port,shared,world->epoch,bound);
 }
 int64_t vok_services_udp_try_send(Vok_WorldServices *world,Vok_UDP *udp,const char *address,uint16_t port,const void *data,uint64_t size){
     int32_t error=world_owner(world);if(error)return error;

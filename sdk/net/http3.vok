@@ -34,6 +34,7 @@ const H3_FRAME_UNEXPECTED: i64 = 261;
 const H3_FRAME_ERROR: i64 = 262;
 const H3_SETTINGS_ERROR: i64 = 265;
 const H3_MISSING_SETTINGS: i64 = 266;
+const H3_EXCESSIVE_LOAD: i64 = 263;
 const H3_MESSAGE_ERROR: i64 = 270;
 const H3_REQUEST_CANCELLED: i64 = 268;
 const STREAM_PUSH: i64 = 1;
@@ -45,9 +46,10 @@ type ControlState = { hasControl: bool; hasEncoder: bool; hasDecoder: bool; gotS
 
 /** An HTTP/3 server: a QUIC endpoint whose connections speak h3. */
 export type Server = { _endpoint: Quic.Endpoint; };
-/** Listens on UDP HOST:PORT ("" for every address, port 0 for any) with the certificate of CREDENTIALS. */
-export function open(credentials: Tls.Credentials, host: string, port: i64): Server throws IoError {
-    const endpoint = Quic.listen(credentials, host, port, ["h3"]);
+/** Listens on UDP HOST:PORT ("" for every address, port 0 for any) with the certificate of CREDENTIALS. SHARED lets each thread of a
+ * server open the same port (System.bindShared). */
+export function open(credentials: Tls.Credentials, host: string, port: i64, shared: bool = false): Server throws IoError {
+    const endpoint = Quic.listen(credentials, host, port, ["h3"], shared);
     return { _endpoint: endpoint };
 }
 /** The UDP port that the server listens on. */
@@ -101,9 +103,10 @@ function answer(
     asked: Http.Request,
     plan: () => Http.ReplyPlan,
     pieces: Task.Channel<bytes>,
-    ended: Ref<bool>
+    ended: Ref<bool>,
+    cut: Ref<bool>
 ): bool {
-    const mux: Http.Mux = { pieces, consumed: count => {}, head: (status, headers, length, end) => {
+    const mux: Http.Mux = { pieces, consumed: count => {}, cut: () => Memory.load(cut), head: (status, headers, length, end) => {
         let list: Vec<Http.Header> = [{ name: ":status", value: `${status}` }];
         for (const h of Http.replyFields(headers, length, hub.date())) { list.push(h); }
         return sent(stream, frame(FRAME_HEADERS, Http.qpackBlock(hub.qpack, list)), end);
@@ -119,106 +122,139 @@ function answer(
     if (!done) { stream.reset(H3_INTERNAL_ERROR); }
     return done;
 }
+/** What a frame type is on a request stream (RFC 9114 7.2): these belong to another stream. */
+function misplaced(kind: i64): bool {
+    return kind === FRAME_SETTINGS || kind === FRAME_PUSH_PROMISE || kind === 2 || kind === 6 || kind === 7 || kind === 13;
+}
+/** Reads the rest of a body that was refused, and drops it; whether it ended soon enough. The client is answered already. One that is
+ * told at once to stop (RFC 9114 4.1.1) may never read that answer: Chrome waits for its upload to end first. */
+function drained(stream: Quic.Stream): bool {
+    let rest: Http.Intake = { size: -1, got: 0, since: Task.now(), most: Http.MOST_HELD };
+    while (true) {
+        try {
+            const part = stream.next(Math.max(rest.left(Task.now()), 0));
+            if (part.last) { return true; }
+            if (rest.took(part.data.length, false) !== Http.STATUS_OK) { return false; }
+        } catch (e) { return e.code !== Quic.LATE; }
+    }
+}
 /** The stream of one request. A request that HEAD chooses to stream is answered as soon as its headers are in, and its body goes to
- * the reply as it arrives; any other is read whole, then answered. */
-function request(hub: Hub, stream: Quic.Stream, peer: string): bool {
+ * the reply as it arrives; any other is read whole, then answered. Http.Intake judges the body, as for the other versions of HTTP;
+ * HELD counts what the connection holds of whole bodies that are not all there. */
+function request(hub: Hub, stream: Quic.Stream, peer: string, held: Ref<i64>): bool {
     let buffer = b"";
     let asked: Option<Http.Request> = undefined;
-    let trailersSeen = false;
+    let trailersSeen = false; let over = false;
     let body = b"";
-    let fault: i64 = 0;
-    let dataRemaining: i64 = 0;
+    // `fault` ends the stream with a code (-1: the peer ended it); `refusal` is the status that answers in place of the handler.
+    let fault: i64 = 0; let refusal: i64 = 0;
+    // The bytes still to come of a DATA frame, and of one that is not known, which is dropped.
+    let dataRemaining: i64 = 0; let dropping: i64 = 0;
+    let intake: Http.Intake = { size: -1, got: 0, since: Task.now(), most: Http.MOST_BODY };
     const pieces = Task.channel<bytes>(PIECES);
-    const ended = Memory.create(false);
+    const ended = Memory.create(false); const cut = Memory.create(false);
     let streamed: Option<Task.Task<bool>> = undefined;
-    while (fault === 0) {
+    while (fault === 0 && refusal === 0) {
         let got: bytes = b"";
-        try { got = stream.read(); } catch { fault = -1; break; }
+        if (!over) {
+            // A handler that takes the body as it comes waits for each piece as long as a connection may be idle.
+            const wait = streamed !== undefined ? Http.IDLE_MS : Math.max(intake.left(Task.now()), 0);
+            try { const part = stream.next(wait); got = part.data; over = part.last; } catch (e) {
+                if (e.code === Quic.LATE && asked !== undefined && streamed === undefined) { refusal = Http.STATUS_REQUEST_TIMEOUT; }
+                else { fault = e.code === Quic.LATE ? H3_REQUEST_CANCELLED : -1; }
+                break;
+            }
+        }
         if (got.length === 0) {
-            if (buffer.length > 0 || dataRemaining > 0 || asked === undefined) { fault = H3_MESSAGE_ERROR; }
+            if (buffer.length > 0 || dataRemaining > 0 || dropping > 0 || asked === undefined) { fault = H3_MESSAGE_ERROR; }
+            else if (intake.took(0, true) !== Http.STATUS_OK) { fault = H3_MESSAGE_ERROR; }
             break;
         }
         buffer += got;
         let at: i64 = 0;
-        while (fault === 0) {
+        while (fault === 0 && refusal === 0) {
+            if (dropping > 0) {
+                const gone = Math.min(buffer.length - at, dropping);
+                if (gone === 0) { break; }
+                at += gone; dropping -= gone;
+                continue;
+            }
             if (dataRemaining > 0) {
-                const avail = buffer.length - at;
-                if (avail <= 0) { break; }
-                const take = avail < dataRemaining ? avail : dataRemaining;
+                const take = Math.min(buffer.length - at, dataRemaining);
+                if (take === 0) { break; }
                 const chunk = at === 0 && take === buffer.length ? buffer : buffer.slice(at, at + take);
                 at += take;
                 dataRemaining -= take;
-                if (streamed !== undefined) { if (!Memory.load(ended)) { Task.send(pieces, chunk); } }
-                else if (body.length + chunk.length > Http.MOST_BODY) { fault = H3_MESSAGE_ERROR; }
-                else { body += chunk; }
+                const status = intake.took(take, false);
+                if (status === Http.STATUS_BAD_REQUEST) { fault = H3_MESSAGE_ERROR; }
+                else if (status !== Http.STATUS_OK) { refusal = status; }
+                else if (streamed !== undefined) { if (!Memory.load(ended)) { Task.send(pieces, chunk); } }
+                else if (Memory.load(held) + take > Http.MOST_HELD) { fault = H3_EXCESSIVE_LOAD; }
+                else { body += chunk; Memory.store(held, Memory.load(held) + take); }
                 continue;
             }
             const kind = takeVar(buffer, at);
             const size = takeVar(buffer, kind.next);
             if (kind.value < 0 || size.value < 0) { break; }
-            if (kind.value === FRAME_HEADERS && size.value > Http.MOST_HEAD) { fault = H3_MESSAGE_ERROR; break; }
-            if (size.value > Http.MOST_BODY) { fault = H3_MESSAGE_ERROR; break; }
             if (kind.value === FRAME_DATA) {
                 if (asked === undefined || trailersSeen) { fault = H3_FRAME_UNEXPECTED; break; }
                 at = size.next;
                 dataRemaining = size.value;
                 continue;
             }
+            if (kind.value !== FRAME_HEADERS) {
+                if (misplaced(kind.value)) { fault = H3_FRAME_UNEXPECTED; break; }
+                at = size.next;
+                dropping = size.value;
+                continue;
+            }
+            if (size.value > Http.MOST_HEAD) { fault = H3_MESSAGE_ERROR; break; }
             if (size.next + size.value > buffer.length) { break; }
             const payload = buffer.slice(size.next, size.next + size.value);
             at = size.next + size.value;
-            if (kind.value === FRAME_HEADERS) {
-                if (asked === undefined) {
-                    try {
-                        const list = Http.qpackDecode(hub.qpack, payload);
-                        const parsed = Http.requestOf(list, peer); asked = parsed;
-                        let chosen: Option<Http.ExchangeHandler> = undefined;
-                        const select = hub.head;
-                        if (select !== undefined) { chosen = select(parsed); }
-                        const render = chosen;
-                        if (render !== undefined) {
-                            streamed = Option.some(Task.spawn((): bool => {
-                                const done = answer(hub, stream, parsed, (): Http.ReplyPlan => {
-                                    return Http.progressive(render);
-                                }, pieces, ended);
-                                // A reply that ended early takes no more pieces: the reader's send returns.
-                                Task.close(pieces);
-                                return done;
-                            }));
-                        }
-                    } catch { fault = H3_MESSAGE_ERROR; }
-                } else if (trailersSeen) {
-                    fault = H3_FRAME_UNEXPECTED;
-                } else {
-                    try { Http.qpackDecode(hub.qpack, payload); trailersSeen = true; } catch { fault = H3_MESSAGE_ERROR; }
+            if (trailersSeen) { fault = H3_FRAME_UNEXPECTED; break; }
+            try {
+                const list = Http.qpackDecode(hub.qpack, payload);
+                if (asked !== undefined) {
+                    trailersSeen = true;
+                    for (const field of list) { if (field.name.startsWith(":")) { fault = H3_MESSAGE_ERROR; } }
+                    continue;
                 }
-            } else if (kind.value === FRAME_SETTINGS
-                    || kind.value === 2
-                    || kind.value === FRAME_PUSH_PROMISE
-                    || kind.value === 6
-                    || kind.value === 7
-                    || kind.value === 13) {
-                        fault = H3_FRAME_UNEXPECTED;
-                    }
+                const parsed = Http.requestOf(list, peer); asked = parsed;
+                const select = hub.head; let render: Option<Http.ExchangeHandler> = undefined;
+                if (select !== undefined) { render = select(parsed); }
+                intake.size = Http.declaredLength(parsed.headers);
+                const chosen = render;
+                if (chosen !== undefined) {
+                    intake.most = -1;
+                    streamed = Option.some(Task.spawn((): bool => {
+                        const done = answer(hub, stream, parsed, (): Http.ReplyPlan => { return Http.progressive(chosen); }, pieces, ended, cut);
+                        // A reply that ended early takes no more pieces: the reader's send returns.
+                        Task.close(pieces);
+                        return done;
+                    }));
+                }
+            } catch { fault = H3_MESSAGE_ERROR; }
         }
         if (at === buffer.length) { buffer = b""; }
         else if (at > 0) { buffer = buffer.slice(at, buffer.length); }
     }
+    if (body.length > 0) { Memory.store(held, Memory.load(held) - body.length); }
+    // Before the channel closes: its reader then knows that the body is not whole.
+    if (fault !== 0) { Memory.store(cut, true); }
     Task.close(pieces);
     let done = false;
-    const running = streamed;
+    const running = streamed; const parsed = asked;
     if (running !== undefined) {
         done = Task.join(running).valueOr(done);
-    } else {
-        if (fault === 0) {
-            const parsed = asked!;
-            const whole: Http.Request = { method: parsed.method, path: parsed.path, headers: parsed.headers, body };
-            done = answer(hub, stream, whole, (): Http.ReplyPlan => {
-                return Http.answered(whole, hub.reply);
-            }, pieces, ended);
-        }
+    } else if (fault === 0 && parsed !== undefined) {
+        const whole: Http.Request = { method: parsed.method, path: parsed.path, headers: parsed.headers, body }; const status = refusal;
+        done = answer(hub, stream, whole, (): Http.ReplyPlan => {
+            return status === 0 ? Http.answered(whole, hub.reply) : Http.ReplyPlan.buffered(Http.bodyRefusal(status));
+        }, pieces, ended, cut);
     }
     if (fault > 0) { stream.reset(fault); stream.stop(H3_REQUEST_CANCELLED); }
+    else if (refusal !== 0 && !over && !drained(stream)) { stream.stop(H3_NO_ERROR); }
     return done;
 }
 /** Handles a peer-initiated unidirectional stream (control, QPACK encoder/decoder, or unknown GREASE stream). */
@@ -342,6 +378,7 @@ function connection(hub: Hub, conn: Quic.Connection): bool {
     const ctrl = Memory.create<ControlState>({ hasControl: false, hasEncoder: false, hasDecoder: false, gotSettings: false });
     let tasks = new Map<i64, Task.Task<bool>>();
     const finished = Memory.create<Vec<i64>>([]);
+    const held = Memory.create<i64>(0);
     let nextId: i64 = 1;
     while (true) {
         reapTasks(tasks, finished);
@@ -350,7 +387,7 @@ function connection(hub: Hub, conn: Quic.Connection): bool {
             const tid = nextId; nextId += 1;
             if (stream3.bidirectional()) {
                 tasks.set(tid, Task.spawn((): bool => {
-                    try { return request(hub, stream3, peer); } finally { markFinished(finished, tid); }
+                    try { return request(hub, stream3, peer, held); } finally { markFinished(finished, tid); }
                 }));
             } else {
                 tasks.set(tid, Task.spawn((): bool => {
@@ -389,7 +426,8 @@ export function Server.serve(
     return served;
 }
 /** HTTPS and HTTP/3 on LISTENER: the TCP connections get TLS with CREDENTIALS and speak HTTP/1.1 or HTTP/2 (the client chooses by
- * ALPN), and the same port number over UDP speaks HTTP/3; the TLS answers advertise it with Alt-Svc. ANSWER answers a request on all
+ * ALPN), and the same address and port number over UDP speaks HTTP/3; the TLS answers advertise it with Alt-Svc, and a line on standard
+ * error says why when the port is not free there. ANSWER answers a request on all
  * three. UPLOADS, when given, selects streamed exchanges from a request head (Http.serveStreamed). The status once serving ends (the
  * listener closed). */
 export function serveTls(
@@ -398,8 +436,11 @@ export function serveTls(
     answer: (request: Http.Request) => Http.ReplyPlan,
     uploads: Option<Http.RequestHead>
 ): i64 throws IoError {
-    let h3: Option<Server> = undefined;
-    h3 = open(credentials, "", listener.port()).maybe() ?? h3;
+    // On the address of LISTENER, so a server of one interface is not open on the others. A unix socket has none.
+    let h3: Option<Server> = undefined; const host = listener.host();
+    if (host !== "") {
+        try { h3 = open(credentials, host, listener.port(), true); } catch (e) { sys.printError(`vok: HTTP/3 is off, port ${listener.port()} over UDP did not open: ${e.message()}\n`); }
+    }
     const advertised = h3 !== undefined;
     const advert = `h3=":${listener.port()}"; ma=86400`;
     const reply = (request: Http.Request): Http.ReplyPlan => {

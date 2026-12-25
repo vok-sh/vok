@@ -1045,9 +1045,10 @@ export function vok_system_open_path(system, path, mode) {
 // server asked for each request's descriptor, and the stubs that threw failed every request on node.
 export function vok_system_descriptor(stream) { return -1; }
 export function vok_system_peer_closed(fd) { return 0; }
-// The peer of a connection as an address (runtime/system.c vok_system_peer); a PROXY header fixes it once.
+// The peer of a connection as an address, or a listener's own (runtime/system.c vok_system_peer); a PROXY header fixes a peer once.
 export function vok_system_peer(stream) {
-    const entry = handleOf(stream, STANDARD, FILE, TCP);
+    const entry = handleOf(stream, STANDARD, FILE, TCP, LISTENER);
+    if (entry.kind === LISTENER) { return entry.server.address()?.address ?? ""; }
     if (entry.kind !== TCP) { return ""; }
     if (entry.peer === undefined) { entry.peer = entry.socket.remoteAddress ?? ""; }
     return entry.peer;

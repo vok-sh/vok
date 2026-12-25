@@ -1069,9 +1069,14 @@ address, as `"0.0.0.0"` or `"::"` for every one; port 0 any) with the certificat
 answers every request with `reply: (Http.Request) => Http.ReplyPlan`, the same reply plans as HTTP/2 (`Http.replyOn`), until
 `server.dispose()`. A request body streams through `head` (`Http.RequestHead`) like an HTTP/2 upload, or is read whole up to
 `Http.MOST_BODY` without it. Header fields use QPACK with the static table only (the server announces a dynamic table of capacity
-0). `Server.listen` with a domain does not serve HTTP/3 yet: `Http3.serveTls`
-cannot open its UDP port, and serves HTTP/1.1 and HTTP/2 alone. A certificate that is renewed (`Credentials.replace`) reaches an open listener: the next
-handshake offers it. `tests/sdk/http/http3.vok` runs a client and a server of its own against each other.
+0). `Http3.serveTls(listener, credentials, answer, uploads)` serves all versions: HTTP/1.1 and HTTP/2 on the listener, HTTP/3 on the
+same address and port number over UDP, which its answers over TCP advertise (`Alt-Svc`). When the UDP port cannot be opened it says so
+on standard error and serves the others. `Server.listen` with a domain uses it. A certificate that is renewed (`Credentials.replace`) reaches an open listener: the next
+handshake offers it. `tests/sdk/http/http3.vok` and `tests/sdk/http/servetls.test.vok` run a client and a server of their own against each other.
+
+One rule judges the body of a request over every version (`Http.Intake`): a body of another size than its `Content-Length`, or one that
+is cut, is never given to a handler as a whole one; one that is held whole and is larger than `Http.MOST_BODY` gets 413, and one that
+comes too slowly (`Http.requestTimeLeft`) 408. One HTTP/2 or HTTP/3 connection holds at most `Http.MOST_HELD` bytes of unfinished bodies.
 
 ### Gateway
 

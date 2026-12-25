@@ -2658,8 +2658,9 @@ int64_t vok_system_accept(int32_t *status, Vok_Context *context, int64_t listene
     if (!stream) { Wait closing = {vok_task_current(context), 0, {0}}; if (!vok_services_tcp_close(context->world_services, client, finished, &closing)) while (!closing.done) vok_task_settle(context); return 0; }
     bind_tcp(stream, client); return handle_of(stream);
 }
-/* A UDP socket bound to the first address `host` resolves to. */
-int64_t vok_system_bind(int32_t *status, Vok_Context *context, int64_t system, int64_t address, int64_t length, int64_t port) {
+/* A UDP socket bound to the first address `host` resolves to. A SHARED one lets the other threads and processes of this user bind the
+ * same port, as vok_system_listen does. */
+int64_t vok_system_bind(int32_t *status, Vok_Context *context, int64_t system, int64_t address, int64_t length, int64_t port, bool shared) {
     if (!find(status, system, 1u << SYSTEM)) return 0;
     if (port < 0 || port > 65535) return UV_EINVAL;
     char numeric[VOK_RESOLVE_MAX * 64]; int64_t count = 0;
@@ -2669,7 +2670,7 @@ int64_t vok_system_bind(int32_t *status, Vok_Context *context, int64_t system, i
     if (!stream) return 0;
     bind_udp(stream, vok_services_udp_create(context->world_services));
     if (!stream->udp) { close_stream(context, stream); *status = VOK_FAULT_MEMORY; return 0; }
-    error = vok_services_udp_bind(context->world_services, stream->udp, numeric, (uint16_t)port, &stream->port);
+    error = vok_services_udp_bind(context->world_services, stream->udp, numeric, (uint16_t)port, shared, &stream->port);
     if (error) { close_stream(context, stream); return error; }
     return handle_of(stream);
 }
@@ -2751,12 +2752,12 @@ void vok_system_sender(int32_t *status, Vok_Context *context, int64_t handle, Vo
     Stream *stream = find(status, handle, 1u << DATAGRAM);
     if (stream && stream->sender) owned(context, status, stream->sender, (int64_t)strnlen(stream->sender, SENDER_BYTES), out);
 }
-/* The address of the peer of an accepted connection, as text. */
+/* The address of the peer of an accepted connection, or the address that a listener listens on, as text. */
 void vok_system_peer(int32_t *status, Vok_Context *context, int64_t handle, Vok_OwnedSlice *out) {
     out->address = 0; out->length = 0;
-    Stream *stream = find(status, handle, 1u << TCP_STREAM | 1u << PIPE_STREAM | 1u << FILE_STREAM);
+    Stream *stream = find(status, handle, 1u << TCP_STREAM | 1u << LISTENER | 1u << PIPE_STREAM | 1u << FILE_STREAM);
     if (stream && stream->peer_text) { bytes_hold(stream->peer_text); out->address = stream->peer_text; out->length = stream->peer_length; return; }
-    if (!stream || stream->kind != TCP_STREAM) return;
+    if (!stream || (stream->kind != TCP_STREAM && stream->kind != LISTENER)) return;
     char text[64];
     int32_t error = vok_services_tcp_peer(context->world_services, stream->tcp, text, sizeof(text));
     if (error) return;

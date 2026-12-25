@@ -3,6 +3,7 @@
 
 #ifndef VOK_IO_V1_H
 #define VOK_IO_V1_H
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <stddef.h>
@@ -162,7 +163,7 @@ int32_t vok_tcp_accept(Vok_TCP *, uint64_t world, Vok_TCP **accepted,
  * alive until the callback) and port into *sender_port; cancelling or closing
  * completes it with UV_ECANCELED. */
 Vok_UDP *vok_udp_create(Vok_IO *, uint64_t world);
-int32_t vok_udp_bind(Vok_UDP *, const char *address, uint16_t port, uint64_t world, int32_t *bound);
+int32_t vok_udp_bind(Vok_UDP *, const char *address, uint16_t port, bool shared, uint64_t world, int32_t *bound);
 int32_t vok_udp_send(Vok_UDP *, const char *address, uint16_t port, Vok_Buffer *, uint64_t start,
                       uint64_t size, uint64_t world, Vok_IOCallback, void *, Vok_IOOp **);
 /* Send or take a datagram only if the socket can at once: the bytes, or a

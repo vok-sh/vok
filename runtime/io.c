@@ -1366,13 +1366,13 @@ static int32_t start_listening(Vok_TCP *tcp,int32_t backlog,int32_t *bound) {
     }
     tcp->listening=1;return 0;
 }
-/* The address of a connected peer as text; a unix socket has none (empty). */
+/* The address of a connected peer as text, or the own address of a listener; a unix socket has none (empty). */
 int32_t vok_tcp_peer(Vok_TCP *tcp,uint64_t world,char *text,int32_t length) {
     int32_t error=tcp_owner(tcp,world);if(error)return error;
     if(length<1||!vok_span_ok((uintptr_t)text,length))return VOK_IO_ARGUMENT;
     text[0]=0;if(tcp->unix_socket)return 0;
     struct sockaddr_storage name;int size=sizeof(name);
-    error=uv_tcp_getpeername(&tcp->handle,(struct sockaddr *)&name,&size);if(error)return error;
+    error=(tcp->listening?uv_tcp_getsockname:uv_tcp_getpeername)(&tcp->handle,(struct sockaddr *)&name,&size);if(error)return error;
     int32_t port;char found[64];error=address_name((struct sockaddr *)&name,found,&port);if(error)return error;
     if((int32_t)strlen(found)>=length)return VOK_IO_ARGUMENT;
     strcpy(text,found);return 0;
@@ -1501,13 +1501,23 @@ Vok_UDP *vok_udp_create(Vok_IO *runtime,uint64_t world) {
     udp->runtime=runtime;udp->world=world;udp->handle.data=udp;
     runtime->handles++;return udp;
 }
-int32_t vok_udp_bind(Vok_UDP *udp,const char *address,uint16_t port,uint64_t world,int32_t *bound) {
+int32_t vok_udp_bind(Vok_UDP *udp,const char *address,uint16_t port,bool shared,uint64_t world,int32_t *bound) {
     if(bound)*bound=0;
     int32_t error=udp_owner(udp,world);if(error)return error;
     if(!address||!bound||udp->bound)return VOK_IO_ARGUMENT;
     struct sockaddr_storage storage;
     error=endpoint(address,port,&storage);if(error)return error;
-    error=uv_udp_bind(&udp->handle,(const struct sockaddr *)&storage,0);if(error)return error;
+    /* Threads (SHARED) and worker processes (VOK_WORKERS) each bind the same port, as their TCP listeners do (vok_tcp_listen): the
+     * kernel gives all datagrams of one peer address to one of them. libuv sets SO_REUSEPORT on macOS by the other flag; Windows has
+     * none, so there the first has the port and the next is told that it is taken. */
+#if defined(__APPLE__)
+    const unsigned joined=UV_UDP_REUSEADDR;
+#elif defined(_WIN32)
+    const unsigned joined=0;
+#else
+    const unsigned joined=UV_UDP_REUSEPORT;
+#endif
+    error=uv_udp_bind(&udp->handle,(const struct sockaddr *)&storage,shared||getenv("VOK_WORKER")?joined:0);if(error)return error;
     struct sockaddr_storage name;int length=sizeof(name);
     error=uv_udp_getsockname(&udp->handle,(struct sockaddr *)&name,&length);if(error)return error;
     char text[64];error=address_name((struct sockaddr *)&name,text,bound);if(error)return error;

@@ -224,7 +224,7 @@ int32_t vok_services_tcp_close(Vok_WorldServices *,Vok_TCP *,Vok_IOCallback,void
 int32_t vok_services_tcp_leave(Vok_WorldServices *,Vok_TCP *);
 int32_t vok_services_tcp_shutdown(Vok_WorldServices *,Vok_TCP *);
 Vok_UDP *vok_services_udp_create(Vok_WorldServices *);
-int32_t vok_services_udp_bind(Vok_WorldServices *,Vok_UDP *,const char *address,uint16_t port,int32_t *bound);
+int32_t vok_services_udp_bind(Vok_WorldServices *,Vok_UDP *,const char *address,uint16_t port,bool shared,int32_t *bound);
 int32_t vok_services_udp_send(Vok_WorldServices *,Vok_UDP *,const char *address,uint16_t port,Vok_Buffer *,
                                 uint64_t start,uint64_t size,Vok_IOCallback,void *,Vok_IOOp **);
 int64_t vok_services_udp_try_send(Vok_WorldServices *,Vok_UDP *,const char *address,uint16_t port,const void *data,

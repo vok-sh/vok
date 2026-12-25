@@ -237,7 +237,8 @@ These stay private. Do not export them, and do not document them as API:
   (comma-separated). Port TLS_HTTP_PORT (80) answers the ACME HTTP-01 challenge and redirects other
   requests to https. ACME_DIRECTORY (Let's Encrypt) issues the certificate, which TLS_DIR (`.tls`)
   keeps and `vok/acme` renews at two thirds of its lifetime. ACME_CONTACT is an optional
-  mailto: URL. Browsers get HTTP/2 by ALPN. HTTP/3 is not on yet (`vok/http3` serves it when a program opens it).
+  mailto: URL. Browsers get HTTP/2 by ALPN, and HTTP/3 on the same port number over UDP
+  (`Http3.serveTls`): open that UDP port in the firewall too.
   `listenOnSecure` does the same for a site that keeps its own listener
   (vok.sh: `stack/main.vok`).
 - `app/components/ui.vhtml` holds only controls that a product uses. Add a control with its first
@@ -782,10 +783,9 @@ execution, through the same renderer, route and capability contracts.
 
 ### Standalone web server
 
-The target for the standalone web server includes, through the existing HTTP, TLS and task owners:
+The target for the standalone web server includes, through the existing HTTP, TLS and task owners
+(HTTP/1.1, HTTP/2, HTTP/3, WebSocket and automatic TLS certificates are in `vok/http`, `vok/http3`, `vok/tls` and `listen`):
 
-- HTTP/3 (HTTP/1.1, HTTP/2, WebSocket and automatic TLS certificates are in `vok/http`,
-  `vok/tls` and `listen`);
 - typed reverse proxy and load balancing (`Http.proxy`, `Http.balancer`);
 - rate limits.
 
