@@ -426,6 +426,9 @@ wrong, and Node may give another value there. These differ without an error:
 - `forEach` of a Map or a Set, as a statement or after `return`, meets what is added and not what is removed, as in Node. In another place
   (`on && s.forEach(...)`) a callback that adds or removes another entry than its own is an error: write `if (on) { s.forEach(...); }`.
   Where a function may give the variable or the field another Map or Set while a loop over it runs, `W_TWO_NAMES` says so.
+- A `for...of` over a list reads the list as it is on each turn, also where a function that the body calls changes it, and goes on in the first list
+  when the variable is given another one. Where such a function may do both, `W_TWO_NAMES` says so. `list.forEach` reads the items that the list
+  had at its start.
 - `<` and `>` of two texts compare their characters by code point. Node compares UTF-16 units, so a character past U+FFFF (an emoji) is
   before U+E000 to U+FFFF there. `sort()` with no comparator has Node's order.
 - A spread skips a field written `x?: T` that is `undefined`, also one that was written so, in a `.vok` file and in a compiled `.ts`
