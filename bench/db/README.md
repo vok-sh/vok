@@ -775,7 +775,8 @@ the CPU, so an operator on the GPU pays off only where its input stays resident 
 small. The Ryzen's GPU shares the CPU's memory: its bandwidth is no more than the CPU's.
 
 TPC-H SF1 on the Ryzen, load average 23 on its 16 cores (both engines slowed; earlier SF1 rows
-in this file are from a quieter host), 75.0 GB/s measured in the same run, ms:
+in this file are from a quieter host), 75.0 GB/s measured in the same run, ms. Q19 is not TPC-H's here: it asked for the ship
+mode `REG AIR` where the specification has `AIR REG`, so it matched more rows:
 
 | Query | MB named | floor ms | VokDB ms | DuckDB ms | VokDB / floor | DuckDB / floor | VokDB / DuckDB | class | where the time goes (EXPLAIN ANALYZE) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
