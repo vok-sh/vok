@@ -195,7 +195,9 @@ Any page of the site shows the same field with the `EmailEntry` component. It is
 ### The person check
 
 `human` is a `Verifier`. `Auth.turnstile(siteKey, secret, hosts)` is the one for Cloudflare Turnstile: the server checks the
-token once, and the host name and the action must be the expected ones. Another service fits the same interface.
+token once, and the host name and the action must be the expected ones. For another service, give a `Verifier` of your own: `origin` (where
+its script comes from), `field` (the form field that holds the token), `widget(action, submits)` (the HTML in the form), `verify(token, ip, action)`
+(whether the token is a person's) and `up()` (whether the service answers now).
 Without `human`, nothing is asked.
 
 - The check comes before every act that mails a typed address: the entry, `/auth/link`, `/auth/sign-up`, `/auth/verify` and
@@ -241,9 +243,9 @@ Set `proxies` when a proxy stands in front of the app. Without it, the proxy is 
 
 - `Auth.startSession(db, person, label, now)` makes a session and returns its token.
   Set it as the cookie named `Auth.COOKIE` (`__Host-s`).
-- `Auth.current(db, secret, request, now)` reads the cookie or a bearer token. It answers
+- `Auth.current(db, request, now)` reads the cookie or a bearer token. It answers
   the person, or nothing for a session that is revoked, expired or signed out.
-  `Auth.personOf(db, secret, token, now)` answers the same for a token the app already has.
+  `Auth.personOf(db, token, now)` answers the same for a token the app already has.
   `Auth.personById(db, id)` reads a person by id. A new person's id is a random UUID.
 - `Auth.signOut(db, token, now)` ends this device. `Auth.signOutEverywhere(db, person, now)`
   ends all of them. A last argument `true` also ends the access keys of the person: ask first, for a program that
