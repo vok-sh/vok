@@ -210,7 +210,8 @@ the value is absent.
 **Loops**: `for (const x of v)` (`for (let x of v)` when the body assigns `x`), `for (const i of range(0, n))`, `for (let i = 0; i < n; i++)` (a `continue` runs the
 update first), `while`, `break`, `continue`. `i++`, `i--`, `++i` and `--i` are statements, not values.
 `for (const [k, v] of m)` and `for (const { a } of xs)` destructure each element. A `Map` gives its `[key, value]`
-entries and a `Set` its values, in insertion order. A label (`outer: for (...)`) names the loop that
+entries and a `Set` its values, in insertion order. In a `.ts` file such a loop, also over `keys()`, `values()` and `entries()`, meets
+what its body adds and not what it removes, as in TypeScript; in a `.vok` file it runs over what was there when it began. A label (`outer: for (...)`) names the loop that
 `break outer;` and `continue outer;` leave. `a ??= b`, `a ||= b` and `a &&= b` assign as in TypeScript. A parameter
 with a literal default and no type (`greeting = "hi"`) has the literal's type. `${x}` of an optional prints its value
 or `undefined`.
@@ -274,14 +275,16 @@ method, with no annotation, and compiles to a direct call.
   `v.some(f)`, `v.every(f)`, `v.count(f)`, `v.reduce((acc, x) => ..., init)`, `v.includes(x)`,
   `v.indexOf(x)`, `v.at(i)` (an `Option`; -1 is the last), `v.concat(w)`, `v.slice(a, b)` and `v.slice(a)`, `v.push(x)`
   (in place; as a value, the new length), `v.forEach(f)`,
-  `v.pop()` and `v.shift()` (an `Option`, in place), `v.join(sep)` (numbers and bools too), `v.sumBy(f)`,
+  `v.pop()` and `v.shift()` (an `Option`, in place), `v.join(sep)` (numbers and bools too, `,` with no argument, and nothing for an empty item), `v.sumBy(f)`,
   `v.findLast(f)`, `v.findLastIndex(f)`, `v.lastIndexOf(x)`, `v.flat()`, `v.flatMap(f)`, `v.toReversed()`,
   `v.with(i, x)`, `v.toSpliced(i, n, ...items)`, `v.keys()`, `v.entries()`; in place on a `let`: `v.reverse()`,
-  `v.splice(i, n, ...items)` (gives the removed items), `v.unshift(...items)`, `v.fill(x)`.
+  `v.splice(i, n, ...items)` (gives the removed items), `v.unshift(...items)`, `v.fill(x)`. A callback may take the index and the list
+  after the item (`v.filter((x, i, all) => all.indexOf(x) === i)`), and `reduce` with no `init` begins with the first item.
 - `v.toSorted(compare)` and `v.sort(compare)` (in place, on a `let`) take a TypeScript comparator, negative when `a` goes
-  first (`(a, b) => a - b`, `a.name.localeCompare(b.name)`), or a bool `before(a, b)`, true when `a` goes first.
-- `new Map<K, V>()` with `set`, `get` (an `Option`), `has`, `delete`, `size`, `keys`, `values` and
-  `merge`; `new Set<K>()` with `add`, `has`, `delete`, `size` and `values`. `new Map([[k, v], ...])` and
+  first (`(a, b) => a - b`, `a.name.localeCompare(b.name)`), or a bool `before(a, b)`, true when `a` goes first. With no
+  comparator the items are in the order of their texts, as in TypeScript: `[10, 9].sort()` is `10,9`.
+- `new Map<K, V>()` with `set`, `get` (an `Option`), `has`, `delete`, `size`, `keys`, `values`, `forEach` and
+  `merge`; `new Set<K>()` with `add`, `has`, `delete`, `size`, `values` and `forEach`. `NaN` is one key. `new Map([[k, v], ...])` and
   `new Set([a, b])` start with those items, and `[...s]` spreads a Set (or a Map's values) as it spreads a Vec.
   `new Map()` takes its type arguments from the type expected. `m[k]` is `m.get(k)` and `m[k] = v` is `m.set(k, v)`.
 - `Array.from(x)` makes a Vec of a Vec, a Set, a Map's values or a string's characters (as `for...of` reads them), and `Array.from({ length: n }, (_, i) => f(i))` makes
@@ -420,6 +423,11 @@ wrong, and Node may give another value there. These differ without an error:
   `=== undefined` are both true, and `console.log` and `${x}` give `undefined`; Node may have `null`. Write the type
   (`const x: T | null = f(y);`), or ask with `== null`. A `.vok` file has one empty value: there `null` and `undefined` are
   the same.
+- `forEach` of a Map or a Set, as a statement or after `return`, meets what is added and not what is removed, as in Node. In another place
+  (`on && s.forEach(...)`) a callback that adds or removes another entry than its own is an error: write `if (on) { s.forEach(...); }`.
+  Where a function may give the variable or the field another Map or Set while a loop over it runs, `W_TWO_NAMES` says so.
+- `<` and `>` of two texts compare their characters by code point. Node compares UTF-16 units, so a character past U+FFFF (an emoji) is
+  before U+E000 to U+FFFF there. `sort()` with no comparator has Node's order.
 - A spread skips a field written `x?: T` that is `undefined`, also one that was written so, in a `.vok` file and in a compiled `.ts`
   file. With `const o: O = { n: undefined };`, `({ n: 1, ...o }).n` is `1` here and `undefined` in Node. After
   `b.n = undefined;`, `({ ...a, ...b }).n` is `a.n` here and `undefined` in Node. To clear a field, write it after the spread:
