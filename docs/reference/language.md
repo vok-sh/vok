@@ -916,6 +916,7 @@ written roots as the ambient names: `Math.PI`, `console.log`, `String(x)`, `JSON
 | `v.length = k` | `v` (a Vec or bytes) cut to its first `k` cells, as TypeScript shortens an array (R001 unless `0 <= k <= v.length`: a Vec has no holes). A local or a field that no one else shares keeps its buffer and capacity, so a bound reserved with `withCapacity` is shortened without a copy; a shared one gets a copy of the cells it keeps. |
 | `a + b`, `a += b` on Vecs | A Vec of the cells of `a` then of `b`, for a Vec whose cells hold no buffer (numbers, bools, records of them). One memcpy of `b`; `a += b` on a local or a field appends in place when no one shares `a`. A list literal on the right takes the type of `a`. |
 | `mulHigh(a, b)` | The high 64 bits of the 128-bit product of two `u64` values. With `wrappingMul`, this gives the whole product. |
+| `mulHigh(a, b, c, d)` | The high 64 bits of `a * b + c + d` for `u64` values, which always fits 128 bits: a multiply that adds a word and a carry, with no comparison. |
 | `f64Bits(x)`, `f64FromBits(u)` | The IEEE bits of an `f64` as a `u64`, and back. |
 | `f32Bits(x)`, `f32FromBits(u)` | `x` rounded to `f32` (as an `f32` field stores it), as its 32 bits in a `u64`, and back. R003 if `u` has more than 32 bits. |
 | `trailingZeros(u)`, `leadingZeros(u)`, `countOnes(u)` | The bit counts of a `u64`, as `i64`. 0 has 64 zeros. |

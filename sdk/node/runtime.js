@@ -397,7 +397,7 @@ export function mulHigh(a, b, bits = 64, signed = true) {
         return bits < 64 ? Number(high) : signed ? wide(high) : unsigned(high);
     });
 }
-export function mulHighU(a, b) { return unsigned((BigInt(a) * BigInt(b)) >> 64n); }
+export function mulHighU(a, b, c = 0, d = 0) { return unsigned((BigInt(a) * BigInt(b) + BigInt(c) + BigInt(d)) >> 64n); }
 export function vec(...items) { return items; }
 export function emptyVec() { return []; }
 /** A value stored in a new place (compiler projection storedValue): a Vok Vec, bytes, record or union is a value and
