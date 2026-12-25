@@ -19,6 +19,8 @@ See [Benchmarks](../docs/operations/benchmarks.md) for results and reproduction 
 - Every value of a row comes from the same run, in which the programs took turns on one machine. Never put together values
   of different days, and never publish a value that is scaled, projected or estimated. The site refuses a new comparison
   that `record` did not write.
+- Results that prove wrong or cannot be repeated get the field `"withdrawn": "WHY"` in their file. The file stays, `vok bench publish` takes
+  the suite off the site, and no page shows it. A new run keeps the field: remove it when the new results are checked.
 
 ## What a complete record has
 
