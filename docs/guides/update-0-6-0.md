@@ -225,6 +225,7 @@ These calls gave another result without an error:
 - **A spread of a `Record`.** `Object.keys({ ...r })` gives names that are not keys of `r`; `JSON.stringify({ ...r })` is right. Use `Object.keys(r)`.
 - **A printed `Record`.** `console.log(r)` of a `Record` prints it as a Map, `Map(1) { 'b' => 1 }`; Node prints `{ b: 1 }`. 0.5.2 is the same. `JSON.stringify(r)` gives the keys in the order in which they were added; Node gives the integer keys first.
 - **`-0` and `%o`.** `console.log(-0)` prints `0`; Node prints `-0`. `%o` leaves out the hidden fields that Node shows, such as `[length]`.
+- **A list that is replaced during its own loop.** In a compiled `.ts` file, inside a function, an arrow function that the body of `for (const x of l)` calls can give the variable another list (`l = [];`). The loop then goes on in the new list: it reads wrong items, or stops with fault R001 when the new list is shorter. Node goes on in the first list. Write `const items = l;` before the loop, and walk `items`.
 - **A list that a call in its index changes.** `r.list[r.put(3)]` reads the list as it was before the call; Node shows the change. 0.5.2 is the same. Write `const i = r.put(3);` and then `r.list[i]`.
 - **`JSON.parse<T>(text)`** does not check the text against `T`. `const x: T = JSON.parse(text)` does.
 - **`interval` as a key in VokDB.** A `PRIMARY KEY` or `UNIQUE` column of type `interval` takes both `48 hours` and `2 days`; PostgreSQL refuses the second.
