@@ -275,6 +275,7 @@ These calls gave another result without an error:
 - **`-0` and `%o`.** `console.log(-0)` prints `0`; Node prints `-0`. `%o` leaves out the hidden fields that Node shows, such as `[length]`.
 - **A list that a call in its index changes.** `r.list[r.put(3)]` reads the list as it was before the call; Node shows the change. 0.5.2 is the same. Write `const i = r.put(3);` and then `r.list[i]`.
 - **`JSON.parse<T>(text)`** does not check the text against `T`. `const x: T = JSON.parse(text)` does.
+- **Python packages and HTTPS in a Python program.** Under `vok run`, `import requests`, `httpx`, `jinja2`, `packaging` and `attr` stop with `can't set attribute`, for a class of `typing.NamedTuple` does not work yet; `yaml` stops at a pattern. `urllib.request` and `ssl.create_default_context()` stop with `RecursionError`. 0.5.2 is the same. Plain Python, `json`, `asyncio`, `sqlite3`, `http.client` over `http`, `click` and `rich` work. For a request over HTTPS use `fetch` in a JavaScript or TypeScript program.
 - **`interval` as a key in VokDB.** A `PRIMARY KEY` or `UNIQUE` column of type `interval` takes both `48 hours` and `2 days`; PostgreSQL refuses the second.
 - **`null` in a printed list.** `console.log` of a list, and of a value that holds one, prints `[ undefined ]` where Node prints `[ null ]`; the same holds for the parameter of a `forEach` callback. `JSON.stringify` and a comparison of the item are right.
 - **Order of fields.** `Object.keys`, `JSON.stringify` and `console.log` give the fields of a record in the order of its type.

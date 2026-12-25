@@ -126,7 +126,7 @@ sum: 3, PI: 3.141592653589793
 
 ### Using npm and pip packages
 
-You can use third-party packages installed via npm or pip directly through imported script files:
+You can use many npm packages, and some pip packages, through imported script files:
 
 1. **npm packages & Node builtins**: Add an npm package with `vok get . npm:semver@7`. Use it in a TypeScript or JavaScript file, and import that file directly from Vok:
    ```ts title="version.ts"
@@ -140,7 +140,7 @@ You can use third-party packages installed via npm or pip directly through impor
    console.log(checkVersion("1.2.3", "^1.0.0")); // true
    ```
 
-2. **pip packages & Python standard library**: Python files resolve packages from the nearest virtual environment (`.venv` or `$VIRTUAL_ENV`), `site-packages`, and CPython 3.15 standard library:
+2. **pip packages & Python standard library**: Python files resolve packages from the nearest virtual environment (`.venv` or `$VIRTUAL_ENV`), `site-packages`, and CPython 3.15 standard library. Many packages do not import yet: `requests`, `httpx`, `jinja2`, `packaging`, `attr` and `yaml` fail, because a class of `typing.NamedTuple` and some patterns do not work, and `urllib.request` and HTTPS stop in `ssl`. `click`, `rich` and `six` import. Try your packages first:
    ```python title="calc.py"
    import math
    def hypot(x: float, y: float) -> float:
@@ -157,7 +157,7 @@ You can use third-party packages installed via npm or pip directly through impor
 
 ### Shared libraries (.so) and C extensions
 
-- **Python C extensions (.so wheels)**: Native Python C extension modules (compiled `.so` shared objects inside wheels, such as pydantic-core, zlib, sqlite3) run seamlessly in CPython 3.15 through `libvokpython`. The VM automatically loads the extension on its first import inside Python code.
+- **Python C extensions (.so wheels)**: Native Python C extension modules (compiled `.so` shared objects inside wheels, such as pydantic-core, zlib, sqlite3) run in CPython 3.15 through `libvokpython`. The VM automatically loads the extension on its first import inside Python code. The wheel must be for CPython 3.15.
 - **C/C++ shared libraries (.so / .dylib)**: To call native system shared libraries from Vok, write a 2-line header with `#pragma comment(lib, "NAME")` or declare them directly with `declare function ... from "NAME"` as described in [the C/C++ guide](c-cpp.md#use-a-c-library).
 
 ## Conformance
