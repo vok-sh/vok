@@ -32,3 +32,8 @@ function sign(v: number) { return v > 0 ? 1 : v < 0 ? -1 : 0; }
 const n = values.length; const choice = half > 9 ? n : half; const mixed = [n, half];
 console.log(clamp(0.3), clamp(2.5, 0, 2.25), clamp(-1), limit(values, 0.5), limit(values, 9.5), choice, mixed);
 console.log("abc"[sign(half)], sign(-half) + n, half > 9 ? half : n);
+// A field written after a spread, also with a fraction: each property of that name is a number.
+const plain = { n: 0, k: 1 }; const copy = { ...plain, n: 1.5 }; console.log(copy.n, copy.k, plain.n);
+let state = { x: 0, y: 0 }; state = { ...state, x: 0.5 }; state = { ...state, y: state.x * 3 }; console.log(state);
+function moved(s: { x: number; y: number }, by: number) { return { ...s, x: s.x + by }; } console.log(moved(state, 0.25));
+const part = Number("2.5"); const base = { a: 1, b: 2 }; const later = { ...base, b: part }; console.log(later, later.b + later.a);
