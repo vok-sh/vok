@@ -390,7 +390,10 @@ wrong, and Node may give another value there. These differ without an error:
 - `JSON.stringify` writes the fields in the order of the type. A field written `x: T | null` gives `null` when it is empty. A field
   whose type has another name (`type Maybe = string | null`), a field `x?: T | null`, and a field of an object with no written
   type are left out.
-- A spread skips an optional field that is `undefined`, also one that was written so, in a `.vok` file and in a compiled `.ts`
+- A field written `x: T | null` or `x: T | undefined` is always in the object, so a spread gives its `null` or `undefined`, as in
+  Node. In a `Partial<T>` such a field does not tell `null` from left out: `({ ...a, ...p }).x` is `a.x` for
+  `const p: Partial<T> = { x: null };`, and `null` in Node.
+- A spread skips a field written `x?: T` that is `undefined`, also one that was written so, in a `.vok` file and in a compiled `.ts`
   file. With `const o: O = { n: undefined };`, `({ n: 1, ...o }).n` is `1` here and `undefined` in Node. After
   `b.n = undefined;`, `({ ...a, ...b }).n` is `a.n` here and `undefined` in Node. To clear a field, write it after the spread:
   `{ ...a, ...b, n: undefined }` and `{ ...d, n: maybe }` are the same in both.
