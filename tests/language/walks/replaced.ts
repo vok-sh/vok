@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // A loop goes on in the list, Map, Set or text that it began with when the variable or field is given another one while it runs: by the
-// body, by an arrow or function that it calls, by a callback, or by other code while the body awaits. One that is added to is met.
+// body, by an arrow or function that it calls, by a callback, or by other code while the body awaits. A change of what is in it is met.
 type State = { items: number[] };
 const sleep = (n: number): Promise<void> => new Promise<void>((r) => setTimeout(r, n));
 class Q {
@@ -15,6 +15,16 @@ class Q {
 }
 class Slow { l: number[] = [1, 2, 3]; async run(): Promise<string> { let t = ""; for (const x of this.l) { t += x; await sleep(4); } return t; } }
 class More { added: number[] = [1, 2]; async run(): Promise<string> { let t = ""; for (const x of this.added) { t += x; await sleep(4); } return t; } }
+class Items {
+  slot: number[] = [1, 2, 3]; turned: number[] = [3, 2, 1]; summed: number[] = [1, 2, 3]; pairs: { n: number }[] = [{ n: 1 }, { n: 2 }]; byName = new Map<string, number>([["a", 1], ["b", 2]]);
+  put(): void { this.slot[2] = 9; }
+  now(): string { let t = ""; for (const x of this.slot) { t += x; this.put(); } return t; }
+  async slots(): Promise<string> { let t = ""; for (const x of this.slot) { t += x; await sleep(4); } return t; }
+  async turns(): Promise<string> { let t = ""; for (const x of this.turned) { t += x; await sleep(4); } return t; }
+  async sums(): Promise<string> { let t = ""; for (const x of this.summed) { t += x; await sleep(4); } return t; }
+  async ns(): Promise<string> { let t = ""; for (const p of this.pairs) { t += p.n; await sleep(4); } return t; }
+  async names(): Promise<string> { let t = ""; for (const [k] of this.byName) { t += k; await sleep(4); } return t; }
+}
 class Subs { subs: (() => void)[] = []; off(): void { this.subs = this.subs.filter((_, i) => i > 0); } fire(): void { for (const f of this.subs) { f(); } } }
 class T { kids: T[] = []; n: number; constructor(n: number) { this.n = n; } }
 class W { cur: T | null = null; }
@@ -49,5 +59,8 @@ export async function main(): Promise<void> {
   const s = new Subs(); let fired = ""; s.subs.push(() => { fired += "a"; s.off(); }); s.subs.push(() => { fired += "b"; }); s.subs.push(() => { fired += "c"; }); s.fire(); console.log("subs", fired, s.subs.length);
   const slow = new Slow(); const p = slow.run(); await sleep(1); slow.l = [9]; console.log("awaits", await p, slow.l.length);
   const more = new More(); const r = more.run(); await sleep(1); more.added.push(3); console.log("added", await r, more.added.length);
+  console.log("item", new Items().now()); const i = new Items(); const all = [i.slots(), i.turns(), i.sums(), i.ns(), i.names()]; await sleep(1);
+  i.slot[2] = 7; i.turned.sort((a: number, b: number) => a - b); i.summed[2] += 5; [i.summed[0], i.summed[1]] = [i.summed[1], i.summed[0]]; i.pairs[1].n = 9; i.byName.set("c", 3);
+  for (const one of all) { console.log("changed", await one); }
 }
 main();
