@@ -144,10 +144,13 @@ export function paid(status: Status): i64 {
 Tests joined by `&&`, `||` and `!` narrow too. In `status.kind === "paid" && status.amount > 0`, the right side sees
 `status` paid. After `if (status.kind === "open" || status.amount < 0) { return ...; }`, `status` is paid.
 Inside one expression (`?:`, `&&`, `||`, `?.`) a `let` narrows too, because no assignment can run there.
-An `if` block narrows only a `const` or parameter.
+An `if` block and the body of a `while` or `for` narrow it too, up to the statement that assigns it, so a list is walked as in
+TypeScript: `while (at) { sum += at.value; at = at.next; }`. A branch that assigns it and then leaves with `return` or
+`continue` does not end the narrowing for the code after the `if`.
 
-In a `.ts` file, `p.f !== undefined` narrows the optional field `p.f` (or `p.f.g`) to its value: in the `if` block and in
-the tests after it in `&&`, unless the block assigns the field or a part of its path. As in TypeScript, a call in the
+In a `.ts` file, `p.f !== undefined`, or `p.f` alone as the condition, narrows the optional field `p.f` (or `p.f.g`) to its
+value: in the `if` block, in the body of a loop, in the first arm of `?:` and in the tests after it in `&&`, up to the
+statement that assigns the field or a part of its path. As in TypeScript, a call in the
 block does not end the narrowing. Each narrowed read is checked when it runs: if a call or another name cleared the
 field, the read fails with `R004`, where Node would go on with `undefined`.
 
