@@ -211,7 +211,7 @@ These calls gave another result without an error:
 
 ## Known limits
 - **A `.ts` file that Vok compiles takes a part of TypeScript.** Not in it, and refused with an error: `extends` of a class, `enum`, `keyof`, `x is T`, generators, `text.match(re)` (write `re.exec(text)`), `delete r[k]`, `Object.fromEntries`, `constructor(private x: number)`, and unions that are told apart by a field with another name than `kind`, such as `type`. [The page about TypeScript](../reference/typescript.md) says more.
-- **The error of `JSON.parse`.** In a compiled `.ts` file, `e instanceof Error` is false for it, as in 0.5.2: take what is not an `Error` there as a JSON error.
+- **The error of `JSON.parse`.** Repaired in 0.5.4. In a compiled `.ts` file, `e instanceof Error` is false for it, as in 0.5.2: take what is not an `Error` there as a JSON error.
 - **Patterns that look ahead or behind.** `(?=...)`, `(?!...)`, `(?<=...)` and `(?<!...)` compile, and stop the program with a message when they are used, as in 0.5.2.
 - **A list or a Map at the top of a file.** A function that works on a copy of it, or passes it on, can copy the whole value at each call, so a loop of such calls gets slow as the value grows. Keep the value in a field of a class: one test took 6 ms in place of 3,511 ms.
 - **Two errors of VokDB that 0.5.2 has too.** An `EXECUTE` can fail with "there is no parameter $1" while another connection holds the row, and a `COMMIT` can be refused in `READ COMMITTED` after an `UPDATE` and a read. 0.5.4 repaired the first one. Nothing is stored in either case: run the transaction again.
