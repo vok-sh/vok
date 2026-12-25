@@ -3,17 +3,33 @@ description: What can break when you update to Vok 0.6.0, how to find it, and ev
 ---
 # Update to Vok 0.6.0
 
-Vok 0.6.0 repairs programs that gave a wrong value without an error: changes of a list or a variable that were lost, conditions that took `false` and 0 for true, functions made in a `for` loop, and texts, numbers and JSON that differed from JavaScript. Programs built with an installed toolchain on x86-64 Linux and Intel Macs run at their full speed, and debug builds work again. Update from any earlier version, then build your programs again.
+Vok 0.6.0 repairs programs that gave a wrong value without an error: changes of a list or a variable that were lost, conditions that took `false` and 0 for true, functions made in a `for` loop, and texts, numbers and JSON that differed from JavaScript. Programs built with an installed toolchain on x86-64 Linux and Intel Macs run at their full speed, and debug builds work again. Update from any earlier version with `vok upgrade`, then build your programs again. The number in the `toolchain` field of a `vok.json` needs no change. `vok upgrade` offers only the newest version: if you may want to go back, copy the folder `~/.vok` first.
 
 If you deploy generations (`deploy --live URL --generation`), build them again with 0.6.0 and deploy them again. In 0.5.2, a program whose main file has statements at its top could keep the old value of a constant that you had changed, and neither the build nor the deploy said so. No cache has to be cleared.
 
 **If a model of your app has a field with the name of a union, update.** With `type Role = "viewer" | "editor"`, a field `role: Role` of `@vok/model` did not check its values: a form or JSON could bring another text. The same holds for `Option<...>` and after `null |`. A union written in the field itself (`role: "viewer" | "editor"`) was checked, so with 0.5.2 write it there. Check the stored rows of such fields too.
 
-Fourteen changes can break a program: the store of VokDB, conditions, fields before a spread, two names of one list, async calls, JSON and field names, and texts and patterns have a part of their own below; a change through `?.`, a chain that ends in a field `T | null`, the output of `console.log`, functions that change data in VokDB and visitor counts behind a proxy stand under Changed, zstd request bodies stand under Changed too, and `[...map]` of a Map under Fixed, each marked **Breaking**.
+Eighteen changes can break a program. Seven have a part of their own below. The others are marked **Breaking** in the lists under Changed and Fixed.
+
+**Look for these yourself. No error tells you, and the program may do something else:**
+
+- [The store of VokDB](#breaking-the-store-of-vokdb): make a copy of its folder before the first start.
+- [Conditions](#breaking-a-condition-reads-the-value) on an optional value: `vok check --truth main.vok` lists every place.
+- [Fields before a spread](#breaking-fields-before-a-spread), where the field is optional in the spread.
+- [Async calls](#breaking-async-calls-and-their-errors-in-a-ts-file) in a `.ts` file: their order, and an error that nothing awaits now ends the program.
+- [JSON and field names](#breaking-json-and-field-names), if another program reads your JSON.
+- [Texts and patterns](#breaking-texts-and-patterns-answer-as-in-javascript): `replace` with `$`, `split` with groups, `trim`, `toUpperCase`, `localeCompare`, `toFixed`.
+- `[...map]` in a `.ts` file, if you wanted the values.
+- The output of `console.log`, if a program reads it.
+- Visitor counts, if your app stands behind a proxy: name it in `PROXIES`.
+
+**These are refused while the program runs, with a message:** a text that is not in the union of a model field, a zstd request body with a large window, and in VokDB some functions that change data and `EXPLAIN` of a change without its privilege.
+
+**The compiler or `vok test` tells you of these:** [two names of one list](#breaking-two-names-of-one-list-in-a-ts-file) in most programs, a required field before a spread, a change through `?.` to a list, a chain that ends in `T | null`, a search for an object in a list, a pattern that does not compile, and a test file with no test.
 
 ## Breaking: the store of VokDB
 
-Vok 0.6.0 opens a store that 0.5.2 wrote and changes its form. After that, 0.5.2 does not open it: it stops with `MANIFEST of an unknown format` and changes no file. Make a backup first. Stop the server, then copy its folder:
+Vok 0.6.0 opens a store that 0.5.2 wrote and changes its form. After that, 0.5.2 does not open it: it stops with `MANIFEST of an unknown format` and changes no file. Make a backup first. Stop the server, or the app that holds the store, then copy its folder (an app with `@vok/db/app` keeps it in `data/db`):
 
 ```sh
 cp -a data data-0.5.2
@@ -53,11 +69,11 @@ const r = { n: 1, ...options };   // r.n was 1 in 0.5.2, and is 7 now
 - **No error, another result:** the field is optional in the spread, as above. A field that `options` leaves out keeps the value before it; in `{ ...defaults, ...options }` it could become `undefined`.
 - **An optional field that was set to `undefined`:** in `{ ...a, ...b }` of one type, `b` won with every field, also with those that it left out. A field `n?: T` that is `undefined` in `b` now keeps the value of `a`. To clear it, write it after the spread: `{ ...a, ...b, n: undefined }`. A field written `T | null` or `T | undefined` is always there, so `b` still clears it.
 - **A compile error, `E_DUPLICATE`:** the field is required in the spread, so the value before it is never used. Leave that value out, or write `{ ...r, n: 1 }` to keep the old result.
-- **To find them:** search for the spreads: `grep -rnE "\.\.\." --include=*.vok --include=*.ts .` Calls such as `f(a, ...rest)` and lists such as `[...a]` also match; of these only `[...map]` of a Map changed (see Fixed). To keep the old result, put the spread first: `{ ...options, n: 1 }`.
+- **To find them:** search for the spreads: `grep -rnE "\.\.\." --include=*.vok --include=*.ts .` Calls such as `f(a, ...rest)` and lists such as `[...a]` also match; of these only `[...map]` of a Map in a `.ts` file changed (see Changed). To keep the old result, put the spread first: `{ ...options, n: 1 }`.
 
 ## Breaking: two names of one list in a `.ts` file
 
-In TypeScript two names can hold one list, Map, Set or record, and a change through one shows through the other. In Vok the second name holds a copy. A compiled `.ts` file that depended on the change printed another value than Node, without an error. Now such a program does not compile:
+In TypeScript two names can hold one list, Map, Set or record, and a change through one shows through the other. In Vok the second name holds a copy. A compiled `.ts` file that depended on the change printed another value than Node, without an error. Many such programs do not compile now:
 
 ```ts
 let row: string[] = []; const all: string[][] = [];
@@ -65,7 +81,7 @@ all.push(row); row.push("x");   // an error now
 console.log(all);               // 0.5.2 printed [ [] ], Node prints [ [ 'x' ] ]
 ```
 
-Make the change before the value goes into the other place (`row.push("x"); all.push(row);`), or make it in that place (`all[0].push("x")`). Where a call hides what happens to the value, you get the warning `W_TWO_NAMES` in place of the error, and the program runs as before. The warning may also stand at a line that is right. Classes are not concerned, and nothing changes in `.vok` files.
+Make the change before the value goes into the other place (`row.push("x"); all.push(row);`), or make it in that place (`all[0].push("x")`). Where a call hides what happens to the value, you get the warning `W_TWO_NAMES` in place of the error, and the program runs as before. Run `vok check` on each file: `vok run` does not show every warning. **Not all such programs are found:** when one function puts the same list in two places, as `byId.set(k, l); order.push(l);`, a later change through one place does not show in the other, without a word. The warning may also stand at a line that is right. Classes are not concerned, and nothing changes in `.vok` files.
 
 ## Breaking: async calls and their errors in a `.ts` file
 
@@ -114,14 +130,14 @@ These calls gave another result without an error:
 - **A pattern with the `u` flag** refuses an escape that is not one, such as `\q`, `\e`, `\x4` or a wrong `\u`. It also refuses `\p{...}`, which Vok does not have. Before, such a pattern compiled and matched something else.
 
 ## Added
-- **Sign-up rules of an app.** `joins` in the sign-in of `@vok/app` stands around each new account, from a sign-up or from a first mailed link. The app lets the person in or refuses with its own message, and a refusal stores nothing.
+- **Sign-up rules of an app.** `joins` in the sign-in of `@vok/app` is called for each new account, from a sign-up or from a first mailed link. The app lets the person in or refuses with its own message, and a refusal stores nothing.
 - **Sign-in with one address.** With `entry`, the sign-in page of `@vok/app` asks for an email address, and a code and a link go to it. The owner of the address is signed in, gets an account or joins a list, and the page says the same for every address. `human` asks for a person check (`Auth.turnstile`) before a mail goes out or an account is made. Limits count by client and by mailbox; name your proxies in `proxies`. With `human`, people who share an address, such as an office, may ask for 60 sign-in mails in 15 minutes; without it, for 15.
 - **Who may enter.** `Admission` in `@vok/app` keeps a policy, invitations and a waiting list for an app that opens in steps.
 - **`Date`.** `new Date(...)`, `Date.now()`, `Date.parse`, `Date.UTC`, the `get` and `set` methods, the texts and the comparison of two dates work in `.ts` and `.vok` files, in local time and in UTC. Before, a compiled program had `Date.now()` alone, and only in a `.ts` file. `toLocaleString` and its relatives are refused at compile time.
 - **HTTP/3 of a server.** A server with TLS (`TLS_DOMAINS`, `Http3.serveTls`) now serves HTTP/3 too, on the UDP port with the number of its HTTPS port. Open that port in the firewall to use it. In 0.5.2 the port did not open, and nothing said so. If it cannot open now, one line on standard error says why and HTTPS goes on.
 - **`Map.reserve`.** A map whose size is known takes its room at once: `m.reserve(1000)`.
 - **What a process waits for.** `vok profile attach --stalls` counts the waits of a running process for instructions, execution, caches and address translation.
-- **`VOK_IO_URING=0`.** This setting makes a program run without io_uring.
+- **`VOK_IO_URING=0`.** With this setting a program reads and writes files and connections without io_uring. It still opens one ring to wait for events.
 - **Every array of a JSON document.** `JsonDocument.arrays()` gives the node number of each array of a document in one pass, also of the arrays inside arrays.
 - **Size of a VokDB column.** `pg_stat_vokdb_columns` shows what each column takes on disk, and `pg_relation_size` counts what a table takes there. Before, a table that was on disk could show 0.
 - **gRPC methods with one reply.** `Grpc.unary(path, handler)` makes a method that takes one message and gives one: the handler returns the reply or throws a `Status`. Reply and status leave in one write.
@@ -129,14 +145,16 @@ These calls gave another result without an error:
 
 ## Changed
 - **Breaking: `console.log` prints as Node does.** Lists of more than six items stand in columns, a value of more than 80 characters takes one item a line, an instance shows the name of its class, an absent `name?: T` is left out, and `%s`, `%d` and `%o` work in a first text that is a constant. A program that reads this output may need a change.
-- **Breaking: a change through `?.` to a list that is a value is refused.** `v.runs?.push("c")` lost the change without an error, and is now `E_BORROW`. Write `v.runs = [...(v.runs ?? []), "c"];`, or `let runs = v.runs ?? []; runs.push("c"); v.runs = runs;`. The same holds for a local variable and a field of a class. `m.get(k)?.push(x)` is taken and changes the map.
+- **Breaking: a change through `?.` to a list in an optional field is refused.** `v.runs?.push("c")` lost the change without an error, and is now `E_BORROW`. Write `v.runs = [...(v.runs ?? []), "c"];`, or `let runs = v.runs ?? []; runs.push("c"); v.runs = runs;`. The same holds for a local variable and a field of a class. `m.get(k)?.push(x)` is taken and changes the map.
 - **Live updates that keep old code.** `vok live` tells you to restart the program when a change to a type keeps older code running. Before, it reported the new generation as published while the old code still answered.
-- **`EXPLAIN` in VokDB.** For an `UPDATE` or `DELETE` it shows how the rows are found, and it now needs the privilege of that change.
+- **Breaking: `EXPLAIN` in VokDB.** For an `UPDATE` or `DELETE` it shows how the rows are found, and it now needs the privilege of that change.
 - **Breaking: a chain that ends in a field `T | null`.** With `p?: { a: string | null }`, `o.p?.a` may be `null` or `undefined`. In a `.ts` file `o.p?.a === null`, `=== undefined` and `${o.p?.a}` are now an error that names both forms to write, since the answer for the other empty value was wrong. Ask with `== null`, or for `o.p` first.
-- **Breaking: functions that change data, in VokDB.** `WHERE f(1)`, `ORDER BY f(1)` and a set function in a select list are refused when `f` changes data or gives a new value at each call, such as `random()`. Before, `f` ran once for all rows, so `nextval` gave each row the same number.
+- **Breaking: functions that change data, in VokDB.** `WHERE f(1)`, `ORDER BY f(1)` and a function that returns a set of rows, in a select list, are refused when `f` writes to a table, and in some cases when it draws a new value. Before, `f` ran once for all rows, so a function that inserts a row inserted one for the whole table. `random()` itself and `f(column)` work as before.
 - **Four to eight chats at once.** With a model of experts that drafts in blocks, such as Qwen4-35B-A3B, the chats now share the rows of a step by the chance of each draft to be right. Before, each chat had the same number of drafts.
 - **Breaking: visitor counts behind a proxy.** Page events and the views and likes of `Social` take a visitor's address from `X-Forwarded-For` only when the request comes from a proxy that the app names. Set the addresses of your proxies in the environment variable `PROXIES`, separated by commas, or in `Serving.proxies`. An app that receives the header and names no proxy says so once, and counts all visitors behind the proxy as one address.
 - **Breaking: zstd request bodies.** `Http.content`, and what reads a body through it, refuses a zstd window over 8 MiB with status 413. The command `zstd` stays under it up to level 19; do not use `--ultra`, and use `--long=23` at most.
+- **Breaking: `[...map]` in a `.ts` file.** It gives the pairs of a Map, and so does `Array.from(map)`; they gave its values, without an error. For the values write `[...map.values()]`. `Array.from(map, f)` is not in Vok yet: write `[...map].map(f)`. In a `.vok` file `[...map]` gives the values, as before.
+- **Breaking: a model field with the name of a union.** With `type Role = "viewer" | "editor"`, a field `role: Role` of `@vok/model` now refuses another text from a form or JSON. Before, only a union that was written in the field itself was checked.
 
 ## Performance
 - **The vector code of the SDK.** On x86-64 Linux and Intel Macs, a program built with an installed toolchain now uses AVX2 and AVX-512 in the vector functions of the SDK, such as those of base64, text and math. The installed toolchains lacked this code. On one Linux computer with AVX-512, base64 was coded 6 to 30 times and decoded 20 to 170 times faster than with 0.5.2, by the size of the block. This code makes a program 16 to 60 KB larger.
@@ -149,7 +167,7 @@ These calls gave another result without an error:
 - **Text search.** A search for any of up to four bytes reads 16 at a time.
 - **Qwen4-35B-A3B in one chat.** One chat answers faster on a GPU that holds all of its experts.
 - **CSV.** A file of short fields is read in less than half the time.
-- **RSA signatures.** An RSA-2048 signature takes less than half the time.
+- **RSA signatures.** An RSA-2048 signature takes about half the time.
 - **Fields of a class.** A loop that writes numbers to the fields of an object takes about half the time in a compiled TypeScript file.
 - **Slices added to bytes.** `out += data.slice(a, b)` makes no buffer for the slice.
 - **Division in a loop.** A loop that divides 64-bit integers again and again by a number that does not change there multiplies instead.
@@ -171,7 +189,7 @@ These calls gave another result without an error:
 - **Markdown.** Markdown with unusual text takes time in proportion to its length.
 - **Text added to a field.** In `this.out += f()`, a change that `f` made to the same field was mixed into the result. Such a line also no longer copies the whole text each time.
 - **Lost changes in a loop.** A loop that changed a captured `let` and also read it by a method, as `s.length`, could lose every change. `v.push(a, b)` now finds `b` before it pushes `a`.
-- **A test file with no test.** A `.test.vok` file that has no `test(...)` call now fails with `no tests`. Before, it passed, also when it had a function named `testSomething` that nothing ran.
+- **Breaking: a test file with no test.** A `.test.vok` file that has no `test(...)` call now fails with `no tests`. Before, it passed, also when it had a function named `testSomething` that nothing ran.
 - **`vok test` of several files.** With an installed toolchain, `vok test` of two or more test files often failed at random with fault R014, and one of the files was not run. It now runs them all.
 - **Debug builds of an installed toolchain.** `vok build --debug`, with or without `--release`, stopped with an error of clang for many programs.
 - **Programs made with `--single-binary`.** Such a program also starts for an account without a home folder, as a service often is. If it finds no folder for its files, it says so and ends. Before, it answered as the `vok` command.
@@ -211,11 +229,11 @@ These calls gave another result without an error:
 - **`vok live` and a `let` of a module.** After its type changed, the new code counted as published and every read of it failed. The value now starts again from its initial value, and `vok live` says so.
 - **`readdirSync`** gives the names sorted, as Node does.
 - **Loops over a list, a Map or a Set that changes meanwhile.** In a `.ts` file such a loop, and a `forEach` that is a statement, now visit what the loop adds and leave out what it removes, also through a function that it calls or during an `await`, as in Node. Before, a loop could end after the first items, or stop with fault R001. A `forEach` in another place whose callback adds or removes an entry is an error that names the form to write. In a `.vok` file a loop over a Map or a Set still runs over what was there when it began.
-- **Lists, Maps and Sets of a `.ts` file.** A callback takes the index and the list after the item, `reduce` needs no first value, and `sort()`, `toSorted()` and `join()` take no argument. `join` writes nothing for an empty item, and `NaN` is one key of a Map and one item of a Set: before, `m.get(NaN)` found nothing. **Breaking:** `[...map]` and `Array.from(map)` give the pairs of a Map; they gave its values, without an error. `Array.from(map, f)` is not in Vok yet: write `[...map].map(f)`. `Map.forEach`, `Set.forEach`, `Math.sign`, `Math.fround` and `Math.clz32` are new.
+- **Lists, Maps and Sets of a `.ts` file.** A callback takes the index and the list after the item, `reduce` needs no first value, and `sort()`, `toSorted()` and `join()` take no argument. `join` writes nothing for an empty item, and `NaN` is one key of a Map and one item of a Set: before, `m.get(NaN)` found nothing. `Map.forEach`, `Set.forEach`, `Math.sign`, `Math.fround` and `Math.clz32` are new.
 - **`null` and an optional number.** `p.n === 3`, `r?.k === 0` and `map.get(k) === 1` compile when the number may be absent. A field `x?: T | null` can be asked for `null` and for `undefined`, each by its word.
 - **Long conditions.** A function with a chain of 256 or more `&&`, `||` or `+` kept its variables on the heap and was slower. A VokDB query with thousands of terms could stop with fault R-40507.
 - **Integer keys of a record.** In a `.ts` file, `Object.keys`, `Object.values` and `Object.entries` of a `Record` give the integer keys first, the smallest first, as in Node.
-- **A search for an object in a list.** In a `.ts` file, `includes`, `indexOf` and `lastIndexOf` with a record or a list found one with the same content, where Node finds only the same object. This is now an error that names the form to write. A search for an object of a class is as before.
+- **Breaking: a search for an object in a list.** In a `.ts` file, `includes`, `indexOf` and `lastIndexOf` with a record or a list found one with the same content, where Node finds only the same object. This is now an error that names the form to write. A search for an object of a class is as before.
 - **Lists and trees of classes.** `while (at) { sum += at.value; at = at.next; }`, `if (node.next) { node.next.v = 1; }` in a `.ts` file, and a class field named `value` or `kind` behind an optional were refused. They now compile and do what TypeScript does.
 - **The order of declarations.** A program could be refused with `type mismatch` and no file or line, since a record was checked before the types that it holds. A type that holds itself by value, which such an order could let pass, is now always an error.
 - **The error of `JSON.parse`.** In a compiled `.ts` file, `e instanceof Error` and `e instanceof SyntaxError` are true for it, and `new URL` and `fetch` fail with a `TypeError`.
@@ -227,8 +245,13 @@ These calls gave another result without an error:
 - **Small zstd frames.** Data that is made of many small zstd frames is read without delay.
 - **One save, one build.** `vok live` could build twice for one save of a file, and then ran the program without its optimization for longer.
 - **The clean-up of the build cache.** On Linux it keeps the files of a program that still runs.
+- **`parseFloat` of a long whole number.** In JavaScript that `vok` runs without compiling it, `parseFloat("745148748159408")` gave a negative number. It affected whole numbers from 140737488355328 to 15 digits.
+- **`decimal.js` and `bignumber.js`.** The test suites of these two packages run on the engine of `vok`.
 
 ## Known limits
+- **One list in two places.** In a compiled `.ts` file, `this.a = x; this.b = x;`, or `saved.push(cur)` in one method and `cur.push(n)` in another, makes two lists; Node has one. The compiler does not find every such program. Keep the list in one place and read it from there, or make it a field of a class whose object you share.
+- **A module list that its own new value shortens.** `g[1] = cut();`, where `cut` takes an item out of `g`, can stop with fault R001; 0.5.2 and Node give the value. Write `const v = cut(); g[1] = v;` when the place still exists.
+- **Whole numbers that grow past 2^63.** `let h = 1;` that is doubled 70 times stops with fault R003, as in 0.5.2; Node goes on with a rounded number. Write the type `number`.
 - **A second `await` of one Promise.** In a compiled `.ts` file, `const p = load(); await p; await p;` stops at the second one with fault R014, as in 0.5.2; Node gives the value again. This is common where several functions wait for one configuration. Wait once and keep the value: `const config = await load();`, and use `config` in each of them.
 - **A record that a loop took before an `await`.** In a compiled `.ts` file, `for (const r of this.rows) { await sleep(5); show(r.n); }` shows the old value when other code runs `this.rows[0].n = "A"` during the `await`: `r` is a copy. Node shows the new one; the compiler warns with `W_TWO_NAMES`. Read the item after the `await`: `for (let i = 0; i < this.rows.length; i++) { await sleep(5); show(this.rows[i].n); }`.
 - **A loop that awaits over a field that a method replaces and another changes.** In a compiled `.ts` file, a class with `add(u) { this.users.push(u); }` and `remove(u) { this.users = this.users.filter((x) => x !== u); }`: `for (const u of this.users) { await send(u); }` goes on in the list that it began with, so a user that `add` brings during an `await` is left out; Node takes it. The same holds for a Map or a Set that a `reset()` replaces. 0.5.2 did the same without a word; now the compiler warns with `W_TWO_NAMES`. Use an index, `for (let i = 0; i < this.users.length; i++)`, or write `this.m.clear()` in `reset`.
@@ -236,7 +259,7 @@ These calls gave another result without an error:
 - **Patterns that look ahead or behind.** `(?=...)`, `(?!...)`, `(?<=...)` and `(?<!...)` compile, and stop the program with a message when they are used, as in 0.5.2.
 - **A list or a Map at the top of a file.** A function that works on a copy of it, or passes it on, can copy the whole value at each call, so a loop of such calls gets slow as the value grows. Keep the value in a field of a class: one test took 6 ms in place of 3,511 ms.
 - **A `COMMIT` in VokDB that is refused.** In `READ COMMITTED`, a `COMMIT` can be refused after an `UPDATE` and a read, as in 0.5.2. Nothing is stored then: run the transaction again.
-- **A very large statement in VokDB.** One statement that changes more than about a million rows in a transaction is refused when the server has 8 GB of memory or less. Nothing is stored. Change the rows in parts.
+- **A very large statement in VokDB.** One statement that changes some hundred thousand to a million rows in a transaction is refused when the server has 8 GB of memory or less. Nothing is stored. Change the rows in parts.
 - **An empty item in a pattern.** `const [a] = xs;` of an empty list stops with fault R001; in JavaScript `a` is `undefined`. Write `const a = xs.at(0);`.
 - **`undefined` that is written in a record, under a spread.** A record does not remember whether a field was left out or was written as `undefined`. With `const o: O = { n: undefined };`, `{ n: 1, ...o }.n` is 1, in a `.vok` file and in a compiled `.ts` file; Node gives `undefined`. 0.5.2 gave 1 too. A field that is left out gives the same as in Node, and so does `{ ...d, n: maybe }`.
 - **`null` in a `.ts` file, where no type says it.** The value of a type parameter (`function f<T>(x: T)`) and the item of a tuple with no written type (`[1, u.email]`) do not say whether they are `null` or `undefined`. `=== null` and `=== undefined` are both true there, and `console.log` and `${}` give `undefined`. Write the type (`const x: T | null = f(y);`), or ask with `== null`.

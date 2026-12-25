@@ -116,7 +116,8 @@ routes.push(...Auth.routes(site));
 - `GET /auth/sign-in` shows the `SignIn` panel. Without passwords it has one button, which mails a link.
 - `POST /auth/link` mails a one-use link to the address. A new address gets an account. The page says the same for any
   address, so it does not tell who has an account.
-- `GET /auth/link?token=…` signs the person in, sets the session cookie and goes to `home`.
+- `GET /auth/link?token=…` shows a page with one button. The button signs the person in, sets the session cookie and goes to `home`:
+  a mail scanner that opens the link signs nobody in.
 - Each sign-in goes to its `next` (`?next=PATH` on a page, a hidden field in each form) when that is a path of this app;
   else it goes to `home`.
 - With `password: true`, `POST /auth/sign-in` checks the password, and the panel offers the link as a second button.
