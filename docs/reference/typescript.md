@@ -408,9 +408,10 @@ wrong, and Node may give another value there. These differ without an error:
 
   Within one function it is an error. Where a call hides what happens to the value, it is the warning, which may also stand at a line that is right. A
   class has no such rule: every name of an instance shares it. In a `.vok` file, `let b = a` is a copy that you ask for, and nothing is said.
-- `JSON.stringify` writes the fields in the order of the type. A field written `x: T | null` gives `null` when it is empty. A field
+- `JSON.stringify` writes the fields in the order of the type. A field written `x: T | null` gives `null` when it is empty, there and in
+  `console.log`. A field
   whose type has another name (`type Maybe = string | null`), a field `x?: T | null`, and a field of an object with no written
-  type are left out.
+  type are left out; `console.log` leaves out the second and shows the other two as `undefined`.
 - A field written `x: T | null` or `x: T | undefined` is always in the object, so a spread gives its `null` or `undefined`, as in
   Node. In a `Partial<T>` such a field does not tell `null` from left out: `({ ...a, ...p }).x` is `a.x` for
   `const p: Partial<T> = { x: null };`, and `null` in Node.
