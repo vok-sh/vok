@@ -23,7 +23,11 @@ statements at the top level of a file run in order as its `main`; such a file ha
 where a `number` is expected (an argument, a return, an assignment, or beside a number in an operation): it is that
 number, exact up to 2^53. Use `i64(x)` for the other way, and `string(x)` (a number or bool as text). Integer `/`
 truncates. An untyped integer literal is an `i64` unless its uses make it a number: `let sum = 0` that later adds a
-fraction or a `number`, and a class field `n = 0` that a method returns as a `number`. `%` of numbers is the
+fraction or a `number`, and a class field `n = 0` that a method returns as a `number`. In a .ts file each later store counts, also
+one in another function: into a `let`, a parameter with a default (`n = 0`), a field of an object literal or of a class, an item of
+a list, a value of a Map, and the results of a function (`return 0;` beside `return x / 2;`). What only counts and indexes stays an
+integer. Where the declaration is not found (`[...xs, half]` of integers `xs`, a value that a call gave), a whole number is stored,
+and one with a fraction stops the program with a message that names the place: declare it `number`. `%` of numbers is the
 remainder, as in TypeScript. `a ** b` (and `**=`) is `a.pow(b)`: libm pow on `f64`, exact on `i64` (`b >= 0`, overflow is a fault);
 in a .ts file `a ** b` of an integer is the number's power, as in JavaScript (`2 ** 53 + 1` is 2^53). There a Uint8Array
 element is a number both ways: `const n: number = b[i]`, `b[i] / 16` divides to a fraction, and `b[i] = n` drops a
