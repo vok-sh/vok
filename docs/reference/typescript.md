@@ -175,9 +175,10 @@ faults. `Number(x)` of a number is that number.
 - `if (c) f();`, `else g();` and loops take one statement without braces. `a ||= b`, `a &&= b`.
 - An integer literal beside an `f64` is an `f64`: `x / 2`, `n === 0`.
 - A string beside a number or bool in `+` joins its text: `"n=" + 5`. An Option, a string or a number is a test as in
-  TypeScript (`if (user)`, `!name`, `n ? a : b`): it holds when the value is present, not `""` and not 0, and it narrows.
-  An `i64` is not a test: write `xs.length > 0`.
-  `a - b || c` of numbers gives a when it is not 0, else c.
+  TypeScript (`if (user)`, `!name`, `xs.length ? a : b`, `a && b`): it holds when the value is present and not `false`, 0, `NaN` or `""`,
+  and it narrows. Where it does not hold, an optional number may still be 0. To ask only whether a value is there, write
+  `x !== undefined`; `vok check --truth FILE` lists the tests of an optional bool, number or string.
+- `a || b` gives a when it holds as a test, else b, for numbers, strings and optional values: `name || "anonymous"`.
 
 **Errors** work as in TypeScript, with the type in the signature: `function f(x: T): R throws E`. The rules are in [LANGUAGE: Errors](language.md#errors). In a `.ts` file every failure is also an `Error`, as JavaScript sees each rejection: a function that throws `Error` may call one that fails with another type, whose `toError()` gives the Error (vok/core `Failure`; `SqlError` is one, named "SqlError"). One difference: a function says in its signature that it fails. A call that can fail in a function without `throws`, with no `try` block around it, is an error (`E_UNHANDLED_THROW`): declare `throws E`, handle it, or write `f()!` where a failure is a defect. In a `.ts` file it is a warning (`W_UNHANDLED_THROW`), as `tsc` accepts the code, and the failure is a fault (R004) here.
 ```typescript vok
