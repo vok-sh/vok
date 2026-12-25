@@ -24,5 +24,7 @@ export function main(): void {
     const sign = -1; console.log("9", show([...rs].sort((a, b) => sign * (a.n - b.n))), show([...rs].sort((a, b) => (a.n - b.n) * sign)), show([...rs].sort((a, b) => { const v = byN(a, b); return v * sign; })));
     console.log("10", show(sorted(rs, byN)), show(sorted2(rs, byN)), show(sorted3(rs, byN)), show(sorted(rs, (a, b) => b.n - a.n)));
     console.log("11", [3, 1, 2].sort(Order.by2).join(), [3, 1, 0, 2].filter(x => { const d = x; return d; }).join(), [3, 1, 2].findIndex(x => { const d = x - 3; return d; }));
+    console.log("12", rs.toSorted((a, b) => { if (a.n < b.n) { return -1; } return 1; }).map(r => r.n).join(), rs.toSorted((a: R, b: R): number => a.n - b.n).map(r => r.n).join());
+    console.log("13", rs.toSorted((a, b): number => { if (a.n > b.n) { return -1; } return a.n < b.n ? 1 : 0; }).map(r => r.n).join(), rs.toSorted((a: R, b: R): number => { const d = a.n - b.n; return d; }).map(r => r.n).join());
 }
 main();
