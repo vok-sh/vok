@@ -14,7 +14,7 @@ function b2(): void { let m = made(); const keys = [...m.keys()]; let t = 0; let
 function b3(): void { let m = made(); let o = ""; [...m.keys()].forEach((k) => { o += `${k} `; m.set(k + 10, 1); }); console.log("spread forEach", o); }
 a1(); a2(); a4(); a5(); a6(); a7(); a8(); a9(); b1(); b2(); b3();
 function grown(): void { let xs = [1, 2]; let o = ""; const add = (x: number): void => { if (xs.length < 9) { xs.push(x + 10); } }; for (const x of [...xs]) { o += `${x} `; add(x); } console.log("by a call", o, xs.length); }
-class Bag { items = [1, 2]; seen = new Map<number, number>([[1, 1]]); add(x: number): void { if (this.items.length < 9) { this.items.push(x); this.seen.set(this.items.length, x); } }
+class Bag { items: number[] = [1, 2]; seen = new Map<number, number>([[1, 1]]); add(x: number): void { if (this.items.length < 9) { this.items.push(x); this.seen.set(this.items.length, x); } }
   walk(): string { let o = ""; for (const x of [...this.items]) { o += `${x} `; this.add(x + 10); } for (const k of Array.from(this.seen.keys())) { o += `k${k} `; this.add(k); } return o; } }
 function live(): void { let xs = [1, 2]; let o = ""; for (const x of xs) { o += `${x} `; if (xs.length < 5) { xs.push(x + 10); } } console.log("no copy", o); }
 grown(); console.log("fields", new Bag().walk()); live();
