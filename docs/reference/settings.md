@@ -102,6 +102,10 @@ fails when the code reads a variable that the table does not have.
 
 | Variable | Effect | Read by |
 | --- | --- | --- |
+| `VOK_REASONING_EFFORT` | The reasoning effort of a request that names none, instead of the model's own default. | serve |
+| `VOK_COLD_MOE_THREADS` | CPU threads that compute the experts of a mixture-of-experts model that lie in host memory; 0 computes them on the GPU. Unset, only a CPU with AVX-512 takes part. | serve |
+| `VOK_DRAFT_TREE` | 0 turns off the draft of several continuations at once in speculative decoding. | serve |
+| `VOK_ALLOW_LOCAL_PATHS` | 1 lets a request to a server that listens beyond this computer name a model by a local path. A server on the loopback address always takes one. | serve |
 | `VOK_KV_SPILL_GB` | Maximum host RAM / disk spill budget in GiB for KV cache entries. | serve |
 | `VOK_CLUSTER_NEXT` | Next peer address (`host:port`) in a multi-node pipeline-parallel inference ring. | serve |
 | `VOK_TIER_DISK` | Directory path for tiered weight and KV cache disk offloading. | serve |
@@ -143,6 +147,7 @@ fails when the code reads a variable that the table does not have.
 
 | Variable | Effect | Read by |
 | --- | --- | --- |
+| `VOKDB_KEEP_FORMAT` | 1 makes a database server write only what the last release reads, so that release can serve the store again. | program |
 | `VOK_STORAGE_BUCKET_ACCESS` | The access key of the S3 bucket behind a node's --disks URL; needed with the secret key. | storage |
 | `VOK_STORAGE_BUCKET_REGION` | The region of the bucket. Unset: us-east-1. | storage |
 | `VOK_STORAGE_BUCKET_SECRET` | The secret key of that bucket. Required with VOK_STORAGE_BUCKET_ACCESS; it never goes on a command line. | storage |
