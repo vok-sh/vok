@@ -145,6 +145,71 @@ routes.push(...Auth.routes(site));
 The link starts with `origin`, never with the request's `Host`, which a client chooses. Call `Auth.install(db)` once
 before serving.
 
+## Entry by email
+
+With `entry`, the sign-in page asks for one address, and the server decides what comes next. A mail with a six-digit code
+and a link goes to the address. Its owner then signs in, gets an account, or joins the waitlist. The page says the same to
+every address, so it does not tell who has an account. The following fragment adds it to the site above:
+
+```ts
+const site: Auth.Site<Ctx> = {
+    ...base, password: true, proxies: ["10.0.0.0/8"],
+    human: Auth.turnstile(siteKey, secretKey, ["notes.example"]),
+    joins: (c, email, via, make, note) => admitted(c, email, note) ? make() : refuse(),
+    entry: {
+        mail: (c, letter) => sendSoon(c, letter.to, `Your code: ${letter.code}`, letter.link),
+        admits: (c, email, note) => admitted(c, email, note),
+        waits: (c, email, list, note) => ({ title: "You are on the list", body: keep(c, email, list) }),
+    },
+};
+```
+
+Any page of the site shows the same field with the `EmailEntry` component. It is a plain form that needs no script:
+
+```html
+<EmailEntry button="Get started"/>
+<EmailEntry button="Tell me" list="mac" scope="mac"/>
+```
+
+- `POST /auth/enter` takes the address. `/auth/check` shows the person check, `/auth/code` takes the code, and
+  `/auth/link` is the page of the mailed link. The link's page has a button, so a mail scanner that opens it does nothing.
+- Nothing is stored for an address that is not confirmed. The state travels sealed in the form and in a cookie, and it ends
+  by itself: after 15 minutes for a sign-in, and after 24 hours for a list.
+- `joins` is the one gate of a new account, for the mail, the password, a provider and a team's single sign-on. When it
+  refuses with status 403 and the address is proven, the person goes to `waits`. `waits` may run twice for one entry, so it
+  keeps one row for one address.
+- `note` keeps a short text with the entry until the address is confirmed: an invitation, or who sent the person.
+- `/auth/sign-up` leads to the sign-in page, because an account is made after its address is confirmed.
+- Send `mail` after the answer (in a task). The time that a mail service takes would tell who has an account.
+
+### The person check
+
+`human` is a `Verifier`. `Auth.turnstile(siteKey, secret, hosts)` is the one for Cloudflare Turnstile: the server checks the
+token once, and the host name and the action must be the expected ones. Another service fits the same interface.
+Without `human`, nothing is asked.
+
+- The check comes before every act that mails a typed address: the entry, `/auth/link`, `/auth/sign-up`, `/auth/verify` and
+  `/auth/reset`. A browser that proved the same mailbox in the last 180 days is not asked.
+- Only the page of the check allows the service in its content security policy.
+- When the server cannot reach the service, people can continue, and all such mail together stops at 20 in an hour. When the
+  browser says that the check did not load, the server asks the service itself. If it answers, the entry stops, and the page
+  offers the other ways to sign in.
+
+### The limits of mail
+
+The limits count a mailbox and not its spelling: the dots of a Gmail address and a `+tag` make no new mailbox. They hold for
+every site with `Auth.routes`, with and without `entry`.
+
+| What is counted | Limit |
+| --- | --- |
+| Mail for one client (an IPv6 network of 64 bits is one client) | 15 in 15 minutes |
+| Mail to one mailbox | 5 in 15 minutes and 10 in a day |
+| Confirmations of a list to one mailbox | 1 in a day |
+| Mail to accounts, for the whole site | 1000 in a day |
+| Confirmations of lists, for the whole site | 200 in a day |
+
+Set `proxies` when a proxy stands in front of the app. Without it, the proxy is the client, and all people share one limit.
+
 ## Accounts and passwords
 
 - `Auth.signUp(db, email, name, password, now)` makes an account. An empty password
@@ -352,6 +417,7 @@ the action the app gives it. A manager sees the controls of a team, and a viewer
 | Component | Shows | Forms it posts |
 | --- | --- | --- |
 | `SignIn` | An email (and a password, when `password` is on), an optional link button, and the providers | `action`, `linkAction` |
+| `EmailEntry` | One email field and one button, with a hint and an error; `list`, `note` and `next` ride with it | `action` (`/auth/enter`) |
 | `Account` | The name, the address and whether it is verified | a rename, a reset (when `resetAction` is set), a sign-out |
 | `Members` | The members of a team with their roles; for a manager, the change, the removal and an invitation | `changeAction`, `removeAction`, `inviteAction` |
 | `Menu` | The teams to switch to: `label` is the current team, `links` the teams and `current` the href of the team in the page | none (links) |
