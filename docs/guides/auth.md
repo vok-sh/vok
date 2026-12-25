@@ -167,7 +167,7 @@ const site: Auth.Site<Ctx> = {
 Any page of the site shows the same field with the `EmailEntry` component. It is a plain form that needs no script:
 
 ```html
-<EmailEntry button="Get started"/>
+<EmailEntry button="Join the waitlist" joins={true}/>
 <EmailEntry button="Tell me" list="mac" scope="mac"/>
 ```
 
@@ -179,6 +179,8 @@ Any page of the site shows the same field with the `EmailEntry` component. It is
   refuses with status 403 and the address is proven, the person goes to `waits`. `waits` may run twice for one entry, so it
   keeps one row for one address.
 - `note` keeps a short text with the entry until the address is confirmed: an invitation, or who sent the person.
+- `joins` in the component says that the person asked for the waitlist. `sent` then gives the sentence under "Check your
+  email", and `letter.wanted` tells the mail. The sentence must hold with and without an account.
 - `/auth/sign-up` leads to the sign-in page, because an account is made after its address is confirmed.
 - Send `mail` after the answer (in a task). The time that a mail service takes would tell who has an account.
 
