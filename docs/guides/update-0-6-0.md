@@ -210,6 +210,7 @@ These calls gave another result without an error:
 - **Links between objects in JavaScript output** (the script of an app's page). When one object of a class refers to another in a field, a change of the first object copied the second one and broke the link, and objects that refer to each other stopped the script. Native programs were right.
 - **Values that JavaScript output has read.** After `const x = v[0]; v[0].n = 9;`, `x.n` changed too, and a new value for a `let` that an arrow function uses could write over the old object. A value that was read now stays as it was. Native programs were right.
 - **Ranges in JavaScript output.** `x.slice(0, 9)` of a list with three items stopped with R001. It now ends at the last item, as the reference says and as a native program does.
+- **The sign-up page of `@vok/app`.** It no longer promises free credits: every app with passwords showed "Includes $1.00 in free credits". A line under the title appears only when the app sets `signUpNote`.
 - **Forms with their own script.** The page client of `@vok/app` no longer sends a form whose `submit` event the page's own script takes.
 - **Free space on CephFS.** `statFs` and `vok component add` work on a file system that does not count its free files. `statFs` gives -1 for a number that the file system does not know.
 - **Leader of a storage cluster.** The servers of the file system in `fs/` choose a new leader also when their disks are slow to store a vote. Before, a cluster could stay without one.
