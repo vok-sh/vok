@@ -27,13 +27,14 @@ hf download Qwen/Qwen3-4B-Instruct-2507 --local-dir models/qwen3-4b-2507
 uv venv vllm-env && VIRTUAL_ENV=$PWD/vllm-env uv pip install vllm pip && vllm-env/bin/vllm download-kernels
 uv venv max-env && VIRTUAL_ENV=$PWD/max-env uv pip install modular
 
-export LLM_SERVE_VOK="./vok-ai serve $PWD/models/q4b-bf16 --port 8100 --slots=16 --context=2048 --kv=16"
-export LLM_SERVE_VLLM="vllm-env/bin/vllm serve models/qwen3-4b-2507 --host 127.0.0.1 --port 8101 --max-model-len 2048"
-export LLM_SERVE_MAX="max-env/bin/max serve --model-path models/qwen3-4b-2507 --host 127.0.0.1 --port 8102 --max-length 2048 --quantization-encoding bfloat16 --enable-prefix-caching"
+export LLM_SERVE_VOK='./vok-ai serve $PWD/models/q4b-bf16 --port $PORT --slots=16 --context=2048 --kv=16'
+export LLM_SERVE_VLLM='vllm-env/bin/vllm serve models/qwen3-4b-2507 --host 127.0.0.1 --port $PORT --max-model-len 2048'
+export LLM_SERVE_MAX='max-env/bin/max serve --model-path models/qwen3-4b-2507 --host 127.0.0.1 --port $PORT --max-length 2048 --quantization-encoding bfloat16 --enable-prefix-caching'
 ./servingbench run              # --size quick: answers of 32 tokens
 ```
 
-A subject without its `LLM_SERVE_` command has no values. `LLM_VERSION_VOK`, `LLM_VERSION_VLLM` and
+A subject without its `LLM_SERVE_` command has no values. The suite sets `PORT` for each command, so one command serves
+`ai/serving` and `ai/serving/questions`; the single quotes keep `$PORT` for it. `LLM_VERSION_VOK`, `LLM_VERSION_VLLM` and
 `LLM_VERSION_MAX` name the versions in the published file.
 
 ## Speculative comparisons

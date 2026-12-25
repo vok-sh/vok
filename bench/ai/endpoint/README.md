@@ -18,6 +18,9 @@ The words after `--` are the flags of this suite. `suite.vok` lists them.
   after the one before. The time counts those starts, so with short answers they limit this number and not the server: compare
   the first token too.
 - **First token.** From the request to the first piece with text.
+- **An answer in one piece.** A server that does not stream has no first token, and tokens over the whole time are only the least
+  speed that it can have. Its rows say "arrived in one piece" and have ids of their own (`/solo-whole`, `/first-whole`), so nothing
+  ranks them beside streamed answers. When only some of many chats arrive so, the row says how many.
 - **Reading.** Prompt tokens that were not in the cache, over the time to the first token.
 
 A model that reasons first gives a longer answer. Compare two servers with the same `--no-thinking`, the same counts of chats and

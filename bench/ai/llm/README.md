@@ -222,8 +222,8 @@ more, and that row is not a like-for-like comparison.
 
 The three servers on Qwen3-4B are the `ai/serving` suite (bench/ai/serving), published in docs/operations/benchmarks.md.
 
-Gemma 4 12B on the same GPU, with the `ai/serving` client (`LLM_SERVE_VOK="./vok-ai serve $PWD/models/gemma4-12b-q4 --port 8100
---slots=16 --context=2048 --kv=16"`, the model converted with the default 4-bit linears and 6-bit head), against vLLM 0.32 on the
+Gemma 4 12B on the same GPU, with the `ai/serving` client (`LLM_SERVE_VOK='./vok-ai serve $PWD/models/gemma4-12b-q4 --port $PORT
+--slots=16 --context=2048 --kv=16'`, the model converted with the default 4-bit linears and 6-bit head), against vLLM 0.32 on the
 4-bit weights, 16-bit activations model in compressed-tensors (`w4a16`), contexts of 2048, 2026-10-24:
 
 | Measurement | Vok | vLLM |

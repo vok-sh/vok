@@ -1,11 +1,11 @@
 # Qwen4-35B-A3B on one card
 
-40 questions (`list.vok`) to two OpenAI chat servers on the same GPU. `suite.vok` starts them in turn on port 8199, and
+40 questions (`list.vok`) to two OpenAI chat servers on the same GPU. `suite.vok` starts them in turn, and
 `ask.vok` measures one round: each question alone, then 4 to 32 at once.
 
 ```sh
-export LLM_SERVE_VOK="./llm serve MODELS/Qwen4-35B-A3B-Vok-NV4 --port 8199 --slots 32 --context 32768 --kv 8"
-export LLM_SERVE_BASALT="./basalt serve MODELS/Qwen4-35B-A3B-NVFP4.basalt --kv int8 --ple-io ram --drafter dflash2 --max-running 32 --max-context 32768 --port 8199"
+export LLM_SERVE_VOK='./llm serve MODELS/Qwen4-35B-A3B-Vok-NV4 --port $PORT --slots 32 --context 32768 --kv 8'
+export LLM_SERVE_BASALT='./basalt serve MODELS/Qwen4-35B-A3B-NVFP4.basalt --kv int8 --ple-io ram --drafter dflash2 --max-running 32 --max-context 32768 --port $PORT'
 bin/vok bench run ai/serving/questions
 ```
 
