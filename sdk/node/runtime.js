@@ -438,6 +438,12 @@ export function _map(v, f, bits = 0, kind = 0) {
     if (bits === 0) { return v.map((x) => f(x)); }
     return v.map((x) => (kind === 3 ? Math.fround(f(x)) : narrow(f(x), bits, kind === 1)));
 }
+/** _map for an F that waits: one item after another, as native code runs them. */
+export async function _map$io(v, f, bits = 0, kind = 0) {
+    const out = [];
+    for (const x of v.slice()) { const y = await f(x); out.push(bits === 0 ? y : kind === 3 ? Math.fround(y) : narrow(y, bits, kind === 1)); }
+    return out;
+}
 export function slice(v, start, end = undefined) {
     return v.slice(start, end);
 }
