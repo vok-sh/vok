@@ -146,6 +146,7 @@ Giz Inc. runs [giz.ai](https://giz.ai) on Vok every day (17-GPU inference fleet,
 | Use built-in PDF, XLSX, glTF, QUIC, WebRTC, and codecs | [Formats and protocols](docs/guides/formats-and-protocols.md) · [`vok codec`](docs/guides/command-line.md#generate-json-codecs) |
 | Model and access application data | [Model your data](docs/guides/model.md) · [Data access](docs/guides/data-access.md) |
 | Run and operate the VokDB server | [VokDB server guide](docs/guides/vokdb-server.md) |
+| Update to Vok 0.6.0 | [What can break, and how to find it](docs/guides/update-0-6-0.md) |
 | Use GPUs, sensors, and freestanding targets | [Hardware](docs/guides/hardware.md) · [Freestanding CPUs](docs/guides/hardware.md#freestanding-cpus) |
 | Use JavaScript, Python, C or C++ | [Language interop](docs/guides/javascript-python.md) · [C and C++](docs/guides/c-cpp.md) |
 | Run language models or browse docs on vok.sh | [Vok Inference](https://vok.sh/inference) · [Vok docs](https://vok.sh/docs) |
