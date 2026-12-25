@@ -181,7 +181,7 @@ storage mechanism: records, the checksummed pass, recovery, compaction, the memo
 ## Typed state
 
 Typed values at paths (settings, preferences, configuration) are the SDK's `vok/state`
-([LANGUAGE](../../../vok/docs/reference/language.md#voklangstate)). A store keeps them in a medium the program picks: one TOML
+([LANGUAGE](../../docs/reference/language.md#voklangstate)). A store keeps them in a medium the program picks: one TOML
 file (`vok/state` `tomlFile`), or this engine's log through `medium(kv)` of `local.vok`, which gives each commit its
 own durable record and keeps the changes after a revision for watchers. A small image links `vok/state` and
 `vok/toml` alone; the log medium adds this package.

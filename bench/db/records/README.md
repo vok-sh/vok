@@ -1,7 +1,7 @@
 # Records: typed records against DuckDB
 
 This folder owns the workload and its commands. The results are published in
-[bench/results/db/records.json](../../../../vok/bench/results/db/records.json): `bin/vok bench show db/records` prints them, and
+[bench/results/db/records.json](../../../bench/results/db/records.json): `bin/vok bench show db/records` prints them, and
 `bin/vok bench run db/records` measures them again.
 
 The work is what a program's author writes, not SQL text: one million `Order` records

@@ -3,7 +3,7 @@
 `suite.vok` measures three servers of the OpenAI chat API on the same GPU, the same model and the same client:
 Vok (`vok-ai serve`, `tools/ai/main.vok`), vLLM and MAX. The suite starts each server in turn,
 waits until `/v1/models` answers, warms it with four short chats, holds 1, 4 and 16 chats at once
-(`bench/ai/llm/load.vok`), and stops it. The published table is in [docs/operations/benchmarks.md](../../../../vok/docs/operations/benchmarks.md).
+(`bench/ai/llm/load.vok`), and stops it. The published table is in [docs/operations/benchmarks.md](../../../docs/operations/benchmarks.md).
 
 ## The model and the settings
 

@@ -109,7 +109,7 @@ fresh database and runs each query once per sample.
 
 The comparisons with DuckDB and PostgreSQL are the suites `db/clickbench`, `db/ssb`, `db/tpch` and `db/olap`. Each one
 measures with the programs of this folder and publishes its rows in `bench/results/db/SUITE.json`; that file is the
-only place of their numbers ([BENCHMARKS](../../../vok/docs/operations/benchmarks.md#recording-a-result)). From a clean
+only place of their numbers ([BENCHMARKS](../../docs/operations/benchmarks.md#recording-a-result)). From a clean
 checkout:
 
 ```sh
