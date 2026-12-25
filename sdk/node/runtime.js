@@ -455,6 +455,18 @@ export function typed(v, shape) {
     if (empty.length > 0) { Object.setPrototypeOf(v, fields[NULLED] ??= nulled(empty)); }
     return v;
 }
+/** V, a value of the program, as JSON.stringify is to write it: an empty field that its SHAPE (compiler projection jsonShape) writes as null is null. */
+export function jsonOf(v, shape) {
+    if (shape === 0 || v === undefined || v === null || typeof v !== "object" || v instanceof Some) { return v; }
+    if (shape.o !== undefined) { return jsonOf(v, shape.o); }
+    if (shape.t !== undefined) { return Object.values(v).map((item, k) => jsonOf(item, shape.i[k])); }
+    if (shape.v !== undefined) { return v.map((item) => jsonOf(item, shape.v)); }
+    const out = typeof v.toJSON === "function" ? v.toJSON() : { ...v }; if (out === null || typeof out !== "object") { return out; }
+    if (shape.m !== undefined) { for (const key of Object.keys(out)) { out[key] = jsonOf(out[key], shape.e); } return out; }
+    const fields = shape.f !== undefined ? (shape.fields ??= shape.f()) : (shape.cases ??= shape.u())[v.kind];
+    for (const key in fields) { if (key in out) { out[key] = jsonOf(out[key], fields[key]) ?? (fields[key].n === true ? null : out[key]); } }
+    return out;
+}
 const NULLED = Symbol("nulled");
 function nulled(keys) {
     const toJSON = function () { const out = { ...this }; for (const key of keys) { out[key] ??= null; } return out; };
