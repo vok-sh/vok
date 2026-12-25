@@ -881,6 +881,8 @@ export function firstTimes100(v: Vec<i64>): Option<i64> {
 
 Optional values are `Option<T>` of `vok/core`, with no import. `x?: T` (a field or parameter), `T | undefined`
 and `T | null` are `Option<T>`.
+- A `.vok` file has one empty value: `null` and `undefined` are the same none, so `x === undefined` also holds for a `null`.
+  The written type decides only how it is written out: an empty `T | null` is `null` in JSON.
 - Where an Option is expected, `undefined` (or `null`) is none, and a `T` is some of it. So these work:
   `return undefined;`, `{ name: "a" }` without an optional field, `Options("h", 5)` without the trailing optional
   fields, and a call without an optional parameter.
