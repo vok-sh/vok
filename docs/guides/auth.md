@@ -105,7 +105,7 @@ The rest of this guide is the `Auth` module itself, for an app that writes its o
 ```ts
 const site: Auth.Site<Ctx> = {
     prefix: "/auth", home: "/", origin: "https://notes.example", title: "Notes", password: false, secret,
-    db: (c) => c.db, sys: (c) => sys, shell: (c) => c.shell,
+    db: (c) => c.db, shell: (c) => c.shell,
     mail: (c, to, link, purpose) => send(c, to, purpose === "login" ? "Your sign-in link" : "Confirm your email", link),
 };
 routes.push(...Auth.routes(site));
