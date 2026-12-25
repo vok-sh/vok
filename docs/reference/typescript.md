@@ -398,7 +398,7 @@ wrong, and Node may give another value there. These differ without an error:
 - A file with `function main()` that nothing calls runs `main` here, and does nothing in Node. End it with `main();`, which runs it
   once in both.
 - A list, a Map, a Set or a record is a value, and a second name holds a copy. Where TypeScript would show a change through the other name, a `.ts` file
-  does not compile, or gets the warning `W_TWO_NAMES`; it never gives another value in silence:
+  does not compile, or gets the warning `W_TWO_NAMES`:
 
   ```ts
   const row: string[] = []; const all: string[][] = [];
