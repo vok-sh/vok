@@ -5,7 +5,7 @@ projects it onto the board. This README owns the results.
 
 | File | Owns |
 | --- | --- |
-| `server.vok` | The entry: every H/1.1 route on 8080 and over TLS on 8081, cleartext HTTP/2 and gRPC on 8082, and HTTP/2, HTTP/3 and gRPC over TLS on 8443. |
+| `server.vok` | The entry: every H/1.1 route, WebSocket and gRPC on 8080, H/1.1 over TLS on 8081, cleartext HTTP/2 on 8082, and HTTP/2, HTTP/3 and gRPC over TLS on 8443. |
 | `arena.vok` | Runs the scored profiles with the load generators and arguments of the board, scaled to this machine: half of its CPUs serve and half load, and the fixed rates and the connections shrink by 64 / server CPUs (the board has 64 and 64). `SECONDS` shortens a quick comparison. It runs in a private network namespace, so that every framework keeps ports 8080 and 8081. The frameworks take turns in each of `RUNS` rounds. The load generators' own output stays in `results/raw/`, and the best run of each goes to `results/FRAMEWORK.json`. |
 | `suite.vok` | The rows of the record, and the run of `vok bench`. |
 | `score.vok` | Estimates for our own planning (no record has it): projects the results of Vok onto the board, through the references measured at the same time (actix, bun, dusty), and calculates the default composite of the board again. |
@@ -16,7 +16,8 @@ projects it onto the board. This README owns the results.
 `HTTPARENA_WORK` holds:
 
 - `arena/`: an HttpArena checkout;
-- `tools/`: gcannon, wrk, zrk and liburing;
+- `tools/`: gcannon, wrk, zrk and liburing, and `h2load/`: the root folder of the image that `docker/h2load-h3.Dockerfile` of the board
+  builds, with `static-h2-uris.txt` and `grpc-sum.bin` of the board in `requests/`, and `/dev` mounted in it;
 - `hrun/`: `data/` and `certs/`;
 - `happ/vok-arena`, and `ref/`: the built reference servers. velvet, viltrum and zix are each the root folder of the
   image that its own Dockerfile builds, in `ref/NAME/`.
@@ -35,7 +36,9 @@ server:
 
 ```sh
 VOK_BENCH_BUILD=COMMIT unshare -rn vok bench/app/httparena/arena.vok vok,viltrum,velvet,zix \
-  baseline limited-conn async json json-tls json-comp-4096 json-comp-16384 latency-10k latency-1m 8gbit connections > runs.txt
+  baseline limited-conn async json json-tls json-comp-4096 json-comp-16384 latency-10k latency-1m 8gbit connections \
+  baseline-h2 static-h2 baseline-h2c baseline-h3 static-h3 unary-grpc unary-grpc-tls \
+  echo-ws echo-ws-pipeline echo-ws-limited > runs.txt
 VOK_BENCH_REPORTED=runs.txt bin/vok bench record app/httparena
 ```
 
