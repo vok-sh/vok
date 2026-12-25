@@ -9,7 +9,7 @@ If you deploy generations (`deploy --live URL --generation`), build them again w
 
 **If a model of your app has a field with the name of a union, update.** With `type Role = "viewer" | "editor"`, a field `role: Role` of `@vok/model` did not check its values: a form or JSON could bring another text. The same holds for `Option<...>` and after `null |`. A union written in the field itself (`role: "viewer" | "editor"`) was checked, so with 0.5.2 write it there. Check the stored rows of such fields too.
 
-Eighteen changes can break a program. Seven have a part of their own below. The others are marked **Breaking** in the lists under Changed and Fixed.
+Nineteen changes can break a program. Seven have a part of their own below. The others are marked **Breaking** in the lists under Changed and Fixed.
 
 **Look for these yourself. No error tells you, and the program may do something else:**
 
@@ -23,7 +23,7 @@ Eighteen changes can break a program. Seven have a part of their own below. The 
 - The output of `console.log`, if a program reads it.
 - Visitor counts, if your app stands behind a proxy: name it in `PROXIES`.
 
-**These are refused while the program runs, with a message:** a text that is not in the union of a model field, a zstd request body with a large window, and in VokDB some functions that change data and `EXPLAIN` of a change without its privilege.
+**These are refused while the program runs, with a message:** `vok run --permission`, a text that is not in the union of a model field, a zstd request body with a large window, and in VokDB some functions that change data and `EXPLAIN` of a change without its privilege.
 
 **The compiler or `vok test` tells you of these:** [two names of one list](#breaking-two-names-of-one-list-in-a-ts-file) in most programs, a required field before a spread, a change through `?.` to a list, a chain that ends in `T | null`, a search for an object in a list, a pattern that does not compile, and a test file with no test.
 
@@ -154,6 +154,7 @@ These calls gave another result without an error:
 - **Breaking: visitor counts behind a proxy.** Page events and the views and likes of `Social` take a visitor's address from `X-Forwarded-For` only when the request comes from a proxy that the app names. Set the addresses of your proxies in the environment variable `PROXIES`, separated by commas, or in `Serving.proxies`. An app that receives the header and names no proxy says so once, and counts all visitors behind the proxy as one address.
 - **Breaking: zstd request bodies.** `Http.content`, and what reads a body through it, refuses a zstd window over 8 MiB with status 413. The command `zstd` stays under it up to level 19; do not use `--ultra`, and use `--long=23` at most.
 - **Breaking: `[...map]` in a `.ts` file.** It gives the pairs of a Map, and so does `Array.from(map)`; they gave its values, without an error. For the values write `[...map.values()]`. `Array.from(map, f)` is not in Vok yet: write `[...map].map(f)`. In a `.vok` file `[...map]` gives the values, as before.
+- **Breaking: `--permission`.** `vok run --permission` stops with an error, since Vok has no permission model. Before, it took the option and blocked nothing. To hold code that you do not trust, use the isolation of your system, such as a container.
 - **Breaking: a model field with the name of a union.** With `type Role = "viewer" | "editor"`, a field `role: Role` of `@vok/model` now refuses another text from a form or JSON. Before, only a union that was written in the field itself was checked.
 
 ## Performance
