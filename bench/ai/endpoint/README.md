@@ -14,6 +14,9 @@ The words after `--` are the flags of this suite. `suite.vok` lists them.
   is not a result.
 - **One chat.** Tokens a second from the first piece of the answer to the last one.
 - **Many chats.** All tokens of all chats over the time from the first request to the last answer.
+- **Mixed chats** (`mixed-N`, only with `--suite full`). Each chat asks for another kind of work and starts a quarter of a second
+  after the one before. The time counts those starts, so with short answers they limit this number and not the server: compare
+  the first token too.
 - **First token.** From the request to the first piece with text.
 - **Reading.** Prompt tokens that were not in the cache, over the time to the first token.
 

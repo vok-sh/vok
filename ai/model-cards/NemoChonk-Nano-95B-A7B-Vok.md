@@ -105,12 +105,11 @@ Self-reported VokBench `suite-v1` full suite on **Vok `0.4.15`** serving this pa
 | `parallel-8x` | 50 | 2,048 | 732 ms / 732 ms | **315.4 agg tok/s** | 394.4 peak, 39.4 / req, 8/8 lanes |
 | `parallel-16x` | 50 | 4,096 | 721 ms / 721 ms | **337.5 agg tok/s** | 437.5 peak, 21.1 / req, 16/16 lanes |
 | `parallel-32x` | 50 | 8,192 | 857 ms / 912 ms | **439.3 agg tok/s** | **611.1 peak**, 13.7 / req, 32/32 lanes |
-| `agents-32x` | 360 | 8,179 | 1,465 ms / 1,304 ms | **175.2 agg tok/s** | 244.6 peak, 5.5 / req, 32/32 lanes |
 
 ### Test Conditions & Reproduction
 
 - **Hardware & OS:** 1× NVIDIA GeForce RTX 5090 (`32,607 MiB`, `31,040 MiB` peak VRAM used), AMD EPYC 9B14 96-Core Processor, `773,509 MiB` host RAM, Ubuntu 24.04.1 LTS, NVIDIA driver `615.71.09`.
-- **Settings:** `vok serve /path/to/NemoChonk-Nano-95B-A7B-Vok --slots 32 --context 32768 --kv 8`, `VokBench suite-v1` (`--suite full --no-thinking`), `temperature=0` on solo/prefill/parallel and standard agent sampling on `agents-32x`.
+- **Settings:** `vok serve /path/to/NemoChonk-Nano-95B-A7B-Vok --slots 32 --context 32768 --kv 8`, `VokBench suite-v1` (`--suite full --no-thinking`), `temperature=0`.
 
 ```sh
 vokbench run --url http://127.0.0.1:8000 --suite full --no-thinking

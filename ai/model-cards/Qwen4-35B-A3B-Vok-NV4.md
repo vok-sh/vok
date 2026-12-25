@@ -127,7 +127,6 @@ One RTX 5090, 2026-12-23, medians of five alternating runs of `vokbench --suite 
 | 8x | 1,396 tok/s (68 ms) | 1,545 tok/s (150 ms) |
 | 16x | 1,760 tok/s (126 ms) | 2,232 tok/s (225 ms) |
 | 32x | 2,689 tok/s (181 ms) | 2,908 tok/s (357 ms) |
-| 32x Agents (stagger-adjusted) | 3,662 tok/s (44 ms) | 6,610 tok/s (59 ms) |
 
 Times are the median time to the first token. Basalt is faster on throughput; Vok answers first sooner. The two results below were measured with the earlier `fp4` package.
 

@@ -83,7 +83,7 @@ Omit `reasoning_effort` (or pass `"none"`) for direct answers, or pass `"low"` /
 
 All results below are from the latest measured build (**Vok `fe3b08b94`**, 19 Dec 2026 UTC) on a single **RTX 5090 (32 GB, 600 W)** running self-reported [VokBench 0.2.0](https://github.com/vok-sh/vokbench/commit/a68fde95145e7fdd8ef939df53d52966563c7d29) suites over loopback HTTP with zero request errors and all functional gates passing (arithmetic, strict JSON schema, long-context needle retrieval).
 
-**Summary (apples-to-apples 8-bit KV: Vok KV8 vs vLLM FP8 KV):** Vok KV8 returned the first token faster on all 11 workloads and led on 7 of 11 throughput measures — including `solo-code` (**503.9** vs `483.6` tok/s, +4.2%), `prefill-16k` (**13,080.3** vs `9,690.5` tok/s, +35.0%), and `parallel-32x` (**1,992.7** vs `1,064.7` tok/s, +87.2%, finishing 8,192 tokens in `4.11 s` vs `7.69 s`). vLLM led on `solo-prose`, `solo-json` (`537.9` vs `503.9`), `parallel-4x`, and staggered `agents-32x`. With **Vok KV16**, `solo-json` reached **644.8 tok/s** (+19.9% vs vLLM) while `solo-code` measured `385.7 tok/s`.
+**Summary (apples-to-apples 8-bit KV: Vok KV8 vs vLLM FP8 KV):** Vok KV8 returned the first token faster on all 10 workloads and led on 7 of 10 throughput measures — including `solo-code` (**503.9** vs `483.6` tok/s, +4.2%), `prefill-16k` (**13,080.3** vs `9,690.5` tok/s, +35.0%), and `parallel-32x` (**1,992.7** vs `1,064.7` tok/s, +87.2%, finishing 8,192 tokens in `4.11 s` vs `7.69 s`). vLLM led on `solo-prose`, `solo-json` (`537.9` vs `503.9`), and `parallel-4x`. With **Vok KV16**, `solo-json` reached **644.8 tok/s** (+19.9% vs vLLM) while `solo-code` measured `385.7 tok/s`.
 
 ### Full Suite (`VokBench 0.2.0`, 1× RTX 5090 600 W)
 
@@ -101,7 +101,6 @@ Each cell shows **tokens/s / TTFT (ms)**. Prefill rows report fresh input tokens
 | `parallel-8x` | [877.5](https://bench.vok.sh/runs/run-01a29029588b836e846d) / 58 | [920.0](https://bench.vok.sh/runs/run-01a2902a455dd5d94741) / 58 | [735.4](https://bench.vok.sh/runs/run-01a28f83e1c719f2cea8) / 180 |
 | `parallel-16x` | [1,470.2](https://bench.vok.sh/runs/run-01a29029588cdb21b061) / 125 | [1,358.1](https://bench.vok.sh/runs/run-01a2902a455ebe43e7f2) / 123 | [938.8](https://bench.vok.sh/runs/run-01a28f83e1c8d3706b1d) / 321 |
 | `parallel-32x` | [1,992.7](https://bench.vok.sh/runs/run-01a29029588d72908265) / 191 | [1,998.0](https://bench.vok.sh/runs/run-01a2902a455f8d90a7a0) / 196 | [1,064.7](https://bench.vok.sh/runs/run-01a28f83e1c80ae8c9af) / 589 |
-| `agents-32x` | [735.6](https://bench.vok.sh/runs/run-01a29029588e319e553d) / 51 | [729.2](https://bench.vok.sh/runs/run-01a2902a4561bc824ffa) / 46 | [756.8](https://bench.vok.sh/runs/run-01a28f83e1ca3ed7b342) / 104 |
 
 ### Concurrent Polyglot Coding (`parallel-24x`, 512-token cap)
 
