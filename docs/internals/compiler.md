@@ -1040,6 +1040,8 @@ byte-identical IR, and a partial generation emits the same units as a full gener
   what they hold.
 - Test passes proved on a different machine are read from `$VOK_SHARED_CACHE`. This is the
   store of that machine as a folder, or served over HTTP. The CLI never writes there.
+- The build store (`VOK_STORE`) carries the passes of its hosts for the day in which they were made (`passes/DAY-KIND-KEY`,
+  `tools/cli/buildstore.vok` `fetchPasses`, `sendPasses`). A host judges a fetched pass by the inputs it holds, as its own.
 - A shared pass skips only a test whose key matches. The key is the meaning of the test, the
   sources of the compiler and the runtime, clang and the target. It is taken only when it is signed
   (`outcomes/NAME.sig`) with a key in `VOK_TRUSTED_KEYS`. If not, the test runs on this machine.
