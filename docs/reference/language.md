@@ -2185,7 +2185,7 @@ to this table.
 | `E_NAME` | The name is reserved or cannot be used here. | Choose another name. |
 | `E_UNBOUND` | Unknown name. | Declare or import it; the hint names a near spelling when there is one. |
 | `E_DUPLICATE` | Declared twice. | Rename or remove one of the declarations. |
-| `E_SHADOW` | A local reuses a name already in scope. | Rename the inner local. |
+| `E_SHADOW` | A block, a loop or a match arm declares a name already in scope in its function or arrow. | Rename the inner local. |
 | `E_BORROW` | A view or `mut` argument is borrowed in a way the rules forbid, or a change of a copy that TypeScript would share. | Records are values. Make the copy explicit (`let b = { ...a }; b.f = 1;`), or change the original. Do not pass one value as `mut` and as another argument at once. |
 | `E_LAYOUT` | A fixed native record does not meet its size or alignment contract. | Check the field storage types and padding against the external format. |
 | `E_TYPESCRIPT` | A `.ts` file uses a form that Node and Bun run with another result, or that only Vok has. | Use the TypeScript form the hint names (`Throws<T, E>`, `Mut<T>`, `equals`), or rename the file to `.vok` ([TYPESCRIPT](typescript.md)). |

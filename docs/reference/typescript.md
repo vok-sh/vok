@@ -49,8 +49,8 @@ function main(): void {
 ```
 A `let` local changes in place at any path: `o.lines[i].qty = 3; o.lines.push(l);`. A
 function changes the value of its caller only through a `mut` parameter:
-`function add(o: mut Order, l: Line)`. An inner scope cannot declare a name again
-(`E_SHADOW`). You cannot assign to a `const`. `let x: T;` declares a local with no value yet: an optional type starts
+`function add(o: mut Order, l: Line)`. A block or a loop cannot declare a name again
+(`E_SHADOW`). An arrow can: `rows.map((x) => x.map((x) => x + 1))`. You cannot assign to a `const`. `let x: T;` declares a local with no value yet: an optional type starts
 `undefined`, any other type its zero value (`0`, `""`, `false`, `[]`, an empty Map, a record of zero fields, whose
 optional fields, functions too, are `undefined`), where TypeScript refuses a read before the first assignment. A
 class instance has no zero value, so `let c: C;` is an error.
@@ -60,6 +60,8 @@ allowed only when nothing else holds the value: no other name, argument or lambd
 Otherwise the `const` stays constant, because a copy would not see the change that TypeScript shows.
 
 An object spread can call a function: `{ ...defaults(), b: 5 }`. The call runs once, in its place, as in TypeScript.
+An optional field that is `undefined` counts as absent, also where it was written: `{ n: 1, ...o }` keeps `n: 1` when `o.n` is `undefined`.
+A Vok record does not record whether the field was written.
 The compiler refuses it after a field of the same object that calls something or that holds `&&`, `||`, `??` or `?:`. Bind
 the call to a `const` first there.
 
