@@ -828,9 +828,10 @@ static int32_t address_name(const struct sockaddr *address,char *name,int32_t *p
 static int64_t send_now(Vok_TCP *tcp,const void *data,uint64_t size);
 #if defined(__linux__)
 /* SENDS_COPY: a larger write goes at once. SENDS_FEWEST: fewer go with a call each, which is cheaper than one of the ring.
- * SENDS_AGE: nanoseconds after which an answer more sends them all (guard_loop does it when none comes). SENDS_SLOW: a program that takes longer than this between two
- * writes keeps the first waiting for more than the shared call saves, so its next SENDS_DIRECT writes go at once. */
-enum { SENDS_COPY = 4096, SENDS_BYTES = 256 << 10, SENDS_FEWEST = 3, SENDS_AGE = 200000, SENDS_SLOW = 50000, SENDS_DIRECT = 1024 };
+ * SENDS_AGE: nanoseconds after which an answer more sends them all (guard_loop does it when none comes). SENDS_SLOW: a program that takes longer than this for each
+ * write, SENDS_GAPS times in turn, keeps the first waiting for more than the shared call saves, so its next SENDS_DIRECT writes go at once.
+ * One long gap is a wait of the machine, not the program's. */
+enum { SENDS_COPY = 4096, SENDS_BYTES = 256 << 10, SENDS_FEWEST = 3, SENDS_AGE = 200000, SENDS_SLOW = 50000, SENDS_GAPS = 3, SENDS_DIRECT = 1024 };
 typedef struct { int64_t fd, address, size, result; } SendPart;
 /* Who may touch a batch. Its loop adds to it and ends it: SENDS_MINE meanwhile. Between two calls it is SENDS_HELD, and
  * the guard may take it with one exchange (SENDS_TAKEN), send it and give it back with its results (SENDS_GONE). */
@@ -838,7 +839,7 @@ enum { SENDS_NONE, SENDS_MINE, SENDS_HELD, SENDS_TAKEN, SENDS_GONE };
 /* GUARD_NS: the age at which the guard sends a batch, and how often it looks. GUARD_IDLE: looks with no batch before it sleeps. */
 enum { GUARD_NS = 1000000, GUARD_IDLE = 64 };
 struct Vok_Sends {
-    int64_t ring; uint64_t used; int64_t last; uint32_t count, direct;
+    int64_t ring; uint64_t used; int64_t last; uint32_t count, direct, joined, gaps;  /* JOINED: writes added to the last part; GAPS: slow ones in turn */
     _Atomic int64_t first; _Atomic uint32_t state; struct Vok_Sends *next;
     SendPart parts[VOK_SENDS_MOST];
     struct { Vok_TCP *tcp; Vok_TCPRest rest; void *user; } from[VOK_SENDS_MOST];
@@ -941,7 +942,7 @@ static struct Vok_Sends *sends_of(Vok_IO *runtime) {
     if(!vok_uring_on())return NULL;
     int32_t s=0;int64_t ring=vok_send_ring(&s,NULL);if(!ring)return NULL;
     struct Vok_Sends *sends=malloc(sizeof *sends);if(!sends){vok_file_ring_close(&s,NULL,ring);return NULL;}
-    sends->ring=ring;sends->used=0;sends->last=0;sends->count=sends->direct=0;
+    sends->ring=ring;sends->used=0;sends->last=0;sends->count=sends->direct=sends->joined=sends->gaps=0;
     atomic_init(&sends->first,0);atomic_init(&sends->state,SENDS_NONE);
     runtime->sends=sends;runtime->sends_state=1;sends_loop=runtime;pthread_once(&sends_once,sends_setup);
     pthread_mutex_lock(&guard_lock);sends->next=guard_list;guard_list=sends;pthread_mutex_unlock(&guard_lock);
@@ -1226,7 +1227,7 @@ int64_t vok_tcp_send_soon(Vok_TCP *tcp,const void *data,uint64_t size,uint64_t w
         /* The last write that waits is of this connection: the two are one. The age of the first bounds the wait of both (guard_loop). */
         if(sends_take(sends))sends_end(runtime,1);
         else{
-            memcpy(sends->bytes+sends->used,data,(size_t)size);sends->used+=size;sends->parts[sends->count-1].size+=(int64_t)size;
+            memcpy(sends->bytes+sends->used,data,(size_t)size);sends->used+=size;sends->parts[sends->count-1].size+=(int64_t)size;sends->joined++;
             atomic_store(&sends->state,SENDS_HELD);if(last)sends_flush(runtime);
             return (int64_t)size;
         }
@@ -1234,10 +1235,13 @@ int64_t vok_tcp_send_soon(Vok_TCP *tcp,const void *data,uint64_t size,uint64_t w
     if(tcp->sending||sends->count==VOK_SENDS_MOST||sends->used+size>SENDS_BYTES)sends_flush(runtime);
     if(tcp->handle.write_queue_size)return UV_EAGAIN;
     int64_t now=vok_clock_ns();
-    if(sends->count&&now-sends->last>SENDS_SLOW){sends->direct=SENDS_DIRECT;sends_flush(runtime);return UV_EAGAIN;}
+    if(sends->count){
+        if(now-sends->last<=SENDS_SLOW*(int64_t)(sends->joined+1))sends->gaps=0;
+        else{if(++sends->gaps>=SENDS_GAPS){sends->gaps=0;sends->direct=SENDS_DIRECT;}sends_flush(runtime);return UV_EAGAIN;}
+    }
     if(sends->count&&sends_take(sends)){sends_end(runtime,1);if(tcp->handle.write_queue_size)return UV_EAGAIN;}
     if(!sends->count)atomic_store_explicit(&sends->first,now,memory_order_relaxed);
-    sends->last=now;
+    sends->last=now;sends->joined=0;
     uint32_t i=sends->count++;char *at=sends->bytes+sends->used;memcpy(at,data,(size_t)size);sends->used+=size;
     sends->parts[i]=(SendPart){tcp->handle.io_watcher.fd,(int64_t)(uintptr_t)at,(int64_t)size,0};
     sends->from[i].tcp=tcp;sends->from[i].rest=rest;sends->from[i].user=user;tcp->sending=1;
