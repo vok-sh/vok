@@ -15,6 +15,7 @@ function truth(p: P): void {
     const { a, s, b, n, r } = p; if (a) { console.log(a.length); } if (!s) { console.log("no text", s); } else { console.log(s.toUpperCase()); }
     console.log(b ? "yes" : "no", n ? n * 2 : -1, r?.k, r?.v?.length); if (r) { console.log(r.k); } const size = (): number => a ? a.length : -1; console.log(size());
 }
+function equal(p: P): void { const { n, r, s } = p; console.log(p.n === 2, n === 2, 2 !== n, r?.k === 0, p.r?.k === 1, s === "ab", p.s !== "", new Map<string, number>().get("a") === 1); if (r?.k === 0) { console.log("zero"); } }
 const full: P = { a: [1, 2], s: "ab", r: { k: 0, v: [1] }, n: 2, b: true }; const nulls: P = { a: null, s: null, r: null, n: null, b: null };
-for (const p of [full, nulls, {}, { a: [], s: "", r: { k: 1, v: null }, n: 0, b: false }] as P[]) { console.log(words(p), other(p)); half(p); both(p); truth(p); }
+for (const p of [full, nulls, {}, { a: [], s: "", r: { k: 1, v: null }, n: 0, b: false }] as P[]) { console.log(words(p), other(p)); half(p); both(p); truth(p); equal(p); }
 const q: Q = { a: [1, 2], b: 2 }; const { a } = q; console.log(a === undefined ? "undefined" : a === null ? "null" : a.join("+"));
