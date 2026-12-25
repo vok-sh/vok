@@ -751,7 +751,8 @@ Product analytics and the server's spans are the same wide events
 - **One trace.** An answer continues the request's `traceparent`, else starts a trace. The handler sees the
   answer's span as its caller (`traceparent` header). An HTML answer names its trace in `Server-Timing`. The
   kernel gives the page's events that trace, with the answer's span as parent.
-- **Visitor without a cookie.** The visitor is a hash of the host, the address (`X-Forwarded-For`) and the user
+- **Visitor without a cookie.** The visitor is a hash of the host, the address (`Config.visitorAddress`: the peer, or what
+  a proxy of `Serving.proxies`, else `PROXIES`, says in `X-Forwarded-For`) and the user
   agent, under a key of the UTC day. The key is random for each process and stays only in its memory. A browser
   with `Sec-GPC: 1` has no visitor. A signed-in person is the principal, which the record names.
 - **The kernel sends no field values and no page text.** The referrer of another site is its origin only.

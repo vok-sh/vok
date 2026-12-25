@@ -154,5 +154,8 @@ The counts live in memory. To keep them over a restart, save `limiter.counted(wa
   from a listed proxy, the client is the last value of `X-Forwarded-For`: the proxy added it. The values before it
   are what the client wrote, and they can be forged. A client that is not a listed proxy cannot choose
   its address with this header.
+- Visitor counts (`Serving.record`, the views and likes of Social) take the proxies from `Serving.proxies` or `Social.Config.proxies`, else
+  from the environment variable `PROXIES` (addresses, separated by commas). An app that names none and receives
+  `X-Forwarded-For` says so once in its log.
 - A refused request is not counted. A client that is quiet for one window is forgotten.
 - The counts are in the memory of the process. A restart resets them.

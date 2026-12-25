@@ -135,6 +135,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_THREADS` | The number of threads of parallel loops and tasks; it only lowers the CPU count. Unset: one per CPU of the affinity and quota. | program |
 | `VOK_WORKERS` | N or auto: run main in N processes that share the listening sockets; auto means one per CPU. Unset or below 2: no workers. | program |
 | `FRAMERS` | Origins, separated by spaces, that may show the pages of a vokapp server in a frame (`Serving.framers`). Unset: only its own origin. | program |
+| `PROXIES` | Addresses of the proxies in front of a vokapp server, separated by commas (`Serving.proxies`). Its visitor counts take an address from the `X-Forwarded-For` of these alone. Unset: the address that connects. | program |
 | `VOK_WEBRTC_LIBRARY` | The libdatachannel shared library that vok/webrtc opens. Unset: libdatachannel.so.0.24. | program |
 | `VOK_CONFINE_STRICT` | 0: allow degraded confinement where the host cannot enforce all restrictions (a Linux kernel without Landlock keeps only the system-call filter; Windows keeps write-only Low integrity when read or network confinement is requested). Without it, the child fails closed with status 71. | program |
 
