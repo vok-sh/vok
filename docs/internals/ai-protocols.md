@@ -43,7 +43,7 @@ description: "The model files and APIs of Vok AI: the hub, weights, OpenAI and A
 ### Where a call goes when you name no provider
 
 Images, video, music, speech recognition and agents of `@vok/ai` go to VokCloud (`https://vok.sh`) when the call names no other provider. That needs your sign-in
-(`vok login`, or the variable `VOKCLOUD_TOKEN`). Without one the call fails with "VokCloud requires sign-in", and nothing is sent. With one, the prompt and
+(`vok login`, or the variable `VOKCLOUD_TOKEN`). Without one the call fails with "VokCloud requires sign-in", and nothing is sent. On a Vok Computer, the identity of the computer is the sign-in. With one, the prompt and
 the files of the call go to VokCloud and count on your account. Name a local model or a server to keep them elsewhere, in the call or by a setting: `VOK_AI_MIND` (agents), `VOK_AI_PICTURE`, `VOK_AI_VIDEO`, `VOK_AI_MUSIC` and
 `VOK_AI_EARS` (speech recognition).
 
