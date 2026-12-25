@@ -2438,7 +2438,8 @@ int32_t vok_channel_wait(Vok_Context *context, int64_t id, int64_t *ready) {
 }
 /* Task.Reply.wait: vok_channel_wait that gives up once MILLISECONDS pass (none when negative): 1 with a value
  * reserved for the caller, 0 at the deadline or once the channel is closed and empty. The deadline is a timer of the
- * waiter, not a task: Task.within's helper task cost 1.3 us of a 69 ns answer (tests/sdk/task/reply). */
+ * waiter, not a task: Task.within's helper task cost 1.3 us of a 69 ns answer (tests/sdk/task/reply). -2: no limit, and -1 once when
+ * the task is cancelled, so it can hand on what it holds; its next wait faults. */
 int64_t vok_channel_wait_within(int32_t *status, Vok_Context *context, int64_t id, int64_t milliseconds) {
     Vok_Scheduler *scheduler = of(context);
     Channel *channel = scheduler ? channel_of(id, NULL, 0) : NULL;
@@ -2460,6 +2461,7 @@ int64_t vok_channel_wait_within(int32_t *status, Vok_Context *context, int64_t i
     unlock_channel(channel);
     /* The timer callback points at this frame: cancel it and wait for its completion before returning. */
     if (timer && !sleep.fired) { vok_io_cancel(timer); while (!sleep.fired) park_task(scheduler, 0); }
+    if (fault == VOK_FAULT_CANCELLED && milliseconds == -2) return -1;
     if (fault) *status = fault;
     return ready;
 }

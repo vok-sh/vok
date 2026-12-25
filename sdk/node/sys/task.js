@@ -63,13 +63,15 @@ export async function vok_cell_wait(id, seen, milliseconds) {
 }
 
 // Task.Reply.wait: 1 when a value waits, 0 once MILLISECONDS pass (none when negative) or the channel is closed and empty.
+// -2 has no limit and answers -1 when the task is cancelled.
 export async function vok_channel_wait_within(id, milliseconds) {
     const c = runtime.channelOf(id); if (c === undefined) { throw new runtime.Fault("R014", "used after it ended or closed"); }
     const until = milliseconds < 0 ? Infinity : performance.now() + milliseconds;
     while (c.items.length === 0 && !c.closed) {
         const left = until - performance.now();
         if (left <= 0) break;
-        await runtime.nextChange(c, Number.isFinite(left) ? left : -1);
+        try { await runtime.nextChange(c, Number.isFinite(left) ? left : -1); }
+        catch (e) { if (milliseconds === -2 && e instanceof runtime.Fault && e.code === "R012") return -1; throw e; }
     }
     return c.items.length > 0 ? 1 : 0;
 }
