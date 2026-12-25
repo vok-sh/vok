@@ -212,7 +212,7 @@ every site with `Auth.routes`, with and without `entry`.
 
 | What is counted | Limit |
 | --- | --- |
-| Mail for one client (an IPv6 network of 64 bits is one client) | 15 in 15 minutes |
+| Mail for one client (an IPv6 network of 64 bits is one client) | 15 in 15 minutes; 60 when the person check found a person, since an office shares one address |
 | Mail to one mailbox | 5 in 15 minutes and 10 in a day |
 | Confirmations of a list to one mailbox | 1 in a day |
 | Mail to accounts, for the whole site | 1000 in a day |
