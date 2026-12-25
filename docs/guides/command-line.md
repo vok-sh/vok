@@ -255,6 +255,15 @@ vok check --faults main.vok
 main.vok:9: step(n)
 ```
 
+`vok check --truth FILE...` lists each condition of FILE that is an optional bool, number or string, with its type.
+Such a condition does not hold for `false`, `0`, `NaN` and `""`, as in TypeScript. Where the question is whether there
+is a value, write `x !== undefined`. `vok check --truth --json FILE...` writes the list as JSON.
+
+```sh
+vok check --truth main.vok
+main.vok:4: options.limit (i64 | undefined)
+```
+
 ## Test a program
 
 A test is `test("name", () => { ... })` of `vok/test`. It passes when it returns without a fault. A vitest or Bun
