@@ -1037,13 +1037,14 @@ Operators:
   With no `VOK_CLI` a program compiles its units with the `vok` beside it when that one compiles for its toolchain
   (`vok function --toolchain` names a symbol the program defines; runtime/functions.c find_sibling, Linux and macOS),
   so a `vokdb` built beside a toolchain still compiles. A program with neither compiles none: it loads
-  the units in its cache and the units its warm-up met (`build --warmup`, bench/db/engine/warm.vok), and any other
+  the units in its cache and the units its warm-up met (`build --warmup`, tools/db/warm.vok), and any other
   shape runs on the interpreter's bit filters (pred.vok compareBits: integer, date, time, NUMERIC, float and text
   columns against constants).
-  A release's database plugin links the units of the shapes warm.vok meets on generated TPC-H, ClickBench and SSB rows,
-  and of a few shapes met in use (tools/distribution/builder.vok warmedUnits). The rows take the real columns' ranges (bench/db/*/ranges.tsv), because
-  a kernel reads an integer column as 8-, 16- or 32-bit lanes when its values fit, and the lanes are part of the
-  shape. So a new install runs those queries compiled from the first one; a new shape runs on the interpreter for the
+  A release's database plugin links the units of the shapes tools/db/warm.vok meets: every comparison, aggregate, GROUP BY and join over
+  every kind of column (tools/distribution/builder.vok warmedUnits), and never the queries of a benchmark. The columns hold values of 8, 16, 32 and 64
+  bits, because a kernel reads an integer column in the narrowest lanes its values fit, and the lanes are part of the shape. The object of the units
+  gives their table to the runtime as it loads (runtime/functions.c vok_function_link), and the build of a release fails when the plugin links
+  not every unit that the warm-up recorded (builder.vok provenUnits). A new shape runs on the interpreter for the
   time its unit compiles. `pg_stat_vokdb.kernel_misses` counts the statement parts that ran on the interpreter because
   their unit was not loaded, `kernel_runs` the parts that a kernel answered, and `kernel_units_linked` the units the
   program links. A test of each kernel waits for its unit, checks that `kernel_runs` grew, and compares the answer with the

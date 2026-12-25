@@ -9,8 +9,8 @@
  * another toolchain fails to load (its guard symbol is not here), so a stale unit is compiled again once. Without
  * VOK_CLI or a `vok` of this toolchain beside the program (find_sibling), or when the unit cannot compile, the entry
  * is 0. Each hash loads once per process. A release links the
- * units of the sources its warm-up recorded (tools/cli/functions.vok staticUnits): their entries, by hash, are in
- * vok_function_units, which is looked up first and is absent (weak, null) from any other program. */
+ * units of the sources its warm-up recorded (tools/cli/functions.vok staticUnits) with a table of their entries by hash, which gives itself to
+ * vok_function_link when its program, plugin or generation loads; those are looked up first. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE /* SCHED_IDLE */
 #endif
@@ -47,20 +47,19 @@ enum { FUNCTION_HASH_BYTES = 64, FUNCTION_PATH_CAPACITY = 4096 };
 static const char FUNCTION_ENTRY_SYMBOL[] = "vok_function";
 
 typedef struct StaticUnit { const char *hash; void *entry; } StaticUnit;
-#if defined(__APPLE__)
-/* Empty, and replaced by a program's own table at its link. ld64 refuses an undefined weak reference, and dyld refuses
- * the flat lookup that -U leaves in a program without a table (the live host). */
-const StaticUnit vok_function_units[1] __attribute__((weak)) = {{0, 0}};
-const int64_t vok_function_unit_count __attribute__((weak)) = 0;
-#else
-extern const StaticUnit vok_function_units[] __attribute__((weak));
-extern const int64_t vok_function_unit_count __attribute__((weak));
-#endif
-
+/* The table of units that a loaded object links (functions.vok kernelTable): static storage of that object, which never unloads. */
+typedef struct UnitTable { const StaticUnit *units; int64_t count; struct UnitTable *next; } UnitTable;
+static _Atomic(UnitTable *) unit_tables;
+/* Called by the constructor of a table's object. The table was a weak symbol that the link of a program resolved: a program that loads its
+ * database as a shared object (an installed toolchain) never saw it, and ran each shape on the interpreter. */
+void vok_function_link(UnitTable *table) {
+    table->next = atomic_load(&unit_tables);
+    while (!atomic_compare_exchange_weak(&unit_tables, &table->next, table)) {}
+}
 static int64_t static_entry(const char *hash) {
-    if (!&vok_function_unit_count) return 0;
-    for (int64_t at = 0; at < vok_function_unit_count; at++)
-        if (memcmp(vok_function_units[at].hash, hash, FUNCTION_HASH_BYTES) == 0) return (int64_t)(uintptr_t)vok_function_units[at].entry;
+    for (const UnitTable *table = atomic_load(&unit_tables); table; table = table->next)
+        for (int64_t at = 0; at < table->count; at++)
+            if (memcmp(table->units[at].hash, hash, FUNCTION_HASH_BYTES) == 0) return (int64_t)(uintptr_t)table->units[at].entry;
     return 0;
 }
 
@@ -503,7 +502,9 @@ int64_t vok_function_counts(int32_t *status, Vok_Context *ctx, int64_t which) {
     (void)status; (void)ctx;
     if (which == 0) { pthread_mutex_lock(&loaded_lock); const int64_t missed = ready_missed; pthread_mutex_unlock(&loaded_lock); return missed; }
     if (which == 2) { return __atomic_load_n(&kernel_runs, __ATOMIC_RELAXED); }
-    return &vok_function_unit_count ? vok_function_unit_count : 0;
+    int64_t linked = 0;
+    for (const UnitTable *table = atomic_load(&unit_tables); table; table = table->next) linked += table->count;
+    return linked;
 }
 static pthread_once_t functions_fork_once = PTHREAD_ONCE_INIT;
 #ifndef _WIN32
