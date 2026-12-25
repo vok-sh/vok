@@ -1066,7 +1066,13 @@ String methods:
   and after it, as in TypeScript.
 - `replaceLiteral` and `replaceAllLiteral` put the new text in as it is. Use them when the new text is not a constant.
 - `trim`, `trimStart`, `trimEnd` (the white space of TypeScript, with U+00A0 and U+FEFF), `padStart`, `padEnd`, `lastIndexOf`.
-- `toUpperCase` and `toLowerCase`. These change ASCII letters only.
+- `toUpperCase` and `toLowerCase` change letters of every script by Unicode's rules, as in TypeScript: `"straße"` becomes
+  `"STRASSE"`.
+- `asciiUpperCase` and `asciiLowerCase` change A to Z only. Use them for a name of a protocol, a file format or a language, such as
+  an HTTP header: by Unicode's rules the Kelvin sign (U+212A) becomes `k`, so two different names could be equal.
+- `localeCompare` gives the order for a reader: punctuation, digits, letters, with case and accents last. It is the order of
+  TypeScript's `localeCompare` with no language named. `<` compares code points. For the order of one language use
+  `vok/locale` `collator`.
 
 Functions:
 
@@ -1130,7 +1136,8 @@ Unicode 17.0.0. The tables are generated from the UCD (`tools/unicode`).
 - `isEmoji(grapheme: string): bool`: true for exactly one RGI emoji. It accepts basic emoji
   and the listed keycap, flag, tag, modifier and ZWJ sequences.
 
-The case methods of `vok/text` stay ASCII, for protocol text.
+The methods `toUpperCase` and `toLowerCase` of every string use these rules too. For protocol text use `asciiUpperCase` and
+`asciiLowerCase`.
 
 ### `vok/regex`
 
