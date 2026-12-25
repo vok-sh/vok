@@ -294,8 +294,10 @@ method, with no annotation, and compiles to a direct call.
   data files write points), and a wrong value throws a vok/json `JsonError`. JSON holds no code: a field of a
   function type (or an optional or a list of one) is left out when written, and starts undefined or empty when read,
   so a record of data and the code that uses it reads from a data file. Where no type is expected it reads a
-  `Json` value, which reads as in TypeScript: `o.x`, `o["x"]` and `o[i]` (null when missing), and it prints as JSON. A
-  class instance is not written or read yet.
+  `Json` value, which reads as in TypeScript: `o.x`, `o["x"]`, `o[i]` and `o.length`, `for (const it of o.items)`, and in a `.ts` file its text
+  is JavaScript's (`3,1`; in a `.vok` file it is JSON). It has no type to calculate or compare with: `Number(it.n) * 2` and
+  `String(it.name) === "a"` do, and `it.n * 2` is an error that says so. A missing field reads as null there, not `undefined`, so `Number` of
+  null is NaN. A loop over a missing field stops the program. A class instance is not written or read yet.
 - A type with a `property(name)` method reads any member it does not have through that method, as an index signature
   does: `Json`'s `o.x` is `o.property("x")`, and `process.env.HOME` is the environment's.
 - An object type `{ a: T; b?: U }` is a record of those fields; two of the same fields are one type. An object literal

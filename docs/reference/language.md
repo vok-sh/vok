@@ -1331,7 +1331,8 @@ starts with `#!`. A script imports its own files by relative path (`"./util.vok"
 
 ### `vok/json`
 
-- `Json` holds null, boolean, number, string, array and object (with ordered keys).
+- `Json` holds null, boolean, number, string, array and object (with ordered keys). `j.values()` and a `for...of` loop give an array's items,
+  an object's values or a string's characters, `j.toNumber()` (`Number(j)`) its number.
 - `parse(text)` gives `Json`, or throws a `JsonError` with its offset. `stringify(value)` gives text.
   They agree with JavaScript `JSON.parse` and `JSON.stringify`, but a lone surrogate escape
   becomes U+FFFD.
