@@ -295,9 +295,10 @@ method, with no annotation, and compiles to a direct call.
   comparator the items are in the order of their texts, as in TypeScript: `[10, 9].sort()` is `10,9`.
 - `new Map<K, V>()` with `set`, `get` (an `Option`), `has`, `delete`, `size`, `keys`, `values`, `forEach` and
   `merge`; `new Set<K>()` with `add`, `has`, `delete`, `size`, `values` and `forEach`. `NaN` is one key. `new Map([[k, v], ...])` and
-  `new Set([a, b])` start with those items, and `[...s]` spreads a Set (or a Map's values) as it spreads a Vec.
+  `new Set([a, b])` start with those items, and `[...s]` spreads a Set as it spreads a Vec. `[...m]` of a
+  Map gives its pairs in a `.ts` file, and its values in a `.vok` file: write `m.entries()` or `m.values()` there.
   `new Map()` takes its type arguments from the type expected. `m[k]` is `m.get(k)` and `m[k] = v` is `m.set(k, v)`.
-- `Array.from(x)` makes a Vec of a Vec, a Set, a Map's values or a string's characters (as `for...of` reads them), and `Array.from({ length: n }, (_, i) => f(i))` makes
+- `Array.from(x)` makes a Vec of what `for...of` reads: the items of a Vec or a Set, a Map's pairs (in a `.vok` file its values) or a string's characters, and `Array.from({ length: n }, (_, i) => f(i))` makes
   `n` items.
 - A regex literal `/a+b/u` is a vok/regex `Regex` (`test`, `exec`, `matchAll`, `replaceAll`, `split`), with no
   import. A pattern that does not compile is an error where it stands (`E_REGEX`). `re.exec(s)` is the match and its groups' text, `undefined`
