@@ -340,7 +340,8 @@ method, with no annotation, and compiles to a direct call.
   `padStart`, `toUpperCase`, `charAt`, `substring`, `localeCompare`, ... Numbers: `x.toFixed(digits)`.
 - TypeScript's ambient functions: `Math.max(a, b, ...)`, `Math.min`, `Math.max(...values)` (vok/math `maxOf`),
   `Math.PI`, `Math.E` and the other `Math`
-  functions (an integer argument is an `f64`; `Math.max` and `Math.min` of integers are integers), `Number.isInteger`,
+  functions (an integer argument is an `f64`; `Math.max` and `Math.min` of integers are integers, and NaN when an argument is NaN; of a 0
+  and a -0 that two variables hold, native code gives the second), `Number.isInteger`,
   `Number.isNaN`, `Number.isFinite`, `String(x)`, `Object.keys(record)` (the names of the fields that it has, in the order of
   its type: one written `name?: T` is there only with a value), and `parseInt(s, radix)` and
   `parseFloat(s)`, which give an `Option` (`parseInt(s) ?? 0`) where TypeScript gives `NaN`. `console.log` and `${x}`

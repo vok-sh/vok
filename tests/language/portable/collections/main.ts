@@ -63,3 +63,9 @@ const byNumber: Record<number, string> = {}; byNumber[3] = "c"; byNumber[1] = "a
 console.log(Object.keys(byNumber).join(), Object.values(byNumber).join());
 class Named { n = 1; }
 const kept = new Named(); console.log([new Named(), kept].indexOf(kept), [kept].includes(new Named()));
+// NaN of either number is the result of Math.max and Math.min; a 0 that is written is more than -0.
+const odd1: number = NaN; const low = [-1.5].map((x) => x * 0)[0]; const some = [1, NaN, 3];
+let largest = 0; for (const x of some) { largest = Math.max(largest, x); }
+console.log(largest, Math.max(1, odd1), Math.max(odd1, 1), Math.min(odd1, 1), Math.min(1, odd1), Math.max(1, 2, odd1), Math.min(1, odd1, 0));
+console.log(Math.max(...some), Math.min(...some), some.reduce((a, b) => Math.max(a, b), 0), Math.max(2, 3), Math.min(1.5, 2), Math.max(1.5, 2));
+console.log(1 / low, 1 / Math.max(0, low), 1 / Math.max(low, 0), 1 / Math.min(0, low), 1 / Math.min(low, 0));

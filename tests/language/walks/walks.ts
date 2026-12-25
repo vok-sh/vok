@@ -52,5 +52,7 @@ export function main(): void {
   let sunk = 0; down.forEach((x) => { sunk += x; lower(x); down.delete(x + 2); }); console.log(sunk, down.size);
   const marks: Record<string, number> = {}; for (const key of ["b", "10", "9", "01", "0"]) marks[key] = key.length;
   console.log(Object.keys(marks).join(), Object.values(marks).join()); for (const [k, v] of Object.entries(marks)) console.log(k, v);
+  const some = [1, NaN, 3]; let largest = 0; for (const x of some) largest = Math.max(largest, x);
+  console.log(largest, Math.max(1, some[1]), Math.min(some[1], 1), Math.max(...some), Math.min(...some), Math.max(2, 3));
 }
 main();
