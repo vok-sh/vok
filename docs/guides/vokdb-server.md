@@ -410,8 +410,11 @@ After stopping the service, run:
 `verify` checks log replay, stray files, every column block and the constraints without changing the stopped data. It exits with 0 when
 all is sound, with 1 and a `PROBLEM:` line for each damage, and with 3 when it found no damage but had too little memory for a check
 (`NOT CHECKED:`).
-`vok db salvage --dir DIR --keep COPY` copies the damaged database and truncates the log at
-the first bad frame. **Salvage can discard transactions.** Preserve the original, backups
+`vok db salvage --dir DIR --keep COPY` copies the damaged database and ends the log at
+the first bad frame, or at a record that is not of the commit it follows. `COPY` must exist and be empty. **Salvage discards each
+transaction after that place, the intact ones too**, and prints how many bytes it cut; they stay in `COPY`. In 0.5.2 and earlier, a load
+after a rolled-back load and a forced stop could write over the log of an answered load. Such a store does not open ("illegal byte
+sequence"). Salvage brings back the state before that load; only a backup or the archived log can have the rest. Preserve the original, backups
 and archived WAL before starting; compare the recovered state.
 `vok db repair --dir DIR --keep COPY` is for a database that does not open with "multiple live rows of table T have
 one canonical primary equality key": it copies the database, ends the older row of each such key and prints the keys.
