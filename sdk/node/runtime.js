@@ -78,6 +78,8 @@ export function result(f) {
 /** Function F as one that returns the Result of its call (result): a throwing function passed as a generic's
  * type-parameter value, whose call natively is that Result (projection.vok callArguments). */
 export function resulting(f) { return (...args) => result(() => f(...args)); }
+/** Comparator F, which gives TypeScript's number, as the SDK's sort asks it: whether its first argument goes first. */
+export function goesFirst(f) { return (a, b) => f(a, b) < 0; }
 const ABSENT = Symbol("absent");
 class Early { constructor(result) { this.result = result; } }
 /** `try o` of an Option: its value, or the enclosing function returns undefined (absent). */
@@ -423,7 +425,8 @@ export function copyRecord(v) {
  * Option is undefined, not null, and a tuple, a list or the object with `first` that 0.5.2 wrote, is its class. */
 export function typed(v, shape) {
     if (shape === 0 || v === undefined) { return v; }
-    if (shape.o !== undefined) { return v === null ? undefined : typed(v, shape.o); }
+    // `x?: T | null`, an Option in an Option: a null in the text is the null of T.
+    if (shape.o !== undefined) { return v === null ? (shape.o.o !== undefined ? null : undefined) : typed(v, shape.o); }
     if (v === null || typeof v !== "object") { return v; }
     if (shape.t !== undefined) {
         const parts = Array.isArray(v) ? v : Object.values(v);
