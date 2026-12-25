@@ -1035,7 +1035,8 @@ stays in your code: you read the numbers you know and skip the rest.
 
 `vok/grpc` runs gRPC on HTTP/2. A server is `Http.serve(listener, Grpc.service([Grpc.Method(path, handler)]))` over h2c, or over
 TLS that chose h2. A handler gets the request and its messages, sends replies with `replies.send` as it makes them, and returns a
-`Status`; the status goes out in the trailers (`Http.Exchange.trailers`). A client is `Grpc.dial(host, port)` (or `Grpc.use` on
+`Status`; the status goes out in the trailers (`Http.Exchange.trailers`). A method with one message each way is
+`Grpc.unary(path, handler)`: the handler gives the reply or throws a `Status`, and all of it leaves in one write (`Http.TRAILER`). A client is `Grpc.dial(host, port)` (or `Grpc.use` on
 a TLS stream) and `channel.call(path, messages, metadata)`, which sends the request messages and returns all replies: unary,
 client-streaming and server-streaming calls fit. A call whose requests and replies depend on each other while it runs is not
 supported. Messages are not compressed. `Http.openH2` is the HTTP/2 client under it.
