@@ -15,6 +15,9 @@ class Q {
 }
 class Slow { l: number[] = [1, 2, 3]; async run(): Promise<string> { let t = ""; for (const x of this.l) { t += x; await sleep(4); } return t; } }
 class More { added: number[] = [1, 2]; async run(): Promise<string> { let t = ""; for (const x of this.added) { t += x; await sleep(4); } return t; } }
+// Another method that the loop does not call adds to the same field.
+class Cart { goods: string[] = ["x", "y", "z"]; constructor() { this.put("w"); } put(i: string): void { this.goods.push(i); } remove(i: string): void { this.goods = this.goods.filter((v) => v !== i); } run(): string { let t = ""; for (const i of this.goods) { t += i; this.remove(i); } return t + this.goods.length; } }
+class Bag { goods2: string[] = ["x", "y"]; put(i: string): void { this.goods2.push(i); } remove(i: string): void { this.goods2 = this.goods2.filter((v) => v !== i); } run(): string { let t = ""; for (const i of this.goods2) { t += i; this.remove(i); } return t + this.goods2.length; } }
 class Items {
   slot: number[] = [1, 2, 3]; turned: number[] = [3, 2, 1]; summed: number[] = [1, 2, 3]; pairs: { n: number }[] = [{ n: 1 }, { n: 2 }]; byName = new Map<string, number>([["a", 1], ["b", 2]]);
   put(): void { this.slot[2] = 9; }
@@ -59,6 +62,7 @@ export async function main(): Promise<void> {
   const s = new Subs(); let fired = ""; s.subs.push(() => { fired += "a"; s.off(); }); s.subs.push(() => { fired += "b"; }); s.subs.push(() => { fired += "c"; }); s.fire(); console.log("subs", fired, s.subs.length);
   const slow = new Slow(); const p = slow.run(); await sleep(1); slow.l = [9]; console.log("awaits", await p, slow.l.length);
   const more = new More(); const r = more.run(); await sleep(1); more.added.push(3); console.log("added", await r, more.added.length);
+  console.log("cart", new Cart().run(), new Bag().run()); const bag = new Bag(); bag.put("z"); console.log("bag", bag.run());
   console.log("item", new Items().now()); const i = new Items(); const all = [i.slots(), i.turns(), i.sums(), i.ns(), i.names()]; await sleep(1);
   i.slot[2] = 7; i.turned.sort((a: number, b: number) => a - b); i.summed[2] += 5; [i.summed[0], i.summed[1]] = [i.summed[1], i.summed[0]]; i.pairs[1].n = 9; i.byName.set("c", 3);
   for (const one of all) { console.log("changed", await one); }
