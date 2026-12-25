@@ -569,6 +569,13 @@ function Conn.commitChunks(
         throw primary;
     }
 }
+/** What Conn.bulkRewrite did: `done`, the statement's result; or `few`, the target rows read, which the row path changes; or neither, and the row
+ * path reads them. */
+export type Rewritten = { done: Option<Rows>; few: Option<Rows>; };
+/** A chunked rewrite writes a log file of its own and syncs it on the engine's loop, where every write of the server waits. A statement that
+ * changes no more rows than this goes by the row path, whatever the size of its table: one row of a table of 110,000 took 23 ms, 190 at most,
+ * and 4 ms in one of 90,000. At 1,000 rows both paths take about the same time. */
+const FEW_REWRITTEN: i64 = 1000;
 export function Conn.bulkRewrite(
     self: mut Conn,
     e: mut Engine,
@@ -581,24 +588,33 @@ export function Conn.bulkRewrite(
     ctx: Ctx,
     params: Vec<Value>,
     backing: mut StatementBacking
-): Option<Rows> throws DbError {
-    if (!self.bulkMay(s, t, backing)) { return undefined; }
+): Rewritten throws DbError {
+    const no: Rewritten = { done: undefined, few: undefined };
+    if (!self.bulkMay(s, t, backing)) { return no; }
     const name = t.schema.name;
     if ((self.writing(e, name, false)).length > 0 || referencing(e, self.tx, name).length > 0) {
-        return undefined;
+        return no;
     }
-    let gb = self.binder(e); if ((self.guards(e, t, command, gb)).length > 0) { return undefined; }
+    let gb = self.binder(e); if ((self.guards(e, t, command, gb)).length > 0) { return no; }
     const fks = foreignKeys(e, self.tx, name);
     for (const c of cols) {
-        for (const k of t.schema.keys) { if (c === k) { return undefined; } }
+        for (const k of t.schema.keys) { if (c === k) { return no; } }
         for (const index of t.schema.indexes) {
-            if (index.unique) { for (const ic of index.columns) { if (ic === c) { return undefined; } } }
+            if (index.unique) { for (const ic of index.columns) { if (ic === c) { return no; } } }
         }
-        for (const fk of fks) { for (const fc of fk.cols) { if (fc === c) { return undefined; } } }
+        for (const fk of fks) { for (const fc of fk.cols) { if (fc === c) { return no; } } }
     }
     // A forwarding loop has no log to write the group to. It ran the row path instead and shipped an operation for each row,
     // which the engine applied one by one: an UPDATE of 400,000 rows held it 6 to 12 s, past any limit.
     if (self.ship) { throw dbError({ kind: "unsupported" }, "a bulk rewrite runs at the engine's loop"); }
+    // One scan counts the rows and gives them to either path: a count by a query of its own read a large table twice, and one ended by a LIMIT ran on
+    // one thread (1,100 rows of 3,000,000: 2.6 s in place of 0.3).
+    let first = emptyData([]); let streamed = self.rewriteTargets(e, s, t, command, values, params, first, backing);
+    let ahead: i64 = 0; for (const batch of first.batches) { ahead += batch.n; }
+    if (streamed === undefined && ahead <= FEW_REWRITTEN) {
+        let few = noRows(); for (const batch of first.batches) { for (const row of batchRows(batch, 0, batch.n)) { few.rows.push(row); } }
+        return { done: undefined, few };
+    }
     match (backing) {
         StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
             let storage = actor;
@@ -606,10 +622,12 @@ export function Conn.bulkRewrite(
             e.wall = self.now / 1000;
             try { begun = e.beginChunkedWithContext(self.tx, name, storage, policy); } catch {}
             if (begun === undefined) {
-                backing = {
-                    kind: "stored", actor: storage, policy, budget, grant, finite, delivery, construction
-                };
-                return undefined;
+                try { if (streamed !== undefined) { let open = streamed; self.closeSource(open, storage); } } finally {
+                    backing = {
+                        kind: "stored", actor: storage, policy, budget, grant, finite, delivery, construction
+                    };
+                }
+                return no;
             }
             let group = begun;
             backing = {
@@ -619,7 +637,7 @@ export function Conn.bulkRewrite(
             let outcome: Option<Rows> = undefined;
             let failure: DbError | undefined = undefined;
             try {
-                count = self.rewriteChunks(e, s, t, command, cols, values, checks, ctx, params, group, backing);
+                count = self.rewriteChunks(e, t, command, cols, checks, ctx, first, streamed, group, backing);
             } catch (error) { failure = error; }
             switch (backing.kind) {
                 case "stored": { const held = backing.actor; storage = held; break; }
@@ -654,26 +672,22 @@ export function Conn.bulkRewrite(
                 };
             }
             if (failure !== undefined) { throw failure; }
-            return outcome;
+            return { done: outcome, few: undefined };
         }
     }
 }
-/** The target rows of a bulk rewrite, page by page from their streamed scan, as chunks of new versions by columns (UPDATE,
- * stageRewritten) or of deletes; the number of rows changed. */
-function Conn.rewriteChunks(
+/** The scan of the rows that S changes, with their new VALUES (UPDATE): its first rows in FIRST, and the open stream when it has more. */
+function Conn.rewriteTargets(
     self: mut Conn,
     e: mut Engine,
     s: Statement,
     t: Table,
     command: string,
-    cols: Vec<i64>,
     values: Vec<Expr>,
-    checks: Vec<X>,
-    ctx: Ctx,
     params: Vec<Value>,
-    group: mut ChunkedTx,
+    first: mut Data,
     backing: mut StatementBacking
-): i64 throws DbError {
+): Option<SourceStream> throws DbError {
     const name = t.schema.name; const width = t.schema.columns.length; const deleting = command === "delete";
     let alias = s.alias;
     if (alias === "") { alias = name; }
@@ -695,15 +709,30 @@ function Conn.rewriteChunks(
     // The scan reads as `command` (Conn.targetsOf): no SELECT privilege is needed.
     self.target = name;
     self.command = command;
-    let first = emptyData([]);
-    let streamed: Option<SourceStream> = undefined;
     try {
         const planned = self.queryPlan(e, q, params, backing);
-        streamed = self.openSource(e, planned, params, first, backing);
+        return self.openSource(e, planned, params, first, backing);
     } finally {
         self.target = "";
         self.command = "";
     }
+}
+/** The target rows of a bulk rewrite, those in FIRST and then page by page from their streamed scan, as chunks of new versions by columns (UPDATE,
+ * stageRewritten) or of deletes; the number of rows changed. */
+function Conn.rewriteChunks(
+    self: mut Conn,
+    e: mut Engine,
+    t: Table,
+    command: string,
+    cols: Vec<i64>,
+    checks: Vec<X>,
+    ctx: Ctx,
+    first: mut Data,
+    streamed: mut Option<SourceStream>,
+    group: mut ChunkedTx,
+    backing: mut StatementBacking
+): i64 throws DbError {
+    const name = t.schema.name; const width = t.schema.columns.length; const deleting = command === "delete";
     let storage: StorageContext | undefined = undefined;
     let policy: ResourcePolicy | undefined = undefined;
     match (backing) {
