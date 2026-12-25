@@ -1079,7 +1079,8 @@ handshake offers it. `tests/sdk/http/http3.vok` and `tests/sdk/http/servetls.tes
 
 One rule judges the body of a request over every version (`Http.Intake`): a body of another size than its `Content-Length`, or one that
 is cut, is never given to a handler as a whole one; one that is held whole and is larger than `Http.MOST_BODY` gets 413, and one that
-comes too slowly (`Http.requestTimeLeft`) 408. One HTTP/2 or HTTP/3 connection holds at most `Http.MOST_HELD` bytes of unfinished bodies.
+comes too slowly (`Http.requestTimeLeft`) 408. One HTTP/2 or HTTP/3 connection holds at most `Http.MOST_HELD` bytes of unfinished bodies. The requests of
+one connection share a few tasks: a handler that waits delays no other, and one that faults resets its own stream only.
 
 ### Gateway
 
