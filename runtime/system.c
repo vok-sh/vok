@@ -3672,25 +3672,32 @@ int64_t vok_system_terminal_raw(int32_t *status, Vok_Context *context, int64_t s
 #endif
     return terminal_set((int)fd, &mode);
 }
-/* The local calendar (TZ, else the system's zone) at MS since 1970: its offset in seconds east of UTC, and into NAME the zone's
- * abbreviation. */
-static int64_t local_zone(int64_t ms, char name[40]) {
+/* The local calendar (TZ, else the system's zone) at MS since 1970: its offset in seconds east of UTC, and into NAME, unless
+ * it is NULL, the zone's abbreviation. */
+static int64_t local_zone(int64_t ms, char *name) {
     time_t seconds = (time_t)(ms / 1000 - (ms % 1000 < 0)); struct tm local;
 #if defined(_WIN32)
     /* The C library takes 1970 to 3000 alone: the calendar repeats after 400 years. Its names of zones are in the system's language and
      * code page: the offset is the name. */
-    const long long cycle = 12622780800LL; seconds = ((seconds % cycle) + cycle) % cycle; name[0] = 0;
+    const long long cycle = 12622780800LL; seconds = ((seconds % cycle) + cycle) % cycle; if (name) name[0] = 0;
     if (localtime_s(&local, &seconds)) return 0;
     const long long offset = (long long)_mkgmtime(&local) - (long long)seconds, size = offset < 0 ? -offset : offset;
-    snprintf(name, 40, "GMT%c%02lld:%02lld", offset < 0 ? '-' : '+', size / 3600, size / 60 % 60); return offset;
+    if (name) snprintf(name, 40, "GMT%c%02lld:%02lld", offset < 0 ? '-' : '+', size / 3600, size / 60 % 60);
+    return offset;
 #else
-    name[0] = 0; if (!localtime_r(&seconds, &local)) return 0;
-    snprintf(name, 40, "%s", local.tm_zone ? local.tm_zone : ""); return local.tm_gmtoff;
+    if (name) name[0] = 0;
+    if (!localtime_r(&seconds, &local)) return 0;
+    if (name) snprintf(name, 40, "%s", local.tm_zone ? local.tm_zone : "");
+    return local.tm_gmtoff;
 #endif
 }
-/* The local zone's offset at MS since 1970, in seconds east of UTC. */
+/* The local zone's offset at MS since 1970, in seconds east of UTC. Since 1980 clocks change at a quarter of an hour
+ * alone, and the C library reads the zone once: a thread keeps the offset of the quarter that it asked for last. */
 int64_t vok_system_local_offset(int32_t *status, Vok_Context *context, int64_t system, int64_t ms) {
-    (void)context; char name[40]; return find(status, system, 1u << SYSTEM) ? local_zone(ms, name) : 0;
+    (void)context; if (!find(status, system, 1u << SYSTEM)) return 0;
+    static __thread int64_t kept = INT64_MIN, offset; const int64_t quarter = ms / 900000 - (ms % 900000 < 0);
+    if (quarter != kept || ms < 315532800000) { offset = local_zone(ms, NULL); kept = quarter; }
+    return offset;
 }
 /* The local zone's abbreviation at MS since 1970: "KST". */
 void vok_system_local_zone(int32_t *status, Vok_Context *context, int64_t system, int64_t ms, Vok_SystemText *out) {
