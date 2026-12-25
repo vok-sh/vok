@@ -412,11 +412,13 @@ wrong, and Node may give another value there. These differ without an error:
 - A `.ts` file tells `null` from `undefined` by the written type, or by the alias that it names. `T | null` is never `undefined`,
   `T | undefined` and `x?: T` are never `null`, and `x?: T | null` (also a `Partial` of `x: T | null`) has both. So `=== null`,
   `=== undefined`, a spread, the default of a pattern, `JSON.stringify`, `console.log` and `${x}` answer as in Node, and `== null`
-  asks for both. A const with no written type is what its value is.
-- Where no written type says it, an empty value has no word of its own: the item of a list, an awaited result, `Map.get`, `a?.b`,
-  a type parameter, and a field of an object with no written type. There `=== null` and `=== undefined` are both true,
-  `console.log` and `${x}` give `undefined`, and `JSON.stringify` leaves the field out; Node may have `null`. Write the type
-  (`const x: T | null = await f();`), or ask with `== null`. A `.vok` file has one empty value: there `null` and `undefined` are
+  asks for both. A place with no written type is what its value is: a const, a field of an object, the item of a list, an awaited
+  result, `x as T | null`, `c ? x : null` and `x ?? null`. What `Map.get` and `find` lack is `undefined`.
+- `a?.b` of a `b: T | null` may be either one, and the value does not say which. `=== null`, `=== undefined`, `console.log` and
+  `${x}` of it are an error: ask for both (`== null`), or make it one of them first (`a?.b ?? null`).
+- The value of a type parameter and the item of a tuple with no written type have no word of their own. There `=== null` and
+  `=== undefined` are both true, and `console.log` and `${x}` give `undefined`; Node may have `null`. Write the type
+  (`const x: T | null = f(y);`), or ask with `== null`. A `.vok` file has one empty value: there `null` and `undefined` are
   the same.
 - A spread skips a field written `x?: T` that is `undefined`, also one that was written so, in a `.vok` file and in a compiled `.ts`
   file. With `const o: O = { n: undefined };`, `({ n: 1, ...o }).n` is `1` here and `undefined` in Node. After
