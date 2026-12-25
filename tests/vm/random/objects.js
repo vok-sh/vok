@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Random calls of the standard objects' methods with edge values: `objects.js SEED COUNT [ONLY]` prints one line a call, the same on each
-// host (objects.vok compares them). What the standard leaves open is not asked: the order of a sort whose comparison is no order, the last
+// host (compare.vok compares them). What the standard leaves open is not asked: the order of a sort whose comparison is no order, the last
 // digits of a Math function and of a large number in another radix, and how a lone surrogate sorts among other text.
 const [seed, count, only] = process.argv.slice(2).map(Number);
 let state = seed * 7919 + 1;
@@ -85,9 +85,11 @@ function source() {
 }
 for (let i = 0; i < count; i++) {
   const text = source(); if (only >= 0 && i !== only) continue;
-  // Not the engine's yet: a text pattern that is half a character, or empty before one, and a Map whose own iterator is replaced.
+  // Not the engine's yet: a text pattern that is half a character, or empty before one.
   if (/ud83d.ude00/.test(text) && /(replace|replaceAll|split|lastIndexOf|startsWith|endsWith)\('(\\ud|')/.test(text)) continue;
-  if (/new (Map|Set)/.test(text) && /defineProperty|assign|set\(/.test(text) && text.includes("Symbol.iterator")) continue; budget = 0; rounded = text.includes("Math)"); let got;
+  // V8 calls the elements of a sealed array configurable again after one of them is defined.
+  if (/defineProperty\(Object\.(seal|freeze)/.test(text)) continue;
+  budget = 0; rounded = text.includes("Math)") || text.includes(" ** "); let got;
   try { got = show((0, eval)("'use strict'; " + text)); } catch (e) { got = "throws " + (e && e.name); }
   console.log(i + " " + text.replace(/[^\x20-\x7e]/g, "?") + "  =>  " + got.slice(0, 600));
 }
