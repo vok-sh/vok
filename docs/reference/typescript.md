@@ -60,8 +60,6 @@ allowed only when nothing else holds the value: no other name, argument or lambd
 Otherwise the `const` stays constant, because a copy would not see the change that TypeScript shows.
 
 An object spread can call a function: `{ ...defaults(), b: 5 }`. The call runs once, in its place, as in TypeScript.
-An optional field that is `undefined` counts as absent, also where it was written: `{ n: 1, ...o }` keeps `n: 1` when `o.n` is `undefined`.
-A Vok record does not record whether the field was written.
 The compiler refuses it after a field of the same object that calls something or that holds `&&`, `||`, `??` or `?:`. Bind
 the call to a `const` first there.
 
@@ -391,6 +389,10 @@ wrong, and Node may give another value there. These differ without an error:
 - `JSON.stringify` writes the fields in the order of the type. A field written `x: T | null` gives `null` when it is empty. A field
   whose type has another name (`type Maybe = string | null`), a field `x?: T | null`, and a field of an object with no written
   type are left out.
+- A spread skips an optional field that is `undefined`, also one that was written so, in a `.vok` file and in a compiled `.ts`
+  file. With `const o: O = { n: undefined };`, `({ n: 1, ...o }).n` is `1` here and `undefined` in Node. After
+  `b.n = undefined;`, `({ ...a, ...b }).n` is `a.n` here and `undefined` in Node. To clear a field, write it after the spread:
+  `{ ...a, ...b, n: undefined }` and `{ ...d, n: maybe }` are the same in both.
 
 A type-only import is `import type {T} from "..."` or `import {type T, f} from "..."`: Node fails at load on a type
 name that a module does not export as a value. Imports name a package as Node resolves it: `vok/json`, `@vok/app`,
