@@ -1,0 +1,78 @@
+---
+title: Admission
+description: Decide who may make an account in your app, with a policy, invitations, a confirmed waiting list and an operator's page.
+---
+# Admission
+
+`Admission` of `@vok/app` decides who may enter an app. It has a policy, invitations and a waiting list. It stands behind
+[entry by email](auth.md#entry-by-email), so the address, the person check, the mail and its limits are those of `Auth`.
+Every way to make an account passes one gate: the mail, a password, a provider and a team's single sign-on.
+
+## Add it to an app
+
+Install the tables with `db.install(Admission.shapes())`. The app gives its name, its words and its functions, and
+`Admission.guard` puts the admission in front of an `Auth.Site`. The following is an integration fragment; `base`, `send`
+and `render` belong to the host app. `tests/app/admission.test.vok` holds a complete site:
+
+```ts
+const admission: Admission.Admission<Ctx> = {
+    name: "Club", pitch: "A place for members.", origin: "https://club.example", secret,
+    policy: Admission.BY_INVITATION, codes: "CL", topics: [{ id: "phone", title: "Club for phones" }],
+    db: (c) => c.db, post: (c, message) => send(c, message),
+    page: (c, request, title, body, status) => render(c, request, title, body, status),
+    operator: { path: "/operator", key: operatorKey, acted: (c, act, subject) => audit(c, act, subject) },
+};
+const site = Admission.guard(base, admission, (c, letter) => send(c, codeMail(letter)));
+const routes = Auth.routes(site).concat(Admission.routes(admission));
+```
+
+## The policy
+
+`Admission.OPEN` lets everyone make an account, `Admission.BY_INVITATION` a person with an invitation or an approval, and
+`Admission.CLOSED` nobody new. The operator changes it on the page, and the new value holds at the next request. People who
+have an account always sign in.
+
+## Invitations
+
+One kind of record serves a member's code, a link for many people (`uses`) and an invitation for one address (`email`).
+An invitation can end (`expires`) and can be withdrawn. A code has 60 random bits, and ten wrong codes stop a client for 15
+minutes.
+
+- `/invite/CODE` says who invites, and to what. The browser keeps the code, so the person types it nowhere.
+- `/invite` takes a code that a person types. A used, old, withdrawn or unknown one says so and offers the list.
+- The use, the account and the claim are one transaction. When two people take the last use at the same time, one gets the
+  account. When the account is not made, the use is not taken.
+- With `gifts`, a new member gets invitations to give, and more when all are used.
+
+An invitation to a team ([teams](auth.md#teams-and-roles)) is another record. It gives a role in a team that exists, and it
+makes no account.
+
+Two functions of the app join invitations to something else, such as an order:
+
+- `owed(db, email)` gives the invitation that an address has a right to. Its owner gets the account at once, without the link and
+  without the list. `Admission.codeFrom(rule, secret)` gives the same code each time, so one order makes one invitation.
+- `holds(db, invitation)` says whether what stands behind an invitation is still true. A refund then closes the uses that are left,
+  and takes no account away.
+
+`CLOSED` refuses these people too, so an app that sells accounts does not close.
+
+## The waiting list
+
+An address joins the list after its owner confirmed it, once for each mailbox and topic. `topics` names the other things
+that people wait for. The states are `unconfirmed`, `waiting`, `invited`, `joined` and `left`. An `unconfirmed` entry is one
+that an app brought from an older list: it is not approved, and it gets no mail.
+
+- An approval makes an invitation for that address and mails it once.
+- The page after joining and the invitation mail have a link to leave the list. The person can also delete the entry there.
+- `Admission.erase(db, email, person)` deletes what is kept of a person. Call it when an account is deleted.
+- `erased` tells the app that a person or the operator deleted an entry, so the app deletes its own copies.
+- No page tells how many people wait, or a place in the list.
+
+## The operator's page
+
+`operator` serves one page at its `path`. The key opens it for 8 hours, and a program can send the key as a Bearer token.
+The page sets the policy, searches the list, approves one person or the next ones, makes and withdraws invitations, and
+shows where people come from. `acted` gets each act for the app's own record.
+
+The page also shows the steps of the entry for 14 days: the check shown, passed and refused, the service down, mails sent
+and codes used. They are numbers, without addresses. `Auth.Site.counted` gives an app the same steps.

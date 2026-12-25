@@ -184,6 +184,11 @@ Any page of the site shows the same field with the `EmailEntry` component. It is
 - `/auth/sign-up` leads to the sign-in page, because an account is made after its address is confirmed.
 - Send `mail` after the answer (in a task). The time that a mail service takes would tell who has an account.
 
+- `gate` is `joins` in one transaction with the account: what the app writes there and the account are kept together, or neither is.
+- `counted` gets each step of an entry (shown, passed, refused, down, mailed, used), without an address.
+
+[Admission](admission.md) gives a site its invitations and its waiting list with these hooks.
+
 ### The person check
 
 `human` is a `Verifier`. `Auth.turnstile(siteKey, secret, hosts)` is the one for Cloudflare Turnstile: the server checks the
