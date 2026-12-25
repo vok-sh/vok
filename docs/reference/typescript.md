@@ -284,7 +284,7 @@ method, with no annotation, and compiles to a direct call.
   and keeps the groups of the pattern, as in TypeScript. `replace` and `replaceAll` read `$$`, `$&`, `` $` `` and `$'` in the new text (`$1` and
   `$<name>` too with a pattern); in a `.vok` file `replaceLiteral` and `replaceAllLiteral` put a text in as it is.
 - `JSON.stringify(x)` writes any value whose type is known: a record as an object of its fields (an `undefined` field
-  is left out), a union's case with its `kind`, an untagged union's case as its value, a Vec as an array, a
+  is left out, and an empty field written `T | null` is `null`), a tuple as an array, a union's case with its `kind`, an untagged union's case as its value, a Vec as an array, a
   `Map<string, V>` as an object and `undefined` as `null`. `JSON.stringify(x, null, n)` indents. `JSON.parse(s)` reads
   the type expected (`const u: User = JSON.parse(s);`): a missing field is an error unless its type takes `undefined`,
   an unknown field is skipped, a record also reads from an array of its fields in order (`[3, 4]` for a `Point`, as
@@ -384,8 +384,9 @@ wrong, and Node may give another value there. These differ without an error:
 - A file with `function main()` that nothing calls runs `main` here, and does nothing in Node. End it with `main();`, which runs it
   once in both.
 - A list, a map or a record is a value: `let items = this.items; items.push(x)` changes the copy. Change `this.items`.
-- `JSON.stringify` leaves out a field that is `null`, writes a tuple as `{"first":...,"second":...}`, and writes the fields
-  in the order of the type.
+- `JSON.stringify` writes the fields in the order of the type. A field written `x: T | null` gives `null` when it is empty. A field
+  whose type has another name (`type Maybe = string | null`), a field `x?: T | null`, and a field of an object with no written
+  type are left out.
 
 A type-only import is `import type {T} from "..."` or `import {type T, f} from "..."`: Node fails at load on a type
 name that a module does not export as a value. Imports name a package as Node resolves it: `vok/json`, `@vok/app`,

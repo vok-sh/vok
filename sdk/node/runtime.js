@@ -415,6 +415,35 @@ export function copyRecord(v) {
     for (const key of Object.keys(v)) { out[key] = copy(v[key]); }
     return out;
 }
+/** V, a value JSON.parse made, as a value of the type whose SHAPE is given (compiler projection jsonShape): an empty
+ * Option is undefined, not null, and a tuple, a list or the object with `first` that 0.5.2 wrote, is its class. */
+export function typed(v, shape) {
+    if (shape === 0 || v === undefined) { return v; }
+    if (shape.o !== undefined) { return v === null ? undefined : typed(v, shape.o); }
+    if (v === null || typeof v !== "object") { return v; }
+    if (shape.t !== undefined) {
+        const parts = Array.isArray(v) ? v : Object.values(v);
+        return new shape.t(...shape.i.map((item, k) => typed(parts[k], item)));
+    }
+    if (shape.v !== undefined) {
+        if (Array.isArray(v)) { for (let i = 0; i < v.length; i++) { v[i] = typed(v[i], shape.v); } }
+        return v;
+    }
+    const fields = shape.f !== undefined ? (shape.fields ??= shape.f()) : (shape.cases ??= shape.u())[v.kind];
+    const empty = [];
+    for (const key in fields) {
+        if (key in v) { v[key] = typed(v[key], fields[key]); }
+        if (fields[key].n === true) { empty.push(key); }
+    }
+    // Written as JSON again, it writes null for these, as a record that the program built does (projection scriptFields).
+    if (empty.length > 0) { Object.setPrototypeOf(v, fields[NULLED] ??= nulled(empty)); }
+    return v;
+}
+const NULLED = Symbol("nulled");
+function nulled(keys) {
+    const toJSON = function () { const out = { ...this }; for (const key of keys) { out[key] ??= null; } return out; };
+    return Object.create(Object.prototype, { toJSON: { value: toJSON } });
+}
 /** The items of Vec V, each a copy: a loop binding that changes its item in place (projection changedItems). */
 export function copies(v) { return v.map(copy); }
 /** The items of V, each a copy as it comes: the loop's body changes V in place (compiler kept.vok). */
