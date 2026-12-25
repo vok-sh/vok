@@ -364,7 +364,7 @@ unit reads can differ from Node and Bun when their boundary splits a surrogate p
 | `function f(): T throws E` | `function f(): Throws<T, E>` |
 | `function add(o: mut Order)` | `function add(o: Mut<Order>)` |
 | `a / b` of two integers truncates | refused: give the operands the type `number`; `Math.trunc(a / b)` drops the fraction |
-| `<<`, `>>`, `&`, `\|`, `^` of 64-bit integers | refused: JavaScript's bit operators are 32-bit |
+| `<<`, `>>`, `&`, `\|`, `^` of 64-bit integers | refused: JavaScript's bit operators are 32-bit. Declare the value a `number`, and they work as in Node |
 | `a === b` of records or Vecs compares content | refused: write `equals(a, b)` (vok/core) |
 | `a + b` of records is `a.add(b)` | refused: write the method |
 | decorators, `enum`, `namespace`, parameter properties | refused: Node does not run them |
