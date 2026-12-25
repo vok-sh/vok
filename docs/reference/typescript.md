@@ -307,7 +307,8 @@ method, with no annotation, and compiles to a direct call.
 - `Record<K, V>` is `Map<K, V>`: an object literal where one is expected fills it (`{ "&": "&amp;", id: "x" }`, `{ [k]: v }`, `{}`
   empty), and `Object.keys`, `Object.values` and `Object.entries` of it are its keys, values and pairs. Over a record
   type, `Partial<T>` makes each field an `Option`, `Readonly<T>` is `T`, and `Pick<T, "a" | "b">` and `Omit<T, "a">`
-  keep those fields or the others.
+  keep those fields or the others. A type with no name of its own, such as `Partial<T>` or `{ n: number | undefined }`, does not say
+  whether an empty field was written `undefined` or left out: `Object.keys` and `JSON.stringify` leave it out.
 - `new X(...)` calls the function `newX(...)`. `new ns.X(...)` calls the exported `newX` of the module that `ns` names.
   A `const` made by `new` changes in place as one made by a literal does.
 - A method with no other parameter also reads as a property: `m.size`.
@@ -316,7 +317,8 @@ method, with no annotation, and compiles to a direct call.
 - TypeScript's ambient functions: `Math.max(a, b, ...)`, `Math.min`, `Math.max(...values)` (vok/math `maxOf`),
   `Math.PI`, `Math.E` and the other `Math`
   functions (an integer argument is an `f64`; `Math.max` and `Math.min` of integers are integers), `Number.isInteger`,
-  `Number.isNaN`, `Number.isFinite`, `String(x)`, `Object.keys(record)` (its field names), and `parseInt(s, radix)` and
+  `Number.isNaN`, `Number.isFinite`, `String(x)`, `Object.keys(record)` (the names of the fields that it has, in the order of
+  its type: one written `name?: T` is there only with a value), and `parseInt(s, radix)` and
   `parseFloat(s)`, which give an `Option` (`parseInt(s) ?? 0`) where TypeScript gives `NaN`. `console.log` and `${x}`
   print an `Option` as its value or `undefined`.
 - Import the rest by name: `vok/text` (`parseI64`, a union by `kind`: `"ok"`, `"invalid"`, `"overflow"`,
