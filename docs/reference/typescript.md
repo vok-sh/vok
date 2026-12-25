@@ -227,7 +227,10 @@ as in TypeScript: `() => 7` where `(n: i64) => i64` is expected ignores `n`.
 A module constant that is an arrow function (`const inc = (x: i64) => x + 1;`) is a function declaration.
 
 **Console**: `console.log(a, b)` (also `info`, `debug`, `trace`) prints its arguments joined by spaces, and
-`console.error` and `console.warn` print them on standard error. An `async` function may return `Promise<void>`.
+`console.error` and `console.warn` print them on standard error. A value has the form that Node gives it: `P { x: 1 }` for an instance
+of class `P`, one item a line past 80 characters, `[Object]` past three levels. The marks `%s %d %i %f %j %o %O %c %%` work when the
+first argument is a string literal. Three things differ: a `Record` prints as the `Map` it is, an object that holds itself prints as
+its class name where Node writes `[Circular *1]`, and an `Error` prints with no stack (`[Error: no such file]`). An `async` function may return `Promise<void>`.
 
 **Process globals** are vok/node's, with no import and no System parameter:
 - `fetch(url)` and `fetch(url, { method, body })` give a response with `status`, `ok`, `headers`, `text()` and `json()`;
