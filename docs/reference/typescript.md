@@ -327,7 +327,8 @@ method, with no annotation, and compiles to a direct call.
   string { … } }` is a field of that function. `Uint8Array` is `bytes`. `View` and `MutableView`
   are names as any other (the memory views are Vok's only).
 - `Record<K, V>` is `Map<K, V>`: an object literal where one is expected fills it (`{ "&": "&amp;", id: "x" }`, `{ [k]: v }`, `{}`
-  empty), and `Object.keys`, `Object.values` and `Object.entries` of it are its keys, values and pairs. Over a record
+  empty), and `Object.keys`, `Object.values` and `Object.entries` of it are its keys, values and pairs, in the order of JavaScript: the
+  integer keys first, the smallest first, then the others as they were added. `JSON.stringify` of it writes them as they were added. Over a record
   type, `Partial<T>` makes each field an `Option`, `Readonly<T>` is `T`, and `Pick<T, "a" | "b">` and `Omit<T, "a">`
   keep those fields or the others. A type with no name of its own, such as `Partial<T>` or `{ n: number | undefined }`, does not say
   whether an empty field was written `undefined` or left out: `Object.keys` and `JSON.stringify` leave it out.
@@ -399,6 +400,7 @@ unit reads can differ from Node and Bun when their boundary splits a surrogate p
 | `a / b` of two integers truncates | refused: give the operands the type `number`; `Math.trunc(a / b)` drops the fraction |
 | `<<`, `>>`, `&`, `\|`, `^` of 64-bit integers | refused: JavaScript's bit operators are 32-bit. Declare the value a `number`, and they work as in Node |
 | `a === b` of records or Vecs compares content | refused: write `equals(a, b)` (vok/core) |
+| `includes`, `indexOf` and `lastIndexOf` of a list of records or Vecs compare content | refused: write `some((x) => equals(x, value))` or `findIndex(...)` |
 | `a + b` of records is `a.add(b)` | refused: write the method |
 | decorators, `enum`, `namespace`, parameter properties | refused: Node does not run them |
 | `declare function f(): T` of a native function | refused: a native function belongs in a `.vok` file |

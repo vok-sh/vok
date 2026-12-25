@@ -50,5 +50,7 @@ export function main(): void {
   few.forEach((v, k) => { if (k < 14) { few.set(k + 3, v % 5); } if (k % 4 === 0) few.delete(k - 1); }); console.log([...few.keys()].join());
   const down = new Set<number>([20]); const lower = (x: number) => { if (x > 11) down.add(x - 2); };
   let sunk = 0; down.forEach((x) => { sunk += x; lower(x); down.delete(x + 2); }); console.log(sunk, down.size);
+  const marks: Record<string, number> = {}; for (const key of ["b", "10", "9", "01", "0"]) marks[key] = key.length;
+  console.log(Object.keys(marks).join(), Object.values(marks).join()); for (const [k, v] of Object.entries(marks)) console.log(k, v);
 }
 main();

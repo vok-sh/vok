@@ -54,3 +54,12 @@ class Graph {
     }
 }
 console.log(new Graph().from("a"));
+// The integer keys of a record come first, the smallest first; "01", "-1" and 2^32 - 1 are no integer keys.
+const marks: Record<string, number> = {};
+for (const key of ["b", "10", "9", "01", "-1", "4294967295", "4294967294", "0", "a"]) { marks[key] = key.length; }
+console.log(Object.keys(marks).join(), Object.values(marks).join());
+for (const [key, value] of Object.entries(marks)) { console.log(key, value); }
+const byNumber: Record<number, string> = {}; byNumber[3] = "c"; byNumber[1] = "a";
+console.log(Object.keys(byNumber).join(), Object.values(byNumber).join());
+class Named { n = 1; }
+const kept = new Named(); console.log([new Named(), kept].indexOf(kept), [kept].includes(new Named()));
