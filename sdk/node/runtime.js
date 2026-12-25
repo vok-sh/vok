@@ -421,6 +421,8 @@ export function copyRecord(v) {
     for (const key of Object.keys(v)) { out[key] = copy(v[key]); }
     return out;
 }
+/** The value of the JSON text T; where it is none, PARSE (vok/json) throws the error that a Vok catch takes. */
+export function parsed(parse, t) { try { return JSON.parse(t); } catch (e) { parse(t); throw e; } }
 /** V, a value JSON.parse made, as a value of the type whose SHAPE is given (compiler projection jsonShape): an empty
  * Option is undefined, not null, and a tuple, a list or the object with `first` that 0.5.2 wrote, is its class. */
 export function typed(v, shape) {

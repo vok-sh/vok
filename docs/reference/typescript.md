@@ -93,8 +93,9 @@ member is one where `A | B | undefined` is expected. `${x}` and `String(x)` of a
 as `kind` narrows a union: inside the `if`, and after an `if` that returns, once one member is left. `typeof` names
 `"number"`, `"boolean"`, `"string"` or `"object"` (every other type), so two members of one name (`number | i64`, two
 records) are an error: use a union with `kind`. `typeof x` is only compared with a name. In a `.ts` file
-`x instanceof T` is whether the type of `x` is `T`, which the compiler knows: a type has no subtypes, and the
-`catch (error)` of a function that throws `Error` holds one.
+`x instanceof T` is whether the type of `x` is `T`, which the compiler knows: a type has no subtypes. What a
+`catch (error)` holds is an `Error` for a failure of the platform (`JSON.parse`, `new URL`), and `TypeError`, `RangeError`
+and `SyntaxError` are an `Error` with that `name`, which `error instanceof SyntaxError` asks.
 
 A **tuple** `[A, B]` (up to six items, labels allowed) is `Tuple2<A, B>` of vok/core. `[a, b]` makes one where it is
 expected, and where nothing is expected its items have different types (`new Map([["a", 1]])`); integers beside a
