@@ -1940,7 +1940,8 @@ PostgreSQL protocol v3 over a `System` `Stream`.
 ### `vok/sql/sqlite`
 
 The same shape as `vok/sql/postgres`, over the system SQLite library. The program does not link it: the first call
-loads `libsqlite3.so.0`, `libsqlite3.dylib` or `winsqlite3.dll`, and faults R015 when the system has none.
+loads `libsqlite3.so.0`, `libsqlite3.dylib` or `winsqlite3.dll`. When the system has none, `open` throws a
+`SqliteError` of code 0 that says how to install it.
 
 - `open(path)` creates the database when it is missing. Use `":memory:"` for a database in
   memory. It returns a `Database`.
