@@ -210,6 +210,7 @@ These calls gave another result without an error:
 - **Links between objects in JavaScript output** (the script of an app's page). When one object of a class refers to another in a field, a change of the first object copied the second one and broke the link, and objects that refer to each other stopped the script. Native programs were right.
 - **Values that JavaScript output has read.** After `const x = v[0]; v[0].n = 9;`, `x.n` changed too, and a new value for a `let` that an arrow function uses could write over the old object. A value that was read now stays as it was. Native programs were right.
 - **Ranges in JavaScript output.** `x.slice(0, 9)` of a list with three items stopped with R001. It now ends at the last item, as the reference says and as a native program does.
+- **A join on a primary key of several columns, in VokDB.** It could also use rows that do not match the condition, in a `SELECT` and in a statement that changes rows.
 - **The sign-up page of `@vok/app`.** It no longer promises free credits: every app with passwords showed "Includes $1.00 in free credits". Build the app again and the line is gone. A line under the title appears only when the app sets `signUpNote`.
 - **Forms with their own script.** The page client of `@vok/app` no longer sends a form whose `submit` event the page's own script takes.
 - **Free space on CephFS.** `statFs` and `vok component add` work on a file system that does not count its free files. `statFs` gives -1 for a number that the file system does not know.
@@ -250,7 +251,7 @@ These calls gave another result without an error:
 - **`decimal.js` and `bignumber.js`.** The test suites of these two packages run on the engine of `vok`.
 
 ## Known limits
-- **One list in two places.** In a compiled `.ts` file, `this.a = x; this.b = x;`, or `saved.push(cur)` in one method and `cur.push(n)` in another, makes two lists; Node has one. The compiler does not find every such program. Keep the list in one place and read it from there, or make it a field of a class whose object you share.
+- **One list in two places.** In a compiled `.ts` file, `this.a = x; this.b = x;`, or `saved.push(cur)` in one method and `cur.push(n)` in another, makes two lists; Node has one. The same holds for `const t = s; s = { ...s, n: 1 }; s.xs.push(2);`: `t.xs` keeps its old items. The compiler does not find every such program. Keep the list in one place and read it from there, or make it a field of a class whose object you share.
 - **A module list that its own new value shortens.** `g[1] = cut();`, where `cut` takes an item out of `g`, can stop with fault R001; 0.5.2 and Node give the value. Write `const v = cut(); g[1] = v;` when the place still exists.
 - **Whole numbers that grow past 2^63.** `let h = 1;` that is doubled 70 times stops with fault R003, as in 0.5.2; Node goes on with a rounded number. Write the type `number`.
 - **A second `await` of one Promise.** In a compiled `.ts` file, `const p = load(); await p; await p;` stops at the second one with fault R014, as in 0.5.2; Node gives the value again. This is common where several functions wait for one configuration. Wait once and keep the value: `const config = await load();`, and use `config` in each of them.
