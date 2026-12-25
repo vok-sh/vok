@@ -375,6 +375,8 @@ unit reads can differ from Node and Bun when their boundary splits a surrogate p
 `number`. Most programs print the same here and on Node and Bun. A program that faults here (an overflow, a bad index) is
 wrong, and Node may give another value there. These differ without an error:
 
+- A file with `function main()` that nothing calls runs `main` here, and does nothing in Node. End it with `main();`, which runs it
+  once in both.
 - A list, a map or a record is a value: `let items = this.items; items.push(x)` changes the copy. Change `this.items`.
 - `JSON.stringify` leaves out a field that is `null`, writes a tuple as `{"first":...,"second":...}`, and writes the fields
   in the order of the type.
