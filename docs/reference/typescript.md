@@ -442,8 +442,8 @@ wrong, and Node may give another value there. These differ without an error:
   (`on && s.forEach(...)`) a callback that adds or removes another entry than its own is an error: write `if (on) { s.forEach(...); }`.
   Where a function may give the variable or the field another Map or Set while a loop over it runs, `W_TWO_NAMES` says so.
 - A `for...of` over a list reads the list as it is on each turn, also where a function that the body calls changes it, and goes on in the first list
-  when the variable is given another one. Where such a function may do both, `W_TWO_NAMES` says so. `list.forEach` reads the items that the list
-  had at its start.
+  when the variable is given another one. Where such a function may do both, `W_TWO_NAMES` says so. `list.forEach`, `map` and the like read the
+  items that the list had at its start; `W_TWO_NAMES` says where the callback, or a function that it calls, changes one that is still to come.
   The element of a loop is a copy where it is a record: `W_TWO_NAMES` says where the body reads it after an `await` and other code changes such an item
   in the list (`this.rows[0].n = 1`).
 - `<` and `>` of two texts compare their characters by code point. Node compares UTF-16 units, so a character past U+FFFF (an emoji) is
