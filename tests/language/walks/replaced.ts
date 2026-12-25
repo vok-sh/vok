@@ -4,7 +4,10 @@
 // A loop goes on in the list, Map, Set or text that it began with when the variable or field is given another one while it runs: by the
 // body, by an arrow or function that it calls, by a callback, or by other code while the body awaits. A change of what is in it is met.
 type State = { items: number[] };
-const sleep = (n: number): Promise<void> => new Promise<void>((r) => setTimeout(r, n));
+// Each loop that waits stands at the gate until main has made its change, so no timer decides the order.
+let opened = false;
+const tick = (): Promise<void> => new Promise<void>((r) => setTimeout(r, 1));
+async function gate(): Promise<void> { while (!opened) { await tick(); } }
 class Q {
   l: number[] = [1, 2, 3]; m = new Map<string, number>([["a", 1], ["b", 2]]);
   reset(): void { this.l = [8]; this.m = new Map(); }
@@ -13,8 +16,8 @@ class Q {
   keys(): string { let t = ""; for (const k of this.m.keys()) { t += k; this.reset(); } return t; }
   each(): string { let t = ""; this.l.forEach((x) => { t += x; this.reset(); }); this.l = [4, 5]; return t + this.l.map((x) => { this.reset(); return x; }).join(); }
 }
-class Slow { l: number[] = [1, 2, 3]; async run(): Promise<string> { let t = ""; for (const x of this.l) { t += x; await sleep(4); } return t; } }
-class More { added: number[] = [1, 2]; async run(): Promise<string> { let t = ""; for (const x of this.added) { t += x; await sleep(4); } return t; } }
+class Slow { l: number[] = [1, 2, 3]; async run(): Promise<string> { let t = ""; for (const x of this.l) { t += x; await gate(); } return t; } }
+class More { added: number[] = [1, 2]; async run(): Promise<string> { let t = ""; for (const x of this.added) { t += x; await gate(); } return t; } }
 // Another method that the loop does not call adds to the same field.
 class Cart { goods: string[] = ["x", "y", "z"]; constructor() { this.put("w"); } put(i: string): void { this.goods.push(i); } remove(i: string): void { this.goods = this.goods.filter((v) => v !== i); } run(): string { let t = ""; for (const i of this.goods) { t += i; this.remove(i); } return t + this.goods.length; } }
 class Bag { goods2: string[] = ["x", "y"]; put(i: string): void { this.goods2.push(i); } remove(i: string): void { this.goods2 = this.goods2.filter((v) => v !== i); } run(): string { let t = ""; for (const i of this.goods2) { t += i; this.remove(i); } return t + this.goods2.length; } }
@@ -22,11 +25,11 @@ class Items {
   slot: number[] = [1, 2, 3]; turned: number[] = [3, 2, 1]; summed: number[] = [1, 2, 3]; pairs: { n: number }[] = [{ n: 1 }, { n: 2 }]; byName = new Map<string, number>([["a", 1], ["b", 2]]);
   put(): void { this.slot[2] = 9; }
   now(): string { let t = ""; for (const x of this.slot) { t += x; this.put(); } return t; }
-  async slots(): Promise<string> { let t = ""; for (const x of this.slot) { t += x; await sleep(4); } return t; }
-  async turns(): Promise<string> { let t = ""; for (const x of this.turned) { t += x; await sleep(4); } return t; }
-  async sums(): Promise<string> { let t = ""; for (const x of this.summed) { t += x; await sleep(4); } return t; }
-  async ns(): Promise<string> { let t = ""; for (const p of this.pairs) { t += p.n; await sleep(4); } return t; }
-  async names(): Promise<string> { let t = ""; for (const [k] of this.byName) { t += k; await sleep(4); } return t; }
+  async slots(): Promise<string> { let t = ""; for (const x of this.slot) { t += x; await gate(); } return t; }
+  async turns(): Promise<string> { let t = ""; for (const x of this.turned) { t += x; await gate(); } return t; }
+  async sums(): Promise<string> { let t = ""; for (const x of this.summed) { t += x; await gate(); } return t; }
+  async ns(): Promise<string> { let t = ""; for (const p of this.pairs) { t += p.n; await gate(); } return t; }
+  async names(): Promise<string> { let t = ""; for (const [k] of this.byName) { t += k; await gate(); } return t; }
 }
 class Subs { subs: (() => void)[] = []; off(): void { this.subs = this.subs.filter((_, i) => i > 0); } fire(): void { for (const f of this.subs) { f(); } } }
 class T { kids: T[] = []; n: number; constructor(n: number) { this.n = n; } }
@@ -60,11 +63,11 @@ export async function main(): Promise<void> {
   t = ""; for (const x of shared) { t += x; deep(); } console.log("module", t, shared.length); word = "abc"; t = ""; for (const c of word) { t += c; turnShared(); } console.log("word", t, word);
   const w = new W(); const a = new T(1); a.kids = [new T(2), new T(3)]; w.cur = a; const go = (x: T): void => { w.cur = x; }; let n = 0; for (const k of w.cur!.kids) { n += k.n; go(k); } console.log("tree", n);
   const s = new Subs(); let fired = ""; s.subs.push(() => { fired += "a"; s.off(); }); s.subs.push(() => { fired += "b"; }); s.subs.push(() => { fired += "c"; }); s.fire(); console.log("subs", fired, s.subs.length);
-  const slow = new Slow(); const p = slow.run(); await sleep(1); slow.l = [9]; console.log("awaits", await p, slow.l.length);
-  const more = new More(); const r = more.run(); await sleep(1); more.added.push(3); console.log("added", await r, more.added.length);
+  opened = false; const slow = new Slow(); const p = slow.run(); await tick(); slow.l = [9]; opened = true; console.log("awaits", await p, slow.l.length);
+  opened = false; const more = new More(); const r = more.run(); await tick(); more.added.push(3); opened = true; console.log("added", await r, more.added.length);
   console.log("cart", new Cart().run(), new Bag().run()); const bag = new Bag(); bag.put("z"); console.log("bag", bag.run());
-  console.log("item", new Items().now()); const i = new Items(); const all = [i.slots(), i.turns(), i.sums(), i.ns(), i.names()]; await sleep(1);
-  i.slot[2] = 7; i.turned.sort((a: number, b: number) => a - b); i.summed[2] += 5; [i.summed[0], i.summed[1]] = [i.summed[1], i.summed[0]]; i.pairs[1].n = 9; i.byName.set("c", 3);
+  console.log("item", new Items().now()); opened = false; const i = new Items(); const all = [i.slots(), i.turns(), i.sums(), i.ns(), i.names()]; await tick();
+  i.slot[2] = 7; i.turned.sort((a: number, b: number) => a - b); i.summed[2] += 5; [i.summed[0], i.summed[1]] = [i.summed[1], i.summed[0]]; i.pairs[1].n = 9; i.byName.set("c", 3); opened = true;
   for (const one of all) { console.log("changed", await one); }
 }
 main();
