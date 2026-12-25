@@ -33,12 +33,16 @@ function faultCode(e) {
     return e instanceof RangeError && e.message.includes("call stack") ? 9 : 4;
 }
 
-// Option: a value is itself, and undefined is none. A value that is itself an Option's none or a boxed one is boxed, so
-// Option<Option<T>> keeps both levels.
+// Option: a value is itself, and undefined is none. In an Option<Option<T>> null is the value that is there and empty, as a
+// TypeScript `x?: T | null` has it; one level more is boxed.
 class Some { constructor(value) { this.some = value; } }
-export function some(value) { return value === undefined || value instanceof Some ? new Some(value) : value; }
+export function some(value) {
+    if (value === undefined) { return null; }
+    return value === null || value instanceof Some ? new Some(value) : value;
+}
 export function value(option) {
     if (option === undefined) { fault("R005", "the Option has no value"); }
+    if (option === null) { return undefined; }
     return option instanceof Some ? option.some : option;
 }
 export function kind(option) { return option === undefined ? "none" : "some"; }

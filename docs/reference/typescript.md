@@ -408,16 +408,16 @@ wrong, and Node may give another value there. These differ without an error:
 
   Within one function it is an error. Where a call hides what happens to the value, it is the warning, which may also stand at a line that is right. A
   class has no such rule: every name of an instance shares it. In a `.vok` file, `let b = a` is a copy that you ask for, and nothing is said.
-- `JSON.stringify` writes the fields in the order of the type. A field written `x: T | null` gives `null` when it is empty, there and in
-  `console.log`. A field
-  whose type has another name (`type Maybe = string | null`), a field `x?: T | null`, and a field of an object with no written
-  type are left out; `console.log` leaves out the second and shows the other two as `undefined`.
-- A field, a parameter or a variable that is itself written `x: T | null`, and the result of a function written so, is `null` in
-  `console.log` and `${x}` when it is empty. An empty item of a list, an awaited result, a variable with no written type
-  (`const e = u.email`) and a type with its own name (`type Maybe = string | null`) print `undefined` there; Node prints `null`.
-- A field written `x: T | null` or `x: T | undefined` is always in the object, so a spread gives its `null` or `undefined`, as in
-  Node. In a `Partial<T>` such a field does not tell `null` from left out: `({ ...a, ...p }).x` is `a.x` for
-  `const p: Partial<T> = { x: null };`, and `null` in Node.
+- `JSON.stringify` writes the fields in the order of the type.
+- A `.ts` file tells `null` from `undefined` by the written type, or by the alias that it names. `T | null` is never `undefined`,
+  `T | undefined` and `x?: T` are never `null`, and `x?: T | null` (also a `Partial` of `x: T | null`) has both. So `=== null`,
+  `=== undefined`, a spread, the default of a pattern, `JSON.stringify`, `console.log` and `${x}` answer as in Node, and `== null`
+  asks for both. A const with no written type is what its value is.
+- Where no written type says it, an empty value has no word of its own: the item of a list, an awaited result, `Map.get`, `a?.b`,
+  a type parameter, and a field of an object with no written type. There `=== null` and `=== undefined` are both true,
+  `console.log` and `${x}` give `undefined`, and `JSON.stringify` leaves the field out; Node may have `null`. Write the type
+  (`const x: T | null = await f();`), or ask with `== null`. A `.vok` file has one empty value: there `null` and `undefined` are
+  the same.
 - A spread skips a field written `x?: T` that is `undefined`, also one that was written so, in a `.vok` file and in a compiled `.ts`
   file. With `const o: O = { n: undefined };`, `({ n: 1, ...o }).n` is `1` here and `undefined` in Node. After
   `b.n = undefined;`, `({ ...a, ...b }).n` is `a.n` here and `undefined` in Node. To clear a field, write it after the spread:
