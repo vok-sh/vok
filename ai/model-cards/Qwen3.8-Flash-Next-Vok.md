@@ -105,7 +105,6 @@ Ubuntu 24.04, CUDA (`sm_120`, driver `610.57.04`), Intel Xeon 6530P, `--slots 32
 | `8× Parallel` | 8 | 74.7 | **597.8** | 818 | — | 93 ms | 329 W |
 | `16× Parallel` | 16 | 32.6 | **522.1** | 1,238 | — | 123 ms | 327 W |
 | `32× Parallel` *(warm swarm)* | 32 | 39.2 | **1,253** | 2,608 | — | 208 ms | 374 W |
-| `32× Agents` | 32 | 11.1 | **356.0** | 1,852 | — | 434 ms | 298 W |
 
 ### 1× RTX 5090 (32 GB GDDR7 + 108 GB RAM, Automatic Tiered VRAM + Host RAM)
 
@@ -119,7 +118,6 @@ Ubuntu 24.04, CUDA (`sm_120`, driver `610.57.04`), AMD EPYC 9655, `--slots 16 --
 | `1× Chat` | 1 | **44.1** | **44.1** | 44.1 | 531 ms | 163 W |
 | `4× Parallel` | 4 | 22.8 | **91.1** | 112 | 658 ms | 170 W |
 | `16× Parallel` | 16 | 5.2 | **83.5** | 115 | 747 ms | 153 W |
-| `16× Agents` | 16 | 4.5 | **71.9** | 115 | 2,995 ms | 146 W |
 
 Tiered cold prefill on 1× RTX 5090: **804 tok/s** on 2.7K prompts (`3,425 ms` cold → `112 ms` warm) and **792 tok/s** on 22.4K prompts (`28,256 ms` cold → `120 ms` warm).
 
