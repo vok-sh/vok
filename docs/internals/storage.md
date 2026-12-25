@@ -422,11 +422,18 @@ The Linux x86-64 FUSE adapter negotiates protocol 7.31. It uses the kernel cache
 
 - **Data cache.** File data is in the page cache with kernel readahead, and stays past an open, as on a local file system.
   Written pages stay too: a read right after a write of 64 MiB takes 8 ms (ext4: 6-7 ms).
-  - The changes of another mount are visible close-to-open, as on NFS. At each open, the kernel gets the attributes
-    again, and drops the data of a new size.
-  - The mount finds changes of the same size (`Adapter.pages`). For each file, it keeps the modification time that the
-    kernel saw, and whether it wrote the file after that. When a new time that it did not write, or an entry of the change
-    feed, arrives, it sends a page invalidation, and the next open answers without `FOPEN_KEEP_CACHE`.
+  - The changes of another mount are visible close-to-open, as on NFS. At each open, the mount asks the volume for the
+    attributes of the file before it answers, and keeps the cached data only when the file is the same. So an open of an
+    unchanged file waits for one round trip to the volume (with 20 ms for each, 1,000 small files in one folder open and
+    read again in 22 to 39 s).
+  - The mount sends an attribute notice at an open only when the file is not the same. A stat takes the answer of the open
+    for `CACHE_SECONDS`. The first fstat of the open file takes it too, within 100 ms; each later one that the kernel
+    sends asks the volume.
+  - The mount finds changes of the same size (`Adapter.pages`). For each file, it keeps the times that the volume gave and
+    the newest revision that the cached data has (`Cached.own`): the one that an open read, and one more for each change of
+    this mount. A newer revision with other times is a change of another mount, also when this mount wrote the file too.
+    The next open then answers without `FOPEN_KEEP_CACHE`. An entry of the change feed does the same, and also sends a page
+    invalidation. No open depends on a notice, which can come after the reply.
   - `FUSE_AUTO_INVAL_DATA` is not accepted. Without a writeback cache, the kernel gives a file its own time at a write,
     so that flag saw the volume's write time and dropped pages that were just written.
 - **Write delegation and write-back** (as CephFS caps and `nowsync`).
