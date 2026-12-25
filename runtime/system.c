@@ -3919,7 +3919,7 @@ void vok_system_host(int32_t *status, Vok_Context *context, int64_t system, Vok_
     system_text(status, context, text, n > 0 && (size_t)n < sizeof text ? (size_t)n : 0, 0, out);
 }
 /* System.loadAverage, uptime and memoryInfo: "ONE FIVE FIFTEEN UPTIME TOTAL AVAILABLE", the load averages (0 on
- * Windows, which has none), seconds since boot and bytes of physical memory (Linux MemAvailable, macOS free and inactive
+ * Windows, which has none), seconds since boot and bytes of physical memory (Linux MemAvailable less what devices pin, macOS free and inactive
  * pages, Windows available physical memory). */
 void vok_system_load(int32_t *status, Vok_Context *context, int64_t system, Vok_OwnedSlice *out) {
     *out = (Vok_OwnedSlice){0}; if (!find(status, system, 1u << SYSTEM)) return;
