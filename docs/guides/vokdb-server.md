@@ -412,7 +412,8 @@ all is sound, with 1 and a `PROBLEM:` line for each damage, and with 3 when it f
 (`NOT CHECKED:`).
 `vok db salvage --dir DIR --keep COPY` copies the damaged database and ends the log at
 the first bad frame, or at a record that is not of the commit it follows. `COPY` must exist and be empty. **Salvage discards each
-transaction after that place, the intact ones too**, and prints how many bytes it cut; they stay in `COPY`. In 0.5.2 and earlier, a load
+transaction after that place, the intact ones too**, and prints how many of them it could still read and from when to when; the bytes stay
+in `COPY`. Damage in log that a checkpoint already covers loses nothing, and it says so. In 0.5.2 and earlier, a load
 after a rolled-back load and a forced stop could write over the log of an answered load. Such a store does not open ("illegal byte
 sequence"). Salvage brings back the state before that load; only a backup or the archived log can have the rest. Preserve the original, backups
 and archived WAL before starting; compare the recovered state.
@@ -464,7 +465,9 @@ A restore to a point in time needs two things:
      --logs "$VOKDB_HOME/archive,$VOKDB_HOME/data" --to "$VOKDB_HOME/restored" --until "$GOOD_TIME"
    ```
 
-   Without `--until`, the restore replays all of the log.
+   The command prints the time of the last commit that it replayed. Without `--until`, it replays all of the log. It exits with 3 when the
+   logs hold no commit after the time you gave: the folder is good up to the printed commit, but look for newer log files before you use it.
+   In 0.5.2 and earlier a restore could stop, with status 0, at the first load of many rows: compare the printed time.
 
 4. Keep the damaged folder and the old archive. Start the server on the restored folder, with a
    new archive:
