@@ -778,28 +778,93 @@ export function _budgeted(grant, f, place) {
 }
 
 // Tasks: one thread, so a task is a Promise and a thread is a task (Task.thread is Task.spawn on Node).
+// Their order is the native scheduler's (runtime/task.c): one task runs at a time, and one that is ready again waits for its turn in `ready`.
+// The host's own microtasks between two waits of a task belong to its turn. A task that waits for something of the host (a fetch) does not
+// say so: its turn ends once the host has no microtask left (guard).
 const tasks = new Map(); let nextTask = 1;
 const taskScope = new AsyncLocalStorage();
+function taskRecord(id, parent) {
+    return {
+        id, parent, value: undefined, fault: 0, error: undefined, controller: new AbortController(), children: new Set(), waiters: [],
+        started: false, finished: false, program: false, handed: false, rejected: false, heard: false, unheard: undefined, dropped: false,
+        gatheredBy: undefined, gathering: 0, gatheredFirst: 0, held: undefined,
+    };
+}
+const rootTask = taskRecord(0, undefined); rootTask.started = true;
+let running = rootTask; const ready = []; let guarded = false; let turnsTaken = 0; let sinceHost = 0;
+let unheardTasks = []; let idler; let nextForm = 0; let serving = false; const keptEnded = [];
+const KEPT_ENDED = 4096; const HOST_TURNS = 64;
+function currentTask() { return taskScope.getStore() ?? rootTask; }
+export function taskTurns() { return turnsTaken; }
 function cancelled() { return new Fault("R012", "task cancelled"); }
-/** One suspension owns and removes both its wakeup and cancellation registration. */
+function guard() {
+    if (guarded) return;
+    guarded = true; setImmediate(() => { guarded = false; sinceHost = 0; running = undefined; dispatch(); });
+}
+/** TASK is ready: GO runs in its turn, behind the others or (FIRST) ahead of them. */
+function enqueue(task, go, first = false) {
+    first ? ready.unshift({ task, go }) : ready.push({ task, go });
+    if (running === undefined) dispatch(); else guard();
+}
+/** The turn of TASK ends. */
+function leave(task) { turnsTaken += 1; if (running === task) { running = undefined; dispatch(); } }
+function dispatch() {
+    while (running === undefined) {
+        // The host's timers and I/O come between the turns too.
+        if (ready.length > 0 && sinceHost >= HOST_TURNS) { guard(); return; }
+        const next = ready.shift();
+        if (next === undefined) { if (unheardTasks.length > 0 || idler !== undefined) idle(); return; }
+        sinceHost += 1;
+        if (next.task === undefined) { next.go(); continue; }
+        running = next.task; next.go(); guard();
+    }
+}
+let idling = false;
+/** No task is ready: the failures that nobody waits for are lost, then the task of the timers goes on. */
+function idle() {
+    if (idling) return;
+    idling = true;
+    setImmediate(() => {
+        idling = false; if (ready.length > 0 || running !== undefined) return;
+        if (unheardTasks.length > 0) { lose(); if (running === undefined) dispatch(); return; }
+        if (idler !== undefined) { const wake = idler; idler = undefined; wake(); }
+    });
+}
+function lose() {
+    const lost = unheardTasks; unheardTasks = [];
+    for (const task of lost) {
+        const wake = task.unheard; task.unheard = undefined;
+        if (!task.finished) { wake(1); continue; }
+        console.error(String(task.error?.stack ?? task.error));
+        if (!serving) { process.exit(1); }
+        if (task.dropped) tasks.delete(task.id); else if (task.handed) keepEnded(task);
+    }
+}
+/** One suspension owns and removes both its wakeup and cancellation registration. The task goes on in its next turn. */
 function suspension(register, milliseconds = -1) {
-    const signal = taskScope.getStore()?.controller.signal;
-    if (signal?.aborted) return Promise.reject(cancelled());
+    const task = currentTask(); const signal = task.controller.signal;
+    if (signal.aborted) return Promise.reject(cancelled());
     return new Promise((resolve, reject) => {
         let timer, unregister = () => {}, settled = false;
-        const finish = (error) => {
+        const finish = (error, value) => {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
-            signal?.removeEventListener("abort", abort);
+            signal.removeEventListener("abort", abort);
             unregister();
-            error ? reject(error) : resolve();
+            enqueue(task, error ? () => reject(error) : () => resolve(value));
         };
         const abort = () => finish(cancelled());
-        signal?.addEventListener("abort", abort, { once: true });
-        unregister = register(() => finish());
+        signal.addEventListener("abort", abort, { once: true });
+        unregister = register((value) => finish(undefined, value));
         if (milliseconds >= 0) timer = setTimeout(() => finish(), milliseconds);
+        leave(task);
     });
+}
+/** TASK runs up to its next wait or its end, by GO, and then the running one goes on, ahead of the others. */
+function runNested(task, go) {
+    const self = currentTask();
+    return new Promise((resolve) => { enqueue(self, resolve, true); enqueue(task, go, true); leave(self); });
 }
 function interruptible(promise) {
     const signal = taskScope.getStore()?.controller.signal;
@@ -811,32 +876,132 @@ function interruptible(promise) {
         Promise.resolve(promise).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
     });
 }
-export async function _task_spawn(work) {
-    const id = nextTask++, parent = taskScope.getStore();
-    const task = { id, parent, value: undefined, fault: 0, controller: new AbortController(), children: new Set(), finished: false };
-    parent?.children.add(task);
-    if (parent?.controller.signal.aborted) task.controller.abort();
-    task.done = Promise.resolve().then(() => taskScope.run(task, async () => {
-        try {
-            if (task.controller.signal.aborted) throw cancelled();
-            return await work();
-        } finally {
-            for (const child of task.children) child.controller.abort();
-            await Promise.allSettled([...task.children].map((child) => child.done));
-            for (const child of task.children) tasks.delete(child.id);
-            task.children.clear();
+/** The turn in which a Promise.all hears that TASK, one of those it gathered, has ended. */
+function react(task) {
+    enqueue(undefined, () => {
+        const all = task.gatheredBy; task.gatheredBy = undefined; if (all === undefined || all.gathering <= 0) return;
+        all.gathering -= 1; if ((task.fault !== 0 || task.rejected) && all.gatheredFirst === 0) all.gatheredFirst = task.id;
+        if ((all.gatheredFirst !== 0 || all.gathering === 0) && all.held !== undefined) { const go = all.held; all.held = undefined; enqueue(all, go, true); }
+    });
+}
+function keepEnded(task) {
+    keptEnded.push(task.id); if (keptEnded.length <= KEPT_ENDED) return;
+    const old = tasks.get(keptEnded.shift()); if (old?.finished && old.unheard === undefined) tasks.delete(old.id);
+}
+/** The body WORK of TASK in its first turn. What it started ends with it, but for the program's tasks, which go on. */
+function begin(task, work) {
+    task.started = true;
+    taskScope.run(task, async () => {
+        if (task.controller.signal.aborted) throw cancelled();
+        return await work();
+    }).then((value) => { task.value = value; }, (error) => { task.fault = faultCode(error); task.error = error; }).then(async () => {
+        for (const child of task.children) {
+            if (!child.program) continue;
+            task.children.delete(child); child.parent = rootTask; child.handed = true; if (child.finished && child.unheard === undefined) keepEnded(child);
         }
-    })).then(
-        (v) => { task.value = v; },
-        (e) => { task.fault = faultCode(e); task.error = e; },
-    ).finally(() => { task.finished = true; });
-    tasks.set(id, task); return id;
+        const open = [...task.children].filter((child) => !child.finished);
+        for (const child of task.children) child.controller.abort();
+        for (const child of open) { await new Promise((resolve) => { if (child.finished) { resolve(); return; } child.waiters.push(() => enqueue(task, resolve)); leave(task); }); }
+        for (const child of task.children) tasks.delete(child.id);
+        task.children.clear();
+        const taken = task.waiters.length > 0 || task.gatheredBy !== undefined || task.heard || !task.program;
+        task.finished = true;
+        for (const wake of task.waiters.splice(0)) wake();
+        if (task.gatheredBy !== undefined) react(task);
+        if (task.fault !== 0 && task.fault !== 12 && !taken) { task.unheard = () => {}; unheardTasks.push(task); }
+        else if (task.dropped) tasks.delete(task.id);
+        else if (task.handed && !taken) keepEnded(task);
+        leave(task);
+    });
+}
+export async function _task_spawn(work) {
+    const form = nextForm; nextForm = 0;
+    const id = nextTask++, parent = form === 2 ? rootTask : currentTask();
+    const task = taskRecord(id, parent); task.program = form !== 0; task.dropped = form === 2;
+    if (form !== 2) parent.children.add(task);
+    if (parent.controller.signal.aborted) task.controller.abort();
+    tasks.set(id, task);
+    if (form === 1) task.held = () => begin(task, work); else enqueue(task, () => begin(task, work));
+    return id;
+}
+export function taskForm(form) { nextForm = form; return 0; }
+export function taskServing() { serving = true; return 0; }
+/** An async call: the task ID, spawned just now, runs up to its first wait or its end before its caller goes on. */
+export async function taskStart(given) {
+    const id = Math.abs(given), task = tasks.get(id); if (task === undefined) return 0;
+    if (given < 0) task.program = true;
+    const at = ready.findIndex((one) => one.task === task); if (at < 0 || task.started) return 0;
+    const [one] = ready.splice(at, 1); await runNested(task, one.go); return 0;
+}
+export async function taskSettle(id) {
+    const task = tasks.get(id); if (task?.held === undefined) return 0;
+    const go = task.held; task.held = undefined;
+    if (task.started) { enqueue(task, go); return 1; }
+    await runNested(task, go); return 1;
+}
+async function hear(task) {
+    const wake = task.unheard; task.unheard = undefined; unheardTasks = unheardTasks.filter((one) => one !== task);
+    if (!task.finished) await runNested(task, () => wake.now(0));
+}
+export async function taskUnheard() {
+    const self = currentTask(); self.rejected = true;
+    if (!self.program || self.waiters.length > 0 || self.gatheredBy !== undefined || self.heard || self.controller.signal.aborted) return 0;
+    return await new Promise((resolve) => {
+        const wake = (lost) => enqueue(self, () => resolve(lost), true); wake.now = resolve;
+        self.unheard = wake; unheardTasks.push(self); leave(self);
+    });
+}
+export async function taskGather(id) {
+    const self = currentTask(), task = tasks.get(id);
+    if (task === undefined || task === self || task.gatheredBy !== undefined) fault("R014", "used after it ended or closed");
+    self.gathering += 1; task.gatheredBy = self;
+    if (task.unheard !== undefined) await hear(task); else if (task.finished) react(task);
+    return 0;
+}
+export async function taskGathered() {
+    const self = currentTask();
+    if (self.gathering > 0 && self.gatheredFirst === 0) {
+        await new Promise((resolve, reject) => {
+            const signal = self.controller.signal; if (signal.aborted) { reject(cancelled()); return; }
+            const abort = () => { self.held = undefined; self.gathering = 0; enqueue(self, () => reject(cancelled())); };
+            signal.addEventListener("abort", abort, { once: true });
+            self.held = () => { signal.removeEventListener("abort", abort); resolve(); }; leave(self);
+        });
+    }
+    const first = self.gatheredFirst; self.gathering = 0; self.gatheredFirst = 0; return first;
+}
+export async function taskLeave(id) {
+    const task = tasks.get(id); if (task === undefined) return 0;
+    task.heard = true; task.dropped = true;
+    if (task.unheard !== undefined) await hear(task); else if (task.finished) tasks.delete(id);
+    return 0;
+}
+export async function taskIdle(last) {
+    try { await suspension((wake) => { idler = wake; return () => { if (idler === wake) idler = undefined; }; }); return 0; }
+    catch (e) { return -1; }
+}
+export async function taskRest() {
+    const self = currentTask(); await new Promise((resolve) => { self.held = resolve; leave(self); }); return 0;
 }
 // The report of the fault the last join returned: what the thrown value says, and where (vok_task_fault_report).
 let joinedReport = "";
 export function faultReport() { return joinedReport; }
-export async function _task_join(id) {
-    const task = tasks.get(id); await interruptible(task.done);
+// ID below 0 is the `await` of the task -ID: when that has ended, the others run first (runtime/task.c vok_task_join).
+export async function _task_join(given) {
+    const id = Math.abs(given), task = tasks.get(id); if (task === undefined) fault("R014", "used after it ended or closed");
+    if (given < 0 && task.finished && ready.length > 0) await nextTurn();
+    if (!task.finished) {
+        try {
+            await suspension((wake) => {
+                task.waiters.push(wake);
+                if (task.unheard !== undefined) {
+                    const go = task.unheard; task.unheard = undefined; unheardTasks = unheardTasks.filter((one) => one !== task); go(0);
+                }
+                return () => { const at = task.waiters.indexOf(wake); if (at >= 0) task.waiters.splice(at, 1); };
+            });
+        } catch (e) { if (given < 0) { task.dropped = true; task.heard = true; } throw e; }
+    }
+    if (task.unheard !== undefined) { task.unheard = undefined; unheardTasks = unheardTasks.filter((one) => one !== task); }
     joinedReport = task.fault === 0 ? "" : String(task.error?.stack ?? task.error);
     if (task.fault !== 0) { tasks.delete(id); task.parent?.children.delete(task); }
     return task.fault;
@@ -847,13 +1012,11 @@ export async function _task_take(id) {
 export async function _task_cancel(id) {
     const task = tasks.get(id);
     if (task === undefined || task.finished || task.controller.signal.aborted) return false;
-    task.controller.abort(); return true;
+    task.controller.abort(); if (task.held !== undefined) { const go = task.held; task.held = undefined; enqueue(task, go); } return true;
 }
 export async function _task_sleep(ms) { await suspension(() => () => {}, Math.max(0, ms)); return true; }
-export async function _task_yield() {
-    await suspension((wake) => { const id = setImmediate(wake); return () => clearImmediate(id); });
-    return true;
-}
+function nextTurn() { return suspension((wake) => { wake(); return () => {}; }); }
+export async function _task_yield() { await nextTurn(); return true; }
 export function _task_now() { return Math.floor(performance.now()); }
 export { _task_spawn as _thread_spawn, _task_join as _thread_join, _task_take as _thread_take };
 // Sync: a parallel body only computes (vok/task parallel), so its call is not awaited.

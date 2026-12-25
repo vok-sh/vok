@@ -135,6 +135,13 @@ Hello over TLS. q=two words
 - The server speaks HTTP/1.1, and HTTP/2 when the browser asks for it in the TLS handshake (ALPN). For
   HTTP/3 too, serve with `Http3.serveTls` of `vok/http3`: it opens the same port number over UDP. Several requests of a browser share one connection and do not wait for each other.
   `vok/acme` gets certificates from an ACME authority such as Let's Encrypt.
+### Calls that a request does not await
+
+In a `.ts` handler, a call that is not awaited (`void save(order);`) can outlive its request: the answer goes out, and the call runs to its end.
+It then counts for the memory of the server, and not for the limit of the request. When it fails and nothing awaits it, the server writes the
+error and the name of the async function to its standard error, and goes on. Await a call whose failure the visitor must see. In a `.vok` handler
+such a call is cancelled when the request ends ([Async functions](../reference/language.md#async-functions)).
+
 ## Share requests among servers
 
 `Http.proxy(pool, upstream, request)` forwards a request to one server. `Http.balancer(pool, upstreams, holdMs)`

@@ -27,16 +27,23 @@ export function vok_task_past(at) { return performance.now() > at; }
 
 // What tryReceive takes next: 1 when a value waits.
 export function vok_task_reserve(queue) { const c = runtime.channelOf(queue); return c !== undefined && c.items.length > 0 ? 1 : 0; }
-// Task.turn: the next microtask ends the turn, and every await waits for at least one, so an await always changes it.
-let turns = 0; let turning = false;
 // Node runs no task that a cancel stops mid-wait: a shield has nothing to hold.
 export function vok_task_shield(delta) { return 0; }
 export function vok_task_deadline(milliseconds) { return 0; }
 export function vok_task_fuel(ticks) { return 0; }
-export function vok_task_turn() {
-    if (!turning) { turning = true; queueMicrotask(() => { turns += 1; turning = false; }); }
-    return turns;
-}
+export function vok_task_turn() { return runtime.taskTurns(); }
+// An async call: its task runs up to its first wait before the caller goes on (runtime/task.c vok_task_start).
+export async function vok_task_start(id) { return runtime.taskStart(id); }
+// The Promises of vok/task and the task of the timers (runtime/task.c).
+export function vok_task_form(form) { return runtime.taskForm(form); }
+export async function vok_task_resolve(id) { return runtime.taskSettle(id); }
+export async function vok_task_unheard() { return runtime.taskUnheard(); }
+export async function vok_task_gather(id) { return runtime.taskGather(id); }
+export async function vok_task_gathered() { return runtime.taskGathered(); }
+export async function vok_task_leave(id) { return runtime.taskLeave(id); }
+export async function vok_task_idle(last) { return runtime.taskIdle(last); }
+export async function vok_task_rest() { return runtime.taskRest(); }
+export function vok_task_serving() { return runtime.taskServing(); }
 // Task.within: join ID, cancelling it once MILLISECONDS pass (runtime/task.c vok_task_join_within).
 export async function vok_task_join_within(id, milliseconds) {
     const timer = setTimeout(() => { runtime._task_cancel(id); }, Math.max(0, milliseconds));
@@ -63,15 +70,13 @@ export async function vok_cell_wait(id, seen, milliseconds) {
 }
 
 // Task.Reply.wait: 1 when a value waits, 0 once MILLISECONDS pass (none when negative) or the channel is closed and empty.
-// -2 has no limit and answers -1 when the task is cancelled.
 export async function vok_channel_wait_within(id, milliseconds) {
     const c = runtime.channelOf(id); if (c === undefined) { throw new runtime.Fault("R014", "used after it ended or closed"); }
     const until = milliseconds < 0 ? Infinity : performance.now() + milliseconds;
     while (c.items.length === 0 && !c.closed) {
         const left = until - performance.now();
         if (left <= 0) break;
-        try { await runtime.nextChange(c, Number.isFinite(left) ? left : -1); }
-        catch (e) { if (milliseconds === -2 && e instanceof runtime.Fault && e.code === "R012") return -1; throw e; }
+        await runtime.nextChange(c, Number.isFinite(left) ? left : -1);
     }
     return c.items.length > 0 ? 1 : 0;
 }

@@ -74,6 +74,20 @@ bool vok_task_past(int32_t *status, Vok_Context *, int64_t at);
 /* Task.within: join ID, cancelling it once MILLISECONDS pass; its fault (0 when it returned). */
 /* Task.turn: a count that changes each time a task of this thread leaves the CPU. */
 int64_t vok_task_turn(int32_t *status, Vok_Context *);
+/* An async call: the task ID, spawned just now, runs up to its first wait before its caller goes on. */
+int64_t vok_task_start(int32_t *status, Vok_Context *, int64_t id);
+/* Promises (task.c): the form of the next task, `resolve`, a failure nobody waits for, Promise.all, the task of the timers, a server. */
+int64_t vok_task_form(int32_t *status, Vok_Context *, int64_t form);
+int64_t vok_task_resolve(int32_t *status, Vok_Context *, int64_t id);
+int64_t vok_task_unheard(int32_t *status, Vok_Context *);
+int64_t vok_task_gather(int32_t *status, Vok_Context *, int64_t id);
+int64_t vok_task_gathered(int32_t *status, Vok_Context *);
+int64_t vok_task_leave(int32_t *status, Vok_Context *, int64_t id);
+int64_t vok_task_idle(int32_t *status, Vok_Context *, int64_t last);
+int64_t vok_task_rest(int32_t *status, Vok_Context *);
+int64_t vok_task_serving(int32_t *status, Vok_Context *);
+void vok_scheduler_exits(Vok_Context *);
+int32_t vok_scheduler_settle(Vok_Context *);
 /* What is live now, for a census: OUT is this World's tasks, this thread's cells and channels, and the process's crossing
  * channels. One that only grows is a leak: each lives until its maker's task ends, unless it is disposed. */
 void vok_task_counts(uint64_t out[3]);

@@ -109,13 +109,23 @@ I/O (`await db.query(...)`), which is a Promise there and a value here. On Node 
 `message` (a `SqlError`) is an `Error`, so `e instanceof Error` holds there as here. A body that throws rejects its Promise; `Promise<T, E>` (or `: Promise<T> throws E`) names the rejection, and a
 Promise with no rejection is `Promise<T, never>`. A fault in the body is a fault of the awaiter. `Promise.all(ps)` and
 `Promise.resolve(x)` are vok/task's `all` and `resolved`. `new Promise(resolve => ...)` (and
-`new Promise<T>((resolve, reject) => ...)`) runs its executor, then the timers until it resolves:
-`await new Promise(r => setTimeout(r, 100))` waits 100 ms. A call of `reject` rejects it, and an async function that
-returns `new Promise(...)` gives that Promise's value. The body runs at the call up to its first wait, so a call that is never awaited still runs.
+`new Promise<T>((resolve, reject) => ...)`) runs its executor at once, and the Promise is settled when the executor's `resolve` or
+`reject` is called: `await new Promise(r => setTimeout(r, 100))` waits 100 ms. An async function that returns `new Promise(...)` gives that
+Promise's value.
+
+The order is that of JavaScript. The body runs at the call up to its first wait, also in a call inside another one, and an `await` of a
+Promise that is settled lets the tasks that are ready run first. `Promise.all` is rejected by the first Promise that is rejected.
+
+In a `.ts` file, a call that is not awaited runs to its end, also when its caller has ended, and the program ends after it. It then counts for
+the memory of the program, not for a limit of its caller. A rejection that nothing awaits ends the program with its report and exit code 1. A
+server (vok/http, /app) reports it on the standard error and goes on. In a `.vok` file a task ends with the one that started it
+([Async functions](language.md#async-functions)). A Promise that is kept and awaited after its caller has ended keeps its result until 4,096
+later ones have ended; an `await` after that is fault R014.
 `return f();` in a `void` function is `f(); return;`.
 
 **Timers**: `setTimeout(f, ms)` and `setInterval(f, ms)` give an id for `clearTimeout` and `clearInterval`. A timer runs
-after the code before it, in the order the timers are due: while a `new Promise` waits, and when a `void` main ends.
+when no other task is ready, in the order the timers are due, and what it resolves goes on before the next one. The program goes on until its
+timers have run.
 
 **Module-level `let`** is state of the module, such as `let count = 0;` or `let names: string[] = [];`.
 - Its functions read and assign it. Its initializer runs at its first use; in a file with top-level statements, it runs

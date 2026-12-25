@@ -501,7 +501,8 @@ int32_t vok_process_call(Vok_Process *process,Vok_Entry entry,int64_t *result,in
     int64_t limit=vok_memory_limit();
     call.context.grants=VOK_GRANT_CONSOLE;call.context.memory_remaining=limit;
     vok_scheduler_bind(process->scheduler,&call.context);
-    int32_t status=0;*result=entry(&status,&call.context);
+    if(process->exit_on_fault)vok_scheduler_exits(&call.context);
+    int32_t status=0;*result=entry(&status,&call.context);if(!status)status=vok_scheduler_settle(&call.context);
     if(status)vok_fault_report(&call.context,status);
     /* A program's fault ends its process now: what is still open (a server's tasks, a GPU context, pinned memory, a
      * pool) is the system's to free. The shutdown below waited on it, and a GPU worker hung 14 minutes after its trace,
@@ -529,7 +530,7 @@ int32_t vok_process_thread(Vok_ThreadRun run,void *box,int64_t *held,int *ran,ch
         if(!status){
             status=hook(user,&call.context,VOK_THREAD_ENTER);
             /* A faulting thread keeps its report for the joiner (Thread.join), as a task does. */
-            if(!status){status=run(&call.context,box,root);if(!status)status=hook(user,&call.context,VOK_THREAD_RESULT);if(status&&status!=VOK_FAULT_CANCELLED)*report=vok_fault_text(&call.context,status);*ran=status?1:2;}
+            if(!status){status=run(&call.context,box,root);if(!status)status=hook(user,&call.context,VOK_THREAD_RESULT);if(!status)status=vok_scheduler_settle(&call.context);if(status&&status!=VOK_FAULT_CANCELLED)*report=vok_fault_text(&call.context,status);*ran=status?1:2;}
             int32_t leaving=hook(user,&call.context,VOK_THREAD_LEAVE);if(!status)status=leaving;
         }
         vok_scheduler_finish(&call.context);

@@ -173,11 +173,13 @@ A call of `async function f(): Promise<T>` or `async (x) => ...` gives vok/task'
 and its body runs as a task of its own; `await p` suspends the caller until `p` settles, with its value or its rejection
 thrown ([TypeScript](typescript.md)). The result may be written as `T`: `async function f(): T throws E` is
 `async function f(): Promise<T, E>`, and `await f()` throws E. This is how a body that can fail runs as a task: its
-failure comes to whoever awaits it. An async call is a wait for its caller: the caller pauses once while the body starts,
-so other tasks run there, as at an `await` (a value loaded before it and stored after it is stale, W_STALE_STORE). A
+failure comes to whoever awaits it. The body runs at the call up to its first
+wait or its end, also for a call inside another one, and then the caller goes on, before any other task, as in JavaScript. The body may so
+change what the caller has loaded (a value loaded before the call and stored after it is stale, W_STALE_STORE). A
 Promise is read once: a second `await` of it is fault R014. `p.within(ms, onFault)` waits at most that long: the value,
 the rejection thrown, or none when the time ran out, and then the task is cancelled and has ended.
-The task of an async call belongs to the call that started it: under `vok live` it keeps that call's code
+The task of an async call ends with the task that made the call: what is not awaited by then is cancelled. In a `.ts` file it runs on
+([TypeScript](typescript.md)). Under `vok live` it keeps that call's code
 until it ends. Long-lived work, such as a serve loop, is a `Task.spawn` task whose body does not throw.
 
 ### Functions

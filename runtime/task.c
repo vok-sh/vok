@@ -276,7 +276,8 @@ void vok_stack_prepare(void **sp, void *stack, size_t size, void (*entry)(void))
 /* A new stack that starts in ENTRY: a task's. */
 static void prepare_stack(void **sp, void *stack, size_t size) { vok_stack_prepare(sp, stack, size, vok_task_entry); }
 
-typedef enum { TASK_READY, TASK_RUNNING, TASK_PARKED, TASK_DONE } TaskState;
+/* TASK_HELD: it waits for vok_task_resolve, and nothing else counts on it: no deadlock, and a program that ends does not wait for it. */
+typedef enum { TASK_READY, TASK_RUNNING, TASK_PARKED, TASK_HELD, TASK_DONE } TaskState;
 struct Vok_Task {
     int64_t id;
     Vok_Scheduler *scheduler;
@@ -284,13 +285,22 @@ struct Vok_Task {
     int64_t slot;  /* its place in the scheduler's table */
     Vok_Task *next_ready, *waiters, *next_waiter;
     TaskState state;
-    int started, cancelled, finishing, deadlocked, taken;
-    int unjoined;        /* nothing can join it (vok_task_unjoined): it retires itself at its end */
     int shield;          /* Task.shield: while above 0, a cancel waits; the first wait after the last unshield faults (12). */
-    int cell_cancelled;  /* Cell.wait has returned -1 for this task: its next wait must end it. */
     int joiners;  /* tasks parked in await_done on it: a retired record waits for them */
-    int replay_woken;  /* a replayed batch woke it (replay.h): its sleep's timer fired */
     int32_t fault;
+    int32_t gathering;   /* Promise.all's own task: those left */
+    uint8_t started, cancelled, finishing, deadlocked, taken;  /* bytes, together: a larger record slows a program of many tasks */
+    uint8_t unjoined;        /* nothing can join it (vok_task_unjoined): it retires itself at its end */
+    uint8_t cell_cancelled;  /* Cell.wait has returned -1 for this task: its next wait must end it. */
+    uint8_t program;         /* the program's, not its parent's: an async call of a .ts file, the Promise of an executor, the timers' task */
+    uint8_t handed;          /* its parent ended, and the root has it (hand_over) */
+    uint8_t rejected;        /* it ended with a rejection, a value for its joiner (vok_task_unheard) */
+    uint8_t heard;           /* somebody saw to its rejection (Promise.all, whose other Promise failed first) */
+    uint8_t unheard;         /* in scheduler->unheard: it failed and nobody waits for it; UNHEARD_LOST once nobody did; next_waiter links it there */
+    uint8_t replay_woken;  /* a replayed batch woke it (replay.h): its sleep's timer fired */
+    uint8_t live_parked, live_noted;  /* its table is held (live_generation) */
+    int64_t gathered_by; /* the task whose Promise.all holds it, 0 for none */
+    int64_t gathered_first;  /* Promise.all's own task: the first that failed */
     char *report;  /* its fault's report (vok_fault_text) until a join takes it */
     int64_t module_making;  /* module initializers it runs now: what they make is the root's (vok_module_making) */
     const char *site;  /* where its closure is, `NAME (FILE:LINE)` (compiler/llvm.vok spawnSite); NULL for main's root */
@@ -300,7 +310,7 @@ struct Vok_Task {
     const char *key; int64_t key_length;
     int64_t stack_floor;
     /* The table it resumes with (held while it is parked: live_parked), and its pin (live_base) until it ends. */
-    void *live_generation, *live_base; int live_parked, live_noted;
+    void *live_generation, *live_base;
     Vok_HeapStack roots;
     /* The box's closure (until it has run) and result (until taken), when they hold Refs. */
     const Vok_ValueLayout *result_layout, *closure_layout; uint64_t closure_offset;
@@ -329,6 +339,12 @@ struct Vok_Scheduler {
     Vok_Task **table; int64_t capacity, next_id;
     int64_t yields;  /* yields so far: where a recorded batch was delivered (replay.h) */
     int64_t turns;  /* how many times a task left the CPU (vok_task_turn) */
+    Vok_Task *before_tail;  /* the task ahead of the ready queue's last one, as of its enqueue (vok_task_start) */
+    Vok_Task *unheard, *unheard_tail;  /* those that failed with nobody waiting, in their order: lost once no task is ready (lose) */
+    Vok_Task *idler; int64_t idler_since; int idler_last;  /* the task that waits until no other is ready (vok_task_idle) */
+    int64_t *kept; int64_t kept_at;  /* ended tasks of the program that a later await may still take (keep_ended) */
+    char *lost;  /* the report of a failure that nobody took, for main */
+    int serving, exits, settling;  /* it goes on after a lost failure; a lost failure ends the process; main has returned */
     Vok_TaskDefer *root_mark;  /* the outermost Task.contained mark in the root task's list, NULL when none runs there */
     int32_t contained;  /* the fault the last Task.contained held (vok_task_contained_fault), 0 when it returned */
     /* When the running task got the thread, in coarse ms (held), and its id; the watchdog thread reads both. */
@@ -406,11 +422,17 @@ void vok_scheduler_bind(Vok_Scheduler *scheduler, Vok_Context *context) {
 }
 static void enqueue(Vok_Task *task) {
     Vok_Scheduler *scheduler = task->scheduler;
-    task->state = TASK_READY; task->next_ready = NULL;
+    task->state = TASK_READY; task->next_ready = NULL; scheduler->before_tail = scheduler->ready_tail;
     if (scheduler->ready_tail) scheduler->ready_tail->next_ready = task; else scheduler->ready = task;
     scheduler->ready_tail = task;
 }
 /* The task is the next to run: at the head of the ready queue, ahead of the others. */
+/* TASK, which has ended, takes a place in the ready queue: its turn is the reaction of the Promise.all that holds it (reacts). */
+static void react(Vok_Scheduler *scheduler, Vok_Task *task) {
+    task->joiners++; task->next_ready = NULL; scheduler->before_tail = scheduler->ready_tail;
+    if (scheduler->ready_tail) scheduler->ready_tail->next_ready = task; else scheduler->ready = task;
+    scheduler->ready_tail = task;
+}
 static void enqueue_first(Vok_Task *task) {
     Vok_Scheduler *scheduler = task->scheduler;
     task->state = TASK_READY; task->next_ready = scheduler->ready; scheduler->ready = task;
@@ -596,6 +618,12 @@ void vok_task_named(const char *frame) { named = frame; }
  * loop held a record of each background sync it ever started. */
 static VOK_TLS int unjoined;
 void vok_task_unjoined(void) { unjoined = 1; }
+/* The form of the next task this thread spawns: a Promise that its executor settles (vok_task_resolve), or the task of the timers, which
+ * belongs to the World and has no limit of the task that sets the first timer. */
+enum { FORM_PROMISE = 1, FORM_TIMERS = 2 };
+static VOK_TLS int64_t next_form;
+enum { STACK_SHIFTS = 4, STACK_SHIFT_BYTES = 640 };
+int64_t vok_task_form(int32_t *status, Vok_Context *context, int64_t form) { (void)status; (void)context; next_form = form; return 0; }
 /* Where the running task started, when it keeps old code for good: TABLE is its pin, a call's table (it started inside
  * a live call, as the task of an async call does), and no longer the newest. Said once for a task; NULL otherwise.
  * A server loop started by an async call answered with its first generation forever, and nothing said so
@@ -906,13 +934,61 @@ static void profile_run(Vok_Task *next) {
     vok_profile_stack_high = next->stack ? (int64_t)(uintptr_t)((char *)next->stack + next->stack_size) : 0;
     vok_profile_run(profile_of(next), next->profile_span);
 }
+static Vok_Task *lookup(Vok_Scheduler *scheduler, int64_t id);
+enum { UNHEARD_LOST = 2, IDLE_TURNS = 1 << 16 };
+/* The turn of TASK in the ready queue (react): its Promise.all goes on, right now, when it was the last one or the first that failed. */
+static void reacts(Vok_Scheduler *scheduler, Vok_Task *task) {
+    Vok_Task *all = lookup(scheduler, task->gathered_by); task->joiners--; task->gathered_by = 0;
+    if (!all || all->gathering <= 0) return;
+    all->gathering--;
+    if (task->fault || task->rejected) { if (!all->gathered_first) all->gathered_first = task->id; }
+    if ((all->gathered_first || !all->gathering) && all->state == TASK_PARKED) enqueue_first(all);
+}
+static void unheard_leave(Vok_Scheduler *scheduler, Vok_Task *task) {
+    Vok_Task *before = NULL;
+    for (Vok_Task *one = scheduler->unheard; one; before = one, one = one->next_waiter) {
+        if (one != task) continue;
+        if (before) before->next_waiter = task->next_waiter; else scheduler->unheard = task->next_waiter;
+        if (scheduler->unheard_tail == task) scheduler->unheard_tail = before;
+        break;
+    }
+    task->next_waiter = NULL; task->unheard = 0;
+}
+static void unheard_enter(Vok_Scheduler *scheduler, Vok_Task *task) {
+    if (scheduler->unheard) scheduler->unheard_tail->next_waiter = task; else scheduler->unheard = task;
+    scheduler->unheard_tail = task; task->next_waiter = NULL; task->unheard = 1;
+}
+static void retire(Vok_Scheduler *scheduler, Vok_Task *task);
+static void keep_ended(Vok_Scheduler *scheduler, Vok_Task *task);
+/* No task is ready, and nobody waits for those that failed: as Node, the program ends with the report of the first one. One whose
+ * rejection is a value still runs, to make it a fault with its text (sdk/core/task.vok refused). A server reports it and goes on. */
+static void lose(Vok_Scheduler *scheduler) {
+    Vok_Task *task = scheduler->unheard; scheduler->unheard = scheduler->unheard_tail = NULL;
+    while (task) {
+        Vok_Task *next = task->next_waiter; task->next_waiter = NULL;
+        if (task->state != TASK_DONE) { task->unheard = UNHEARD_LOST; enqueue(task); task = next; continue; }
+        task->unheard = 0; char *report = task->report; task->report = NULL;
+        if (scheduler->serving || scheduler->exits) { fflush(stdout); if (report) fputs(report, stderr); if (!task->unjoined) fprintf(stderr, "vok: nothing awaited the async call that failed, of %s\n", site_of(task)); fflush(stderr); }
+        if (scheduler->exits && !scheduler->serving) { printf("runtime R%03d\n", task->fault); fflush(NULL); _Exit(1); }
+        if (scheduler->serving || scheduler->lost) free(report);
+        else { scheduler->lost = report ? report : strdup(""); vok_task_wake(&scheduler->root); }
+        if (task->unjoined) retire(scheduler, task); else if (task->handed) keep_ended(scheduler, task);
+        task = next;
+    }
+}
 static void schedule(Vok_Scheduler *scheduler) {
     Vok_Task *self = scheduler->current; int64_t now = vok_clock_ms();
     scheduler->turns++;
     held(scheduler, self, now);
     if (vok_profile_on) profile_stop(self);
     for (;;) {
+        if (scheduler->idler && !scheduler->idler_last && scheduler->turns - scheduler->idler_since > IDLE_TURNS) {
+            Vok_Task *idler = scheduler->idler; scheduler->idler = NULL; enqueue_first(idler);
+        }
         Vok_Task *next = dequeue(scheduler);
+        if (next && next->state == TASK_DONE) { reacts(scheduler, next); continue; }
+        if (!next && scheduler->unheard) { lose(scheduler); continue; }
+        if (!next && scheduler->idler && !scheduler->idler_last) { Vok_Task *idler = scheduler->idler; scheduler->idler = NULL; enqueue(idler); continue; }
         if (next == self) { self->state = TASK_RUNNING; begin_slice(scheduler, self, now); profile_run(self); return; }
         if (next) { begin_slice(scheduler, next, now); profile_run(next); switch_to(scheduler, next); return; }
         if (vok_replay_mode == VOK_REPLAY_REPLAY) { if (vok_replay_deliver(scheduler, 0, 0, 1)) continue; }
@@ -923,6 +999,8 @@ static void schedule(Vok_Scheduler *scheduler) {
             vok_replay_batch_begin(); vok_services_run(scheduler->services, 1); vok_replay_batch_end(0, 0);
             now = vok_clock_ms(); continue;
         }
+        if (scheduler->idler) { Vok_Task *idler = scheduler->idler; scheduler->idler = NULL; enqueue(idler); continue; }
+        if (scheduler->settling && scheduler->root.state == TASK_PARKED && self != &scheduler->root) { scheduler->root.deadlocked = 1; enqueue(&scheduler->root); continue; }
         /* Nothing is ready and no I/O is pending: every parked task waits on
          * another parked task. Wake one of them (this one when it waits). */
         if (self->state == TASK_PARKED) { self->deadlocked = 1; self->state = TASK_RUNNING; begin_slice(scheduler, self, now); profile_run(self); return; }
@@ -966,6 +1044,7 @@ static int32_t park_task(Vok_Scheduler *scheduler, int cancellable) {
     Vok_Task *self = scheduler->current;
     if (cancellable && vok_task_cancelled(self)) return VOK_FAULT_CANCELLED;
     self->state = TASK_PARKED; schedule(scheduler);
+    if (scheduler->lost && self == &scheduler->root && cancellable) return vok_fault_because(VOK_FAULT_ASSERTION, scheduler->lost);
     if (self->deadlocked) { self->deadlocked = 0; return vok_fault_because(VOK_FAULT_DEADLOCK, "every task of this thread waits and nothing can wake one: the task waits on a channel, a join or a cell that no running task will fill"); }
     return cancellable && vok_task_cancelled(self) ? VOK_FAULT_CANCELLED : 0;
 }
@@ -1070,7 +1149,7 @@ const char *vok_task_holder(void) {
     Vok_Task *task = mark == 1 ? &scheduler->root : mark - 2 < scheduler->capacity ? scheduler->table[mark - 2] : NULL;
     if (!task || task->slot != (mark == 1 ? task->slot : mark - 2)) { snprintf(text, sizeof(text), "; the task that took it has ended"); return text; }
     const char *does = task == scheduler->current ? "this task, in a take it has not stored"
-        : task->waits ? task->waits : task->state == TASK_PARKED ? "parked (a read, a join, a sleep or a channel)" : "ready to run";
+        : task->waits ? task->waits : task->state == TASK_PARKED ? "parked (a read, a join, a sleep or a channel)" : task->state == TASK_HELD ? "held (a Promise that nothing resolved yet)" : "ready to run";
     if (mark == 1) snprintf(text, sizeof(text), "; taken by main, %s", does);
     else snprintf(text, sizeof(text), "; taken by task %lld (%s), %s", (long long)task->id, site_of(task), does);
     return text;
@@ -1089,6 +1168,98 @@ int32_t vok_task_yield(Vok_Context *context) {
     return vok_task_cancelled(scheduler->current) ? VOK_FAULT_CANCELLED : 0;
 }
 
+/* The call of an async function (sdk/core/task.vok started): the task ID, spawned just now, runs at once, and its caller is the next
+ * after its first wait or its end, ahead of every other task. A yield put the caller behind the others: a call inside a call then
+ * started only after the outer caller had gone on. A task that is not the last one made ready is started by a yield.
+ * ID below 0 is the task -ID, which is the program's (an async call of a .ts file). */
+int64_t vok_task_start(int32_t *status, Vok_Context *context, int64_t id) {
+    Vok_Scheduler *scheduler = of(context); Vok_Task *task = scheduler ? lookup(scheduler, id < 0 ? -id : id) : NULL;
+    if (task && id < 0) task->program = 1;
+    if (!task || task->state != TASK_READY || task != scheduler->ready_tail) { *status = vok_task_yield(context); return 0; }
+    if (vok_task_cancelled(scheduler->current)) { *status = VOK_FAULT_CANCELLED; return 0; }
+    if (scheduler->ready == task) { scheduler->ready = scheduler->ready_tail = NULL; }
+    else if (scheduler->before_tail && scheduler->before_tail->next_ready == task) { scheduler->ready_tail = scheduler->before_tail; scheduler->ready_tail->next_ready = NULL; }
+    else { *status = vok_task_yield(context); return 0; }
+    enqueue_first(scheduler->current); enqueue_first(task); schedule(scheduler);
+    if (vok_task_cancelled(scheduler->current)) *status = VOK_FAULT_CANCELLED;
+    return 0;
+}
+/* `resolve` of a Promise's executor: its held task ID runs here to its end, and those that wait for it are ready from now. The timers' task,
+ * held between two timers, is ready again. False when it is not held: a second resolve does nothing. */
+int64_t vok_task_resolve(int32_t *status, Vok_Context *context, int64_t id) {
+    (void)status; Vok_Scheduler *scheduler = of(context); Vok_Task *task = scheduler ? lookup(scheduler, id) : NULL;
+    if (!task || task->state != TASK_HELD) return 0;
+    if (task->started) { enqueue(task); return 1; }
+    enqueue_first(scheduler->current); enqueue_first(task); schedule(scheduler);
+    return 1;
+}
+/* TASK failed and nobody waited for it; now somebody does: it ends (a rejection that is a value), and the caller goes on. */
+static void hear(Vok_Scheduler *scheduler, Vok_Task *task) {
+    unheard_leave(scheduler, task);
+    if (task->state != TASK_PARKED) return;
+    enqueue_first(scheduler->current); enqueue_first(task); schedule(scheduler);
+}
+/* The running task, an async body, failed. 0 when somebody waits for it, or as soon as somebody does; 1 when no task is ready any more and
+ * nobody did: it then faults with what it threw (sdk/core/task.vok refused). */
+int64_t vok_task_unheard(int32_t *status, Vok_Context *context) {
+    (void)status; Vok_Scheduler *scheduler = of(context); if (!scheduler) return 0;
+    Vok_Task *self = scheduler->current;
+    self->rejected = 1;
+    if (!self->program || self->waiters || self->gathered_by || self->heard || self->cancelled) return 0;
+    unheard_enter(scheduler, self); self->state = TASK_PARKED; schedule(scheduler);
+    const int lost = self->unheard == UNHEARD_LOST; if (self->unheard == 1) unheard_leave(scheduler, self);
+    self->unheard = 0;
+    return lost && !self->cancelled;
+}
+/* Promise.all, in its own task: it takes the Promise of the task ID. */
+int64_t vok_task_gather(int32_t *status, Vok_Context *context, int64_t id) {
+    Vok_Scheduler *scheduler = of(context); Vok_Task *task = scheduler ? lookup(scheduler, id) : NULL;
+    if (!task || task == scheduler->current || task->gathered_by) { *status = refuse("Promise.all: a Promise of the list is not there: an await or a Promise.all took it already"); return 0; }
+    scheduler->current->gathering++; task->gathered_by = scheduler->current->id;
+    if (task->unheard) hear(scheduler, task);
+    else if (task->state == TASK_DONE) react(scheduler, task);
+    return 0;
+}
+/* Promise.all: waits until each one it gathered has ended, or one failed: 0, or the first that failed. */
+int64_t vok_task_gathered(int32_t *status, Vok_Context *context) {
+    Vok_Scheduler *scheduler = of(context); if (!scheduler) { *status = refuse(NO_TASKS); return 0; }
+    Vok_Task *self = scheduler->current;
+    while (self->gathering > 0 && !self->gathered_first) {
+        int32_t fault = park_task(scheduler, 1); if (fault) { self->gathering = 0; *status = fault; return 0; }
+    }
+    int64_t first = self->gathered_first; self->gathering = 0; self->gathered_first = 0;
+    return first;
+}
+/* Promise.all of a .ts file failed: the task ID goes on, nobody takes its result, and its failure is seen to. */
+int64_t vok_task_leave(int32_t *status, Vok_Context *context, int64_t id) {
+    (void)status; Vok_Scheduler *scheduler = of(context); Vok_Task *task = scheduler ? lookup(scheduler, id) : NULL;
+    if (!task) return 0;
+    task->heard = 1; task->unjoined = 1; if (task->unheard) hear(scheduler, task);
+    else if (task->state == TASK_DONE) { free(task->report); task->report = NULL; retire(scheduler, task); }
+    return 0;
+}
+/* The timers' task waits until no other task is ready, as Node runs the next timer when no microtask is left; LAST: and no I/O is pending,
+ * for a fake clock. Tasks that are ready again and again do not hold the timers for ever (IDLE_TURNS). -1 when it is cancelled. */
+int64_t vok_task_idle(int32_t *status, Vok_Context *context, int64_t last) {
+    Vok_Scheduler *scheduler = of(context); if (!scheduler) { *status = refuse(NO_TASKS); return 0; }
+    if (!last && !scheduler->ready && !scheduler->unheard) return 0;
+    scheduler->idler = scheduler->current; scheduler->idler_since = scheduler->turns; scheduler->idler_last = last != 0;
+    int32_t fault = park_task(scheduler, 1); if (scheduler->idler == scheduler->current) scheduler->idler = NULL;
+    return fault ? -1 : 0;
+}
+/* The timers' task has no timer: it is held until vok_task_resolve. -1 when it is cancelled. */
+int64_t vok_task_rest(int32_t *status, Vok_Context *context) {
+    Vok_Scheduler *scheduler = of(context); if (!scheduler) { *status = refuse(NO_TASKS); return 0; }
+    Vok_Task *self = scheduler->current; if (vok_task_cancelled(self)) return -1;
+    if (scheduler->settling) vok_task_wake(&scheduler->root);
+    self->state = TASK_HELD; schedule(scheduler);
+    return vok_task_cancelled(self) ? -1 : 0;
+}
+/* This World serves requests: a failure that nobody took is reported, and the others go on. */
+int64_t vok_task_serving(int32_t *status, Vok_Context *context) {
+    (void)status; Vok_Scheduler *scheduler = of(context); if (scheduler) scheduler->serving = 1;
+    return 0;
+}
 static Vok_Task *lookup(Vok_Scheduler *scheduler, int64_t id) {
     int64_t slot = (id & UINT32_MAX) - 1;
     Vok_Task *task = id >= 1 && slot >= 0 && slot < scheduler->capacity ? scheduler->table[slot] : NULL;
@@ -1107,6 +1278,7 @@ static int32_t await_done(Vok_Scheduler *scheduler, Vok_Task *task, int cancella
     Vok_Task *self = scheduler->current;
     while (task->state != TASK_DONE) {
         self->next_waiter = task->waiters; task->waiters = self;
+        if (task->unheard == 1) { unheard_leave(scheduler, task); enqueue_first(task); }
         if (vok_profile_on) { vok_profile_reason = PROFILE_FOR_JOIN; vok_profile_resource = (int64_t)profile_of(task); }
         task->joiners++; atomic_fetch_add_explicit(&scheduler->joining, 1, memory_order_relaxed);
         int32_t status = park_task(scheduler, cancellable);
@@ -1189,10 +1361,35 @@ static void free_retired(Vok_Scheduler *scheduler) {
     free_retired_threads(scheduler);
 }
 /* Structured end of a task: cancel and await every unfinished child. */
+enum { KEPT_ENDED = 4096 };
+/* TASK of the program ended, and its parent has too. A later await may still take its result (a Promise that a cache holds), so the last
+ * KEPT_ENDED of them stay; before that it leaves. */
+static void keep_ended(Vok_Scheduler *scheduler, Vok_Task *task) {
+    if (!scheduler->kept) scheduler->kept = calloc(KEPT_ENDED, sizeof(*scheduler->kept));
+    if (!scheduler->kept) return;
+    int64_t *place = &scheduler->kept[scheduler->kept_at++ % KEPT_ENDED]; Vok_Task *old = lookup(scheduler, *place);
+    if (old && old->state == TASK_DONE && !old->unheard && !old->joiners) retire(scheduler, old);
+    *place = task->id;
+}
+/* The children of SELF that are the program's go to its root and run on (an async call of a .ts file, as in Node): on the World's budget, with
+ * no limit of the call that started them. */
+static void hand_over(Vok_Scheduler *scheduler, Vok_Task *self) {
+    Vok_Task *root = &scheduler->root; if (self == root) return;
+    for (Vok_Task *child = self->children, *next; child; child = next) {
+        next = child->sibling;
+        if (!child->program || child->taken) continue;
+        if (child->previous_sibling) child->previous_sibling->sibling = next; else self->children = next;
+        if (next) next->previous_sibling = child->previous_sibling;
+        child->parent = root; child->previous_sibling = NULL; child->sibling = root->children; root->children = child;
+        if (child->sibling) child->sibling->previous_sibling = child;
+        child->deadline_ms = 0; child->fuel_remaining = 0; child->handed = 1;
+        if (child->state == TASK_DONE && !child->unheard) keep_ended(scheduler, child);
+    }
+}
 static void finish_children(Vok_Scheduler *scheduler, Vok_Task *self) {
-    self->finishing = 1;
+    self->finishing = 1; hand_over(scheduler, self);
     for (Vok_Task *child = self->children; child; child = child->sibling)
-        if (child->state != TASK_DONE) { child->cancelled = 1; if (!child->shield) vok_task_wake(child); }
+        if (child->state != TASK_DONE) { child->cancelled = 1; if (child->state == TASK_HELD) enqueue(child); else if (!child->shield) vok_task_wake(child); }
     /* From the head after each wait: another task may join (retire) a child meanwhile. */
     for (;;) {
         Vok_Task *child = self->children;
@@ -1269,10 +1466,13 @@ void vok_task_entry(void) {
     /* Its frames are gone: its table and pin are free to be reclaimed. */
     live_set(NULL); vok_live_unpin(self->live_base); self->live_base = NULL;
     if (vok_profile_on) vok_profile_ended(profile_of(self), self->fault, self->report);
-    self->state = TASK_DONE; wake_waiters(self);
+    const int taken = self->waiters || self->gathered_by || self->heard || !self->program;
+    self->state = TASK_DONE; wake_waiters(self); if (scheduler->settling && self->program) vok_task_wake(&scheduler->root); if (self->gathered_by) react(scheduler, self);
+    if (self->fault && self->fault != VOK_FAULT_CANCELLED && !taken) unheard_enter(scheduler, self);
+    else if (self->handed && !self->unjoined && !taken) keep_ended(scheduler, self);
     atomic_fetch_sub_explicit(&scheduler->alive, 1, memory_order_relaxed);
     scheduler->zombie = self;
-    if (self->unjoined) retire(scheduler, self);
+    if (self->unjoined && !self->unheard) { if (self->heard) { free(self->report); self->report = NULL; } retire(scheduler, self); }
     schedule(scheduler);
     abort(); /* a done task is never resumed */
 }
@@ -1281,7 +1481,7 @@ int32_t vok_task_spawn(Vok_Context *context, Vok_TaskRun run, Vok_TaskDrop drop,
                            const Vok_ValueLayout *result, const Vok_ValueLayout *closure, uint64_t closure_offset,
                            void **box, int64_t *id, const char *site) {
     const char *task_name = named; named = NULL;
-    const int alone = unjoined; unjoined = 0;
+    const int alone = unjoined; unjoined = 0; const int64_t form = next_form; next_form = 0;
     if (!vok_span_ok((uintptr_t)key, key_length)) return refuse(BAD_SPAN);
     Vok_Scheduler *scheduler = of(context);
     *box = NULL; *id = 0;
@@ -1331,8 +1531,10 @@ int32_t vok_task_spawn(Vok_Context *context, Vok_TaskRun run, Vok_TaskDrop drop,
         && mprotect(task->stack, (size_t)sysconf(_SC_PAGESIZE), PROT_NONE) != 0) {
         vok_buffer_free(context, task->box); munmap(task->stack, task->stack_size); free(task); return VOK_FAULT_MEMORY;
     }
-    prepare_stack(&task->sp, task->stack, task->stack_size);
-    task->unjoined = alone;
+    /* Stacks lie at the same offset in a page, so the tops of many shared a few sets of the first cache, and a chain of 30 calls missed at each
+     * switch: each stack starts a little lower than its neighbour. */
+    prepare_stack(&task->sp, task->stack, task->stack_size - ((uintptr_t)task->stack / task->stack_size % STACK_SHIFTS) * STACK_SHIFT_BYTES);
+    task->unjoined = alone || form == FORM_TIMERS; task->program = form != 0;
     task->scheduler = scheduler; task->run = run; task->drop = drop; task->box_size = box_size;
     task->live_generation = task->live_base = vok_live_pin(task_name != NULL); task->live_noted = 0;
     task->key = key; task->key_length = key_length; task->site = task_name ? task_name : site;
@@ -1352,11 +1554,12 @@ int32_t vok_task_spawn(Vok_Context *context, Vok_TaskRun run, Vok_TaskDrop drop,
     /* Its own stack's end plus the reserve (a quarter of a small stack). */
     size_t reserve = task->stack_size / 4 < VOK_STACK_RESERVE ? task->stack_size / 4 : VOK_STACK_RESERVE;
     task->stack_floor = (int64_t)(uintptr_t)task->stack + (int64_t)reserve;
-    Vok_Task *parent = scheduler->current;
+    if (form == FORM_TIMERS) { task->memory_scope = NULL; task->deadline_ms = 0; task->fuel_remaining = 0; }
+    Vok_Task *parent = form == FORM_TIMERS ? &scheduler->root : scheduler->current;
     task->parent = parent; task->sibling = parent->children; parent->children = task;
     if (task->sibling) task->sibling->previous_sibling = task;
     atomic_fetch_add_explicit(&scheduler->alive, 1, memory_order_relaxed); watch(scheduler);
-    enqueue(task);
+    if (form == FORM_PROMISE) task->state = TASK_HELD; else enqueue(task);
     if (vok_profile_on) {
         vok_profile_task = profile_of(parent);
         /* It starts in its spawner's span: its work is part of the same request. */
@@ -1365,14 +1568,24 @@ int32_t vok_task_spawn(Vok_Context *context, Vok_TaskRun run, Vok_TaskDrop drop,
     *box = task->box; *id = task->id;
     return 0;
 }
+/* ID below 0 is the `await` of the task -ID (sdk/core/task.vok awaitPromise): when that has ended, the tasks that are ready run first, as
+ * they do while a join waits. With nothing ready and no I/O that can make a task ready there is no other to let run. */
 int32_t vok_task_join(Vok_Context *context, int64_t id, int64_t *fault) {
     Vok_Scheduler *scheduler = of(context); *fault = 0;
     if (!scheduler) return refuse(NO_TASKS);
     free_retired(scheduler);
+    const int awaits = id < 0; if (awaits) id = -id;
     Vok_Task *task = lookup(scheduler, id);
+    if (awaits && task && task->state == TASK_DONE
+        && (scheduler->ready || vok_replay_mode != VOK_REPLAY_OFF || vok_services_io_pending(scheduler->services, 1))) {
+        int32_t cut = vok_task_yield(context); if (cut) return cut;
+        task = lookup(scheduler, id);
+    }
     if (!task || task == scheduler->current) return refuse("Task.join: the task is not there (a join took it already), or it is the task that joins");
+    if (task->unheard && task->state == TASK_DONE) unheard_leave(scheduler, task);
     int32_t status = await_done(scheduler, task, 1);
-    if (status) return status;
+    /* An await is the only one that takes its Promise: when it is cancelled, nobody will. */
+    if (status) { if (awaits) task->unjoined = task->heard = 1; return status; }
     /* Another joiner took it meanwhile: it is gone, as a second join finds. */
     if (task->slot < 0) return refuse("Task.join: another join took the task while this one waited");
     /* A fault is its last use: Task.join takes only a value, and the report goes to this joiner. */
@@ -1477,7 +1690,8 @@ int32_t vok_task_cancel(Vok_Context *context, int64_t id, int64_t *accepted) {
     if (!task) return refuse("Task.cancel: the task is not there (it ended and a join took it)");
     if (task->state == TASK_DONE || task->cancelled) return 0;
     task->cancelled = 1; *accepted = 1;
-    if (task->state == TASK_PARKED && !task->finishing && !task->shield) vok_task_wake(task);
+    if (task->state == TASK_HELD) enqueue(task);
+    else if (task->state == TASK_PARKED && !task->finishing && !task->shield) vok_task_wake(task);
     return 0;
 }
 
@@ -1533,6 +1747,7 @@ int64_t vok_task_join_within(int32_t *status, Vok_Context *context, int64_t id, 
         int32_t fault = 0;
         while (task->state != TASK_DONE && !sleep.fired && !fault) {
             self->next_waiter = task->waiters; task->waiters = self;
+            if (task->unheard == 1) { unheard_leave(scheduler, task); enqueue_first(task); }
             if (vok_profile_on) { vok_profile_reason = PROFILE_FOR_JOIN; vok_profile_resource = (int64_t)profile_of(task); }
             task->joiners++; atomic_fetch_add_explicit(&scheduler->joining, 1, memory_order_relaxed);
             fault = park_task(scheduler, 1);
@@ -1634,6 +1849,22 @@ int32_t vok_task_now(Vok_Context *context, int64_t *milliseconds) {
     vok_inputs_unseen("clock"); *milliseconds = vok_replay_clock(context, vok_clock_ns() / 1000000); return 0;
 }
 
+void vok_scheduler_exits(Vok_Context *context) { Vok_Scheduler *scheduler = of(context); if (scheduler) scheduler->exits = 1; }
+/* main has returned. The program goes on while an async call of a .ts file or a timer does, and ends when none can go on (EXITS; a test ends
+ * with its body). The fault of a failure that nobody took, or 0. */
+int32_t vok_scheduler_settle(Vok_Context *context) {
+    Vok_Scheduler *scheduler = of(context); if (!scheduler) return 0;
+    Vok_Task *root = &scheduler->root; int stuck = 0; scheduler->settling = 1;
+    while (scheduler->exits && !stuck) {
+        Vok_Task *child = root->children; while (child && (!child->program || child->state == TASK_DONE || child->state == TASK_HELD)) child = child->sibling;
+        if (!child) break;
+        /* Not in the list of its waiters: a failure of the call is lost here as before. The end of any task of the program wakes the root. */
+        stuck = park_task(scheduler, 0) != 0;
+    }
+    scheduler->settling = 0;
+    while (scheduler->unheard) { lose(scheduler); if (scheduler->ready) { int32_t ignored = vok_task_yield(context); (void)ignored; } }
+    return scheduler->lost ? vok_fault_because(VOK_FAULT_ASSERTION, scheduler->lost) : 0;
+}
 int32_t vok_scheduler_finish(Vok_Context *context) {
     Vok_Scheduler *scheduler = of(context);
     if (!scheduler) return 0;
@@ -1666,7 +1897,7 @@ void vok_scheduler_destroy(Vok_Scheduler *scheduler) {
     unmap_spares(scheduler);
     if (scheduler->arena_left) munmap(scheduler->arena, (size_t)scheduler->arena_left * scheduler->arena_size);
     free(scheduler->spare);
-    free(scheduler->joined);
+    free(scheduler->joined); free(scheduler->kept); free(scheduler->lost);
     free(scheduler->table); free(scheduler->generations); free(scheduler->free_slots); free(scheduler);
 }
 
@@ -2438,8 +2669,7 @@ int32_t vok_channel_wait(Vok_Context *context, int64_t id, int64_t *ready) {
 }
 /* Task.Reply.wait: vok_channel_wait that gives up once MILLISECONDS pass (none when negative): 1 with a value
  * reserved for the caller, 0 at the deadline or once the channel is closed and empty. The deadline is a timer of the
- * waiter, not a task: Task.within's helper task cost 1.3 us of a 69 ns answer (tests/sdk/task/reply). -2: no limit, and -1 once when
- * the task is cancelled, so it can hand on what it holds; its next wait faults. */
+ * waiter, not a task: Task.within's helper task cost 1.3 us of a 69 ns answer (tests/sdk/task/reply). */
 int64_t vok_channel_wait_within(int32_t *status, Vok_Context *context, int64_t id, int64_t milliseconds) {
     Vok_Scheduler *scheduler = of(context);
     Channel *channel = scheduler ? channel_of(id, NULL, 0) : NULL;
@@ -2461,7 +2691,6 @@ int64_t vok_channel_wait_within(int32_t *status, Vok_Context *context, int64_t i
     unlock_channel(channel);
     /* The timer callback points at this frame: cancel it and wait for its completion before returning. */
     if (timer && !sleep.fired) { vok_io_cancel(timer); while (!sleep.fired) park_task(scheduler, 0); }
-    if (fault == VOK_FAULT_CANCELLED && milliseconds == -2) return -1;
     if (fault) *status = fault;
     return ready;
 }
