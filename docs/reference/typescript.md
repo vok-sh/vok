@@ -397,7 +397,17 @@ wrong, and Node may give another value there. These differ without an error:
 
 - A file with `function main()` that nothing calls runs `main` here, and does nothing in Node. End it with `main();`, which runs it
   once in both.
-- A list, a map or a record is a value: `let items = this.items; items.push(x)` changes the copy. Change `this.items`.
+- A list, a Map, a Set or a record is a value, and a second name holds a copy. Where TypeScript would show a change through the other name, a `.ts` file
+  does not compile, or gets the warning `W_TWO_NAMES`; it never gives another value in silence:
+
+  ```ts
+  const row: string[] = []; const all: string[][] = [];
+  all.push(row); row.push("x"); console.log(all);   // an error: `all` holds a copy of row from before the change
+  row.push("x"); all.push(row); console.log(all);   // right: the change comes first
+  ```
+
+  Within one function it is an error. Where a call hides what happens to the value, it is the warning, which may also stand at a line that is right. A
+  class has no such rule: every name of an instance shares it. In a `.vok` file, `let b = a` is a copy that you ask for, and nothing is said.
 - `JSON.stringify` writes the fields in the order of the type. A field written `x: T | null` gives `null` when it is empty. A field
   whose type has another name (`type Maybe = string | null`), a field `x?: T | null`, and a field of an object with no written
   type are left out.
