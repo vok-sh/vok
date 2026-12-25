@@ -42,7 +42,7 @@ vok models                      # list models that fit your RAM / VRAM
 
 Runs **25+ native multimodal model families** in-process on GPU (CUDA / ROCm / Metal) with **zero Python, zero PyTorch, and zero ComfyUI**:
 - **Supported models:** `h3-image`, `flux3-klein`, `z-image-turbo`, `krea2-turbo` (image & edit/inpaint/outpaint) · `h3` (video with sound) · `vosr2`, `cutout` (upscale & alpha cutout) · `pixal3d`, `resplat`, `mira-scene` (3D GLB/rigging & Gaussian splats) · `omnivoice`, `zonos3-mini`, `nemotron-asr` (voice cloning, TTS & ASR) · `acestep`, `stableaudio3`, `paddleocr-vl-1.6`.
-- **Speed advantage:** tensors stay on GPU end-to-end with **1–11 s** pinned host RAM weight paging; moving a 243-frame 2× video upscale off ComfyUI over HTTP + `libx264` (**34.3 s**) onto Vok's in-process GPU tensor → NVIDIA VSR → NVENC pipeline cut it to **2.39 s**.
+- **On the GPU from end to end:** a video upscale goes from the GPU tensor through NVIDIA VSR to NVENC in one process, and idle weights wait in pinned host RAM.
 
 ```sh
 vok ai image "red fox in snow, 35mm film" --model h3-image --size 1024x1024 --out fox.png

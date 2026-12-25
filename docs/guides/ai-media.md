@@ -1,12 +1,12 @@
 ---
-description: Run local image, video, 3D, upscale, speech, and transcription models with vok ai — supported models, speed advantages, and CLI options.
+description: Run local image, video, 3D, upscale, speech, and transcription models with vok ai — supported models and CLI options.
 ---
 # Multimodal AI: image, video, 3D, and speech
 
 Vok runs over 25 native multimodal model families in-process on your GPU (CUDA, ROCm, Metal) with **no Python, no PyTorch, and no ComfyUI**:
 
-- **Zero Python / HTTP overhead:** tensors stay on GPU from diffusion through decoding and NVENC video encoding. On a 243-frame 2× video upscale pipeline, moving from ComfyUI over HTTP + `libx264` (**34.3 s**) to Vok's in-process GPU tensor → NVIDIA VSR → NVENC brought runtime down to **2.39 s**.
-- **Fast weight paging:** idle model weights page to pinned host RAM and restore at the same GPU virtual addresses in **1–11 s**, so one machine can serve image, video, 3D, and speech models without cold reloads.
+- **Zero Python / HTTP overhead:** tensors stay on GPU from diffusion through decoding and NVENC video encoding. A video upscale goes from the GPU tensor through NVIDIA VSR to NVENC in one process.
+- **Fast weight paging:** idle model weights page to pinned host RAM and restore at the same GPU virtual addresses, so one machine can serve image, video, 3D, and speech models without cold reloads.
 - **One CLI, one binary:** every model downloads on first use into `~/.local/share/vok/models` and runs offline thereafter (`vok ai models` lists all installed and available models).
 
 ## Supported models
