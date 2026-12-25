@@ -18,7 +18,8 @@ rmSync(folder, { recursive: true, force: true });
 mkdirSync(join(folder, "deep", "er"), { recursive: true });
 writeFileSync(join(folder, "one.txt"), "first");
 renameSync(join(folder, "one.txt"), join(folder, "two.txt"));
-console.log(readdirSync(folder).join(","), statSync(join(folder, "deep")).isDirectory(), statSync(join(folder, "two.txt")).isFile());
+// Node and Vok give the names sorted; Bun does not.
+console.log(readdirSync(folder).toSorted((a, b) => a.localeCompare(b)).join(","), statSync(join(folder, "deep")).isDirectory(), statSync(join(folder, "two.txt")).isFile());
 console.log(readFileSync(join(folder, "two.txt"), "utf8"), statSync(join(folder, "two.txt")).size);
 rmSync(folder, { recursive: true });
 console.log(existsSync(folder));
