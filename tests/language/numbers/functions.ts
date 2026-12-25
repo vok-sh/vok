@@ -25,3 +25,10 @@ const t = new Top(); t.put("a", 0.75); console.log(t.top, t.items.get("a"));
 const o = made(); o.n = half; console.log(o.n);
 const s = { best: 0, at: 0 }; [0.5, 2.5].forEach((v, i) => { if (v > s.best) { s.best = v; s.at = i; } }); console.log(s.best, s.at);
 const rows: Rows = JSON.parse('{"items":[{"n":1.5},{"n":2}]}'); let sum = 0; for (const row of rows.items) { sum += Number(row.n); } console.log(sum);
+// An integer and a number in one choice, in one list and in the results of one function, whichever comes first.
+function clamp(v: number, low = 0, high = 1) { return v < low ? low : v > high ? high : v; }
+function limit(xs: number[], top: number) { const n = xs.length; if (n > top) { return n; } return top; }
+function sign(v: number) { return v > 0 ? 1 : v < 0 ? -1 : 0; }
+const n = values.length; const choice = half > 9 ? n : half; const mixed = [n, half];
+console.log(clamp(0.3), clamp(2.5, 0, 2.25), clamp(-1), limit(values, 0.5), limit(values, 9.5), choice, mixed);
+console.log("abc"[sign(half)], sign(-half) + n, half > 9 ? half : n);
