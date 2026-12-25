@@ -209,9 +209,10 @@ or `undefined`.
 
 **Optional values**: the rules are in [LANGUAGE: Types and values](language.md#optional-values). `x?: T` and `T | undefined` are `Option<T>` of `vok/core`, with no import.
 
-**Destructuring**: `const { a, b: c } = e;` and `const [a, , c] = e;` (also with `let`) and a parameter `{ x, y }: Point`
-bind fields or items; `e` runs once. A last parameter `...xs: T[]` takes the rest of the arguments as one array, and
-`f(...v)` passes an array whole. `let a = 0, b = 1;` in a function declares both. Numbers take `_` between digits: `1_000_000`.
+**Destructuring**: `const { a, b: c } = e;` and `const [a, , c] = e;` (also with `let`) and a parameter `{ x, y }: Point`,
+or `({ x }, i) => ...` of an arrow, bind fields or items; `e` runs once. A part takes a default (`{ a = 1 }`, for an optional field)
+and a list a rest (`[a, ...others]`). A last parameter `...xs: T[]` takes the rest of the arguments as one array, and
+`f(...v)` passes an array whole. `let a = 0, b = 1;` declares both. Numbers take `_` between digits: `1_000_000`.
 
 **Interfaces** of fields (`interface User { id: i64; email?: string; }`) are record types, as `type User = { ... }`.
 Interfaces of methods are the interfaces of TypeScript, with `self: Self` written first. As a type,
