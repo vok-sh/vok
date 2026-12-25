@@ -123,6 +123,8 @@ routes.push(...Auth.routes(site));
 - With `password: true`, `GET /auth/sign-up` makes an account with a name, an email and a password
   (`POST /auth/sign-up`). The person is signed in at once, and a mailed link (`GET /auth/verify?token=…`) proves the
   address. `POST /auth/verify` mails a new link to the signed-in person.
+- `signUpNote` is a line under the title of the sign-up page: what is free, whether a card is needed. Without it the page says
+  nothing of that. `nextNote` gives a line for the path that the person goes to after the sign-in.
 - With `password: true`, the panel links to `GET /auth/reset`, which mails a one-use reset link (`POST /auth/reset`, the
   same answer for any address). The link's page sets a new password, ends every other session and signs the person in.
 - With two-factor sign-in on, the password or the link opens a second page, and `POST /auth/two-factor` takes the code.
