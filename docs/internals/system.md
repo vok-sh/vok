@@ -973,6 +973,9 @@ When a generation changes the type of the state, the stored value moves into a n
 - A field whose value is not kept (removed, or with a changed type) is named on stderr:
   `vok: live state NAME: field F not kept: removed, or its type changed`. Thus a value is
   never dropped silently.
+- A state that is no record, and a `let` of a module, whose type changed starts again from its initial value, and stderr
+  says so: `vok: live state NAME starts again from its initial value: its type changed`. Code of an older generation that
+  still runs and reads it then faults (`R-40206`).
 - A deployed host (`vok live --accept`, [CLI guide](../guides/command-line.md#deploy-to-a-live-host))
   keeps every field: it refuses a change that drops one. The bind fails, the stored value stays,
   and the generation that asked is withdrawn (`runtime/state.vok`, `runtime/live.vok`).
