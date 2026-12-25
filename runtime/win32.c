@@ -856,18 +856,6 @@ __asm__(".globl getcontext\n"
         "\tmovq %rbx, 0(%rcx)\n\tmovq %rbp, 8(%rcx)\n\tmovq %rdi, 16(%rcx)\n\tmovq %rsi, 24(%rcx)\n"
         "\tmovq %r12, 32(%rcx)\n\tmovq %r13, 40(%rcx)\n\tmovq %r14, 48(%rcx)\n\tmovq %r15, 56(%rcx)\n"
         "\txorl %eax, %eax\n\tret\n");
-/* A glibc struct tm: nine ints, tm_gmtoff (long) at 40 and tm_zone (char *) at 48 (vm/jsdate.vok localAt). */
-void *localtime_r(const time_t *time, void *out) {
-    struct tm *made = localtime(time);  /* UCRT keeps the result per thread */
-    if (!made) return NULL;
-    struct tm local = *made;
-    memcpy(out, &local, 9 * sizeof(int));
-    int64_t offset = (int64_t)_mkgmtime(&local) - (int64_t)*time;
-    memcpy((char *)out + 40, &offset, 8);
-    const char *zone = _tzname[local.tm_isdst > 0];
-    memcpy((char *)out + 48, &zone, 8);
-    return out;
-}
 /* open with Linux flags (vm/heap.vok), as the SDK passes them (fs.c c_posix_open); the runtime's own calls reach
  * vok_win32_openat through win32.h. */
 #undef open

@@ -225,6 +225,16 @@ export function vok_system_time(system) {
     handleOf(system, SYSTEM);
     return Date.now();
 }
+export function vok_system_local_offset(system, ms) {
+    handleOf(system, SYSTEM);
+    return -new Date(ms).getTimezoneOffset() * 60;
+}
+// JavaScript has the long name of a zone alone: "Korean Standard Time".
+export function vok_system_local_zone(system, ms) {
+    handleOf(system, SYSTEM);
+    const name = /\((.*)\)/.exec(new Date(ms).toTimeString())?.[1] ?? "";
+    return { data: new TextEncoder().encode(name), error: 0 };
+}
 // A u64 is a number up to 2^53 - 1 and a bigint above it (one form per value, so === holds): a small value is never a bigint.
 export function vok_system_entropy(system) {
     handleOf(system, SYSTEM);

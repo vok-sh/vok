@@ -3672,6 +3672,31 @@ int64_t vok_system_terminal_raw(int32_t *status, Vok_Context *context, int64_t s
 #endif
     return terminal_set((int)fd, &mode);
 }
+/* The local calendar (TZ, else the system's zone) at MS since 1970: its offset in seconds east of UTC, and into NAME the zone's
+ * abbreviation. */
+static int64_t local_zone(int64_t ms, char name[40]) {
+    time_t seconds = (time_t)(ms / 1000 - (ms % 1000 < 0)); struct tm local;
+#if defined(_WIN32)
+    /* The C library takes 1970 to 3000 alone: the calendar repeats after 400 years. Its names of zones are in the system's language and
+     * code page: the offset is the name. */
+    const long long cycle = 12622780800LL; seconds = ((seconds % cycle) + cycle) % cycle; name[0] = 0;
+    if (localtime_s(&local, &seconds)) return 0;
+    const long long offset = (long long)_mkgmtime(&local) - (long long)seconds, size = offset < 0 ? -offset : offset;
+    snprintf(name, 40, "GMT%c%02lld:%02lld", offset < 0 ? '-' : '+', size / 3600, size / 60 % 60); return offset;
+#else
+    name[0] = 0; if (!localtime_r(&seconds, &local)) return 0;
+    snprintf(name, 40, "%s", local.tm_zone ? local.tm_zone : ""); return local.tm_gmtoff;
+#endif
+}
+/* The local zone's offset at MS since 1970, in seconds east of UTC. */
+int64_t vok_system_local_offset(int32_t *status, Vok_Context *context, int64_t system, int64_t ms) {
+    (void)context; char name[40]; return find(status, system, 1u << SYSTEM) ? local_zone(ms, name) : 0;
+}
+/* The local zone's abbreviation at MS since 1970: "KST". */
+void vok_system_local_zone(int32_t *status, Vok_Context *context, int64_t system, int64_t ms, Vok_SystemText *out) {
+    memset(out, 0, sizeof *out); if (!find(status, system, 1u << SYSTEM)) return;
+    char name[40]; local_zone(ms, name); system_text(status, context, name, strlen(name), 0, out);
+}
 /* System.userInfo: user UID (-1: the effective user) as "UID\nGID\nNAME\nHOME\nSHELL" (on Windows only the current
  * user, with UID and GID -1 and no shell). */
 void vok_system_user(int32_t *status, Vok_Context *context, int64_t system, int64_t uid, Vok_SystemText *out) {

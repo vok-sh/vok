@@ -1253,6 +1253,11 @@ client, TLS transport, and JSON codec. OpenSSL commands are test oracles only.
 - `vok/random` is a seeded generator: `newRandom(seed)`, then `r.next()`, `r.below(n)` and
   `r.float()`.
 
+### `vok/date`
+
+- The global `Date` of TypeScript, with no import (see [TypeScript](typescript.md)). In a `.vok` file `toISOString()` is a call that can
+  throw, as every one is: `date.toISOString()!`, or `date.toJSON()`, which gives `undefined` for an invalid date.
+
 ### `vok/time`
 
 - `utc`, `utcMs`, `iso` and `weekday` change milliseconds since 1970 into UTC dates and back,

@@ -305,6 +305,13 @@ void vok_system_argument(int32_t *status, Vok_Context *context, int64_t system, 
 int64_t vok_system_time(int32_t *status, Vok_Context *context, int64_t system) {
     (void)status; (void)context; (void)system; return vok_entry_clock();
 }
+/* A host without a zone has UTC. */
+int64_t vok_system_local_offset(int32_t *status, Vok_Context *context, int64_t system, int64_t ms) {
+    (void)status; (void)context; (void)system; (void)ms; return 0;
+}
+void vok_system_local_zone(int32_t *status, Vok_Context *context, int64_t system, int64_t ms, Vok_SystemText *out) {
+    (void)status; (void)context; (void)system; (void)ms; memset(out, 0, sizeof *out);
+}
 /* Task.now: the same clock (the host's), in milliseconds. A game's loading screen moves by it. */
 int32_t vok_task_now(Vok_Context *context, int64_t *milliseconds) { (void)context; *milliseconds = vok_entry_clock(); return 0; }
 /* Task.nanos: the host's monotonic clock in nanoseconds, as the native runtime's (a frame's parts are timed by it). */

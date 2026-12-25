@@ -234,14 +234,18 @@ of class `P`, one item a line past 80 characters, `[Object]` past three levels. 
 first argument is a string literal. Three things differ: a `Record` prints as the `Map` it is, an object that holds itself prints as
 its class name where Node writes `[Circular *1]`, and an `Error` prints with no stack (`[Error: no such file]`). An `async` function may return `Promise<void>`.
 
+**Date** is vok/date's, in `.ts` and `.vok` files, with no import: `new Date()`, `new Date(ms)`, `new Date(text)`, `new Date(date)`,
+`new Date(year, month, ...)`, `Date.now()`, `Date.parse(text)`, `Date.UTC(...)`, the `get` and `set` methods in local time and in UTC,
+`toISOString()`, `toString()` and its relatives, JSON and `<`. Local time is the zone of `TZ`, else the system's. `toLocaleString` and its
+relatives are not there: `vok/locale` writes a date for a language, and `vok/time` computes in a named zone.
+
 **Process globals** are vok/node's, with no import and no System parameter:
 - `fetch(url)` and `fetch(url, { method, body })` give a response with `status`, `ok`, `headers`, `text()` and `json()`;
   a URL that is not http or https, or a failed request, throws an `Error`.
 - `process.argv` (the arguments from index 2), `process.env.NAME` (`undefined` when it is not set), `process.cwd()`,
   `process.platform` and `process.exit(code)`.
 - The Web platform's `URL`, `URLSearchParams`, `Request`, `Response`, `Headers`, `TextEncoder`, `TextDecoder`,
-  `Uint8Array` and `performance`, as values with `new` and as types (`new Uint8Array(n)` is n zero bytes); `Date.now()`,
-  without `new Date()`; `Response.json(data, init)` (a JSON answer); `decodeURIComponent` (a URIError for a malformed escape).
+  `Uint8Array` and `performance`, as values with `new` and as types (`new Uint8Array(n)` is n zero bytes); `Response.json(data, init)` (a JSON answer); `decodeURIComponent` (a URIError for a malformed escape).
 - `import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs"` (also `"fs"`), and `readFile` and
   `writeFile` from `"node:fs/promises"`, read and write text files; `statSync` (`isDirectory()`, `isFile()`, `size`,
   `mtimeMs`), `readdirSync` (names), `mkdirSync` (`recursive`), `renameSync` and `rmSync` (`recursive`, `force`) handle
