@@ -258,6 +258,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_TEST_JOBS` | The job tokens of a test run, as FOLDER:N: a test of a test file and an item of a suite each hold one while it runs; the test runner sets it. | test |
 | `VOK_SLOT_ASKED` | When a command began to wait for its build slot, in seconds; bin/vok sets it. | test |
 | `VOK_SLOT_IDLE_MAX_SEC` | How many seconds a command may hold a build slot of a host and use less than 0.15 core: 600 when unset. | test |
+| `VOK_PASSES` | own in a test or a suite: the runs inside it exchange no passes with other hosts. | test |
 | `VOK_STEPS` | The file in which a command in a build slot notes the time of each compile, link, wait and test run; bin/vok ends the command with their seconds. | test |
 | `VOK_TEST_LANES` | How many tests run at once in a build slot: its share of the host's cores. What they compile may use all of them. | test |
 | `VOK_TEST_PART` | The tests of an area that this process runs, separated by semicolons: `suite NAME`, a test file, or FOLDER/ for the golden cases in it. bin/vok sets it when it shares an area among the build slots; unset, every test runs. | test |
