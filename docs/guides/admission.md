@@ -38,7 +38,8 @@ One kind of record serves a member's code, a link for many people (`uses`) and a
 An invitation can end (`expires`) and can be withdrawn. A code has 60 random bits, and ten wrong codes stop a client for 15
 minutes.
 
-- `/invite/CODE` says who invites, and to what. The browser keeps the code, so the person types it nowhere.
+- `/invite/CODE` says who invites, and to what. `giver(db, invitation)` gives that name as it is today, or "" when the giver has
+  no name: the page then says "You are invited to Club". The browser keeps the code, so the person types it nowhere.
 - `/invite` takes a code that a person types. A used, old, withdrawn or unknown one says so and offers the list.
 - The use, the account and the claim are one transaction. When two people take the last use at the same time, one gets the
   account. When the account is not made, the use is not taken.
@@ -65,6 +66,8 @@ that an app brought from an older list: it is not approved, and it gets no mail.
 - An approval makes an invitation for that address and mails it once.
 - The page after joining and the invitation mail have a link to leave the list. The person can also delete the entry there.
 - `Admission.erase(db, email, person)` deletes what is kept of a person. Call it when an account is deleted.
+- `sooner` is a line for a person who does not want to wait, such as one who can buy a license. It stands on the page of the list
+  and on the sign-in, while the policy is `BY_INVITATION`.
 - `erased` tells the app that a person or the operator deleted an entry, so the app deletes its own copies.
 - No page tells how many people wait, or a place in the list.
 
