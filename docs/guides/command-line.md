@@ -489,7 +489,7 @@ the archives of those libraries into one executable.
 
 Use a Linux installation to build WebAssembly modules. The macOS and Windows packages omit the Wasm backend and runtime archives.
 
-A wasm64 module gets only the console. A program that uses `System` (for example
+A wasm64 module gets only the console, the clock and random bytes from its host. The random bytes come from the host's `crypto.getRandomValues`; when it gives none, a program that needs them ends with status 70, as a native program does. A program that uses `System` (for example
 `sys.arguments()`) does not link as a module.
 
 ```sh
