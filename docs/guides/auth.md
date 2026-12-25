@@ -16,13 +16,15 @@ pages, and it passes the words and the actions to the components.
 
 ## Configure an owner
 
-Start with the [Todo lab](../labs/todo-app.md). In `app.ts`, keep the imports for `app` and
-`Todo` and replace the call to `app` with this configuration. Set `APP_PASSWORD` and
+Start with the [Todo lab](../labs/todo-app.md). Replace the text of `app.ts` with this one. Set `APP_PASSWORD` and
 `APP_SESSION_SECRET` in your environment before starting the server.
 
 ```ts
+import { app, type Owner } from "@vok/app";
+import { Todo } from "./model.ts";
+
 const password = process.env.APP_PASSWORD ?? "";
-const owner = password === "" ? undefined : {
+const owner: Owner | undefined = password === "" ? undefined : {
   email: "owner@example.com",
   name: "Owner",
   password,
@@ -138,7 +140,8 @@ routes.push(...Auth.routes(site));
   email form, and the link, sign-up, verify and reset pages are not served.
 - `vouched` makes the account of a provider's identity, when the app does more than `Auth.signInWithIdentity` (a
   workspace for a new account, the provider's token). `joins` does the same around the account that a sign-up or a first
-  mailed link makes: it calls `make`, or throws a refusal, which the page shows. `admit` is the app's own check of a
+  mailed link makes: it calls `make`, or refuses with
+  `throw Model.rejection(403, "Members only.")` (`@vok/model`), and the page shows that text. `admit` is the app's own check of a
   person whom any sign-in found, before the second step and the session: a response stops the sign-in.
 - `Auth.person(site, context, request, now)` is the signed-in person of a request, or nothing. A page checks it.
 

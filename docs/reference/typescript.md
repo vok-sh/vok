@@ -84,7 +84,7 @@ function main(): void {
     console.log(`${c.value}`);   // 3
 }
 ```
-**Enums** and literal unions work as in TypeScript; the rules are in [LANGUAGE: Enums, literal unions and tuples](language.md#enums-literal-unions-and-tuples). `Color[6]` is `"Blue"` for `enum Color { Red, Green = 5, Blue }`.
+**Enums** (in a `.vok` file; a compiled `.ts` file refuses `enum`) and literal unions work as in TypeScript; the rules are in [LANGUAGE: Enums, literal unions and tuples](language.md#enums-literal-unions-and-tuples). `Color[6]` is `"Blue"` for `enum Color { Red, Green = 5, Blue }`.
 
 An **untagged union** `A | B` (`string | number`, `string[] | boolean`) holds a value of one of its members. A value
 of a member's type is one where the union is expected, an integer is a `number` there, and a `T | undefined` of a

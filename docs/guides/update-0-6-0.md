@@ -210,7 +210,7 @@ These calls gave another result without an error:
 - **The order of declarations.** A program could be refused with `type mismatch` and no file or line, since a record was checked before the types that it holds. A type that holds itself by value, which such an order could let pass, is now always an error.
 
 ## Known limits
-- **A `.ts` file that Vok compiles takes a part of TypeScript.** Not in it, and refused with an error: `extends` of a class, `enum`, `keyof`, `x is T`, generators, `text.match(re)` (write `re.exec(text)`), `delete r[k]`, `Object.fromEntries`, and unions whose name is not in a field `kind`. [The page about TypeScript](../reference/typescript.md) says more.
+- **A `.ts` file that Vok compiles takes a part of TypeScript.** Not in it, and refused with an error: `extends` of a class, `enum`, `keyof`, `x is T`, generators, `text.match(re)` (write `re.exec(text)`), `delete r[k]`, `Object.fromEntries`, `constructor(private x: number)`, and unions that are told apart by a field with another name than `kind`, such as `type`. [The page about TypeScript](../reference/typescript.md) says more.
 - **The error of `JSON.parse`.** In a compiled `.ts` file, `e instanceof Error` is false for it, as in 0.5.2: take what is not an `Error` there as a JSON error.
 - **Patterns that look ahead or behind.** `(?=...)`, `(?!...)`, `(?<=...)` and `(?<!...)` compile, and stop the program with a message when they are used, as in 0.5.2.
 - **A list or a Map at the top of a file.** A function that works on a copy of it, or passes it on, can copy the whole value at each call, so a loop of such calls gets slow as the value grows. Keep the value in a field of a class: one test took 6 ms in place of 3,511 ms.

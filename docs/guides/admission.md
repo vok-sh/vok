@@ -11,8 +11,49 @@ Every way to make an account passes one gate: the mail, a password, a provider a
 ## Add it to an app
 
 Install the tables with `db.install(Admission.shapes())`. The app gives its name, its words and its functions, and
-`Admission.guard` puts the admission in front of an `Auth.Site`. The following is an integration fragment; `base`, `send`
-and `render` belong to the host app. `tests/app/admission.test.vok` holds a complete site:
+`Admission.guard` puts the admission in front of an `Auth.Site`. This is a complete site. Save it as
+`main.vok`, start it with `OPERATOR_KEY="a long secret" vok run main.vok`, and open
+<http://127.0.0.1:8080/auth/sign-in>. The mails are printed, not sent. The operator's page is at `/operator`:
+
+```vok
+import * as Http from "vok/http";
+import * as Mail from "vok/mail";
+import {Admission, Auth, Data} from "@vok/app";
+import * as Server from "@vok/app/server";
+
+type Ctx = { db: Data.Db; };
+const ORIGIN = "http://127.0.0.1:8080";
+const SECRET = b"replace this with 32 random bytes";
+
+/** Sends a mail. This one prints it, so that you can open its link. */
+function post(_c: Ctx, m: Mail.Message): bool { console.log(`mail to ${m.to}: ${m.subject}\n${m.text}`); return true; }
+
+function main(): void {
+    const db = Data.open("sqlite:club.db")!;
+    Auth.install(db)!;
+    db.install(Admission.shapes())!;
+    const shell = Server.shell("en", [], "");
+    const admission: Admission.Admission<Ctx> = {
+        name: "Club", pitch: "A place for members.", origin: ORIGIN, secret: SECRET,
+        policy: Admission.BY_INVITATION, codes: "CL", topics: [], home: "/app", proxies: [],
+        gifts: { first: 3, more: 2, most: 7 },
+        db: (c) => c.db, post,
+        page: (_c, request, title, body, status) => ({ ...Server.page(request, shell, title, body.markup, "no-store"), status }),
+        waits: (_c, _w) => {},
+        operator: { path: "/operator", key: process.env.OPERATOR_KEY ?? "", acted: (_c, _act, _subject) => {} }
+    };
+    const site: Auth.Site<Ctx> = {
+        prefix: "/auth", home: "/app", origin: ORIGIN, title: "Club", password: true, secret: SECRET, proxies: [],
+        db: (c) => c.db, shell: (_c) => shell,
+        mail: (c, to, link, _purpose) => post(c, Mail.message(to, "Your link", link))
+    };
+    const guarded = Admission.guard(site, admission, (c: Ctx, l: Auth.Letter): bool => post(c, Mail.message(l.to, `Your code is ${l.code}`, l.link)));
+    const routes = Http.router(Auth.routes(guarded).concat(Admission.routes(admission)))!;
+    void Http.serve(Server.bind(8080)!, (r: Http.Request) => Server.serve(routes, { db }, r))!;
+}
+```
+
+In an app that has its own pages, `send` and `render` are the app's functions, and `base` is its `Auth.Site`:
 
 ```ts
 const admission: Admission.Admission<Ctx> = {
