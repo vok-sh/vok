@@ -212,6 +212,7 @@ These calls gave another result without an error:
 - **Ranges in JavaScript output.** `x.slice(0, 9)` of a list with three items stopped with R001. It now ends at the last item, as the reference says and as a native program does.
 - **Joins and changes in VokDB. If you use VokDB, update.** Some joins on a primary key of several columns, and some joins and subqueries with a key that is `NULL`, could also use rows that do not match the condition. An `UPDATE` or `DELETE` could then change or remove other rows, without an error.
 - **Agents and accounts of `@vok/ai` on an installed Vok.** A program that imports `@vok/ai/ai`, `@vok/ai/agent` or `@vok/ai/account` compiles; it stopped with "cannot import @vok/ai/netops/providers.json". `vok bench run ai/endpoint` works from an installation too.
+- **SQLite of Python.** The SQLite that ships with the Python of Vok is Ubuntu's newest security version.
 - **An app on a system without SQLite.** The todo samples of `vok init`, and each program that opens a SQLite file, stop with one line that says what to install; before, they stopped with fault R015 and a stack.
 - **The sign-up page of `@vok/app`.** It no longer promises free credits: every app with passwords showed "Includes $1.00 in free credits". Build the app again and the line is gone. A line under the title appears only when the app sets `signUpNote`.
 - **Forms with their own script.** The page client of `@vok/app` no longer sends a form whose `submit` event the page's own script takes.
