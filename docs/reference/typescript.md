@@ -249,7 +249,7 @@ A module constant that is an arrow function (`const inc = (x: i64) => x + 1;`) i
 **Console**: `console.log(a, b)` (also `info`, `debug`, `trace`) prints its arguments joined by spaces, and
 `console.error` and `console.warn` print them on standard error. A value has the form that Node gives it: `P { x: 1 }` for an instance
 of class `P`, one item a line past 80 characters, `[Object]` past three levels. The marks `%s %d %i %f %j %o %O %c %%` work when the
-first argument is a string literal. Three things differ: a `Record` prints as the `Map` it is, an object that holds itself prints as
+first argument is a string literal. A `Record` prints as the object it is (`{ a: 1 }`). Two things differ: an object that holds itself prints as
 its class name where Node writes `[Circular *1]`, and an `Error` prints with no stack (`[Error: no such file]`). An `async` function may return `Promise<void>`.
 
 **Date** is vok/date's, in `.ts` and `.vok` files, with no import: `new Date()`, `new Date(ms)`, `new Date(text)`, `new Date(date)`,
@@ -330,7 +330,8 @@ method, with no annotation, and compiles to a direct call.
   are names as any other (the memory views are Vok's only).
 - `Record<K, V>` is `Map<K, V>`: an object literal where one is expected fills it (`{ "&": "&amp;", id: "x" }`, `{ [k]: v }`, `{}`
   empty), and `Object.keys`, `Object.values` and `Object.entries` of it are its keys, values and pairs, in the order of JavaScript: the
-  integer keys first, the smallest first, then the others as they were added. `JSON.stringify` of it writes them as they were added. Over a record
+  integer keys first, the smallest first, then the others as they were added. `JSON.stringify`, `console.log` and `{ ...r }` have the same order. A `Map` made with `new Map()`
+  prints as `Map(1) { ... }`, and `JSON.stringify` of it writes its entries, where JavaScript writes `{}`. Over a record
   type, `Partial<T>` makes each field an `Option`, `Readonly<T>` is `T`, and `Pick<T, "a" | "b">` and `Omit<T, "a">`
   keep those fields or the others. A type with no name of its own, such as `Partial<T>` or `{ n: number | undefined }`, does not say
   whether an empty field was written `undefined` or left out: `Object.keys` and `JSON.stringify` leave it out.

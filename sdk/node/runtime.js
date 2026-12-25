@@ -421,6 +421,10 @@ export function copyRecord(v) {
     for (const key of Object.keys(v)) { out[key] = copy(v[key]); }
     return out;
 }
+/** A Map of vok/collections as the object that JSON.stringify writes. */
+export function entriesObject(map) {
+    const out = Object.create(null); map._keys.forEach((key, at) => { if (map._live.length === 0 || map._live[at]) { out[key] = map._values[at]; } }); return out;
+}
 /** The value of the JSON text T; where it is none, PARSE (vok/json) throws the error that a Vok catch takes. */
 export function parsed(parse, t) { try { return JSON.parse(t); } catch (e) { parse(t); throw e; } }
 /** V, a value JSON.parse made, as a value of the type whose SHAPE is given (compiler projection jsonShape): an empty
@@ -433,6 +437,9 @@ export function typed(v, shape) {
     if (shape.t !== undefined) {
         const parts = Array.isArray(v) ? v : Object.values(v);
         return new shape.t(...shape.i.map((item, k) => typed(parts[k], item)));
+    }
+    if (shape.m !== undefined) {
+        const made = new shape.m([], [], [], [], 0, 0, true); for (const key of Object.keys(v)) { made.set(key, typed(v[key], shape.e)); } return made;
     }
     if (shape.v !== undefined) {
         if (Array.isArray(v)) { for (let i = 0; i < v.length; i++) { v[i] = typed(v[i], shape.v); } }
