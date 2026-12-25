@@ -1061,8 +1061,11 @@ itself needs none in a function that throws string).
 
 String methods:
 
-- `indexOf`, `includes`, `startsWith`, `endsWith`, `split`, `replaceAll`, `repeat`.
-- `trim`, `trimStart`, `trimEnd`, `padStart`, `padEnd`, `lastIndexOf`.
+- `indexOf`, `includes`, `startsWith`, `endsWith`, `split`, `repeat`.
+- `replace` (the first) and `replaceAll`. In the new text `$$` is a dollar sign, `$&` the match, and `` $` `` and `$'` the text before
+  and after it, as in TypeScript.
+- `replaceLiteral` and `replaceAllLiteral` put the new text in as it is. Use them when the new text is not a constant.
+- `trim`, `trimStart`, `trimEnd` (the white space of TypeScript, with U+00A0 and U+FEFF), `padStart`, `padEnd`, `lastIndexOf`.
 - `toUpperCase` and `toLowerCase`. These change ASCII letters only.
 
 Functions:
@@ -1136,10 +1139,10 @@ backreferences and no lookaround.
 
 - `regex(pattern, flags)` gives a `Regex`, or throws `RegexError`.
 - Then use `test`, `matchAt(text, from)` (the spans), `exec(text)` (the texts, as in TypeScript), `matchAll`,
-  `count`, `replaceAll` (`$1`, `$&`, `$$`)
-  and `split`. Offsets are byte offsets. `m.group(i)` gives a group.
-- Flags: `i` (ASCII), `s`, `m`, `y`, `g` and `u`. A pattern always reads whole characters; `u` adds `\u{1F600}`. There is
-  no `\p{...}`: with `u` it is an error.
+  `count`, `replaceAll` (`$1`, `$<name>`, `$&`, `` $` ``, `$'`, `$$`)
+  and `split` (with the groups of each match, as in TypeScript). Offsets are byte offsets. `m.group(i)` gives a group.
+- Flags: `i` (ASCII), `s`, `m`, `y`, `g` and `u`. A pattern always reads whole characters; `u` adds `\u{1F600}` and
+  refuses an escape with no meaning (`\q`) and a lone bracket. There is no `\p{...}`: with `u` it is an error.
 - Literal prefixes and required substrings skip starts that cannot match. Small literal
   alternatives use selective byte scans. Lazy loops with literal delimiters record captures
   directly. Other patterns use a bounded lazy DFA and capture replay, without an allocation

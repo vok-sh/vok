@@ -274,7 +274,9 @@ method, with no annotation, and compiles to a direct call.
   import. A pattern that does not compile faults when it runs. `re.exec(s)` is the match and its groups' text, `undefined`
   for a group that took no part and `null` for no match; a literal keeps no `lastIndex`, so each search starts at 0.
   `s.replace(re, (all, a, b) => …)` and `replaceAll` call the function with the match and up to three groups (`""` for
-  a group that took no part), `s.matchAll(re)` gives each match with its groups, and `s.split(re)` splits at each match.
+  a group that took no part), `s.matchAll(re)` gives each match with its groups, and `s.split(re)` splits at each match
+  and keeps the groups of the pattern, as in TypeScript. `replace` and `replaceAll` read `$$`, `$&`, `` $` `` and `$'` in the new text (`$1` and
+  `$<name>` too with a pattern); in a `.vok` file `replaceLiteral` and `replaceAllLiteral` put a text in as it is.
 - `JSON.stringify(x)` writes any value whose type is known: a record as an object of its fields (an `undefined` field
   is left out), a union's case with its `kind`, an untagged union's case as its value, a Vec as an array, a
   `Map<string, V>` as an object and `undefined` as `null`. `JSON.stringify(x, null, n)` indents. `JSON.parse(s)` reads
@@ -376,8 +378,6 @@ wrong, and Node may give another value there. These differ without an error:
 - A list, a map or a record is a value: `let items = this.items; items.push(x)` changes the copy. Change `this.items`.
 - `JSON.stringify` leaves out a field that is `null`, writes a tuple as `{"first":...,"second":...}`, and writes the fields
   in the order of the type.
-- `split` with a pattern drops the groups, and `replace` takes `$$` and `$&` as they are written.
-- `Number("0x1f")` and `Number("Infinity")` are `NaN`, and `trim()` keeps U+FEFF and U+00A0.
 
 A type-only import is `import type {T} from "..."` or `import {type T, f} from "..."`: Node fails at load on a type
 name that a module does not export as a value. Imports name a package as Node resolves it: `vok/json`, `@vok/app`,
