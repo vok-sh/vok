@@ -272,7 +272,7 @@ method, with no annotation, and compiles to a direct call.
 - `Array.from(x)` makes a Vec of a Vec, a Set, a Map's values or a string's characters (as `for...of` reads them), and `Array.from({ length: n }, (_, i) => f(i))` makes
   `n` items.
 - A regex literal `/a+b/u` is a vok/regex `Regex` (`test`, `exec`, `matchAll`, `replaceAll`, `split`), with no
-  import. A pattern that does not compile faults when it runs. `re.exec(s)` is the match and its groups' text, `undefined`
+  import. A pattern that does not compile is an error where it stands (`E_REGEX`). `re.exec(s)` is the match and its groups' text, `undefined`
   for a group that took no part and `null` for no match; a literal keeps no `lastIndex`, so each search starts at 0.
   `s.replace(re, (all, a, b) => …)` and `replaceAll` call the function with the match and up to three groups (`""` for
   a group that took no part), `s.matchAll(re)` gives each match with its groups, and `s.split(re)` splits at each match
