@@ -412,6 +412,8 @@ wrong, and Node may give another value there. These differ without an error:
   `console.log`. A field
   whose type has another name (`type Maybe = string | null`), a field `x?: T | null`, and a field of an object with no written
   type are left out; `console.log` leaves out the second and shows the other two as `undefined`.
+- A field, a parameter or a variable that is itself written `x: T | null` is `null` in `console.log` and `${x}` when it is empty. The
+  empty result of a function written `T | null`, and an empty item of a list, print `undefined` there; Node prints `null`.
 - A field written `x: T | null` or `x: T | undefined` is always in the object, so a spread gives its `null` or `undefined`, as in
   Node. In a `Partial<T>` such a field does not tell `null` from left out: `({ ...a, ...p }).x` is `a.x` for
   `const p: Partial<T> = { x: null };`, and `null` in Node.
