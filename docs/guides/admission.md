@@ -65,7 +65,8 @@ that an app brought from an older list: it is not approved, and it gets no mail.
 
 - An approval makes an invitation for that address and mails it once.
 - The page after joining and the invitation mail have a link to leave the list. The person can also delete the entry there.
-- `Admission.erase(db, email, person)` deletes what is kept of a person. Call it when an account is deleted.
+- `Admission.erase(db, email, person)` deletes what is kept of a person, in every table and for each spelling of the mailbox
+  (`Auth.mailbox`: dots and a `+tag` at Gmail, a `+tag` at Outlook, Hotmail and Live). Call it when an account is deleted.
 - `sooner` is a line for a person who does not want to wait, such as one who can buy a license. It stands on the page of the list
   and on the sign-in, while the policy is `BY_INVITATION`.
 - `erased` tells the app that a person or the operator deleted an entry, so the app deletes its own copies.

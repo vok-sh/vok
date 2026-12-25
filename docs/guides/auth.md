@@ -204,7 +204,7 @@ Without `human`, nothing is asked.
 
 ### The limits of mail
 
-The limits count a mailbox and not its spelling: the dots of a Gmail address and a `+tag` make no new mailbox. They hold for
+The limits count a mailbox and not its spelling: the dots of a Gmail address and, at every provider, a `+tag` make no new count. They hold for
 every site with `Auth.routes`, with and without `entry`.
 
 | What is counted | Limit |
