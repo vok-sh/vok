@@ -247,7 +247,7 @@ relatives are not there: `vok/locale` writes a date for a language, and `vok/tim
   `Uint8Array` and `performance`, as values with `new` and as types (`new Uint8Array(n)` is n zero bytes); `Response.json(data, init)` (a JSON answer); `decodeURIComponent` (a URIError for a malformed escape).
 - `import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs"` (also `"fs"`), and `readFile` and
   `writeFile` from `"node:fs/promises"`, read and write text files; `statSync` (`isDirectory()`, `isFile()`, `size`,
-  `mtimeMs`), `readdirSync` (names), `mkdirSync` (`recursive`), `renameSync` and `rmSync` (`recursive`, `force`) handle
+  `mtimeMs`), `readdirSync` (names, sorted), `mkdirSync` (`recursive`), `renameSync` and `rmSync` (`recursive`, `force`) handle
   entries; `watch(folder, listener)` hears each entry that changes, on a task of its own, until `close()`. A failure
   throws an `Error` that names the path.
 - `node:path` (`join`, `resolve`, `dirname`, `basename`, `extname`, `relative`, `isAbsolute`, `sep`), `node:url`
