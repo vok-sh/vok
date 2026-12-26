@@ -30,9 +30,11 @@
 static void exhausted(void) { fputs("vok: cpython: the host has no memory left\n", stderr); abort(); }
 static void *must(void *p) { if (!p) exhausted(); return p; }
 
-/* ---- the vok runtime's stack switch, given by the VM (vm/pycapi.vok vokpython_bind) */
+/* ---- each entry's own stack, with the switch that the tasks of the runtime have */
 #include "coroutine.h"
-static SwitchFn switch_to; static PrepareFn stack_prepare;
+#define VOK_SWITCH_SYMBOL vokpython_switch
+#define VOK_SWITCH_LINKAGE static
+#include "stack_switch.h"
 
 #ifdef VOKPYTHON_OWN_OPENSSL
 /* ---- the system's certificate authorities, for the OpenSSL that a Linux release links into this library: OpenSSL's own
@@ -110,10 +112,10 @@ static Co *co_new(void) {
         coroutines = must(realloc(coroutines, (co_count + 1) * sizeof(Co *))); c->id = co_count; coroutines[co_count++] = c;
     }
     c->done = 0; c->out.length = 0;
-    stack_prepare(&c->sp, c->stack, STACK_BYTES, co_main);
+    vok_stack_prepare(&c->sp, c->stack, STACK_BYTES, co_main);
     return c;
 }
-static void co_yield(void) { Co *c = co_current; switch_to(&c->sp, c->caller_sp); }
+static void co_yield(void) { Co *c = co_current; vok_switch(&c->sp, c->caller_sp); }
 
 /* ---- handles: what stands for a vok object here, and the CPython objects with a mirror there */
 typedef struct { int64_t key; int64_t value; } Slot;
@@ -902,7 +904,7 @@ static void co_input(Co *c, const uint8_t *data, size_t length) {
 static void co_run(Co *c, const uint8_t **out, size_t *out_length) {
     Co *outer = co_current; co_current = c;
     PyUnstable_ThreadState_SetStackProtection(PyThreadState_Get(), c->stack, STACK_BYTES);
-    switch_to(&c->caller_sp, c->sp);
+    vok_switch(&c->caller_sp, c->sp);
     co_current = outer;
     /* Forgetting the copies first: the mirrors only they held die now, and their handles go back in this reply. Sent
      * later, vok would name a handle C no longer holds and 'k' would find nothing. */
@@ -935,19 +937,18 @@ static int initialize(void) {
     return f && PyDict_SetItemString(builtins, "__import__", f) == 0 ? 0 : -1;
 }
 
-/* ---- the library's entries (vm/pycapi.vok calls them) */
-__attribute__((visibility("default"))) void vokpython_bind(SwitchFn sw, PrepareFn prepare) { switch_to = sw; stack_prepare = prepare; }
-__attribute__((visibility("default"))) int vokpython_enter(const uint8_t *message, size_t length, const uint8_t **out, size_t *out_length) {
-    if (initialize() < 0) return -1;
+/* ---- the library's entries (vm/pycapi.vok calls them, as Vok calls machine code: the status and the context come first) */
+__attribute__((visibility("default"))) uint64_t vokpython_enter(void *status, void *context, const uint8_t *message, size_t length, const uint8_t **out, size_t *out_length) {
+    if (initialize() < 0) return 1;
     Co *c = co_new(); live++; co_input(c, message, length); co_run(c, out, out_length);
     return 0;
 }
-__attribute__((visibility("default"))) int vokpython_resume(const uint8_t *message, size_t length, const uint8_t **out, size_t *out_length) {
-    if (!message || length < 4) return -1;
+__attribute__((visibility("default"))) uint64_t vokpython_resume(void *status, void *context, const uint8_t *message, size_t length, const uint8_t **out, size_t *out_length) {
+    if (!message || length < 4) return 1;
     uint32_t id; memcpy(&id, message, 4);
-    if (id >= co_count) return -1;
+    if (id >= co_count) return 1;
     Co *c = coroutines[id];
-    if (!c || c->done) return -1;
+    if (!c || c->done) return 1;
     co_input(c, message + 4, length - 4); co_run(c, out, out_length);
     return 0;
 }

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-/* Shared coroutine stack management and context-switch function types for
+/* Shared coroutine stack management for
  * native language bridges (runtime/cpython.c and runtime/napi.c). */
 #ifndef VOK_COROUTINE_H
 #define VOK_COROUTINE_H
@@ -11,9 +11,6 @@
 #include <unistd.h>
 
 enum { STACK_BYTES = 8 << 20 };
-
-typedef void (*SwitchFn)(void **from, void *to);
-typedef void (*PrepareFn)(void **sp, void *stack, size_t size, void (*entry)(void));
 
 static inline size_t coroutine_guard_bytes(void) {
     long ps = sysconf(_SC_PAGESIZE);

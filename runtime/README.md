@@ -10,7 +10,7 @@ The Vok native runtime (`runtime/*.c`, `runtime/*.h`, `runtime/*.vok`) and frees
 - `runtime/io.c`, `runtime/fs.c`, `runtime/system.c`, `runtime/uring.vok`, `runtime/tls.vok`, `runtime/tlstrust.c`: asynchronous I/O engine over `libuv` and Linux `io_uring`, plus Vok TLS 1.3/1.2 client/server session management and minimal platform trust bridge.
 - `runtime/state.vok`, `runtime/live.vok`, `runtime/jit.vok`, `runtime/functions.c`: live code reload state migration (`vok_live_bind`), background kernel compilation, and LLVM JIT symbol loading.
 - `runtime/isolate.c`, `runtime/process.c`: Linux user/mount/network/PID namespaces (`pivot_root`), Landlock filesystem confinement, seccomp-BPF syscall filtering, and cgroup v2 per-tenant resource limits.
-- `runtime/cpython.c`, `runtime/napi.c`, `runtime/coroutine.h`: 8 MiB guarded coroutine bridges for CPython C extensions (`libvokpython`) and Node-API native addons (`libvoknapi`).
+- `runtime/cpython.c`, `runtime/napi.c`, `runtime/coroutine.h`, `runtime/stack_switch.h`: 8 MiB guarded coroutine bridges, on the stack switch of the tasks, for CPython C extensions (`libvokpython`) and Node-API native addons (`libvoknapi`).
 - `runtime/libc/`: freestanding C standard library (`core.vok`, `memory.vok`, `stdio.vok`, `pthread`, `loader.vok`, `net.vok`, `regex.vok`) used to link static Linux binaries without host `glibc` runtime dependencies.
 - `runtime/bare.c`, `runtime/wasm.c`, `runtime/win32.c`: freestanding bare-metal targets (ARM, RISC-V, AVR), WebAssembly host bindings, and Windows platform layer.
 

@@ -76,9 +76,11 @@ typedef struct napi_async_work__ {
 } *napi_async_work;
 #define NAPI_AUTO_LENGTH SIZE_MAX
 
-/* ---- the vok runtime's stack switch, given by the VM (voknapi_bind) */
+/* ---- each entry's own stack, with the switch that the tasks of the runtime have */
 #include "coroutine.h"
-static SwitchFn switch_to; static PrepareFn stack_prepare;
+#define VOK_SWITCH_SYMBOL voknapi_switch
+#define VOK_SWITCH_LINKAGE static
+#include "stack_switch.h"
 
 /* ---- requests: vm/node/napi.vok reads them at these offsets: op 0, a[i] 8 + 8i, status 72, r[i] 80 + 8i. A done
  * coroutine has op 0 and its function's result in r[0]. */
@@ -115,20 +117,19 @@ static void co_main(void) {
     c->request.op = OP_DONE;
     c->request.r[0] = (int64_t)r;
     c->next_free = co_free; co_free = c;
-    switch_to(&c->sp, c->caller_sp);
+    vok_switch(&c->sp, c->caller_sp);
 }
 /* The coroutine's turn until its next request or its end; the request it stopped at. */
 static Request *run(Co *c) {
     Co *before = co_current;
     co_current = c;
-    switch_to(&c->caller_sp, c->sp);
+    vok_switch(&c->caller_sp, c->sp);
     co_current = before;
     return &c->request;
 }
-/* The VM's: the runtime's stack switch and stack preparation. */
-NAPI_EXPORT void voknapi_bind(SwitchFn s, PrepareFn p) { switch_to = s; stack_prepare = p; }
+/* The VM calls these four as Vok calls machine code: the status and the context come first. */
 /* The VM's: runs FN as KIND with A and B on a new coroutine; the request it stops at (op 0: it ended). */
-NAPI_EXPORT Request *voknapi_enter(int64_t fn, int64_t kind, int64_t a, int64_t b) {
+NAPI_EXPORT Request *voknapi_enter(void *vok_status, void *context, int64_t fn, int64_t kind, int64_t a, int64_t b) {
     Co *c = co_free;
     if (c) co_free = c->next_free;
     else {
@@ -136,15 +137,15 @@ NAPI_EXPORT Request *voknapi_enter(int64_t fn, int64_t kind, int64_t a, int64_t 
         c->stack = coroutine_stack_alloc(exhausted);
     }
     c->fn = fn; c->kind = kind; c->a = a; c->b = b;
-    stack_prepare(&c->sp, c->stack, STACK_BYTES, co_main);
+    vok_stack_prepare(&c->sp, c->stack, STACK_BYTES, co_main);
     return run(c);
 }
 /* The VM's: resumes the coroutine of REQUEST once it was served. */
-NAPI_EXPORT Request *voknapi_resume(Request *request) {
+NAPI_EXPORT Request *voknapi_resume(void *vok_status, void *context, Request *request) {
     return run((Co *)((char *)request - offsetof(Co, request)));
 }
 /* The VM's: an async work's execute, on the task that runs it. */
-NAPI_EXPORT int64_t voknapi_execute(napi_async_work work) { work->execute(env_of(), work->data); return 0; }
+NAPI_EXPORT int64_t voknapi_execute(void *vok_status, void *context, napi_async_work work) { work->execute(env_of(), work->data); return 0; }
 
 /* ---- the last error (napi_get_last_error_info) */
 static napi_extended_error_info last_error;
@@ -170,7 +171,7 @@ static napi_status ask(int64_t op, int64_t a0, int64_t a1, int64_t a2, int64_t a
     Request *q = &c->request;
     q->op = op; q->a[0] = a0; q->a[1] = a1; q->a[2] = a2; q->a[3] = a3; q->a[4] = a4; q->a[5] = a5;
     q->status = napi_ok; q->r[0] = 0; q->r[1] = 0;
-    switch_to(&c->sp, c->caller_sp);
+    vok_switch(&c->sp, c->caller_sp);
     if (r) *r = q->r[0];
     return done((napi_status)q->status);
 }
@@ -683,4 +684,4 @@ NAPI_EXPORT void napi_fatal_error(const char *where, size_t wn, const char *mess
 static napi_value (*registered)(napi_env, napi_value);
 NAPI_EXPORT void napi_module_register(napi_module *m) { registered = m->nm_register_func; }
 /* The VM's: the init function an addon just loaded registered (and forgets it), or NULL. */
-NAPI_EXPORT int64_t voknapi_registered(void) { int64_t r = (int64_t)registered; registered = NULL; return r; }
+NAPI_EXPORT int64_t voknapi_registered(void *vok_status, void *context) { int64_t r = (int64_t)registered; registered = NULL; return r; }
