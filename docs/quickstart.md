@@ -25,7 +25,7 @@ irm https://vok.sh/install.ps1 | iex
 shell script is disallowed, fetch the release catalog (`https://vok.sh/api/releases`) and its hex-encoded detached Ed25519
 signature (`https://vok.sh/api/releases.sig`), verify the signature against the pinned public key
 (`77070aaa6d17e80f1609c7316476b2af2b732734df966bf02da2991b8521cc13`, also listed in
-[SECURITY.md](https://github.com/vok-sh/vok/blob/main/SECURITY.md#release-signing-key)), and then verify your target
+[SECURITY.md](https://github.com/vok-sh/vok/blob/main/SECURITY.md#release-signing-keys)), and then verify your target
 installer's SHA-256 against the verified catalog (or GitHub release `SHA256SUMS`):
 
 ```sh

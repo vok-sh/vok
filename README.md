@@ -26,7 +26,7 @@ curl -fsSL https://vok.sh/install | sh
 irm https://vok.sh/install.ps1 | iex
 ```
 
-Prefer not to pipe to `sh`? Download a release archive directly and verify its **Ed25519 signature** ([Quickstart](docs/quickstart.md#1-install), pinned key in [SECURITY.md](SECURITY.md#release-signing-key)), or [build from source](#build-from-source) (`bin/vok bootstrap`).
+Prefer not to pipe to `sh`? Download a release archive directly and verify its **Ed25519 signature** ([Quickstart](docs/quickstart.md#1-install), pinned keys in [SECURITY.md](SECURITY.md#release-signing-keys)), or [build from source](#build-from-source) (`bin/vok bootstrap`).
 
 ### Track 1 — Local LLM Serving (CUDA / ROCm / Metal / CPU)
 
@@ -41,12 +41,12 @@ vok models                      # list models that fit your RAM / VRAM
 ### Track 2 — Local Multimodal AI: Image, Video, 3D, Voice & OCR (`@vok/ai-media`)
 
 Runs **25+ native multimodal model families** in-process on GPU (CUDA / ROCm / Metal) with **zero Python, zero PyTorch, and zero ComfyUI**:
-- **Supported models:** `h3-image`, `flux3-klein`, `z-image-turbo`, `krea2-turbo` (image & edit/inpaint/outpaint) · `h3` (video with sound) · `vosr2`, `cutout` (upscale & alpha cutout) · `pixal3d`, `resplat`, `mira-scene` (3D GLB/rigging & Gaussian splats) · `omnivoice`, `zonos3-mini`, `nemotron-asr` (voice cloning, TTS & ASR) · `acestep`, `stableaudio3`, `paddleocr-vl-1.6`.
+- **Supported models:** `h3-image`, `flux3-klein`, `z-image-turbo`, `krea2-turbo` (image & edit/inpaint/outpaint) · `ltx2-5-distilled`, `h3` (video with sound) · `vosr2`, `cutout` (upscale & alpha cutout) · `pixal3d`, `resplat`, `mira-scene` (3D GLB/rigging & Gaussian splats) · `omnivoice`, `zonos3-mini`, `nemotron-asr` (voice cloning, TTS & ASR) · `acestep`, `stable-audio-3-medium`, `paddleocr-vl-1.6`.
 - **On the GPU from end to end:** a video upscale goes from the GPU tensor through NVIDIA VSR to NVENC in one process, and idle weights wait in pinned host RAM.
 
 ```sh
 vok ai image "red fox in snow, 35mm film" --model h3-image --size 1024x1024 --out fox.png
-vok ai video "red fox running through snow" --model h3 --frames 121 --out fox.mp4
+vok ai video "red fox running through snow" --model ltx2-5-distilled --frames 97 --out fox.mp4
 vok ai upscale fox.png --model vosr2 --out fox-2x.png
 vok ai object fox.png --model pixal3d --rig --out fox.glb
 vok ai speak "Hello from native Vok" --model omnivoice --out hello.wav
@@ -71,7 +71,7 @@ vok live main.vok
 vok db serve --port 5432 --kv-port 6379
 ```
 
-The first run downloads the compiler and native tools (~100 MiB download, ~370 MiB on disk on Linux x64 across `core`, `compiler`, and `native`; check with `vok component list`). Cold first builds take ~5–15 s while caching SDK units; subsequent builds finish in ~1 s. Pure-SDK Linux binaries link statically against `runtime/libc/`; web apps (`@vok/app`/`@vok/model`/`@vok/sdk-sql`) use modular shared libraries (or `--single-binary`), and CUDA/ROCm drivers still require `glibc`.
+The first run downloads the compiler and native tools (v0.6.1 Linux x64: ~114 MiB download, ~370 MiB on disk across `core`, `compiler`, and `native`; check exact sizes for your platform with `vok component list`). Cold first builds take ~5–15 s while caching SDK units; subsequent builds finish in ~1 s. Pure-SDK Linux binaries link statically against `runtime/libc/`; web apps (`@vok/app`/`@vok/model`/`@vok/sdk-sql`) use modular shared libraries (or `--single-binary`), and CUDA/ROCm drivers still require `glibc`.
 
 ## The language behind it
 
