@@ -72,6 +72,10 @@ static void (*vok_services_destroy_hook)(void) = NULL;
 void vok_services_on_destroy(void (*fn)(void)){
     __atomic_store_n(&vok_services_destroy_hook, fn, __ATOMIC_RELEASE);
 }
+void vok_services_run_destroy_hook(void){
+    void (*hook)(void)=__atomic_load_n(&vok_services_destroy_hook,__ATOMIC_ACQUIRE);
+    if(hook)hook();
+}
 int32_t vok_services_destroy(Vok_Services **pointer){
     if(!pointer)return VOK_SERVICES_ARGUMENT;
     Vok_Services *services=*pointer;int32_t error=owner(services);if(error)return error;
@@ -81,8 +85,7 @@ int32_t vok_services_destroy(Vok_Services **pointer){
     error=vok_resources_can_destroy(services->resources);if(error)return error;
     if(services->io){error=services->io_ops->can_destroy(services->io);if(error)return error;}
     services->closing=1;
-    void (*hook)(void)=__atomic_load_n(&vok_services_destroy_hook,__ATOMIC_ACQUIRE);
-    if(hook)hook();
+    vok_services_run_destroy_hook();
     if(services->io){error=services->io_ops->destroy(services->io);if(error){services->closing=0;return error;}}
     error=vok_resources_destroy(services->resources);free(services);*pointer=NULL;return error;
 }

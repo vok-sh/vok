@@ -248,20 +248,31 @@ typedef struct {
     uint64_t up_c_per, up_s_per, dn_c_per, dn_s_per;
 } Vok_Mx4Layer;
 
+typedef struct {
+    uint64_t up_codes, up_scales, up_book, dn_codes, dn_scales, dn_book;
+    uint64_t up_c_per, up_s_per, up_b_per, dn_c_per, dn_s_per, dn_b_per;
+} Vok_Nv4Layer;
+
 typedef struct Vok_Mx4Pool Vok_Mx4Pool;
 struct Vok_Mx4Pool {
     Vok_Mx4Pool *next_active;
     volatile int32_t *bell;
     const Vok_Mx4Layer *layers;
+    const Vok_Nv4Layer *nv_layers;
+    int mode; /* 0 = MX4 + ReLU^2, 1 = NV4 + SwiGLU */
     int64_t n_layers, e_dim, ffn;
     float clamp;
     int n_threads;
     int has_avx512, has_avx2;
     float ue8m0[256];
+    float ue8m0_half[256];
+    float e4m3[256];
+    float e4m3_half[256];
     float *x_pack;
     float *mid_pack;
     float *worker_mid;
     Vok_Mx4Layer *layers_owned;
+    Vok_Nv4Layer *nv_layers_owned;
     int64_t x_pack_cap, mid_pack_cap;
     int64_t max_rows, max_units, max_slots;
 
@@ -280,6 +291,8 @@ struct Vok_Mx4Pool {
 
 static pthread_mutex_t vok_mx4_active_mu = PTHREAD_MUTEX_INITIALIZER;
 static Vok_Mx4Pool *vok_mx4_active_head = NULL;
+static pthread_once_t vok_mx4_atexit_once = PTHREAD_ONCE_INIT;
+static void mx4_register_atexit(void) { atexit(vok_math_mx4_moe_stop_all); }
 
 static void mx4_pool_destroy(Vok_Mx4Pool *p) {
     __atomic_store_n(&p->stop, 1, __ATOMIC_RELEASE);
@@ -297,6 +310,7 @@ static void mx4_pool_destroy(Vok_Mx4Pool *p) {
     free(p->mid_pack);
     free(p->worker_mid);
     free(p->layers_owned);
+    free(p->nv_layers_owned);
     free(p);
 }
 
@@ -323,7 +337,7 @@ static void mx4_pack_x_row(const float *src, float *dst, int64_t k) {
 
 static inline float mx4_exp_neg(float z) {
     /* Exact (< 1 ULP) exp(-z) for z >= 0 via Cody-Waite range reduction + degree-5 minimax polynomial. */
-    if (z >= 88.0f) return 0.0f;
+    if (!(z < 88.0f)) return (z == z) ? 0.0f : z;
     float kf = (float)(int)(z * 1.4426950408889634f + 0.5f);
     int k = (int)kf;
     float r = kf * 0.6931471805599453f - z;
@@ -344,10 +358,72 @@ static inline float mx4_relu2_clamp(float v, float clamp) {
     return c * c;
 }
 
+static inline float nv4_silu(float g) {
+    if (g <= -88.0f) return 0.0f;
+    if (g >= 0.0f) return g / (1.0f + mx4_exp_neg(g));
+    float e = mx4_exp_neg(-g);
+    return (g * e) / (1.0f + e);
+}
+
 static const float VOK_E2M1_LUT[16] = {
     0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
 };
+
+static const int8_t VOK_E2M1_X2_I8[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12,
+    0, -1, -2, -3, -4, -6, -8, -12
+};
+
+static void nv4_block_portable(
+    const uint8_t *codes, const uint8_t *scales, const float *e4m3,
+    const float *const *xptrs, int m_rows, int64_t k, float out[8][16]
+) {
+    const int64_t chunks = k / 64;
+    for (int g = 0; g < 8; g++) {
+        float acc0[8] = {0}, acc1[8] = {0};
+        for (int64_t c = 0; c < chunks; c++) {
+            const uint8_t *cb = codes + c * 512 + 64 * g;
+            const uint8_t *sb = scales + c * 64;
+            const int64_t xk = c * 64;
+            for (int pair = 0; pair < 2; pair++) {
+                const uint8_t *raw = cb + 32 * pair;
+                const float sA0 = e4m3[sb[4 * g + pair]],         sB0 = e4m3[sb[4 * g + 2 + pair]];
+                const float sA1 = e4m3[sb[4 * (g + 8) + pair]],   sB1 = e4m3[sb[4 * (g + 8) + 2 + pair]];
+                const int64_t cA = xk + 16 * pair, cB = xk + 32 + 16 * pair;
+                float wA0[16], wA1[16], wB0[16], wB1[16];
+                for (int i = 0; i < 4; i++) {
+                    wA0[i] = VOK_E2M1_LUT[raw[i] & 15] * sA0;
+                    wA0[4 + i] = VOK_E2M1_LUT[raw[16 + i] & 15] * sA0;
+                    wA0[8 + i] = VOK_E2M1_LUT[raw[i] >> 4] * sA0;
+                    wA0[12 + i] = VOK_E2M1_LUT[raw[16 + i] >> 4] * sA0;
+                    wA1[i] = VOK_E2M1_LUT[raw[4 + i] & 15] * sA1;
+                    wA1[4 + i] = VOK_E2M1_LUT[raw[20 + i] & 15] * sA1;
+                    wA1[8 + i] = VOK_E2M1_LUT[raw[4 + i] >> 4] * sA1;
+                    wA1[12 + i] = VOK_E2M1_LUT[raw[20 + i] >> 4] * sA1;
+                    wB0[i] = VOK_E2M1_LUT[raw[8 + i] & 15] * sB0;
+                    wB0[4 + i] = VOK_E2M1_LUT[raw[24 + i] & 15] * sB0;
+                    wB0[8 + i] = VOK_E2M1_LUT[raw[8 + i] >> 4] * sB0;
+                    wB0[12 + i] = VOK_E2M1_LUT[raw[24 + i] >> 4] * sB0;
+                    wB1[i] = VOK_E2M1_LUT[raw[12 + i] & 15] * sB1;
+                    wB1[4 + i] = VOK_E2M1_LUT[raw[28 + i] & 15] * sB1;
+                    wB1[8 + i] = VOK_E2M1_LUT[raw[12 + i] >> 4] * sB1;
+                    wB1[12 + i] = VOK_E2M1_LUT[raw[28 + i] >> 4] * sB1;
+                }
+                for (int r = 0; r < m_rows; r++) {
+                    const float *xA = xptrs[r] + cA, *xB = xptrs[r] + cB;
+                    float d0 = 0.0f, d1 = 0.0f;
+                    for (int i = 0; i < 16; i++) {
+                        d0 += wA0[i] * xA[i] + wB0[i] * xB[i];
+                        d1 += wA1[i] * xA[i] + wB1[i] * xB[i];
+                    }
+                    acc0[r] += d0; acc1[r] += d1;
+                }
+            }
+        }
+        for (int r = 0; r < m_rows; r++) { out[r][g] = acc0[r]; out[r][g + 8] = acc1[r]; }
+    }
+}
 
 static void mx4_block_portable(
     const uint8_t *codes, const uint8_t *scales, const float *ue8m0,
@@ -597,7 +673,472 @@ static void mx4_block_avx512(
         mx4_block_avx512_4(codes, scales, ue8m0, x4, x5, x6, x7, k, (float (*)[16])&out[4][0]);
     }
 }
+
+__attribute__((target("avx512f")))
+static void nv4_block_avx512_1(
+    const uint8_t *codes, const uint8_t *scales, const float *e4m3,
+    const float *x0, int64_t k, float out[8][16]
+) {
+    const __m512 lut = _mm512_loadu_ps(VOK_E2M1_LUT);
+    const int64_t chunks = k / 64;
+    __m512 lo0 = _mm512_setzero_ps(), hi0 = _mm512_setzero_ps();
+    __m512 lo1 = _mm512_setzero_ps(), hi1 = _mm512_setzero_ps();
+    __m512 lo2 = _mm512_setzero_ps(), hi2 = _mm512_setzero_ps();
+    __m512 lo3 = _mm512_setzero_ps(), hi3 = _mm512_setzero_ps();
+    __m512 lo4 = _mm512_setzero_ps(), hi4 = _mm512_setzero_ps();
+    __m512 lo5 = _mm512_setzero_ps(), hi5 = _mm512_setzero_ps();
+    __m512 lo6 = _mm512_setzero_ps(), hi6 = _mm512_setzero_ps();
+    __m512 lo7 = _mm512_setzero_ps(), hi7 = _mm512_setzero_ps();
+    for (int64_t c = 0; c < chunks; c++) {
+        const uint8_t *cbase = codes + c * 512;
+        const uint8_t *sb = scales + c * 64;
+        const float *xp = x0 + c * 64;
+        if (c + 2 < chunks) {
+            _mm_prefetch((const char *)(cbase + 1024), _MM_HINT_T0);
+            _mm_prefetch((const char *)(cbase + 1280), _MM_HINT_T0);
+        }
+        const __m512 xA0 = _mm512_loadu_ps(xp + 0),  xA1 = _mm512_loadu_ps(xp + 16);
+        const __m512 xB0 = _mm512_loadu_ps(xp + 32), xB1 = _mm512_loadu_ps(xp + 48);
+#define NV4_G1(G, LO, HI) do { \
+        const uint8_t *cb = cbase + 64 * (G); \
+        uint32_t w0[8], w1[8]; memcpy(w0, cb, 32); memcpy(w1, cb + 32, 32); \
+        const __m512 a0 = _mm512_mul_ps(mx4_decode16_avx512(w0[0], w0[4], lut), xA0); \
+        const __m512 a1 = _mm512_mul_ps(mx4_decode16_avx512(w1[0], w1[4], lut), xA1); \
+        const __m512 b0 = _mm512_mul_ps(mx4_decode16_avx512(w0[2], w0[6], lut), xB0); \
+        const __m512 b1 = _mm512_mul_ps(mx4_decode16_avx512(w1[2], w1[6], lut), xB1); \
+        const __m512 c0 = _mm512_mul_ps(mx4_decode16_avx512(w0[1], w0[5], lut), xA0); \
+        const __m512 c1 = _mm512_mul_ps(mx4_decode16_avx512(w1[1], w1[5], lut), xA1); \
+        const __m512 d0 = _mm512_mul_ps(mx4_decode16_avx512(w0[3], w0[7], lut), xB0); \
+        const __m512 d1 = _mm512_mul_ps(mx4_decode16_avx512(w1[3], w1[7], lut), xB1); \
+        (LO) = _mm512_fmadd_ps(a0, _mm512_set1_ps(e4m3[sb[4 * (G) + 0]]), \
+               _mm512_fmadd_ps(a1, _mm512_set1_ps(e4m3[sb[4 * (G) + 1]]), \
+               _mm512_fmadd_ps(b0, _mm512_set1_ps(e4m3[sb[4 * (G) + 2]]), \
+               _mm512_fmadd_ps(b1, _mm512_set1_ps(e4m3[sb[4 * (G) + 3]]), (LO))))); \
+        (HI) = _mm512_fmadd_ps(c0, _mm512_set1_ps(e4m3[sb[4 * ((G) + 8) + 0]]), \
+               _mm512_fmadd_ps(c1, _mm512_set1_ps(e4m3[sb[4 * ((G) + 8) + 1]]), \
+               _mm512_fmadd_ps(d0, _mm512_set1_ps(e4m3[sb[4 * ((G) + 8) + 2]]), \
+               _mm512_fmadd_ps(d1, _mm512_set1_ps(e4m3[sb[4 * ((G) + 8) + 3]]), (HI))))); \
+    } while (0)
+        NV4_G1(0, lo0, hi0); NV4_G1(1, lo1, hi1); NV4_G1(2, lo2, hi2); NV4_G1(3, lo3, hi3);
+        NV4_G1(4, lo4, hi4); NV4_G1(5, lo5, hi5); NV4_G1(6, lo6, hi6); NV4_G1(7, lo7, hi7);
+#undef NV4_G1
+    }
+    mx4_hsum4_avx512(lo0, lo1, lo2, lo3, &out[0][0]);
+    mx4_hsum4_avx512(lo4, lo5, lo6, lo7, &out[0][4]);
+    mx4_hsum4_avx512(hi0, hi1, hi2, hi3, &out[0][8]);
+    mx4_hsum4_avx512(hi4, hi5, hi6, hi7, &out[0][12]);
+}
+
+__attribute__((target("avx512f")))
+static void nv4_block_avx512_4(
+    const uint8_t *codes, const uint8_t *scales, const float *e4m3,
+    const float *x0, const float *x1, const float *x2, const float *x3,
+    int64_t k, float out[8][16]
+) {
+    const __m512 lut = _mm512_loadu_ps(VOK_E2M1_LUT);
+    const int64_t chunks = k / 64;
+    for (int g0 = 0; g0 < 8; g0 += 2) {
+        __m512 l00 = _mm512_setzero_ps(), h00 = _mm512_setzero_ps();
+        __m512 l01 = _mm512_setzero_ps(), h01 = _mm512_setzero_ps();
+        __m512 l02 = _mm512_setzero_ps(), h02 = _mm512_setzero_ps();
+        __m512 l03 = _mm512_setzero_ps(), h03 = _mm512_setzero_ps();
+        __m512 l10 = _mm512_setzero_ps(), h10 = _mm512_setzero_ps();
+        __m512 l11 = _mm512_setzero_ps(), h11 = _mm512_setzero_ps();
+        __m512 l12 = _mm512_setzero_ps(), h12 = _mm512_setzero_ps();
+        __m512 l13 = _mm512_setzero_ps(), h13 = _mm512_setzero_ps();
+        for (int64_t c = 0; c < chunks; c++) {
+            const uint8_t *cbase = codes + c * 512 + 64 * g0;
+            const uint8_t *sb = scales + c * 64;
+            const int64_t xk = c * 64;
+            for (int pair = 0; pair < 2; pair++) {
+                const int64_t cA = xk + 16 * pair, cB = xk + 32 + 16 * pair;
+                const __m512 xA0 = _mm512_loadu_ps(x0 + cA), xB0 = _mm512_loadu_ps(x0 + cB);
+                const __m512 xA1 = _mm512_loadu_ps(x1 + cA), xB1 = _mm512_loadu_ps(x1 + cB);
+                const __m512 xA2 = _mm512_loadu_ps(x2 + cA), xB2 = _mm512_loadu_ps(x2 + cB);
+                const __m512 xA3 = _mm512_loadu_ps(x3 + cA), xB3 = _mm512_loadu_ps(x3 + cB);
+#define NV4_G4(OFF, G, L0, H0, L1, H1, L2, H2, L3, H3) do { \
+                uint32_t w[8]; memcpy(w, cbase + (OFF) + 32 * pair, 32); \
+                const __m512 wA0 = _mm512_mul_ps(mx4_decode16_avx512(w[0], w[4], lut), _mm512_set1_ps(e4m3[sb[4 * (G) + pair]])); \
+                const __m512 wA1 = _mm512_mul_ps(mx4_decode16_avx512(w[1], w[5], lut), _mm512_set1_ps(e4m3[sb[4 * ((G) + 8) + pair]])); \
+                const __m512 wB0 = _mm512_mul_ps(mx4_decode16_avx512(w[2], w[6], lut), _mm512_set1_ps(e4m3[sb[4 * (G) + 2 + pair]])); \
+                const __m512 wB1 = _mm512_mul_ps(mx4_decode16_avx512(w[3], w[7], lut), _mm512_set1_ps(e4m3[sb[4 * ((G) + 8) + 2 + pair]])); \
+                (L0) = _mm512_fmadd_ps(wA0, xA0, _mm512_fmadd_ps(wB0, xB0, (L0))); (H0) = _mm512_fmadd_ps(wA1, xA0, _mm512_fmadd_ps(wB1, xB0, (H0))); \
+                (L1) = _mm512_fmadd_ps(wA0, xA1, _mm512_fmadd_ps(wB0, xB1, (L1))); (H1) = _mm512_fmadd_ps(wA1, xA1, _mm512_fmadd_ps(wB1, xB1, (H1))); \
+                (L2) = _mm512_fmadd_ps(wA0, xA2, _mm512_fmadd_ps(wB0, xB2, (L2))); (H2) = _mm512_fmadd_ps(wA1, xA2, _mm512_fmadd_ps(wB1, xB2, (H2))); \
+                (L3) = _mm512_fmadd_ps(wA0, xA3, _mm512_fmadd_ps(wB0, xB3, (L3))); (H3) = _mm512_fmadd_ps(wA1, xA3, _mm512_fmadd_ps(wB1, xB3, (H3))); \
+            } while (0)
+                NV4_G4(0,  g0,     l00, h00, l01, h01, l02, h02, l03, h03);
+                NV4_G4(64, g0 + 1, l10, h10, l11, h11, l12, h12, l13, h13);
+#undef NV4_G4
+            }
+        }
+        out[0][g0] = _mm512_reduce_add_ps(l00); out[0][g0 + 8] = _mm512_reduce_add_ps(h00);
+        out[1][g0] = _mm512_reduce_add_ps(l01); out[1][g0 + 8] = _mm512_reduce_add_ps(h01);
+        out[2][g0] = _mm512_reduce_add_ps(l02); out[2][g0 + 8] = _mm512_reduce_add_ps(h02);
+        out[3][g0] = _mm512_reduce_add_ps(l03); out[3][g0 + 8] = _mm512_reduce_add_ps(h03);
+        out[0][g0 + 1] = _mm512_reduce_add_ps(l10); out[0][g0 + 9] = _mm512_reduce_add_ps(h10);
+        out[1][g0 + 1] = _mm512_reduce_add_ps(l11); out[1][g0 + 9] = _mm512_reduce_add_ps(h11);
+        out[2][g0 + 1] = _mm512_reduce_add_ps(l12); out[2][g0 + 9] = _mm512_reduce_add_ps(h12);
+        out[3][g0 + 1] = _mm512_reduce_add_ps(l13); out[3][g0 + 9] = _mm512_reduce_add_ps(h13);
+    }
+}
+
+__attribute__((target("avx512f")))
+static void nv4_block_avx512(
+    const uint8_t *codes, const uint8_t *scales, const float *e4m3,
+    const float *const *xptrs, int m_rows, int64_t k, float out[8][16]
+) {
+    if (m_rows == 1) { nv4_block_avx512_1(codes, scales, e4m3, xptrs[0], k, out); return; }
+    if (m_rows <= 4) {
+        const float *x0 = xptrs[0];
+        const float *x1 = m_rows > 1 ? xptrs[1] : x0;
+        const float *x2 = m_rows > 2 ? xptrs[2] : x0;
+        const float *x3 = m_rows > 3 ? xptrs[3] : x0;
+        nv4_block_avx512_4(codes, scales, e4m3, x0, x1, x2, x3, k, out);
+        return;
+    }
+    nv4_block_avx512_4(codes, scales, e4m3, xptrs[0], xptrs[1], xptrs[2], xptrs[3], k, out);
+    const int rem = m_rows - 4;
+    if (rem == 1) {
+        nv4_block_avx512_1(codes, scales, e4m3, xptrs[4], k, (float (*)[16])&out[4][0]);
+    } else {
+        const float *x4 = xptrs[4];
+        const float *x5 = rem > 1 ? xptrs[5] : x4;
+        const float *x6 = rem > 2 ? xptrs[6] : x4;
+        const float *x7 = rem > 3 ? xptrs[7] : x4;
+        nv4_block_avx512_4(codes, scales, e4m3, x4, x5, x6, x7, k, (float (*)[16])&out[4][0]);
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static inline void fp4_decode16_avx2(uint32_t w0, uint32_t w1, __m128i lut, __m256 *lo8, __m256 *hi8) {
+    const uint32_t m = 0x0F0F0F0Fu;
+    __m128i idx = _mm_set_epi32((int)((w1 >> 4) & m), (int)((w0 >> 4) & m), (int)(w1 & m), (int)(w0 & m));
+    __m128i s8 = _mm_shuffle_epi8(lut, idx);
+    *lo8 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s8));
+    *hi8 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(s8, 8)));
+}
+
+__attribute__((target("avx2,fma")))
+static inline float fp4_hsum_avx2(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    __m128 shuf = _mm_movehdup_ps(s);
+    s = _mm_add_ps(s, shuf);
+    shuf = _mm_movehl_ps(shuf, s);
+    s = _mm_add_ss(s, shuf);
+    return _mm_cvtss_f32(s);
+}
+
+__attribute__((target("avx2,fma")))
+static void fp4_block_avx2_1(
+    const uint8_t *codes, const uint8_t *scales, const float *lut_half, int is_nv4,
+    const float *x0, int64_t k, float out[8][16]
+) {
+    /* Two 4-group passes (8 YMM accumulators, zero spills) streaming 16 KB block weights from L1 cache. */
+    const __m128i lut = _mm_loadu_si128((const __m128i *)VOK_E2M1_X2_I8);
+    const int64_t chunks = k / 64;
+    const int64_t s_chunk = is_nv4 ? 64 : 32;
+    for (int g0 = 0; g0 < 8; g0 += 4) {
+        __m256 l0 = _mm256_setzero_ps(), h0 = _mm256_setzero_ps();
+        __m256 l1 = _mm256_setzero_ps(), h1 = _mm256_setzero_ps();
+        __m256 l2 = _mm256_setzero_ps(), h2 = _mm256_setzero_ps();
+        __m256 l3 = _mm256_setzero_ps(), h3 = _mm256_setzero_ps();
+        for (int64_t c = 0; c < chunks; c++) {
+            const uint8_t *cbase = codes + c * 512 + 64 * g0;
+            const uint8_t *sb = scales + c * s_chunk;
+            const float *xp = x0 + c * 64;
+            if (g0 == 0 && c + 2 < chunks) {
+                _mm_prefetch((const char *)(codes + (c + 2) * 512), _MM_HINT_T0);
+                _mm_prefetch((const char *)(codes + (c + 2) * 512 + 256), _MM_HINT_T0);
+            }
+            for (int pair = 0; pair < 2; pair++) {
+                const __m256 xAl = _mm256_loadu_ps(xp + 16 * pair),      xAh = _mm256_loadu_ps(xp + 16 * pair + 8);
+                const __m256 xBl = _mm256_loadu_ps(xp + 32 + 16 * pair), xBh = _mm256_loadu_ps(xp + 32 + 16 * pair + 8);
+#define AVX2_G1(OFF, G, LO, HI) do { \
+                uint32_t w[8]; memcpy(w, cbase + (OFF) + 32 * pair, 32); \
+                const float sA0 = is_nv4 ? lut_half[sb[4 * (G) + pair]] : lut_half[sb[2 * (G)]]; \
+                const float sB0 = is_nv4 ? lut_half[sb[4 * (G) + 2 + pair]] : lut_half[sb[2 * (G) + 1]]; \
+                const float sA1 = is_nv4 ? lut_half[sb[4 * ((G) + 8) + pair]] : lut_half[sb[2 * ((G) + 8)]]; \
+                const float sB1 = is_nv4 ? lut_half[sb[4 * ((G) + 8) + 2 + pair]] : lut_half[sb[2 * ((G) + 8) + 1]]; \
+                __m256 wl, wh, pA, pB; \
+                fp4_decode16_avx2(w[0], w[4], lut, &wl, &wh); pA = _mm256_fmadd_ps(wl, xAl, _mm256_mul_ps(wh, xAh)); \
+                fp4_decode16_avx2(w[2], w[6], lut, &wl, &wh); pB = _mm256_fmadd_ps(wl, xBl, _mm256_mul_ps(wh, xBh)); \
+                (LO) = _mm256_fmadd_ps(pA, _mm256_set1_ps(sA0), _mm256_fmadd_ps(pB, _mm256_set1_ps(sB0), (LO))); \
+                fp4_decode16_avx2(w[1], w[5], lut, &wl, &wh); pA = _mm256_fmadd_ps(wl, xAl, _mm256_mul_ps(wh, xAh)); \
+                fp4_decode16_avx2(w[3], w[7], lut, &wl, &wh); pB = _mm256_fmadd_ps(wl, xBl, _mm256_mul_ps(wh, xBh)); \
+                (HI) = _mm256_fmadd_ps(pA, _mm256_set1_ps(sA1), _mm256_fmadd_ps(pB, _mm256_set1_ps(sB1), (HI))); \
+            } while (0)
+                AVX2_G1(0,   g0 + 0, l0, h0);
+                AVX2_G1(64,  g0 + 1, l1, h1);
+                AVX2_G1(128, g0 + 2, l2, h2);
+                AVX2_G1(192, g0 + 3, l3, h3);
+#undef AVX2_G1
+            }
+        }
+        out[0][g0 + 0] = fp4_hsum_avx2(l0); out[0][g0 + 8]  = fp4_hsum_avx2(h0);
+        out[0][g0 + 1] = fp4_hsum_avx2(l1); out[0][g0 + 9]  = fp4_hsum_avx2(h1);
+        out[0][g0 + 2] = fp4_hsum_avx2(l2); out[0][g0 + 10] = fp4_hsum_avx2(h2);
+        out[0][g0 + 3] = fp4_hsum_avx2(l3); out[0][g0 + 11] = fp4_hsum_avx2(h3);
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static void fp4_block_avx2_4(
+    const uint8_t *codes, const uint8_t *scales, const float *lut_half, int is_nv4,
+    const float *x0, const float *x1, const float *x2, const float *x3,
+    int64_t k, float out[8][16]
+) {
+    const __m128i lut = _mm_loadu_si128((const __m128i *)VOK_E2M1_X2_I8);
+    const int64_t chunks = k / 64;
+    const int64_t s_chunk = is_nv4 ? 64 : 32;
+    for (int g = 0; g < 8; g++) {
+        __m256 l0 = _mm256_setzero_ps(), h0 = _mm256_setzero_ps();
+        __m256 l1 = _mm256_setzero_ps(), h1 = _mm256_setzero_ps();
+        __m256 l2 = _mm256_setzero_ps(), h2 = _mm256_setzero_ps();
+        __m256 l3 = _mm256_setzero_ps(), h3 = _mm256_setzero_ps();
+        for (int64_t c = 0; c < chunks; c++) {
+            const uint8_t *cb = codes + c * 512 + 64 * g;
+            const uint8_t *sb = scales + c * s_chunk;
+            const int64_t xk = c * 64;
+            for (int pair = 0; pair < 2; pair++) {
+                uint32_t w[8]; memcpy(w, cb + 32 * pair, 32);
+                const int64_t cA = xk + 16 * pair, cB = xk + 32 + 16 * pair;
+                const __m256 sA0 = _mm256_set1_ps(is_nv4 ? lut_half[sb[4 * g + pair]] : lut_half[sb[2 * g]]);
+                const __m256 sB0 = _mm256_set1_ps(is_nv4 ? lut_half[sb[4 * g + 2 + pair]] : lut_half[sb[2 * g + 1]]);
+                const __m256 sA1 = _mm256_set1_ps(is_nv4 ? lut_half[sb[4 * (g + 8) + pair]] : lut_half[sb[2 * (g + 8)]]);
+                const __m256 sB1 = _mm256_set1_ps(is_nv4 ? lut_half[sb[4 * (g + 8) + 2 + pair]] : lut_half[sb[2 * (g + 8) + 1]]);
+                __m256 wl, wh;
+                fp4_decode16_avx2(w[0], w[4], lut, &wl, &wh); wl = _mm256_mul_ps(wl, sA0); wh = _mm256_mul_ps(wh, sA0);
+                l0 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x0 + cA), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x0 + cA + 8), l0));
+                l1 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x1 + cA), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x1 + cA + 8), l1));
+                l2 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x2 + cA), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x2 + cA + 8), l2));
+                l3 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x3 + cA), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x3 + cA + 8), l3));
+                fp4_decode16_avx2(w[2], w[6], lut, &wl, &wh); wl = _mm256_mul_ps(wl, sB0); wh = _mm256_mul_ps(wh, sB0);
+                l0 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x0 + cB), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x0 + cB + 8), l0));
+                l1 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x1 + cB), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x1 + cB + 8), l1));
+                l2 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x2 + cB), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x2 + cB + 8), l2));
+                l3 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x3 + cB), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x3 + cB + 8), l3));
+                fp4_decode16_avx2(w[1], w[5], lut, &wl, &wh); wl = _mm256_mul_ps(wl, sA1); wh = _mm256_mul_ps(wh, sA1);
+                h0 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x0 + cA), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x0 + cA + 8), h0));
+                h1 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x1 + cA), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x1 + cA + 8), h1));
+                h2 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x2 + cA), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x2 + cA + 8), h2));
+                h3 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x3 + cA), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x3 + cA + 8), h3));
+                fp4_decode16_avx2(w[3], w[7], lut, &wl, &wh); wl = _mm256_mul_ps(wl, sB1); wh = _mm256_mul_ps(wh, sB1);
+                h0 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x0 + cB), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x0 + cB + 8), h0));
+                h1 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x1 + cB), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x1 + cB + 8), h1));
+                h2 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x2 + cB), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x2 + cB + 8), h2));
+                h3 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x3 + cB), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x3 + cB + 8), h3));
+            }
+        }
+        out[0][g] = fp4_hsum_avx2(l0); out[0][g + 8] = fp4_hsum_avx2(h0);
+        out[1][g] = fp4_hsum_avx2(l1); out[1][g + 8] = fp4_hsum_avx2(h1);
+        out[2][g] = fp4_hsum_avx2(l2); out[2][g + 8] = fp4_hsum_avx2(h2);
+        out[3][g] = fp4_hsum_avx2(l3); out[3][g + 8] = fp4_hsum_avx2(h3);
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static void fp4_block_avx2(
+    const uint8_t *codes, const uint8_t *scales, const float *lut_half, int is_nv4,
+    const float *const *xptrs, int m_rows, int64_t k, float out[8][16]
+) {
+    if (m_rows == 1) { fp4_block_avx2_1(codes, scales, lut_half, is_nv4, xptrs[0], k, out); return; }
+    if (m_rows <= 4) {
+        const float *x0 = xptrs[0];
+        const float *x1 = m_rows > 1 ? xptrs[1] : x0;
+        const float *x2 = m_rows > 2 ? xptrs[2] : x0;
+        const float *x3 = m_rows > 3 ? xptrs[3] : x0;
+        fp4_block_avx2_4(codes, scales, lut_half, is_nv4, x0, x1, x2, x3, k, out);
+        return;
+    }
+    fp4_block_avx2_4(codes, scales, lut_half, is_nv4, xptrs[0], xptrs[1], xptrs[2], xptrs[3], k, out);
+    const int rem = m_rows - 4;
+    if (rem == 1) {
+        fp4_block_avx2_1(codes, scales, lut_half, is_nv4, xptrs[4], k, (float (*)[16])&out[4][0]);
+    } else {
+        const float *x4 = xptrs[4];
+        const float *x5 = rem > 1 ? xptrs[5] : x4;
+        const float *x6 = rem > 2 ? xptrs[6] : x4;
+        const float *x7 = rem > 3 ? xptrs[7] : x4;
+        fp4_block_avx2_4(codes, scales, lut_half, is_nv4, x4, x5, x6, x7, k, (float (*)[16])&out[4][0]);
+    }
+}
 #endif
+
+static inline void mx4_eval_block(
+    const Vok_Mx4Pool *p, const uint8_t *codes, const uint8_t *scales,
+    const float *const *xptrs, int mr, int64_t k, float out[8][16]
+) {
+#if defined(__x86_64__)
+    if (p->has_avx512) { mx4_block_avx512(codes, scales, p->ue8m0, xptrs, mr, k, out); return; }
+    if (p->has_avx2) { fp4_block_avx2(codes, scales, p->ue8m0_half, 0, xptrs, mr, k, out); return; }
+#endif
+    mx4_block_portable(codes, scales, p->ue8m0, xptrs, mr, k, out);
+}
+
+static inline void nv4_eval_block(
+    const Vok_Mx4Pool *p, const uint8_t *codes, const uint8_t *scales,
+    const float *const *xptrs, int mr, int64_t k, float out[8][16]
+) {
+#if defined(__x86_64__)
+    if (p->has_avx512) { nv4_block_avx512(codes, scales, p->e4m3, xptrs, mr, k, out); return; }
+    if (p->has_avx2) { fp4_block_avx2(codes, scales, p->e4m3_half, 1, xptrs, mr, k, out); return; }
+#endif
+    nv4_block_portable(codes, scales, p->e4m3, xptrs, mr, k, out);
+}
+
+static void nv4_run_whole_experts(Vok_Mx4Pool *p, int tid) {
+    /* Fused L1/L2-resident NV4 + SwiGLU expert-parallel path (phase == 2): zero mid_pack DRAM traffic, 1 barrier. */
+    const volatile int32_t *bell = p->bell;
+    const int ncold = p->cur_ncold;
+    const int nrows = p->cur_nrows;
+    const int total_slots = p->cur_total_slots;
+    const Vok_Nv4Layer *ly = &p->nv_layers[p->cur_layer];
+    if (!ly->up_codes || !ly->up_scales || !ly->up_book || !ly->dn_codes || !ly->dn_scales || !ly->dn_book) return;
+    const int32_t *cold_ex = (const int32_t *)(bell + bell[10]);
+    const int32_t *cold_cnt = (const int32_t *)(bell + bell[11]);
+    const int32_t *cold_tok = (const int32_t *)(bell + bell[12]);
+    const int32_t *cold_base = (const int32_t *)(bell + bell[14]);
+    float *out_gd = (float *)(bell + bell[13]);
+    const int64_t e_dim = p->e_dim, ffn = p->ffn;
+    const int64_t half_blocks = ffn / 16, dn_blocks = e_dim / 16;
+    const int64_t up_cs = (e_dim / 64) * 512, up_ss = (e_dim / 64) * 64;
+    const int64_t dn_cs = (ffn / 64) * 512, dn_ss = (ffn / 64) * 64;
+    float *mid_buf = p->worker_mid + (int64_t)tid * 8 * ffn;
+    while (1) {
+        const int j = __atomic_fetch_add(&p->next_job, 1, __ATOMIC_RELAXED);
+        if (j >= ncold) break;
+        const int ex = cold_ex[j];
+        const int cnt = cold_cnt[j];
+        const int base = cold_base[j];
+        if (ex < 0 || cnt <= 0 || base < 0 || base + cnt > total_slots) continue;
+        const uint8_t *up_c = (const uint8_t *)(uintptr_t)(ly->up_codes + (uint64_t)ex * ly->up_c_per);
+        const uint8_t *up_s = (const uint8_t *)(uintptr_t)(ly->up_scales + (uint64_t)ex * ly->up_s_per);
+        const float *up_b = (const float *)(uintptr_t)(ly->up_book + (uint64_t)ex * ly->up_b_per);
+        const uint8_t *dn_c = (const uint8_t *)(uintptr_t)(ly->dn_codes + (uint64_t)ex * ly->dn_c_per);
+        const uint8_t *dn_s = (const uint8_t *)(uintptr_t)(ly->dn_scales + (uint64_t)ex * ly->dn_s_per);
+        const float *dn_b = (const float *)(uintptr_t)(ly->dn_book + (uint64_t)ex * ly->dn_b_per);
+        for (int r0 = 0; r0 < cnt; r0 += 8) {
+            const int mr = (cnt - r0 < 8) ? (cnt - r0) : 8;
+            const float *xptrs[8];
+            const float *mptrs[8];
+            int bad = 0;
+            for (int r = 0; r < mr; r++) {
+                const int tok = cold_tok[base + r0 + r];
+                if (tok < 0 || tok >= nrows) { bad = 1; break; }
+                xptrs[r] = p->x_pack + (int64_t)tok * e_dim;
+                mptrs[r] = mid_buf + (int64_t)r * ffn;
+            }
+            if (bad) continue;
+            for (int64_t rb = 0; rb < half_blocks; rb++) {
+                float gt[8][16], upv[8][16];
+                nv4_eval_block(p, up_c + rb * up_cs, up_s + rb * up_ss, xptrs, mr, e_dim, gt);
+                nv4_eval_block(p, up_c + (half_blocks + rb) * up_cs, up_s + (half_blocks + rb) * up_ss, xptrs, mr, e_dim, upv);
+                const float *gb = up_b + rb * 16;
+                const float *ub = up_b + ffn + rb * 16;
+                for (int r = 0; r < mr; r++) {
+                    float act[16];
+                    for (int i = 0; i < 16; i++) act[i] = nv4_silu(gt[r][i] * gb[i]) * (upv[r][i] * ub[i]);
+                    float *dst = mid_buf + (int64_t)r * ffn + rb * 16;
+                    dst[0] = act[0]; dst[1] = act[2]; dst[2] = act[4]; dst[3] = act[6];
+                    dst[4] = act[8]; dst[5] = act[10]; dst[6] = act[12]; dst[7] = act[14];
+                    dst[8] = act[1]; dst[9] = act[3]; dst[10] = act[5]; dst[11] = act[7];
+                    dst[12] = act[9]; dst[13] = act[11]; dst[14] = act[13]; dst[15] = act[15];
+                }
+            }
+            for (int64_t rb = 0; rb < dn_blocks; rb++) {
+                float tmp[8][16];
+                nv4_eval_block(p, dn_c + rb * dn_cs, dn_s + rb * dn_ss, mptrs, mr, ffn, tmp);
+                const float *db = dn_b + rb * 16;
+                for (int r = 0; r < mr; r++) {
+                    float *dst = out_gd + (int64_t)(base + r0 + r) * e_dim + rb * 16;
+                    for (int i = 0; i < 16; i++) dst[i] = tmp[r][i] * db[i];
+                }
+            }
+        }
+    }
+}
+
+static void nv4_run_slice(Vok_Mx4Pool *p, int tid) {
+    if (p->phase == 2) { nv4_run_whole_experts(p, tid); return; }
+    const volatile int32_t *bell = p->bell;
+    const int ncold = p->cur_ncold;
+    const int nrows = p->cur_nrows;
+    const int total_slots = p->cur_total_slots;
+    const int total = p->cur_total_blocks;
+    const int b0 = (int)((int64_t)total * tid / p->n_threads);
+    const int b1 = (int)((int64_t)total * (tid + 1) / p->n_threads);
+    if (b0 >= b1) return;
+    const Vok_Nv4Layer *ly = &p->nv_layers[p->cur_layer];
+    if (!ly->up_codes || !ly->up_scales || !ly->up_book || !ly->dn_codes || !ly->dn_scales || !ly->dn_book) return;
+    const int32_t *cold_ex = (const int32_t *)(bell + bell[10]);
+    const int32_t *cold_cnt = (const int32_t *)(bell + bell[11]);
+    const int32_t *cold_tok = (const int32_t *)(bell + bell[12]);
+    const int32_t *cold_base = (const int32_t *)(bell + bell[14]);
+    float *out_gd = (float *)(bell + bell[13]);
+    const int64_t e_dim = p->e_dim, ffn = p->ffn;
+    const int is_up = (p->phase == 0);
+    const int64_t half_blocks = ffn / 16;
+    const int64_t n_blocks = is_up ? half_blocks : (e_dim / 16);
+    const int64_t k = is_up ? e_dim : ffn;
+    const int64_t c_stride = (k / 64) * 512;
+    const int64_t s_stride = (k / 64) * 64;
+    for (int bi = b0; bi < b1; bi++) {
+        const int j = bi / (int)n_blocks;
+        const int64_t rb = bi % n_blocks;
+        if (j >= ncold) break;
+        const int ex = cold_ex[j];
+        const int cnt = cold_cnt[j];
+        const int base = cold_base[j];
+        if (ex < 0 || cnt <= 0 || base < 0 || base + cnt > total_slots) continue;
+        for (int r0 = 0; r0 < cnt; r0 += 8) {
+            const int mr = (cnt - r0 < 8) ? (cnt - r0) : 8;
+            const float *xptrs[8];
+            int bad = 0;
+            for (int r = 0; r < mr; r++) {
+                if (is_up) {
+                    const int tok = cold_tok[base + r0 + r];
+                    if (tok < 0 || tok >= nrows) { bad = 1; break; }
+                    xptrs[r] = p->x_pack + (int64_t)tok * e_dim;
+                } else {
+                    xptrs[r] = p->mid_pack + (int64_t)(base + r0 + r) * ffn;
+                }
+            }
+            if (bad) continue;
+            if (is_up) {
+                const uint8_t *up_c = (const uint8_t *)(uintptr_t)(ly->up_codes + (uint64_t)ex * ly->up_c_per);
+                const uint8_t *up_s = (const uint8_t *)(uintptr_t)(ly->up_scales + (uint64_t)ex * ly->up_s_per);
+                const float *up_b = (const float *)(uintptr_t)(ly->up_book + (uint64_t)ex * ly->up_b_per);
+                float gt[8][16], upv[8][16];
+                nv4_eval_block(p, up_c + rb * c_stride, up_s + rb * s_stride, xptrs, mr, k, gt);
+                nv4_eval_block(p, up_c + (half_blocks + rb) * c_stride, up_s + (half_blocks + rb) * s_stride, xptrs, mr, k, upv);
+                const float *gb = up_b + rb * 16;
+                const float *ub = up_b + ffn + rb * 16;
+                for (int r = 0; r < mr; r++) {
+                    float act[16];
+                    for (int i = 0; i < 16; i++) act[i] = nv4_silu(gt[r][i] * gb[i]) * (upv[r][i] * ub[i]);
+                    float *dst = p->mid_pack + (int64_t)(base + r0 + r) * ffn + rb * 16;
+                    dst[0] = act[0]; dst[1] = act[2]; dst[2] = act[4]; dst[3] = act[6];
+                    dst[4] = act[8]; dst[5] = act[10]; dst[6] = act[12]; dst[7] = act[14];
+                    dst[8] = act[1]; dst[9] = act[3]; dst[10] = act[5]; dst[11] = act[7];
+                    dst[12] = act[9]; dst[13] = act[11]; dst[14] = act[13]; dst[15] = act[15];
+                }
+            } else {
+                const uint8_t *dn_c = (const uint8_t *)(uintptr_t)(ly->dn_codes + (uint64_t)ex * ly->dn_c_per) + rb * c_stride;
+                const uint8_t *dn_s = (const uint8_t *)(uintptr_t)(ly->dn_scales + (uint64_t)ex * ly->dn_s_per) + rb * s_stride;
+                const float *db = (const float *)(uintptr_t)(ly->dn_book + (uint64_t)ex * ly->dn_b_per) + rb * 16;
+                float tmp[8][16];
+                nv4_eval_block(p, dn_c, dn_s, xptrs, mr, k, tmp);
+                for (int r = 0; r < mr; r++) {
+                    float *dst = out_gd + (int64_t)(base + r0 + r) * e_dim + rb * 16;
+                    for (int i = 0; i < 16; i++) dst[i] = tmp[r][i] * db[i];
+                }
+            }
+        }
+    }
+}
 
 static void mx4_run_whole_experts(Vok_Mx4Pool *p, int tid) {
     /* Fused L1/L2-resident expert-parallel path (phase == 2): zero mid_pack DRAM traffic, 1 barrier per layer! */
@@ -642,11 +1183,7 @@ static void mx4_run_whole_experts(Vok_Mx4Pool *p, int tid) {
             if (bad) continue;
             for (int64_t rb = 0; rb < up_blocks; rb++) {
                 float tmp[8][16];
-#if defined(__x86_64__)
-                if (p->has_avx512) mx4_block_avx512(up_c + rb * up_cs, up_s + rb * up_ss, p->ue8m0, xptrs, mr, e_dim, tmp);
-                else
-#endif
-                mx4_block_portable(up_c + rb * up_cs, up_s + rb * up_ss, p->ue8m0, xptrs, mr, e_dim, tmp);
+                mx4_eval_block(p, up_c + rb * up_cs, up_s + rb * up_ss, xptrs, mr, e_dim, tmp);
                 for (int r = 0; r < mr; r++) {
                     float act[16];
                     for (int i = 0; i < 16; i++) act[i] = mx4_relu2_clamp(tmp[r][i], p->clamp);
@@ -659,11 +1196,7 @@ static void mx4_run_whole_experts(Vok_Mx4Pool *p, int tid) {
             }
             for (int64_t rb = 0; rb < dn_blocks; rb++) {
                 float tmp[8][16];
-#if defined(__x86_64__)
-                if (p->has_avx512) mx4_block_avx512(dn_c + rb * dn_cs, dn_s + rb * dn_ss, p->ue8m0, mptrs, mr, ffn, tmp);
-                else
-#endif
-                mx4_block_portable(dn_c + rb * dn_cs, dn_s + rb * dn_ss, p->ue8m0, mptrs, mr, ffn, tmp);
+                mx4_eval_block(p, dn_c + rb * dn_cs, dn_s + rb * dn_ss, mptrs, mr, ffn, tmp);
                 for (int r = 0; r < mr; r++) {
                     memcpy(out_gd + (int64_t)(base + r0 + r) * e_dim + rb * 16, tmp[r], 64);
                 }
@@ -673,6 +1206,7 @@ static void mx4_run_whole_experts(Vok_Mx4Pool *p, int tid) {
 }
 
 static void mx4_run_slice(Vok_Mx4Pool *p, int tid) {
+    if (p->mode == 1) { nv4_run_slice(p, tid); return; }
     if (p->phase == 2) { mx4_run_whole_experts(p, tid); return; }
     const volatile int32_t *bell = p->bell;
     const int ncold = p->cur_ncold;
@@ -720,11 +1254,7 @@ static void mx4_run_slice(Vok_Mx4Pool *p, int tid) {
             }
             if (bad) continue;
             float tmp[8][16];
-#if defined(__x86_64__)
-            if (p->has_avx512) mx4_block_avx512(codes, scales, p->ue8m0, xptrs, mr, k, tmp);
-            else
-#endif
-            mx4_block_portable(codes, scales, p->ue8m0, xptrs, mr, k, tmp);
+            mx4_eval_block(p, codes, scales, xptrs, mr, k, tmp);
             if (is_up) {
                 for (int r = 0; r < mr; r++) {
                     float act[16];
@@ -819,8 +1349,10 @@ static void *mx4_watcher_fn(void *arg) {
         const int n_rows = p->bell[4] > p->max_rows ? (int)p->max_rows : p->bell[4];
         const int n_cold = p->bell[5] > p->max_units ? (int)p->max_units : p->bell[5];
         const int total_slots = p->bell[15] > p->max_slots ? (int)p->max_slots : p->bell[15];
-        if (n_cold > 0 && layer >= 0 && layer < p->n_layers && n_rows > 0 && total_slots > 0
-            && p->layers[layer].up_codes && p->layers[layer].dn_codes) {
+        const int has_layer = (layer >= 0 && layer < p->n_layers) && (p->mode == 1
+            ? (p->nv_layers[layer].up_codes && p->nv_layers[layer].dn_codes)
+            : (p->layers[layer].up_codes && p->layers[layer].dn_codes));
+        if (n_cold > 0 && has_layer && n_rows > 0 && total_slots > 0) {
             const int64_t need_x = (int64_t)n_rows * p->e_dim;
             if (need_x > p->x_pack_cap) {
                 float *nx = (float *)realloc(p->x_pack, (size_t)need_x * sizeof(float));
@@ -866,10 +1398,19 @@ int64_t vok_math_mx4_moe_start(
     Vok_Mx4Pool *p = (Vok_Mx4Pool *)calloc(1, sizeof(Vok_Mx4Pool));
     if (!p) return 0;
     p->bell = (volatile int32_t *)(uintptr_t)bell_addr;
-    p->layers_owned = (Vok_Mx4Layer *)malloc((size_t)n_layers * sizeof(Vok_Mx4Layer));
-    if (!p->layers_owned) { free(p); return 0; }
-    memcpy(p->layers_owned, (const void *)(uintptr_t)layers_addr, (size_t)n_layers * sizeof(Vok_Mx4Layer));
-    p->layers = p->layers_owned;
+    /* bell[7] carries the init mode before any GPU ring runs: 0 = MX4 + ReLU^2, 1 = NV4 + SwiGLU. */
+    p->mode = (p->bell[7] == 1) ? 1 : 0;
+    if (p->mode == 1) {
+        p->nv_layers_owned = (Vok_Nv4Layer *)malloc((size_t)n_layers * sizeof(Vok_Nv4Layer));
+        if (!p->nv_layers_owned) { free(p); return 0; }
+        memcpy(p->nv_layers_owned, (const void *)(uintptr_t)layers_addr, (size_t)n_layers * sizeof(Vok_Nv4Layer));
+        p->nv_layers = p->nv_layers_owned;
+    } else {
+        p->layers_owned = (Vok_Mx4Layer *)malloc((size_t)n_layers * sizeof(Vok_Mx4Layer));
+        if (!p->layers_owned) { free(p); return 0; }
+        memcpy(p->layers_owned, (const void *)(uintptr_t)layers_addr, (size_t)n_layers * sizeof(Vok_Mx4Layer));
+        p->layers = p->layers_owned;
+    }
     p->n_layers = n_layers; p->e_dim = e_dim; p->ffn = ffn; p->clamp = (float)clamp;
     p->max_rows = (p->bell[9] > p->bell[8]) ? ((int64_t)(p->bell[9] - p->bell[8]) / e_dim) : 0;
     p->max_units = (p->bell[10] > p->bell[9]) ? (int64_t)(p->bell[10] - p->bell[9]) : 0;
@@ -880,7 +1421,7 @@ int64_t vok_math_mx4_moe_start(
     }
 #if defined(__x86_64__)
     p->has_avx512 = vok_cpu_has(VOK_CPU_AVX512F) ? 1 : 0;
-    p->has_avx2 = vok_cpu_has(VOK_CPU_AVX2) ? 1 : 0;
+    p->has_avx2 = (vok_cpu_has(VOK_CPU_AVX2) && vok_cpu_has(VOK_CPU_FMA)) ? 1 : 0;
 #endif
     p->ue8m0[0] = 5.877471754e-39f; /* 2^-127 */
     for (int i = 1; i < 255; i++) {
@@ -888,6 +1429,17 @@ int64_t vok_math_mx4_moe_start(
         memcpy(&p->ue8m0[i], &bits, 4);
     }
     p->ue8m0[255] = 0.0f;
+    for (int i = 0; i < 256; i++) {
+        p->ue8m0_half[i] = 0.5f * p->ue8m0[i];
+        uint32_t mag = (uint32_t)(i & 127);
+        float v = 0.0f;
+        if (mag == 127u) { v = 0.0f; }
+        else if (mag < 8u) { v = (float)mag * 0.001953125f; }
+        else { uint32_t bits = (mag << 20) + (120u << 23); memcpy(&v, &bits, 4); }
+        if (i & 128) v = -v;
+        p->e4m3[i] = v;
+        p->e4m3_half[i] = 0.5f * v;
+    }
     pthread_mutex_init(&p->mu, NULL);
     pthread_cond_init(&p->cv, NULL);
     if (p->n_threads > 1) {
@@ -903,6 +1455,7 @@ int64_t vok_math_mx4_moe_start(
     p->next_active = vok_mx4_active_head;
     vok_mx4_active_head = p;
     pthread_mutex_unlock(&vok_mx4_active_mu);
+    pthread_once(&vok_mx4_atexit_once, mx4_register_atexit);
     vok_services_on_destroy(vok_math_mx4_moe_stop_all);
     return (int64_t)(uintptr_t)p;
 }

@@ -57,6 +57,8 @@ Vok_Services *vok_services_create_with_limits(const Vok_ServiceLimits *);
  * reported ordinary-resource destructor error, *services becomes NULL. No wait,
  * implicit cancellation, hidden resource migration or external effect rollback. */
 int32_t vok_services_destroy(Vok_Services **);
+/* Run the registered pre-teardown hook (e.g. stopping host worker threads before GC frees GPU pinned slabs). */
+void vok_services_run_destroy_hook(void);
 int32_t vok_services_run(Vok_Services *,int32_t wait);
 /* Submitted I/O operations whose completion has not been delivered yet. */
 uint64_t vok_services_io_pending(Vok_Services *, int standing);

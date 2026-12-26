@@ -6,6 +6,7 @@ import {expect, mark, test, relativeError} from "vok/test";
 import * as Math from "vok/math";
 import * as G from "@vok/hw/gpu";
 import * as Q from "@vok/ai/quant";
+import * as Store from "@vok/ai/parts/store";
 import {ColdMoe} from "@vok/ai/llm/state";
 import {launchColdRing, launchColdWaitMerge} from "@vok/ai/llm/cold_moe";
 import {cpuRelu2Clamp} from "@vok/ai/llm/models/mistral5/wide";
@@ -104,4 +105,132 @@ test("the CPU's experts give the exact products in their rows, and the card's ow
             }
         } finally { Math.mx4MoeStop(handle); }
     }
+});
+
+type NvWeights = { exact: Vec<f64>; codes: bytes; scales: bytes; book: Vec<f32>; };
+function nvWeights(rows: i64, k: i64, seed: i64): NvWeights {
+    let raw: Vec<f32> = [];
+    for (const i of range(0, rows * k)) { raw.push(0.4 * Math.sin(f64(i * 6553 % 9973 + seed)) * (1.0 + f64(i / 16 % 7))); }
+    let units: Vec<f64> = []; let book: Vec<f32> = [];
+    for (const r of range(0, rows)) {
+        let big = 0.0;
+        for (const c of range(0, k)) { big = Math.max(big, Math.abs(f64(raw[r * k + c]))); }
+        const u = Q.nvUnit(big);
+        units.push(u); book.push(u);
+    }
+    let out: NvWeights = { exact: [], codes: b"", scales: b"", book };
+    for (let at = 0; at < rows; at += 16) {
+        const q = Q.nvQuantized(raw, at * k, 16, k, units.slice(at, at + 16));
+        const packed = Q.nvPacked(q.codes, q.scales, 16, k);
+        for (const r of range(0, 16)) {
+            const u = units[at + r];
+            for (const c of range(0, k)) {
+                const code = (q.codes[r * (k / 2) + c / 2] >> u64(4 * (c % 2))) & 15u;
+                out.exact.push(Q.e2m1(i64(code)) * Math.e4m3Value(q.scales[r * (k / 16) + c / 16]) * u);
+            }
+        }
+        for (const b of packed.codes) { out.codes.push(b); }
+        for (const b of packed.scales) { out.scales.push(b); }
+    }
+    return out;
+}
+
+test("NV4 SwiGLU cold experts match exact reference across 2-way partial tiers and thread counts", () => {
+    const found = G.open();
+    if (found === undefined || found!.kind !== "cuda" || found!.unified()) { mark(1, 0); return; }
+    const g = found!;
+    // Partial tier: every 3rd expert is hot in VRAM; remaining 8 cold experts occupy compact pin slots 0..7.
+    const hot = (e: i64): bool => e % 3 === 1;
+    let pinOf: Vec<i64> = []; let pinCount: i64 = 0;
+    for (const e of range(0, EXPERTS)) {
+        if (hot(e)) { pinOf.push(-1); } else { pinOf.push(pinCount); pinCount += 1; }
+    }
+    let ups: Vec<NvWeights> = []; let downs: Vec<NvWeights> = [];
+    for (const e of range(0, EXPERTS)) {
+        ups.push(nvWeights(2 * INNER, WIDTH, 17 + e));
+        downs.push(nvWeights(WIDTH, INNER, 211 + e));
+    }
+    const per = [
+        ups[0].codes.length, ups[0].scales.length, ups[0].book.length * 4,
+        downs[0].codes.length, downs[0].scales.length, downs[0].book.length * 4
+    ];
+    const maxSlots: i64 = 512; const maxUnits: i64 = 512;
+    const offX: i64 = 16; const offU = offX + ROWS * WIDTH; const offEx = offU + maxUnits; const offCnt = offEx + maxUnits;
+    const offTok = offCnt + maxUnits; const offOut = offTok + maxSlots; const offBase = offOut + maxSlots * WIDTH;
+    const slabs = g.pinnedSlab([(offBase + maxUnits) * 4, 96].concat(per.map(n => pinCount * n)));
+    let words: bytes = b"";
+    const put = (v: u64, size: i64): void => { for (const s of range(0, size)) { words.push((v >> u64(8 * s)) & 255u); } };
+    // bell[7] = 1 selects NV4 + SwiGLU mode.
+    for (const v of [0, 0, 0, 0, 0, 0, 0, 1, offX, offU, offEx, offCnt, offTok, offOut, offBase, 0]) { put(u64(v), 4); }
+    g.writeBytes(slabs[0], words);
+    words = b"";
+    for (const s of range(2, 8)) { put(slabs[s].address(), 8); }
+    for (const n of per) { put(u64(n), 8); }
+    g.writeBytes(slabs[1], words);
+    for (const e of range(0, EXPERTS)) {
+        const ps = pinOf[e];
+        if (ps < 0) { continue; }
+        g.writeBytes(slabs[2], ups[e].codes, ps * per[0]);
+        g.writeBytes(slabs[3], ups[e].scales, ps * per[1]);
+        g.write(slabs[4], ups[e].book, ps * ups[0].book.length);
+        g.writeBytes(slabs[5], downs[e].codes, ps * per[3]);
+        g.writeBytes(slabs[6], downs[e].scales, ps * per[4]);
+        g.write(slabs[7], downs[e].book, ps * downs[0].book.length);
+    }
+    g.sync();
+    let xs: Vec<f32> = [];
+    for (const i of range(0, ROWS * WIDTH)) { xs.push(Math.sin(f64(i * 43 % 1013))); }
+    const x = g.upload(xs);
+    let slotOf: Vec<f32> = []; for (const e of range(0, EXPERTS)) { slotOf.push(f64(hot(e) ? e : -1 - pinOf[e])); }
+    const where = g.upload(slotOf); let ids: Vec<f32> = []; for (const e of range(0, EXPERTS)) { ids.push(f64(e)); }
+    const units = g.upload(ids); const gd = g.buffer(EXPERTS * ROWS * WIDTH);
+    const silu = (v: f64): f64 => v / (1.0 + Math.exp(-v));
+    for (const threads of [1, 3, 32]) {
+        let reset: bytes = b"";
+        for (const v of [0, 0, 0, 0, 0, 0, 0, 1]) { for (const s of range(0, 4)) { reset.push((u64(v) >> u64(8 * s)) & 255u); } }
+        g.writeBytes(slabs[0], reset); g.sync();
+        const handle = Math.mx4MoeStart(slabs[0].address(), slabs[1].address(), 1, WIDTH, INNER, 0.0, threads);
+        expect(handle !== 0).toBe(true);
+        const cold: ColdMoe = {
+            handle, bellBuf: slabs[0], layersBuf: slabs[1], maxRows: ROWS, maxUnits, maxSlots, eDim: WIDTH,
+            offX, offU, offEx, offCnt, offTok, offOut, offBase
+        };
+        try {
+            for (const count of range(1, ROWS + 1)) {
+                let slots: Vec<f32> = [];
+                for (const u of range(0, EXPERTS)) { for (const r of range(0, ROWS)) { slots.push(f64(r < count ? (u + r) % ROWS : -1)); } }
+                g.write(gd, new Array(EXPERTS * ROWS * WIDTH).fill(7.0));
+                launchColdRing(g, cold, x.address(), units.address(), g.upload(slots).address(), where.address(), 0, ROWS, EXPERTS, ROWS, 2);
+                launchColdWaitMerge(g, cold, gd.address(), EXPERTS, ROWS);
+                const got = g.download(gd);
+                for (const u of range(0, EXPERTS)) {
+                    for (const r of range(0, ROWS)) {
+                        const mine = got.slice((u * ROWS + r) * WIDTH, (u * ROWS + r + 1) * WIDTH);
+                        if (hot(u) || r >= count) { expect(mine.every(v => f64(v) === 7.0)).toBe(true); continue; }
+                        const row = (u + r) % ROWS;
+                        const gu = times(ups[u].exact, 2 * INNER, WIDTH, xs.slice(row * WIDTH, (row + 1) * WIDTH).map(v => f64(v)));
+                        let mid: Vec<f64> = [];
+                        for (const j of range(0, INNER)) { mid.push(silu(gu[j]) * gu[INNER + j]); }
+                        let want: Vec<f32> = [];
+                        for (const v of times(downs[u].exact, WIDTH, INNER, mid)) { want.push(v); }
+                        expect(relativeError(mine, want) < 1.0e-5).toBe(true);
+                    }
+                }
+            }
+        } finally { Math.mx4MoeStop(handle); }
+    }
+});
+
+test("hostRoomFrom bounds pinned-file subtraction by Mapped so Shmem CUDA pins are not double-counted", () => {
+    const gib: i64 = 1073741824;
+    // Shared host with 26 GiB clean page cache, 25 GiB CUDA Shmem pins (already outside MemAvailable), 7 GiB Mapped:
+    // MemAvailable 28 GiB, cgroup room 24 GiB -> only <= 7 GiB Mapped can overlap MemAvailable -> 21 GiB available.
+    expect(Store.hostRoomFrom(28 * gib, 24 * gib, 26 * gib, 7 * gib, 0, 0, 25 * gib)).toBe(21 * gib);
+    // Worker with 32 GiB mmap'd + cuMemHostRegister'd weight files: Mapped >= 32 GiB -> full 32 GiB still subtracted.
+    expect(Store.hostRoomFrom(58 * gib, 58 * gib, 40 * gib, 36 * gib, 40 * gib, 0, 32 * gib)).toBe(26 * gib);
+    // Without Mapped (-1) or LXCFS Mapped: 0 kB (0), falls back to file cache bound so own locks are still subtracted.
+    expect(Store.hostRoomFrom(28 * gib, 24 * gib, 26 * gib, -1, 0, 0, 25 * gib)).toBe(3 * gib);
+    expect(Store.hostRoomFrom(28 * gib, 24 * gib, 21 * gib, 0, 21 * gib, 10 * gib, 0)).toBe(14 * gib);
+    // Own locked files are never clipped by a smaller Mapped reading.
+    expect(Store.hostRoomFrom(28 * gib, 24 * gib, 26 * gib, 4 * gib, 26 * gib, 12 * gib, 0)).toBe(12 * gib);
 });
