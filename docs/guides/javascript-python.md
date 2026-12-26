@@ -163,8 +163,11 @@ You can use many npm packages, and some pip packages, through imported script fi
 
 ### What does not work yet in Python
 
+- Close each file, best by `with`. A `zipfile.ZipFile` that is not closed cannot be opened later, and a file that is written and not closed is empty when
+  the same program reads it back. There is no error.
 - These class methods of `datetime`: `datetime.datetime.now()`, `today()`, `strptime()`, `fromisoformat()` and `datetime.date.today()`.
 - Many packages, such as `requests`, `httpx`, `jinja2`, `packaging`, `attr` and `yaml`.
+- Reading a gzip file by line, and `tarfile.open(path)`: use `read()`, and `mode="r:"` for a tar that is not compressed.
 - HTTPS: `urllib.request` with an `https` address and `ssl.create_default_context()`.
 - On a Mac with Apple's processor: a program crashes at `open()`, `import os`, `import json` and most other modules. On ARM64 Linux it stops at `json`,
   `asyncio`, `sqlite3`, `ssl`, `hashlib` or `zlib`. Do not use Python of Vok there yet.
