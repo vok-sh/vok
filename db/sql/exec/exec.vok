@@ -54,9 +54,9 @@ import {
     Acc, step, mergeAcc, aggregate, stepWindowSum, inverseWindowSum, finishWindowSum, foldIntegers
 } from "../functions/aggregate.vok";
 import {Scalar, vectorOf} from "@vok/model/sql/types/scalar";
-import {Engine, ownAt, ownTouched} from "../../core/engine.vok";
+import {Engine, Tx, ownAt, ownTouched} from "../../core/engine.vok";
 import {DbError, dbError, ioError, reasoned, hasReason, HASH_SPILL, UNTYPED_KEY} from "@vok/model/error";
-import {pgOrder} from "../../core/table.vok";
+import {Part, pgOrder} from "../../core/table.vok";
 import {
     sqlCompare, truth, asInt, asFloat, asText, decimalOf, arith, isInterval, intervalParts, castTo, decArith, zeroStep
 } from "@vok/model/sql/types/types";
@@ -310,6 +310,7 @@ import {
     rangePipe,
     resolveParts,
     rowsBetween,
+    JoinBound,
     scanPipe,
     sealedPipe,
     searchPipe,
@@ -753,17 +754,17 @@ function pipeNeeding(env: Env, r: Rel, need: Vec<bool>): Pipe throws DbError {
     return sealedPipe(env, pipeBuilding(env, r, need));
 }
 /** `pipeNeeding` before its source's chain kernel: the pipeline a parent adds its steps to. */
-function pipeBuilding(env: Env, r: Rel, need: Vec<bool>): Pipe throws DbError {
+function pipeBuilding(env: Env, r: Rel, need: Vec<bool>, bounds: Vec<JoinBound> = []): Pipe throws DbError {
     checkedNode(r);
     const op = r.op;
     if (op === SCAN || op === LOOKUP || op === RANGE) {
         for (const predicate of r.pred) { if (matchNode(predicate) !== undefined) { return searchPipe(env, r, need); } }
     }
-    if (op === SCAN) { return scanPipe(env, r, need); }
+    if (op === SCAN) { return scanPipe(env, r, need, bounds); }
     if (op === FILES) { return filesPipe(env, r, need); }
     if (op === FILTER) {
         let below = env; if (r.kids[0].op === AGG) { below.ctx.groupLeast = havingLeast(r.kids[0], r.pred); }
-        let p = pipeBuilding(below, r.kids[0], alsoRead(need, r.pred));
+        let p = pipeBuilding(below, r.kids[0], alsoRead(need, r.pred), bounds);
         p.steps.push({ kind: "filter", pred: r.pred, keep: need });
         return p;
     }
@@ -774,7 +775,13 @@ function pipeBuilding(env: Env, r: Rel, need: Vec<bool>): Pipe throws DbError {
         for (const i of range(0, r.exprs.length)) {
             if (need.length !== r.exprs.length || need[i]) { used.push(r.exprs[i]); }
         }
-        let p = pipeBuilding(env, r.kids[0], alsoRead(emptyNeed(r.kids[0].out.length), used));
+        let childBounds: Vec<JoinBound> = [];
+        for (const b of bounds) {
+            if (b.col >= 0 && b.col < r.exprs.length && r.exprs[b.col].op === COL) {
+                childBounds.push({ col: r.exprs[b.col].a, built: b.built });
+            }
+        }
+        let p = pipeBuilding(env, r.kids[0], alsoRead(emptyNeed(r.kids[0].out.length), used), childBounds);
         p.steps.push({ kind: "project", exprs: r.exprs, hint: types(r), keep: need });
         p.types = types(r);
         return p;
@@ -793,7 +800,19 @@ function pipeBuilding(env: Env, r: Rel, need: Vec<bool>): Pipe throws DbError {
             for (const x of r.rkeys) { markRead(x, right); }
         }
         const built = build(env, r, right);
-        let p = pipeBuilding(env, joinFiltered(r, built, env.ctx), left);
+        let leftBounds: Vec<JoinBound> = [];
+        for (const b of bounds) { if (b.col >= 0 && b.col < nl) { leftBounds.push(b); } }
+        if (
+            (r.kind === INNER || r.kind === SEMI)
+                && built.ints
+                && built.keyed >= 0
+                && r.lkeys.length === 1
+                && r.lkeys[0].op === COL
+                && r.lkeys[0].ty.kind === "int"
+        ) {
+            leftBounds.push({ col: r.lkeys[0].a, built });
+        }
+        let p = pipeBuilding(env, joinFiltered(r, built, env.ctx, true, env.tx), left, leftBounds);
         p.tables.push(built);
         p.steps.push({ kind: "probe", table: p.tables.length - 1 });
         p.types = types(r);
@@ -912,6 +931,58 @@ function chainFirst(p: Pipe, m: Morsel): Option<JoinCut> throws DbError {
         return { batch: batchOf(cols, ts, n), first: c.covers };
     } else { return undefined; }
 }
+/** Whether ranked build T is 100% dense over [klo, khi] and covers every zone block of morsel M on column COL of PART,
+ * with no NULLs: every row in M matches T, so joinFirst can skip testing T. */
+function denseCovered(t: Built, part: Part, col: i64, m: Morsel, hasNulls: bool): bool {
+    if (!t.ranked || hasNulls || t.ranks.length === 0) { return false; }
+    const distinct = t.ranks[t.ranks.length - 1] + i64(t.bits[t.bits.length - 1].countOnes());
+    if (distinct !== t.khi - t.klo + 1) { return false; }
+    const seg = part.segment;
+    if (seg === undefined || col >= seg.width() || seg.zones[col].lo.length === 0) { return false; }
+    const z = seg.zones[col];
+    for (const b of range(m.start / ZONE, (m.end - 1) / ZONE + 1)) {
+        if (b >= z.lo.length || z.lo[b] < t.klo || z.hi[b] > t.khi) { return false; }
+    }
+    return true;
+}
+/** Filters surviving row indices ROWS against ranked build bitmap BITS over [KLO, KHI]; returns undefined when more than
+ * 896 of the first 1,024 rows pass (leaving the test to Step.probe). */
+function filterRankedRows(
+    rows: Vec<u32>, v: Vec<i64>, nulls: bytes, bits: Vec<u64>, klo: i64, khi: i64
+): Option<Vec<u32>> {
+    const n = rows.length; const head = n < 1024 ? n : 1024; const hasNulls = nulls.length > 0;
+    let kept: Vec<u32> = [];
+    if (!hasNulls) {
+        for (const x of range(0, head)) {
+            const i = i64(rows[x]); const x0 = v[i];
+            if (x0 < klo || x0 > khi) { continue; }
+            const at = x0 - klo;
+            if (((bits[at >> 6] >> u64(at & 63)) & 1u) !== 0u) { kept.push(rows[x]); }
+        }
+        if (n > 1024 && kept.length > 896) { return undefined; }
+        for (const x of range(head, n)) {
+            const i = i64(rows[x]); const x0 = v[i];
+            if (x0 < klo || x0 > khi) { continue; }
+            const at = x0 - klo;
+            if (((bits[at >> 6] >> u64(at & 63)) & 1u) !== 0u) { kept.push(rows[x]); }
+        }
+        return kept;
+    }
+    for (const x of range(0, head)) {
+        const i = i64(rows[x]); if (nulls[i] === 1u) { continue; }
+        const x0 = v[i]; if (x0 < klo || x0 > khi) { continue; }
+        const at = x0 - klo;
+        if (((bits[at >> 6] >> u64(at & 63)) & 1u) !== 0u) { kept.push(rows[x]); }
+    }
+    if (n > 1024 && kept.length > 896) { return undefined; }
+    for (const x of range(head, n)) {
+        const i = i64(rows[x]); if (nulls[i] === 1u) { continue; }
+        const x0 = v[i]; if (x0 < klo || x0 > khi) { continue; }
+        const at = x0 - klo;
+        if (((bits[at >> 6] >> u64(at & 63)) & 1u) !== 0u) { kept.push(rows[x]); }
+    }
+    return kept;
+}
 /** Part morsel `m` cut first by the joins that follow its scan (StarRocks' runtime filters): each inner or semi join on
  * one integer column of the scan tests that column of every visible row against its build (Built.holds), then the scan's
  * filter (step 0) reads its columns for the rows left, and only the rows that pass are read whole. A SSB lineorder probe
@@ -935,49 +1006,44 @@ function joinFirst(p: Pipe, m: Morsel, ctx: Ctx): Option<JoinCut> throws DbError
     for (const j of range(0, tests.length)) {
         if (!every && rows.length === 0) { break; }
         const t = p.tables[tests[j]];
+        if (t.keyed === 0) { rows = []; every = false; cut = true; break; }
         const column = part.columns[cols[j]];
-        if (column.kind === "int") {
-            const v = column.values; const nulls = column.nulls;
-            const hasNulls = nulls.length > 0; let kept: Vec<u32> = []; let most = false;
-            let n = rows.length; if (every) { n = m.end - m.start; }
-            // A ranked build's bits are tested in the loop (Built.holds a call a row was half of SSB Q3.2 and 29% of Q21).
-            const ranked = t.ranked;
-            const bits = t.bits;
-            const klo = t.klo;
-            let top: i64 = 0;
-            if (ranked) { top = t.khi - t.klo; }
-            const first = m.start;
+        if (column.kind !== "int") { continue; }
+        const v = column.values; const nulls = column.nulls;
+        const hasNulls = nulls.length > 0;
+        if (denseCovered(t, part, cols[j], m, hasNulls)) { continue; }
+        let kept: Vec<u32> = []; let most = false;
+        let n = every ? m.end - m.start : rows.length;
+        if (t.ranked && every) {
+            const top = t.khi - t.klo;
+            rankedRows(kept, v, nulls, m.start, n < 1024 ? n : 1024, t.bits, t.klo, top);
+            if (n > 1024 && kept.length > 896) { most = true; }
+            else if (n > 1024) { rankedRows(kept, v, nulls, m.start + 1024, n - 1024, t.bits, t.klo, top); }
+        } else if (t.ranked) {
+            const filtered = filterRankedRows(rows, v, nulls, t.bits, t.klo, t.khi);
+            if (filtered === undefined) { most = true; } else { kept = filtered; }
+        } else {
             // A key equal to the row before's has its answer: a column stored in key order (lineitem's l_orderkey) meets
             // each key several times in a row, and each test was a random read of the table.
             let last: i64 = 0; let lastHit = false; let lastSet = false;
-            if (ranked && every) {
-                rankedRows(kept, v, nulls, first, n < 1024 ? n : 1024, bits, klo, top);
-                if (n > 1024 && kept.length > 896) { most = true; }
-                else if (n > 1024) { rankedRows(kept, v, nulls, first + 1024, n - 1024, bits, klo, top); }
-                n = 0;
-            }
             for (const x of range(0, n)) {
-                // Only a test that drops rows is worth its column read twice.
                 if (x === 1024 && kept.length > 896) { most = true; break; }
-                let i = first + x; if (!every) { i = i64(rows[x]); }
+                const i = every ? m.start + x : i64(rows[x]);
                 if (hasNulls && nulls[i] === 1u) { continue; }
                 const x0 = v[i];
-                if (ranked) {
-                    // In the range first: a key near an end of i64 less klo does not fit.
-                    if (x0 < klo || x0 > t.khi) { continue; }
-                    const at = x0 - klo;
-                    if (((bits[at >> 6] >> unsigned(at & 63, 64)) & 1u) !== 0u) { kept.push(u64(i)); }
-                }
-                else {
-                    if (!lastSet || x0 !== last) { last = x0; lastSet = true; lastHit = t.holds(x0); }
-                    if (lastHit) { kept.push(u64(i)); }
-                }
+                if (!lastSet || x0 !== last) { last = x0; lastSet = true; lastHit = t.holds(x0); }
+                if (lastHit) { kept.push(u64(i)); }
             }
-            if (!most) { rows = kept; every = false; cut = true; }
         }
+        if (!most) { rows = kept; every = false; cut = true; }
     }
     if (!cut) { return undefined; }
     if (k > 0 && pred.length > 0 && rows.length > 0) {
+        // Run the compiled filter kernel directly over the surviving rows when loaded (in-place, using narrow lanes).
+        if (s.kernel.length > 0 && s.kernel[0].entry !== 0) {
+            const ran = kernelOver(s.kernel[0], s, m, rows);
+            if (ran !== undefined) { return { batch: gatherKept(s, part, ran.selected, need), first: 1 }; }
+        }
         // The scan's filter over the rows left: its columns for them, then the rows it keeps read whole.
         let reads: Vec<bool> = new Array(s.cols.length).fill(false); for (const x of pred) { markColumns(x, reads); }
         let fcols: Vec<Column> = [];
@@ -1223,6 +1289,10 @@ function build(env: Env, r: Rel, need: Vec<bool>): Built throws DbError {
     // segment's whole dictionary (chargedBatch): by Column.footprint TPC-H SF10 Q18's 624-row build of customers counted
     // 18 GB and the statement sorted on disk.
     let filterCredit = scanKeyCredit(r, d.rows(), env.ctx.stateBytes);
+    // Resident table scans filter integer joins directly via scanPipe join bounds and joinFirst, so they never push a scanKeys IN list.
+    if (filterCredit > 0 && r.lkeys[0].op === COL && r.lkeys[0].ty.kind === "int" && directScan(r.kids[0], r.lkeys[0].a, env.tx)) {
+        filterCredit = 0;
+    }
     if (env.ctx.stateBytes > 0) {
         let bytes: i64 = 0;
         for (const b of d.batches) { bytes += chargedBatch(b); }
@@ -4901,9 +4971,25 @@ function scanKeys(r: Rel, data: Data, ctx: Ctx, credit: i64): Vec<Value> throws 
     }
     return keys;
 }
+/** Whether COL of R is a column of a resident table SCAN that scanPipe join bounds and joinFirst test directly:
+ * SCAN (not full-text search, and without uncommitted writes in TX), or a chain of non-FULL joins over such a SCAN
+ * with no PROJECT or extra FILTER between them. */
+function directScan(r: Rel, col: i64, tx: Option<Tx>): bool {
+    let cur = r;
+    while (cur.op === JOIN && cur.kind !== FULL && col < cur.kids[0].out.length) { cur = cur.kids[0]; }
+    if (cur.op !== SCAN || col < 0 || col >= cur.cols.length || cur.cols[col] < 0) { return false; }
+    if (tx !== undefined && ownTouched(tx, cur.table)) { return false; }
+    for (const p of cur.pred) { if (matchNode(p) !== undefined) { return false; } }
+    return true;
+}
 /** The probe plan cut by its complete build: one small key set, else the existing integer range. Both executors use
- * this owner, and only INNER and SEMI may drop probe rows before their join. */
-export function joinFiltered(r: Rel, b: Built, ctx: Ctx): Rel throws DbError {
+ * this owner, and only INNER and SEMI may drop probe rows before their join. In a resident pipeline over a table scan,
+ * an integer join is already pruned per block in scanPipe (Built.mayHoldBetween) and tested per row by joinFirst
+ * (1-bit rank test or hash lookup), so pushing a redundant IN list of up to 4096 integers (or GE/LE) into Scan.pred is
+ * skipped (empty builds still push GE 1 AND LE 0 to drop parts before scanning). */
+export function joinFiltered(
+    r: Rel, b: Built, ctx: Ctx, resident: bool = false, tx: Option<Tx> = undefined
+): Rel throws DbError {
     let probe = r.kids[0];
     if (!(r.kind === INNER || r.kind === SEMI) || r.lkeys.length !== 1 || r.lkeys[0].op !== COL) {
         return probe;
@@ -4911,13 +4997,24 @@ export function joinFiltered(r: Rel, b: Built, ctx: Ctx): Rel throws DbError {
     if (b.scanKeys.length > 0) {
         let keys: Vec<X> = [colX(0, r.lkeys[0].ty)];
         for (const v of b.scanKeys) { keys.push(constX(v)); }
-        // Only a complete, admitted small build supplies residual bounds; spilled partitions cannot bound the whole scan.
-        for (const pred of r.pred.slice(0, 8)) {
-            const bound = probeBound(r, b.data, pred, ctx);
-            if (bound !== undefined) { probe = narrowed(probe, bound.col, [bound.pred]) ?? probe; }
+        // Only a complete, admitted small build (without lazy text pieces) supplies residual bounds.
+        if (b.pieces.length === 0) {
+            for (const pred of r.pred.slice(0, 8)) {
+                const bound = probeBound(r, b.data, pred, ctx);
+                if (bound !== undefined) { probe = narrowed(probe, bound.col, [bound.pred]) ?? probe; }
+            }
         }
         // The pipeline filters in order. Cheap ranges discard rows before a text key hashes each surviving row.
         probe = narrowed(probe, r.lkeys[0].a, [node(IN, keys)]) ?? probe;
+        return probe;
+    }
+    if (resident && b.ints && b.keyed > 0 && r.lkeys[0].ty.kind === "int" && directScan(probe, r.lkeys[0].a, tx)) {
+        if (b.pieces.length === 0 && b.data.n > 0 && b.data.n <= 4096) {
+            for (const pred of r.pred.slice(0, 8)) {
+                const bound = probeBound(r, b.data, pred, ctx);
+                if (bound !== undefined) { probe = narrowed(probe, bound.col, [bound.pred]) ?? probe; }
+            }
+        }
         return probe;
     }
     if (b.keyed < 0) { return probe; }
