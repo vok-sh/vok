@@ -27,7 +27,7 @@ Flags go before the file:
 | `--no-jit` | The interpreter only |
 | `--jit-eager` | Each function compiles at its first call, each loop at its first turn |
 | `--exit-stress` | `--jit-eager`, and a guard exits at a random countdown |
-| `--gc-stress` | A collection at each slow allocation (each eighth one full); a dead object is poisoned, a native that gets a dead argument ends the run, and each minor collection checks that no marked object holds an unmarked one |
+| `--gc-stress` | A collection at each slow allocation (each eighth of the first 64 and each 64th after is full); a dead object is poisoned, a native that gets a dead argument ends the run, and each fourth minor collection of the first 64 (and each 64th after) checks that no marked object holds an unmarked one |
 | `--rope-stress` | Each concatenation of two characters or more makes a rope, so a reader that skips `flat()` shows |
 | `--jit-trace` | Reports each compile, with its code's address and size (the lines of a profiler's symbol map, such as perf's `/tmp/perf-PID.map`), and each exit; the code memory goes to `vokvm-code.bin` |
 | `--jit-mir` | Prints each graph before and after the optimizer |
@@ -223,7 +223,7 @@ holds the programs that start Node's lib (`--node`: modules, event loop, `struct
 the first three modes. The suites share `tests/vm/programs.vok` and one VM build in the machine's store:
 
 - `tests/vm` (2 parts): `--no-jit`, `--jit-eager` and `--exit-stress`, and the checks of the VM's own flags and pipes.
-- `tests/vm/gc-stress/javascript` (3 parts) and `tests/vm/gc-stress/python` (2 parts): `--exit-stress --gc-stress --rope-stress`.
+- `tests/vm/gc-stress/javascript` (3 parts) and `tests/vm/gc-stress/python` (5 parts): `--exit-stress --gc-stress --rope-stress`.
 - `tests/vm/speed`: the programs of `bench/vm` against the stored counts of slow work (`speed.tsv`; `VM_SPEED=write` stores new ones).
 - `tests/vm/embed`: a Vok program that calls JavaScript, TypeScript and Python.
 
