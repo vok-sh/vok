@@ -40,3 +40,7 @@ two levels above the input it names. `LicenseRef-MinGW-w64-runtime-notices` iden
 the full notices in `MinGW-w64-runtime.txt`. The mingw-w64 version also names the
 winpthreads library, which ships in the same release.
 When a dependency changes, check its upstream text before signing a release.
+C++ programs built with an installed Linux toolchain also link the host
+machine's static `libstdc++.a` under the same `GCC-runtime` license
+(`GPL-3.0-or-later WITH GCC-exception-3.1`); the notice records the toolchain's
+bundled GCC runtime version.
