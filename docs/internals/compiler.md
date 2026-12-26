@@ -373,7 +373,11 @@ string. `_context()` is the address of the running call's context, which a runti
 refused. `machine_clone` starts a Linux thread that runs a callback
 with one argument, `machine_threadPointer` reads the thread pointer, `machine_handler` gives the C entry of a callback of three words (a signal handler), `machine_stackAddress` gives an address in the calling frame and `machine_signalReturn` gives x86-64's signal
 restorer. `machine_copy` may copy between overlapping ranges. `machine_longjmp` jumps to a `setjmp` buffer;
-in the C library it also defines `setjmp`, a naked function that saves the callee-saved registers. A C function pointer is
+in the C library it also defines `setjmp`, a naked function that saves the callee-saved registers. A C function
+that takes `...` says where its named parameters end: `declare function fcntl(fd: i32, command: i32, ...rest: [argument: i32]): i32 from "c"`,
+or `...rest: []` when a call passes zero variadic arguments.
+A call gives each item as any argument, and its IR states the function type, `(i32, i32, ...)`: Apple's arm64 passes what follows on the
+stack. A by-value item after `...` is an `i32` or wider, or an `f64`, as C promotes it; a `mut` item passes a pointer (`out: mut i32`, `out: mut f32`). A C function pointer is
 called through an `@Indirect` declaration (vok/target): its first parameter, a u64, is the address, and the other
 parameters and the result are the exact C type, which Wasm checks at each indirect call.
 
