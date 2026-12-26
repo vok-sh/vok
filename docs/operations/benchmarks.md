@@ -101,9 +101,25 @@ negotiation (0.23 µs for `/`, 0.6 µs for `/ko`) and link localization (0.44 µ
 
 ### VokDB: analytics
 
-We took our comparison with DuckDB down on 2026-12-25. The VokDB build we measured already held compiled loops chosen from these same
-benchmark queries, and this page did not say so. DuckDB was version 1.5.6, not the newest. We will publish new results from a build
-without those loops.
+VokDB 0.6.1 (`vok db` as installed, linking the 473 general loops of `tools/db/warm.vok`, with an empty function cache each round) against DuckDB 2.0.1 on the same machine and data. A summary value is VokDB's time divided by DuckDB's, as a geometric mean over the queries that take DuckDB 1 ms or more, hot:
+
+| Suite | VokDB / DuckDB |
+| --- | ---: |
+| ClickBench, 10M rows, 43 queries | {{bench.db-clickbench.10m-geomean.vokdb}} |
+
+Each value of 2026-12-26 is the median of 5 rounds; the engines take turns to go first, and first runs (`first`) are kept in a separate table from hot runs.
+
+The full ClickBench driver (`bench/db/clickbench/official.vok`) records no result unless every query has three finite
+times, load time and data size are present, and the concurrent run reports positive QPS and zero errors. Its untimed
+answer check adds output columns as tie breakers to the original ordering, with explicit NULL ordering, before LIMIT
+and OFFSET. It compares typed CSV cells against DuckDB: integers, decimals and text exactly, and finite floats within
+1e-12 absolute or 1e-9 relative error. NULL and empty text are distinct. The timed queries remain ClickBench's originals.
+TPC-H and ClickBench share that comparison in `bench/db/answer.vok`. A local result does not submit a benchmark.
+
+:::bench{suite="db/clickbench"}
+:::
+
+TPC-H, SSB and 10M-row OLAP are being re-measured with VokDB 0.6.1 and DuckDB 2.0.1.
 
 ### VokDB: typed records in a program
 
