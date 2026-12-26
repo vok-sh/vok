@@ -13,3 +13,15 @@ class Holder:
 
 h = Holder()
 h[:] = h[1:] + h[:1]
+
+c = [0, 1, 2, 3, 4, 5]
+del c[::2]
+print(c)
+d = [0, 1, 2, 3, 4, 5]
+del d[4:0:-2]
+print(d)
+try:
+    del d[::0]
+except ValueError:
+    print("zero-step")
+

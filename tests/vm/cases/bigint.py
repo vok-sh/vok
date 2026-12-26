@@ -40,3 +40,12 @@ except ValueError as e:
 big = range(1 << 70, (1 << 70) + 10, 3)
 print(len(big), list(big), big[1], big[-1], (1 << 70) + 3 in big, (1 << 70) + 4 in big)
 print(next(iter(range(1 << 1000))) == 0, len(range(-(1 << 65), 0, 1 << 63)))
+
+# modular inverse with pow(base, negative, mod)
+print(pow(3, -1, 11), pow(3, -2, 11), pow(3, -1, -11), pow(5, -1, 1), pow(5, -1, -1))
+inv = pow(10 ** 25 + 7, -1, 10 ** 20 + 3)
+print((inv * (10 ** 25 + 7)) % (10 ** 20 + 3))
+try:
+    pow(2, -1, 4)
+except ValueError as e:
+    print("ValueError:", e)

@@ -113,3 +113,39 @@ async def main():
 
 
 print(run(main()))
+
+
+def delegate_list():
+    yield from [1, 2, 3]
+
+
+dl = delegate_list()
+print("dl:", next(dl))
+try:
+    dl.send(9)
+except AttributeError:
+    print("dl: no send")
+
+
+class CustomSub:
+    def __iter__(self):
+        return self
+    def __next__(self):
+        return 10
+    def send(self, v):
+        if v == 2:
+            raise StopIteration("end-" + str(v))
+        return v * 10
+
+
+def delegate_custom():
+    return (yield from CustomSub())
+
+
+dc = delegate_custom()
+print("dc:", next(dc), dc.send(3))
+try:
+    dc.send(2)
+except StopIteration as e:
+    print("dc stop:", e.value)
+
