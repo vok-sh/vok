@@ -111,6 +111,11 @@ fails when the code reads a variable that the table does not have.
 | `VOK_ALLOW_LOCAL_PATHS` | 1 lets a request to a server that listens beyond this computer name a model by a local path. A server on the loopback address always takes one. | serve |
 | `VOK_KV_SPILL_GB` | Most host RAM, in GiB, for KV cache entries that leave the GPU. | serve |
 | `VOK_CLUSTER_NEXT` | Next peer address (`host:port`) in a multi-node pipeline-parallel inference ring. | serve |
+| `VOK_AGENT_COMPACT_AT` | Token threshold at which `vok agent` compacts conversation history automatically. | agent |
+| `VOK_AGENT_LOCAL_URL` | Override the local LLM server base URL used by `vok agent` (empty or `none` disables local fallback). | agent |
+| `VOK_PLAIN` | 1 forces plain screen-reader-friendly terminal output with no ANSI escapes in `vok agent`. | agent |
+| `VOK_MCP_ERA_CACHE` | Override path for the persisted MCP protocol-revision era cache file (`none` or `0` disables persistence). | agent |
+| `VOK_AGENT_CONFIG` | Override path to the `vok agent` configuration file. | agent |
 | `VOK_TIER_DISK` | Directory path for tiered weight and KV cache disk offloading. | serve |
 | `VOK_PROGRESS` | Set to plain to show work in progress (a build, a download, a conversion) as one line when it begins, one each 10 s while it advances, and one when it ends; unset, a terminal shows it as one line that redraws, and a log gets the lines. |  |
 | `VOK_CPU` | x86-64, v3, v3x, v4 or v4x: the x86-64 tier that vector code runs at. The default is the highest that the CPU has. | program |
