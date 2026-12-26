@@ -18,5 +18,4 @@ const a: number = 7;
 const b: number = 2;
 console.log(a / b, Math.trunc(7 / 2), Math.floor(7 / 2));
 
-const s = "abcdef";
-console.log(s.slice(0, 5 / 2));
+console.log(1 / 2 + 1 / 4, (10 - 3) / 2);
