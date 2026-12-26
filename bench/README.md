@@ -48,6 +48,11 @@ file is gone.
 A suite is `bench/AREA/NAME/suite.vok`. It calls `Bench.main` from `vok/bench`.
 Use the recorded results for tables in the documentation.
 
+A toolchain release ships each suite that needs no source checkout, with what `suite.vok` reaches: its imports, and the
+files that it names by `Bench.file("app/http/server.vok")` and `Bench.program(...)`. Give those functions a literal path from
+`bench/`. A folder brings all its files. A suite that needs another part of the checkout names it by
+`Bench.source("vm/package.json")`, and stays in the checkout.
+
 - A benchmark stays while a published result or a document cites it, together with its comparison programs and the
   command that reproduces it. Delete the rest, after its results file or README keeps what it measured.
 - Tests and benchmarks share one harness (`tools/harness.vok`) for processes, ports, scratch folders and resource

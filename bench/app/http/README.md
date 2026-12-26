@@ -79,7 +79,7 @@ upstream and certificate. The cases are `plaintext`, `static-1k`, `static-64k`, 
 | `plaintext` | `GET /bench` | `vok/http` `serve` | `return 200` | `respond` |
 | `static-1k`, `static-64k`, `static-1m` | A text file of 1 KiB, 64 KiB or 1 MiB | `vokapp` `fileReply` | `alias`, `sendfile on` | `file_server` |
 | `static-304` | The 1 KiB file with `If-None-Match` and the ETag of the server | `fileReply` | `alias` | `file_server` |
-| `gzip` | `docs/reference/language.md` (60,993 bytes), `Accept-Encoding: gzip` | `compressed(file(...))` | `gzip on`, level 1 | `encode gzip 1` |
+| `gzip` | `page.txt`, prose of 60,993 bytes (the start of the language reference; before 2026-12-26 the reference itself), `Accept-Encoding: gzip` | `compressed(file(...))` | `gzip on`, level 1 | `encode gzip 1` |
 | `proxy` | `GET /proxy/bench` to the upstream | `vok/http` `proxy` on a `Pool` | `proxy_pass`, upstream `keepalive 64` | `reverse_proxy` |
 | `proxy-new-connection` | The same, nginx only | none | `proxy_pass` without upstream keep-alive, as `vok/http` `proxy` did before 2026-10-13 | none |
 | `tls` | `GET /bench` over TLS 1.3, ECDSA P-256 | `vok/tls` `serve` | `ssl_protocols TLSv1.3` | `tls`, `protocols tls1.3` |

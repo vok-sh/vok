@@ -118,7 +118,7 @@ bin/vok bench run db/olap          # one suite, printed beside its published row
 bin/vok bench record db/clickbench # measure and merge into bench/results/db/clickbench.json (a commit on main)
 ```
 
-`bench/db/data.vok` is the one owner of the paths. Its steps are `vokdb` (a `--release --warmup` build of
+`bench/db/server.vok` is the one owner of the paths; the steps of `bench/db/data.vok` are `vokdb` (a `--release --warmup` build of
 `db/pg/main.vok`, so the kernels are linked, and `vokdb.commit` beside it), `olap`, `tpch1` and `tpch10` (DuckDB's
 `dbgen`), `ssb10` (ssb-dbgen at its pinned commit) and `clickbench` (the first 10 million rows of ClickBench's
 `hits.tsv`). It needs curl, psql, gzip, git, cmake and a C compiler; the PostgreSQL rows need a PostgreSQL in
