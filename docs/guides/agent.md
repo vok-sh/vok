@@ -35,14 +35,17 @@ the agent defaults to `low` so reasoning stays concise and out of the answer.
 ```sh
 cd my-project
 vok agent "sum.vok prints the wrong sum. Fix it."
+git diff | vok agent "Review this diff for bugs."
+echo "Summarize README.md" | vok agent -
 ```
 
-With a task, the agent works, reports and exits. Without one it is a conversation: `/help` lists its commands,
-including `/plan`, `/model`, `/session`, `/context`, `/usage`, `/doctor`, `/undo`, `/compact`, `/stop`, and `/steer`. While it
-works, type a message to steer it, or `/stop` (Ctrl-C) to stop it. Pass `--plan` (or run `/plan [on|off|status|TASK]` in a
-conversation) for OS-enforced read-only plan mode: file edits are refused and shell commands run read-only until `/plan off`.
-Pass `--plain` (or `NO_COLOR=1`) for screen-reader output without ANSI escape sequences, and `--doctor` to check the model
-endpoint, sandbox, config, context, and session store.
+With a task, the agent works, reports and exits. When stdin is piped alongside a task, the piped input is attached as
+context (bounded to 1 MiB); pass `-` to read the task itself from stdin. Without a task it is a conversation: `/help`
+lists its commands, including `/plan`, `/model`, `/session`, `/context`, `/usage`, `/doctor`, `/undo`, `/compact`, `/stop`,
+and `/steer`. While it works, type a message to steer it, or `/stop` (Ctrl-C) to stop it. Pass `--plan` (or run
+`/plan [on|off|status|TASK]` in a conversation) for OS-enforced read-only plan mode: file edits are refused and shell
+commands run read-only until `/plan off`. Pass `--plain` (or `NO_COLOR=1`) for screen-reader output without ANSI escape
+sequences, and `--doctor` to check the model endpoint, sandbox, config, context, and session store.
 
 `vok agent --undo` takes back the file changes of the last turn. It does not take back what a command did elsewhere.
 
