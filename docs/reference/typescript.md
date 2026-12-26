@@ -54,7 +54,9 @@ function main(): void {
 A `let` local changes in place at any path: `o.lines[i].qty = 3; o.lines.push(l);`. A
 function changes the value of its caller only through a `mut` parameter:
 `function add(o: mut Order, l: Line)`. A block or a loop cannot declare a name again
-(`E_SHADOW`). An arrow can: `rows.map((x) => x.map((x) => x + 1))`. You cannot assign to a `const`. `let x: T;` declares a local with no value yet: an optional type starts
+(`E_SHADOW`). An arrow can: `rows.map((x) => x.map((x) => x + 1))`. An arrow expression body may be an update or
+assignment (`() => ++i`, `() => --i`, `() => i++`, `() => i--`, `() => i += 1`, `() => i = n`), returning the updated
+or prior value as in JavaScript. You cannot assign to a `const`. `let x: T;` declares a local with no value yet: an optional type starts
 `undefined`, any other type its zero value (`0`, `""`, `false`, `[]`, an empty Map, a record of zero fields, whose
 optional fields, functions too, are `undefined`), where TypeScript refuses a read before the first assignment. A
 class instance has no zero value, so `let c: C;` is an error.
