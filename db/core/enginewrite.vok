@@ -13,6 +13,7 @@ import * as JournalPosition from "vok/journal";
 import {DbError, dbError} from "@vok/model/error";
 import {STATS_TAKEN} from "./metrics.vok";
 import {I64_MAX} from "vok/math";
+import {INF} from "./table.vok";
 import * as Task from "vok/task";
 import {
     ioFault,
@@ -25,7 +26,6 @@ import {
     droppedIn,
     FeedRow,
     Engine,
-    FLUSH_ROWS,
     stateObject,
     RENAME_KIND,
     SWAP_KIND,
@@ -90,7 +90,7 @@ export function Engine.mutate(
     if (slot < 0) { slot = self.hot[0].schemas.length; self.hot[0].schemas.push(self.tables[i].schema); }
     self.hot[0].ops.pushPut(name, width, record);
     self.hot[0].slots.push(slot); self.hot[0].images.push(image);
-    self.tables[i].put(given, self.hot[0].sequence);
+    self.putRow(i, given, self.hot[0].sequence);
     self.changed += 1;
     self.changing -= 1;
 }
@@ -470,7 +470,7 @@ export function Engine.apply(self: mut Engine, ops: Ops, ts: i64, maintainStats:
     while (oi < ops.length) {
         const run = self.loadRun(ops, decoded, oi, ts);
         if (run > 0) { oi += run; continue; }
-        const stop = oi - run; while (oi < stop) { self.applyOp(opAt(ops, decoded, oi), ts); oi += 1; }
+        const stop = oi - run; while (oi < stop) { self.applyOp(opAt(ops, decoded, oi), ts, maintainStats); oi += 1; }
     }
     self.finishApply(ts, maintainStats, ops.length >= STATS_AT_COMMIT_ROWS);
 }
@@ -556,10 +556,9 @@ function Engine.loadRun(self: mut Engine, ops: Ops, decoded: Vec<Option<Op>>, fr
             case "object": { return from - end; }
         }
     }
-    const settled = self.open.size() === 0; if (settled) { self.viewFloor = ts; }
+    const settled = self.settleAt(ts);
     if (self.tables[i].delta.rows > 0) {
-        const seg = self.takeSegment();
-        self.tables[i].flush(seg, settled);
+        self.tables[i].flush(settled);
     }
     let at: i64 = 0;
     const chunk = self.flushRows(ops.byteLength() / ops.length);
@@ -580,7 +579,7 @@ function intKeyOf(key: Value): Option<i64> {
     return undefined;
 }
 /** One mutation owner shared by memory commits, live receive and range-backed recovery. */
-export function Engine.applyOp(self: mut Engine, op: Op, ts: i64): void {
+export function Engine.applyOp(self: mut Engine, op: Op, ts: i64, aside: bool = false): void {
     switch (op.kind) {
         case "put": {
             const name = op.table; const given = op.row;
@@ -591,11 +590,13 @@ export function Engine.applyOp(self: mut Engine, op: Op, ts: i64): void {
             let row = given;
             if (row.length > width) { row = given.slice(0, width); }
             while (row.length < width) { row.push(self.tables[i].schema.columns[row.length].fill); }
-            self.tables[i].put(row, ts);
+            self.putRow(i, row, ts);
             self.changed += 1;
             // A large commit is flushed as it goes, as many small ones would be: a 6M-row COPY kept
-            // every row in the delta, then sorted all of them at once.
-            if (self.tables[i].delta.rows >= FLUSH_ROWS) {
+            // every row in the delta, then sorted all of them at once. Twice flushAt lets ordinary
+            // live commits reach finishApply and start a thread flush at flushAt; replay flushes at flushAt.
+            const limit = aside ? 2 * self.flushAt : self.flushAt;
+            if (self.tables[i].delta.rows >= limit) {
                 self.flushTable(i, ts);
             } break;
         }
@@ -605,18 +606,24 @@ export function Engine.applyOp(self: mut Engine, op: Op, ts: i64): void {
             if (self.tables[i].remove(key, ts) >= 0) { self.changed += 1; } break;
         }
         case "schema": {
-            const schema = op.schema;
+            const schema = op.schema; self.endFlushes(ts);
             self.setSchema(schema, ts);
             self.catalog += 1;
             self.viewFloor = ts;
             break;
         }
-        case "drop": { const name = op.table; self.dropTable(name); self.catalog += 1; self.viewFloor = ts; break; }
+        case "drop": {
+            const name = op.table;
+            const i = self.names.get(name);
+            if (i !== undefined) { self.tables[i].leaveFlush(); }
+            self.dropTable(name); self.catalog += 1; self.viewFloor = ts; break;
+        }
         case "object": {
             const ty = op.of; const name = op.name; const text = op.text;
             if (ty === RENAME_KIND) { self.renameTable(name, text); self.catalog += 1; self.viewFloor = ts; }
             else if (ty === SWAP_KIND) { self.swapTables(name, text); self.catalog += 1; self.viewFloor = ts; }
             else if (ty === REINDEX_KIND) {
+                self.endFlushes(ts);
                 const i = self.names.get(name)!;
                 // It throws only for two live rows of one key, which no write makes and open refuses: a half-built index
                 // answered wrongly when the throw was dropped.
@@ -634,18 +641,89 @@ export function Engine.applyOp(self: mut Engine, op: Op, ts: i64): void {
 /** A new segment id. One counter gives every id, a load's that has not ended too, and a copy of the engine shares it, so an id is never used
  * twice: two runs of one id were one file, and the second emptied it under the log that named the first. */
 export function Engine.takeSegment(self: Engine): i64 { return self.nextSegment.fetchAdd(1); }
-/** Flushes the delta of table `i` into a new segment. With no transaction open, the view floor moves to `ts`. */
+/** Whether every open and future snapshot is at or past TS, so a segment flushed or merged up to TS may drop per-row
+ * begins (every row reads as maxBegin): under durableReads, Engine.begin reads at durable, so an unsynced commit must
+ * keep per-row begins or already durable rows in the same segment vanish from readers at durable. */
+export function Engine.settleAt(self: mut Engine, ts: i64): bool {
+    if (self.open.size() > 0 || (self.durableReads && self.durable < ts)) { return false; }
+    if (ts > self.viewFloor) { self.viewFloor = ts; }
+    return true;
+}
+/** Flushes the delta of table `i` into a new segment. With no older snapshot possible, per-row begins drop. */
 export function Engine.flushTable(self: mut Engine, i: i64, ts: i64): void {
-    const settled = self.open.size() === 0;
-    if (settled) { self.viewFloor = ts; }
-    const seg = self.takeSegment();
-    self.tables[i].flush(seg, settled);
+    const settled = self.settleAt(ts);
+    self.tables[i].flush(settled);
+}
+/** Puts ROW into table I: the first row of a delta gives it the id of the segment it will be (Delta.id). */
+function Engine.putRow(self: mut Engine, i: i64, row: Vec<Value>, ts: i64): void {
+    if (self.tables[i].delta.id === 0) { self.tables[i].delta.id = self.takeSegment(); }
+    self.tables[i].put(row, ts);
+}
+/** Makes a segment of the rows that table I's delta has now, and of those that fill its last page, on a thread (Table.flushAside). */
+function Engine.flushAside(self: mut Engine, i: i64): void {
+    if (self.tables[i].delta.rows === 0) { return; }
+    if (self.tables[i].delta.cut === INF) { self.tables[i].delta.cutAt(self.takeSegment()); }
+    self.tables[i].flushAside();
+}
+/** Takes the segment that a thread made of table I's delta, if one ended, or waits for it (WAIT). Returns whether one was attached. */
+function Engine.endFlush(self: mut Engine, i: i64, ts: i64, wait: bool): bool {
+    const job = self.tables[i].flushing;
+    if (job === undefined || (!wait && job.ready.load() === 0)) { return false; }
+    const settled = self.settleAt(ts);
+    self.tables[i].endFlush(settled);
+    return true;
+}
+/** Waits for the segments that threads make of deltas: before a load copies the tables, and before a table's definition changes. */
+export function Engine.endFlushes(self: mut Engine, ts: i64): void {
+    for (const i of range(0, self.tables.length)) { self.endFlush(i, ts, true); }
+}
+/** Attaches any completed thread flushes without waiting: called on server ticks so an idle server releases delta memory. */
+export function Engine.finishFlushes(self: mut Engine): bool {
+    let attached = false;
+    for (const i of range(0, self.tables.length)) { if (self.endFlush(i, self.clock, false)) { attached = true; } }
+    return attached;
+}
+/** Joins and drops every in-flight delta flush thread without attaching segments: called on engine close and storage reopen. */
+export function Engine.leaveFlushes(self: mut Engine): void {
+    for (const i of range(0, self.tables.length)) { self.tables[i].leaveFlush(); }
+}
+/** Whether a checkpoint waits for segments that threads make of the large deltas: Engine.planCheckpoint makes the segment of each
+ * delta at once, and writes wait for it. It cuts each large delta once and starts its thread immediately; rows that arrive meanwhile
+ * go after the cut. */
+export function Engine.flushesFirst(self: mut Engine): bool {
+    if (self.hot.length > 0) { return true; }
+    const now = Task.now(); const starts = self.cold[0].flushesAt === 0; let waits = false;
+    if (starts) { self.cold[0].flushesAt = now; }
+    const wideAt = self.cold[0].budget > 0 ? self.shareBytes() / 4 : 0;
+    for (const i of range(0, self.tables.length)) {
+        self.endFlush(i, self.clock, false);
+        const rows = self.tables[i].delta.rows;
+        if (
+            starts && rows > 0
+                && (rows >= self.flushAt / ASIDE_SHARE || (wideAt > 0 && self.tables[i].delta.retainedBytes() >= wideAt))
+        ) {
+            self.flushAside(i);
+        }
+        if (self.tables[i].flushing !== undefined) { waits = true; }
+    }
+    if (now - self.cold[0].flushesAt >= FLUSHES_WAIT_MS) { waits = false; }
+    if (!waits) { self.cold[0].flushesAt = 0; }
+    return waits;
+}
+/** The share of Engine.flushAt from which a checkpoint has a delta's segment made on a thread first (Engine.flushesFirst): fewer
+ * than 8,192 rows take about 4 ms. */
+const ASIDE_SHARE: i64 = 64;
+/** A checkpoint waits at most so long: under steady writes a new flush starts before the last one ends, and the log would grow. */
+const FLUSHES_WAIT_MS: i64 = 10000;
+/** Table I's delta is large: its segment is made on a thread (ASIDE), or now when the writes are faster than the thread. */
+export function Engine.flushDue(self: mut Engine, i: i64, ts: i64, aside: bool): void {
+    if (aside) { self.flushAside(i); } else { self.flushTable(i, ts); }
 }
 export function Engine.finishApply(self: mut Engine, ts: i64, maintainStats: bool, bulk: bool): void {
     for (const i of range(0, self.tables.length)) {
-        if (self.tables[i].delta.rows >= FLUSH_ROWS) {
-            self.flushTable(i, ts);
-        }
+        self.endFlush(i, ts, false);
+        // The log's replay at an open (no statistics) has no other work to let through.
+        if (self.tables[i].delta.rows >= self.flushAt) { self.flushDue(i, ts, maintainStats && self.tables[i].delta.rows < 2 * self.flushAt); }
         // The optimizer's statistics follow the data (db/core/stats.vok): at once for a table without them, a small one or a
         // large commit (bulk); else the server's next tick samples it (analyzeStale), off the commit. "Small" counts every stored
         // version, since the sample reads them all: SETs over 100 keys sampled 30k versions at each commit. A 20-row UPDATE of a
@@ -676,7 +754,7 @@ export function Engine.finishApply(self: mut Engine, ts: i64, maintainStats: boo
     ) {
         self.cold[0].checked = self.changed;
         self.cold[0].checkedBytes = self.cold[0].applied;
-        self.flushWide(ts);
+        self.flushWide(ts, maintainStats);
         self.evictCold();
     }
 }
