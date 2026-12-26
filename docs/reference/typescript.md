@@ -31,7 +31,9 @@ and one with a fraction stops the program with a message that names the place: d
 remainder, as in TypeScript. `a ** b` (and `**=`) is `a.pow(b)`: libm pow on `f64`, exact on `i64` (`b >= 0`, overflow is a fault);
 in a .ts file `a ** b` of an integer is the number's power, as in JavaScript (`2 ** 53 + 1` is 2^53). There a Uint8Array
 element is a number both ways: `const n: number = b[i]`, `b[i] / 16` divides to a fraction, and `b[i] = n` drops a
-fraction (a value outside 0-255 is a fault).
+fraction (a value outside 0-255 is a fault). Division `/` in a `.ts` file promotes numeric operands to `number` (`f64`),
+including `1 / x` and `a / b`, except where a declared `i64` type asks for an integer (which is refused at compile time;
+in `.vok` files, `i64 / i64` stays integer division).
 Overflow and bad indexes stop the program: they are faults, not values. `===` compares content: scalars, strings, and
 the fields of records, unions and Vecs. `===` on class instances (`Ref` values) compares identity. Records with hidden fields, views and functions have no `===`.
 
