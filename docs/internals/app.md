@@ -242,6 +242,9 @@ These stay private. Do not export them, and do not document them as API:
   (`Http3.serveTls`): open that UDP port in the firewall too.
   `listenOnSecure` does the same for a site that keeps its own listener
   (vok.sh: `stack/main.vok`).
+- On SIGTERM or SIGINT a server drains: each new request gets 503 with `retry-after`, and an HTTP/1.1
+  connection closes after it. Requests that run have `Serving.drainMs` (25 s) to finish. Two seconds later, or at
+  a second signal, a process that still serves (an endless stream, an open HTTP/2 connection) exits with status 0.
 - `app/components/ui.vhtml` holds only controls that a product uses. Add a control with its first
   product use, and add it to the table above.
 

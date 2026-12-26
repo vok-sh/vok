@@ -156,7 +156,11 @@ export type Serving = {
     proxies?: Vec<string>;
     /** Explicit security-header policy (overrides `framers` and `hsts` when set). */
     security?: SecurityHeaders;
+    /** How long SIGTERM waits for in-flight HTTP requests to finish before closing the listener (ms; default 25000). */
+    drainMs?: i64;
 };
+/** Default SIGTERM drain wait (ms), below systemd's 30 s TimeoutStopSec so teardown completes cleanly. */
+export const DEFAULT_DRAIN_MS: i64 = 25000;
 /** Takes the newest generation's shell, assets and handler (Live.Made: shell first, as making it may migrate the stores the
  * handler needs): the response that refuses a generation that cannot start, else none. A deployed host withdraws such a
  * generation and the one before it serves again; a development host answers 503 with the reason until an edit fixes it. */
@@ -482,6 +486,84 @@ function certified(domains: Vec<string>, run: (credentials: Tls.Credentials) => 
     dir!.dispose();
     return status;
 }
+/** Shared shutdown drain state across all serving threads of one server: tracks active HTTP requests and wakes
+ * shutdown as soon as the last in-flight request completes. */
+type Drain = {
+    draining: Task.Atomic;
+    inflight: Task.Atomic;
+    idle: Task.Cell<bool>;
+};
+function newDrain(): Drain {
+    return { draining: Task.atomic(0), inflight: Task.atomic(0), idle: Task.cell(false) };
+}
+function Drain.active(self: Drain): bool { return self.draining.load() !== 0; }
+/** Admits one non-WebSocket HTTP request unless drain has started. Increments inflight before checking draining so
+ * shutdown never misses a concurrent admission. */
+function Drain.enter(self: Drain): bool {
+    self.inflight.fetchAdd(1);
+    if (self.draining.load() !== 0) {
+        self.leave();
+        return false;
+    }
+    return true;
+}
+function Drain.leave(self: Drain): void {
+    if (self.inflight.fetchAdd(-1) === 1 && self.draining.load() !== 0) {
+        self.idle.store(true);
+    }
+}
+const MOST_DRAIN_MS: i64 = 86400000;
+/** What the process has past the drain wait to leave serving, before it is ended. */
+const EXIT_GRACE_MS: i64 = 2000;
+function drainLimitMs(serving: Serving): i64 {
+    if (serving.drainMs === undefined) { return DEFAULT_DRAIN_MS; }
+    return Math.max(0, Math.min(serving.drainMs!, MOST_DRAIN_MS));
+}
+/** Begins draining on SIGTERM/SIGINT: refuses new requests with 503 Retry-After, invokes ON_SHUTDOWN in an isolated
+ * task so a hook fault cannot block shutdown, waits for in-flight HTTP requests up to LIMIT_MS, then runs CLOSE. What
+ * still serves EXIT_GRACE_MS past LIMIT_MS (an endless stream, a stuck hook), or at a second signal, ends with the process. */
+function Drain.finish(
+    self: Drain, limitMs: i64, onShutdown: Option<() => void>, close: () => void
+): void {
+    self.draining.store(1);
+    const deadline = Task.now() + limitMs;
+    const bound = Task.spawn((): bool => { endAfter(limitMs + EXIT_GRACE_MS); return true; });
+    if (onShutdown !== undefined) {
+        const hook = onShutdown!;
+        Task.ended(Task.spawn((): void => { hook(); }));
+    }
+    if (limitMs > 0 && self.inflight.load() > 0) {
+        let seen = self.idle.version();
+        while (self.inflight.load() > 0) {
+            const left = deadline - Task.now();
+            if (left <= 0) { break; }
+            seen = self.idle.wait(seen, left);
+            if (seen < 0) { break; }
+        }
+    }
+    close();
+    // The end of serving cancels this task, and the bound with it: the program's teardown is not cut.
+    Task.join(bound);
+}
+function endAfter(ms: i64): void {
+    try {
+        using again = sys.signals([TERM, INT]);
+        Task.within(ms, (): void => { again.next()!; }).maybe();
+    } catch { Task.sleep(ms); }
+    sys.printError("vok: the server still served when its drain ended; the process ends now\n");
+    sys.exit(0);
+}
+function drainingReply(): Http.Response {
+    return Http.Response(
+        Http.STATUS_SERVICE_UNAVAILABLE,
+        [
+            Http.Header("content-type", "text/plain; charset=utf-8"),
+            Http.Header("retry-after", "1"),
+            Http.Header("connection", "close")
+        ],
+        utf8("The server is shutting down. Please retry.")
+    );
+}
 /** Watches SIGTERM and SIGINT until cancelled, then invokes SHUTDOWN so listeners stop accepting while in-flight requests drain. */
 function watchShutdown(shutdown: () => void): Task.Task<bool> {
     return Task.spawn((): bool => {
@@ -524,14 +606,17 @@ function listenWith<L, S>(
         }
         return all;
     });
+    const drainState = newDrain();
     const stop = Task.cell(false);
     const closed = Task.cell(false);
     const closeListener = (): void => {
         if (!closed.load()) { closed.store(true); listener.dispose(); }
     };
     const shutdownWatch = watchShutdown(() => {
-        closeListener();
-        stop.store(true);
+        drainState.finish(drainLimitMs(serving), undefined, (): void => {
+            closeListener();
+            stop.store(true);
+        });
     });
     // A thread cannot print (the console is main's): it returns its error.
     let failure: IoError | undefined = undefined;
@@ -539,19 +624,27 @@ function listenWith<L, S>(
         serveThreads(threads, (i: i64): i64 throws IoError => {
             const told = Memory.create(false);
             let served = listener;
-            let ownListener = false;
+            let closeServed: () => void = (): void => {};
             let drain: Option<Task.Task<bool>> = undefined;
             try {
                 if (i > 0) {
                     const shared = sys.listenShared(at, bound);
-                    served = shared; ownListener = true; served.proxyProtocol(serving.proxyProtocol);
+                    served = shared; served.proxyProtocol(serving.proxyProtocol);
+                    const servedClosed = Memory.create(false);
+                    const stopSibling = (): void => {
+                        if (!Memory.load(servedClosed)) {
+                            Memory.store(servedClosed, true);
+                            shared.dispose();
+                        }
+                    };
+                    closeServed = stopSibling;
                     drain = Option.some(Task.spawn((): bool => {
                         let seen = stop.version();
                         while (!stop.load()) {
                             seen = stop.wait(seen, -1);
                             if (seen < 0) { return false; }
                         }
-                        served.dispose();
+                        stopSibling();
                         return true;
                     }));
                 }
@@ -570,11 +663,14 @@ function listenWith<L, S>(
                         const all = allStarted(i, threads, started, go, "");
                         if (i === 0) { Task.trySend(announce, all); }
                         if (!all) {
-                            if (ownListener) { served.dispose(); ownListener = false; }
+                            closeServed();
                             Memory.store(failed, osError(IO_FAILURE).message()); return -1;
                         }
-                        try { return serveOn(served, shell, assets, serving, key, tls, handler, resources.head); }
-                        catch (error) { Memory.store(failed, error.message()); return -1; }
+                        try { return serveOn(served, shell, assets, serving, key, tls, handler, resources.head, drainState); }
+                        catch (error) {
+                            if (drainState.active()) { return 0; }
+                            Memory.store(failed, error.message()); return -1;
+                        }
                     } finally { close(); }
                 });
                 let fault = "";
@@ -596,7 +692,7 @@ function listenWith<L, S>(
                 throw e;
             } finally {
                 if (drain !== undefined) { Task.cancel(drain!); Task.ended(drain!); }
-                if (ownListener) { served.dispose(); }
+                closeServed();
             }
         });
     } catch (e) { failure = e; } finally {
@@ -630,6 +726,7 @@ export function listenSingle<F>(
     const domains = tlsDomains();
     const key = sys.randomBytes(32)!;
     // A stop that was asked for closes the listener, so the accept that then fails is the normal end.
+    const drainState = newDrain();
     const closed = Task.cell(false);
     const status = (serve: () => i64 throws IoError): i64 => {
         let code = 0;
@@ -644,16 +741,15 @@ export function listenSingle<F>(
         if (!closed.load()) { closed.store(true); listener.dispose(); }
     };
     const shutdownWatch = watchShutdown(() => {
-        closeListener();
-        if (onShutdown !== undefined) { onShutdown!(); }
+        drainState.finish(drainLimitMs(serving), onShutdown, closeListener);
     });
     try {
         if (domains.length === 0) {
-            return status(() => serveOn(listener, shell, ready, serving, key, Option.none(), handle, uploads));
+            return status(() => serveOn(listener, shell, ready, serving, key, Option.none(), handle, uploads, drainState));
         }
         return certified(domains, (credentials): i64 => {
             return status(() => serveOn(
-                listener, shell, ready, serving, key, Option.some(credentials), handle, uploads
+                listener, shell, ready, serving, key, Option.some(credentials), handle, uploads, drainState
             ));
         });
     } finally {
@@ -690,14 +786,16 @@ export function listenOnSecure<F>(
     if (serving.uploads !== undefined) { console.log(ONE_THREAD_UPLOADS); return 1; }
     const domains = tlsDomains();
     const key = sys.randomBytes(32)!;
+    const drainState = newDrain();
     const status = (serve: () => i64 throws IoError): i64 => {
         let code = 0;
         // A stop that was asked for closes the listener, so the accept that then fails is the normal end.
         const stopped = Task.cell(false);
         const shutdownWatch = watchShutdown(() => {
-            stopped.store(true);
-            listener.dispose();
-            if (onShutdown !== undefined) { onShutdown!(); }
+            drainState.finish(drainLimitMs(serving), onShutdown, (): void => {
+                stopped.store(true);
+                listener.dispose();
+            });
         });
         try { serve(); } catch (e) { if (!stopped.load()) { console.log(e.message()); code = 1; } } finally {
             Task.cancel(shutdownWatch); Task.ended(shutdownWatch);
@@ -705,11 +803,11 @@ export function listenOnSecure<F>(
         return code;
     };
     if (domains.length === 0) {
-        return status(() => serveOn(listener, shell, finishing(shell), serving, key, Option.none(), handle, uploads));
+        return status(() => serveOn(listener, shell, finishing(shell), serving, key, Option.none(), handle, uploads, drainState));
     }
     return certified(domains, (credentials): i64 => {
         return status(() => serveOn(
-            listener, shell, finishing(shell), serving, key, Option.some(credentials), handle, uploads
+            listener, shell, finishing(shell), serving, key, Option.some(credentials), handle, uploads, drainState
         ));
     });
 }
@@ -723,12 +821,15 @@ export function listenOn<F>(
     onShutdown: Option<() => void> = undefined
 ): i64 throws IoError {
     if (serving.uploads !== undefined) { throw ioFailed(INVALID_ARGUMENT, ONE_THREAD_UPLOADS, "listenOn"); }
+    const drainState = newDrain();
     const shutdownWatch = watchShutdown(() => {
-        listener.dispose();
-        if (onShutdown !== undefined) { onShutdown!(); }
+        drainState.finish(drainLimitMs(serving), onShutdown, (): void => { listener.dispose(); });
     });
     try {
-        return serveOn(listener, shell, finishing(shell), serving, sys.randomBytes(32), Option.none(), handle, uploads);
+        return serveOn(listener, shell, finishing(shell), serving, sys.randomBytes(32), Option.none(), handle, uploads, drainState);
+    } catch (e) {
+        if (drainState.active()) { return 0; }
+        throw e;
     } finally {
         Task.cancel(shutdownWatch); Task.ended(shutdownWatch);
     }
@@ -763,7 +864,8 @@ function serveOn<F>(
     key: bytes,
     tls: Option<Tls.Credentials>,
     handle: Live.Made<F>,
-    head: Option<Http.RequestHead>
+    head: Option<Http.RequestHead>,
+    drain: Drain
 ): i64 throws IoError {
     // The newest generation taken over, or why it could not start. It is made here, in the code that is compiled for a
     // live host, so a call in it finds the newest generation's functions.
@@ -918,14 +1020,58 @@ function serveOn<F>(
         ? serving.security!
         : { framers, hsts: hasTls };
     const answer = (request: Http.Request): Http.ReplyPlan => { return secured(unsecured(request), secConfig); };
+    const rejectStreamed = (exchange: mut Http.Exchange): bool throws Http.HttpError => {
+        return exchange.send(applySecurity(drainingReply(), secConfig));
+    };
+    const tracked = (request: Http.Request): Http.ReplyPlan => {
+        if (drain.active()) { return Http.ReplyPlan.buffered(applySecurity(drainingReply(), secConfig)); }
+        // WebSocket sessions are closed by leaveSockets (1001) on shutdown; do not hold HTTP drain open for them.
+        if (Http.isWebSocket(request)) { return answer(request); }
+        if (!drain.enter()) { return Http.ReplyPlan.buffered(applySecurity(drainingReply(), secConfig)); }
+        let handed = false;
+        try {
+            const plan = answer(request);
+            switch (plan.kind) {
+                case "buffered": { return plan; }
+                case "progressive": {
+                    const render = plan.render;
+                    const done = Memory.create(false);
+                    const release = (): void => {
+                        if (!Memory.load(done)) {
+                            Memory.store(done, true);
+                            try { plan.dispose(); } finally { drain.leave(); }
+                        }
+                    };
+                    const running = Http.progressive((exchange: mut Http.Exchange): bool throws Http.HttpError => {
+                        try { return render(exchange); } finally { release(); }
+                    }, release);
+                    handed = true;
+                    return running;
+                }
+            }
+        } finally {
+            if (!handed) { drain.leave(); }
+        }
+    };
+    const trackedHead: Option<Http.RequestHead> = head === undefined ? undefined : (request: Http.Request): Option<Http.ExchangeHandler> => {
+        if (drain.active()) { return Option.some(rejectStreamed); }
+        const chosen = head!(request);
+        if (chosen === undefined) { return undefined; }
+        const inner = chosen!;
+        // Counted only while it runs: a chosen handler that is dropped unrun (a reset stream) leaves nothing behind.
+        return Option.some((exchange: mut Http.Exchange): bool throws Http.HttpError => {
+            if (!drain.enter()) { return rejectStreamed(exchange); }
+            try { return inner(exchange); } finally { drain.leave(); }
+        });
+    };
     match (tls) {
         Option.some(credentials) => {
-            return Http3.serveTls(listener, credentials, answer, head);
+            return Http3.serveTls(listener, credentials, tracked, trackedHead);
         }
         Option.none() => {}
     }
-    const reply = answer;
-    match (head) {
+    const reply = tracked;
+    match (trackedHead) {
         Option.some(chooser) => { return Http.serveStreamed(listener, reply, chooser); }
         Option.none() => { return Http.serve(listener, reply); }
     }
