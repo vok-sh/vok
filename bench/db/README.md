@@ -745,7 +745,7 @@ compared here.
 
 ## Roofline: logical full-scan model (2026-10-11, VOKDB-ROOFLINE-BENCH)
 
-`bench/db/roofline/run.vok hw` measures the machine; `tpch` and `olap` compare each query with a
+`bench/db/roofline/run.vok hw` measures the machine; `tpch` (its last word is the folder of the SQL) and `olap` compare each query with a
 logical full-scan model: named columns at 8 bytes per numeric row, or 4-byte text codes plus one
 global dictionary, divided by measured all-core read bandwidth. This is a diagnostic denominator,
 not an unconditional physical lower bound. Null masks, decimal high words/scales, repeated
