@@ -407,7 +407,7 @@ After stopping the service, run:
 "$VOKDB_HOME/bin/vok" db verify --dir "$VOKDB_HOME/data"
 ```
 
-`verify` checks log replay, stray files, every column block and the constraints without changing the stopped data. It exits with 0 when
+`verify` checks log replay, stray files, every column block, segment zone maps, primary and secondary indexes, text column ranges and table constraints without changing the stopped data, and prints how to repair damage left by an older version (`CHECKPOINT`, `REINDEX`, `vok db repair`, `vok db salvage` or restoring from a backup). It exits with 0 when
 all is sound, with 1 and a `PROBLEM:` line for each damage, and with 3 when it found no damage but had too little memory for a check
 (`NOT CHECKED:`).
 `vok db salvage --dir DIR --keep COPY` copies the damaged database and ends the log at
