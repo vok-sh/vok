@@ -8,7 +8,19 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+static inline size_t vok_stack_page_size(void) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwPageSize > 4096 ? (size_t)si.dwPageSize : 4096;
+}
+#else
 #include <unistd.h>
+#endif
 
 #ifndef VOK_SWITCH_LINKAGE
 #define VOK_SWITCH_LINKAGE
@@ -66,7 +78,7 @@ VOK_SWITCH_LINKAGE void vok_stack_prepare(void **sp, void *stack, size_t size, v
     memset(frame, 0, FRAME_WORDS * sizeof(uint64_t));
     frame[20] = 0x1F80u | ((uint64_t)0x037Fu << 32);      /* default mxcsr, x87 control */
     frame[21] = (uint64_t)(uintptr_t)top;                  /* stack base */
-    frame[22] = (uint64_t)(uintptr_t)((char *)stack + sysconf(_SC_PAGESIZE)); /* stack limit: above the guard page */
+    frame[22] = (uint64_t)(uintptr_t)((char *)stack + vok_stack_page_size()); /* stack limit: above the guard page */
     frame[31] = (uint64_t)(uintptr_t)entry;
     *sp = frame;
 }

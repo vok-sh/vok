@@ -23,12 +23,20 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/mman.h>
+#endif
 
 /* The bridge runs inside CPython, which has no fault to take from it: an allocation the host refuses ends the process
  * with this line, not with a bare abort. */
 static void exhausted(void) { fputs("vok: cpython: the host has no memory left\n", stderr); abort(); }
 static void *must(void *p) { if (!p) exhausted(); return p; }
+static char *copy_text(const char *s, size_t n) {
+    char *p = must(malloc(n + 1));
+    if (n) memcpy(p, s, n);
+    p[n] = 0;
+    return p;
+}
 
 /* ---- each entry's own stack, with the switch that the tasks of the runtime have */
 #include "coroutine.h"
@@ -611,7 +619,7 @@ static PyObject *take(In *i) {
     case 'I': return Py_NotImplemented;
     case 'X': return Py_NewRef(ABSENT);
     case 'i': return PyLong_FromLongLong(in_i64(i));
-    case 'L': { s = in_text(i, &n); char *z = strndup(s, n); PyObject *v = PyLong_FromString(z, NULL, 10); free(z); return v ? v : Py_None; }
+    case 'L': { s = in_text(i, &n); char *z = copy_text(s, n); PyObject *v = PyLong_FromString(z, NULL, 10); free(z); return v ? v : Py_None; }
     case 'f': return PyFloat_FromDouble(in_f64(i));
     case 'x': { double re = in_f64(i), im = in_f64(i); return PyComplex_FromDoubles(re, im); }
     case 'v': { PyObject *a = take(i), *b = take(i), *c = take(i); PyObject *s = PySlice_New(a, b, c); Py_DECREF(a); Py_DECREF(b); Py_DECREF(c); return s ? s : Py_None; }
@@ -636,7 +644,7 @@ static PyObject *take(In *i) {
     case 'k': { PyObject *v = (PyObject *)(intptr_t)table_get(&proxies, in_i64(i)); return Py_NewRef(v ? v : Py_None); }
     case 'p': return Py_NewRef((PyObject *)(intptr_t)(in_i64(i) & ~(int64_t)1));
     case 'c': {   /* a vok class: its handle, name, flags, bases, its own __slots__ names, then the names it defines */
-        int64_t h = in_i64(i); s = in_text(i, &n); char *name = strndup(s, n); uint32_t flags = in_u32(i);
+        int64_t h = in_i64(i); s = in_text(i, &n); char *name = copy_text(s, n); uint32_t flags = in_u32(i);
         PyObject *bases = take_seq(i, 0);
         PyObject *t = PyErr_Occurred() ? NULL : mirror_type(name, flags, bases);
         free(name); Py_DECREF(bases);
@@ -793,6 +801,55 @@ static PyObject *parse(PyObject *source, const char *file, const char *mode, int
  * in sys.modules as it is there (PyImport_Import reads it back). */
 static PyObject *cpython_import;   /* CPython's builtins.__import__ */
 static int cpython_only;            /* while CPython's own modules load (setup): every import is CPython's */
+#ifdef _WIN32
+static wchar_t *dll_dir_w;
+static size_t dll_dir_len;
+static void init_dll_dir(void) {
+    if (dll_dir_w) return;
+    HMODULE self = NULL;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)(uintptr_t)&init_dll_dir, &self)) return;
+    DWORD cap = 1024;
+    for (;;) {
+        wchar_t *buf = must(malloc((size_t)cap * sizeof(wchar_t)));
+        DWORD n = GetModuleFileNameW(self, buf, cap);
+        if (n == 0) { free(buf); return; }
+        if (n < cap) {
+            while (n > 0 && buf[n - 1] != L'\\' && buf[n - 1] != L'/') n--;
+            if (n > 0) n--;
+            buf[n] = 0;
+            dll_dir_w = buf; dll_dir_len = n;
+            return;
+        }
+        free(buf);
+        if (cap >= 32768) return;
+        cap *= 2;
+    }
+}
+static wchar_t *find_stdlib_pyd(const char *name) {
+    if (!dll_dir_w || !dll_dir_len || !name || !*name) return NULL;
+    for (const char *p = name; *p; p++) {
+        if (*p == '/' || *p == '\\' || *p == '.' || *p == ':' || *p == '*' || *p == '?') return NULL;
+    }
+    int wn = MultiByteToWideChar(CP_UTF8, 0, name, -1, NULL, 0);
+    if (wn <= 1) return NULL;
+    size_t nlen = (size_t)(wn - 1);
+    wchar_t *path = must(malloc((dll_dir_len + 1 + nlen + 4 + 1) * sizeof(wchar_t)));
+    memcpy(path, dll_dir_w, dll_dir_len * sizeof(wchar_t));
+    path[dll_dir_len] = L'\\';
+    MultiByteToWideChar(CP_UTF8, 0, name, -1, path + dll_dir_len + 1, wn);
+    memcpy(path + dll_dir_len + 1 + nlen, L".pyd", 5 * sizeof(wchar_t));
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(path, &fd);
+    if (h == INVALID_HANDLE_VALUE) { free(path); return NULL; }
+    FindClose(h);
+    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || wcscmp(fd.cFileName, path + dll_dir_len + 1) != 0) {
+        free(path);
+        return NULL;
+    }
+    return path;
+}
+#endif
 static PyObject *g_import(PyObject *self, PyObject *args, PyObject *kwargs) {
     (void)self;
     static char *words[] = { "name", "globals", "locals", "fromlist", "level", NULL };
@@ -805,6 +862,15 @@ static PyObject *g_import(PyObject *self, PyObject *args, PyObject *kwargs) {
     /* datetime is CPython's too: an extension imports its C API (PyDateTime_IMPORT), which only CPython's module holds. */
     int own = level > 0 || (have && !handle_of(have)) || PySequence_Contains(PySys_GetObject("builtin_module_names"), head) == 1
         || PyUnicode_EqualToUTF8(head, "datetime");
+#ifdef _WIN32
+    if (!own) {
+        const char *hname = PyUnicode_AsUTF8(head);
+        if (hname) {
+            wchar_t *pyd = find_stdlib_pyd(hname);
+            if (pyd) { own = 1; free(pyd); }
+        } else PyErr_Clear();
+    }
+#endif
     if (own || !co_current || cpython_only) { Py_DECREF(head); return PyObject_Call(cpython_import, args, kwargs); }
     PyObject *some = PyTuple_Pack(1, head);   /* a fromlist: the module itself, not its top package */
     PyObject *leaf = some ? ask2(OP_IMPORT, name, some) : NULL;
@@ -825,13 +891,41 @@ static PyObject *load(const char *path, const char *name) {
     if (!*path) {
         PyObject *n = PyUnicode_FromString(name);
         int builtin = PySequence_Contains(PySys_GetObject("builtin_module_names"), n); Py_DECREF(n);
-        if (builtin != 1) { PyErr_Format(PyExc_ModuleNotFoundError, "No module named '%s'", name); return NULL; }
-        m = PyImport_ImportModuleLevel(name, NULL, NULL, NULL, 0);
+        if (builtin == 1) {
+            m = PyImport_ImportModuleLevel(name, NULL, NULL, NULL, 0);
+        }
+#ifdef _WIN32
+        else {
+            wchar_t *pyd = find_stdlib_pyd(name);
+            if (!pyd) { PyErr_Format(PyExc_ModuleNotFoundError, "No module named '%s'", name); return NULL; }
+            PyObject *py_path = PyUnicode_FromWideChar(pyd, -1);
+            free(pyd);
+            if (!py_path) return NULL;
+            PyObject *external = PyImport_ImportModuleLevel("_frozen_importlib_external", NULL, NULL, NULL, 0);
+            PyObject *bootstrap = PyImport_ImportModuleLevel("_frozen_importlib", NULL, NULL, NULL, 0);
+            if (!external || !bootstrap) { Py_XDECREF(external); Py_XDECREF(bootstrap); Py_DECREF(py_path); return NULL; }
+            PyObject *loader = PyObject_CallMethod(external, "ExtensionFileLoader", "sO", name, py_path);
+            PyObject *spec = loader ? PyObject_CallMethod(bootstrap, "spec_from_loader", "sO", name, loader) : NULL;
+            m = spec ? PyObject_CallMethod(bootstrap, "_load", "O", spec) : NULL;
+            Py_XDECREF(spec); Py_XDECREF(loader); Py_XDECREF(external); Py_XDECREF(bootstrap); Py_DECREF(py_path);
+        }
+#else
+        else {
+            PyErr_Format(PyExc_ModuleNotFoundError, "No module named '%s'", name); return NULL;
+        }
+#endif
     } else {
         PyObject *external = PyImport_ImportModuleLevel("_frozen_importlib_external", NULL, NULL, NULL, 0);
         PyObject *bootstrap = PyImport_ImportModuleLevel("_frozen_importlib", NULL, NULL, NULL, 0);
         if (!external || !bootstrap) { Py_XDECREF(external); Py_XDECREF(bootstrap); return NULL; }
+#ifdef _WIN32
+        char *norm = copy_text(path, strlen(path));
+        for (char *q = norm; *q; q++) if (*q == '/') *q = '\\';
+        PyObject *loader = PyObject_CallMethod(external, "ExtensionFileLoader", "ss", name, norm);
+        free(norm);
+#else
         PyObject *loader = PyObject_CallMethod(external, "ExtensionFileLoader", "ss", name, path);
+#endif
         PyObject *spec = loader ? PyObject_CallMethod(bootstrap, "spec_from_loader", "sO", name, loader) : NULL;
         m = spec ? PyObject_CallMethod(bootstrap, "_load", "O", spec) : NULL;
         Py_XDECREF(spec); Py_XDECREF(loader); Py_DECREF(external); Py_DECREF(bootstrap);
@@ -853,7 +947,7 @@ static PyObject *setup(In *in) {
     uint32_t n = in_u32(in); PyObject *unknown = PyList_New(0);
     if (!unknown) { Py_DECREF(types); return NULL; }
     for (uint32_t k = 0; k < n; k++) {
-        int64_t h = in_i64(in); size_t ln; const char *s = in_text(in, &ln); char *name = strndup(s, ln);
+        int64_t h = in_i64(in); size_t ln; const char *s = in_text(in, &ln); char *name = copy_text(s, ln);
         PyObject *t = strncmp(name, "types.", 6) == 0 ? PyObject_GetAttrString(types, name + 6) : Py_XNewRef(PyDict_GetItemString(builtins, name));
         if (!t) PyErr_Clear();
         if (t && PyType_Check(t) && !handle_of(t)) bind_handle(h, t);   /* builtin types are immortal */
@@ -871,7 +965,7 @@ static void co_main(void) {
     if (kind == 'S') { size_t n; in_text(in, &n); r = setup(in); }
     else if (kind == 'I') {
         size_t n1, n2; const char *p = in_text(in, &n1); const char *nm = in_text(in, &n2);
-        char *path = strndup(p, n1), *name = strndup(nm, n2);
+        char *path = copy_text(p, n1), *name = copy_text(nm, n2);
         r = load(path, name); free(path); free(name);
     } else if (kind == 'O') {
         int op = in_u8(in), n = in_u8(in); PyObject *a[8] = { 0 }; int64_t ints[4] = { 0 };
@@ -881,7 +975,7 @@ static void co_main(void) {
         for (int k = 0; k < n && k < 8; k++) Py_DECREF(a[k]);
     } else if (kind == 'A') {   /* source, file name, mode, flags */
         PyObject *source = take(in); size_t n1, n2; const char *fl = in_text(in, &n1); const char *md = in_text(in, &n2);
-        char *file = strndup(fl, n1), *mode = strndup(md, n2); int flags = (int)in_u32(in);
+        char *file = copy_text(fl, n1), *mode = copy_text(md, n2); int flags = (int)in_u32(in);
         if (!PyErr_Occurred()) r = parse(source, file, mode, flags);
         free(file); free(mode); Py_DECREF(source);
     } else PyErr_SetString(PyExc_SystemError, "bad vok entry");
@@ -923,11 +1017,33 @@ static int initialize(void) {
     config.install_signal_handlers = 0; config.site_import = 0; config.write_bytecode = 0; config.int_max_str_digits = 0;
     config.module_search_paths_set = 1;
     /* An installed toolchain's library has no build path: the CLI passes its standard library (tools/cli/build.vok). */
+    PyStatus st = PyStatus_Ok();
+#ifdef _WIN32
+    init_dll_dir();
+    DWORD wlen = GetEnvironmentVariableW(L"VOKPYTHONLIB", NULL, 0);
+    if (wlen > 1) {
+        wchar_t *wlib = must(malloc((size_t)wlen * sizeof(wchar_t)));
+        DWORD got = GetEnvironmentVariableW(L"VOKPYTHONLIB", wlib, wlen);
+        if (got > 0 && got < wlen) {
+            st = PyWideStringList_Append(&config.module_search_paths, wlib);
+        }
+        free(wlib);
+    } else if (VOKPYTHON_LIB[0]) {
+        wchar_t *fallback = Py_DecodeLocale(VOKPYTHON_LIB, NULL);
+        if (fallback) { st = PyWideStringList_Append(&config.module_search_paths, fallback); PyMem_RawFree(fallback); }
+    }
+    if (!PyStatus_Exception(st) && dll_dir_w && dll_dir_len) {
+        st = PyWideStringList_Append(&config.module_search_paths, dll_dir_w);
+    }
+    if (!PyStatus_Exception(st)) st = Py_InitializeFromConfig(&config);
+    PyConfig_Clear(&config);
+#else
     const char *given = getenv("VOKPYTHONLIB");
     wchar_t *lib = Py_DecodeLocale(given && *given ? given : VOKPYTHON_LIB, NULL);
-    PyStatus st = PyWideStringList_Append(&config.module_search_paths, lib);
+    st = PyWideStringList_Append(&config.module_search_paths, lib);
     if (!PyStatus_Exception(st)) st = Py_InitializeFromConfig(&config);
     PyConfig_Clear(&config); PyMem_RawFree(lib);
+#endif
     if (PyStatus_Exception(st)) return -1;
     ABSENT = PyBaseObject_Type.tp_new(&PyBaseObject_Type, PyTuple_New(0), NULL);
     if (vok_types() < 0 || slot_types() < 0) return -1;
@@ -938,12 +1054,17 @@ static int initialize(void) {
 }
 
 /* ---- the library's entries (vm/pycapi.vok calls them, as Vok calls machine code: the status and the context come first) */
-__attribute__((visibility("default"))) uint64_t vokpython_enter(void *status, void *context, const uint8_t *message, size_t length, const uint8_t **out, size_t *out_length) {
+#ifdef _WIN32
+#define VOKPYTHON_EXPORT __declspec(dllexport)
+#else
+#define VOKPYTHON_EXPORT __attribute__((visibility("default")))
+#endif
+VOKPYTHON_EXPORT uint64_t vokpython_enter(void *status, void *context, const uint8_t *message, size_t length, const uint8_t **out, size_t *out_length) {
     if (initialize() < 0) return 1;
     Co *c = co_new(); live++; co_input(c, message, length); co_run(c, out, out_length);
     return 0;
 }
-__attribute__((visibility("default"))) uint64_t vokpython_resume(void *status, void *context, const uint8_t *message, size_t length, const uint8_t **out, size_t *out_length) {
+VOKPYTHON_EXPORT uint64_t vokpython_resume(void *status, void *context, const uint8_t *message, size_t length, const uint8_t **out, size_t *out_length) {
     if (!message || length < 4) return 1;
     uint32_t id; memcpy(&id, message, 4);
     if (id >= co_count) return 1;
