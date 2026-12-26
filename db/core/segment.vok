@@ -81,6 +81,10 @@ export function Segment.projected(self: Segment, keep: Vec<i64>): Segment {
     }
     return out;
 }
+/** The pages held for one column's text index, and whether every page of the index is held. */
+type HeldPages = { pages: Vec<bytes>; full: bool; };
+/** One cached merged dictionary across a table's immutable segment text indexes, keyed by its segment signature. */
+export type MergedDict = { sig: string; dict: TextIndex; };
 /** Where a cold segment's columns come back from: its immutable file, and the columns read back, each on its own (a query
  * reads the columns it names, not the segment), shared by every copy of the table, the forwarding threads' views
  * included, until an eviction releases them. `directory` is the file's column directory, read once: per column its
@@ -93,7 +97,7 @@ export type ColdHome = {
     disk: Disk;
     path: string;
     cells: Task.Cell<Vec<Option<Column>>>;
-    pages: Task.Cell<Vec<Vec<bytes>>>;
+    pages: Task.Cell<Vec<HeldPages>>;
     /** Whole sealed blocks of text columns, their checksums checked, that late reads decode their rows from (ColdHome.picked);
      * b"" where none is kept. */
     blocks: Task.Cell<Vec<bytes>>;
@@ -132,6 +136,8 @@ export type ColdMeter = {
     freed: Task.Cell<i64>;
     /** The bytes statements wait for: a grant leaves them in the pool (GrantHold.take). */
     waiting: Task.Atomic;
+    /** Cached merged dictionaries for multi-segment typeahead/form expansion, keyed by table/column. */
+    mergedDicts: Task.Cell<Map<string, MergedDict>>;
 };
 export function coldMeter(): ColdMeter {
     return {
@@ -146,7 +152,8 @@ export function coldMeter(): ColdMeter {
         room: Task.atomic(0),
         windows: Task.atomic(0),
         freed: Task.cell<i64>(0),
-        waiting: Task.atomic(0)
+        waiting: Task.atomic(0),
+        mergedDicts: Task.lasting<Map<string, MergedDict>>(new Map<string, MergedDict>())
     };
 }
 
@@ -157,6 +164,46 @@ export function ColdMeter.dispose(self: ColdMeter): void {
     self.budget.dispose();
     self.wanted.dispose();
     self.freed.dispose();
+    self.mergedDicts.dispose();
+}
+/** Cached merged dictionary for KEY when its segment signature matches SIG. */
+export function ColdMeter.mergedDict(self: ColdMeter, key: string, sig: string): Option<TextIndex> {
+    const held = self.mergedDicts.load();
+    const entry = held.get(key);
+    if (entry !== undefined && entry.sig === sig) { return entry.dict; }
+    return undefined;
+}
+/** Stores merged dictionary DICT for KEY/SIG while the budget allows it, replacing any older entry for KEY. */
+export function ColdMeter.keepMergedDict(self: ColdMeter, key: string, sig: string, dict: TextIndex): void {
+    if (self.refuses(dict.size)) { return; }
+    let held = self.mergedDicts.load();
+    const old = held.get(key);
+    let delta = dict.size;
+    if (old !== undefined) { delta -= old.dict.size; }
+    if (held.size >= 32 && old === undefined) {
+        let drop: i64 = 0;
+        for (const e of held.values()) { drop += e.dict.size; }
+        held = new Map<string, MergedDict>();
+        delta = dict.size - drop;
+    }
+    held.set(key, { sig: sig, dict: dict });
+    self.mergedDicts.store(held);
+    if (delta !== 0) { bump(self.held, delta); }
+}
+/** Bytes held by cached merged dictionaries. */
+export function ColdMeter.mergedDictBytes(self: ColdMeter): i64 {
+    let n: i64 = 0;
+    for (const e of self.mergedDicts.load().values()) { n += e.dict.size; }
+    return n;
+}
+/** Clears all cached merged dictionaries (eviction); returns released bytes. */
+export function ColdMeter.clearMergedDicts(self: ColdMeter): i64 {
+    const n = self.mergedDictBytes();
+    if (n > 0) {
+        self.mergedDicts.store(new Map<string, MergedDict>());
+        bump(self.held, -n);
+    }
+    return n;
 }
 /** The memory the host and this process's limit leave (Memory.roomBytes; limitBytes less residentBytes). The limit
  * faults whichever thread asks past it, the engine loop's too, so the cells give way to statements when it is short
@@ -278,7 +325,7 @@ export function coldHome(disk: Disk, path: string, meter: ColdMeter, width: i64)
         disk: disk,
         path: path,
         cells: Task.lasting<Vec<Option<Column>>>([]),
-        pages: Task.lasting<Vec<Vec<bytes>>>([]),
+        pages: Task.lasting<Vec<HeldPages>>([]),
         blocks: Task.lasting<Vec<bytes>>([]),
         sums: Task.lasting<Vec<Vec<u64>>>([]),
         lanes: Task.lasting<Vec<Option<Vec<i32>>>>([]),
@@ -305,7 +352,7 @@ export function ColdHome.heldBytes(self: ColdHome): i64 {
 /** The bytes of the pages of column `at`'s text index this home holds. */
 function ColdHome.pagesAt(self: ColdHome, at: i64): i64 {
     const now = self.pages.load(); let n: i64 = 0;
-    if (at < now.length) { for (const page of now[at]) { n += page.length; } }
+    if (at < now.length) { for (const page of now[at].pages) { n += page.length; } }
     return n;
 }
 /** The bytes of column `at` this home holds read back: its column, its block, its lanes and its dictionary's hashes. */
@@ -370,7 +417,7 @@ export function ColdHome.width(self: ColdHome): i64 {
 export function ColdHome.releaseAt(self: ColdHome, at: i64): i64 {
     const n = self.heldAt(at); if (n === 0) { return 0; }
     let cells = self.cells.load(); if (at < cells.length) { cells[at] = undefined; self.cells.store(cells); }
-    let pages = self.pages.load(); if (at < pages.length) { pages[at] = []; self.pages.store(pages); }
+    let pages = self.pages.load(); if (at < pages.length) { pages[at] = { pages: [], full: false }; self.pages.store(pages); }
     let blocks = self.blocks.load(); if (at < blocks.length) { blocks[at] = b""; self.blocks.store(blocks); }
     dropIn(self.lanes, at); dropIn(self.shorts, at); dropIn(self.tinies, at); dropIn(self.hashes, at);
     bump(self.meter.held, -n); return n;
@@ -552,20 +599,31 @@ export function ColdHome.adopt(self: ColdHome, text: Vec<TextIndex>, slots: Vec<
         let span: Vec<i64> = [];
         try { span = self.indexSpan(slot); } catch { continue; }
         if (span[1] !== text[at].size || span[2] !== text[at].headBytes) { continue; }
-        let now = self.pages.load(); while (now.length <= slot) { now.push([]); }
-        now[slot] = text[at].pages; self.pages.store(now); bump(self.meter.held, text[at].size);
+        let now = self.pages.load(); while (now.length <= slot) { now.push({ pages: [], full: false }); }
+        now[slot] = { pages: text[at].pages, full: true }; self.pages.store(now); bump(self.meter.held, text[at].size);
         let head = text[at]; for (const p of range(0, head.pages.length)) { head.pages[p] = b""; }
         out[at] = head;
     }
     return out;
+}
+/** INDEX with every page attached in O(1) when this home already holds all pages of column AT; none otherwise. */
+export function ColdHome.wholeText(self: ColdHome, at: i64, index: TextIndex): Option<TextIndex> {
+    const held = self.pages.load();
+    if (at < held.length && held[at].full && held[at].pages.length === index.pages.length) {
+        self.stamp(at);
+        let out = index; out.pages = held[at].pages;
+        return out;
+    }
+    return undefined;
 }
 /** INDEX, the view of column `at`'s text index, with its pages WANT held: from this home's cells, else read from the
  * file in one batch and checked against their checksums, then kept while the meter's budget holds them. */
 export function ColdHome.fill(self: ColdHome, at: i64, index: TextIndex, want: Vec<i64>): TextIndex throws IoError {
     let out = index;
     const held = self.pages.load(); let missing: Vec<i64> = [];
+    const have = at < held.length ? held[at].pages : [];
     for (const p of index.missing(want)) {
-        if (at < held.length && p < held[at].length && held[at][p].length > 0) { out.pages[p] = held[at][p]; }
+        if (p < have.length && have[p].length > 0) { out.pages[p] = have[p]; }
         else { missing.push(p); }
     }
     self.stamp(at);
@@ -601,15 +659,25 @@ export function ColdHome.fill(self: ColdHome, at: i64, index: TextIndex, want: V
         out.pages[p] = data.slice(from, from + n); from += n; bytes += n;
     }
     if (self.meter.refuses(bytes)) { return out; }
-    let now = self.pages.load(); while (now.length <= at) { now.push([]); }
-    if (now[at].length !== count) { now[at] = []; for (const p of range(0, count)) { now[at].push(b""); } }
-    for (const p of missing) { now[at][p] = out.pages[p]; }
+    let now = self.pages.load(); while (now.length <= at) { now.push({ pages: [], full: false }); }
+    if (now[at].pages.length !== count) {
+        let empty: Vec<bytes> = []; for (const p of range(0, count)) { empty.push(b""); }
+        now[at] = { pages: empty, full: false };
+    }
+    for (const p of missing) { now[at].pages[p] = out.pages[p]; }
+    let allHeld = count > 0;
+    for (const page of now[at].pages) { if (page.length === 0) { allHeld = false; break; } }
+    now[at].full = allHeld;
     self.pages.store(now); bump(self.meter.held, bytes); bump(self.meter.loaded, bytes);
     return out;
 }
 /** Segment S's text index of column AT with every page held: a merge reads all of it (table.vok compaction). */
 export function Segment.wholeText(self: Segment, at: i64): TextIndex throws IoError {
     const index = self.text[at];
+    if (self.cold.length > 0) {
+        const whole = self.cold[0].wholeText(self.slot(at), index);
+        if (whole !== undefined) { return whole; }
+    }
     let all: Vec<i64> = []; for (const p of range(0, index.pages.length)) { all.push(p); }
     if (self.cold.length === 0 || index.missing(all).length === 0) { return index; }
     return self.cold[0].fill(self.slot(at), index, all);

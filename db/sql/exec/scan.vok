@@ -26,6 +26,7 @@ import {
     indexColumn,
     postingsBuilder,
     emptyIndex,
+    mergedDictionary,
     textWeight,
     union,
     Kept,
@@ -34,7 +35,7 @@ import {
     exceptRows,
     keeper
 } from "@vok/model/core/inverted";
-import {tokens, words, operators, Operators, Word} from "@vok/model/core/analyzer";
+import {tokens, words, operators, hasOtherForms, Operators, Word} from "@vok/model/core/analyzer";
 import {GrantHold, Tx, ownAt, ownTouched, ownWrote} from "../../core/engine.vok";
 import {DbError, dbError, ErrorKind, reasoned, ROW_CREDIT, SCAN_SPILL} from "@vok/model/error";
 import {Table, Part, Span, Visible, span, ColumnEq} from "../../core/table.vok";
@@ -509,8 +510,11 @@ export function searchRows(
         if (r.cols[at] >= 0 && (need.length !== r.cols.length || need[at])) { shown[r.cols[at]] = 1u; }
     }
     let rows: Vec<Vec<Value>> = []; let used: i64 = 0;
+    const hitCols = width * parts.length;
+    let cachedCols: Vec<Option<Column>> = [];
+    for (const _ of range(0, hitCols)) { cachedCols.push(undefined); }
     for (const hit of heap.sorted()) {
-        const row = searchRow(rowValues(table, parts, own, total, hit.row, shown), r, hit.score);
+        const row = searchRow(rowValues(table, parts, own, total, hit.row, shown, cachedCols), r, hit.score);
         if (maxBytes >= 0) { used += searchRowBytes(row, maxBytes - used); }
         rows.push(row);
     }
@@ -535,19 +539,30 @@ export function searchPipe(env: Env, r: Rel, need: Vec<bool>): Pipe throws DbErr
 /** The values of ROW, numbered across the parts and then the transaction's own rows (from TOTAL): of the columns that
  * SHOWN marks, and NULL in the others. */
 function rowValues(
-    table: Table, parts: Vec<Part>, own: Vec<Vec<Value>>, total: i64, row: i64, shown: bytes
+    table: Table,
+    parts: Vec<Part>,
+    own: Vec<Vec<Value>>,
+    total: i64,
+    row: i64,
+    shown: bytes,
+    cachedCols: mut Vec<Option<Column>>
 ): Vec<Value> {
     if (row >= total) { return own[row - total]; }
+    const width = table.schema.columns.length;
     let offset: i64 = 0;
-    for (const part of parts) {
+    for (const p of range(0, parts.length)) {
+        const part = parts[p];
         if (row < offset + part.rows) {
             let values: Vec<Value> = [];
-            for (const at of range(0, table.schema.columns.length)) {
-                values.push(
-                    shown[at] === 1u ? part.column(at).value(
-                        row - offset, table.schema.columns[at].ty
-                    ): { kind: "null" }
-                );
+            for (const at of range(0, width)) {
+                if (shown[at] === 1u) {
+                    const slot = p * width + at;
+                    let col = cachedCols[slot];
+                    if (col === undefined) { col = part.column(at); cachedCols[slot] = col; }
+                    values.push(col!.value(row - offset, table.schema.columns[at].ty));
+                } else {
+                    values.push({ kind: "null" });
+                }
             }
             return values;
         }
@@ -579,7 +594,10 @@ function fieldHits(
     let visibles: Vec<Kept> = [];
     let total: i64 = 0;
     // A typeahead word expands over every part's dictionary at once: each part scores the same terms.
-    let dictionaries: Vec<TextIndex> = [];
+    // Fully-held immutable segment dictionaries are merged once and cached on ColdMeter so multi-segment typeahead
+    // scans one dictionary instead of k-way merging on every query.
+    const needsExpand = said.some(w => w.loose || hasOtherForms(w));
+    let segDicts: Vec<TextIndex> = []; let segSig = ""; let otherDicts: Vec<TextIndex> = [];
     // The (part, column) pairs read from a delta page's postings: a dictionary until the query is known.
     let pending: Vec<i64> = [];
     // The cold segments' indexes (part, column): their dictionary pages are read before the query is
@@ -600,14 +618,23 @@ function fieldHits(
         let indexes: Vec<TextIndex> = []; let absent: Vec<bytes> = [];
         for (const column of columns) {
             let index = emptyIndex();
+            let isWholeSeg = false;
             // A segment written before CREATE INDEX has none until the checkpoint builds it (Segment.reindexed): until
             // then its column is indexed here, as the delta's is, so a new @Model.Search field finds old rows at once.
             const segment = part.segment;
             if (segment !== undefined && column < segment.text.length && segment.text[column].rows === part.rows) {
                 index = segment.text[column];
                 if (segment.cold.length > 0) {
-                    paged.push(fields.length); paged.push(indexes.length);
-                    index = paging(segment.cold[0], segment.slot(column), index, index.dictionaryPages(said, named));
+                    const whole = segment.cold[0].wholeText(segment.slot(column), index);
+                    if (whole !== undefined) {
+                        index = whole;
+                        isWholeSeg = true;
+                    } else {
+                        paged.push(fields.length); paged.push(indexes.length);
+                        index = paging(segment.cold[0], segment.slot(column), index, index.dictionaryPages(said, named));
+                    }
+                } else {
+                    isWholeSeg = true;
                 }
             } else if (column < part.text.length && part.text[column].rows === part.rows) {
                 index = part.text[column];
@@ -625,7 +652,16 @@ function fieldHits(
             }
             // A live row of a column is a visible row with a value there: the nulls are read only when some row is not seen.
             absent.push(visible.every() ? b"" : part.column(column).nullsOf());
-            indexes.push(index); dictionaries.push(index);
+            indexes.push(index);
+            if (needsExpand) {
+                if (isWholeSeg && index.terms > 0) {
+                    segDicts.push(index);
+                    const seg = segment!;
+                    segSig += `${seg.id}:${seg.slot(column)}:${index.size},`;
+                } else if (index.terms > 0) {
+                    otherDicts.push(index);
+                }
+            }
         }
         fields.push(indexes); nullsOf.push(absent); visibles.push(visible); total += part.rows;
     }
@@ -639,10 +675,30 @@ function fieldHits(
                 builder.add(row, tokens(asText(value)), !value.isNull());
             }
             const index = builder.finish(own.length);
-            ownFields.push(index); ownNulls.push(b""); dictionaries.push(index);
+            ownFields.push(index); ownNulls.push(b"");
+            if (needsExpand && index.terms > 0) { otherDicts.push(index); }
         }
         for (const row of range(0, own.length)) {
             if (searchPass(searchRow(own[row], r, 0.0), predicates, env.ctx)) { ownKept.push(u64(row)); }
+        }
+    }
+    let dictionaries: Vec<TextIndex> = [];
+    if (needsExpand) {
+        if (segDicts.length >= 2) {
+            const meter = env.engine.cold[0].meter;
+            const key = columns.length === 1 ? `${r.table}\u0000${columns[0]}`
+                : `${r.table}\u0000${columns.map(c => string(c)).join(",")}`;
+            let merged = meter.mergedDict(key, segSig);
+            if (merged === undefined) {
+                const built = mergedDictionary(segDicts);
+                meter.keepMergedDict(key, segSig, built);
+                merged = built;
+            }
+            dictionaries.push(merged!);
+            for (const d of otherDicts) { dictionaries.push(d); }
+        } else {
+            for (const d of segDicts) { dictionaries.push(d); }
+            for (const d of otherDicts) { dictionaries.push(d); }
         }
     }
     const q = resolve(said, dictionaries);
