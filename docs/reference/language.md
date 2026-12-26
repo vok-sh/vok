@@ -176,7 +176,9 @@ thrown ([TypeScript](typescript.md)). The result may be written as `T`: `async f
 failure comes to whoever awaits it. The body runs at the call up to its first
 wait or its end, also for a call inside another one, and then the caller goes on, before any other task, as in JavaScript. The body may so
 change what the caller has loaded (a value loaded before the call and stored after it is stale, W_STALE_STORE). A
-Promise is read once: a second `await` of it is fault R014. `p.within(ms, onFault)` waits at most that long: the value,
+stored Promise in a `.ts` file, or a `Task.shared(p)` Promise in a `.vok` file, can be awaited any number of times:
+each `await` gives the same value or failure ([TypeScript](typescript.md)). An unshared `.vok` Promise is consumed by
+its first `await`, and a second `await` of it is fault R014. `p.within(ms, onFault)` waits at most that long: the value,
 the rejection thrown, or none when the time ran out, and then the task is cancelled and has ended.
 The task of an async call ends with the task that made the call: what is not awaited by then is cancelled. In a `.ts` file it runs on
 ([TypeScript](typescript.md)). Under `vok live` it keeps that call's code
