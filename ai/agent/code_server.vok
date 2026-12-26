@@ -93,11 +93,12 @@ type Config = {
     slotThreads: i64;
     idleMs: i64;
     cgroup: bool;
+    cgroupSlice: string;
     runtimeDir: string;
 };
 
-type Open = { name: string; client: Mcp.StdioClient; busy: i64; used: i64; slot?: Stream; slotUntil: i64; };
-type Answer = { client?: Mcp.StdioClient; hasSlot: bool; error: string; };
+type Open = { name: string; client: Mcp.StdioClient; cgroupProcs: string; busy: i64; used: i64; slot?: Stream; slotUntil: i64; };
+type Answer = { client?: Mcp.StdioClient; cgroupProcs: string; hasSlot: bool; error: string; };
 type Request =
     | { kind: "take"; name: string; owner: string; reply: Task.Channel<Answer>; }
     | { kind: "give"; name: string; broken: bool; slot: Option<Stream>; keepSlot: bool; releaseBgSlot: bool; slotUntil: i64; }
@@ -162,42 +163,100 @@ function folderBytes(dir: string): DiskScan {
     return { bytes: total, error: "" };
 }
 
-type UnlinkedUsage = { wsBytes: i64; totalBytes: i64; byWs: Map<string, i64>; };
-
-/** Single `/proc` scan summing unlinked open file descriptors (`... (deleted)`) under ROOT and its per-workspace
- * directories / private caches. Catches `open + unlink + write` attempts to hide disk usage from directory walks. */
-function scanUnlinkedUnder(root: string, target: string): UnlinkedUsage {
-    let byWs = new Map<string, i64>();
-    if (!sys.exists("/proc")) { return { wsBytes: 0, totalBytes: 0, byWs }; }
-    const rootSlash = `${root}/`;
-    const wsCachePrefix = `${root}/.ws-cache/`;
-    let totalBytes: i64 = 0;
+/** Collects all descendant PIDs of ROOTPID by walking `/proc/<pid>/stat` PPIDs (always world-readable even when
+ * a sandboxed child calls `prctl(PR_SET_DUMPABLE, 0)`). Used when systemd cgroups are unavailable. */
+function descendantPidsOf(rootPid: i64): Vec<i64> {
+    let children = new Map<i64, Vec<i64>>();
     for (const entry of sys.readDir("/proc").valueOr([])) {
         const pid = Text.parseI64(entry.name).valueOr(0);
         if (pid <= 0) { continue; }
-        const fdDir = `/proc/${pid}/fd`;
-        const fds = sys.readDir(fdDir).valueOr([]);
-        if (fds.length === 0) { continue; }
-        for (const fd of fds) {
-            const fdPath = `${fdDir}/${fd.name}`;
-            const raw = sys.readSymlink(fdPath).valueOr("");
-            if (!raw.startsWith(rootSlash) || !raw.endsWith(" (deleted)")) { continue; }
-            const rest = raw.startsWith(wsCachePrefix)
-                ? raw.withoutPrefix(wsCachePrefix)
-                : raw.withoutPrefix(rootSlash);
-            const slash = rest.byteIndexOf("/");
-            const wsName = slash > 0 ? rest.byteSlice(0, slash) : "";
-            if (!workspaceName(wsName)) { continue; }
-            try {
-                const st = sys.stat(fdPath, true);
-                if ((st.mode & 61440) === 32768 && st.size > 0) {
-                    totalBytes += st.size;
-                    byWs.set(wsName, (byWs.get(wsName) ?? 0) + st.size);
-                }
-            } catch { /* closed mid-scan */ }
+        const stat = sys.readText(`/proc/${pid}/stat`).valueOr("");
+        const rparen = stat.lastIndexOf(")");
+        if (rparen < 0 || rparen + 2 >= stat.byteLength) { continue; }
+        const rest = stat.byteSlice(rparen + 2, stat.byteLength).split(" ");
+        // Format after ") ": state ppid ...
+        if (rest.length < 2) { continue; }
+        const ppid = Text.parseI64(rest[1]).valueOr(0);
+        if (ppid <= 0) { continue; }
+        let kids = children.get(ppid) ?? [];
+        kids.push(pid);
+        children.set(ppid, kids);
+    }
+    let out: Vec<i64> = [];
+    let stack: Vec<i64> = [rootPid];
+    while (stack.length > 0) {
+        const cur = stack.pop()!;
+        for (const kid of children.get(cur) ?? []) {
+            out.push(kid);
+            stack.push(kid);
         }
     }
-    return { wsBytes: target !== "" ? (byWs.get(target) ?? 0) : 0, totalBytes, byWs };
+    return out;
+}
+
+/** Reads the exact PIDs running inside a workspace's cgroup (or descendant tree fallback when cgroups are disabled). */
+function pidsOfWorkspace(cgroupProcs: string): Vec<i64> {
+    if (cgroupProcs !== "") {
+        if (!sys.exists(cgroupProcs)) { return []; }
+        let out: Vec<i64> = [];
+        for (const line of sys.readText(cgroupProcs).valueOr("").split("\n")) {
+            const p = Text.parseI64(line.trim()).valueOr(0);
+            if (p > 0) { out.push(p); }
+        }
+        return out;
+    }
+    return descendantPidsOf(sys.processId());
+}
+
+/** Inspects live sandbox processes in PIDS for:
+ *  1. `prctl(PR_SET_DUMPABLE, 0)` blocking `/proc/<pid>/fd` or `/proc/<pid>/maps` -> FAILS CLOSED;
+ *  2. unlinked open file descriptors (`... (deleted)`) under ROOT / WSNAME -> sums exact byte sizes;
+ *  3. unlinked `mmap(MAP_SHARED)` mappings (`... (deleted)` in `/proc/<pid>/maps`) under ROOT / WSNAME -> FAILS CLOSED
+ *     (since even a 4 KiB mapping can pin a multi-GB unlinked file on disk). */
+function scanProcDisk(root: string, wsName: string, pids: Vec<i64>): DiskScan {
+    if (pids.length === 0 || !sys.exists("/proc")) { return { bytes: 0, error: "" }; }
+    const rootSlash = `${root}/`;
+    const wsPrefix = wsName !== "" ? `${root}/${wsName}/` : rootSlash;
+    const cachePrefix = wsName !== "" ? `${root}/.ws-cache/${wsName}/` : `${root}/.ws-cache/`;
+    const matchesTarget = (p: string): bool => p.startsWith(wsPrefix) || p.startsWith(cachePrefix);
+    let total: i64 = 0;
+    for (const pid of pids) {
+        const fdDir = `/proc/${pid}/fd`;
+        let fdsOpt: Option<Vec<DirEntry>> = undefined;
+        try {
+            fdsOpt = sys.readDir(fdDir);
+        } catch (e) {
+            if (e.code !== NOT_FOUND) {
+                return { bytes: -1, error: `sandbox process hid /proc/fd (${e.message()})` };
+            }
+            continue;
+        }
+        for (const fd of fdsOpt!) {
+            const fdPath = `${fdDir}/${fd.name}`;
+            const raw = sys.readSymlink(fdPath).valueOr("");
+            if (!raw.endsWith(" (deleted)") || !matchesTarget(raw)) { continue; }
+            try {
+                const st = sys.stat(fdPath, true);
+                if ((st.mode & 61440) === 32768 && st.size > 0) { total += st.size; }
+            } catch { /* closed mid-scan */ }
+        }
+        let mapsText = "";
+        try {
+            mapsText = sys.readText(`/proc/${pid}/maps`);
+        } catch (e) {
+            if (e.code !== NOT_FOUND) {
+                return { bytes: -1, error: `sandbox process hid /proc/maps (${e.message()})` };
+            }
+            continue;
+        }
+        for (const line of mapsText.split("\n")) {
+            if (!line.endsWith(" (deleted)")) { continue; }
+            if (line.includes(wsPrefix) || line.includes(cachePrefix)) {
+                return { bytes: -1, error: "unlinked mapped file in workspace (disk accounting blocked)" };
+            }
+        }
+    }
+    return { bytes: total, error: "" };
 }
 
 /** Disk bytes held by workspace NAME: its working folder plus its private build cache. */
@@ -245,15 +304,18 @@ function formatMb(bytes: i64): string {
     return `${tenths / 10}.${tenths % 10} MB`;
 }
 
-/** Checks per-workspace and total disk limits (including unlinked open FDs and EXTRA pending write bytes).
- * Returns "" when within budget. */
-function checkDiskLimits(config: Config, name: string, extraBytes: i64 = 0): string {
-    const unlinked = scanUnlinkedUnder(config.root, name);
+/** Checks per-workspace and total disk limits (including unlinked open FDs, non-dumpable/unlinked-mmap checks, and
+ * EXTRA pending write bytes). Returns "" when within budget. */
+function checkDiskLimits(config: Config, name: string, extraBytes: i64 = 0, cgroupProcs: string = ""): string {
+    const procScan = scanProcDisk(config.root, name, pidsOfWorkspace(cgroupProcs));
+    if (procScan.error !== "") {
+        return `workspace "${name}" disk limit check failed: ${procScan.error}; close unlinked files or retry.`;
+    }
     const wsScan = workspaceBytes(config.root, name);
     if (wsScan.error !== "") {
         return `workspace "${name}" disk limit check failed: ${wsScan.error}; restore permissions or delete files.`;
     }
-    const ws = wsScan.bytes + unlinked.wsBytes + extraBytes;
+    const ws = wsScan.bytes + procScan.bytes + extraBytes;
     if (ws > config.workspaceDiskBytes) {
         return `workspace "${name}" reached its disk limit (${formatMb(ws)} / ${config.workspaceDiskMb} MB); delete files before writing or running commands.`;
     }
@@ -261,7 +323,7 @@ function checkDiskLimits(config: Config, name: string, extraBytes: i64 = 0): str
     if (allScan.error !== "") {
         return `total disk limit check failed: ${allScan.error}; delete files or free a workspace.`;
     }
-    const all = allScan.bytes + unlinked.totalBytes + extraBytes;
+    const all = allScan.bytes + procScan.bytes + extraBytes;
     if (all > config.totalDiskBytes) {
         return `all workspaces reached the total disk limit (${formatMb(all)} / ${config.totalDiskMb} MB); delete files or free a workspace.`;
     }
@@ -411,11 +473,11 @@ function prepareFolder(config: Config, name: string): string throws string {
 }
 
 /** The command that starts the worker of workspace NAME in FOLDER: its limits, then its sandbox. */
-function command(config: Config, name: string, folder: string): Vec<string> {
+function command(config: Config, name: string, folder: string, unit: string): Vec<string> {
     let words: Vec<string> = [];
     if (config.cgroup) {
-        words = ["/usr/bin/systemd-run", "--user", "--scope", "-q", "--collect", "-p", `MemoryMax=${config.memoryMb}M`,
-            "-p", "MemorySwapMax=0", "-p", `TasksMax=${config.processes}`, "--"];
+        words = ["/usr/bin/systemd-run", "--user", "--scope", "-q", "--collect", "--slice=app.slice", `--unit=${unit}`,
+            "-p", `MemoryMax=${config.memoryMb}M`, "-p", "MemorySwapMax=0", "-p", `TasksMax=${config.processes}`, "--"];
     }
     // env -i: the sandbox's first process is bwrap itself, and every command in it can read its environment.
     words = words.concat(["/usr/bin/env", "-i", "/usr/bin/prlimit", "--core=0", `--fsize=${config.fileMb * 1048576}`]);
@@ -461,14 +523,21 @@ function command(config: Config, name: string, folder: string): Vec<string> {
     return words.concat(["--chdir", folder, "--", WORKER]).concat(config.worker);
 }
 
-function connect(config: Config, name: string): Mcp.StdioClient throws string {
-    const words = command(config, name, prepareFolder(config, name));
+const UNIT_SEQ = Memory.create<i64>(0);
+
+function connect(config: Config, name: string): { client: Mcp.StdioClient; cgroupProcs: string; } throws string {
+    const seq = Memory.update(UNIT_SEQ, (n: mut i64): i64 => { n += 1; return n; });
+    const unit = `vok-code-${sys.processId()}-${seq}`;
+    const words = command(config, name, prepareFolder(config, name), unit);
     const spec: Mcp.LocalServer = {
         id: name, name, command: words[0], args: words.slice(1), inheritEnv: false,
         env: config.runtimeDir !== "" ? [`XDG_RUNTIME_DIR=${config.runtimeDir}`] : [],
         enabled: true, timeoutMs: CALL_MS, maxRestarts: 0
     };
-    return Mcp.connectStdio(spec);
+    const cgroupProcs = config.cgroup && config.cgroupSlice !== ""
+        ? `${config.cgroupSlice}/${unit}.scope/cgroup.procs`
+        : "";
+    return { client: Mcp.connectStdio(spec), cgroupProcs };
 }
 
 function closeOpen(one: Open): void {
@@ -487,30 +556,33 @@ function keep(config: Config, requests: Task.Channel<Request>): void {
         if (request.kind === "sweep") {
             if (open.length === 0) { continue; }
             const now = Task.now();
-            const unlinked = scanUnlinkedUnder(config.root, "");
+            let totalProcBytes: i64 = 0;
             let i: i64 = 0;
             while (i < open.length) {
                 const ws = open[i];
+                const procScan = scanProcDisk(config.root, ws.name, pidsOfWorkspace(ws.cgroupProcs));
                 const wsScan = workspaceBytes(config.root, ws.name);
-                const wsTotal = wsScan.bytes + (unlinked.byWs.get(ws.name) ?? 0);
-                const wsOver = wsScan.error !== "" || wsTotal > config.workspaceDiskBytes;
+                const wsOver = procScan.error !== "" || wsScan.error !== ""
+                    || (wsScan.bytes + procScan.bytes) > config.workspaceDiskBytes;
                 const slotExpired = ws.slot !== undefined && (ws.slotUntil <= 0 || now >= ws.slotUntil);
                 if (wsOver || slotExpired) {
                     closeOpen(ws);
                     open.splice(i, 1);
                     continue;
                 }
+                totalProcBytes += procScan.bytes;
                 i += 1;
             }
             if (open.length > 0) {
                 const allScan = totalWorkspacesBytes(config.root, config.workspaceDiskBytes, "");
-                if (allScan.bytes + unlinked.totalBytes > config.totalDiskBytes) {
+                if (allScan.bytes + totalProcBytes > config.totalDiskBytes) {
                     let j: i64 = 0;
                     while (j < open.length) {
                         const ws = open[j];
+                        const procScan = scanProcDisk(config.root, ws.name, pidsOfWorkspace(ws.cgroupProcs));
                         const wsScan = workspaceBytes(config.root, ws.name);
-                        const used = wsScan.bytes + (unlinked.byWs.get(ws.name) ?? 0);
-                        if (used > 0) {
+                        const used = wsScan.bytes + (procScan.bytes > 0 ? procScan.bytes : 0);
+                        if (used > 0 || procScan.error !== "") {
                             closeOpen(ws);
                             open.splice(j, 1);
                             continue;
@@ -560,7 +632,7 @@ function keep(config: Config, requests: Task.Channel<Request>): void {
                 const reply = request.reply;
                 const ownerErr = claimOwner(config.root, name, owner);
                 if (ownerErr !== "") {
-                    void Task.send(reply, { hasSlot: false, error: ownerErr });
+                    void Task.send(reply, { cgroupProcs: "", hasSlot: false, error: ownerErr });
                     continue;
                 }
                 let found: i64 = -1;
@@ -573,7 +645,7 @@ function keep(config: Config, requests: Task.Channel<Request>): void {
                     }
                     if (idle < 0) {
                         void Task.send(
-                            reply, { hasSlot: false, error: `${config.jobs} workspaces are busy; try again in a few minutes.` }
+                            reply, { cgroupProcs: "", hasSlot: false, error: `${config.jobs} workspaces are busy; try again in a few minutes.` }
                         );
                         continue;
                     }
@@ -582,15 +654,19 @@ function keep(config: Config, requests: Task.Channel<Request>): void {
                 }
                 if (found < 0) {
                     try {
-                        open.push({ name, client: connect(config, name), busy: 0, used: Task.now(), slotUntil: 0 });
+                        const started = connect(config, name);
+                        open.push({ name, client: started.client, cgroupProcs: started.cgroupProcs, busy: 0, used: Task.now(), slotUntil: 0 });
                         found = open.length - 1;
                     } catch (why) {
-                        void Task.send(reply, { hasSlot: false, error: `cannot open the workspace: ${why}` });
+                        void Task.send(reply, { cgroupProcs: "", hasSlot: false, error: `cannot open the workspace: ${why}` });
                         continue;
                     }
                 }
                 open[found].busy += 1;
-                void Task.send(reply, { client: open[found].client, hasSlot: open[found].slot !== undefined, error: "" });
+                void Task.send(reply, {
+                    client: open[found].client, cgroupProcs: open[found].cgroupProcs,
+                    hasSlot: open[found].slot !== undefined, error: ""
+                });
             }
         }
     }
@@ -634,7 +710,7 @@ function forward(
     const needsSlot = tool === "run" || (tool === "change" && !isDeleteOnlyChange(input));
     const reply = Task.channel<Answer>(1);
     if (!Task.send(requests, { kind: "take", name, owner, reply })) { throw "the server is closing."; }
-    const answer = Task.receive(reply) ?? { hasSlot: false, error: "the server is closing." };
+    const answer = Task.receive(reply) ?? { cgroupProcs: "", hasSlot: false, error: "the server is closing." };
     if (answer.client === undefined) { throw answer.error; }
     let acquiredSlot: Option<Stream> = undefined;
     let transferSlot: Option<Stream> = undefined;
@@ -645,11 +721,12 @@ function forward(
     const stopWatch = Task.cell(false);
     const exceeded = Memory.create<string>("");
     const client = answer.client!;
+    const cgroupProcs = answer.cgroupProcs;
     let watchTask: Option<Task.Task<bool>> = undefined;
     try {
         if (isWriteCall) {
             const extra = tool === "change" ? pendingChangeBytes(input) : 0;
-            const diskErr = checkDiskLimits(config, name, extra);
+            const diskErr = checkDiskLimits(config, name, extra, cgroupProcs);
             if (diskErr !== "") { throw diskErr; }
         }
         if (needsSlot && !answer.hasSlot) {
@@ -662,7 +739,7 @@ function forward(
                     if (stopWatch.load()) { break; }
                     void stopWatch.wait(seen, WATCH_MS);
                     if (stopWatch.load()) { break; }
-                    const err = checkDiskLimits(config, name, 0);
+                    const err = checkDiskLimits(config, name, 0, cgroupProcs);
                     if (err !== "") {
                         Memory.store(exceeded, err);
                         client.close();
@@ -682,15 +759,18 @@ function forward(
         }
         const hit = Memory.load(exceeded);
         if (hit !== "") { broken = true; throw hit; }
-        const postErr = isWriteCall ? checkDiskLimits(config, name, 0) : "";
+        const postErr = isWriteCall ? checkDiskLimits(config, name, 0, cgroupProcs) : "";
         if (postErr !== "") { broken = true; throw postErr; }
         if (needsSlot || tool === "wait") {
-            // Only transfer the slot lease to `keep` when a call genuinely ran long (cannot be spoofed by `echo "still running"`),
-            // bounded by `slotUntil`. All normal/overlapping calls dispose `acquiredSlot` immediately in `finally` to prevent deadlock.
-            const genuineBg = elapsed >= 40000 && out.includes("still running after");
-            keepSlot = genuineBg;
-            releaseBgSlot = !genuineBg;
-            if (genuineBg) {
+            const hasBgMarker = out.endsWith("; it answers when they end.");
+            // A new background slot hold requires a genuine >=40 s run (blocking <1 s stdout spoofing).
+            // An existing background hold stays held whenever the worker still reports active jobs (even on fast
+            // `wait(seconds=1)` or quick `run`/`change` calls), and is released only once all jobs finish/cancel.
+            const keepExisting = answer.hasSlot && hasBgMarker;
+            const startNewBg = !answer.hasSlot && elapsed >= 40000 && hasBgMarker;
+            keepSlot = keepExisting || startNewBg;
+            releaseBgSlot = !keepSlot;
+            if (startNewBg) {
                 slotUntil = Task.now() + Math.maxI64(config.idleMs, 60000);
                 transferSlot = acquiredSlot;
                 acquiredSlot = undefined;
@@ -730,17 +810,29 @@ function forward(
     }
 }
 
-function canUseCgroup(runtimeDir: string): bool {
-    if (runtimeDir === "") { return false; }
+/** Probes systemd user cgroup support and returns the host `/sys/fs/cgroup/.../app.slice` directory, or "" if unavailable. */
+function probeCgroupSlice(runtimeDir: string): string {
+    if (runtimeDir === "") { return ""; }
     let options = spawnOptions();
     options.inheritEnvironment = false;
-    options.environment = [`XDG_RUNTIME_DIR=${runtimeDir}`];
+    options.environment = ["PATH=/usr/bin:/bin", `XDG_RUNTIME_DIR=${runtimeDir}`];
     try {
-        return sys.runBounded("/usr/bin/systemd-run", [
-            "--user", "--scope", "-q", "--collect", "-p", "MemoryMax=64M", "--", "/usr/bin/true"
+        const ran = sys.runBounded("/usr/bin/systemd-run", [
+            "--user", "--scope", "-q", "--collect", "--slice=app.slice", "-p", "MemoryMax=64M", "--",
+            "/usr/bin/cat", "/proc/self/cgroup"
         ],
-            options, undefined, { milliseconds: 5000, outputBytes: 4096 }).output.ran().code === 0;
-    } catch { return false; }
+            options, undefined, { milliseconds: 5000, outputBytes: 4096 }).output.ran();
+        if (ran.code !== 0) { return ""; }
+        for (const raw of ran.out.split("\n")) {
+            const line = raw.trim();
+            const idx = line.byteIndexOf("::");
+            if (idx < 0) { continue; }
+            const rel = line.byteSlice(idx + 2, line.byteLength);
+            const slash = rel.lastIndexOf("/");
+            if (slash > 0) { return `/sys/fs/cgroup${rel.byteSlice(0, slash)}`; }
+        }
+        return "";
+    } catch { return ""; }
 }
 
 /** Gives the root's cache the source archive that the Vok toolchain would download: the sandbox has no network.
@@ -804,6 +896,7 @@ function configure(options: Options): Config throws string {
         : (sys.environment("VOK_SLOTS_DIR") ?? "/tmp/vok-slots");
     const buildSlots = options.buildSlots !== undefined ? Math.maxI64(0, options.buildSlots!) : readLocalSlotCount();
     const slotThreads = Math.maxI64(1, Task.cores() / Math.maxI64(1, buildSlots));
+    const cgroupSlice = probeCgroupSlice(runtimeDir);
     return {
         root, reads, worker: options.worker, program,
         jobs: Math.maxI64(1, options.jobs ?? 10),
@@ -819,7 +912,8 @@ function configure(options: Options): Config throws string {
         buildSlots,
         slotThreads,
         idleMs: Math.maxI64(0, options.idleSeconds ?? 600) * 1000,
-        cgroup: canUseCgroup(runtimeDir),
+        cgroup: cgroupSlice !== "",
+        cgroupSlice,
         runtimeDir
     };
 }
