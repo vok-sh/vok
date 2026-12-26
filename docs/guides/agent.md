@@ -57,6 +57,10 @@ context, and session store.
 in a conversation) rewinds to before turn `N` across workspace files, conversation history, or both, while refusing to
 overwrite files you edited after the turn. It does not take back what a command did outside the workspace.
 
+Pass `-w` or `--worktree[=NAME]` to run a task or conversation inside an isolated Git worktree on branch `vok/NAME`
+without touching your current checkout: if the agent makes changes or commits, the worktree and branch are kept and
+printed on exit; if nothing changed, the empty worktree is cleaned up automatically.
+
 The agent reads `AGENTS.md` and `CLAUDE.md` from your folder up to the root of its Git repository. Write there what it
 must know about your project. For persistent cross-session notes, use `/memory` (`show`, `add NOTE`, `user NOTE`,
 `forget [--user] TEXT`, `clear [project|user|all]`, `path`): project notes live in `<repo>/.vok/memory.md` and user
