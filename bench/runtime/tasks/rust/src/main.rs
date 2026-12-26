@@ -31,5 +31,5 @@ fn main() {
         let t2 = Instant::now();
         println!("tasks {} spawn {} ms, run+join {} ms", done, (t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3);
     });
-    println!("version={}, tokio 1", env!("TASKS_RUSTC"));
+    println!("version={}, tokio {}", env!("TASKS_RUSTC"), env!("TASKS_TOKIO"));
 }
