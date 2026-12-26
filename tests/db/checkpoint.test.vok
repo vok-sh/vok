@@ -7,7 +7,7 @@ import {errorCode} from "@vok/model/error";
 // inserts after its plan, and a DDL that makes the writer drop its compaction. The table reads the
 // same before, after and across a reopen, and an older plan finishing after a newer checkpoint
 // changes nothing.
-import {Dir} from "vok/system";
+import {Dir, IoError} from "vok/system";
 import {expect, test} from "vok/test";
 import {census} from "vok/memory";
 import {scratch} from "@vok/tools/harness";
@@ -15,8 +15,11 @@ import {views} from "../../db/access.vok";
 import * as Task from "vok/task";
 import {Engine, Plan, Done, runCheckpoint, runCheckpointOn, segmentName} from "../../db/core/engine.vok";
 import {writeCheckpoint} from "../../db/core/enginecheckpoint.vok";
-import {engineIn, inspected} from "./stored.vok";
-import {diskOf} from "../../storage/disk.vok";
+import {openLog, frame, fileName} from "../../db/core/log.vok";
+import {defaultOptions} from "../../db/server/server.vok";
+import {connectTo, cells, startedWith} from "./pg.vok";
+import {engineIn, engineOn, inspected} from "./stored.vok";
+import {Disk, Entries, File, diskOf} from "../../storage/disk.vok";
 import {seal, unseal} from "../../storage/codec.vok";
 import {Database} from "../../db/database.vok";
 import {compactionBytes} from "../../db/core/table.vok";
@@ -745,4 +748,254 @@ test("a store of the last release's mark opens, and takes the new one that the l
     let c2 = connection("postgres"); expect(run(again, c2, "SELECT count(*), sum(length(v)) FROM m")).toBe("2000 768000 \n");
     again.dispose()!;
     marked(dir, b"GIZMANI4"); expect(() => engineIn(dir)).toThrow("MANIFEST of an unknown format");
+});
+
+/** A File wrapper that counts every sync() call on it. */
+type CountingFile = { inner: File; fileSyncs: Task.Atomic; };
+function CountingFile.readAt(self: CountingFile, offset: i64, count: i64): bytes throws IoError { return self.inner.readAt(offset, count); }
+function CountingFile.readMany(self: CountingFile, parts: Vec<i64>): bytes throws IoError { return self.inner.readMany(parts); }
+function CountingFile.writeAt(self: CountingFile, offset: i64, data: bytes): i64 throws IoError { return self.inner.writeAt(offset, data); }
+function CountingFile.writeAhead(self: CountingFile, offset: i64, data: bytes, allocated: i64, limit: i64): i64 throws IoError {
+    return self.inner.writeAhead(offset, data, allocated, limit);
+}
+function CountingFile.truncate(self: CountingFile, length: i64): i64 throws IoError { return self.inner.truncate(length); }
+function CountingFile.sync(self: CountingFile): bool throws IoError { self.fileSyncs.fetchAdd(1); return self.inner.sync(); }
+function CountingFile.size(self: CountingFile): i64 throws IoError { return self.inner.size(); }
+function CountingFile.last(self: CountingFile): bool { return self.inner.last(); }
+function CountingFile.dispose(self: CountingFile): bool { return self.inner.dispose(); }
+
+/** A Disk wrapper that counts file/dir syncs and can hold replaceFile(holdPath) or dir.sync() on gates. */
+type HoldingDisk = {
+    inner: Disk;
+    fileSyncs: Task.Atomic;
+    dirSyncs: Task.Atomic;
+    holdPath: Task.Cell<string>;
+    entered: Task.Cell<i64>;
+    release: Task.Cell<i64>;
+    holdSync: Task.Atomic;
+    syncEntered: Task.Cell<i64>;
+    syncRelease: Task.Cell<i64>;
+};
+type HoldingLink = {
+    fileSyncs: Task.Atomic;
+    dirSyncs: Task.Atomic;
+    holdPath: Task.Cell<string>;
+    entered: Task.Cell<i64>;
+    release: Task.Cell<i64>;
+    holdSync: Task.Atomic;
+    syncEntered: Task.Cell<i64>;
+    syncRelease: Task.Cell<i64>;
+};
+function HoldingLink.over(self: HoldingLink, inner: Disk): Disk {
+    const d: HoldingDisk = {
+        inner,
+        fileSyncs: self.fileSyncs,
+        dirSyncs: self.dirSyncs,
+        holdPath: self.holdPath,
+        entered: self.entered,
+        release: self.release,
+        holdSync: self.holdSync,
+        syncEntered: self.syncEntered,
+        syncRelease: self.syncRelease
+    };
+    return d;
+}
+function HoldingDisk.list(self: HoldingDisk, path: string): Vec<string> throws IoError { return self.inner.list(path); }
+function HoldingDisk.entries(self: HoldingDisk, path: string): Entries throws IoError { return self.inner.entries(path); }
+function HoldingDisk.open(self: HoldingDisk, path: string, mode: i64): File throws IoError {
+    const f: CountingFile = { inner: self.inner.open(path, mode), fileSyncs: self.fileSyncs };
+    return f;
+}
+function HoldingDisk.readFile(self: HoldingDisk, path: string): bytes throws IoError { return self.inner.readFile(path); }
+function HoldingDisk.replaceFile(self: HoldingDisk, path: string, data: bytes): i64 throws IoError {
+    if (path === self.holdPath.load()) {
+        self.holdPath.store("");
+        self.entered.store(1);
+        let at = self.release.version();
+        while (self.release.load() === 0) { at = self.release.wait(at, -1); }
+    }
+    return self.inner.replaceFile(path, data);
+}
+function HoldingDisk.replaceRange(self: HoldingDisk, path: string, source: File, start: i64, length: i64, windowBytes: i64): i64 throws IoError {
+    return self.inner.replaceRange(path, source, start, length, windowBytes);
+}
+function HoldingDisk.remove(self: HoldingDisk, path: string): bool throws IoError { return self.inner.remove(path); }
+function HoldingDisk.link(self: HoldingDisk, from: string, to: string): bool throws IoError { return self.inner.link(from, to); }
+function HoldingDisk.sync(self: HoldingDisk): bool throws IoError {
+    if (self.holdSync.compareExchange(1, 0)) {
+        self.syncEntered.store(1);
+        let at = self.syncRelease.version();
+        while (self.syncRelease.load() === 0) { at = self.syncRelease.wait(at, -1); }
+    }
+    self.dirSyncs.fetchAdd(1);
+    return self.inner.sync();
+}
+
+test("a held checkpoint sync leaves other sessions answered and background checkpoint does no sync on the loop", () => {
+    const at = scratch();
+    const fileSyncs = Task.atomic(0);
+    const dirSyncs = Task.atomic(0);
+    const holdPath = Task.cell<string>("MANIFEST");
+    const entered = Task.cell<i64>(0);
+    const release = Task.cell<i64>(0);
+    const holdSync = Task.atomic(0);
+    const syncEntered = Task.cell<i64>(0);
+    const syncRelease = Task.cell<i64>(0);
+    const hd: HoldingDisk = {
+        inner: diskOf(at.dir), fileSyncs, dirSyncs, holdPath, entered, release, holdSync, syncEntered, syncRelease
+    };
+    let e = engineOn(hd, 67108864)!;
+    e.e.background = true;
+    let c1 = connection("postgres");
+    let c2 = connection("postgres");
+    expect(run(e, c1, "CREATE TABLE h (id BIGINT PRIMARY KEY, v BIGINT)")).toBe("");
+    expect(run(e, c1, "INSERT INTO h SELECT g, g * 2 FROM generate_series(1, 200) g")).toBe("");
+    e.sync()!;
+    // Checkpoint 1: planCheckpoint with syncedEnd === log.end must perform 0 file syncs and 0 dir syncs on the loop.
+    const f0 = fileSyncs.load(); const d0 = dirSyncs.load();
+    const plan = e.e.planCheckpoint()!;
+    expect(fileSyncs.load()).toBe(f0);
+    expect(dirSyncs.load()).toBe(d0);
+    expect(e.e.log.dirNeedsSync()).toBe(true);
+    const done = onThread(plan);
+    const wrote = e.e.beginPublish(done)!!;
+    const disk = e.e.dir;
+    const publisher = Task.spawn((): i64 => {
+        let ended = "written";
+        try { writeCheckpoint(disk, done); } catch (err) { ended = `err:${err.message}`; }
+        wrote.store(ended);
+        return 42;
+    });
+    // Wait until the checkpoint task is blocked inside MANIFEST replacement/sync.
+    let v = entered.version();
+    while (entered.load() === 0) { v = entered.wait(v, -1); }
+    expect(e.e.publishBusy()).toBe(true);
+    // While the checkpoint sync is held, another session is answered for both reads and writes.
+    expect(run(e, c2, "SELECT count(*), sum(v) FROM h")).toBe("200 40200 \n");
+    expect(run(e, c2, "INSERT INTO h VALUES (201, 402), (202, 404)")).toBe("");
+    expect(run(e, c2, "SELECT count(*), sum(v) FROM h")).toBe("202 41006 \n");
+    // Release the held MANIFEST sync and finish publishing: removeBefore defers dir.sync() off the loop.
+    release.store(1);
+    expect(Task.join(publisher)!).toBe(42);
+    expect(wrote.load()).toBe("written");
+    expect(e.e.publishBusy()).toBe(false);
+    const dBeforeEnd = dirSyncs.load();
+    e.e.endPublish()!;
+    expect(dirSyncs.load()).toBe(dBeforeEnd);
+    expect(e.e.log.dirNeedsSync()).toBe(true);
+    // Sync with NO intervening writes must still flush the deferred folder sync.
+    e.sync()!;
+    expect(e.e.log.dirNeedsSync()).toBe(false);
+    expect(dirSyncs.load() > dBeforeEnd).toBe(true);
+    // Checkpoint 2: update rows to retire an old segment (exercising removeRetiredOf as well as removeBefore).
+    expect(run(e, c1, "UPDATE h SET v = v + 1 WHERE id <= 50")).toBe("");
+    e.sync()!;
+    const f1 = fileSyncs.load(); const d1 = dirSyncs.load();
+    const plan2 = e.e.planCheckpoint()!;
+    expect(fileSyncs.load()).toBe(f1);
+    expect(dirSyncs.load()).toBe(d1);
+    const done2 = onThread(plan2);
+    writeCheckpoint(e.e.dir, done2)!;
+    const dBeforeInstall2 = dirSyncs.load();
+    const w2 = e.e.beginPublish(done2)!!;
+    w2.store("written");
+    e.e.endPublish()!;
+    expect(dirSyncs.load()).toBe(dBeforeInstall2);
+    expect(e.e.log.dirNeedsSync()).toBe(true);
+    // Checkpoint 3 removes the retired segment from checkpoint 2 without calling dir.sync() on the loop.
+    e.sync()!;
+    expect(run(e, c1, "INSERT INTO h VALUES (203, 406)")).toBe("");
+    e.sync()!;
+    const plan3 = e.e.planCheckpoint()!;
+    const done3 = onThread(plan3);
+    writeCheckpoint(e.e.dir, done3)!;
+    const dBeforeInstall3 = dirSyncs.load();
+    const w3 = e.e.beginPublish(done3)!!;
+    w3.store("written");
+    e.e.endPublish()!;
+    expect(dirSyncs.load()).toBe(dBeforeInstall3);
+    expect(e.e.log.dirNeedsSync()).toBe(true);
+    e.sync()!;
+    expect(e.e.log.dirNeedsSync()).toBe(false);
+    expect(dirSyncs.load() > dBeforeInstall3).toBe(true);
+    e.dispose()!;
+    let again = engineIn(at.dir)!; let c3 = connection("postgres");
+    expect(run(again, c3, "SELECT count(*), sum(v) FROM h")).toBe("203 41462 \n");
+    again.dispose()!;
+});
+
+test("scanLog recovers cleanly from a pre-checkpoint gap left by deferred unlink dir.sync, while rejecting post-checkpoint gaps", () => {
+    const at = scratch();
+    let opened = openLog(diskOf(at.dir), 0, true, undefined)!;
+    let log = opened.log;
+    let b1 = b""; frame(b1, utf8("first")); log.append(b1, true)!;
+    const cut1 = log.rotate()!;
+    let b2 = b""; frame(b2, utf8("second")); log.append(b2, true)!;
+    const cut2 = log.rotate()!;
+    let b3 = b""; frame(b3, utf8("third")); log.append(b3, true)!;
+    const end = log.end;
+    log.dispose();
+    // Simulate a crash where removeBefore(cut2, deferDirSync=true) persisted unlinking log-cut1 but not log-0.
+    at.dir.remove(fileName(cut1))!;
+    // Read-only verify ignores the obsolete remnant before cut2 and leaves files untouched.
+    let ro = openLog(diskOf(at.dir), cut2, false, undefined)!;
+    expect(ro.records).toBe(1);
+    expect(ro.log.files).toEqual([cut2]);
+    expect(ro.log.end).toBe(end);
+    ro.log.dispose();
+    expect(at.dir.list("")!.includes(fileName(0))).toBe(true);
+    // Writable open cleans up the obsolete remnant and keeps the live file intact.
+    let rw = openLog(diskOf(at.dir), cut2, true, undefined)!;
+    expect(rw.records).toBe(1);
+    expect(rw.log.files).toEqual([cut2]);
+    expect(rw.log.end).toBe(end);
+    expect(at.dir.list("")!.includes(fileName(0))).toBe(false);
+    // A gap AFTER cut2 is still corruption.
+    rw.log.dispose();
+    at.dir.writeFile(fileName(end + 16), b"")!;
+    let rejected = false;
+    try { openLog(diskOf(at.dir), cut2, true, undefined); } catch { rejected = true; }
+    expect(rejected).toBe(true);
+});
+
+test("single-thread server answers another session while checkpoint MANIFEST and deferred dir.sync are held, and closes cleanly", () => {
+    const at = scratch();
+    const fileSyncs = Task.atomic(0);
+    const dirSyncs = Task.atomic(0);
+    const holdPath = Task.cell<string>("");
+    const entered = Task.cell<i64>(0);
+    const release = Task.cell<i64>(0);
+    const holdSync = Task.atomic(0);
+    const syncEntered = Task.cell<i64>(0);
+    const syncRelease = Task.cell<i64>(0);
+    const link: HoldingLink = { fileSyncs, dirSyncs, holdPath, entered, release, holdSync, syncEntered, syncRelease };
+    const s = startedWith({ ...defaultOptions(at.path), threads: 1, disk: link });
+    const a = connectTo(s.port);
+    const b = connectTo(s.port);
+    expect(cells(a, "CREATE TABLE srv (id BIGINT PRIMARY KEY, v BIGINT)", [])).toBe("");
+    expect(cells(a, "INSERT INTO srv SELECT g, g * 3 FROM generate_series(1, 100) g", [])).toBe("");
+    // Arm MANIFEST hold and trigger a background checkpoint via ANALYZE.
+    holdPath.store("MANIFEST");
+    expect(cells(a, "ANALYZE srv", [])).toBe("");
+    let v = entered.version();
+    while (entered.load() === 0) { v = entered.wait(v, -1); }
+    // While MANIFEST publish is held off-loop, session b still reads and writes on the 1-thread server.
+    expect(cells(b, "SELECT count(*), sum(v) FROM srv", [])).toBe("100|15150\n");
+    expect(cells(b, "INSERT INTO srv VALUES (101, 303)", [])).toBe("");
+    expect(cells(b, "SELECT count(*), sum(v) FROM srv", [])).toBe("101|15453\n");
+    // Arm dir.sync hold before releasing MANIFEST so endPublish's deferred dir.sync is caught in submitSync.
+    holdSync.store(1);
+    release.store(1);
+    let sv = syncEntered.version();
+    while (syncEntered.load() === 0) { sv = syncEntered.wait(sv, -1); }
+    // While dir.sync is held off-loop in submitSync, session b is still answered immediately.
+    expect(cells(b, "SELECT count(*), sum(v) FROM srv", [])).toBe("101|15453\n");
+    syncRelease.store(1);
+    expect(cells(b, "SELECT engine_reopens, loop_restarts FROM pg_stat_vokdb", [])).toBe("0|0\n");
+    a.dispose(); b.dispose();
+    // Clean shutdown awaits any in-flight sync and closes the database directory cleanly.
+    Task.cancel(s.task); Task.ended(s.task);
+    let again = engineIn(at.dir)!; let c = connection("postgres");
+    expect(run(again, c, "SELECT count(*), sum(v) FROM srv")).toBe("101 15453 \n");
+    again.dispose()!;
 });
