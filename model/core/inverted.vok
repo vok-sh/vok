@@ -22,7 +22,7 @@ import {parseF64, signed, writeU16LE, writeU32LE, writeU64LE, writeUVarint} from
 import {codePoints, fromCodePoints} from "vok/unicode";
 import {tokens, words, groups, formPrefix, hasOtherForms, Word, Operators, Typing} from "./analyzer.vok";
 import {Texts, textOrder, textsOf} from "./column.vok";
-import {blockBytes, packBlock, unpackBlock, unpackGaps} from "./kernels.vok";
+import {blockBytes, packBlock, skipVarints, unpackBlock, unpackGaps} from "./kernels.vok";
 
 /** Postings per block. A block keeps its largest term frequency: a search skips a block that cannot reach top k. */
 export const BLOCK: i64 = 128;
@@ -726,16 +726,26 @@ function TextIndex.lengthsWhole(self: TextIndex, terms: Vec<string>): bool {
     for (const term of terms) { const t = self.find(term); if (t >= 0) { df += self.df(t); } }
     return df > (self.width * self.rows + PAGE - 1) / PAGE;
 }
-/** The pages of the lengths of the rows that hold TERMS, once their postings' pages are held (postingPages): a rare
- * term reads the pages of its own rows, where every page was read for each cold search; terms that likely touch every
- * page (lengthsWhole) read them all with no posting decoded. */
-export function TextIndex.lengthPages(self: TextIndex, terms: Vec<string>): Vec<i64> {
+/** The pages of the lengths of the rows that hold TERMS (and any rows SEEN lists for snapshot statistics), once their
+ * postings' pages are held (postingPages): a rare term reads the pages of its own rows, where every page was read for
+ * each cold search; terms or visibility masks that likely touch every page read them all with no posting decoded. */
+export function TextIndex.lengthPages(self: TextIndex, terms: Vec<string>, seen: Kept = everyRow()): Vec<i64> {
     let pages: Vec<i64> = [];
-    if (self.lengthsWhole(terms)) { spanPages(self.norms, self.norms + self.width * self.rows, pages); return pages; }
+    const normPages = (self.width * self.rows + PAGE - 1) / PAGE;
+    if (self.lengthsWhole(terms) || (!seen.every() && seen.list.length > normPages)) {
+        spanPages(self.norms, self.norms + self.width * self.rows, pages);
+        return pages;
+    }
     for (const term of terms) {
         const t = self.find(term);
         if (t < 0) { continue; }
         for (const row of self.rowsOf(t)) {
+            spanPages(self.norms + self.width * row, self.norms + self.width * (row + 1), pages);
+        }
+    }
+    if (!seen.every()) {
+        for (const at of seen.list) {
+            const row = i64(at);
             spanPages(self.norms + self.width * row, self.norms + self.width * (row + 1), pages);
         }
     }
@@ -851,24 +861,47 @@ export function best(q: Query, ops: Operators, weights: Vec<f64>, parts: Vec<Sea
         }
         partIds.push(fieldIds);
     }
-    let stats: Vec<Stats> = [];
+    let stats: Vec<Stats> = []; let avgs: Vec<f64> = []; let tables: Vec<ScoreTable> = [];
     for (const f of range(0, weights.length)) {
         let sum: Stats = { documents: 0, totalLength: 0, frequencies: new Array(q.terms.length).fill(0) };
+        let anyOneByte = false; let totalDf: i64 = 0;
         for (const p of range(0, parts.length)) {
-            const part = parts[p];
-            const local = part.fields[f].statisticsOf(partIds[p][f], part.visible, part.nulls[f]);
-            sum.documents += local.documents;
-            sum.totalLength += local.totalLength;
-            for (const k of range(0, q.terms.length)) { sum.frequencies[k] += local.frequencies[k]; }
+            const part = parts[p]; const idx = part.fields[f]; const ids = partIds[p][f];
+            if (idx.width === 1) { anyOneByte = true; }
+            if (part.visible.every()) {
+                sum.documents += idx.documents;
+                sum.totalLength += idx.totalLength;
+                for (const k of range(0, ids.length)) {
+                    const id = ids[k];
+                    if (id >= 0) { const df = idx.df(id); sum.frequencies[k] += df; totalDf += df; }
+                }
+            } else {
+                const local = idx.statisticsOf(ids, part.visible, part.nulls[f]);
+                sum.documents += local.documents;
+                sum.totalLength += local.totalLength;
+                for (const k of range(0, q.terms.length)) { sum.frequencies[k] += local.frequencies[k]; totalDf += local.frequencies[k]; }
+            }
         }
         stats.push(sum);
+        const avg = averageLength(sum); avgs.push(avg);
+        tables.push(scoreTable(avg, anyOneByte && (parts.length > 1 || totalDf >= 256) ? 1 : 4));
     }
     let heap = topK(keep);
     if (q.size === 0) { return heap; }
+    const hasOps = ops.phrases.length > 0 || ops.excluded.length > 0;
+    let sharedBuf = decoded(0);
     for (const p of range(0, parts.length)) {
         const part = parts[p];
-        let admit = admissionWithIds(part.fields, ops, q, partIds[p]);
-        searchFieldsWithIds(part.fields, weights, q, stats, partIds[p], part.kept, part.base, heap, admit);
+        let anyFound = false;
+        for (const f of range(0, weights.length)) {
+            for (const id of partIds[p][f]) { if (id >= 0) { anyFound = true; break; } }
+            if (anyFound) { break; }
+        }
+        if (!anyFound) { continue; }
+        let admit = hasOps ? admissionWithIds(part.fields, ops, q, partIds[p]) : noAdmission();
+        searchFieldsPrepared(
+            part.fields, weights, q, stats, avgs, tables, partIds[p], part.kept, part.base, heap, admit, sharedBuf
+        );
     }
     return heap;
 }
@@ -982,7 +1015,9 @@ type SequenceWalk = {
     posting: Vec<i64>;
     byte: Vec<i64>;
     held: Vec<Vec<i64>>;
+    firstPos: Vec<i64>;
     counts: Vec<i64>;
+    nextBuf: Vec<i64>;
 };
 function sequenceWalk(
     fields: Vec<TextIndex>, words: Vec<string>, q: Query, fieldIds: Vec<Vec<i64>>
@@ -1013,7 +1048,8 @@ function sequenceWalk(
         columns: columns, cursors: cursors, shared: new Array(cursors.length).fill(-1),
         d: { docs: [], tfs: [], lengths: [] }, width: words.length,
         posting: new Array(cursors.length).fill(-1), byte: new Array(cursors.length).fill(0),
-        held: held, counts: new Array(cursors.length).fill(0)
+        held: held, firstPos: new Array(cursors.length).fill(0),
+        counts: new Array(cursors.length).fill(0), nextBuf: new Array(words.length).fill(0)
     };
 }
 /** Ensures own decoded buffer exists and cursor K is open before seeking. */
@@ -1034,7 +1070,9 @@ function SequenceWalk.holds(self: mut SequenceWalk, fields: Vec<TextIndex>, row:
         if (!all) { continue; }
         if (self.width === 1) { return true; }
         for (const k of range(first, first + self.width)) {
-            readPositions(index, k, self.cursors[k], self.d, self.posting, self.byte, self.held, self.counts);
+            readPositions(
+                index, k, self.cursors[k], self.d, self.posting, self.byte, self.held, self.firstPos, self.counts
+            );
         }
         if (self.consecutive(first)) { return true; }
     }
@@ -1062,16 +1100,20 @@ function SequenceWalk.holdsWith(
         for (const k of range(first, first + self.width)) {
             const ci = self.shared[k];
             if (ci >= 0) {
-                readPositions(index, k, cursors[ci], d, self.posting, self.byte, self.held, self.counts);
+                readPositions(
+                    index, k, cursors[ci], d, self.posting, self.byte, self.held, self.firstPos, self.counts
+                );
             } else {
-                readPositions(index, k, self.cursors[k], self.d, self.posting, self.byte, self.held, self.counts);
+                readPositions(
+                    index, k, self.cursors[k], self.d, self.posting, self.byte, self.held, self.firstPos, self.counts
+                );
             }
         }
         if (self.consecutive(first)) { return true; }
     }
     return false;
 }
-/** Reads cursor C's positions at its row into held[K], tracking page index and offset across 64 KiB page boundaries. */
+/** Reads cursor C's positions at its row into firstPos[K] (and held[K] when tf > 1), using SIMD varint skips. */
 function readPositions(
     index: TextIndex,
     k: i64,
@@ -1080,6 +1122,7 @@ function readPositions(
     posting: mut Vec<i64>,
     bytePos: mut Vec<i64>,
     held: mut Vec<Vec<i64>>,
+    firstPos: mut Vec<i64>,
     counts: mut Vec<i64>
 ): void {
     if (c.heldTfs !== c.block) { index.loadTfs(c, d); }
@@ -1092,38 +1135,95 @@ function readPositions(
     }
     let at = bytePos[k];
     let pageIdx = at >> 16; let off = at & 65535;
-    // The varints of the postings passed end at the bytes under 128.
     let left: i64 = 0; for (const j of range(posting[k], target)) { left += i64(d.tfs[base + j]); }
     while (left > 0) {
-        if (off === PAGE) { pageIdx += 1; off = 0; }
-        const b = index.pages[pageIdx][off]; off += 1;
-        if (b < 128u) { left -= 1; }
+        const res = skipVarints(index.pages[pageIdx], off, left);
+        off = res.off; left = res.left;
+        if (left > 0) { pageIdx += 1; off = 0; }
     }
-    const n = i64(d.tfs[base + target]); let p: i64 = 0;
+    const n = i64(d.tfs[base + target]);
+    if (off === PAGE) { pageIdx += 1; off = 0; }
+    let page = index.pages[pageIdx];
+    if (n === 1) {
+        const b0 = i64(page[off]); off += 1;
+        let v = b0;
+        if (b0 >= 128) {
+            v = b0 & 127; let shift: i64 = 7;
+            while (true) {
+                if (off === PAGE) { pageIdx += 1; off = 0; page = index.pages[pageIdx]; }
+                const b = i64(page[off]); off += 1;
+                v = v | ((b & 127) << shift);
+                if (b < 128) { break; }
+                shift += 7;
+            }
+        }
+        firstPos[k] = v; counts[k] = 1; bytePos[k] = (pageIdx << 16) + off; posting[k] = target + 1;
+        return;
+    }
+    let p: i64 = 0;
     for (const m of range(0, n)) {
-        let v: i64 = 0; let shift: i64 = 0;
-        while (true) {
-            if (off === PAGE) { pageIdx += 1; off = 0; }
-            const b = i64(index.pages[pageIdx][off]); off += 1;
-            v = v | ((b & 127) << shift);
-            if (b < 128) { break; }
-            shift += 7;
+        if (off === PAGE) { pageIdx += 1; off = 0; page = index.pages[pageIdx]; }
+        const b0 = i64(page[off]); off += 1;
+        let v = b0;
+        if (b0 >= 128) {
+            v = b0 & 127; let shift: i64 = 7;
+            while (true) {
+                if (off === PAGE) { pageIdx += 1; off = 0; page = index.pages[pageIdx]; }
+                const b = i64(page[off]); off += 1;
+                v = v | ((b & 127) << shift);
+                if (b < 128) { break; }
+                shift += 7;
+            }
         }
         p += v;
+        if (m === 0) { firstPos[k] = p; }
         if (m < held[k].length) { held[k][m] = p; } else { held[k].push(p); }
     }
     counts[k] = n; bytePos[k] = (pageIdx << 16) + off; posting[k] = target + 1;
 }
 /** Whether the held positions of the column's cursors FIRST.. hold P, P + 1, ... in turn for some P of the first. */
-function SequenceWalk.consecutive(self: SequenceWalk, first: i64): bool {
-    let next: Vec<i64> = new Array(self.width).fill(0);
-    for (const i of range(0, self.counts[first])) {
-        const p = self.held[first][i]; let all = true;
+function SequenceWalk.consecutive(self: mut SequenceWalk, first: i64): bool {
+    if (self.width === 2) {
+        const c0 = self.counts[first]; const c1 = self.counts[first + 1];
+        if (c0 === 1 && c1 === 1) { return self.firstPos[first] + 1 === self.firstPos[first + 1]; }
+        if (c0 === 1) {
+            const want = self.firstPos[first] + 1; const h1 = self.held[first + 1];
+            for (const j of range(0, c1)) {
+                const v = h1[j]; if (v >= want) { return v === want; }
+            }
+            return false;
+        }
+        if (c1 === 1) {
+            const want = self.firstPos[first + 1] - 1; const h0 = self.held[first];
+            for (const i of range(0, c0)) {
+                const v = h0[i]; if (v >= want) { return v === want; }
+            }
+            return false;
+        }
+        const h0 = self.held[first]; const h1 = self.held[first + 1];
+        let i: i64 = 0; let j: i64 = 0;
+        while (i < c0 && j < c1) {
+            const want = h0[i] + 1; const v = h1[j];
+            if (v === want) { return true; }
+            if (v < want) { j += 1; } else { i += 1; }
+        }
+        return false;
+    }
+    for (const k of range(0, self.width)) { self.nextBuf[k] = 0; }
+    const c0 = self.counts[first];
+    for (const i of range(0, c0)) {
+        const p = c0 === 1 ? self.firstPos[first] : self.held[first][i];
+        let all = true;
         for (const k of range(1, self.width)) {
-            const list = first + k; let j = next[k];
-            while (j < self.counts[list] && self.held[list][j] < p + k) { j += 1; }
-            next[k] = j;
-            if (j === self.counts[list] || self.held[list][j] !== p + k) { all = false; break; }
+            const list = first + k; const cl = self.counts[list];
+            if (cl === 1) {
+                if (self.firstPos[list] !== p + k) { all = false; break; }
+            } else {
+                let j = self.nextBuf[k];
+                while (j < cl && self.held[list][j] < p + k) { j += 1; }
+                self.nextBuf[k] = j;
+                if (j === cl || self.held[list][j] !== p + k) { all = false; break; }
+            }
         }
         if (all) { return true; }
     }
@@ -1287,12 +1387,31 @@ function TextIndex.next(self: TextIndex, c: mut Cursor, d: mut Decoded): void {
 /** Moves cursor C to its first row at or after TARGET: past whole blocks by their last rows, none of them decoded, then
  * a few rows one by one (a frequent word's cursor, moved to each candidate row, is mostly a few rows short), then by
  * binary search. */
+function ensureDecoded(d: mut Decoded, cursors: i64, withLengths: bool = false): void {
+    const want = BLOCK * cursors;
+    if (d.docs.length < want) {
+        d.docs = new Array(want).fill(0u);
+        d.tfs = new Array(want).fill(0u);
+    }
+    if (withLengths && d.lengths.length < want) { d.lengths = new Array(want).fill(0u); }
+}
 function TextIndex.seek(self: TextIndex, c: mut Cursor, d: mut Decoded, target: i64): void {
     if (c.doc >= target) { return; }
     let b = c.block;
     // The decoded block's last row answers most seeks of a frequent word, which move a few rows at a time.
     if (c.held !== b || i64(d.docs[c.lane + sizeOf(c, b) - 1]) < target) {
-        while (b + 1 < c.blocks && self.lastOf(c, b) < target) { b += 1; }
+        if (b + 1 < c.blocks && self.lastOf(c, b) < target) {
+            let step: i64 = 1;
+            while (b + step < c.blocks - 1 && self.lastOf(c, b + step) < target) { b += step; step *= 2; }
+            let hi = b + step < c.blocks - 1 ? b + step : c.blocks - 1;
+            let lo = b + 1;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                if (self.lastOf(c, mid) < target) { lo = mid + 1; } else { hi = mid; }
+            }
+            b = lo;
+        }
+        if (b === c.blocks - 1 && self.lastOf(c, b) < target) { c.at = c.df; c.doc = END; return; }
     }
     if (b !== c.block) { c.block = b; c.at = b * BLOCK; }
     if (c.held !== b) { self.load(c, d); }
@@ -1367,6 +1486,41 @@ export function resolve(words: Vec<Word>, indexes: Vec<TextIndex>): Query {
     }
     return q;
 }
+function strHasPrefixBytes(s: string, pref: bytes, pOff: i64, skip: i64): bool {
+    if (s.byteLength < skip) { return false; }
+    for (const i of range(0, skip)) { if (s.byteAt(i) !== pref[pOff + i]) { return false; } }
+    return true;
+}
+function TextIndex.termHasPrefix(self: TextIndex, t: i64, pref: bytes, pOff: i64, skip: i64): bool {
+    const at = self.textAt(t); const page = self.pages[at >> 16]; const o0 = at & 65535;
+    const n = i64(page[o0 + 1]) | (i64(page[o0 + 2]) << 8);
+    if (n < skip) { return false; }
+    const o = o0 + 3;
+    for (const i of range(0, skip)) { if (page[o + i] !== pref[pOff + i]) { return false; } }
+    return true;
+}
+/** First term in [t, end) that does not start with pref[pOff..pOff+skip), called only after 8 sequential terms matched
+ * the dead prefix: jumps 64-term dictionary groups via resident firsts, then binary-searches the final group. */
+function TextIndex.skipPrefixLong(self: TextIndex, t: i64, end: i64, pref: bytes, pOff: i64, skip: i64): i64 {
+    let g = t / GROUP; const g0 = g;
+    while (g + 1 < self.firsts.length && (g + 1) * GROUP < end && strHasPrefixBytes(self.firsts[g + 1], pref, pOff, skip)) {
+        g += 1;
+    }
+    let lo = g > g0 ? g * GROUP + 1 : t;
+    let hi = (g + 1) * GROUP;
+    if (hi > end) { hi = end; }
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (self.termHasPrefix(mid, pref, pOff, skip)) { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+function packKey8(page: bytes, off: i64, len: i64): u64 {
+    let k = 0u;
+    const m = len < 8 ? len : 8;
+    for (const i of range(0, m)) { k = k | (u64(page[off + i]) << u64(56 - 8 * i)); }
+    return k;
+}
 function scanOneSpan(
     word: Word,
     index: TextIndex,
@@ -1384,7 +1538,11 @@ function scanOneSpan(
         const o0 = at & 65535; const n = i64(page[o0 + 1]) | (i64(page[o0 + 2]) << 8); const o = o0 + 3;
         const reached = word.reachBytes(page, o, n, typing);
         const position = t; t += 1;
-        if (reached.skip > 0) { while (t < end && index.shared(t) >= reached.skip) { t += 1; } }
+        if (reached.skip > 0) {
+            const near = t + 8 < end ? t + 8 : end;
+            while (t < near && index.shared(t) >= reached.skip) { t += 1; }
+            if (t === near && t < end) { t = index.skipPrefixLong(t, end, page, o, reached.skip); }
+        }
         if (reached.weight <= 0.0 || reached.weight >= 1.0) { continue; }
         const term = string(page.slice(o, o + n));
         const count = index.df(position);
@@ -1410,8 +1568,9 @@ function bytesHasPrefix(p: bytes, o: i64, n: i64, pref: bytes, pOff: i64, skip: 
     for (const i of range(0, skip)) { if (p[o + i] !== pref[pOff + i]) { return false; } }
     return true;
 }
-/** K-way scan across segment dictionaries for [loKey, hiKey): evaluates word.reachBytes once per unique term and skips
- * dead prefixes across every segment together. */
+/** K-way scan across segment dictionaries for [loKey, hiKey): caches each active segment's term offset and packed
+ * 8-byte big-endian prefix key (no RC bytes copies), evaluates word.reachBytes once per unique term, and skips dead
+ * prefixes across every segment together. */
 function scanManySpan(
     word: Word,
     indexes: Vec<TextIndex>,
@@ -1424,55 +1583,87 @@ function scanManySpan(
     counts: mut Vec<i64>
 ): void {
     let active: Vec<i64> = []; let pos: Vec<i64> = []; let ends: Vec<i64> = [];
+    let curAt: Vec<i64> = []; let curLen: Vec<i64> = []; let curKey: Vec<u64> = [];
     for (const k of range(0, indexes.length)) {
         const lo = indexes[k].lowerBound(loKey); const hi = indexes[k].lowerBound(hiKey);
-        if (lo < hi) { active.push(k); pos.push(lo); ends.push(hi); }
+        if (lo < hi) {
+            active.push(k); pos.push(lo); ends.push(hi);
+            const at = indexes[k].textAt(lo); const p = indexes[k].pages[at >> 16]; const o0 = at & 65535;
+            const n = i64(p[o0 + 1]) | (i64(p[o0 + 2]) << 8);
+            curAt.push(at); curLen.push(n); curKey.push(packKey8(p, o0 + 3, n));
+        }
     }
     while (active.length > 0) {
-        let bestA: i64 = 0;
-        const firstIdx = indexes[active[0]]; const firstAt = firstIdx.textAt(pos[0]);
-        let bestPage = firstIdx.pages[firstAt >> 16];
-        let bestOff = (firstAt & 65535) + 3;
-        let bestLen = i64(bestPage[bestOff - 2]) | (i64(bestPage[bestOff - 1]) << 8);
+        let bestA: i64 = 0; let bestKey = curKey[0]; let bestLen = curLen[0];
         for (const a of range(1, active.length)) {
-            const idx = indexes[active[a]]; const at = idx.textAt(pos[a]);
-            const p = idx.pages[at >> 16]; const o = (at & 65535) + 3;
-            const n = i64(p[o - 2]) | (i64(p[o - 1]) << 8);
-            if (bytesCmp(p, o, n, bestPage, bestOff, bestLen) < 0) {
-                bestA = a; bestPage = p; bestOff = o; bestLen = n;
+            const k = curKey[a];
+            if (k < bestKey) {
+                bestA = a; bestKey = k; bestLen = curLen[a];
+            } else if (k === bestKey) {
+                const n = curLen[a];
+                if (n <= 8 && bestLen <= 8) {
+                    if (n < bestLen) { bestA = a; bestLen = n; }
+                } else {
+                    const atA = curAt[a]; const pA = indexes[active[a]].pages[atA >> 16]; const oA = (atA & 65535) + 3;
+                    const atB = curAt[bestA]; const pB = indexes[active[bestA]].pages[atB >> 16]; const oB = (atB & 65535) + 3;
+                    if (bytesCmp(pA, oA, n, pB, oB, bestLen) < 0) { bestA = a; bestLen = n; }
+                }
             }
         }
+        const bestAt = curAt[bestA];
+        const bestPage = indexes[active[bestA]].pages[bestAt >> 16];
+        const bestOff = (bestAt & 65535) + 3;
         const reached = word.reachBytes(bestPage, bestOff, bestLen, typing);
         const keep = reached.weight > 0.0 && reached.weight < 1.0;
         const skip = reached.skip;
+        const skipMask = skip > 0 && skip <= 8 ? 0xffffffffffffffffu << u64(8 * (8 - skip)) : 0u;
+        const skipKey = bestKey & skipMask;
         let totalDf: i64 = 0; let a: i64 = 0;
         while (a < active.length) {
-            const idx = indexes[active[a]]; let t = pos[a]; const end = ends[a];
             let matched = a === bestA;
             let skipHere = false;
             if (!matched) {
-                const at = idx.textAt(t); const p = idx.pages[at >> 16]; const o = (at & 65535) + 3;
-                const n = i64(p[o - 2]) | (i64(p[o - 1]) << 8);
-                if (n === bestLen && bytesCmp(p, o, n, bestPage, bestOff, bestLen) === 0) { matched = true; }
-                else if (skip > 0 && bytesHasPrefix(p, o, n, bestPage, bestOff, skip)) { skipHere = true; }
+                const k = curKey[a]; const n = curLen[a];
+                if (k === bestKey && n === bestLen) {
+                    if (n <= 8) { matched = true; }
+                    else {
+                        const at = curAt[a]; const p = indexes[active[a]].pages[at >> 16]; const o = (at & 65535) + 3;
+                        if (bytesCmp(p, o, n, bestPage, bestOff, bestLen) === 0) { matched = true; }
+                    }
+                }
+                if (!matched && skip > 0 && n >= skip) {
+                    if (skip <= 8) { if ((k & skipMask) === skipKey) { skipHere = true; } }
+                    else if (k === bestKey) {
+                        const at = curAt[a]; const p = indexes[active[a]].pages[at >> 16]; const o = (at & 65535) + 3;
+                        if (bytesHasPrefix(p, o, n, bestPage, bestOff, skip)) { skipHere = true; }
+                    }
+                }
             }
-            if (matched) {
-                if (keep) { totalDf += idx.df(t); }
+            if (matched || skipHere) {
+                const idx = indexes[active[a]]; let t = pos[a]; const end = ends[a];
+                if (matched && keep) { totalDf += idx.df(t); }
                 t += 1;
-                if (skip > 0) { while (t < end && idx.shared(t) >= skip) { t += 1; } }
-            } else if (skipHere) {
-                t += 1;
-                while (t < end && idx.shared(t) >= skip) { t += 1; }
+                if (skip > 0) {
+                    const near = t + 8 < end ? t + 8 : end;
+                    while (t < near && idx.shared(t) >= skip) { t += 1; }
+                    if (t === near && t < end) { t = idx.skipPrefixLong(t, end, bestPage, bestOff, skip); }
+                }
+                if (t >= end) {
+                    const last = active.length - 1;
+                    active[a] = active[last]; pos[a] = pos[last]; ends[a] = ends[last];
+                    curAt[a] = curAt[last]; curLen[a] = curLen[last]; curKey[a] = curKey[last];
+                    active.length = last; pos.length = last; ends.length = last;
+                    curAt.length = last; curLen.length = last; curKey.length = last;
+                    if (a === bestA) { bestA = -1; }
+                    else if (bestA === last) { bestA = a; }
+                    continue;
+                }
+                pos[a] = t;
+                const at = idx.textAt(t); const np = idx.pages[at >> 16]; const o0 = at & 65535;
+                const n = i64(np[o0 + 1]) | (i64(np[o0 + 2]) << 8);
+                curAt[a] = at; curLen[a] = n; curKey[a] = packKey8(np, o0 + 3, n);
             }
-            if (t >= end) {
-                const last = active.length - 1;
-                active[a] = active[last]; pos[a] = pos[last]; ends[a] = ends[last];
-                active.length = last; pos.length = last; ends.length = last;
-                if (a === bestA) { bestA = -1; }
-                else if (bestA === last) { bestA = a; }
-            } else {
-                pos[a] = t; a += 1;
-            }
+            a += 1;
         }
         if (keep) {
             const term = string(bestPage.slice(bestOff, bestOff + bestLen));
@@ -1539,7 +1730,7 @@ export function TextIndex.search(
     searchFields([self], [1.0], q, [stats], allowed, base, heap, admit);
 }
 /** Precomputed BM25 denominator and tf=1 saturate values for 1-byte document lengths (0..255): bit-for-bit equal to
- * saturate(tf, len, avg), turning the common tf=1 case into one lookup and avoiding per-row lengthOf calls. */
+ * saturate(tf, len, avg). Built once per field in best() only when worth the setup cost. */
 type ScoreTable = { norm: Vec<f64>; tf1: Vec<f64>; avg: f64; };
 function scoreTable(avg: f64, width: i64): ScoreTable {
     if (width !== 1) { return { norm: [], tf1: [], avg: avg }; }
@@ -1552,11 +1743,14 @@ function scoreTable(avg: f64, width: i64): ScoreTable {
     }
     return { norm: norm, tf1: tf1, avg: avg };
 }
+function satLen(tf: i64, len: i64, tbl: ScoreTable): f64 {
+    if (tbl.norm.length === 0) { return saturate(f64(tf), f64(len), tbl.avg); }
+    return tf === 1 ? tbl.tf1[len] : f64(tf) * (K1 + 1.0) / (f64(tf) + tbl.norm[len]);
+}
 function satAt(tf: i64, index: TextIndex, row: i64, tbl: ScoreTable): f64 {
     if (index.width === 1) {
         const at = index.norms + row;
-        const len = i64(index.pages[at >> 16][at & 65535]);
-        return tf === 1 ? tbl.tf1[len] : f64(tf) * (K1 + 1.0) / (f64(tf) + tbl.norm[len]);
+        return satLen(tf, i64(index.pages[at >> 16][at & 65535]), tbl);
     }
     return saturate(f64(tf), f64(index.wideLength(row)), tbl.avg);
 }
@@ -1577,30 +1771,35 @@ export function searchFields(
     heap: mut TopK,
     admit: mut Admission
 ): void {
-    searchFieldsWithIds(fields, weights, q, stats, [], allowed, base, heap, admit);
-}
-function searchFieldsWithIds(
-    fields: Vec<TextIndex>,
-    weights: Vec<f64>,
-    q: Query,
-    stats: Vec<Stats>,
-    fieldIds: Vec<Vec<i64>>,
-    allowed: Kept,
-    base: i64,
-    heap: mut TopK,
-    admit: mut Admission
-): void {
     let avgs: Vec<f64> = []; let tables: Vec<ScoreTable> = [];
     for (const f of range(0, stats.length)) {
         const avg = averageLength(stats[f]); avgs.push(avg);
         tables.push(scoreTable(avg, f < fields.length ? fields[f].width : 4));
     }
+    let sharedBuf = decoded(0);
+    searchFieldsPrepared(fields, weights, q, stats, avgs, tables, [], allowed, base, heap, admit, sharedBuf);
+}
+function searchFieldsPrepared(
+    fields: Vec<TextIndex>,
+    weights: Vec<f64>,
+    q: Query,
+    stats: Vec<Stats>,
+    avgs: Vec<f64>,
+    tables: Vec<ScoreTable>,
+    fieldIds: Vec<Vec<i64>>,
+    allowed: Kept,
+    base: i64,
+    heap: mut TopK,
+    admit: mut Admission,
+    d: mut Decoded
+): void {
     // One word in one column scores by its best term, so its top rows are among each term's own top rows: each term
     // alone skips whole blocks by its block maxima, where a union of a typeahead word's 50 terms skipped almost none. The
     // rows go to HEAP in row order, so ties fall as they do below.
     // Each term is searched from the first row there, so operators, decided in rising row order, take the paths below.
     if (fields.length === 1 && q.size === 1 && q.terms.length > 1 && !admit.active) {
-        searchOneWordTerms(fields, weights, q, stats, fieldIds, tables[0], allowed, base, heap, admit);
+        ensureDecoded(d, 1, true);
+        searchOneWordTerms(fields, weights, q, stats, fieldIds, tables[0], allowed, base, heap, admit, d);
         return;
     }
     let cursors = cursorsOf(fields, weights, q, stats, fieldIds);
@@ -1609,12 +1808,12 @@ function searchFieldsWithIds(
     if (m === 1) {
         const f = cursors[0].field; let c = cursors[0];
         if (!q.every || q.size === 1) {
-            let d = decoded(1, true);
+            ensureDecoded(d, 1, true);
             alone(fields, c, d, tables[f], allowed, base, heap, admit);
             return;
         }
     }
-    let d = decoded(m);
+    ensureDecoded(d, m);
     opened(fields, cursors, d);
     if (q.every && q.size > 1) {
         conjoined(fields, cursors, d, q.size, new Array(q.size).fill(true), avgs, tables, allowed, base, heap, admit);
@@ -1637,7 +1836,8 @@ function searchOneWordTerms(
     allowed: Kept,
     base: i64,
     heap: mut TopK,
-    admit: mut Admission
+    admit: mut Admission,
+    d: mut Decoded
 ): void {
     let best = new Map<i64, f64>();
     let order: Vec<i64> = []; for (const i of range(0, q.terms.length)) { order.push(i); }
@@ -1646,14 +1846,15 @@ function searchOneWordTerms(
             stats[0], stats[0].frequencies[a]
         ) * q.weights[a] > idf(stats[0], stats[0].frequencies[b]) * q.weights[b];
     });
-    let floor = 0.0;
-    let d = decoded(1, true);
+    // Earlier segments have lower row ids, so any hit from this segment must strictly beat heap.threshold().
+    let floor = heap.threshold();
     const index = fields[0];
     for (const i of order) {
+        const w = weights[0] * idf(stats[0], stats[0].frequencies[i]) * q.weights[i];
+        if (w * (K1 + 1.0) <= floor) { break; }
         const t = fieldIds.length > 0 ? fieldIds[0][i] : index.find(q.terms[i]);
         if (t < 0) { continue; }
         let own = topK(heap.kept.limit()); own.floor = floor;
-        const w = weights[0] * idf(stats[0], stats[0].frequencies[i]) * q.weights[i];
         let c = index.cursor(t, 0, 0, w, 0);
         alone(fields, c, d, tbl, allowed, base, own, admit);
         for (const hit of own.kept.items()) {
@@ -1662,7 +1863,8 @@ function searchOneWordTerms(
         if (heap.kept.limit() > 0 && best.size >= heap.kept.limit()) {
             let scores: Vec<f64> = []; for (const [row, score] of best) { scores.push(score); }
             const kth = scores.toSorted((a, b) => { return a > b; })[heap.kept.limit() - 1];
-            floor = kth - kth * 1e-15;
+            const cand = kth - kth * 1e-15;
+            if (cand > floor) { floor = cand; }
         }
     }
     let rows: Vec<i64> = []; for (const [row, score] of best) { rows.push(row); }
@@ -1704,7 +1906,8 @@ function alone(
     admit: mut Admission
 ): void {
     let keep = keeper(allowed); const all = allowed.every();
-    const index = fields[c.field]; const avg = tbl.avg; const oneByte = index.width === 1;
+    const index = fields[c.field]; const avg = tbl.avg;
+    const norm = tbl.norm; const tf1 = tbl.tf1; const useTbl = index.width === 1 && norm.length > 0;
     let threshold = heap.threshold(); let need = needed(c.weight, avg, threshold);
     for (const b of range(0, c.blocks)) {
         if (index.bound(c, b, avg) <= threshold) { continue; }
@@ -1719,8 +1922,8 @@ function alone(
             const row = i64(d.docs[c.lane + j]);
             if (!all && !keep.has(row)) { continue; }
             const len = i64(d.lengths[c.lane + j]);
-            const sat = oneByte
-                ? (tf === 1u ? tbl.tf1[len] : f64(tf) * (K1 + 1.0) / (f64(tf) + tbl.norm[len]))
+            const sat = useTbl
+                ? (tf === 1u ? tf1[len] : f64(tf) * (K1 + 1.0) / (f64(tf) + norm[len]))
                 : saturate(f64(tf), f64(len), avg);
             const score = c.weight * sat;
             if (score > threshold && admit.admits(fields, row)) {
@@ -1863,6 +2066,117 @@ function disjoined(
         }
     }
 }
+/** Specialized 2-cursor single-field conjunction (2-word phrases and unexpanded 2-word typeahead): direct leapfrog,
+ * single norm read per candidate row, inline ScoreTable lookup. */
+function conjoinedTwo(
+    fields: Vec<TextIndex>,
+    cursors: mut Vec<Cursor>,
+    d: mut Decoded,
+    i0: i64,
+    i1: i64,
+    avg: f64,
+    tbl: ScoreTable,
+    allowed: Kept,
+    base: i64,
+    heap: mut TopK,
+    admit: mut Admission
+): void {
+    let keep = keeper(allowed); const all = allowed.every();
+    const index = fields[0]; const oneByte = index.width === 1;
+    const norm = tbl.norm; const tf1 = tbl.tf1; const useTbl = oneByte && norm.length > 0;
+    const w0 = cursors[i0].weight; const w1 = cursors[i1].weight;
+    let seen0: i64 = -1; let seen1: i64 = -1;
+    let b0 = 0.0; let b1 = 0.0; let e0: i64 = 0; let e1: i64 = 0;
+    let threshold = heap.threshold(); let filling = !heap.kept.full();
+    let target: i64 = 0;
+    while (true) {
+        if (cursors[i0].doc < target) { index.seek(cursors[i0], d, target); }
+        const d0 = cursors[i0].doc;
+        if (d0 === END) { return; }
+        if (d0 > target) { target = d0; }
+        if (cursors[i1].doc < target) { index.seek(cursors[i1], d, target); }
+        const d1 = cursors[i1].doc;
+        if (d1 === END) { return; }
+        if (d1 !== target) { target = d1; continue; }
+        if (threshold > 0.0) {
+            if (seen0 !== cursors[i0].block) {
+                seen0 = cursors[i0].block;
+                e0 = index.lastOf(cursors[i0], seen0) + 1;
+                b0 = index.bound(cursors[i0], seen0, avg);
+            }
+            if (seen1 !== cursors[i1].block) {
+                seen1 = cursors[i1].block;
+                e1 = index.lastOf(cursors[i1], seen1) + 1;
+                b1 = index.bound(cursors[i1], seen1, avg);
+            }
+            if (b0 + b1 <= threshold) { target = e0 < e1 ? e0 : e1; continue; }
+        }
+        if (all || keep.has(target)) {
+            if (filling && admit.active && !admit.admitsWith(fields, cursors, d, target)) { target += 1; continue; }
+            const tf0 = index.tf(cursors[i0], d); const tf1v = index.tf(cursors[i1], d);
+            let score = 0.0;
+            if (useTbl) {
+                const at = index.norms + target;
+                const len = i64(index.pages[at >> 16][at & 65535]);
+                const s0 = tf0 === 1 ? tf1[len] : f64(tf0) * (K1 + 1.0) / (f64(tf0) + norm[len]);
+                const s1 = tf1v === 1 ? tf1[len] : f64(tf1v) * (K1 + 1.0) / (f64(tf1v) + norm[len]);
+                score = w0 * s0 + w1 * s1;
+            } else {
+                const len = oneByte
+                    ? f64(index.pages[(index.norms + target) >> 16][(index.norms + target) & 65535])
+                    : f64(index.wideLength(target));
+                score = w0 * saturate(f64(tf0), len, avg) + w1 * saturate(f64(tf1v), len, avg);
+            }
+            if (score > threshold && (filling || !admit.active || admit.admitsWith(fields, cursors, d, target))) {
+                heap.offer({ row: base + target, score: score });
+                threshold = heap.threshold(); filling = !heap.kept.full();
+            }
+        }
+        target += 1;
+    }
+}
+/** Flattened required-group layout and hybrid block-bound setup built once per conjoined() call. */
+type ConjoinedSetup = {
+    flat: Vec<i64>;
+    start: Vec<i64>;
+    len: Vec<i64>;
+    tracked: Vec<i64>;
+    staticBounds: Vec<f64>;
+};
+function conjoinedSetup(
+    fields: Vec<TextIndex>, cursors: Vec<Cursor>, size: i64, required: Vec<bool>
+): Option<ConjoinedSetup> {
+    let members: Vec<Vec<i64>> = []; let rows: Vec<i64> = [];
+    for (const s of range(0, size)) { members.push([]); rows.push(0); }
+    for (const i of range(0, cursors.length)) {
+        const s = cursors[i].slot; members[s].push(i); rows[s] += cursors[i].df;
+    }
+    let order: Vec<i64> = [];
+    for (const s of range(0, size)) {
+        if (!required[s]) { continue; }
+        if (members[s].length === 0) { return undefined; }
+        order.push(s);
+    }
+    order = order.toSorted((a, b) => { return rows[a] < rows[b]; });
+    let flat: Vec<i64> = []; let start: Vec<i64> = []; let len: Vec<i64> = [];
+    for (const s of order) {
+        start.push(flat.length); len.push(members[s].length);
+        for (const i of members[s]) { flat.push(i); }
+    }
+    const n = fields.length * size;
+    let tracked: Vec<i64> = []; let staticBounds: Vec<f64> = new Array(n).fill(0.0);
+    for (const s of range(0, size)) {
+        if (members[s].length <= 4) { for (const i of members[s]) { tracked.push(i); } }
+        else {
+            for (const i of members[s]) {
+                const at = cursors[i].field * size + s;
+                const cap = cursors[i].weight * (K1 + 1.0);
+                if (cap > staticBounds[at]) { staticBounds[at] = cap; }
+            }
+        }
+    }
+    return { flat: flat, start: start, len: len, tracked: tracked, staticBounds: staticBounds };
+}
 /** The rows that hold each REQUIRED word of SIZE in some column, each scored whole with every word: a leapfrog of the
  * required words, each the union of its terms' CURSORS, the word of fewest rows first. A row holds few typed words
  * together, so the candidates are few, where an OR of all their terms ordered some 150 cursors at each step. When the
@@ -1881,38 +2195,27 @@ function conjoined(
     heap: mut TopK,
     admit: mut Admission
 ): void {
-    let keep = keeper(allowed); const all = allowed.every();
     if (admit.active) { admit.bind(cursors); }
-    let members: Vec<Vec<i64>> = []; let rows: Vec<i64> = [];
-    for (const s of range(0, size)) { members.push([]); rows.push(0); }
-    for (const i of range(0, cursors.length)) {
-        const s = cursors[i].slot; members[s].push(i); rows[s] += cursors[i].df;
+    const setupOpt = conjoinedSetup(fields, cursors, size, required);
+    if (setupOpt === undefined) { return; }
+    let setup = setupOpt!;
+    const held = setup.start.length; const m = cursors.length;
+    if (held === 2 && m === 2 && fields.length === 1) {
+        conjoinedTwo(
+            fields, cursors, d, setup.flat[0], setup.flat[1], avgs[0], tables[0], allowed, base, heap, admit
+        );
+        return;
     }
-    let order: Vec<i64> = [];
-    for (const s of range(0, size)) {
-        if (!required[s]) { continue; }
-        if (members[s].length === 0) { return; }
-        order.push(s);
-    }
-    order = order.toSorted((a, b) => { return rows[a] < rows[b]; });
-    const held = order.length;
+    let keep = keeper(allowed); const all = allowed.every();
     const n = fields.length * size;
     let parts: Vec<f64> = new Array(n).fill(0.0); let bounds: Vec<f64> = new Array(n).fill(0.0);
-    // Groups with <= 4 cursors use tight per-block bounds; larger expanded groups contribute a static upper cap
-    // (max weight * (K1 + 1)) so mixed exact+typeahead queries can still skip whole blocks of their exact words.
-    const m = cursors.length;
-    let tracked: Vec<i64> = []; let staticBounds: Vec<f64> = new Array(n).fill(0.0);
-    for (const s of range(0, size)) {
-        if (members[s].length <= 4) { for (const i of members[s]) { tracked.push(i); } }
-        else {
-            for (const i of members[s]) {
-                const at = cursors[i].field * size + s;
-                const cap = cursors[i].weight * (K1 + 1.0);
-                if (cap > staticBounds[at]) { staticBounds[at] = cap; }
-            }
-        }
-    }
+    const tracked = setup.tracked; const staticBounds = setup.staticBounds;
     const bounded = tracked.length > 0;
+    const oneField = fields.length === 1;
+    const oneByte0 = oneField && fields[0].width === 1;
+    const norm0 = oneByte0 ? tables[0].norm : []; const tf10 = oneByte0 ? tables[0].tf1 : [];
+    const useTbl0 = oneByte0 && norm0.length > 0;
+    let flat = setup.flat; const gStart = setup.start; let gLen = setup.len;
     let most = 0.0; let valid: i64 = 0;
     let seen: Vec<i64> = new Array(m).fill(-1);
     let blockBound: Vec<f64> = new Array(m).fill(0.0);
@@ -1923,30 +2226,27 @@ function conjoined(
         // Visit the required words in turn until all of them, one after another, first hold the same row.
         let agreed: i64 = 0; let k: i64 = 0;
         while (agreed < held) {
-            const s = order[k];
+            const off = gStart[k]; let count = gLen[k];
             let least = END;
-            const count = members[s].length;
             if (count === 1) {
-                const i = members[s][0];
+                const i = flat[off];
                 if (cursors[i].doc < target) { const f = cursors[i].field; fields[f].seek(cursors[i], d, target); }
                 least = cursors[i].doc;
             } else {
-                let j: i64 = 0; let len = count;
-                while (j < len) {
-                    const i = members[s][j];
+                let j: i64 = 0;
+                while (j < count) {
+                    const i = flat[off + j];
                     if (cursors[i].doc < target) { const f = cursors[i].field; fields[f].seek(cursors[i], d, target); }
                     const x = cursors[i].doc;
-                    if (x === END) {
-                        len -= 1; members[s][j] = members[s][len]; members[s].length = len;
-                        continue;
-                    }
+                    if (x === END) { count -= 1; flat[off + j] = flat[off + count]; gLen[k] = count; continue; }
+                    if (x === target) { least = target; break; }
                     if (x < least) { least = x; }
                     j += 1;
                 }
             }
             if (least === END) { return; }
             if (least === target) { agreed += 1; } else { target = least; agreed = 1; }
-            k = (k + 1) % held;
+            k += 1; if (k === held) { k = 0; }
         }
         if (bounded && threshold > 0.0) {
             if (target >= valid) {
@@ -1971,11 +2271,15 @@ function conjoined(
         }
         if (all || keep.has(target)) {
             if (filling && admit.active && !admit.admitsWith(fields, cursors, d, target)) { target += 1; continue; }
+            const len0 = oneByte0 ? i64(fields[0].pages[(fields[0].norms + target) >> 16][(fields[0].norms + target) & 65535]) : 0;
             for (const i of range(0, m)) {
                 if (cursors[i].doc < target) { const f = cursors[i].field; fields[f].seek(cursors[i], d, target); }
                 if (cursors[i].doc !== target) { continue; }
                 const f = cursors[i].field; const tf = fields[f].tf(cursors[i], d);
-                const part = cursors[i].weight * satAt(tf, fields[f], target, tables[f]);
+                const sat = useTbl0
+                    ? (tf === 1 ? tf10[len0] : f64(tf) * (K1 + 1.0) / (f64(tf) + norm0[len0]))
+                    : (oneByte0 ? saturate(f64(tf), f64(len0), avgs[0]) : satAt(tf, fields[f], target, tables[f]));
+                const part = cursors[i].weight * sat;
                 const at = f * size + cursors[i].slot;
                 if (part > parts[at]) { parts[at] = part; }
             }

@@ -8,7 +8,7 @@ import {I64_MAX, maxI64, minI64} from "vok/math";
 import * as Task from "vok/task";
 import {decOf, narrow, trimmed, decFloat, decOfFloat, rescale, cut, decScale, decCoef} from "@vok/model/decimal";
 import {
-    Value, Type, Schema, compareValues, orderValues, orderValue, TIME, TIMESTAMP, keyValue, encodeTuple
+    Value, Type, Schema, compareValues, orderValues, orderValue, TIME, TIMESTAMP, keyValue, encodeTuple, valueWireSize
 } from "@vok/model/value";
 import {prefixEnd} from "@vok/storage/ordered";
 import {Column, builder, emptyColumn, lowerBound, textsOf} from "@vok/model/core/column";
@@ -36,7 +36,7 @@ import {
 } from "@vok/model/core/inverted";
 import {tokens, words, operators, Operators, Word} from "@vok/model/core/analyzer";
 import {GrantHold, Tx, ownAt, ownTouched, ownWrote} from "../../core/engine.vok";
-import {DbError, dbError, ErrorKind, reasoned, SCAN_SPILL} from "@vok/model/error";
+import {DbError, dbError, ErrorKind, reasoned, ROW_CREDIT, SCAN_SPILL} from "@vok/model/error";
 import {Table, Part, Span, Visible, span, ColumnEq} from "../../core/table.vok";
 import {truth, asInt, asText, numberOf, temporalOfText} from "@vok/model/sql/types/types";
 import {
@@ -410,15 +410,36 @@ function searchPass(values: Vec<Value>, predicates: Vec<X>, ctx: Ctx): bool thro
     }
     return true;
 }
-/** The resident source uses the declared segment TextIndexes and the bounded delta.
- * Physical roots require their storage owner's text adapter; never fall back to a scan. */
-export function searchPipe(env: Env, r: Rel, need: Vec<bool>): Pipe throws DbError {
+/** Work-byte charge of one materialized search row against remaining credit MAX, matching storedRowWork. */
+function searchRowBytes(row: Vec<Value>, max: i64): i64 throws DbError {
+    let bytes: i64 = 64;
+    for (const value of row) {
+        const size = valueWireSize(value, max);
+        if (size === undefined || bytes > max - 64 || size > (max - bytes - 64) / 4) {
+            throw reasoned(ErrorKind.limit(), ROW_CREDIT, "statement row exceeds its admitted byte credit");
+        }
+        bytes += 64 + 4 * size;
+    }
+    return bytes;
+}
+/** Result of a full-text search scan: materialized hit rows (or counted row count when COUNTING). */
+export type SearchResult = { rows: Vec<Vec<Value>>; count: i64; };
+/** Runs a MATCH scan/lookup directly and returns its rows (or count when COUNTING), shared by searchPipe and
+ * Conn.searchRead so both paths keep identical index checks, visibility, own writes, and residual predicates.
+ * When MAXBYTES >= 0, charges each materialized row against MAXBYTES as it is built and throws ROW_CREDIT on overflow. */
+export function searchRows(
+    env: Env, r: Rel, need: Vec<bool>, counting: bool, maxBytes: i64 = -1
+): SearchResult throws DbError {
     const table = env.engine.tableNamed(env.tx, r.table);
     let bound: X | undefined = undefined; let predicates: Vec<X> = [];
-    for (const predicate of r.pred) {
-        const found = matchNode(predicate); if (found !== undefined) { bound = found; }
-        const residual = withoutMatch(predicate);
-        if (residual.op !== CONST || truth(residual.v) !== 1) { predicates.push(residual); }
+    if (r.pred.length === 1 && r.pred[0].op === CALL && r.pred[0].s.startsWith("\u0001match:")) {
+        bound = r.pred[0];
+    } else {
+        for (const predicate of r.pred) {
+            const found = matchNode(predicate); if (found !== undefined) { bound = found; }
+            const residual = withoutMatch(predicate);
+            if (residual.op !== CONST || truth(residual.v) !== 1) { predicates.push(residual); }
+        }
     }
     const search = bound!;
     // The searched columns: the first is kids[0], the others follow the mode (Binder.searchPredicate).
@@ -439,7 +460,10 @@ export function searchPipe(env: Env, r: Rel, need: Vec<bool>): Pipe throws DbErr
         }
         names.push(found);
     }
-    if (`\u0001match:${names.join(",")}` !== search.s) {
+    const nameMatch = names.length === 1
+        ? (search.s.byteLength === 7 + names[0].byteLength && search.s.endsWith(names[0]))
+        : (`\u0001match:${names.join(",")}` === search.s);
+    if (!nameMatch) {
         throw dbError({ kind: "missing" }, `the full-text indexes of ${r.table} changed`);
     }
     const text = evalRow(search.kids[1], [], env.ctx);
@@ -461,7 +485,7 @@ export function searchPipe(env: Env, r: Rel, need: Vec<bool>): Pipe throws DbErr
         }
     }
     // A parameter and its cast are evaluated once, not at each candidate row.
-    predicates = foldedAll(predicates, env.ctx);
+    if (predicates.length > 0) { predicates = foldedAll(predicates, env.ctx); }
     const parts = table.parts(); let total: i64 = 0; for (const part of parts) { total += part.rows; }
     const own = ownRows(env.tx, table, r.table);
     let keep = total + own.length; const requested = evalRow(search.kids[2], [], env.ctx);
@@ -469,33 +493,42 @@ export function searchPipe(env: Env, r: Rel, need: Vec<bool>): Pipe throws DbErr
         throw dbError({ kind: "invalid" }, "search LIMIT must be an integer");
     }
     const n = asInt(requested); if (n >= 0 && n < keep) { keep = n; }
-    // A count reads no column and no score: it counts the rows from their postings (matching).
-    const counting = need.length > 0 && !need.some(x => x);
     let heap = topK(keep); let count: i64 = 0;
     const width = table.schema.columns.length;
     if (keep > 0 && !text.isNull()) {
-        const read = columnsRead(r, width, predicates);
+        const read = predicates.length > 0 ? columnsRead(r, width, predicates) : b"";
         const hits = fieldHits(
             env, table, r, parts, own, fields, weights, ops, said, predicates, read, keep, counting
         );
         heap = hits.heap; count = hits.count;
     }
+    if (counting) { return { rows: [], count: count }; }
     // A hit reads only the columns its consumer needs (a count reads none): the searched text is often the widest.
     let shown = b""; for (const at of range(0, width)) { shown.push(0u); }
     for (const at of range(0, r.cols.length)) {
         if (r.cols[at] >= 0 && (need.length !== r.cols.length || need[at])) { shown[r.cols[at]] = 1u; }
     }
+    let rows: Vec<Vec<Value>> = []; let used: i64 = 0;
+    for (const hit of heap.sorted()) {
+        const row = searchRow(rowValues(table, parts, own, total, hit.row, shown), r, hit.score);
+        if (maxBytes >= 0) { used += searchRowBytes(row, maxBytes - used); }
+        rows.push(row);
+    }
+    return { rows: rows, count: rows.length };
+}
+/** The resident source uses the declared segment TextIndexes and the bounded delta.
+ * Physical roots require their storage owner's text adapter; never fall back to a scan. */
+export function searchPipe(env: Env, r: Rel, need: Vec<bool>): Pipe throws DbError {
+    // A count reads no column and no score: it counts the rows from their postings (matching).
+    const counting = need.length > 0 && !need.some(x => x);
+    const res = searchRows(env, r, need, counting);
     let source = emptySource();
     if (counting) {
         // A counted row is read by no one: its columns are NULLs, with no row of values made for each.
-        let cols: Vec<Column> = []; for (const t of types(r)) { cols.push(nullColumn(t, count)); }
-        source.batches = [{cols: cols, types: types(r), n: count, base: 0, ids: []}];
+        let cols: Vec<Column> = []; for (const t of types(r)) { cols.push(nullColumn(t, res.count)); }
+        source.batches = [{cols: cols, types: types(r), n: res.count, base: 0, ids: []}];
     } else {
-        let rows: Vec<Vec<Value>> = [];
-        for (const hit of heap.sorted()) {
-            rows.push(searchRow(rowValues(table, parts, own, total, hit.row, shown), r, hit.score));
-        }
-        source.batches = [batchOfValues(rows, r.out.length, types(r))];
+        source.batches = [batchOfValues(res.rows, r.out.length, types(r))];
     }
     return {source: source, morsels: [{part: -1, start: 0, end: 1}], steps: [], tables: [], types: types(r)};
 }
@@ -554,6 +587,7 @@ function fieldHits(
     let paged: Vec<i64> = []; let named: Vec<string> = [];
     for (const list of ops.phrases) { for (const w of list) { named.push(w); } }
     for (const list of ops.excluded) { for (const w of list) { named.push(w); } }
+    const touched = ownTouched(env.tx, r.table);
     for (const part of parts) {
         overdue(env.ctx.deadline);
         // Every row visible and none of them written by this transaction: the live rows are the index's documents
@@ -562,7 +596,7 @@ function fieldHits(
         let visible = everyRow();
         const seen = part.visible(env.tx.snapshot);
         if (!seen.all) { visible = onlyRows(seen.rows); }
-        if (ownTouched(env.tx, r.table)) { visible = hideOwn(env.tx, table, r.table, part, visible); }
+        if (touched) { visible = hideOwn(env.tx, table, r.table, part, visible); }
         let indexes: Vec<TextIndex> = []; let absent: Vec<bytes> = [];
         for (const column of columns) {
             let index = emptyIndex();
@@ -612,21 +646,28 @@ function fieldHits(
         }
     }
     const q = resolve(said, dictionaries);
-    let terms = q.terms; for (const w of named) { terms.push(w); }
-    for (const i of range(0, paged.length / 2)) {
-        const at = paged[2 * i]; const k = paged[2 * i + 1]; const index = fields[at][k];
-        fields[at][k] = paging(
-            parts[at].segment!.cold[0], parts[at].segment!.slot(columns[k]), index, index.postingPages(terms, !counting, named)
-        );
-    }
-    // The lengths of the rows the terms hold, once their postings are here: a count reads none.
-    for (const i of range(0, counting ? 0 : paged.length / 2)) {
-        const at = paged[2 * i]; const k = paged[2 * i + 1]; const index = fields[at][k];
-        fields[at][k] = paging(parts[at].segment!.cold[0], parts[at].segment!.slot(columns[k]), index, index.lengthPages(q.terms));
-    }
-    for (const i of range(0, pending.length / 2)) {
-        const at = pending[2 * i]; const k = pending[2 * i + 1];
-        fields[at][k] = parts[at].postings[columns[k]].only(parts[at].rows, terms);
+    if (paged.length > 0 || pending.length > 0) {
+        let terms = q.terms; for (const w of named) { terms.push(w); }
+        for (const i of range(0, paged.length / 2)) {
+            const at = paged[2 * i]; const k = paged[2 * i + 1]; const index = fields[at][k];
+            fields[at][k] = paging(
+                parts[at].segment!.cold[0], parts[at].segment!.slot(columns[k]), index, index.postingPages(terms, !counting, named)
+            );
+        }
+        // The lengths of the rows the terms hold (and hidden-row statistics), once their postings are here: a count reads none.
+        for (const i of range(0, counting ? 0 : paged.length / 2)) {
+            const at = paged[2 * i]; const k = paged[2 * i + 1]; const index = fields[at][k];
+            fields[at][k] = paging(
+                parts[at].segment!.cold[0],
+                parts[at].segment!.slot(columns[k]),
+                index,
+                index.lengthPages(q.terms, visibles[at])
+            );
+        }
+        for (const i of range(0, pending.length / 2)) {
+            const at = pending[2 * i]; const k = pending[2 * i + 1];
+            fields[at][k] = parts[at].postings[columns[k]].only(parts[at].rows, terms);
+        }
     }
     let searched: Vec<Searched> = []; let base: i64 = 0;
     for (const at of range(0, parts.length)) {

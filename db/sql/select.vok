@@ -27,7 +27,10 @@ import {
 } from "@vok/model/error";
 import {exprAny, deepAny, queryAny, window, Select, From, Expr, Statement, Cte, exprOf, columnRef, lit, expr, select} from "@vok/model/sql/ast";
 import {truth, asInt, arrayElements, arraySlices, arrayShape} from "@vok/model/sql/types/types";
-import {X, Ctx, evalRow, foldedAll, CONST, PARAM, SUB, OUTER, COL, rowExpressionIn, CALL, overdue, emptyCtx} from "./exec/vm.vok";
+import {
+    X, Ctx, evalRow, foldedAll, CONST, PARAM, SUB, EXISTS, INSUB, QUANTIFIED, OUTER, COL, rowExpressionIn, CALL, overdue, emptyCtx
+} from "./exec/vm.vok";
+import {scalar} from "./functions/func.vok";
 import {Rows, Batch, cell} from "@vok/model/sql/batch";
 import {Cx, Scalar} from "@vok/model/sql/types/scalar";
 import {
@@ -58,10 +61,11 @@ import {
 } from "./bind.vok";
 import {SeqRef, seqFn, drawAt, sequenceOf, sequenceText} from "@vok/model/sql/catalog/sequence";
 import {
-    lookupKeys, keyValuesOf, SCAN_OVERFLOW, HASH_OVERFLOW
+    lookupKeys, keyValuesOf, matchNode, searchRows, SCAN_OVERFLOW, HASH_OVERFLOW
 } from "./exec/scan.vok";
 import {
     Data,
+    Env,
     ExecutionTrace,
     ExecutionBudget,
     OperatorMeasurement,
@@ -563,6 +567,164 @@ function pointExprsOf(r: Rel, extra: i64, params: i64): Vec<X> {
     }
     if (!computed) { return none; }
     return r.exprs;
+}
+/** The most rows a direct top-K MATCH searchRead handles on the short path (limit and offset each <= this). */
+const SEARCH_TOP_LIMIT: i64 = 1024;
+function boundedSearchCount(x: X, max: i64 = SEARCH_TOP_LIMIT): bool {
+    if (x.op !== CONST) { return false; }
+    const v = x.v;
+    return v.kind === "int" && v.v >= 0 && v.v <= max;
+}
+function plainSearchExpr(x: X): bool {
+    if (x.op === SUB || x.op === EXISTS || x.op === INSUB || x.op === QUANTIFIED || x.op === OUTER) { return false; }
+    if (x.op === CALL) {
+        if (!x.s.startsWith("\u0001match:")) {
+            const f = scalar(x.s.asciiLowerCase());
+            if (f === undefined || f.volatile) { return false; }
+        }
+    } else if (x.fn >= 0) {
+        return false;
+    }
+    for (const k of x.kids) { if (!plainSearchExpr(k)) { return false; } }
+    return true;
+}
+/** Whether plan R is a bounded top-K MATCH search (constant LIMIT <= SEARCH_TOP_LIMIT with optional PROJECT wrappers
+ * over one matchSource SCAN/LOOKUP whose pushed WAND limit is also bounded, no subqueries or volatile calls).
+ * Runs directly via Conn.searchRead on the standing owner. */
+export function searchTopShape(r: Rel): bool {
+    let cur = r; let sawLimit = false;
+    while (cur.op === PROJECT || cur.op === LIMIT) {
+        if (cur.kids.length !== 1 || cur.pred.length > 0) { return false; }
+        if (cur.op === PROJECT) {
+            for (const x of cur.exprs) { if (!plainSearchExpr(x)) { return false; } }
+        } else {
+            if (sawLimit || cur.limit.length !== 1 || !boundedSearchCount(cur.limit[0])) { return false; }
+            if (cur.offset.length > 1 || (cur.offset.length === 1 && !boundedSearchCount(cur.offset[0]))) {
+                return false;
+            }
+            sawLimit = true;
+        }
+        cur = cur.kids[0];
+    }
+    if (!sawLimit) { return false; }
+    if ((cur.op !== SCAN && cur.op !== LOOKUP) || cur.kids.length !== 0) { return false; }
+    if (cur.cols.length === 0 || cur.cols[cur.cols.length - 1] >= 0) { return false; }
+    let foundMatch: Option<X> = undefined;
+    for (const p of cur.pred) {
+        const m = matchNode(p);
+        if (m !== undefined) {
+            if (foundMatch !== undefined) { return false; }
+            foundMatch = m;
+        }
+        if (!plainSearchExpr(p)) { return false; }
+    }
+    if (foundMatch === undefined) { return false; }
+    const m = foundMatch!;
+    if (m.kids.length < 3 || !boundedSearchCount(m.kids[2], SEARCH_TOP_LIMIT * 2)) { return false; }
+    if (cur.op === LOOKUP) {
+        for (const k of cur.keys) { if (!plainSearchExpr(k)) { return false; } }
+    }
+    return true;
+}
+/** Work-byte charge of output header against MAXBYTES, throwing ROW_CREDIT on overflow (matches rowsWorkBytes). */
+function searchHeaderBytes(r: Rel, maxBytes: i64): i64 throws DbError {
+    if (maxBytes < 0) { return 0; }
+    let bytes: i64 = 128;
+    if (maxBytes < bytes || r.out.length > (maxBytes - bytes) / 64) {
+        throw reasoned(ErrorKind.limit(), ROW_CREDIT, "statement result exceeds its admitted byte credit");
+    }
+    bytes += r.out.length * 64;
+    for (const o of r.out) {
+        const name = labelOf(o);
+        if (bytes > maxBytes - 64 || name.byteLength > (maxBytes - bytes - 64) / 2) {
+            throw reasoned(ErrorKind.limit(), ROW_CREDIT, "statement header exceeds its admitted byte credit");
+        }
+        bytes += 64 + name.byteLength * 2;
+    }
+    return bytes;
+}
+function chargeSearchRow(row: Vec<Value>, remaining: i64): i64 throws DbError {
+    try { return storedRowWork(row, remaining); } catch (error) {
+        if (error.code.kind === "limit") {
+            throw reasoned(ErrorKind.limit(), ROW_CREDIT, error.message);
+        }
+        throw error;
+    }
+}
+/** Direct execution of a bounded top-K MATCH plan inside the statement's fault boundary, charging rows as built. */
+export function Conn.searchRead(
+    self: mut Conn, e: mut Engine, ready: PreparedExecution, maxBytes: i64
+): Rows throws DbError {
+    const p = ready.plan; const ctx = ready.ctx;
+    const header = searchHeaderBytes(p.rel, maxBytes);
+    let layers: Vec<Rel> = [];
+    let cur = p.rel;
+    while (cur.op === PROJECT || cur.op === LIMIT) { layers.push(cur); cur = cur.kids[0]; }
+    const need = unaryNeed(p.rel, []);
+    const counting = need.length > 0 && !need.some(x => x);
+    const env: Env = { engine: e, tx: self.tx, ctx: ctx, works: [], trace: undefined };
+    const res = searchRows(env, cur, need, counting, maxBytes >= 0 ? maxBytes - header : -1);
+    let rows = res.rows;
+    if (counting) {
+        let blank: Vec<Value> = [];
+        for (const k of range(0, cur.cols.length)) { blank.push({ kind: "null" }); }
+        let used = header;
+        for (const k of range(0, res.count)) {
+            if (maxBytes >= 0) { used += chargeSearchRow(blank, maxBytes - used); }
+            rows.push(blank);
+        }
+    }
+    let idx = layers.length - 1;
+    while (idx >= 0) {
+        const layer = layers[idx];
+        if (layer.op === LIMIT) {
+            const lv = layer.limit[0].v;
+            const lim = lv.kind === "int" ? lv.v : 0;
+            let off: i64 = 0;
+            if (layer.offset.length === 1) {
+                const ov = layer.offset[0].v;
+                if (ov.kind === "int") { off = ov.v; }
+            }
+            if (off >= rows.length || lim <= 0) { rows = []; }
+            else {
+                const end = off + lim < rows.length ? off + lim : rows.length;
+                if (off > 0 || end < rows.length) { rows = rows.slice(off, end); }
+            }
+        } else {
+            let next: Vec<Vec<Value>> = []; let used = header;
+            for (const row of rows) {
+                let out: Vec<Value> = [];
+                for (const x of layer.exprs) {
+                    if (x.op === COL && x.a >= 0 && x.a < row.length) { out.push(row[x.a]); }
+                    else { out.push(evalRow(x, row, ctx)); }
+                }
+                if (maxBytes >= 0) { used += chargeSearchRow(out, maxBytes - used); }
+                next.push(out);
+            }
+            rows = next;
+        }
+        idx -= 1;
+    }
+    let names: Vec<string> = []; let ts: Vec<Type> = [];
+    for (const o of p.rel.out) { names.push(labelOf(o)); ts.push(o.ty); }
+    return { columns: names, types: ts, rows: rows, affected: 0, declared: declaredOf(p.rel.out) };
+}
+/** Runs Conn.searchRead inside the statement's fault boundary (isolated) against the backing's output byte credit. */
+function Conn.isolatedSearchRead(
+    self: mut Conn, e: mut Engine, ready: PreparedExecution, backing: mut StatementBacking
+): Rows throws DbError {
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            const mark = storedMark(actor, construction, e.grantHold());
+            const limit = budget.outputBytes;
+            let running: StoredRun = {conn: self, engine: e, backing: backing};
+            const out = isolated(running, mark, (h: mut StoredRun): Rows throws DbError => {
+                return h.conn.searchRead(h.engine, ready, limit);
+            });
+            self = running.conn; e = running.engine; backing = running.backing;
+            return out;
+        }
+    }
 }
 /** The primary-key physical operator of a prepared plan. Every delivery uses the same admitted context and read set. */
 export function Conn.pointRead(
@@ -1255,6 +1417,21 @@ export function Conn.selectDelivery(
             // A primary-key read of plain columns is one stored point read on the actor's page cache, as on the resident
             // path: a retained read built a query and a page cache for each such statement (0.8 ms, DB-POINT-READ-COST).
             if (plain && ready.plan.point.length > 0) { return self.pointRead(e, ready, backing); }
+            if (
+                plain
+                    && ready.plan.subs.length === 0
+                    && ready.plan.calls.length === 0
+                    && ready.plan.locks.length === 0
+                    && searchTopShape(ready.plan.rel)
+            ) {
+                let out: Option<Rows> = undefined; let failure: DbError | undefined = undefined;
+                try { out = self.isolatedSearchRead(e, ready, backing); } catch (error) { failure = error; }
+                if (failure !== undefined) {
+                    if (hasReason(failure, ROW_CREDIT)) { return self.retainedDelivery(e, ready, backing); }
+                    throw failure;
+                }
+                return out!;
+            }
             if (boundedRun(ready.plan)) { return self.storedDelivery(e, ready, plain, backing); }
             const mark = storedMark(actor, construction, e.grantHold());
             let running: StoredRun = {conn: self, engine: e, backing: backing};
@@ -1645,6 +1822,18 @@ export function Conn.queryBacking(
         const ready = self.preparePlanned(e, p, params, backing);
         if (ready === undefined) { return noRows(); }
         return self.pointRead(e, ready, backing);
+    }
+    if (
+        p.subs.length === 0
+            && p.seqs.length === 0
+            && p.calls.length === 0
+            && p.locks.length === 0
+            && !p.promotes
+            && searchTopShape(p.rel)
+    ) {
+        const ready = self.preparePlanned(e, p, params, backing);
+        if (ready === undefined) { return noRows(); }
+        return self.isolatedSearchRead(e, ready, backing);
     }
     if (self.target !== "" && p.subs.length === 0 && p.locks.length === 0 && p.calls.length === 0) {
         const rows = self.keyedRead(e, p, params, backing);
