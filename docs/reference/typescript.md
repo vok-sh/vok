@@ -61,7 +61,7 @@ or prior value as in JavaScript. You cannot assign to a `const`. `let x: T;` dec
 optional fields, functions too, are `undefined`), where TypeScript refuses a read before the first assignment. A
 class instance has no zero value, so `let c: C;` is an error.
 
-A `const` made from an object or array literal can change one step in: `o.f = x`, `v[i] = x`, `v.push(x)`. This is
+A `const` made from an object or array literal can change one step in: `o.f = x`, `v[i] = x`, `v.push(x)`. `Object.is` compares numbers with IEEE-754 SameValue (`NaN` equals `NaN`, `+0` and `-0` differ), compares other scalars with `===`, and refuses records and arrays in `.ts` files. `Object.keys`, `Object.values`, and `Object.entries` work on `Record<K, V>` (`Map`) and on records whose required fields share one type (refusing mixed or optional-field records). `Object.fromEntries` builds a `Record<K, V>`, and `Object.assign` works with an object literal target (`Object.assign({}, a, b)`) or a `Record<K, V>` target. This is
 allowed only when nothing else holds the value: no other name, argument or lambda. A `return` or a spread may hold it.
 Otherwise the `const` stays constant, because a copy would not see the change that TypeScript shows.
 
