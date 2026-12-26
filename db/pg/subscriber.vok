@@ -19,6 +19,7 @@
 // stream skips a table's changes before its copy's LSN), and a statement never waits for the publisher (the worker
 // does what the statement noted: subscription.vok SETUP).
 import {Stream} from "vok/system";
+import * as Memory from "vok/memory";
 import * as Task from "vok/task";
 import * as Pg from "vok/sql/postgres";
 import {parseI64, writeU64BE, unsigned, quoteIdentifier, quoteLiteral as literal} from "vok/text";
@@ -31,10 +32,14 @@ import {local} from "./resolver.vok";
 
 /** A subscription as pg_subscription shows it. */
 type Sub = { name: string; conninfo: string; slot: string; publications: Vec<string>; origin: string; disableOnError: bool; };
+/** The publisher streams currently open in one apply worker, shared only between the supervisor and worker tasks on
+ * the same thread (Stream handles are thread-local). Once `closed` is true, the supervisor has already disposed every
+ * registered stream, so the worker skips closing them again and stops at once on any new connection. */
+export type OpenStreams = { closed: bool; streams: Vec<Stream>; };
 /** A running worker: what it was started for, and its orders: 0 run, 1 stop (disabled or changed), 2 the subscription
- * was dropped (the slot at the publisher goes too). `streams` holds the publisher's stream while it reads it, which
- * the supervisor closes to stop it at once. */
-type Worker = { sub: Sub; order: Task.Cell<i64>; streams: Task.Cell<Vec<Stream>>; task: Task.Task<i64>; };
+ * was dropped (the slot at the publisher goes too). `streams` holds the publisher's open streams while the worker reads
+ * them, which the supervisor closes to stop it at once. */
+type Worker = { sub: Sub; order: Task.Cell<i64>; streams: Ref<OpenStreams>; task: Task.Task<i64>; };
 /** A table of the publisher as the stream names it: its columns, and which are of its replica identity. */
 type Relation = { table: string; note: string; columns: Vec<string>; keys: Vec<bool>; full: bool; };
 /** A column of a tuple: null, unchanged (a TOAST value the publisher did not send) or its text. */
@@ -156,7 +161,7 @@ export function supervise(options: Options, token: bytes, changed: Task.Cell<i64
                 const now = wanted.get(name);
                 if (now !== undefined) { if (same(now, w.sub)) { continue; } }
                 w.order.store(listed.has(name) ? 1 : 2);
-                for (const st of w.streams.load()) { st.dispose(); }
+                closeStreams(w.streams);
                 // Join the previous apply worker before respawning a replacement for the same subscription.
                 Task.ended(w.task);
                 running.delete(name);
@@ -164,7 +169,8 @@ export function supervise(options: Options, token: bytes, changed: Task.Cell<i64
             for (const name of wanted.keys()) {
                 if (running.has(name)) { continue; }
                 const sub = wanted.get(name)!;
-                const order = Task.cell<i64>(0); const streams = Task.cell<Vec<Stream>>([]);
+                const order = Task.cell<i64>(0);
+                const streams = Memory.create<OpenStreams>({ closed: false, streams: [] });
                 const task = Task.spawn((): i64 => { work(options, token, sub, order, streams); return 0; });
                 running.set(name, { sub: sub, order: order, streams: streams, task: task });
             }
@@ -173,7 +179,7 @@ export function supervise(options: Options, token: bytes, changed: Task.Cell<i64
         for (const name of running.keys()) {
             const w = running.get(name)!;
             w.order.store(1);
-            for (const st of w.streams.load()) { st.dispose(); }
+            closeStreams(w.streams);
             Task.ended(w.task);
         }
         const closing = session;
@@ -184,7 +190,7 @@ export function supervise(options: Options, token: bytes, changed: Task.Cell<i64
 const RETRY_MS: i64 = 5000;
 /** The worker of SUB until ORDER stops it: after a failure it starts again in 5 s from the subscription's progress, or
  * with disable_on_error disables the subscription. */
-function work(options: Options, token: bytes, sub: Sub, order: Task.Cell<i64>, streams: Task.Cell<Vec<Stream>>): void {
+function work(options: Options, token: bytes, sub: Sub, order: Task.Cell<i64>, streams: Ref<OpenStreams>): void {
     while (order.load() === 0) {
         try { follow(options, token, sub, order, streams); } catch (e) {
             if (order.load() !== 0) { break; }
@@ -208,8 +214,41 @@ function work(options: Options, token: bytes, sub: Sub, order: Task.Cell<i64>, s
         } catch (e) { console.log(`vokdb: subscription ${sub.name}: its slot at the publisher stays: ${e.message}`); }
     }
 }
+/** Registers STREAM in BOX while BOX is still open. Returns false if closeStreams already ran. */
+export function registerStream(box: Ref<OpenStreams>, stream: Stream): bool {
+    let state = Memory.take(box);
+    let added = false;
+    if (!state.closed) { state.streams.push(stream); added = true; }
+    Memory.store(box, state);
+    return added;
+}
+/** Removes one entry matching STREAM from BOX. Returns true when STREAM was still present (caller still owns disposing
+ * it), or false when closeStreams already took and disposed it. */
+export function unregisterStream(box: Ref<OpenStreams>, stream: Stream): bool {
+    let state = Memory.take(box);
+    let owned = false;
+    let kept: Vec<Stream> = [];
+    for (const st of state.streams) {
+        if (!owned && st.handle() === stream.handle()) { owned = true; continue; }
+        kept.push(st);
+    }
+    state.streams = kept;
+    Memory.store(box, state);
+    return owned;
+}
+/** Marks BOX closed, empties its registered streams in one non-waiting step, and disposes each of them once. */
+export function closeStreams(box: Ref<OpenStreams>): void {
+    let state = Memory.take(box);
+    state.closed = true;
+    const toClose = state.streams;
+    state.streams = [];
+    Memory.store(box, state);
+    for (const st of toClose) { st.dispose(); }
+}
+/** Whether closeStreams has already closed BOX (so the worker must stop touching registered publisher streams). */
+export function streamsClosed(box: Ref<OpenStreams>): bool { return Memory.load(box).closed; }
 function follow(
-    options: Options, token: bytes, sub: Sub, order: Task.Cell<i64>, streams: Task.Cell<Vec<Stream>>
+    options: Options, token: bytes, sub: Sub, order: Task.Cell<i64>, streams: Ref<OpenStreams>
 ): bool throws Pg.PgError {
     const l = local(options, token);
     try {
@@ -217,20 +256,25 @@ function follow(
         // this side do not run again.
         l.exec("SET session_replication_role = replica");
         const r = publisher(sub.conninfo);
-        streams.store([Pg.streamOf(r)]);
-        try { return followOn(l, r, sub, order, streams); } finally { streams.store([]); r.dispose(); }
+        const rStream = Pg.streamOf(r);
+        if (!registerStream(streams, rStream)) { r.dispose(); return true; }
+        try { return followOn(l, r, sub, order, streams); } finally {
+            if (unregisterStream(streams, rStream)) { r.dispose(); }
+        }
     } finally { l.dispose(); }
 }
 function followOn(
-    l: Pg.Connection, r: Pg.Connection, sub: Sub, order: Task.Cell<i64>, streams: Task.Cell<Vec<Stream>>
+    l: Pg.Connection, r: Pg.Connection, sub: Sub, order: Task.Cell<i64>, streams: Ref<OpenStreams>
 ): bool throws Pg.PgError {
     let asked = notes(l, "setup", sub.name).get(sub.name) ?? "";
+    if (order.load() !== 0 || streamsClosed(streams)) { return true; }
     if (asked.includes("s")) {
         try { r.exec(`CREATE_REPLICATION_SLOT ${quoteIdentifier(sub.slot)} LOGICAL pgoutput NOEXPORT_SNAPSHOT`); } catch (e) {
             if (e.sqlstate !== "42710") { throw e; }
         }
         asked = asked.replaceAll("s", "");
         l.exec(note("setup", sub.name, asked));
+        if (order.load() !== 0 || streamsClosed(streams)) { return true; }
     }
     // The tables the publications hold now; those this side does not follow yet are copied when a statement asked.
     let names: Vec<string> = []; for (const p of sub.publications) { names.push(literal(p)); }
@@ -255,6 +299,7 @@ function followOn(
         if (order.load() !== 0) { return true; }
         l.exec(note("setup", sub.name, ""));
     }
+    if (order.load() !== 0 || streamsClosed(streams)) { return true; }
     const start = parseI64(followed.get(sub.name) ?? "0").valueOr(0);
     let pubs: Vec<string> = []; for (const p of sub.publications) { pubs.push(quoteIdentifier(p)); }
     let more = ""; if (sub.origin === "none") { more = ", origin 'none'"; }
@@ -266,7 +311,7 @@ function followOn(
     );
     let relations = new Map<i64, Relation>();
     let statements: Vec<string> = []; let final: i64 = 0; let flushed = start; let told = Task.now();
-    while (order.load() === 0) {
+    while (order.load() === 0 && !streamsClosed(streams)) {
         const m = r.receive();
         if (m.tag === Pg.ERROR_RESPONSE) { throw Pg.errorOf(m.data); }
         if (m.tag === Pg.COPY_DONE) { return true; }
@@ -320,6 +365,7 @@ function followOn(
             }
         }
         if (reply) {
+            if (order.load() !== 0 || streamsClosed(streams)) { return true; }
             let s = b""; s.push(114u);
             writeU64BE(s, unsigned(flushed, 64)); writeU64BE(s, unsigned(flushed, 64)); writeU64BE(s, unsigned(flushed, 64));
             writeU64BE(s, unsigned(sys.time() * 1000 - EPOCH_US, 64)); s.push(0u);
@@ -347,13 +393,11 @@ function apply(l: Pg.Connection, statements: Vec<string>, progress: string): boo
 /** Copies TABLE of the publisher here in one snapshot and notes the LSN the snapshot ends at (KEY's origin note), in
  * the transaction of the rows; that LSN. The slot that made the snapshot is temporary and goes when the copy is done. */
 function copy(
-    l: Pg.Connection, sub: Sub, table: string, key: string, streams: Task.Cell<Vec<Stream>>
+    l: Pg.Connection, sub: Sub, table: string, key: string, streams: Ref<OpenStreams>
 ): i64 throws Pg.PgError {
     const s = publisher(sub.conninfo);
-    const prevStreams = streams.load();
-    let withCopy = prevStreams.slice(0, prevStreams.length);
-    withCopy.push(Pg.streamOf(s));
-    streams.store(withCopy);
+    const sStream = Pg.streamOf(s);
+    if (!registerStream(streams, sStream)) { s.dispose(); throw fault("subscription stopped"); }
     const slot = `${sub.slot.byteSlice(0, 40)}_sync_${i64(key.hash() >> 34u)}`;
     try {
         s.exec("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ");
@@ -373,9 +417,11 @@ function copy(
                 while (true) { if (l.receive().tag === Pg.READY_FOR_QUERY) { break; } }
                 throw error;
             }
+            if (streamsClosed(streams)) { throw fault("subscription stopped"); }
             s.send(Pg.QUERY, utf8(`COPY ${table} TO STDOUT\u0000`));
             let failure: Option<Pg.PgError> = undefined;
             while (true) {
+                if (streamsClosed(streams)) { throw fault("subscription stopped"); }
                 const m = s.receive();
                 if (m.tag === Pg.COPY_DATA) { l.send(Pg.COPY_DATA, m.data); }
                 else if (m.tag === Pg.ERROR_RESPONSE) { failure = Pg.errorOf(m.data); }
@@ -395,15 +441,17 @@ function copy(
             try { l.exec("ROLLBACK"); } catch {}
             throw e;
         }
+        if (streamsClosed(streams)) { throw fault("subscription stopped"); }
         s.exec("COMMIT");
         return at;
     } catch (e) {
-        try { s.exec("ROLLBACK"); } catch {}
+        if (!streamsClosed(streams)) { try { s.exec("ROLLBACK"); } catch {} }
         throw e;
     } finally {
-        streams.store(prevStreams);
-        try { s.exec(`DROP_REPLICATION_SLOT ${quoteIdentifier(slot)}`); } catch {}
-        s.dispose();
+        if (unregisterStream(streams, sStream)) {
+            try { s.exec(`DROP_REPLICATION_SLOT ${quoteIdentifier(slot)}`); } catch {}
+            s.dispose();
+        }
     }
 }
 
