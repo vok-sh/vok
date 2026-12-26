@@ -110,7 +110,7 @@ import {base64Encode, parseI64, writeU16BE, writeU32BE, writeU64LE, signed, unsi
 import * as Profile from "vok/profile";
 import {writer} from "@vok/model/core/parquet";
 import {
-    HANDED, INLINE_SYNCS, KEY_READS, LOCAL_READS, LOCAL_RERUNS, LOCKED_POINTS, LOOP_RESTARTED_MS, LOOP_RESTARTS, Meter, PLAIN_UNITS,
+    CHECKPOINTS, HANDED, INLINE_SYNCS, KEY_READS, LOCAL_READS, LOCAL_RERUNS, LOCKED_POINTS, LOOP_RESTARTED_MS, LOOP_RESTARTS, Meter, PLAIN_UNITS,
     REQUEST_FAULTS, ENGINE_REOPENS, SPARE_LOOPS
 } from "../core/metrics.vok";
 import {CopyFormat, copyFormat, copyLine, copyRowWorkBytes, COPY_BATCH} from "../sql/copy.vok";
@@ -157,6 +157,9 @@ import {
     ACTOR_TEMPORARY_BYTES,
     Archiving,
     BACKEND_PROXY_BYTES,
+    CHECKPOINT_DONE,
+    CHECKPOINT_TIMEOUT,
+    CHECKPOINT_WAIT,
     DataReceipt,
     ENGINE,
     FORWARD,
@@ -1393,7 +1396,10 @@ function newServer(
         refusedAt: 0,
         refusedSince: 0,
         syncDue: false,
-        logSync: Memory.create<LogSync>({pending: undefined, ackedEnd: 0, handle: undefined, handleStart: -1, ckptSynced: false}),
+        logSync: Memory.create<LogSync>({
+            pending: undefined, ackedEnd: 0, handle: undefined, handleStart: -1,
+            ckptSynced: false, ckptWanted: 0, ckptPlanned: 0, ckptDone: 0
+        }),
         holding: [],
         role: role,
         inner: inner,
@@ -1755,6 +1761,7 @@ function storageFailed(s: mut Server, why: string): void {
                     || s.clients[i].awaitCommit
                     || s.clients[i].awaitRead
                     || retained
+                    || s.clients[i].lock.startsWith(CHECKPOINT_WAIT)
                     || s.clients[i].copying.length > 0
                     || s.clients[i].conn.explicit
             )
@@ -2011,7 +2018,15 @@ function runClient(s: mut Server, slot: i64): void {
 function settleActivity(s: mut Server, slot: i64): void {
     if (!s.clients[slot].live || !s.clients[slot].ownsBackend) { return; }
     const relay = s.clients[slot].relay;
-    if (s.clients[slot].parked) { s.shared.board.waits(slot, s.clients[slot].lock !== "" && !s.clients[slot].lock.startsWith(JOIN_WAIT)); return; }
+    if (s.clients[slot].parked) {
+        s.shared.board.waits(
+            slot,
+            s.clients[slot].lock !== ""
+                && !s.clients[slot].lock.startsWith(JOIN_WAIT)
+                && !s.clients[slot].lock.startsWith(CHECKPOINT_WAIT)
+        );
+        return;
+    }
     if (relay.outstanding > 0 || s.clients[slot].pending !== undefined) { return; }
     let state = IDLE;
     if (s.role === FORWARD) {
@@ -2441,10 +2456,11 @@ function settle(s: mut Server): void {
     // used to wait for its own with the loop stopped. Without a wake stream the sync stays inline, and so it does when
     // nothing else waits for this loop (syncHere).
     let failed: Option<DbError> = undefined;
+    let wanted = false;
     const actor = s.storage;
     if (actor !== undefined) {
         let storage = Memory.take(actor);
-        const wanted = syncWanted(s);
+        wanted = syncWanted(s);
         const here = wanted && s.poke !== undefined && s.e.unsynced() && syncHere(s);
         if (here) { s.e.metrics.add(INLINE_SYNCS, 1); }
         // The box is stored even when the write or sync fails: the failure is kept and handled below.
@@ -2460,11 +2476,12 @@ function settle(s: mut Server): void {
         } finally {
             Memory.store(s.storage!, storage);
         }
-        if (failed === undefined && s.poke !== undefined && wanted) { startSync(s); }
     }
     if (failed !== undefined) { settleFailedWrite(s); const why = s.e.failed; storageFailed(s, why); return; }
     s.written = s.e.clock; s.writtenEnd = s.e.log.end;
+    // Run checkpoints before scheduling a new commit sync so a steady write stream does not starve a pending checkpoint.
     checkpoints(s);
+    if (actor !== undefined && s.poke !== undefined && wanted && s.e.failed === "") { startSync(s); }
     publish(s);
     for (const slot of s.holding) {
         if (s.clients[slot].live && s.clients[slot].awaitCommit && s.clients[slot].heldLsn === 0) {
@@ -2473,6 +2490,8 @@ function settle(s: mut Server): void {
     }
     receipts(s);
     wake(s);
+    wakeStalled(s);
+    wakeCheckpoints(s);
 }
 /** Whether a sync is due: a commit asked for one (flush), a reply waits for one, or a standby streams only synced bytes. */
 function syncWanted(s: Server): bool {
@@ -2486,8 +2505,9 @@ function syncWanted(s: Server): bool {
 function syncHere(s: Server): bool {
     // A native commit (an app's Db) never syncs on the loop: the app's reads come at any moment, and one that came during
     // a slow sync waited for it with every other (a page's 504 under a busy disk).
+    const ls = Memory.load(s.logSync);
     if (!s.options.synchronousCommit || syncPending(s) !== undefined || s.e.open.size() > 0 || s.set.queued()
-        || s.dataReplies.length > 0) {
+        || s.dataReplies.length > 0 || ls.ckptWanted > ls.ckptPlanned) {
         return false;
     }
     let waiting: i64 = 0;
@@ -2629,6 +2649,10 @@ function clearSync(s: Server): void {
     let state = Memory.take(s.logSync);
     const ended = state.pending;
     state.pending = undefined;
+    state.ckptSynced = false;
+    // Keep checkpoint generations monotonic across engine reopens so no surviving waiter can stall on a reset counter.
+    state.ckptWanted = state.ckptPlanned;
+    state.ckptDone = state.ckptPlanned;
     Memory.store(s.logSync, state);
     if (ended !== undefined) { ended.done.dispose(); }
 }
@@ -3154,17 +3178,30 @@ function dropFarSlots(s: mut Server): void {
 }
 /** A checkpoint syncs at most this many log bytes on the loop (Log.rotate); more go to the sync task first. */
 const CHECKPOINT_SYNC_BYTES: i64 = 1048576;
+/** Records that the planned checkpoint finished (published or overtaken with nothing new). */
+function checkpointFinished(s: Server): void {
+    let ls = Memory.take(s.logSync);
+    if (ls.ckptDone < ls.ckptPlanned) { ls.ckptDone = ls.ckptPlanned; }
+    Memory.store(s.logSync, ls);
+}
 function checkpoints(s: mut Server): void {
-    // A checkpoint can start a new log file: never while a sync of the current one runs (startSync).
+    // A checkpoint can start a new log file: never while a sync of the current one runs (startSync),
+    // or while a standby is mid-receive of a multi-chunk commit (log.received > log.end).
     if (syncPending(s) !== undefined) { return; }
     if (s.e.publishBusy()) { return; }
+    if (s.e.log.received > s.e.log.end) { return; }
     const job = s.job;
     if (job !== undefined) {
         if (job.done.load() === 0) { return; }
         s.job = undefined;
         let d: Done;
         try { d = awaitJob(job); } catch (why) {
-            if (jobLean(s, why)) { return; }
+            if (jobLean(s, why)) {
+                let ls = Memory.take(s.logSync);
+                ls.ckptPlanned = ls.ckptDone;
+                Memory.store(s.logSync, ls);
+                return;
+            }
             s.e.stop(why); storageFailed(s, why); return;
         }
         readersOf(s);
@@ -3177,12 +3214,20 @@ function checkpoints(s: mut Server): void {
                 const wrote = s.e.beginPublish(d);
                 if (wrote !== undefined) { submitCheckpoint(poke, s.e.dir, d, wrote); return; }
             }
-        } catch { const why = s.e.failed; storageFailed(s, why); return; }
+        } catch (err) {
+            if (s.e.failed === "") { s.e.stop(`checkpoint failed: ${err.message}`); }
+            const why = s.e.failed; storageFailed(s, why); return;
+        }
+        checkpointFinished(s);
         republish(s);
     }
     if (s.e.cold[0].publishing !== undefined) {
         readersOf(s);
-        try { s.e.endPublish(); } catch { const why = s.e.failed; storageFailed(s, why); return; }
+        try { s.e.endPublish(); } catch (err) {
+            if (s.e.failed === "") { s.e.stop(`checkpoint failed: ${err.message}`); }
+            const why = s.e.failed; storageFailed(s, why); return;
+        }
+        checkpointFinished(s);
         // A join or a merge changes the segments without a commit: the readers take a view of the new ones, and the old
         // ones go once none reads them.
         republish(s);
@@ -3194,7 +3239,9 @@ function checkpoints(s: mut Server): void {
     if (s.options.slotKeep > 0 && !s.e.standby && s.e.failed === "") { dropFarSlots(s); }
     if (s.e.failed !== "") { return; }
     if (s.poke !== undefined && s.e.log.dirNeedsSync()) { startSync(s); return; }
-    if (!s.e.checkpointDue() && !s.e.joinDue()) { return; }
+    const requested = Memory.load(s.logSync).ckptWanted > Memory.load(s.logSync).ckptPlanned;
+    if (!requested && !s.e.checkpointDue() && !s.e.joinDue()) { return; }
+    if (s.e.unsynced() || s.e.heated()) { s.poked = true; return; }
     // A voter never checkpoints past what a majority holds: a rejoin cuts its log where its new leader's leaves it, at or
     // past that point (replica.vok rejoin), and cannot cut a tail that a checkpoint holds.
     if (peersOf(s).length > 0 && commitPoint(s) < s.e.log.end) { return; }
@@ -3219,6 +3266,9 @@ function checkpoints(s: mut Server): void {
         const why = s.e.failed; if (why !== "") { storageFailed(s, why); }
     }
     if (planned === undefined) { return; }
+    let markPlan = Memory.take(s.logSync);
+    markPlan.ckptPlanned = markPlan.ckptWanted;
+    Memory.store(s.logSync, markPlan);
     const plan = planned;
     // The cells give the plan's merges their room before its thread asks for it (Engine.holdMergeRoom).
     if (s.e.mergeHeld() > 0) { s.e.evictCold(); republish(s); }
@@ -3233,11 +3283,11 @@ function checkpoints(s: mut Server): void {
     }
     const done = Task.lasting<i64>(0); const fault = Task.lasting<string>("");
     const folder = s.e.cold[0].folder; const lean = s.e.cold[0].lean;
-    // The checkpoint runs on a thread that this job's thread joins: a fault there (R011 at the memory limit) ends
-    // the inner thread, the outer one sets DONE and the loop reports the fault. A fault of a lone thread left DONE
-    // at 0, and no checkpoint or eviction ran again. (A task spawned and joined in the thread made each checkpoint
-    // start a scheduler.)
-    const t = Task.thread((): Option<Done> => {
+    const poke2 = s.poke;
+    // The checkpoint runs on an OS thread joined by a cooperative task on this scheduler: a fault on the thread
+    // (including R011 at the memory limit or OS thread creation failure) is caught here, records DONE and FAULT,
+    // and wakes the loop via poke without leaving an untracked thread or unjoined watcher.
+    const task = Task.spawn((): Option<Done> => {
         try {
             // A checkpoint is what gives memory back (a flushed delta leaves memory for its file, the log is cut). The
             // one after a checkpoint that ended at the memory limit makes no merge and no join (Engine.leanCheckpoint),
@@ -3249,13 +3299,15 @@ function checkpoints(s: mut Server): void {
                 return runCheckpointOn(folder, plan);
             }).join();
             done.store(1);
+            if (poke2 !== undefined) { try { poke2.write(b"p"); } catch {} }
             return ran;
         } catch (f) {
             fault.store(f.message); done.store(-f.code);
+            if (poke2 !== undefined) { try { poke2.write(b"p"); } catch {} }
             return undefined;
         }
     });
-    s.job = { thread: t, done: done, fault: fault };
+    s.job = { task: task, done: done, fault: fault };
 }
 /** Whether a checkpoint that failed with WHY ended at the memory limit and the engine goes on: its plan is dropped and
  * the next checkpoint merges nothing (Engine.leanCheckpoint). */
@@ -3276,7 +3328,7 @@ function submitCheckpoint(poke: Stream, dir: Disk, d: Done, wrote: Task.Cell<str
         wrote.store(ended); try { poke.write(b"p"); } catch {} return 0;
     });
 }
-/** The result of JOB once its thread ended (a stop waits for it), or why it failed. Its cells end
+/** The result of JOB once its task ended (a stop waits for it), or why it failed. Its cells end
  * here: the engine's loop, which made them, never ends, and each checkpoint left them. */
 function awaitJob(job: Job): Done throws string {
     try { return jobDone(job); } finally { job.done.dispose(); job.fault.dispose(); }
@@ -3287,10 +3339,10 @@ function leaveCheckpoint(s: mut Server): void throws string {
     if (running !== undefined) { awaitJob(running); }
     if (left.ended !== "" && left.ended !== "written") { throw left.ended; }
 }
-/** The checkpoint of JOB's thread once it ended, or why it failed: a fault of its thread or of its task. */
+/** The checkpoint of JOB's task once it ended, or why it failed: a fault of its thread or of its task. */
 function jobDone(job: Job): Done throws string {
     let ran: Option<Done> = undefined;
-    try { ran = job.thread.join(); } catch (f) { throw `checkpoint failed: ${f.described()}`; }
+    try { ran = Task.join(job.task); } catch (f) { throw `checkpoint failed: ${f.described()}`; }
     if (ran !== undefined) { return ran; }
     const code = -job.done.load();
     // Where the memory is (Memory.census), so the report names what filled the limit.
@@ -3367,12 +3419,61 @@ function wakeStalled(s: mut Server): void {
         s.clients[i].parked = false; s.clients[i].lock = ""; runClient(s, i);
     }
 }
+/** Reruns clients whose CHECKPOINT statement waited for the background checkpoint to complete. */
+function wakeCheckpoints(s: mut Server): void {
+    const ls0 = Memory.load(s.logSync);
+    const done = ls0.ckptDone;
+    const planned = ls0.ckptPlanned;
+    const now = Task.now();
+    const voter = peersOf(s).length > 0;
+    for (const i of range(0, s.clients.length)) {
+        if (!s.clients[i].live || !s.clients[i].parked || !s.clients[i].lock.startsWith(CHECKPOINT_WAIT)) { continue; }
+        const rest = s.clients[i].lock.byteSlice(CHECKPOINT_WAIT.byteLength, s.clients[i].lock.byteLength);
+        const need = parseI64(rest).valueOr(0);
+        if (need > 0 && done >= need) {
+            s.clients[i].parked = false;
+            s.clients[i].lock = "";
+            s.clients[i].deadline = 0;
+            s.clients[i].conn.blocked = CHECKPOINT_DONE;
+            runClient(s, i);
+            continue;
+        }
+        // Only time out before this request's checkpoint has been planned; an already-running checkpoint finishes normally.
+        if (voter && need > planned && s.clients[i].deadline > 0 && now >= s.clients[i].deadline && commitPoint(s) < s.e.log.end) {
+            s.clients[i].parked = false;
+            s.clients[i].lock = "";
+            s.clients[i].deadline = 0;
+            s.clients[i].conn.blocked = CHECKPOINT_TIMEOUT;
+            runClient(s, i);
+        }
+    }
+    // Check waiters in a fresh pass after runClient reruns: a multi-statement batch like "CHECKPOINT; CHECKPOINT"
+    // may have re-parked on a new request during runClient above.
+    let anyWaiting = false;
+    for (const i of range(0, s.clients.length)) {
+        if (s.clients[i].live && s.clients[i].parked && s.clients[i].lock.startsWith(CHECKPOINT_WAIT)) {
+            anyWaiting = true;
+            break;
+        }
+    }
+    if (!anyWaiting) {
+        let ls = Memory.take(s.logSync);
+        if (ls.ckptWanted > ls.ckptPlanned) { ls.ckptWanted = ls.ckptPlanned; }
+        Memory.store(s.logSync, ls);
+    }
+}
 /** Reruns the parked clients whose table a commit wrote or whose lock is free. */
 function wake(s: mut Server): void {
     for (const i of range(0, s.clients.length)) {
         if (!s.clients[i].live || !s.clients[i].parked) { continue; }
-        // A wait for a foreign server ends by its answer alone (wakeRemote), one for a checkpoint with it (wakeStalled).
-        if (s.clients[i].lock === REMOTE_WAIT || s.clients[i].lock.startsWith(JOIN_WAIT)) { continue; }
+        // A wait for a foreign server ends by its answer alone (wakeRemote), one for a checkpoint with it (wakeStalled / wakeCheckpoints).
+        if (
+            s.clients[i].lock === REMOTE_WAIT
+                || s.clients[i].lock.startsWith(JOIN_WAIT)
+                || s.clients[i].lock.startsWith(CHECKPOINT_WAIT)
+        ) {
+            continue;
+        }
         if (s.clients[i].lock !== "") {
             // A wait for a commit to become durable (Engine.lockRows) ends when a sync covers it.
             // When another transaction took the row meanwhile, the wait becomes one for its row lock: every client that
@@ -3440,12 +3541,14 @@ function timeouts(s: mut Server): void {
                 }
             } finally { Memory.store(s.storage!, storage); }
         }
-        checkpoints(s); receipts(s); wakeStalled(s);
+        checkpoints(s); receipts(s);
         if (s.e.failed === "") {
             if (s.e.finishFlushes()) { republish(s); }
             s.e.analyzeStale();
             if (s.role === ENGINE) { publish(s); }
         }
+        wakeStalled(s);
+        wakeCheckpoints(s);
     }
     if (s.role === ENGINE && s.options.archive !== "" && s.e.failed === "" && now >= Memory.load(s.archiving).at) {
         let archiving = Memory.take(s.archiving);
@@ -3631,6 +3734,7 @@ function resumePg(s: mut Server, slot: i64, out: mut bytes, answer: bool): void 
     try { done = stepPgRequest(s, slot, request, out); } catch (stepError) { failure = stepError; }
     if (failure !== undefined) {
         const error = failure;
+        if (s.clients[slot].conn.blocked.startsWith(CHECKPOINT_WAIT)) { s.clients[slot].conn.blocked = ""; }
         if (error.code.kind === "cancelled") { resetPgCancellation(s, slot); }
         try {
             closePgState(s, slot, request, true);
@@ -4569,7 +4673,8 @@ function stepPgUnit(s: mut Server, slot: i64, unit: mut PgUnit, out: mut bytes):
             if (park(s, slot, owned.rows, owned.changesFound())) {
                 closeStatement(s, owned);
                 if (unit.statements.length > 1 && s.clients[slot].conn.blocked !== "" && s.clients[slot].conn.blocked !== REMOTE_WAIT
-                    && !s.clients[slot].conn.blocked.startsWith(JOIN_WAIT)) {
+                    && !s.clients[slot].conn.blocked.startsWith(JOIN_WAIT)
+                    && !s.clients[slot].conn.blocked.startsWith(CHECKPOINT_WAIT)) {
                     s.clients[slot].parked = false;
                     s.e.abandon(s.clients[slot].conn.tx);
                     s.clients[slot].conn.blocked = "";
@@ -5143,7 +5248,51 @@ function statementRun(
     publishMetrics(s, sql);
     let stored: Option<StoredStatement> = undefined;
     let failure: Option<DbError> = undefined;
-    if (st.op === "backup" || st.op === "replication") {
+    if (
+        st.op === "maintain"
+            && st.name === "checkpoint"
+            && s.role === ENGINE
+            && s.poke !== undefined
+            && !s.clients[slot].conn.aborted
+    ) {
+        if (s.e.failed !== "") { throw dbError({ kind: "stopped" }, s.e.failed); }
+        if (s.clients[slot].conn.blocked === CHECKPOINT_TIMEOUT) {
+            s.clients[slot].conn.blocked = "";
+            throw dbError(
+                { kind: "sqlstate", state: "08007" },
+                "checkpoint timed out waiting for standby quorum receipt"
+            );
+        }
+        // Match Conn.statementRun bookkeeping so SET TRANSACTION READ WRITE still fails after CHECKPOINT.
+        s.clients[slot].conn.currvals.set("\u0001queried", 1);
+        let grant = Option.none<ResourceLease>();
+        try {
+            const lease = ResourceContext.scoped(s.transport).reserve(s.policy.queryBytes, 0);
+            grant = Option.some(lease);
+        } catch (error) { throw dbError(ErrorKind.limit(), error.message()); }
+        if (s.clients[slot].conn.blocked === CHECKPOINT_DONE) {
+            s.clients[slot].conn.blocked = "";
+        } else {
+            s.e.metrics.add(CHECKPOINTS, 1);
+            let ls = Memory.take(s.logSync);
+            const need = ls.ckptPlanned + 1;
+            if (ls.ckptWanted < need) { ls.ckptWanted = need; }
+            Memory.store(s.logSync, ls);
+            s.clients[slot].conn.blocked = `${CHECKPOINT_WAIT}${need}`;
+            if (peersOf(s).length > 0) { s.clients[slot].deadline = Task.now() + s.options.syncTimeout; }
+            s.poked = true;
+        }
+        stored = {
+            rows: { columns: [], types: [], rows: [], affected: 0, declared: [] },
+            lease: grant!,
+            retainedWorkBytes: 0,
+            released: false,
+            closed: false,
+            read: Option.none(),
+            issuer: Option.none(),
+            cleanupLease: Option.none()
+        };
+    } else if (st.op === "backup" || st.op === "replication") {
         let credit = s.policy.queryBytes;
         if (st.op === "replication" && (st.name === "file" || st.name === "log")) { credit = CHUNK * 4; }
         // BASE returns label/file names. The backup owner admits its checkpoint separately.
