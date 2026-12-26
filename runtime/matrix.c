@@ -256,6 +256,7 @@ typedef struct {
 typedef struct Vok_Mx4Pool Vok_Mx4Pool;
 struct Vok_Mx4Pool {
     Vok_Mx4Pool *next_active;
+    uint64_t id;
     void *owner_world;
     volatile int32_t *bell;
     const Vok_Mx4Layer *layers;
@@ -264,6 +265,7 @@ struct Vok_Mx4Pool {
     int64_t n_layers, e_dim, ffn;
     float clamp;
     int n_threads;
+    int workers_started;
     int has_avx512, has_avx2;
     float ue8m0[256];
     float ue8m0_half[256];
@@ -279,9 +281,13 @@ struct Vok_Mx4Pool {
 
     pthread_t *workers;
     pthread_t watcher;
+    int watcher_started;
     pthread_mutex_t mu;
     pthread_cond_t cv;
     volatile int stop;
+    volatile int watcher_alive;
+    volatile int failed; /* 0 = ok, 2 = invalid request / alloc failure, 3 = watcher dead, 4 = worker dead */
+    volatile int workers_dead;
     volatile int sleeping;
     volatile uint32_t gen;
     volatile int phase; /* 0 = up, 1 = down, 2 = whole expert */
@@ -292,6 +298,7 @@ struct Vok_Mx4Pool {
 
 static pthread_mutex_t vok_mx4_active_mu = PTHREAD_MUTEX_INITIALIZER;
 static Vok_Mx4Pool *vok_mx4_active_head = NULL;
+static uint64_t vok_mx4_next_id = 0;
 static pthread_once_t vok_mx4_atexit_once = PTHREAD_ONCE_INIT;
 static void mx4_register_atexit(void) { atexit(vok_math_mx4_moe_stop_all); }
 
@@ -300,9 +307,9 @@ static void mx4_pool_destroy(Vok_Mx4Pool *p) {
     pthread_mutex_lock(&p->mu);
     pthread_cond_broadcast(&p->cv);
     pthread_mutex_unlock(&p->mu);
-    pthread_join(p->watcher, NULL);
+    if (p->watcher_started) { pthread_join(p->watcher, NULL); }
     if (p->workers) {
-        for (int t = 1; t < p->n_threads; t++) pthread_join(p->workers[t - 1], NULL);
+        for (int t = 0; t < p->workers_started; t++) pthread_join(p->workers[t], NULL);
         free(p->workers);
     }
     pthread_cond_destroy(&p->cv);
@@ -1404,7 +1411,10 @@ static void *mx4_worker_fn(void *arg) {
     return NULL;
 }
 
-static void mx4_dispatch(Vok_Mx4Pool *p, int phase, int total_blocks) {
+static int mx4_dispatch(Vok_Mx4Pool *p, int phase, int total_blocks) {
+    if (__atomic_load_n(&p->stop, __ATOMIC_ACQUIRE) || __atomic_load_n(&p->workers_dead, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
     p->phase = phase;
     p->cur_total_blocks = total_blocks;
     __atomic_store_n(&p->done_count, 0, __ATOMIC_RELAXED);
@@ -1418,10 +1428,14 @@ static void mx4_dispatch(Vok_Mx4Pool *p, int phase, int total_blocks) {
     mx4_run_slice(p, 0);
     const int need = p->n_threads - 1;
     while (__atomic_load_n(&p->done_count, __ATOMIC_ACQUIRE) < need) {
+        if (__atomic_load_n(&p->stop, __ATOMIC_ACQUIRE) || __atomic_load_n(&p->workers_dead, __ATOMIC_ACQUIRE)) {
+            return 0;
+        }
 #if defined(__x86_64__)
         _mm_pause();
 #endif
     }
+    return 1;
 }
 
 static void *mx4_watcher_fn(void *arg) {
@@ -1442,54 +1456,85 @@ static void *mx4_watcher_fn(void *arg) {
         }
         idle = 0;
         const int layer = p->bell[3];
-        const int n_rows = p->bell[4] > p->max_rows ? (int)p->max_rows : p->bell[4];
-        const int n_cold = p->bell[5] > p->max_units ? (int)p->max_units : p->bell[5];
-        const int total_slots = p->bell[15] > p->max_slots ? (int)p->max_slots : p->bell[15];
-        const int has_layer = (layer >= 0 && layer < p->n_layers) && (p->mode == 1
-            ? (p->nv_layers[layer].up_codes && p->nv_layers[layer].dn_codes)
-            : (p->layers[layer].up_codes && p->layers[layer].dn_codes));
-        if (n_cold > 0 && has_layer && n_rows > 0 && total_slots > 0) {
+        const int n_rows = p->bell[4];
+        const int n_cold = p->bell[5];
+        const int total_slots = p->bell[15];
+        if (n_cold < 0) {
+            __atomic_store_n(&p->failed, 2, __ATOMIC_RELEASE);
+            break;
+        }
+        if (n_cold > 0) {
+            const int has_layer = (layer >= 0 && layer < p->n_layers) && (p->mode == 1
+                ? (p->nv_layers[layer].up_codes && p->nv_layers[layer].dn_codes)
+                : (p->layers[layer].up_codes && p->layers[layer].dn_codes));
+            if (!has_layer || n_rows <= 0 || n_rows > p->max_rows || n_cold > p->max_units
+                || total_slots <= 0 || total_slots > p->max_slots) {
+                __atomic_store_n(&p->failed, 2, __ATOMIC_RELEASE);
+                break;
+            }
             const int64_t need_x = (int64_t)n_rows * p->e_dim;
             if (need_x > p->x_pack_cap) {
                 float *nx = (float *)realloc(p->x_pack, (size_t)need_x * sizeof(float));
-                if (nx) { p->x_pack = nx; p->x_pack_cap = need_x; }
+                if (!nx) {
+                    __atomic_store_n(&p->failed, 2, __ATOMIC_RELEASE);
+                    break;
+                }
+                p->x_pack = nx;
+                p->x_pack_cap = need_x;
             }
-            if (p->x_pack && p->x_pack_cap >= need_x) {
-                const float *x_in = (const float *)(p->bell + p->bell[8]);
-                const int32_t *cold_tok = (const int32_t *)(p->bell + p->bell[12]);
-                uint32_t used_mask = 0;
-                for (int s = 0; s < total_slots; s++) {
-                    const int tok = cold_tok[s];
-                    if (tok >= 0 && tok < n_rows && tok < 32) used_mask |= (1u << tok);
-                }
-                for (int r = 0; r < n_rows; r++) {
-                    if (r < 32 && !(used_mask & (1u << r))) continue;
-                    mx4_pack_x_row(x_in + (int64_t)r * p->e_dim, p->x_pack + (int64_t)r * p->e_dim, p->e_dim);
-                }
-                p->cur_layer = layer;
-                p->cur_nrows = n_rows;
-                p->cur_ncold = n_cold;
-                p->cur_total_slots = total_slots;
-                if (p->worker_mid && n_cold >= p->n_threads && p->ffn <= 4096) {
-                    __atomic_store_n(&p->next_job, 0, __ATOMIC_RELAXED);
-                    mx4_dispatch(p, 2, n_cold);
-                } else {
-                    const int64_t need_mid = (int64_t)total_slots * p->ffn;
-                    if (need_mid > p->mid_pack_cap) {
-                        float *nm = (float *)realloc(p->mid_pack, (size_t)need_mid * sizeof(float));
-                        if (nm) { p->mid_pack = nm; p->mid_pack_cap = need_mid; }
+            const float *x_in = (const float *)(p->bell + p->bell[8]);
+            const int32_t *cold_tok = (const int32_t *)(p->bell + p->bell[12]);
+            uint32_t used_mask = 0;
+            for (int s = 0; s < total_slots; s++) {
+                const int tok = cold_tok[s];
+                if (tok >= 0 && tok < n_rows && tok < 32) used_mask |= (1u << tok);
+            }
+            for (int r = 0; r < n_rows; r++) {
+                if (r < 32 && !(used_mask & (1u << r))) continue;
+                mx4_pack_x_row(x_in + (int64_t)r * p->e_dim, p->x_pack + (int64_t)r * p->e_dim, p->e_dim);
+            }
+            p->cur_layer = layer;
+            p->cur_nrows = n_rows;
+            p->cur_ncold = n_cold;
+            p->cur_total_slots = total_slots;
+            if (p->worker_mid && n_cold >= p->n_threads && p->ffn <= 4096) {
+                __atomic_store_n(&p->next_job, 0, __ATOMIC_RELAXED);
+                if (!mx4_dispatch(p, 2, n_cold)) {
+                    if (!__atomic_load_n(&p->stop, __ATOMIC_ACQUIRE)) {
+                        __atomic_store_n(&p->failed, 4, __ATOMIC_RELEASE);
                     }
-                    if (p->mid_pack && p->mid_pack_cap >= need_mid) {
-                        mx4_dispatch(p, 0, n_cold * (int)(p->ffn / 16));
-                        mx4_dispatch(p, 1, n_cold * (int)(p->e_dim / 16));
+                    break;
+                }
+            } else {
+                const int64_t need_mid = (int64_t)total_slots * p->ffn;
+                if (need_mid > p->mid_pack_cap) {
+                    float *nm = (float *)realloc(p->mid_pack, (size_t)need_mid * sizeof(float));
+                    if (!nm) {
+                        __atomic_store_n(&p->failed, 2, __ATOMIC_RELEASE);
+                        break;
                     }
+                    p->mid_pack = nm;
+                    p->mid_pack_cap = need_mid;
+                }
+                if (!mx4_dispatch(p, 0, n_cold * (int)(p->ffn / 16))
+                    || !mx4_dispatch(p, 1, n_cold * (int)(p->e_dim / 16))) {
+                    if (!__atomic_load_n(&p->stop, __ATOMIC_ACQUIRE)) {
+                        __atomic_store_n(&p->failed, 4, __ATOMIC_RELEASE);
+                    }
+                    break;
                 }
             }
         }
+        if (__atomic_load_n(&p->stop, __ATOMIC_ACQUIRE)) break;
         last_seq = seq;
         __atomic_store_n(&p->bell[1], seq, __ATOMIC_RELEASE);
     }
-    /* A GPU step may still wait for an answer that no one will make: let it go, or the card spins forever. */
+    if (!__atomic_load_n(&p->stop, __ATOMIC_ACQUIRE) && !__atomic_load_n(&p->failed, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&p->failed, 3, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&p->watcher_alive, 0, __ATOMIC_RELEASE);
+    /* A GPU step may still wait for an answer that no one will make: wake it so the card does not spin forever;
+     * the host checks vok_math_mx4_moe_status and turns any stopped or failed helper into an error. */
     __atomic_store_n(&p->bell[1], INT32_MAX, __ATOMIC_RELEASE);
     return NULL;
 }
@@ -1526,7 +1571,7 @@ int64_t vok_math_mx4_moe_start(
         p->worker_mid = (float *)malloc((size_t)p->n_threads * 8 * (size_t)ffn * sizeof(float));
     }
 #if defined(__x86_64__)
-    const int isa_req = p->bell[6]; /* 0 = auto, 1 = portable, 2 = AVX2, 3 = AVX-512 */
+    const int isa_req = p->bell[6]; /* 0 = auto, 1 = portable, 2 = AVX2 (if supported), 3 = AVX-512 (if supported) */
     const int cpu_512 = vok_cpu_has(VOK_CPU_AVX512F) ? 1 : 0;
     const int cpu_2 = (vok_cpu_has(VOK_CPU_AVX2) && vok_cpu_has(VOK_CPU_FMA)) ? 1 : 0;
     p->has_avx512 = (isa_req == 0 || isa_req == 3) ? cpu_512 : 0;
@@ -1553,31 +1598,73 @@ int64_t vok_math_mx4_moe_start(
     pthread_cond_init(&p->cv, NULL);
     if (p->n_threads > 1) {
         p->workers = (pthread_t *)calloc((size_t)(p->n_threads - 1), sizeof(pthread_t));
+        if (!p->workers) { mx4_pool_destroy(p); return 0; }
         for (int t = 1; t < p->n_threads; t++) {
             Vok_Mx4Arg *a = (Vok_Mx4Arg *)malloc(sizeof(Vok_Mx4Arg));
+            if (!a) { mx4_pool_destroy(p); return 0; }
             a->p = p; a->tid = t;
-            pthread_create(&p->workers[t - 1], NULL, mx4_worker_fn, a);
+            if (pthread_create(&p->workers[t - 1], NULL, mx4_worker_fn, a) != 0) {
+                free(a);
+                mx4_pool_destroy(p);
+                return 0;
+            }
+            p->workers_started = t;
         }
     }
-    pthread_create(&p->watcher, NULL, mx4_watcher_fn, p);
+    __atomic_store_n(&p->watcher_alive, 1, __ATOMIC_RELEASE);
+    if (pthread_create(&p->watcher, NULL, mx4_watcher_fn, p) != 0) {
+        __atomic_store_n(&p->watcher_alive, 0, __ATOMIC_RELEASE);
+        mx4_pool_destroy(p);
+        return 0;
+    }
+    p->watcher_started = 1;
+    p->id = __atomic_add_fetch(&vok_mx4_next_id, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&vok_mx4_active_mu);
     p->next_active = vok_mx4_active_head;
     vok_mx4_active_head = p;
     pthread_mutex_unlock(&vok_mx4_active_mu);
     pthread_once(&vok_mx4_atexit_once, mx4_register_atexit);
     vok_services_on_destroy(vok_math_mx4_moe_stop_world);
-    return (int64_t)(uintptr_t)p;
+    return (int64_t)p->id;
+}
+
+int64_t vok_math_mx4_moe_status(int32_t *status, Vok_Context *ctx, int64_t handle) {
+    (void)status; (void)ctx;
+    if (handle <= 0) return 1;
+    const uint64_t target = (uint64_t)handle;
+    int64_t state = 1; /* stopped / unknown */
+    pthread_mutex_lock(&vok_mx4_active_mu);
+    Vok_Mx4Pool *cur = vok_mx4_active_head;
+    while (cur) {
+        if (cur->id == target) {
+            const int failed = __atomic_load_n(&cur->failed, __ATOMIC_ACQUIRE);
+            const int stop = __atomic_load_n(&cur->stop, __ATOMIC_ACQUIRE);
+            const int alive = __atomic_load_n(&cur->watcher_alive, __ATOMIC_ACQUIRE);
+            const int dead_w = __atomic_load_n(&cur->workers_dead, __ATOMIC_ACQUIRE);
+            const int32_t ack = __atomic_load_n(&cur->bell[1], __ATOMIC_ACQUIRE);
+            if (failed != 0) state = failed;
+            else if (stop != 0) state = 1;
+            else if (!alive) state = 3;
+            else if (dead_w != 0) state = 4;
+            else if (ack == INT32_MAX) state = 1;
+            else state = 0;
+            break;
+        }
+        cur = cur->next_active;
+    }
+    pthread_mutex_unlock(&vok_mx4_active_mu);
+    return state;
 }
 
 void vok_math_mx4_moe_stop(int32_t *status, Vok_Context *ctx, int64_t handle) {
     (void)status; (void)ctx;
-    if (!handle) return;
-    Vok_Mx4Pool *target = (Vok_Mx4Pool *)(uintptr_t)handle;
+    if (handle <= 0) return;
+    const uint64_t target = (uint64_t)handle;
     Vok_Mx4Pool *found = NULL;
     pthread_mutex_lock(&vok_mx4_active_mu);
     Vok_Mx4Pool **pp = &vok_mx4_active_head;
     while (*pp) {
-        if (*pp == target) { found = *pp; *pp = found->next_active; break; }
+        if ((*pp)->id == target) { found = *pp; *pp = found->next_active; break; }
         pp = &(*pp)->next_active;
     }
     pthread_mutex_unlock(&vok_mx4_active_mu);
@@ -1593,6 +1680,10 @@ int64_t vok_math_mx4_moe_start(
     (void)status; (void)ctx; (void)bell_addr; (void)layers_addr;
     (void)n_layers; (void)e_dim; (void)ffn; (void)clamp; (void)n_threads;
     return 0;
+}
+int64_t vok_math_mx4_moe_status(int32_t *status, Vok_Context *ctx, int64_t handle) {
+    (void)status; (void)ctx; (void)handle;
+    return 1;
 }
 void vok_math_mx4_moe_stop(int32_t *status, Vok_Context *ctx, int64_t handle) {
     (void)status; (void)ctx; (void)handle;
