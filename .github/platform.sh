@@ -13,5 +13,6 @@ bin/vok build --release tests/sdk/tls/tls.vok -o "$work/tls"; echo "platform: a 
 (cd tests/sdk/tls && "$work/tls") | cmp - tests/sdk/tls/tls.expected; echo "platform: TLS ok"
 if [ "$(uname -s)" = Linux ]; then
   test "$(bin/vok run tests/vm/platform/bridge.py)" = "bridge ok"; echo "platform: CPython's C modules ok"
+  test "$(bin/vok run tests/vm/platform/errors.js)" = "errors ok"; echo "platform: JavaScript errors ok"
 fi
 echo "platform: all steps ok on $(uname -s) $(uname -m)"
