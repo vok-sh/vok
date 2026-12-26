@@ -48,7 +48,7 @@ curl -fsSL "$URL" -o vok-installer
 echo "$SHA  vok-installer" | sha256sum -c -
 ```
 
-**Non-interactive CI / agent setup.** Core toolchain components (`compiler`, `native`) download on first build; optional components (`llm`, `db`, `vm`, `embedded`, etc.) prompt for `[y/N]` approval unless you pass `--yes` (`-y`) or set `VOK_YES=1`. Set `VOK_OFFLINE=1` to refuse all network access (including daily update checks) after setup:
+**Non-interactive CI / agent setup.** Core toolchain components (`compiler`, `native`, and `wasm` for `--wasm`) download on first build; optional components (`llm`, `db`, `vm`, `embedded`, etc.) prompt for `[y/N]` approval unless you pass `--yes` (`-y`) or set `VOK_YES=1`. Set `VOK_OFFLINE=1` to refuse all network access (including daily update checks) after setup:
 
 ```sh
 VOK_YES=1 vok component add --yes compiler native

@@ -138,7 +138,7 @@ can be regenerated after a crash. User data retains durable publication by defau
 | Modular tool plugins (`llm`, `db`, `lsp`, `repl`, `codec`, `storage`, `assets`, `games`, `vm`, `remote`, `ai-media`, `ai-train`) | `tools/NAME`, built at -O0 on first use (`developerTool`) | `lib/vok/tools/libvok_tool_NAME.so`, loaded in-process via `dlopen` against unified `${profileRoot}/lib/` hardlinks and native relative `RPATH` |
 | Domain libraries | `hw/`, `sdk/media/`, `model/`, `app/`, `browser/`, `vm/`, and external `@vok/*` domains | `lib/vok/domain/libvok_*.so` (`.a` on Windows, which a program links), each in its `@vok/*` component |
 | C compiler and linker | the system `clang` | `libexec/llvm` (`clang`, `ld.lld` and a few LLVM tools, inside `@vok/native`) |
-| Runtime and SDK archives | built from `runtime/` and `sdk/` | `lib/vok/TARGET` (sysroot and runtime in `@vok/native`) |
+| Runtime and SDK archives | built from `runtime/` and `sdk/` | `lib/vok/TARGET` (sysroot and runtime in `@vok/native`, the WebAssembly library in `@vok/wasm`) |
 | Reference and editor | generated from the sources | `share/vok` (`reference.json`, VS Code extension in `@vok/ide`) |
 | Integrity | git | Ed25519-signed profiles and release manifests (pinned public key in [SECURITY.md](https://github.com/vok-sh/vok/blob/main/SECURITY.md#release-signing-key) and embedded in the official installer), plus append-only SHA-256 `sum.log` ([Packages and components](../guides/packages.md)) |
 
