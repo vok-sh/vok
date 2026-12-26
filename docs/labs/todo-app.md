@@ -19,6 +19,7 @@ The template makes these files:
 ```text
 my-todo-app/
 ├── model.ts           # The table and its rules
+├── model.test.ts      # Its test
 ├── pages/
 │   ├── _layout.vhtml  # The page shell
 │   └── index.vhtml    # The page

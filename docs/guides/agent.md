@@ -56,7 +56,7 @@ terminal to ask in, the agent refuses what it would ask for and tells you the op
 vok agent --allow net "Update the dependencies and run the tests."
 ```
 
-`--allow` takes `net`, `delete`, `external`, `mcp`, `mcp:SERVER:TOOL`, `bash:PATTERN` or `all`, and may be repeated. To keep a rule, write it
+`--allow` takes `read`, `write`, `bash`, `bash:GLOB`, `external` (`write-outside`, `external_write`), `delete`, `net`, `web`, `mcp`, `mcp:SERVER:TOOL`, or `all` (`*`), and may be repeated (`ACTION:GLOB` narrows an action to matching resources; `web` allows web search and reading without opening shell `net`). To keep a rule, write it
 to `~/.config/vok/agent.json` (`%APPDATA%\vok\agent.json` on Windows):
 
 ```json

@@ -53,7 +53,7 @@ Local AI and inference (@vok/llm):
 
 `vok init NAME` copies [examples/start](https://github.com/vok-sh/vok/tree/main/examples/start) (`main.vok` and
 `main.test.vok`) and writes a `vok.json` manifest naming the package, entry file, and toolchain version.
-`--template todo` copies the Native Vok live todo app (`examples/apps/todo-vok`, with `main.vok`, `model.vok`, `seed.vok`, and `vok.json`). `--template todo-ts` copies the TypeScript todo app (`examples/apps/todo`), and `--template visits` copies an API over SQL (`examples/app/service`). TypeScript (`app.ts`) templates keep `package.json`
+`--template todo` copies the Native Vok live todo app (`examples/apps/todo-vok`, with `main.vok`, `model.vok`, `model.test.vok`, `seed.vok`, and `vok.json`). `--template todo-ts` copies the TypeScript todo app (`examples/apps/todo`, with `app.ts`, `model.ts`, `model.test.ts`, and `package.json`), and `--template visits` copies an API over SQL (`examples/app/service`). TypeScript (`app.ts`) templates keep `package.json`
 for Node/npm interoperability. You can also make the files yourself, as this section shows.
 
 ```sh
@@ -355,7 +355,7 @@ test:
   `greet.test.vok`. Use `vok check greet.vok` to run both.
 - A `*.test.vok` file with no `test(...)` in it fails with `no tests`, as in vitest.
 - `vok test package.json` runs the tests of the package sources.
-- `vok test` with no argument runs every `*.test.vok` file under the current folder, outside
+- `vok test` with no argument runs every `*.test.vok` and `*.test.ts` file under the current folder, outside
   hidden folders and `node_modules`. With more than one file, the totals follow:
 
   ```text

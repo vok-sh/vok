@@ -83,11 +83,11 @@ cd hello
 
 Keep the files that match your template. You need only one manifest.
 
-| Template | Entry | Manifest | Run in the project folder |
-| --- | --- | --- | --- |
-| Default CLI (`vok init hello`) | `main.vok` | `vok.json` | `vok run main.vok` |
-| Todo web app — Native Vok (`vok init my-app --template todo`) | `main.vok` | `vok.json` | `vok live main.vok` |
-| Todo web app — TypeScript (`vok init my-app --template todo-ts`) | `app.ts` | `package.json` for TypeScript tooling | `vok live app.ts` |
+| Template | Entry | Test | Manifest | Run in the project folder |
+| --- | --- | --- | --- | --- |
+| Default CLI (`vok init hello`) | `main.vok` | `main.test.vok` | `vok.json` | `vok run main.vok` |
+| Todo web app — Native Vok (`vok init my-app --template todo`) | `main.vok` | `model.test.vok` | `vok.json` | `vok live main.vok` |
+| Todo web app — TypeScript (`vok init my-app --template todo-ts`) | `app.ts` | `model.test.ts` | `package.json` for TypeScript tooling | `vok live app.ts` |
 
 The two web apps keep their data in SQLite and load the library of your system. macOS and Windows have it. On a new Linux system or in a
 container, install it first: `sudo apt install libsqlite3-0` (Debian, Ubuntu) or `sudo dnf install sqlite-libs` (Fedora). Without it the app
@@ -126,8 +126,8 @@ To add a file, write it and import it by its path: `import {name} from "./name.v
 vok test
 ```
 
-`vok test` runs each `test("name", () => { ... })` of the `.test.vok` files under the folder. It keeps a pass until the code that
-the test covers changes. A `.test.vok` file with no such test fails.
+`vok test` runs each `test("name", () => { ... })` of the `.test.vok` and `.test.ts` files under the folder. It keeps a pass until the code that
+the test covers changes. A test file with no such test fails.
 
 ## 5. Change it live
 
