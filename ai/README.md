@@ -41,6 +41,7 @@ import * as Llm from "@vok/ai/llm/model";
     code execution. Hosts supply network admission, credentials and VM paths; application state stays in the calling host.
     `ai/ml/`: classical ML.
 - A folder of modules has no entry module: import the module that owns a name (`@vok/ai/llm/model`, `@vok/ai/tile/ir`).
+- **Default provider routing:** remote media/speech calls in `@vok/ai/agent/route` (`make`, `speech`) and the built-in `vokcloud:` role defaults (`roleEntry`/`resolveRole`) default to VokCloud (`https://vok.sh`, `$VOKCLOUD_URL`), while bare chat names in `endpoint`/`named`/`chat` use `AI_URL` (or OpenRouter when `AI_URL` is unset and `AI_API_KEY` is set). VokCloud calls are credential-gated (`VOKCLOUD_TOKEN`, `vok login`, or a Vok Computer's built-in identity for matching `VOKCLOUD_URL`); without sign-in they fail locally with `"VokCloud requires sign-in"` and send no outbound request. Target your own Vok worker (`MODEL@http://host:port`), a custom gateway (`@vok/ai/netops/gateway`), or role env overrides (`VOK_AI_MIND`, `VOK_AI_PICTURE`, `VOK_AI_VIDEO`, `VOK_AI_MUSIC`, `VOK_AI_CUT`, `VOK_AI_OBJECT`, `VOK_AI_EARS`, `VOK_AI_VOICE`, `VOK_AI_FACE`) to route elsewhere.
 - Compute depends on `@vok/hw` and the SDK. The application-facing agent and model packages declare their own
   dependencies in [PACKAGES](../structure/packages).
 

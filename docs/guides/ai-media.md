@@ -9,6 +9,23 @@ Vok runs over 25 native multimodal model families in-process on your GPU (CUDA, 
 - **Fast weight paging:** idle model weights page to pinned host RAM and restore at the same GPU virtual addresses, so one machine can serve image, video, 3D, and speech models without cold reloads.
 - **One CLI, one binary:** every model downloads on first use into `~/.local/share/vok/models` and runs offline thereafter (`vok ai models` lists all installed and available models).
 
+## Default provider routing in `@vok/ai`
+
+CLI commands (`vok ai image`, `vok ai video`, `vok ai speak`, `vok ai transcribe`, and `vok ai chat` without `--cloud` or a remote route) run locally on your machine. In Vok code using `@vok/ai/agent/route`, remote media and speech calls (`Agent.make`, `Agent.speech`) default to the **VokCloud AI Gateway** (`https://vok.sh`, overridable via `VOKCLOUD_URL`) when no gateway prefix (`vokcloud:`, `gizai:`, or a custom registered gateway) or Vok worker address (`MODEL@http://host:port` / `https://...`) is given; bare chat model names in `Agent.endpoint()`, `Agent.named()`, and `Agent.chat()` route to `AI_URL` (or OpenRouter when `AI_URL` is unset and `AI_API_KEY` is set) unless prefixed with a gateway or `MODEL@URL`:
+
+- **Credential gating (no silent outbound requests):** VokCloud calls require `VOKCLOUD_TOKEN`, a saved `vok login` session (`$VOK_CONFIG`, default `~/.config/vok/credentials.json`), or a Vok Computer identity. Without credentials, `@vok/ai/netops/gateway` fails locally with `"VokCloud requires sign-in: run vok login (or set VOKCLOUD_TOKEN)."` before making any network request.
+- **Vok Computer identity:** inside a Vok Computer, the Computer's built-in identity supplies VokCloud authentication automatically when `VOKCLOUD_URL` matches the Computer's server (no manual `vok login` or `VOKCLOUD_TOKEN` needed). When authenticated, prompts and attached files go to VokCloud and count against your account.
+- **Routing to another server or running locally:** to keep calls off VokCloud, pass a Vok worker address (`MODEL@http://host:port`, or an OpenAI-compatible server for `Agent.chat`), register a custom gateway via `@vok/ai/netops/gateway`, or call local engines / CLI commands directly (`local:MODEL` is handled locally by hosts such as `vok ai chat` and Desk Studio, not by `Agent.make`/`Agent.speech`/`Agent.chat`, where it falls back to VokCloud or `AI_URL`/OpenRouter).
+- **Role environment settings (`VOK_AI_*`):** hosts that resolve logical roles through `Agent.roleEntry` / `Agent.resolveRole` read these overrides ahead of the built-in defaults:
+  - `VOK_AI_MIND` — chat and agents (default `vokcloud:`)
+  - `VOK_AI_PICTURE` — image generation (default `vokcloud:giz/z-image-turbo`)
+  - `VOK_AI_VIDEO` — video generation (default `vokcloud:giz/ltx2-5-distilled`)
+  - `VOK_AI_MUSIC` — music generation (default `vokcloud:giz/acestep`)
+  - `VOK_AI_CUT` — background cutout (default `vokcloud:giz/ben`)
+  - `VOK_AI_OBJECT` — 3D object generation (default `vokcloud:giz/trellis`)
+  - `VOK_AI_EARS` — speech recognition (default `vokcloud:giz/nemotron-asr`)
+  - `VOK_AI_VOICE`, `VOK_AI_FACE` — speech synthesis and face animation (default `""`, unset unless configured)
+
 ## Supported models
 
 | Category | Command | Registered `--model` names | Output |
