@@ -36,7 +36,7 @@ VOK_ABI_ASSERT(offsetof(Vok_ValueLayout,tag_offset)==40&&offsetof(Vok_ValueLayou
 static inline uint32_t vok_value_kind(const Vok_ValueLayout *layout) { return layout->kind & 0x7fffffffu; }
 enum {VOK_VALUE_SCALAR=1,VOK_VALUE_REF=2,VOK_VALUE_BYTES=3,
       VOK_VALUE_VECTOR=4,VOK_VALUE_PRODUCT=5,VOK_VALUE_VARIANT=6,
-      VOK_VALUE_CALLABLE=7,VOK_VALUE_BOXED=8};
+      VOK_VALUE_CALLABLE=7,VOK_VALUE_BOXED=8,VOK_VALUE_OWNED_BOX=9};
 /* A boxed word (Memory.Boxed, a NaN-boxed u64 such as a JS value): boxed when
  * its top 13 bits are set; then bits 48-50 are its tag and the low 48 bits its
  * payload. A tag in the layout's COUNT (a bit set of tags) has a reference
