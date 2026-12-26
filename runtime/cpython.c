@@ -505,6 +505,11 @@ static void put_items(Out *o, char tag, PyObject *seq) {
 }
 /* A CPython type vok has no class for: its name, flags, bases, then the methods its mirror class calls by name
  * (KIND 1 for a staticmethod, 3 for a classmethod) and its attributes (2, and 4 for those it sets itself), from the types up to the first builtin one. */
+static int unary(PyObject *name) {
+    static const char *const names[] = { "__neg__", "__pos__", "__abs__", "__invert__" };
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) if (PyUnicode_Check(name) && PyUnicode_EqualToUTF8(name, names[i])) return 1;
+    return 0;
+}
 /* A CPython type for vok: its mirror class. A type vok has a class of its own for (builtins, types) is that class
  * there, which cannot hold a CPython object; such an object's type crosses as MAPPED, a mirror class under that class,
  * at the type's address + 1 (take 'p' clears the bit). */
@@ -531,7 +536,8 @@ static void put_type(Out *o, PyTypeObject *t, int mapped) {
         Py_ssize_t pos = 0; PyObject *key, *value;
         while (PyDict_Next(d, &pos, &key, &value)) {
             int kind;
-            if (Py_IS_TYPE(value, &PyMethodDescr_Type) || PyFunction_Check(value)) kind = 0;
+            /* a method, or an operator with one operand: `-timedelta`, `-Decimal`, `abs(x)`, `~x` */
+            if (Py_IS_TYPE(value, &PyMethodDescr_Type) || PyFunction_Check(value) || (Py_IS_TYPE(value, &PyWrapperDescr_Type) && unary(key))) kind = 0;
             else if (PyObject_TypeCheck(value, &PyStaticMethod_Type)) kind = 1;
             else if (Py_IS_TYPE(value, &PyClassMethodDescr_Type) || PyObject_TypeCheck(value, &PyClassMethod_Type)) kind = 3;
             else if (!PyUnicode_Check(key) || PyUnicode_READ_CHAR(key, 0) == '_' && PyUnicode_GET_LENGTH(key) > 1 && PyUnicode_READ_CHAR(key, 1) == '_') continue;
