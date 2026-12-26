@@ -19,13 +19,13 @@ View the rendered [live tables on vok.sh](https://vok.sh/docs/operations/benchma
 | LLM on one RTX 5090 (`ai/serving/questions`) | Qwen4-35B-A3B on Vok and Basalt, 1 to 32 chats | [`ai/serving/questions.json`](https://github.com/vok-sh/vok/blob/main/bench/results/ai/serving/questions.json) | [`bench/ai/serving/questions/`](https://github.com/vok-sh/vok/tree/main/bench/ai/serving/questions/) |
 | Native compute (`compiler/langarena`) | The 50 programs of LangArena beside Goose, C and Rust, our own measurement | [`compiler/langarena.json`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/langarena.json) | [`bench/compiler/langarena/`](https://github.com/vok-sh/vok/tree/main/bench/compiler/langarena/) |
 | JS/TS VM (`compiler/js`) | Vok JS/TS compatibility VM vs Node.js and Bun | [`compiler/js.json`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/js.json) | [`bench/compiler/js/`](https://github.com/vok-sh/vok/tree/main/bench/compiler/js/) |
-| Task scheduling (`runtime/tasks`) | 1M switches in 29 ms vs Go 85 ms; 4.6 KB vs Go 2.6 KB/task | [`runtime/tasks.json`](https://github.com/vok-sh/vok/blob/main/bench/results/runtime/tasks.json) | [`bench/runtime/tasks/`](https://github.com/vok-sh/vok/tree/main/bench/runtime/tasks/) |
+| Task scheduling (`runtime/tasks`) | 1M hot switches & 100k task memory beside Go and Rust (Tokio) ([VokBench](https://bench.vok.sh/languages/tasks)) | [`runtime/tasks.json`](https://github.com/vok-sh/vok/blob/main/bench/results/runtime/tasks.json) | [`bench/runtime/tasks/`](https://github.com/vok-sh/vok/tree/main/bench/runtime/tasks/) |
 | Whole web app (`app/todos`) | VokApp vs Next.js and Rust + React on identical todo app | [`app/todos.json`](https://github.com/vok-sh/vok/blob/main/bench/results/app/todos.json) | [`bench/app/`](https://github.com/vok-sh/vok/tree/main/bench/app/) |
-| HTTP server (`app/http`) | 94–99% of nginx on plaintext/304/proxy; behind on static/gzip | [`app/http.json`](https://github.com/vok-sh/vok/blob/main/bench/results/app/http.json) | [`bench/app/http/`](https://github.com/vok-sh/vok/tree/main/bench/app/http/) |
+| HTTP server (`app/http`) | Vok beside nginx and Caddy across 8 HTTP/TLS workloads ([VokBench](https://bench.vok.sh/web/http)) | [`app/http.json`](https://github.com/vok-sh/vok/blob/main/bench/results/app/http.json) | [`bench/app/http/`](https://github.com/vok-sh/vok/tree/main/bench/app/http/) |
 | HTTP arena (`app/httparena`) | Vok vs actix, Bun, dusty across HTTP scenarios | [`app/httparena.json`](https://github.com/vok-sh/vok/blob/main/bench/results/app/httparena.json) | [`bench/app/httparena/`](https://github.com/vok-sh/vok/tree/main/bench/app/httparena/) |
-| Server frameworks (`app/frameworks`) | TechEmpower Express/Fastify/Nest on Node/Bun/Deno vs native Vok | [`app/frameworks.json`](https://github.com/vok-sh/vok/blob/main/bench/results/app/frameworks.json) | [`bench/app/frameworks/`](https://github.com/vok-sh/vok/tree/main/bench/app/frameworks/) |
+| Server frameworks (`app/frameworks`) | TechEmpower Express/Fastify/Nest on Vok JS VM, Node, Bun, Deno, and Vok native ([VokBench](https://bench.vok.sh/web/frameworks)) | [`app/frameworks.json`](https://github.com/vok-sh/vok/blob/main/bench/results/app/frameworks.json) | [`bench/app/frameworks/`](https://github.com/vok-sh/vok/tree/main/bench/app/frameworks/) |
 | Local AI & serving (`ai/`) | LLM decode, multi-chat serving vs vLLM/MAX, diffusion | [`ai/serving.json`](https://github.com/vok-sh/vok/blob/main/bench/results/ai/serving.json) · [`ai/llm.json`](https://github.com/vok-sh/vok/blob/main/bench/results/ai/llm.json) | [VokBench](https://bench.vok.sh) |
-| VokDB (`db/`) | OLTP, columnar SQL, KV, and vector queries | [`bench/results/db/`](https://github.com/vok-sh/vok/tree/main/bench/results/db) | [`bench/db/`](https://github.com/vok-sh/vok/tree/main/bench/db/) |
+| VokDB (`db/`) | ClickBench, TPC-H, SSB, OLAP, typed records, KV, BM25 search, and pgbench ([VokBench](https://bench.vok.sh/databases)) | [`bench/results/db/`](https://github.com/vok-sh/vok/tree/main/bench/results/db) | [`bench/db/`](https://github.com/vok-sh/vok/tree/main/bench/db/) |
 
 ## Reading a table
 
@@ -151,6 +151,11 @@ process, in memory and on disk, beside DuckDB 2.0.1 on the same machine (`bench/
 :::bench{suite="db/kv"}
 :::
 
+### VokDB: full-text search
+
+:::bench{suite="db/search"}
+:::
+
 ### AI inference
 
 For current verified cross-engine LLM runs, see [VokBench](https://bench.vok.sh/) and [Local AI inference](https://vok.sh/inference).
@@ -215,12 +220,12 @@ An installed toolchain ([Quickstart](../quickstart.md)) includes the suites that
 | Suite | Compared with | Needs |
 | --- | --- | --- |
 | `tools/firstrun`, `compiler/live` | — | nothing |
-| `app/http` | nginx | `NGINX`, `WRK` |
+| `app/http` | nginx, Caddy | `NGINX`, `CADDY`, `WRK` |
 | `app/httparena` | actix, Bun, dusty | `HTTPARENA_WORK` ([README](https://github.com/vok-sh/vok/blob/main/bench/app/httparena/README.md)); network namespaces |
-| `app/frameworks` | Node, Bun, Deno | `node`, `bun`, `npm`, `git`, PostgreSQL 16, `WRK`, `JSRT_DENO`; network namespaces; `VOK_LOCAL=1` |
-| `runtime/tasks` | Go | `go` |
+| `app/frameworks` | Node, Bun, Deno | `node`, `bun`, `npm`, `git`, PostgreSQL, `WRK`, `JSRT_DENO`; network namespaces; `VOK_LOCAL=1` |
+| `runtime/tasks` | Go, Rust (Tokio) | `go`, `cargo` |
 | `compiler/js` | Node.js, Bun | `NODE`, `BUN` and `JS_PACKAGES` ([README](https://github.com/vok-sh/vok/blob/main/bench/compiler/js/README.md)) |
-| `compiler/langarena` | the LangArena board | Rust, timed beside it on the same machine ([README](https://github.com/vok-sh/vok/blob/main/bench/compiler/langarena/README.md)) |
+| `compiler/langarena` | Goose, C, Rust | `clang`, `rustc`, `goose` timed beside Vok on the same machine ([README](https://github.com/vok-sh/vok/blob/main/bench/compiler/langarena/README.md)) |
 
 ### 3. Run
 
