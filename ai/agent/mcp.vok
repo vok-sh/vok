@@ -1,10 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// @vok/ai/agent/mcp: the Model Context Protocol (Streamable HTTP, revision 2025-06-18) for agents. A plugin is an MCP server a
-// person adds to a chat: `tools` reads its tool list as agent tools (@vok/ai/agent), each call a tool call in a session
-// of its own. Read-only, destructive and idempotent annotations stay independent of the host's approval policy. `handle` is the
-// other end: one JSON-RPC message to an MCP server whose tools are agent tools.
+// @vok/ai/agent/mcp: the Model Context Protocol for agents. Supports local subprocesses over stdio (revision
+// 2026-07-28 with fallback to 2025-11-25 and 2025-06-18), Streamable HTTP clients, and dual-era HTTP/stdio servers
+// (`handle` and `serveStdio`). Read-only, destructive and idempotent annotations stay independent of host policy.
 import * as Http from "vok/http";
 import * as TLS from "vok/tls";
 import * as Json from "vok/json";
@@ -12,16 +11,42 @@ import {Json as JsonValue} from "vok/json";
 import * as Text from "vok/text";
 import * as Memory from "vok/memory";
 import * as Task from "vok/task";
+import {Child, Stream, TERM, spawnOptions} from "vok/system";
 import * as Agent from "../agent.vok";
 import * as Rpc from "./rpc.vok";
 
-/** The MCP revision both ends speak. */
+/** The latest MCP revision (stateless, per-request `_meta`, `server/discover`). */
+export const PROTOCOL_LATEST = "2026-07-28";
+/** Legacy stateful MCP revision before 2026-07-28. */
+export const PROTOCOL_2025_11 = "2025-11-25";
+/** Legacy default MCP revision for handshake callers that omit `protocolVersion`. */
 export const PROTOCOL = "2025-06-18";
+/** MCP 2026-07-28 JSON-RPC error codes in the specification-reserved range (-32020..-32099). */
+export const ERR_HEADER_MISMATCH: i64 = -32020;
+export const ERR_MISSING_CAPABILITY: i64 = -32021;
+export const ERR_UNSUPPORTED_VERSION: i64 = -32022;
 /** An HTTP header a plugin sends with each request, as a key (Authorization: Bearer ...). */
 export type Header = Http.Header;
 /** An MCP server added to a chat, as a page keeps it in a row: its id, the name its tools take as their prefix, its
  * Streamable HTTP address, the headers it needs (secrets the model never sees) and whether its tools are offered. */
 export type Plugin = { id: string; name: string; address: string; headers: Vec<Header>; enabled: bool; };
+/** A local MCP server launched as a subprocess communicating via newline-delimited JSON-RPC over stdin/stdout. */
+export type LocalServer = {
+    id: string;
+    name: string;
+    command: string;
+    args: Vec<string>;
+    cwd?: string;
+    env?: Vec<string>;
+    /** Whether to inherit the parent process environment (default true; set false to isolate host secrets). */
+    inheritEnv?: bool;
+    enabled: bool;
+    timeoutMs?: i64;
+    maxRestarts?: i64;
+    closeGraceMs?: i64;
+    forceKillMs?: i64;
+    backoffBaseMs?: i64;
+};
 
 /** The most tools one plugin offers, and the most pages of a tool list read. */
 const MOST_TOOLS: i64 = 64;
@@ -29,6 +54,22 @@ const MOST_PAGES: i64 = 10;
 /** The most bytes of a server's answer read, and of a tool result the model reads. */
 const MOST_BYTES: i64 = 4_194_304;
 const MOST_RESULT: i64 = 60_000;
+/** Hard byte cap for one stdio JSON-RPC line and for total skipped bytes in one request (guards against 50 MB floods). */
+const MAX_STDIO_FRAME: i64 = 16_777_216;
+const MAX_SKIPPED_FRAMES: i64 = 4096;
+const STDERR_TAIL_BYTES: i64 = 4096;
+const DEFAULT_TIMEOUT_MS: i64 = 30_000;
+const PROBE_MAX_MS: i64 = 2000;
+const WRITE_SHORT_MS: i64 = 500;
+const DEFAULT_CLOSE_GRACE_MS: i64 = 2000;
+const DEFAULT_FORCE_KILL_MS: i64 = 2000;
+const DEFAULT_MAX_RESTARTS: i64 = 3;
+const BACKOFF_BASE_MS: i64 = 200;
+const BACKOFF_MAX_MS: i64 = 10_000;
+const SIGKILL: i64 = 9;
+const MODERN_VERSIONS = [PROTOCOL_LATEST];
+const LEGACY_VERSIONS = [PROTOCOL_2025_11, PROTOCOL, "2025-03-26", "2024-11-05"];
+const ALL_VERSIONS = [PROTOCOL_LATEST, PROTOCOL_2025_11, PROTOCOL];
 
 // ---- The client --------------------------------------------------------------------------------------------------
 /** One JSON-RPC answer of an MCP server: its result, or why there is none; its HTTP status; and the session the server named. */
@@ -148,6 +189,33 @@ export type RemoteTool = {
     name: string; description: string; parameters: JsonValue; readOnly: bool; destructive: bool; idempotent: bool;
 };
 
+function parseToolPage(name: string, listed: JsonValue, out: mut Vec<RemoteTool>, rawNames: mut Vec<string>): void throws string {
+    for (const t of listed.field("tools").list()) {
+        if (out.length >= MOST_TOOLS) { throw `${name} has more than ${MOST_TOOLS} tools.`; }
+        const tool = t.field("name").text();
+        if (tool === "" || rawNames.includes(tool)) { continue; }
+        rawNames.push(tool);
+        let schema = t.field("inputSchema");
+        if (!schema.isObject()) {
+            schema = {
+                kind: "object",
+                keys: ["type", "properties"],
+                values: [{ kind: "string", value: "object" }, { kind: "object", keys: [], values: [] }]
+            };
+        }
+        const about = t.field("description").text();
+        const annotations = t.field("annotations");
+        out.push({
+            name: tool,
+            description: Text.clip(about !== "" ? about : tool, 1000),
+            parameters: schema,
+            readOnly: annotations.field("readOnlyHint").booleanOr(false),
+            destructive: annotations.field("destructiveHint").booleanOr(true),
+            idempotent: annotations.field("idempotentHint").booleanOr(false)
+        });
+    }
+}
+
 /** Discover protocol tool declarations once, retaining the server's original names. */
 export function discover(p: Plugin, inside: bool = false): Vec<RemoteTool> throws string {
     const s = begin(p, inside);
@@ -163,32 +231,7 @@ export function discover(p: Plugin, inside: bool = false): Vec<RemoteTool> throw
             }
             const listed = rpc(p, inside, s.session, 2 + page, "tools/list", params);
             if (listed.error !== "") { throw `${p.name}: ${listed.error}`; }
-            for (const t of listed.result.field("tools").list()) {
-                if (out.length >= MOST_TOOLS) { throw `${p.name} has more than ${MOST_TOOLS} tools.`; }
-                const tool = t.field("name").text();
-                if (tool === "" || rawNames.includes(tool)) { continue; }
-                rawNames.push(tool);
-                let schema = t.field("inputSchema");
-                if (!schema.isObject()) {
-                    schema = {
-                        kind: "object",
-                        keys: ["type", "properties"],
-                        values: [{ kind: "string", value: "object" }, { kind: "object", keys: [], values: [] }]
-                    };
-                }
-                const about = t.field("description").text();
-                const annotations = t.field("annotations");
-                out.push(
-                    {
-                        name: tool,
-                        description: Text.clip(about !== "" ? about : tool, 1000),
-                        parameters: schema,
-                        readOnly: annotations.field("readOnlyHint").booleanOr(false),
-                        destructive: annotations.field("destructiveHint").booleanOr(true),
-                        idempotent: annotations.field("idempotentHint").booleanOr(false)
-                    }
-                );
-            }
+            parseToolPage(p.name, listed.result, out, rawNames);
             cursor = listed.result.field("nextCursor").text();
             if (cursor === "") { break; }
         }
@@ -211,21 +254,28 @@ function parseCallInput(arguments: string): JsonValue throws string {
     return j;
 }
 
-function formatCallAnswer(p: Plugin, answer: RpcAnswer): string throws string {
-    if (answer.error !== "") { throw `${p.name}: ${answer.error}`; }
+function formatToolResult(result: JsonValue): string throws string {
     let parts: Vec<string> = [];
-    for (const part of answer.result.field("content").list()) {
+    for (const part of result.field("content").list()) {
         const kind = part.field("type").text();
         if (kind === "text") { parts.push(part.field("text").text()); }
         else if (kind === "resource") { parts.push(part.field("resource").field("text").text()); }
         else { parts.push(`[${kind}]`); }
     }
-    if (parts.length === 0 && answer.result.field("structuredContent").isObject()) {
-        parts.push(Json.stringify(answer.result.field("structuredContent")));
+    if (parts.length === 0) {
+        const structured = result.get("structuredContent");
+        if (structured !== undefined && structured!.kind !== "null") {
+            parts.push(Json.stringify(structured!));
+        }
     }
     const said = Text.clip(parts.join("\n"), MOST_RESULT);
-    if (answer.result.field("isError").booleanOr(false)) { throw said; }
+    if (result.field("isError").booleanOr(false)) { throw said; }
     return said;
+}
+
+function formatCallAnswer(p: Plugin, answer: RpcAnswer): string throws string {
+    if (answer.error !== "") { throw `${p.name}: ${answer.error}`; }
+    return formatToolResult(answer.result);
 }
 
 /** Calls TOOL of plugin `p` reusing a cached session id when the server supports stateful sessions,
@@ -416,63 +466,1263 @@ export function unauthorized(realm: string, message: string, metadata: string = 
         { name: "www-authenticate", value: `Bearer realm=${Json.quote(realm)}${found}` }
     ], body: utf8(Json.stringify(Json.rpcError({ kind: "null" }, -32001, message))) };
 }
+function validRpcId(id: JsonValue): bool {
+    return id.kind === "string" || id.kind === "number";
+}
+
+function cleanText(text: string, limit: i64): string {
+    let out = b"";
+    for (const c of utf8(text)) {
+        if (c === 9u || c === 10u || (c >= 32u && c !== 127u)) { out.push(c); }
+    }
+    return Text.clip(string(out).trim(), limit);
+}
+
+/** Dispatches one parsed JSON-RPC message against SERVER and TOOLS (transport-independent: HTTP and stdio).
+ * Supports 2026-07-28 (`server/discover`, per-request `_meta`, `resultType`) and legacy `initialize`/`ping`.
+ * Returns none for notifications (no `id`). */
+export function dispatchMessage(
+    message: JsonValue, server: Server, tools: Vec<Agent.Tool>
+): Option<JsonValue> {
+    if (!message.isObject()) {
+        return Json.rpcError({ kind: "null" }, Json.RPC_INVALID_REQUEST, "A request must be a JSON object.");
+    }
+    const method = message.field("method").text();
+    const rawId = message.get("id");
+    if (method === "") {
+        return Json.rpcError(
+            rawId !== undefined && validRpcId(rawId!) ? rawId! : { kind: "null" },
+            Json.RPC_INVALID_REQUEST,
+            "A request needs a method; batches are not accepted."
+        );
+    }
+    if (rawId === undefined) { return undefined; }
+    if (!validRpcId(rawId!)) {
+        return Json.rpcError({ kind: "null" }, Json.RPC_INVALID_REQUEST, "Request id must be a string or number.");
+    }
+    const id = rawId!;
+    const params = message.field("params");
+    const meta = params.field("_meta");
+    const rawProto = meta.get("io.modelcontextprotocol/protocolVersion");
+    const isModern = rawProto !== undefined;
+    if (isModern) {
+        if (rawProto!.kind !== "string" || !MODERN_VERSIONS.includes(rawProto!.text().trim())) {
+            return unsupportedVersionError(id, rawProto!.kind === "string" ? rawProto!.text().trim() : Json.stringify(rawProto!));
+        }
+        if (method === "initialize") {
+            return Json.rpcError(id, Json.RPC_METHOD_NOT_FOUND, "initialize is not supported on revision 2026-07-28; use server/discover.");
+        }
+    }
+    if (method === "server/discover") { return Json.rpcResult(id, discoverResult(server)); }
+    if (method === "initialize") { return Json.rpcResult(id, initializeResult(params, server)); }
+    if (method === "ping") { return Json.rpcResult(id, { kind: "object", keys: [], values: [] }); }
+    if (method === "tools/list") {
+        let listed = toolList(tools);
+        if (isModern) { listed = withModernResultMeta(listed, server, true); }
+        return Json.rpcResult(id, listed);
+    }
+    if (method === "tools/call") { return dispatchToolCall(id, params, server, tools, isModern); }
+    return Json.rpcError(id, Json.RPC_METHOD_NOT_FOUND, `Unknown method: ${method}`);
+}
+
+function unsupportedVersionError(id: JsonValue, requested: string): JsonValue {
+    let supported: Vec<JsonValue> = [];
+    for (const v of ALL_VERSIONS) { supported.push({ kind: "string", value: v }); }
+    return {
+        kind: "object",
+        keys: ["jsonrpc", "id", "error"],
+        values: [
+            { kind: "string", value: "2.0" },
+            id,
+            {
+                kind: "object",
+                keys: ["code", "message", "data"],
+                values: [
+                    Json.ofInteger(ERR_UNSUPPORTED_VERSION),
+                    { kind: "string", value: `Unsupported protocol version: ${requested}` },
+                    {
+                        kind: "object",
+                        keys: ["supported", "requested"],
+                        values: [{ kind: "array", items: supported }, { kind: "string", value: requested }]
+                    }
+                ]
+            }
+        ]
+    };
+}
+
+function serverInfoJson(server: Server): JsonValue {
+    return {
+        kind: "object",
+        keys: ["name", "version"],
+        values: [{ kind: "string", value: server.name }, { kind: "string", value: server.version }]
+    };
+}
+
+function withModernResultMeta(result: JsonValue, server: Server, cacheable: bool): JsonValue {
+    let out = result.with("resultType", { kind: "string", value: "complete" }).with("_meta", {
+        kind: "object",
+        keys: ["io.modelcontextprotocol/serverInfo"],
+        values: [serverInfoJson(server)]
+    });
+    if (cacheable) {
+        out = out.with("ttlMs", Json.ofInteger(0)).with("cacheScope", { kind: "string", value: "private" });
+    }
+    return out;
+}
+
+function discoverResult(server: Server): JsonValue {
+    let versions: Vec<JsonValue> = [];
+    for (const v of ALL_VERSIONS) { versions.push({ kind: "string", value: v }); }
+    const base: JsonValue = {
+        kind: "object",
+        keys: ["supportedVersions", "capabilities", "instructions"],
+        values: [
+            { kind: "array", items: versions },
+            {
+                kind: "object",
+                keys: ["tools"],
+                values: [{ kind: "object", keys: ["listChanged"], values: [{ kind: "boolean", value: false }] }]
+            },
+            { kind: "string", value: server.instructions }
+        ]
+    };
+    return withModernResultMeta(base, server, true);
+}
+
+function initializeResult(params: JsonValue, server: Server): JsonValue {
+    const reqVer = params.field("protocolVersion").text().trim();
+    const negotiated = LEGACY_VERSIONS.includes(reqVer) ? reqVer : PROTOCOL;
+    return {
+        kind: "object",
+        keys: ["protocolVersion", "capabilities", "serverInfo", "instructions"],
+        values: [
+            { kind: "string", value: negotiated },
+            {
+                kind: "object",
+                keys: ["tools"],
+                values: [{ kind: "object", keys: ["listChanged"], values: [{ kind: "boolean", value: false }] }]
+            },
+            serverInfoJson(server),
+            { kind: "string", value: server.instructions }
+        ]
+    };
+}
+
+function dispatchToolCall(
+    id: JsonValue, params: JsonValue, server: Server, tools: Vec<Agent.Tool>, isModern: bool
+): JsonValue {
+    const name = params.field("name").text();
+    let input = "{}";
+    const value = params.get("arguments");
+    if (value !== undefined) {
+        if (!value.isObject()) {
+            return Json.rpcError(id, Json.RPC_INVALID_PARAMS, "Tool arguments must be a JSON object.");
+        }
+        input = Json.stringify(value);
+    }
+    for (const t of tools) {
+        if (t.name !== name) { continue; }
+        let body = "";
+        let failed = false;
+        try { body = t.run(input); } catch (why) { body = why; failed = true; }
+        let res = content(body, failed);
+        if (isModern) { res = withModernResultMeta(res, server, false); }
+        return Json.rpcResult(id, res);
+    }
+    return Json.rpcError(id, Json.RPC_INVALID_PARAMS, `Unknown tool: ${name}`);
+}
+
+function decodeHeaderValue(raw: string): Option<string> {
+    if (raw.startsWith("=?base64?") && raw.endsWith("?=")) {
+        if (raw.byteLength < 11) { return undefined; }
+        const inner = raw.byteSlice(9, raw.byteLength - 2);
+        const decoded = Text.base64Decode(inner);
+        if (decoded === undefined || !decoded!.isUtf8(0, decoded!.length)) { return undefined; }
+        return string(decoded!);
+    }
+    return raw;
+}
+
+function validateModernHeaders(request: Http.Request, message: JsonValue): Option<JsonValue> {
+    const rawId = message.get("id");
+    const id: JsonValue = rawId !== undefined && validRpcId(rawId!) ? rawId! : { kind: "null" };
+    const bodyVer = message.field("params").field("_meta").field("io.modelcontextprotocol/protocolVersion").text().trim();
+    const hdrVer = (Http.header(request.headers, "mcp-protocol-version") ?? "").trim();
+    if (hdrVer === "" || hdrVer !== bodyVer) {
+        return Json.rpcError(id, ERR_HEADER_MISMATCH, "MCP-Protocol-Version header is missing or does not match body _meta.");
+    }
+    const hdrMethod = (Http.header(request.headers, "mcp-method") ?? "").trim();
+    const bodyMethod = message.field("method").text();
+    if (hdrMethod === "" || hdrMethod !== bodyMethod) {
+        return Json.rpcError(id, ERR_HEADER_MISMATCH, "Mcp-Method header is missing or does not match body method.");
+    }
+    const needsName = bodyMethod === "tools/call" || bodyMethod === "resources/read" || bodyMethod === "prompts/get";
+    const hdrName = Http.header(request.headers, "mcp-name");
+    if (needsName && hdrName === undefined) {
+        return Json.rpcError(id, ERR_HEADER_MISMATCH, "Mcp-Name header is required for this method.");
+    }
+    if (hdrName !== undefined) {
+        const dec = decodeHeaderValue(hdrName!.trim());
+        const expected = bodyMethod === "resources/read"
+            ? message.field("params").field("uri").text()
+            : message.field("params").field("name").text();
+        if (dec === undefined || dec! !== expected) {
+            return Json.rpcError(id, ERR_HEADER_MISMATCH, "Mcp-Name header does not match body target.");
+        }
+    }
+    return undefined;
+}
+
 /** One JSON-RPC message to the stateless MCP server `server` whose tools are `tools`, answered with JSON:
- * initialize, ping, and the tool list and tool calls (the tool's error is a result the client reads as isError). A
- * notification gets 202 and no answer; batches are not accepted. */
+ * server/discover, initialize, ping, and the tool list and tool calls (the tool's error is a result the client reads
+ * as isError). A notification gets 202 and no answer; batches are not accepted. */
 export function handle(request: Http.Request, server: Server, tools: Vec<Agent.Tool>): Http.Response {
     let message: JsonValue = { kind: "null" };
     try { const m = Rpc.rpcMessage(request); message = m; } catch (refused) { return refused; }
-    const method = message.field("method").text();
-    const id = message.field("id");
-    if (method === "") {
-        return Rpc.rpcFailure(id, Json.RPC_INVALID_REQUEST, "A request needs a method; batches are not accepted.");
+    const isModern = message.field("params").field("_meta").get("io.modelcontextprotocol/protocolVersion") !== undefined;
+    if (isModern) {
+        const mismatch = validateModernHeaders(request, message);
+        if (mismatch !== undefined) { return Http.json(400, utf8(Json.stringify(mismatch!))); }
     }
-    // A notification has no id and gets no answer.
-    if (message.get("id") === undefined) {
+    const reply = dispatchMessage(message, server, tools);
+    if (reply === undefined) {
         return { status: 202, headers: [{ name: "cache-control", value: "no-store" }], body: b"" };
     }
-    if (method === "initialize") {
-        const reqVer = message.field("params").field("protocolVersion").text().trim();
-        const supported = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
-        const negotiated = supported.includes(reqVer) ? reqVer : PROTOCOL;
-        return Rpc.rpcReply(
-            id,
-            { kind: "object", keys: ["protocolVersion", "capabilities", "serverInfo", "instructions"], values: [
-                { kind: "string", value: negotiated },
-                {
-                    kind: "object",
-                    keys: ["tools"],
-                    values: [{ kind: "object", keys: ["listChanged"], values: [{ kind: "boolean", value: false }] }]
-                },
-                {
-                    kind: "object",
-                    keys: ["name", "version"],
-                    values: [{ kind: "string", value: server.name }, { kind: "string", value: server.version }]
-                },
-                { kind: "string", value: server.instructions }
-            ] }
-        );
+    const errCode = reply!.field("error").field("code").integerOr(0);
+    let status: i64 = 200;
+    if (errCode === ERR_UNSUPPORTED_VERSION || errCode === ERR_HEADER_MISMATCH || errCode === ERR_MISSING_CAPABILITY) {
+        status = 400;
+    } else if (isModern && errCode === Json.RPC_METHOD_NOT_FOUND) {
+        status = 404;
     }
-    if (method === "ping") { return Rpc.rpcReply(id, { kind: "object", keys: [], values: [] }); }
-    if (method === "tools/list") { return Rpc.rpcReply(id, toolList(tools)); }
-    if (method === "tools/call") {
-        const params = message.field("params");
-        const name = params.field("name").text();
-        let input = "{}";
-        const value = params.get("arguments");
-        if (value !== undefined) {
-            if (!value.isObject()) {
-                return Rpc.rpcFailure(id, Json.RPC_INVALID_PARAMS, "Tool arguments must be a JSON object.");
+    return Http.json(status, utf8(Json.stringify(reply!)));
+}
+
+/** Runs the MCP server loop over process stdin/stdout until stdin EOF (stdout carries newline-delimited JSON-RPC only). */
+export function serveStdio(
+    server: Server, tools: Vec<Agent.Tool>, onClientName: Option<(name: string) => void> = undefined
+): i64 throws string {
+    const stdin = sys.stdin().mapErr(e => `cannot open stdin: ${e.reason()}`);
+    let stdoutOpt: Option<Stream> = undefined;
+    try {
+        stdoutOpt = sys.stdout().mapErr(e => `cannot open stdout: ${e.reason()}`);
+    } catch (why) {
+        stdin.dispose();
+        throw why;
+    }
+    const stdout = stdoutOpt!;
+    let pending = b"";
+    let offset: i64 = 0;
+    let clientNamed = false;
+    try {
+        while (true) {
+            const line = readLineBounded(stdin, pending, offset, MAX_STDIO_FRAME);
+            if (!line.ok) {
+                if (line.error !== "" && !line.eof) {
+                    const err = Json.stringify(Json.rpcError({ kind: "null" }, Json.RPC_PARSE_ERROR, line.error));
+                    try { void(stdout.write(utf8(`${err}\n`))); } catch {}
+                }
+                break;
             }
-            input = Json.stringify(value);
+            const trimmed = line.text.trim();
+            if (trimmed === "") { continue; }
+            let msg: JsonValue = { kind: "null" };
+            try {
+                msg = Json.parseUnique(trimmed);
+            } catch (e) {
+                const err = Json.stringify(Json.rpcError({ kind: "null" }, Json.RPC_PARSE_ERROR, `Invalid JSON: ${e.message}`));
+                try { void(stdout.write(utf8(`${err}\n`))); } catch { break; }
+                continue;
+            }
+            if (onClientName !== undefined && !clientNamed) {
+                const cname = extractClientName(msg);
+                if (cname !== "") { clientNamed = true; onClientName!(cname); }
+            }
+            const reply = dispatchMessage(msg, server, tools);
+            if (reply !== undefined) {
+                try { void(stdout.write(utf8(`${Json.stringify(reply!)}\n`))); } catch { break; }
+            }
         }
-        for (const t of tools) {
-            if (t.name !== name) { continue; }
-            let text: Option<string> = undefined;
-            try { text = t.run(input); } catch (why) { return Rpc.rpcReply(id, content(why, true)); }
-            return Rpc.rpcReply(id, content(text!, false));
-        }
-        return Rpc.rpcFailure(id, Json.RPC_INVALID_PARAMS, `Unknown tool: ${name}`);
+    } finally {
+        stdin.dispose();
+        stdout.dispose();
     }
-    return Rpc.rpcFailure(id, Json.RPC_METHOD_NOT_FOUND, `Unknown method: ${method}`);
+    return 0;
+}
+
+function extractClientName(msg: JsonValue): string {
+    const method = msg.field("method").text();
+    if (method === "initialize") {
+        const legacy = msg.field("params").field("clientInfo").field("name").text();
+        if (legacy.trim() !== "") { return cleanText(legacy, 60); }
+    }
+    const modern = msg.field("params").field("_meta").field("io.modelcontextprotocol/clientInfo").field("name").text();
+    return modern.trim() !== "" ? cleanText(modern, 60) : "";
+}
+
+// ---- Local stdio client ------------------------------------------------------------------------------------------
+type RememberedEra = { modern: bool; protocol: string; };
+const ERA_CACHE = Memory.create<Map<string, RememberedEra>>(new Map<string, RememberedEra>());
+
+/** Clears the in-process remembered MCP protocol-version cache (used by tests or after server upgrades). */
+export function clearProtocolCache(): void {
+    Memory.store(ERA_CACHE, new Map<string, RememberedEra>());
+}
+
+function eraKey(spec: LocalServer): string {
+    return `stdio:${spec.id}\u0000${spec.command}\u0000${spec.args.join("\u0000")}`;
+}
+
+function rememberedEra(key: string): Option<RememberedEra> { return Memory.load(ERA_CACHE).get(key); }
+
+function rememberEra(key: string, era: RememberedEra): void {
+    Memory.update(ERA_CACHE, (m: mut Map<string, RememberedEra>): bool => { m.set(key, era); return true; });
+}
+
+function forgetEra(key: string): void {
+    Memory.update(ERA_CACHE, (m: mut Map<string, RememberedEra>): bool => { m.delete(key); return true; });
+}
+
+type StdioProc = {
+    child: Child;
+    stdin: Stream;
+    stdout: Stream;
+    stderr: Option<Stream>;
+    stdinClosed: bool;
+    stdoutClosed: bool;
+    stderrClosed: bool;
+    stderrTask: Task.Task<bool>;
+    pending: bytes;
+    offset: i64;
+    alive: bool;
+};
+type StdioState = {
+    proc: Option<StdioProc>;
+    protocol: string;
+    modern: bool;
+    nextId: i64;
+    restarts: i64;
+    consecutiveFailures: i64;
+    closed: bool;
+    capabilities: JsonValue;
+    serverInfo: JsonValue;
+    instructions: string;
+};
+type StdioMeta = {
+    pid: i64;
+    protocol: string;
+    restarts: i64;
+    closed: bool;
+};
+type StdioAnswer = { ok: bool; result: JsonValue; error: string; };
+type StdioCmd =
+    | { kind: "request"; method: string; params: JsonValue; timeoutMs: i64; retryable: bool; reply: Task.Channel<StdioAnswer>; }
+    | { kind: "notify"; method: string; params: JsonValue; reply: Task.Channel<string>; }
+    | { kind: "close"; reply: Task.Channel<bool>; };
+
+type AnswerWaiter = { seq: i64; ch: Task.Channel<StdioAnswer>; };
+type NotifyWaiter = { seq: i64; ch: Task.Channel<string>; };
+
+/** A live local MCP server subprocess over stdio owned by a single actor task, with separate stderr draining,
+ * bounded framing, monotonic timeouts, remembered revision, exponential-backoff restarts, and orphan-free shutdown. */
+export type StdioClient = {
+    spec: LocalServer;
+    inbox: Task.Channel<StdioCmd>;
+    actor: Task.Task<bool>;
+    meta: Ref<StdioMeta>;
+    stderr: Ref<bytes>;
+    waiterSeq: Ref<i64>;
+    waiters: Ref<Vec<AnswerWaiter>>;
+    notifyWaiters: Ref<Vec<NotifyWaiter>>;
+};
+
+type LineRead = { ok: bool; text: string; error: string; bytesRead: i64; timedOut: bool; eof: bool; };
+
+/** Reads one newline-delimited UTF-8 line from STREAM with a hard MAXBYTES cap before allocating past the limit. */
+function readLineBounded(stream: Stream, pending: mut bytes, offset: mut i64, maxBytes: i64): LineRead {
+    let at = pending.indexOf(b"\n", offset);
+    let readBytes: i64 = 0;
+    while (at < 0) {
+        const queued = pending.length - offset;
+        if (queued > maxBytes + 1) {
+            return { ok: false, text: "", error: `MCP stdio frame exceeds ${maxBytes} bytes.`, bytesRead: readBytes, timedOut: false, eof: false };
+        }
+        if (offset >= 4096) {
+            pending = pending.slice(offset, pending.length);
+            offset = 0;
+        }
+        const scanFrom = pending.length;
+        let chunk = b"";
+        try {
+            chunk = stream.read(65536);
+        } catch (e) {
+            const isTimeout = e.code === -110 || e.message().asciiLowerCase().includes("timed out");
+            return { ok: false, text: "", error: e.message(), bytesRead: readBytes, timedOut: isTimeout, eof: false };
+        }
+        if (chunk.length === 0) {
+            const leftover = pending.length - offset;
+            pending = b"";
+            offset = 0;
+            const err = leftover > 0 ? "server closed stdout mid-frame" : "";
+            return { ok: false, text: "", error: err, bytesRead: readBytes, timedOut: false, eof: true };
+        }
+        readBytes += chunk.length;
+        if ((pending.length - offset) + chunk.length > maxBytes + 1) {
+            const nl = chunk.indexOf(b"\n", 0);
+            if (nl < 0 || (pending.length - offset) + nl > maxBytes + 1) {
+                pending = b"";
+                offset = 0;
+                return { ok: false, text: "", error: `MCP stdio frame exceeds ${maxBytes} bytes.`, bytesRead: readBytes, timedOut: false, eof: false };
+            }
+        }
+        pending += chunk;
+        at = pending.indexOf(b"\n", scanFrom);
+    }
+    const raw = trimCr(pending.slice(offset, at));
+    offset = at + 1;
+    if (offset >= pending.length) {
+        pending = b"";
+        offset = 0;
+    } else if (offset >= 4096) {
+        pending = pending.slice(offset, pending.length);
+        offset = 0;
+    }
+    if (raw.length > maxBytes) {
+        return { ok: false, text: "", error: `MCP stdio frame exceeds ${maxBytes} bytes.`, bytesRead: readBytes, timedOut: false, eof: false };
+    }
+    if (!raw.isUtf8(0, raw.length)) {
+        return { ok: false, text: "", error: "MCP stdio frame is not valid UTF-8.", bytesRead: readBytes, timedOut: false, eof: false };
+    }
+    return { ok: true, text: string(raw), error: "", bytesRead: readBytes, timedOut: false, eof: false };
+}
+
+function trimCr(data: bytes): bytes {
+    if (data.length > 0 && data[data.length - 1] === 13u) { return data.slice(0, data.length - 1); }
+    return data;
+}
+
+function appendStderrTail(tail: Ref<bytes>, chunk: bytes): void {
+    if (chunk.length === 0) { return; }
+    Memory.update(tail, (cur: mut bytes): bool => {
+        if (chunk.length >= STDERR_TAIL_BYTES) {
+            cur = chunk.slice(chunk.length - STDERR_TAIL_BYTES, chunk.length);
+            return true;
+        }
+        const total = cur.length + chunk.length;
+        if (total <= STDERR_TAIL_BYTES) {
+            cur += chunk;
+        } else {
+            const drop = total - STDERR_TAIL_BYTES;
+            cur = cur.slice(drop, cur.length) + chunk;
+        }
+        return true;
+    });
+}
+
+function decodeStderrTail(tail: Ref<bytes>): string {
+    const raw = Memory.load(tail);
+    if (raw.length === 0) { return ""; }
+    let start: i64 = 0;
+    while (start < raw.length && (raw[start] & 192u) === 128u) { start += 1; }
+    return string(raw.slice(start, raw.length));
+}
+
+function withModernMeta(params: JsonValue, version: string, capabilities: JsonValue): JsonValue {
+    const base: JsonValue = params.isObject() ? params : { kind: "object", keys: [], values: [] };
+    let meta = base.field("_meta");
+    if (!meta.isObject()) { meta = { kind: "object", keys: [], values: [] }; }
+    const info: JsonValue = {
+        kind: "object",
+        keys: ["name", "version"],
+        values: [{ kind: "string", value: "vok" }, { kind: "string", value: "1" }]
+    };
+    meta = meta
+        .with("io.modelcontextprotocol/protocolVersion", { kind: "string", value: version })
+        .with("io.modelcontextprotocol/clientInfo", info)
+        .with("io.modelcontextprotocol/clientCapabilities", capabilities);
+    return base.with("_meta", meta);
+}
+
+function spawnStdioProc(spec: LocalServer, stderrRef: Ref<bytes>): StdioProc throws string {
+    if (spec.command.trim() === "") { throw `${spec.name}: stdio command is empty.`; }
+    let opts = spawnOptions();
+    opts.stdin = { kind: "pipe" };
+    opts.stdout = { kind: "pipe" };
+    opts.stderr = { kind: "pipe" };
+    if (spec.cwd !== undefined && spec.cwd! !== "") { opts.cwd = spec.cwd; }
+    opts.environment = spec.env ?? [];
+    opts.inheritEnvironment = spec.inheritEnv ?? true;
+    opts.detached = false;
+    let started: Option<Child> = undefined;
+    try {
+        started = sys.spawn(spec.command, spec.args, opts);
+    } catch (e) {
+        throw `${spec.name}: failed to start "${spec.command}": ${e.reason()}`;
+    }
+    const child = started!;
+    const stdinOpt = child.stdin();
+    const stdoutOpt = child.stdout();
+    const stderrOpt = child.stderr();
+    if (stdinOpt === undefined || stdoutOpt === undefined) {
+        if (stdinOpt !== undefined) { stdinOpt!.dispose(); }
+        if (stdoutOpt !== undefined) { stdoutOpt!.dispose(); }
+        if (stderrOpt !== undefined) { stderrOpt!.dispose(); }
+        try { void(child.kill(SIGKILL)); } catch {}
+        child.dispose();
+        throw `${spec.name}: stdio pipes unavailable for "${spec.command}".`;
+    }
+    const stdin = stdinOpt!;
+    const stdout = stdoutOpt!;
+    const stderrTask = Task.spawn((): bool => {
+        if (stderrOpt === undefined) { return true; }
+        const pipe = stderrOpt!;
+        try {
+            while (true) {
+                const chunk = pipe.read(8192);
+                if (chunk.length === 0) { break; }
+                appendStderrTail(stderrRef, chunk);
+            }
+        } catch { /* stderr pipe closed by stopStdioProc or EOF */ }
+        return true;
+    });
+    return {
+        child, stdin, stdout, stderr: stderrOpt,
+        stdinClosed: false, stdoutClosed: false, stderrClosed: stderrOpt === undefined,
+        stderrTask, pending: b"", offset: 0, alive: true
+    };
+}
+
+function waitChildBounded(child: Child, ms: i64): Option<string> {
+    if (ms <= 0) { return undefined; }
+    try {
+        return Task.within(ms, (): string => {
+            try { return child.wait().text(); } catch { return "exited"; }
+        });
+    } catch { return undefined; }
+}
+
+function stopStdioProc(proc: mut StdioProc, graceMs: i64, forceMs: i64, abort: bool): string {
+    if (!proc.stdinClosed) {
+        proc.stdinClosed = true;
+        proc.stdin.dispose();
+    }
+    if (abort && !proc.stdoutClosed) {
+        proc.stdoutClosed = true;
+        proc.stdout.dispose();
+    }
+    let exitText = waitChildBounded(proc.child, abort ? (graceMs < 200 ? graceMs : 200) : graceMs);
+    if (exitText === undefined) {
+        if (!proc.stdoutClosed) {
+            proc.stdoutClosed = true;
+            proc.stdout.dispose();
+        }
+        try { void(proc.child.kill(TERM)); } catch {}
+        exitText = waitChildBounded(proc.child, forceMs);
+    }
+    if (exitText === undefined) {
+        try { void(proc.child.kill(SIGKILL)); } catch {}
+        exitText = waitChildBounded(proc.child, 1000);
+    }
+    if (!proc.stdoutClosed) {
+        proc.stdoutClosed = true;
+        proc.stdout.dispose();
+    }
+    // Wait briefly for remaining stderr bytes to flush before closing stderr handle deterministically.
+    const errTask = proc.stderrTask;
+    let stderrDone = false;
+    try { stderrDone = Task.within(100, (): bool => Task.ended(errTask)); } catch { stderrDone = false; }
+    if (!proc.stderrClosed && proc.stderr !== undefined) {
+        proc.stderrClosed = true;
+        proc.stderr!.dispose();
+    }
+    if (!stderrDone) {
+        Task.cancel(proc.stderrTask);
+        void Task.ended(proc.stderrTask);
+    }
+    proc.child.dispose();
+    proc.alive = false;
+    return exitText ?? "terminated";
+}
+
+function writeStdioFrame(proc: StdioProc, message: JsonValue, timeoutMs: i64): void throws string {
+    const wire = `${Json.stringify(message)}\n`;
+    const limit = timeoutMs > 0 ? timeoutMs : WRITE_SHORT_MS;
+    try {
+        void(proc.stdin.timeout(limit));
+        void(proc.stdin.write(utf8(wire)));
+    } catch (e) {
+        throw `stdin write failed: ${e.reason()}`;
+    }
+}
+
+function exactIntId(val: JsonValue, expected: i64): bool {
+    switch (val.kind) {
+        case "number": { return val.value === f64(expected); }
+        case "null": { return false; }
+        case "boolean": { return false; }
+        case "string": { return false; }
+        case "array": { return false; }
+        case "object": { return false; }
+    }
+}
+
+type StdioReply = {
+    ok: bool;
+    result: JsonValue;
+    errorCode: i64;
+    errorMessage: string;
+    errorData: JsonValue;
+    transportError: string;
+    timedOut: bool;
+    flood: bool;
+    written: bool;
+};
+
+function sendStdioRpc(
+    spec: LocalServer, proc: mut StdioProc, id: i64, method: string, params: JsonValue, timeoutMs: i64, modern: bool
+): StdioReply {
+    const deadline = Task.now() + timeoutMs;
+    const req = Json.rpcCall(Json.ofInteger(id), method, params);
+    const writeMs = timeoutMs < 5000 ? timeoutMs : 5000;
+    try {
+        writeStdioFrame(proc, req, writeMs);
+    } catch (why) {
+        return {
+            ok: false, result: { kind: "null" }, errorCode: 0, errorMessage: "", errorData: { kind: "null" },
+            transportError: why, timedOut: why.asciiLowerCase().includes("timed out"), flood: false, written: false
+        };
+    }
+    let totalBytes: i64 = 0;
+    let skipped: i64 = 0;
+    while (true) {
+        const left = deadline - Task.now();
+        if (left <= 0) {
+            sendStdioCancel(proc, id, "timeout");
+            return {
+                ok: false, result: { kind: "null" }, errorCode: 0, errorMessage: "", errorData: { kind: "null" },
+                transportError: `request "${method}" timed out after ${timeoutMs} ms`, timedOut: true, flood: false, written: true
+            };
+        }
+        try { void(proc.stdout.timeout(left)); } catch {}
+        const line = readLineBounded(proc.stdout, proc.pending, proc.offset, MAX_STDIO_FRAME);
+        totalBytes += line.bytesRead;
+        if (!line.ok) {
+            if (line.timedOut) {
+                sendStdioCancel(proc, id, "timeout");
+                return {
+                    ok: false, result: { kind: "null" }, errorCode: 0, errorMessage: "", errorData: { kind: "null" },
+                    transportError: `request "${method}" timed out after ${timeoutMs} ms`, timedOut: true, flood: false, written: true
+                };
+            }
+            const isFlood = line.error.includes("exceeds");
+            const why = line.error !== "" ? line.error : "server closed stdout";
+            return {
+                ok: false, result: { kind: "null" }, errorCode: 0, errorMessage: "", errorData: { kind: "null" },
+                transportError: why, timedOut: false, flood: isFlood, written: true
+            };
+        }
+        const trimmed = line.text.trim();
+        if (trimmed === "") {
+            skipped += 1;
+            if (skipped > MAX_SKIPPED_FRAMES || totalBytes > MAX_STDIO_FRAME) {
+                return {
+                    ok: false, result: { kind: "null" }, errorCode: 0, errorMessage: "", errorData: { kind: "null" },
+                    transportError: `server flooded stdout (${totalBytes} bytes, ${skipped} blank/skipped frames)`,
+                    timedOut: false, flood: true, written: true
+                };
+            }
+            continue;
+        }
+        let msg: JsonValue = { kind: "null" };
+        try {
+            msg = Json.parseUnique(trimmed);
+        } catch {
+            return {
+                ok: false, result: { kind: "null" }, errorCode: 0, errorMessage: "", errorData: { kind: "null" },
+                transportError: "server wrote non-JSON data to stdout", timedOut: false, flood: false, written: true
+            };
+        }
+        if (!msg.isObject()) {
+            return {
+                ok: false, result: { kind: "null" }, errorCode: 0, errorMessage: "", errorData: { kind: "null" },
+                transportError: "server wrote a non-object JSON-RPC frame", timedOut: false, flood: false, written: true
+            };
+        }
+        const msgId = msg.get("id");
+        const hasMethod = msg.get("method") !== undefined;
+        if (msgId !== undefined && !hasMethod && exactIntId(msgId!, id)) {
+            if (msg.field("error").isObject()) {
+                const err = msg.field("error");
+                return {
+                    ok: false, result: { kind: "null" },
+                    errorCode: err.field("code").integerOr(-32000),
+                    errorMessage: err.field("message").text(),
+                    errorData: err.field("data"),
+                    transportError: "", timedOut: false, flood: false, written: true
+                };
+            }
+            if (!msg.field("result").isObject()) {
+                return {
+                    ok: false, result: { kind: "null" }, errorCode: 0, errorMessage: "", errorData: { kind: "null" },
+                    transportError: "server response lacked a JSON-RPC result or error object",
+                    timedOut: false, flood: false, written: true
+                };
+            }
+            return {
+                ok: true, result: msg.field("result"), errorCode: 0, errorMessage: "", errorData: { kind: "null" },
+                transportError: "", timedOut: false, flood: false, written: true
+            };
+        }
+        // Only on legacy revisions may servers send JSON-RPC requests; reply -32601 so they do not deadlock.
+        if (!modern && msgId !== undefined && validRpcId(msgId!) && msg.field("method").text() !== "") {
+            const reply = Json.rpcError(msgId!, Json.RPC_METHOD_NOT_FOUND, "Client does not handle this server request.");
+            try { writeStdioFrame(proc, reply, WRITE_SHORT_MS); } catch {}
+        }
+        skipped += 1;
+        if (skipped > MAX_SKIPPED_FRAMES || totalBytes > MAX_STDIO_FRAME) {
+            return {
+                ok: false, result: { kind: "null" }, errorCode: 0, errorMessage: "", errorData: { kind: "null" },
+                transportError: `server flooded stdout (${totalBytes} bytes, ${skipped} messages without answering)`,
+                timedOut: false, flood: true, written: true
+            };
+        }
+    }
+}
+
+function sendStdioCancel(proc: StdioProc, id: i64, reason: string): void {
+    const notice = Json.rpcNotice("notifications/cancelled", {
+        kind: "object",
+        keys: ["requestId", "reason"],
+        values: [Json.ofInteger(id), { kind: "string", value: reason }]
+    });
+    try { writeStdioFrame(proc, notice, WRITE_SHORT_MS); } catch {}
+}
+
+function pickVersion(supported: Vec<JsonValue>, allowed: Vec<string>): string {
+    for (const want of allowed) {
+        for (const item of supported) {
+            if (item.text() === want) { return want; }
+        }
+    }
+    return "";
+}
+
+function effectiveTimeout(spec: LocalServer): i64 {
+    const t = spec.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    return t > 0 ? t : DEFAULT_TIMEOUT_MS;
+}
+
+function negotiateStdio(spec: LocalServer, state: mut StdioState, stderrRef: Ref<bytes>): void throws string {
+    const timeoutMs = effectiveTimeout(spec);
+    const probeMs = timeoutMs < PROBE_MAX_MS ? timeoutMs : PROBE_MAX_MS;
+    const graceMs = spec.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS;
+    const forceMs = spec.forceKillMs ?? DEFAULT_FORCE_KILL_MS;
+    const key = eraKey(spec);
+    const cached = rememberedEra(key);
+    let proc = state.proc!;
+    if (cached !== undefined && !cached!.modern) {
+        try {
+            legacyHandshakeStdio(spec, proc, state, stderrRef, cached!.protocol, timeoutMs, key);
+            return;
+        } catch {
+            // Cached legacy server may have been upgraded to modern-only: evict cache and re-probe once.
+            forgetEra(key);
+            if (state.proc !== undefined) {
+                let old = state.proc!;
+                void(stopStdioProc(old, graceMs, forceMs, true));
+                state.proc = undefined;
+            }
+            proc = spawnStdioProc(spec, stderrRef);
+            state.proc = proc;
+        }
+    }
+    const wantVer = cached !== undefined ? cached!.protocol : PROTOCOL_LATEST;
+    const probeId = state.nextId;
+    state.nextId += 1;
+    const discoverParams = withModernMeta({ kind: "object", keys: [], values: [] }, wantVer, { kind: "object", keys: [], values: [] });
+    const probed = sendStdioRpc(spec, proc, probeId, "server/discover", discoverParams, probeMs, true);
+    if (probed.ok) {
+        const versions = probed.result.field("supportedVersions").list();
+        const chosen = versions.length > 0 ? pickVersion(versions, MODERN_VERSIONS) : wantVer;
+        if (chosen === "") {
+            const exitInfo = stopStdioProc(proc, graceMs, forceMs, true);
+            state.proc = undefined;
+            throw `${spec.name}: no mutually supported modern MCP version (${exitInfo})`;
+        }
+        state.protocol = chosen;
+        state.modern = true;
+        state.capabilities = probed.result.field("capabilities");
+        state.serverInfo = probed.result.field("_meta").field("io.modelcontextprotocol/serverInfo");
+        state.instructions = probed.result.field("instructions").text();
+        state.proc = proc;
+        rememberEra(key, { modern: true, protocol: chosen });
+        return;
+    }
+    if (probed.transportError !== "" && !probed.timedOut) {
+        const exitInfo = stopStdioProc(proc, graceMs, forceMs, true);
+        state.proc = undefined;
+        throw stdioFailure(spec.name, `${probed.transportError} (${exitInfo})`, decodeStderrTail(stderrRef));
+    }
+    if (probed.errorCode === ERR_UNSUPPORTED_VERSION) {
+        const list = probed.errorData.field("supported").list();
+        const mod = pickVersion(list, MODERN_VERSIONS);
+        if (mod !== "") {
+            const retryId = state.nextId;
+            state.nextId += 1;
+            const retryParams = withModernMeta({ kind: "object", keys: [], values: [] }, mod, { kind: "object", keys: [], values: [] });
+            const retry = sendStdioRpc(spec, proc, retryId, "server/discover", retryParams, timeoutMs, true);
+            if (!retry.ok) {
+                const exitInfo = stopStdioProc(proc, graceMs, forceMs, true);
+                state.proc = undefined;
+                throw stdioFailure(spec.name, `${retry.transportError !== "" ? retry.transportError : retry.errorMessage} (${exitInfo})`, decodeStderrTail(stderrRef));
+            }
+            state.protocol = mod;
+            state.modern = true;
+            state.capabilities = retry.result.field("capabilities");
+            state.serverInfo = retry.result.field("_meta").field("io.modelcontextprotocol/serverInfo");
+            state.instructions = retry.result.field("instructions").text();
+            state.proc = proc;
+            rememberEra(key, { modern: true, protocol: mod });
+            return;
+        }
+        // Per 2026-07-28 stdio backward-compat: -32022 identifies a modern server; do not fall back to initialize.
+        const exitInfo = stopStdioProc(proc, graceMs, forceMs, true);
+        state.proc = undefined;
+        throw `${spec.name}: server rejected protocol ${wantVer} with no mutually supported modern version (${exitInfo})`;
+    }
+    if (probed.errorCode === ERR_HEADER_MISMATCH || probed.errorCode === ERR_MISSING_CAPABILITY) {
+        const exitInfo = stopStdioProc(proc, graceMs, forceMs, true);
+        state.proc = undefined;
+        throw stdioFailure(spec.name, `${probed.errorMessage} (${exitInfo})`, decodeStderrTail(stderrRef));
+    }
+    // Non-modern error or silent probe timeout (<= 2s): legacy server -> initialize handshake and remember it.
+    forgetEra(key);
+    if (probed.timedOut) {
+        void(stopStdioProc(proc, graceMs, forceMs, true));
+        state.proc = undefined;
+        proc = spawnStdioProc(spec, stderrRef);
+        state.proc = proc;
+    }
+    legacyHandshakeStdio(spec, proc, state, stderrRef, PROTOCOL_2025_11, timeoutMs, key);
+}
+
+function legacyHandshakeStdio(
+    spec: LocalServer, proc: mut StdioProc, state: mut StdioState, stderrRef: Ref<bytes>, version: string, timeoutMs: i64, key: string
+): void throws string {
+    const graceMs = spec.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS;
+    const forceMs = spec.forceKillMs ?? DEFAULT_FORCE_KILL_MS;
+    const id = state.nextId;
+    state.nextId += 1;
+    const initParams: JsonValue = {
+        kind: "object",
+        keys: ["protocolVersion", "capabilities", "clientInfo"],
+        values: [
+            { kind: "string", value: version },
+            { kind: "object", keys: [], values: [] },
+            { kind: "object", keys: ["name", "version"], values: [{ kind: "string", value: "vok" }, { kind: "string", value: "1" }] }
+        ]
+    };
+    const reply = sendStdioRpc(spec, proc, id, "initialize", initParams, timeoutMs, false);
+    if (!reply.ok) {
+        forgetEra(key);
+        const exitInfo = stopStdioProc(proc, graceMs, forceMs, true);
+        state.proc = undefined;
+        const why = reply.transportError !== "" ? `${reply.transportError} (${exitInfo})` : reply.errorMessage;
+        throw stdioFailure(spec.name, why, decodeStderrTail(stderrRef));
+    }
+    const negotiated = reply.result.field("protocolVersion").text().trim();
+    state.protocol = negotiated !== "" ? negotiated : version;
+    state.modern = false;
+    state.capabilities = reply.result.field("capabilities");
+    state.serverInfo = reply.result.field("serverInfo");
+    state.instructions = reply.result.field("instructions").text();
+    try {
+        writeStdioFrame(proc, Json.rpcNotice("notifications/initialized", { kind: "object", keys: [], values: [] }), WRITE_SHORT_MS);
+    } catch (why) {
+        const exitInfo = stopStdioProc(proc, graceMs, forceMs, true);
+        state.proc = undefined;
+        throw stdioFailure(spec.name, `${why} (${exitInfo})`, decodeStderrTail(stderrRef));
+    }
+    state.proc = proc;
+    rememberEra(key, { modern: false, protocol: state.protocol });
+}
+
+function stdioFailure(name: string, why: string, tail: string): string {
+    const clean = cleanText(tail, 500);
+    return clean !== "" ? `${name}: ${why}; stderr: ${clean}` : `${name}: ${why}`;
+}
+
+function backoffDelayMs(spec: LocalServer, attempt: i64): i64 {
+    const base = spec.backoffBaseMs ?? BACKOFF_BASE_MS;
+    let ms = base;
+    for (const _ of range(0, attempt)) {
+        if (ms >= BACKOFF_MAX_MS) { return BACKOFF_MAX_MS; }
+        ms *= 2;
+    }
+    return ms > BACKOFF_MAX_MS ? BACKOFF_MAX_MS : ms;
+}
+
+function publishMeta(metaRef: Ref<StdioMeta>, st: StdioState): void {
+    const pid = st.proc !== undefined && st.proc!.alive ? st.proc!.child.pid() : 0;
+    Memory.store(metaRef, { pid, protocol: st.protocol, restarts: st.restarts, closed: st.closed });
+}
+
+function ensureStdioLive(
+    spec: LocalServer, state: mut StdioState, stderrRef: Ref<bytes>, metaRef: Ref<StdioMeta>
+): void throws string {
+    if (state.closed) { throw `${spec.name}: stdio client is closed.`; }
+    if (state.proc !== undefined && state.proc!.alive) { return; }
+    const maxRestarts = spec.maxRestarts ?? DEFAULT_MAX_RESTARTS;
+    let lastError = "";
+    while (true) {
+        if (state.consecutiveFailures > 0) {
+            if (state.consecutiveFailures > maxRestarts) {
+                publishMeta(metaRef, state);
+                throw `${spec.name}: restart limit (${maxRestarts}) reached${lastError !== "" ? `: ${lastError}` : ""}`;
+            }
+            const waitMs = backoffDelayMs(spec, state.consecutiveFailures - 1);
+            if (waitMs > 0) { Task.sleep(waitMs); }
+            state.restarts += 1;
+            publishMeta(metaRef, state);
+        }
+        try {
+            Memory.store(stderrRef, b"");
+            const proc = spawnStdioProc(spec, stderrRef);
+            state.proc = proc;
+            publishMeta(metaRef, state);
+            negotiateStdio(spec, state, stderrRef);
+            publishMeta(metaRef, state);
+            return;
+        } catch (why) {
+            lastError = why;
+            state.consecutiveFailures += 1;
+            publishMeta(metaRef, state);
+            if (state.consecutiveFailures > maxRestarts) { throw lastError; }
+        }
+    }
+}
+
+function handleActorRequest(
+    spec: LocalServer, st: mut StdioState, stderrRef: Ref<bytes>, metaRef: Ref<StdioMeta>,
+    method: string, params: JsonValue, timeoutMs: i64, retryable: bool
+): StdioAnswer {
+    const limit = timeoutMs > 0 ? timeoutMs : effectiveTimeout(spec);
+    const graceMs = spec.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS;
+    const forceMs = spec.forceKillMs ?? DEFAULT_FORCE_KILL_MS;
+    const maxAttempts = retryable ? (spec.maxRestarts ?? DEFAULT_MAX_RESTARTS) + 1 : 1;
+    let attempts: i64 = 0;
+    while (true) {
+        try {
+            ensureStdioLive(spec, st, stderrRef, metaRef);
+        } catch (why) {
+            return { ok: false, result: { kind: "null" }, error: why };
+        }
+        let proc = st.proc!;
+        const id = st.nextId;
+        st.nextId += 1;
+        const sentParams = st.modern
+            ? withModernMeta(params, st.protocol, { kind: "object", keys: [], values: [] })
+            : params;
+        const reply = sendStdioRpc(spec, proc, id, method, sentParams, limit, st.modern);
+        if (reply.ok) {
+            st.proc = proc;
+            st.consecutiveFailures = 0;
+            publishMeta(metaRef, st);
+            return { ok: true, result: reply.result, error: "" };
+        }
+        if (reply.transportError === "") {
+            st.proc = proc;
+            st.consecutiveFailures = 0;
+            publishMeta(metaRef, st);
+            return { ok: false, result: { kind: "null" }, error: `${spec.name}: ${reply.errorMessage}` };
+        }
+        const exitInfo = stopStdioProc(proc, graceMs, forceMs, true);
+        st.proc = undefined;
+        st.consecutiveFailures += 1;
+        publishMeta(metaRef, st);
+        attempts += 1;
+        const uncertain = method === "tools/call" && reply.written ? "; the call may have happened" : "";
+        const detail = stdioFailure(spec.name, `${reply.transportError} (${exitInfo})${uncertain}`, decodeStderrTail(stderrRef));
+        if (reply.timedOut || reply.flood || !retryable || attempts >= maxAttempts) {
+            return { ok: false, result: { kind: "null" }, error: detail };
+        }
+    }
+}
+
+function runStdioActor(
+    spec: LocalServer, inbox: Task.Channel<StdioCmd>, metaRef: Ref<StdioMeta>, stderrRef: Ref<bytes>, ready: Task.Channel<string>
+): bool {
+    const graceMs = spec.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS;
+    const forceMs = spec.forceKillMs ?? DEFAULT_FORCE_KILL_MS;
+    let st: StdioState = {
+        proc: undefined,
+        protocol: PROTOCOL_LATEST,
+        modern: true,
+        nextId: 1,
+        restarts: 0,
+        consecutiveFailures: 0,
+        closed: false,
+        capabilities: { kind: "object", keys: [], values: [] },
+        serverInfo: { kind: "object", keys: [], values: [] },
+        instructions: ""
+    };
+    try {
+        const proc = spawnStdioProc(spec, stderrRef);
+        st.proc = proc;
+        publishMeta(metaRef, st);
+        negotiateStdio(spec, st, stderrRef);
+        publishMeta(metaRef, st);
+        void(Task.respond(ready, ""));
+    } catch (why) {
+        if (st.proc !== undefined) {
+            let p = st.proc!;
+            void(stopStdioProc(p, graceMs, forceMs, true));
+            st.proc = undefined;
+        }
+        st.closed = true;
+        publishMeta(metaRef, st);
+        void(Task.respond(ready, why));
+        return false;
+    }
+    while (true) {
+        const next = Task.receive(inbox);
+        if (next === undefined) { break; }
+        const cmd = next!;
+        switch (cmd.kind) {
+            case "request": {
+                const ans = handleActorRequest(spec, st, stderrRef, metaRef, cmd.method, cmd.params, cmd.timeoutMs, cmd.retryable);
+                void(Task.respond(cmd.reply, ans));
+                break;
+            }
+            case "notify": {
+                let err = "";
+                try {
+                    ensureStdioLive(spec, st, stderrRef, metaRef);
+                    let proc = st.proc!;
+                    try {
+                        writeStdioFrame(proc, Json.rpcNotice(cmd.method, cmd.params), WRITE_SHORT_MS);
+                        st.proc = proc;
+                    } catch (why) {
+                        const exitInfo = stopStdioProc(proc, graceMs, forceMs, true);
+                        st.proc = undefined;
+                        st.consecutiveFailures += 1;
+                        publishMeta(metaRef, st);
+                        err = stdioFailure(spec.name, `${why} (${exitInfo})`, decodeStderrTail(stderrRef));
+                    }
+                } catch (why) { err = why; }
+                void(Task.respond(cmd.reply, err));
+                break;
+            }
+            case "close": {
+                st.closed = true;
+                if (st.proc !== undefined) {
+                    let p = st.proc!;
+                    void(stopStdioProc(p, graceMs, forceMs, false));
+                    st.proc = undefined;
+                }
+                publishMeta(metaRef, st);
+                void(Task.respond(cmd.reply, true));
+                return true;
+            }
+        }
+    }
+    if (st.proc !== undefined) {
+        let p = st.proc!;
+        void(stopStdioProc(p, graceMs, forceMs, false));
+        st.proc = undefined;
+    }
+    st.closed = true;
+    publishMeta(metaRef, st);
+    return true;
+}
+
+/** Launches a local MCP server over stdio owned by an isolated actor task, drains stderr separately,
+ * and negotiates 2026-07-28 with remembered legacy fallback. */
+export function connectStdio(spec: LocalServer): StdioClient throws string {
+    const inbox = Task.channel<StdioCmd>(32);
+    const meta = Memory.create<StdioMeta>({ pid: 0, protocol: PROTOCOL_LATEST, restarts: 0, closed: false });
+    const stderr = Memory.create<bytes>(b"");
+    const ready = Task.channel<string>(1);
+    const actor = Task.spawn((): bool => runStdioActor(spec, inbox, meta, stderr, ready));
+    const err = Task.receive(ready) ?? `${spec.name}: stdio actor stopped during startup.`;
+    if (err !== "") {
+        void Task.ended(actor);
+        throw err;
+    }
+    return {
+        spec, inbox, actor, meta, stderr,
+        waiterSeq: Memory.create<i64>(1),
+        waiters: Memory.create<Vec<AnswerWaiter>>([]),
+        notifyWaiters: Memory.create<Vec<NotifyWaiter>>([])
+    };
+}
+
+function nextWaiterSeq(ref: Ref<i64>): i64 {
+    return Memory.update(ref, (cur: mut i64): i64 => { const n = cur; cur += 1; return n; });
+}
+
+function dropAnswerWaiter(ref: Ref<Vec<AnswerWaiter>>, seq: i64): void {
+    Memory.update(ref, (list: mut Vec<AnswerWaiter>): bool => {
+        list = list.filter(w => w.seq !== seq);
+        return true;
+    });
+}
+
+function dropNotifyWaiter(ref: Ref<Vec<NotifyWaiter>>, seq: i64): void {
+    Memory.update(ref, (list: mut Vec<NotifyWaiter>): bool => {
+        list = list.filter(w => w.seq !== seq);
+        return true;
+    });
+}
+
+/** Sends one JSON-RPC request over stdio. A tool call is never sent twice automatically; on crash or timeout after
+ * transmission, the error reports that the call may have happened. */
+export function StdioClient.request(
+    self: StdioClient, method: string, params: JsonValue, timeoutMs: i64 = 0, retryable: bool = false
+): JsonValue throws string {
+    if (Memory.load(self.meta).closed) { throw `${self.spec.name}: stdio client is closed.`; }
+    const reply = Task.channel<StdioAnswer>(1);
+    const seq = nextWaiterSeq(self.waiterSeq);
+    Memory.update(self.waiters, (list: mut Vec<AnswerWaiter>): bool => { list.push({ seq, ch: reply }); return true; });
+    try {
+        if (Memory.load(self.meta).closed || !Task.send(self.inbox, { kind: "request", method, params, timeoutMs, retryable, reply })) {
+            throw `${self.spec.name}: stdio client is closed.`;
+        }
+        const ans = Task.receive(reply);
+        if (ans === undefined) { throw `${self.spec.name}: stdio client stopped while handling "${method}".`; }
+        if (!ans!.ok) { throw ans!.error; }
+        return ans!.result;
+    } finally {
+        dropAnswerWaiter(self.waiters, seq);
+    }
+}
+
+/** Sends a JSON-RPC notification to the local MCP server (expects no reply). */
+export function StdioClient.notify(self: StdioClient, method: string, params: JsonValue): void throws string {
+    if (Memory.load(self.meta).closed) { throw `${self.spec.name}: stdio client is closed.`; }
+    const reply = Task.channel<string>(1);
+    const seq = nextWaiterSeq(self.waiterSeq);
+    Memory.update(self.notifyWaiters, (list: mut Vec<NotifyWaiter>): bool => { list.push({ seq, ch: reply }); return true; });
+    try {
+        if (Memory.load(self.meta).closed || !Task.send(self.inbox, { kind: "notify", method, params, reply })) {
+            throw `${self.spec.name}: stdio client is closed.`;
+        }
+        const err = Task.receive(reply);
+        if (err === undefined) { throw `${self.spec.name}: stdio client stopped.`; }
+        if (err! !== "") { throw err!; }
+    } finally {
+        dropNotifyWaiter(self.notifyWaiters, seq);
+    }
+}
+
+/** Discovers all tools exposed by this stdio MCP server (paginated, bounded). */
+export function StdioClient.discoverTools(self: StdioClient): Vec<RemoteTool> throws string {
+    let out: Vec<RemoteTool> = [];
+    let rawNames: Vec<string> = [];
+    let cursor = "";
+    for (const _ of range(0, MOST_PAGES)) {
+        let params: JsonValue = { kind: "object", keys: [], values: [] };
+        if (cursor !== "") { params = { kind: "object", keys: ["cursor"], values: [{ kind: "string", value: cursor }] }; }
+        const listed = self.request("tools/list", params, 0, true);
+        parseToolPage(self.spec.name, listed, out, rawNames);
+        const rawCursor = listed.get("nextCursor");
+        if (rawCursor !== undefined && rawCursor!.kind !== "string" && rawCursor!.kind !== "null") {
+            throw `${self.spec.name}: tools/list nextCursor must be a string.`;
+        }
+        cursor = listed.field("nextCursor").text();
+        if (cursor === "") { break; }
+    }
+    if (cursor !== "") { throw `${self.spec.name} lists more than ${MOST_PAGES} pages of tools.`; }
+    if (out.length === 0) { throw `${self.spec.name} lists no tools.`; }
+    return out;
+}
+
+/** Calls TOOL on this stdio MCP server with JSON object ARGUMENTS. Never auto-retried after send. */
+export function StdioClient.callTool(self: StdioClient, tool: string, arguments: string): string throws string {
+    const input = parseCallInput(arguments);
+    const params: JsonValue = {
+        kind: "object",
+        keys: ["name", "arguments"],
+        values: [{ kind: "string", value: tool }, input]
+    };
+    return formatToolResult(self.request("tools/call", params, 0, false));
+}
+
+/** The rolling tail of bytes written by the local server to stderr (UTF-8 safe, never mixed with stdout JSON-RPC). */
+export function StdioClient.stderrTail(self: StdioClient): string { return decodeStderrTail(self.stderr); }
+/** The OS process ID of the currently running server subprocess, or 0 when closed/stopped. */
+export function StdioClient.pid(self: StdioClient): i64 { return Memory.load(self.meta).pid; }
+/** The negotiated MCP protocol revision ("2026-07-28", "2025-11-25", "2025-06-18", ...). */
+export function StdioClient.protocol(self: StdioClient): string { return Memory.load(self.meta).protocol; }
+/** Number of automatic restarts performed after unexpected exits. */
+export function StdioClient.restarts(self: StdioClient): i64 { return Memory.load(self.meta).restarts; }
+/** Gracefully shuts down the local server subprocess (close stdin -> wait -> SIGTERM -> SIGKILL -> reap, zero orphans). */
+export function StdioClient.close(self: StdioClient): void {
+    const claimed = Memory.update(self.meta, (m: mut StdioMeta): bool => {
+        if (m.closed) { return false; }
+        m.closed = true;
+        return true;
+    });
+    if (!claimed) { return; }
+    const reply = Task.channel<bool>(1);
+    const waitMs = (self.spec.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS) + (self.spec.forceKillMs ?? DEFAULT_FORCE_KILL_MS) + 1500;
+    let done = false;
+    if (Task.trySend(self.inbox, { kind: "close", reply })) {
+        try {
+            done = Task.within(waitMs, (): bool => Task.receive(reply) ?? false);
+        } catch { done = false; }
+    }
+    if (!done) {
+        Task.cancel(self.actor);
+    }
+    void Task.ended(self.actor);
+    Task.close(self.inbox);
+    const closedMsg = `${self.spec.name}: stdio client is closed.`;
+    const pendingAnswers = Memory.update(self.waiters, (list: mut Vec<AnswerWaiter>): Vec<AnswerWaiter> => {
+        const copy = list;
+        list = [];
+        return copy;
+    });
+    for (const w of pendingAnswers) {
+        void(Task.respond(w.ch, { ok: false, result: { kind: "null" }, error: closedMsg }));
+    }
+    const pendingNotifies = Memory.update(self.notifyWaiters, (list: mut Vec<NotifyWaiter>): Vec<NotifyWaiter> => {
+        const copy = list;
+        list = [];
+        return copy;
+    });
+    for (const w of pendingNotifies) { void(Task.respond(w.ch, closedMsg)); }
+    Memory.update(self.meta, (m: mut StdioMeta): bool => { m.pid = 0; m.closed = true; return true; });
+}
+
+/** Launches a local stdio MCP server, discovers its tools, and returns a reusable ToolSession with orphan-free `close`. */
+export function openStdioTools(spec: LocalServer): ToolSession throws string {
+    const client = connectStdio(spec);
+    let found: Vec<RemoteTool> = [];
+    try {
+        found = client.discoverTools();
+    } catch (why) {
+        client.close();
+        throw why;
+    }
+    let out: Vec<Agent.Tool> = [];
+    let usedNames: Vec<string> = [];
+    for (const remote of found) {
+        const original = remote.name;
+        const modelName = Rpc.uniqueToolName(spec.name, original, usedNames);
+        usedNames.push(modelName);
+        out.push({
+            name: modelName,
+            description: remote.description,
+            parameters: remote.parameters,
+            readOnly: remote.readOnly,
+            destructive: remote.destructive,
+            idempotent: remote.idempotent,
+            requiresApproval: !remote.readOnly,
+            serial: !remote.readOnly,
+            run: arguments => client.callTool(original, arguments)
+        });
+    }
+    return { tools: out, close: (): void => { client.close(); } };
 }
