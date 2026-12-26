@@ -32,6 +32,7 @@ never a zero-cost measurement.
 
 ```sh
 vok profile capabilities                         # what this host records, how exactly, and what is missing
+vok profile app.vok                              # build with debug lines at release speed and record it
 vok profile run -- vok check main.vok            # record a command in the foreground
 vok profile run --repeat 5 -- ./bench            # five runs; compare sets cold ones apart by their evidence
 vok profile run --repeat 5 --alternate "./old" -- ./new  # old and new runs in turn, then their comparison
@@ -45,6 +46,8 @@ vok profile status latest                        # recording state and every pro
 vok profile list                                 # recorded sessions
 vok profile gc --days 7                          # collect old sessions
 ```
+
+Use `vok profile FILE.vok` (or build with `vok build --debug --release`) to keep DWARF debug lines at release speed so inlined functions appear by name; ordinary builds without debug lines note this in `run`, `top`, and `explain`.
 
 A session is a private folder (mode 0700) under `$VOK_PROFILE_DIR/ID`, by default `$VOK_CACHE/profile/ID`:
 `session.json`, a folder for each run, the program's output in `output.log`, and a file for each process (mode 0600:
