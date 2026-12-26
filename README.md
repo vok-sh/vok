@@ -160,7 +160,7 @@ Everything in this repository is Apache-2.0 and builds and runs with no external
 | Database, FS and storage | [`db`](db/README.md) · [`fs`](fs/README.md) · [`storage`](storage/README.md) · [`model`](model/README.md) | VokDB (PostgreSQL 16 wire protocol, MVCC, SIMD columnar SQL), VokFS, object/block storage, typed schemas and row/field policies |
 | VokApp and browser | [`app`](app/README.md) · [`browser`](browser/README.md) | `.vhtml` server-rendered pages, typed routes, forms, actions, passkey/OAuth authentication, live views, `--terminal` TUI and pure native OS windows, and HTML5/CSS engine |
 | VokHW | [`hw`](hw/README.md) | Cross-vendor CPU/GPU discovery, GPU kernel compiler and driver loader (CUDA PTX, AMD ROCm, Apple Metal), video codecs and hardware telemetry |
-| Polyglot VM | [`vm`](vm/README.md) | JavaScript/TypeScript, Python 3 (`libvokpython`), WebAssembly SIMD, Lua 5.1 and Node-API (`libvoknapi`) coroutine bridges |
+| Polyglot VM | [`vm`](vm/README.md) | JavaScript/TypeScript, Python 3 (preview, simple programs; `libvokpython`), WebAssembly SIMD, Lua 5.1 and Node-API (`libvoknapi`) coroutine bridges |
 
 Prebuilt modular binaries for all targets are distributed from [vok.sh/packages](https://vok.sh/packages).
 

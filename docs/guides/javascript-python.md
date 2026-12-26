@@ -1,10 +1,11 @@
 ---
-description: Run JavaScript, TypeScript and Python programs on the Vok VM, with npm packages, Node's modules and Python's standard library.
+description: Run JavaScript and TypeScript programs on the Vok VM, with npm packages and Node's modules. Python is a preview for simple programs.
 ---
 # JavaScript, TypeScript and Python
 
 The `vok` command also runs JavaScript, TypeScript and Python programs. They run on one VM (`vm/`): an interpreter and
 a JIT that both languages share. You need no Node.js and no Python install.
+Python is a preview: only simple programs run. See [what does not work yet](#what-does-not-work-yet-in-python).
 
 ## Run a program
 
@@ -159,6 +160,15 @@ You can use many npm packages, and some pip packages, through imported script fi
 
 - **Python C extensions (.so wheels)**: Native Python C extension modules (compiled `.so` shared objects inside wheels, such as pydantic-core, zlib, sqlite3) run in CPython 3.15 through `libvokpython`. The VM automatically loads the extension on its first import inside Python code. The wheel must be for CPython 3.15.
 - **C/C++ shared libraries (.so / .dylib)**: To call native system shared libraries from Vok, write a 2-line header with `#pragma comment(lib, "NAME")` or declare them directly with `declare function ... from "NAME"` as described in [the C/C++ guide](c-cpp.md#use-a-c-library).
+
+### What does not work yet in Python
+
+- These class methods of `datetime`: `datetime.datetime.now()`, `today()`, `strptime()`, `fromisoformat()` and `datetime.date.today()`.
+- Many packages, such as `requests`, `httpx`, `jinja2`, `packaging`, `attr` and `yaml`.
+- HTTPS: `urllib.request` with an `https` address and `ssl.create_default_context()`.
+- On macOS: `ssl` does not import.
+- On Windows: most of the standard library does not import, for example `json`, `os`, `io`, `socket`, `sqlite3`, `ssl`, `struct`, `threading`,
+  `subprocess`, `asyncio`, `argparse`, `pathlib` and `logging`. Do not use Python of Vok on Windows yet.
 
 ## Conformance
 
