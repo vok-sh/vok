@@ -28,8 +28,9 @@ This runs `code --install-extension` on the release's `share/vok/vscode/vok.vsix
 leaves `code` off `PATH`; `%LOCALAPPDATA%\Programs` on Windows). Without VS Code it says how to install it on your system.
 
 The extension starts `vok lsp` and `vok debug --dap`. It adds the Test Explorer, the `vok` task type with a problem
-matcher, and the Run, Debug, Check and Test File commands. When `vok` is neither in `~/.vok/bin` nor on `PATH`, set
-`vok.path` to it; the extension says so when the server does not start.
+matcher, an MCP server (`check`, `test`, and `explain` for editor agents on VS Code 1.101+), and the Run, Debug, Check
+and Test File commands. When `vok` is neither in `~/.vok/bin` nor on `PATH`, set `vok.path` to it; the extension says
+so when the server does not start.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |

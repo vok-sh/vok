@@ -8,6 +8,7 @@ import * as vscode from "vscode";
 import { LanguageClient, LanguageClientOptions, ServerOptions } from "vscode-languageclient/node";
 import { registerDebugging } from "./debug";
 import { middleware, registerEmbedded } from "./embedded";
+import { registerMcp } from "./mcp";
 import { registerTests } from "./tests";
 
 let client: LanguageClient | undefined;
@@ -125,6 +126,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   registerTests(context, vok);
   registerEmbedded(context, () => client);
   registerDebugging(context, vok, fileOf);
+  registerMcp(context, vok);
   await startServer();
 }
 
