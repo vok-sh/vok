@@ -96,7 +96,7 @@ On Linux a C file compiles on the Vok C library: its headers come first, and the
 
 With that file saved as `zip.h`, the program calls zlib:
 
-```typescript vok run title="zip.vok"
+```typescript vok title="zip.vok"
 import {crc32, zlibVersion} from "./zip.h";
 
 console.log(crc32(0u, b"hello", 5u), zlibVersion());

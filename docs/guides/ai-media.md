@@ -33,7 +33,7 @@ CLI commands (`vok ai image`, `vok ai video`, `vok ai speak`, `vok ai transcribe
 | **Image generation & editing** | `vok ai image` | `h3-image`, `flux3-klein`, `z-image-turbo`, `krea2-turbo`, `ming-image-0.2-design` | `.webp`, `.png`, `.jpg` |
 | **Video with sound** | `vok ai video` | `ltx2-5-distilled` (default, auto-download), `h3` (local converted folder) | `.mp4` |
 | **Upscale & cutout** | `vok ai upscale` · `vok ai cutout` | `vosr2`, `cutout` | `.png` |
-| **3D objects & scenes** | `vok ai object` · `vok ai scene` | `pixal3d`, `resplat`, `idol`, `mira-scene` | `.glb` (mesh / rigged), `.ply` (3D Gaussians) |
+| **3D objects & scenes** | `vok ai object` · `vok ai scene` | `pixal3d`, `resplat`, `idol` (`vok ai object`; `vok ai scene` uses `mira-scene` automatically) | `.glb` (mesh / rigged), `.ply` (3D Gaussians) |
 | **Speech & voice cloning** | `vok ai speak` · `vok ai face` | `omnivoice`, `zonos3-mini`, `audio2face` | `.wav` |
 | **Speech-to-text** | `vok ai transcribe` | `nemotron-asr` | text |
 | **Audio / music & OCR** | `vok ai` workers / libraries | `acestep`, `stable-audio-3-medium`, `paddleocr-vl-1.6` | `.wav`, structured text |
@@ -105,12 +105,12 @@ vok ai object character.png --model pixal3d --rig --motion standard --fps 30 --o
 
 # Image to 3D Gaussian Splatting (.ply) or full 3D scene (.glb)
 vok ai object teapot.png --model resplat --gaussians 262144 --out teapot.ply
-vok ai scene room.png --model mira-scene --out room.glb
+vok ai scene room.png --out room.glb
 ```
 
 | Flag | Description |
 | --- | --- |
-| `--model NAME` | `pixal3d` (GLB mesh), `resplat` / `idol` (3D Gaussians `.ply`), or `mira-scene` (3D scene `.glb`). |
+| `--model NAME` | Model for `vok ai object`: `pixal3d` (GLB mesh) or `resplat` / `idol` (3D Gaussians `.ply`). |
 | `--photo` | Looser crop tuned for real photographs instead of isolated renders. |
 | `--full` | Full sampling schedule instead of fast distilled sampling. |
 | `--rig` · `--motion FILE` · `--clips A,B` · `--fps N` | Auto-rig a generated mesh and retarget animations from a GLB or `standard` clips. |
