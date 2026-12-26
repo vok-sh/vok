@@ -116,6 +116,20 @@ to `~/.config/vok/agent.json` (`%APPDATA%\vok\agent.json` on Windows):
 An effect is `allow`, `ask` or `deny`. A project's own `.vok/agent.json` can make the rules stricter; it can allow
 something, run hooks, or add `readRoots` only with `--trust-project-config`.
 
+To reduce repetitive prompts without weakening the sandbox, you can opt in to a second-model policy judge via
+`--policy-judge MODEL` or `"policyJudge": "MODEL"` in your user `~/.config/vok/agent.json` (off by default; project
+`.vok/agent.json` can never enable or name a judge, even with `--trust-project-config`). The sandbox and deterministic
+rules still decide first; only default `ask` actions are eligible, and the judge sees only a quoted JSON object of the
+action, resource, and (for MCP) arguments (never conversation history or persuading text). Explicit user or project
+`ask` rules, resources or decoded JSON arguments over 4 KiB or containing control characters or secrets (masked before
+any call), non-allowlisted bash commands (wrappers, interpreters, redirections, heredocs, globs, `$`/subshells, or
+non-read-only network commands), deletes outside the workspace, sensitive targets (credentials, `.git/hooks`,
+`.git/config`, shell startup files, cron/systemd/autostart, `/proc/*/environ`, browser profiles, and agent/policy
+files), and anything forbidden by plan mode are never judged and always prompt. Each allow applies once to those exact
+bytes (never saved), is capped at 20 allows per run, fails closed to asking on any error or uncertain verdict, and prints
+a visible `[policy-judge allowed ...]` line (including MCP arguments, or `policy_judge` JSON event) so you always see
+what was let through.
+
 ## Use MCP servers
 
 A [Model Context Protocol](https://modelcontextprotocol.io) server gives the agent more tools. Add one that runs on your
