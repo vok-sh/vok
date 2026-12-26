@@ -11,7 +11,7 @@ package. Do not use packages on the user's machine for an installed toolchain.
 | Link flags or objects | Component | Version source | SPDX | License files | Upstream text sources |
 | --- | --- | --- | --- | --- | --- |
 | libvok_runtime.a libvok_runtime.so libvok_runtime.dylib -luv libuv.a | libuv | vendored:libuv | MIT AND BSD-2-Clause AND ISC | libuv.txt libuv-extra.txt libuv-tree.txt libuv-inet.txt | https://github.com/libuv/libuv/tree/eb497c582f5c0887add4d4658c7801e4ef412e10 |
-| -lssl -lcrypto libssl.a libcrypto.a | OpenSSL | vok payload (OpenSSL.version) | Apache-2.0 | OpenSSL.txt | https://github.com/openssl/openssl/blob/openssl-3.5.10/LICENSE.txt |
+| -lssl -lcrypto libssl.a libcrypto.a | OpenSSL | vok payload (OpenSSL.version) | Apache-2.0 | OpenSSL.txt | https://github.com/openssl/openssl/blob/openssl-3.5.4/LICENSE.txt |
 | -lsqlite3 libsqlite3.a | SQLite | package:libsqlite3-dev | blessing | SQLite.txt | https://github.com/sqlite/sqlite/blob/version-3.45.1/LICENSE.md |
 | -lzstd libzstd.a | zstd | package:libzstd-dev | BSD-3-Clause | zstd.txt | https://github.com/facebook/zstd/blob/v1.5.5/LICENSE |
 | -ldeflate libdeflate.a | libdeflate | package:libdeflate-dev | MIT | libdeflate.txt | https://github.com/ebiggers/libdeflate/blob/v1.19/COPYING |

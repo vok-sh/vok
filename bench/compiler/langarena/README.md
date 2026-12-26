@@ -37,5 +37,5 @@ VOK_BENCH_REPORTED=runs.txt bin/vok bench record compiler/langarena
 
 ## Results
 
-[`bench/results/compiler/langarena.json`](../../results/compiler/langarena.json) holds the last measurement with every round.
-It is our own measurement, not a result of the board.
+[`bench/results/compiler/langarena.json`](../../results/compiler/langarena.json) holds the last measurement with every round,
+and [VokBench](https://bench.vok.sh/suites/compiler/langarena) shows it. It is our own measurement, not a result of the board.

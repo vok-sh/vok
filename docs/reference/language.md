@@ -1691,7 +1691,7 @@ Decoders. Two streaming decoders read DEFLATE (RFC 1951, 1950 and 1952) and zstd
   each piece of input to `feed(bytes)`, and call `finish()` after the last piece. Each call
   gives `bytes`, or throws `string`: the output that is ready, or the error message with its
   input offset. `finish()` returns an error if the stream or frame did not end.
-- Pull API: put input in with `write(bytes)`. Call `close()` after the last input. `read()`
+- Pull API: put input in with `write(bytes)`. Call `dispose()` after the last input. `read()`
   gives the next output, at most 256 KiB (inflate) or 1 MiB (zstd). It gives 0 bytes when the
   decoder needs more input, or a `DecodeError`. Stop when `done()` is true. Use this API to
   keep the output in memory small: `feed` returns all the output of its input at once.

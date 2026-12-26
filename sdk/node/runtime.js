@@ -421,10 +421,6 @@ export function copyRecord(v) {
     for (const key of Object.keys(v)) { out[key] = copy(v[key]); }
     return out;
 }
-/** A Map of vok/collections as the object that JSON.stringify writes. */
-export function entriesObject(map) {
-    const out = Object.create(null); map._keys.forEach((key, at) => { if (map._live.length === 0 || map._live[at]) { out[key] = map._values[at]; } }); return out;
-}
 /** The value of the JSON text T; where it is none, PARSE (vok/json) throws the error that a Vok catch takes. */
 export function parsed(parse, t) { try { return JSON.parse(t); } catch (e) { parse(t); throw e; } }
 /** V, a value JSON.parse made, as a value of the type whose SHAPE is given (compiler projection jsonShape): an empty
@@ -437,9 +433,6 @@ export function typed(v, shape) {
     if (shape.t !== undefined) {
         const parts = Array.isArray(v) ? v : Object.values(v);
         return new shape.t(...shape.i.map((item, k) => typed(parts[k], item)));
-    }
-    if (shape.m !== undefined) {
-        const made = new shape.m([], [], [], [], 0, 0, true); for (const key of Object.keys(v)) { made.set(key, typed(v[key], shape.e)); } return made;
     }
     if (shape.v !== undefined) {
         if (Array.isArray(v)) { for (let i = 0; i < v.length; i++) { v[i] = typed(v[i], shape.v); } }
@@ -454,18 +447,6 @@ export function typed(v, shape) {
     // Written as JSON again, it writes null for these, as a record that the program built does (projection scriptFields).
     if (empty.length > 0) { Object.setPrototypeOf(v, fields[NULLED] ??= nulled(empty)); }
     return v;
-}
-/** V, a value of the program, as JSON.stringify is to write it: an empty field that its SHAPE (compiler projection jsonShape) writes as null is null. */
-export function jsonOf(v, shape) {
-    if (shape === 0 || v === undefined || v === null || typeof v !== "object" || v instanceof Some) { return v; }
-    if (shape.o !== undefined) { return jsonOf(v, shape.o); }
-    if (shape.t !== undefined) { return Object.values(v).map((item, k) => jsonOf(item, shape.i[k])); }
-    if (shape.v !== undefined) { return v.map((item) => jsonOf(item, shape.v)); }
-    const out = typeof v.toJSON === "function" ? v.toJSON() : { ...v }; if (out === null || typeof out !== "object") { return out; }
-    if (shape.m !== undefined) { for (const key of Object.keys(out)) { out[key] = jsonOf(out[key], shape.e); } return out; }
-    const fields = shape.f !== undefined ? (shape.fields ??= shape.f()) : (shape.cases ??= shape.u())[v.kind];
-    for (const key in fields) { if (key in out) { out[key] = jsonOf(out[key], fields[key]) ?? (fields[key].n === true ? null : out[key]); } }
-    return out;
 }
 const NULLED = Symbol("nulled");
 function nulled(keys) {
