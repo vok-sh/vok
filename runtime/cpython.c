@@ -509,6 +509,10 @@ static void put(Out *o, PyObject *v) {
     if (t == &PySlice_Type) { PySliceObject *s = (PySliceObject *)v; out_u8(o, 'v'); put(o, s->start); put(o, s->stop); put(o, s->step); return; }
     if (t == &PyComplex_Type) { Py_complex c = PyComplex_AsCComplex(v); out_u8(o, 'x'); out_bytes(o, &c.real, 8); out_bytes(o, &c.imag, 8); return; }
     if (t == &PyUnicode_Type) { put_text(o, 's', v); return; }
+    if (t == &PyMemoryView_Type) {   /* one that is only read (a buffered writer's, for a raw stream) goes as its bytes, a view there too */
+        Py_buffer *b = PyMemoryView_GET_BUFFER(v);
+        if (b->readonly && b->itemsize == 1 && b->ndim == 1 && PyBuffer_IsContiguous(b, 'C')) { out_u8(o, 'm'); out_text(o, b->buf, (size_t)b->len); return; }
+    }
     if (t == &PyBytes_Type) { out_u8(o, 'b'); out_text(o, PyBytes_AS_STRING(v), (size_t)PyBytes_GET_SIZE(v)); return; }
     if (t == &PyByteArray_Type) { int back = given.open && given.count < 8; if (back) given.of[given.count++] = v; out_u8(o, back ? 'Y' : 'y'); out_text(o, PyByteArray_AS_STRING(v), (size_t)PyByteArray_GET_SIZE(v)); return; }
     if (taken.used && (t == &PyList_Type || t == &PyDict_Type || t == &PySet_Type || t == &PyByteArray_Type)) {
