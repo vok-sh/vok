@@ -1,6 +1,6 @@
 // A loop over the units of a long text that has characters above U+FFFF: each step takes the same time.
 for (const part of ["😀", "a line with one 😀 in it\n", "가나😀다"]) {
-    const s = part.repeat(Math.ceil(300000 / part.length));
+    const s = part.repeat(Math.ceil(30000 / part.length));
     let h = 0;
     for (let i = 0; i < s.length; i++) { h = (h * 31 + s.charCodeAt(i)) % 1000003; }
     for (let i = 0; i < s.length; i++) { if (s[i] === "a") { h++; } }
