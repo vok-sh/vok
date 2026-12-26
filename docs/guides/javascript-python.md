@@ -166,8 +166,8 @@ You can use many npm packages, and some pip packages, through imported script fi
 - These class methods of `datetime`: `datetime.datetime.now()`, `today()`, `strptime()`, `fromisoformat()` and `datetime.date.today()`.
 - Many packages, such as `requests`, `httpx`, `jinja2`, `packaging`, `attr` and `yaml`.
 - HTTPS: `urllib.request` with an `https` address and `ssl.create_default_context()`.
-- On ARM64 Linux and on a Mac with Apple's processor: a program stops at `json`, `asyncio`, `sqlite3`, `ssl`, `hashlib` or `zlib`. Do not use Python
-  of Vok there yet.
+- On a Mac with Apple's processor: a program crashes at `open()`, `import os`, `import json` and most other modules. On ARM64 Linux it stops at `json`,
+  `asyncio`, `sqlite3`, `ssl`, `hashlib` or `zlib`. Do not use Python of Vok there yet.
 - On macOS: `ssl` and `ctypes` do not import.
 - On Windows: most of the standard library does not import, for example `json`, `os`, `io`, `socket`, `sqlite3`, `ssl`, `struct`, `threading`,
   `subprocess`, `asyncio`, `argparse`, `pathlib` and `logging`. Do not use Python of Vok on Windows yet.
