@@ -48,7 +48,7 @@ context (bounded to 1 MiB); pass `-` to read the task itself from stdin. Mention
 `@path` (or `@path:10-25` / `@"path with spaces"`) in a task or conversation to attach bounded contents directly.
 Without a task it is a conversation: prefix a line with `!` (for example `!git status`) to run a shell command directly
 in the workspace without calling the model (its bounded output is attached to your next turn, and plan mode keeps it
-OS-confined read-only); `/help` lists commands including `/diff`, `/review`, `/btw`, `/plan`, `/goal`, `/loop`,
+OS-confined read-only); `/help` lists commands including `/diff`, `/review`, `/btw`, `/plan`, `/goal`, `/loop`, `/watches`, `/unwatch`,
 `/memory`, `/effort`, `/clear`, `/new`, `/model`, `/session`, `/context`, `/usage`, `/doctor`, `/undo`, `/rewind`,
 `/compact`, `/stop`, and `/steer`. Use `/diff [BASE|--staged|--stat]` to inspect current workspace, staged, or branch changes safely formatted
 for your terminal, and `/review [BASE|--staged] [-- FOCUS]` to run a focused, OS-enforced read-only code review of
@@ -74,7 +74,9 @@ or run `/goal [on|off|status|TASK]` for autonomous goal mode: the agent keeps wo
 inside the sandbox after each turn (feeding failures back) until the check passes, `GOAL_DONE` or
 `GOAL_BLOCKED: reason` is reported, or a turn/time/token limit is reached. Pass `--loop INTERVAL` (with optional
 `--loop-count N`, e.g. `30s`, `5m`) or run `/loop INTERVAL [Nx] PROMPT` to re-run a check on a recurring interval until
-the count finishes or you press Ctrl-C.
+the count finishes or you press Ctrl-C. When the agent sets a watch with `job` (`job_line`, `file`, `timer`, or
+`schedule`), an active turn is steered immediately and an idle terminal session wakes automatically without input; use
+`/watches` to list active watches and `/unwatch ID` to cancel one.
 
 The agent reads `AGENTS.md` and `CLAUDE.md` from your folder up to the root of its Git repository. Write there what it
 must know about your project. It also loads skills (`SKILL.md` in `.vok/skills`, `.agents/skills`, `.claude/skills`, or
