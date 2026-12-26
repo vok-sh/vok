@@ -98,11 +98,14 @@ Over ACP the agent also uses the servers that the editor names.
 
 ## Lend your computer's coding tools to another agent
 
-`vok agent mcp serve --root DIR` is an MCP server over stdio with `read`, `glob`, `grep`, `patch`, `write`, `bash`,
-`job` and `plan` (Linux, needs bubblewrap). Each call names a `workspace`, a folder of its own below `DIR`. Its tools run
-in a sandbox that holds only that folder, `DIR/.cache` and the folders of `--read` (a toolchain), with no network, an
-empty home and a fixed environment. `--jobs` (6) bounds the open workspaces, `--memory` (8192 MB), `--processes` (512)
-and `--disk` (2048 MB a file and `/tmp`) bound each one. The total size of a workspace is not bounded.
+`vok agent mcp serve --root DIR` is an MCP server over stdio with six tools, made for few steps (Linux, needs
+bubblewrap): `open` (the job, the project's `AGENTS.md`, how to check and test, git status, a map), `look` (searches
+and file ranges at once), `change` (edits in many files, all or none, then check and test commands), `run` (commands
+in parallel), `wait` and `plan`. Each call names a `workspace`, a folder of its own below `DIR`; a file
+`DIR/WORKSPACE.md` or `DIR/JOB.md` is its job text. The tools run in a sandbox that holds only that folder,
+`DIR/.cache` and the folders of `--read` (a toolchain), with no network, an empty home and a fixed environment.
+`--jobs` (10) bounds the open workspaces, `--memory` (8192 MB), `--processes` (512) and `--disk` (2048 MB a file and
+`/tmp`) bound each one. The total size of a workspace is not bounded.
 
 Treat what comes out of a workspace as untrusted: do not run its programs or scripts outside the sandbox.
 
