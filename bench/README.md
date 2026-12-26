@@ -71,6 +71,5 @@ The server is the `vok db` of the release, as everyone installs it, and each rou
 VOK_STORE=off VOK_CACHE=$(mktemp -d) vok db --dir data --port 5433
 ```
 
-`SELECT kernel_units_linked FROM pg_stat_vokdb` gives 0 there: no compiled query loop comes with it.
-`db/engine/hot.vok` asks for it in each round and stops when it is not 0. The server compiles the loops of a query in the background when it
-first meets it, and its interpreter runs the query until they are ready, so the first run of a query includes the interpreter. The first run of a query and its hot runs are separate rows, for both products.
+`SELECT kernel_units_linked, kernel_misses, kernel_runs FROM pg_stat_vokdb` is checked in each round by `db/engine/hot.vok`.
+A release links the general compiled query loops built by `tools/db/warm.vok` (every operator over every column type on a synthetic table, never the benchmark queries; 473 loops in 0.6.1). Query shapes not among those general loops compile in the background when the server first meets them (`kernel_misses`), and its interpreter runs the query until they are ready, so the first run of a query includes the interpreter. The first run of a query and its hot runs are separate rows, for both products.
