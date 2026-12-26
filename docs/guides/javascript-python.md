@@ -165,7 +165,7 @@ You can use many npm packages, and some pip packages, through imported script fi
 
 - Close each file, best by `with`. A `zipfile.ZipFile` that is not closed cannot be opened later, and a file that is written and not closed is empty when
   the same program reads it back. There is no error.
-- These class methods of `datetime`: `datetime.datetime.now()`, `today()`, `strptime()`, `fromisoformat()` and `datetime.date.today()`. `time.gmtime()` crashes the program.
+- These class methods of `datetime`: `datetime.datetime.now()`, `today()`, `strptime()`, `fromisoformat()` and `datetime.date.today()`. `time.gmtime()` and what calls it, such as a `wsgiref` server, end the process. Do not open a Python server to the outside.
 - Many packages, such as `requests`, `httpx`, `jinja2`, `packaging`, `attr` and `yaml`.
 - Reading a gzip file by line, and `tarfile.open(path)`: use `read()`, and `mode="r:"` for a tar that is not compressed.
 - HTTPS: `urllib.request` with an `https` address and `ssl.create_default_context()`.
