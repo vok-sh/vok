@@ -20,10 +20,14 @@ package. Do not use packages on the user's machine for an installed toolchain.
 | -lncurses -lncursesw -ltinfo libncurses.a libncursesw.a libtinfo.a | ncurses | package:libncurses-dev | X11-distribute-modifications-variant | ncurses.txt | https://github.com/ThomasDickey/ncurses-snapshots/blob/v6_4_20240113/COPYING |
 | -lm -lpthread -ldl -lc libc.a libm.a libc_nonshared.a crt1.o Scrt1.o crti.o crtn.o | glibc | package:libc6-dev | LGPL-2.1-or-later AND LicenseRef-glibc-notices | glibc.txt glibc-notices.txt | https://github.com/bminor/glibc/tree/glibc-2.39 |
 | -lgcc -lgcc_eh -lgcc_s -lstdc++ libgcc.a libgcc_s.so libstdc++.a libstdc++.so crtbegin.o crtbeginS.o crtend.o crtendS.o | GCC-runtime | package-file:crtbegin | GPL-3.0-or-later WITH GCC-exception-3.1 | GCC-runtime.txt GCC-runtime-exception.txt | https://github.com/gcc-mirror/gcc/tree/releases/gcc-13.2.0 |
+| .vok-python-lib libvokpython.so | CPython | vok bundle (CPython.version) | PSF-2.0 | CPython.txt | https://github.com/python/cpython/blob/v3.15.3/LICENSE |
+| .vok-node-lib | Node | vok bundle (Node.version) | MIT | Node.txt | https://github.com/nodejs/node/blob/v24.14.1/LICENSE |
 | win32 libvok_runtime.a | libuv | vendored:libuv | MIT AND BSD-2-Clause AND ISC | libuv.txt libuv-extra.txt libuv-tree.txt libuv-inet.txt | https://github.com/libuv/libuv/tree/eb497c582f5c0887add4d4658c7801e4ef412e10 |
 | win32 -lmingw32 -lmingwex -lmoldname -lm crt2.o crtbegin.o crtend.o | mingw-w64 | header:include/_mingw_mac.h:__MINGW64_VERSION_MAJOR.__MINGW64_VERSION_MINOR | LicenseRef-MinGW-w64-runtime-notices | MinGW-w64-runtime.txt | https://www.mingw-w64.org/ (llvm-mingw 20261006 share/mingw32/COPYING.MinGW-w64-runtime.txt) |
 | win32 libwinpthread.a -lpthread | winpthreads | header:include/_mingw_mac.h:__MINGW64_VERSION_MAJOR.__MINGW64_VERSION_MINOR | MIT | winpthreads.txt | https://www.mingw-w64.org/ (llvm-mingw 20261006 share/mingw32/COPYING.winpthreads.txt) |
 | win32 libsqlite3.a | SQLite | vok payload (SQLite.version) | blessing | SQLite.txt | https://github.com/sqlite/sqlite/blob/version-3.45.1/LICENSE.md |
+| win32 .vok-python-lib libvokpython.dll | CPython | vok bundle (CPython.version) | PSF-2.0 | CPython.txt | https://github.com/python/cpython/blob/v3.15.3/LICENSE |
+| win32 .vok-node-lib | Node | vok bundle (Node.version) | MIT | Node.txt | https://github.com/nodejs/node/blob/v24.14.1/LICENSE |
 
 The `.txt` files contain upstream text without edits. The libuv tree and inet
 files contain the complete license comment from their upstream source files.
