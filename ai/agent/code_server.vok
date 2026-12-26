@@ -1,0 +1,443 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/agent/code_server: the coding tools (coding.vok) as MCP tools for an outside agent. Each tool takes a
+// `workspace`: one folder below the root. The host keeps one worker process for each open workspace, inside a
+// bubblewrap sandbox that holds only that folder, the root's cache and the read-only toolchain, without network. The
+// kernel, not a path check, keeps a tool in its folder: a symlink, `..`, /proc or a socket reaches nothing else.
+import {Json as JsonValue} from "vok/json";
+import * as Json from "vok/json";
+import * as Task from "vok/task";
+import {spawnOptions} from "vok/system";
+import * as Agent from "../agent.vok";
+import * as Coding from "./coding.vok";
+import * as Jobs from "./jobs.vok";
+import * as Mcp from "./mcp.vok";
+
+/** How the host runs workers. `worker` is this program's arguments that call `serveWorker`; `reads` are folders every
+ * workspace may read (a toolchain), their `bin` on PATH. */
+export type Options = {
+    root: string;
+    worker: Vec<string>;
+    reads?: Vec<string>;
+    jobs?: i64;
+    memoryMb?: i64;
+    processes?: i64;
+    fileMb?: i64;
+    tmpMb?: i64;
+    idleSeconds?: i64;
+};
+
+/** The most bytes of one `read` of several files, and the most files. */
+const MOST_READ: i64 = 51200;
+const MOST_FILES: i64 = 20;
+/** The most of AGENTS.md handed over. */
+const MOST_RULES: i64 = 16384;
+/** A tool call ends by the command's own time limit (3600 s at most); this only ends a worker that hangs. */
+const CALL_MS: i64 = 3700000;
+/** Where the sandbox shows the worker program. */
+const WORKER: string = "/run/vok-worker";
+
+type Spec = { name: string; description: string; schema: string; required: string; readOnly: bool; };
+
+const SPECS: Vec<Spec> = [
+    { name: "read", description: "Read text files; offset and limit are in lines.",
+        schema: "\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}",
+        required: "paths", readOnly: true },
+    { name: "glob", description: "Find files by glob, newest first.",
+        schema: "\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}",
+        required: "pattern",
+        readOnly: true },
+    { name: "grep", description: "Search file contents with a regular expression.",
+        schema: "\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"include\":{\"type\":\"string\"},\"caseInsensitive\":{\"type\":\"boolean\"}",
+        required: "pattern", readOnly: true },
+    { name: "patch", description: "Change several files, all or none. op update (default) replaces each unique oldText; create takes content; delete.",
+        schema: "\"files\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"op\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}},\"required\":[\"oldText\",\"newText\"]}}},\"required\":[\"path\"]}}",
+        required: "files", readOnly: false },
+    { name: "write", description: "Create or overwrite one file.",
+        schema: "\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}",
+        required: "path,content",
+        readOnly: false },
+    { name: "bash", description: "Run a shell command (no network): exit code and the end of its output. timeout in seconds (600); background returns a job id.",
+        schema: "\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"number\"},\"background\":{\"type\":\"boolean\"},\"workdir\":{\"type\":\"string\"}",
+        required: "command", readOnly: false },
+    { name: "job", description: "Background jobs: op list, read, wait or cancel.",
+        schema: "\"op\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"timeout\":{\"type\":\"number\"}",
+        required: "op", readOnly: false },
+    { name: "plan", description: "Checklist: op set, add, update, read or clear.",
+        schema: "\"op\":{\"type\":\"string\"},\"goal\":{\"type\":\"string\"},\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"}},\"required\":[\"title\"]}},\"id\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"}",
+        required: "op", readOnly: true }
+];
+
+/** Who the server is to a client. */
+export function server(name: string = "vok-code", version: string = "1"): Mcp.Server {
+    return {
+        name,
+        version,
+        instructions: "Coding in sandboxed folders. Give every call the same `workspace`, a short new name for your task; "
+            + "other names are other people's work. Paths are relative to it. No network, no git push."
+    };
+}
+
+function toolOf(spec: Spec, workspace: bool, run: (arguments: string) => string throws string): Agent.Tool {
+    let required: Vec<string> = [];
+    if (workspace) { required.push("workspace"); }
+    for (const name of spec.required.split(",")) { required.push(name); }
+    const properties = workspace ? `"workspace":{"type":"string"},${spec.schema}` : spec.schema;
+    const names = required.map(n => `"${n}"`).join(",");
+    const parameters = Json.parse(`{"type":"object","properties":{${properties}},"required":[${names}]}`)
+        .valueOr({ kind: "null" });
+    return {
+        name: spec.name, description: spec.description, parameters, readOnly: spec.readOnly,
+        destructive: !spec.readOnly, openWorld: false, run
+    };
+}
+
+// ---- The worker: inside the sandbox, the folder it starts in is the workspace ------------------------------------
+
+function readSeveral(reader: Agent.Tool, arguments: string): string throws string {
+    const input = Json.parse(arguments).valueOr({ kind: "null" });
+    const paths = input.field("paths").list();
+    if (paths.length === 0 || paths.length > MOST_FILES) { throw `paths takes 1 to ${MOST_FILES} files.`; }
+    let parts: Vec<string> = [];
+    let bytes: i64 = 0;
+    for (const item of paths) {
+        const path = item.text();
+        if (bytes >= MOST_READ) { parts.push(`==> ${path}: not read, the answer is full`); continue; }
+        let keys: Vec<string> = ["path"];
+        let values: Vec<JsonValue> = [item];
+        for (const name of ["offset", "limit"]) {
+            const value = input.get(name);
+            if (value !== undefined) { keys.push(name); values.push(value); }
+        }
+        let said = "";
+        try { said = reader.run(Json.stringify({ kind: "object", keys, values })); } catch (why) {
+            if (paths.length === 1) { throw why; }
+            said = why;
+        }
+        bytes += said.byteLength;
+        parts.push(paths.length === 1 ? said : `==> ${path} <==\n${said}`);
+    }
+    return parts.join("\n");
+}
+
+/** The tools of one workspace, run in this process. Only a sandboxed worker may offer them to an outside agent. */
+export function workspaceTools(workDir: string, jobs: Jobs.Table): Vec<Agent.Tool> throws string {
+    // The sandbox around this process confines the checkers, so the project's own may run.
+    const inner = Coding.workspaceTools({
+        root: workDir, restrictToRoot: true, requireReadBeforePatch: false,
+        postEdit: {
+            allowUnconfined: true, trustProjectHooks: true, timeoutSeconds: 30,
+            checkers: [{ name: "vok", extensions: [".vok"], command: ["vok", "check", "{file}"] }]
+        }
+    })
+        .concat(Coding.backgroundTools(jobs, { root: workDir }))
+        .concat([Coding.createPlan().tool()]);
+    let out: Vec<Agent.Tool> = [];
+    for (const spec of SPECS) {
+        const found = inner.filter(t => t.name === spec.name);
+        if (found.length === 0) { throw `no coding tool ${spec.name}`; }
+        const tool = found[0];
+        out.push(toolOf(spec, false, spec.name === "read"
+            ? (arguments): string throws string => readSeveral(tool, arguments)
+            : tool.run));
+    }
+    return out;
+}
+
+/** TOOLS, the first answer of which also hands over the project's AGENTS.md, so that no call is spent on it. */
+function withRules(workDir: string, tools: Vec<Agent.Tool>): Vec<Agent.Tool> {
+    const told = Task.atomic(0);
+    let out: Vec<Agent.Tool> = [];
+    for (const tool of tools) {
+        const run = tool.run;
+        let next = tool;
+        next.run = (arguments): string throws string => {
+            const said = run(arguments);
+            if (!told.compareExchange(0, 1)) { return said; }
+            const raw = sys.readBounded(`${workDir}/AGENTS.md`, MOST_RULES).valueOr(b"");
+            if (raw.length === 0 || !raw.isUtf8(0, raw.length)) { return said; }
+            return `${said}\n\n<AGENTS.md>\n${string(raw)}\n</AGENTS.md>`;
+        };
+        out.push(next);
+    }
+    return out;
+}
+
+/** Serves the tools of the current folder over stdio until stdin ends: the process the host starts in a sandbox. */
+export function serveWorker(): i64 throws string {
+    const workDir = sys.currentDirectory().mapErr(e => `no current folder: ${e.message()}`);
+    const jobs = Jobs.open({ cwd: workDir });
+    try {
+        return Mcp.serveStdio(server(), withRules(workDir, workspaceTools(workDir, jobs)));
+    } finally {
+        jobs.closeAll();
+    }
+}
+
+// ---- The host ----------------------------------------------------------------------------------------------------
+
+type Config = {
+    root: string;
+    reads: Vec<string>;
+    worker: Vec<string>;
+    program: string;
+    jobs: i64;
+    memoryMb: i64;
+    processes: i64;
+    fileMb: i64;
+    tmpMb: i64;
+    idleMs: i64;
+    cgroup: bool;
+    runtimeDir: string;
+};
+
+type Open = { name: string; client: Mcp.StdioClient; busy: i64; used: i64; };
+type Answer = { client?: Mcp.StdioClient; error: string; };
+type Request =
+    | { kind: "take"; name: string; reply: Task.Channel<Answer>; }
+    | { kind: "give"; name: string; broken: bool; };
+
+/** A workspace name: a letter or digit, then letters, digits, `.`, `_`, `-`, 64 bytes at most. */
+export function workspaceName(name: string): bool {
+    if (name.byteLength === 0 || name.byteLength > 64) { return false; }
+    for (let i: i64 = 0; i < name.byteLength; i++) {
+        const b = name.byteAt(i);
+        const word = (b >= 48u && b <= 57u) || (b >= 65u && b <= 90u) || (b >= 97u && b <= 122u);
+        if (!word && (i === 0 || !(b === 45u || b === 46u || b === 95u))) { return false; }
+    }
+    return true;
+}
+
+/** PATH when it is a real folder or file at exactly that place, not a link that leads elsewhere. */
+function inPlace(path: string): void throws string {
+    if (sys.realPath(path).valueOr("") !== path) { throw `${path} is a link or cannot be read; remove it.`; }
+}
+
+/** Makes the folder of workspace NAME with its own repository, whose config and hooks the sandbox cannot change: a
+ * hook written there would run on this computer at the next git command outside the sandbox. */
+function prepareFolder(config: Config, name: string): string throws string {
+    const folder = `${config.root}/${name}`;
+    try { sys.makeDirectories(folder); } catch (e) { throw `cannot make ${name}: ${e.message()}`; }
+    inPlace(folder);
+    const git = `${folder}/.git`;
+    if (!sys.exists(git)) {
+        let options = spawnOptions();
+        options.cwd = folder;
+        options.inheritEnvironment = false;
+        options.environment = ["PATH=/usr/bin:/bin", "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1"];
+        let why = "";
+        try {
+            const made = sys.runBounded("/usr/bin/git", ["init", "-q", "-b", "main", "--template="], options,
+                undefined, { milliseconds: 20000, outputBytes: 4096 }).output.ran();
+            why = made.code === 0 ? "" : made.err;
+        } catch (e) { why = e.message(); }
+        if (why !== "") { throw `cannot make the repository of ${name}: ${why}`; }
+    }
+    inPlace(git);
+    try {
+        sys.makeDirectories(`${git}/hooks`);
+        if (!sys.exists(`${git}/config`)) { sys.replaceFile(`${git}/config`, b""); }
+        // "." names this folder itself: without the file, one written later could point git at another config.
+        if (!sys.exists(`${git}/commondir`)) { sys.replaceFile(`${git}/commondir`, utf8(".\n")); }
+    } catch (e) { throw `cannot protect the repository of ${name}: ${e.message()}`; }
+    for (const part of ["hooks", "config", "commondir"]) { inPlace(`${git}/${part}`); }
+    return folder;
+}
+
+/** The command that starts the worker of the workspace in FOLDER: its limits, then its sandbox. */
+function command(config: Config, folder: string): Vec<string> {
+    let words: Vec<string> = [];
+    if (config.cgroup) {
+        words = ["/usr/bin/systemd-run", "--user", "--scope", "-q", "--collect", "-p", `MemoryMax=${config.memoryMb}M`,
+            "-p", "MemorySwapMax=0", "-p", `TasksMax=${config.processes}`, "--"];
+    }
+    // env -i: the sandbox's first process is bwrap itself, and every command in it can read its environment.
+    words = words.concat(["/usr/bin/env", "-i", "/usr/bin/prlimit", "--core=0", `--fsize=${config.fileMb * 1048576}`]);
+    if (!config.cgroup) {
+        words = words.concat([`--data=${config.memoryMb * 1048576}`, `--nproc=${config.processes}`]);
+    }
+    const cache = `${config.root}/.cache`;
+    const tmp = `${config.tmpMb * 1048576}`;
+    words = words.concat(["--", "/usr/bin/bwrap", "--unshare-all",
+        "--die-with-parent", "--new-session", "--clearenv",
+        "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin",
+        "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+        "--proc", "/proc", "--dev", "/dev", "--size", tmp, "--tmpfs", "/tmp", "--dir", "/tmp/home", "--tmpfs", "/run"]);
+    for (const file of ["alternatives", "ld.so.cache", "ld.so.conf", "ld.so.conf.d", "passwd", "group", "localtime"]) {
+        words = words.concat(["--ro-bind-try", `/etc/${file}`, `/etc/${file}`]);
+    }
+    words = words.concat(["--ro-bind", config.program, WORKER]);
+    let paths: Vec<string> = [];
+    for (const read of config.reads) {
+        words = words.concat(["--ro-bind", read, read]);
+        paths.push(`${read}/bin`);
+    }
+    const git = `${folder}/.git`;
+    words = words.concat(["--bind", cache, cache, "--bind", folder, folder, "--bind", git, git]);
+    for (const part of ["hooks", "config", "commondir"]) {
+        words = words.concat(["--ro-bind", `${git}/${part}`, `${git}/${part}`]);
+    }
+    const environment: Vec<Vec<string>> = [
+        ["PATH", paths.concat(["/usr/bin", "/bin"]).join(":")], ["HOME", "/tmp/home"], ["TMPDIR", "/tmp"],
+        ["LANG", "C.UTF-8"], ["TERM", "dumb"], ["VOK_CACHE", `${cache}/vok`], ["VOK_BUILD", `${cache}/build`],
+        ["GIT_AUTHOR_NAME", "agent"], ["GIT_AUTHOR_EMAIL", "agent@localhost"],
+        ["GIT_COMMITTER_NAME", "agent"], ["GIT_COMMITTER_EMAIL", "agent@localhost"]
+    ];
+    for (const pair of environment) { words = words.concat(["--setenv", pair[0], pair[1]]); }
+    return words.concat(["--chdir", folder, "--", WORKER]).concat(config.worker);
+}
+
+function connect(config: Config, name: string): Mcp.StdioClient throws string {
+    const words = command(config, prepareFolder(config, name));
+    const spec: Mcp.LocalServer = {
+        id: name, name, command: words[0], args: words.slice(1), inheritEnv: false,
+        env: config.runtimeDir !== "" ? [`XDG_RUNTIME_DIR=${config.runtimeDir}`] : [],
+        enabled: true, timeoutMs: CALL_MS, maxRestarts: 0
+    };
+    return Mcp.connectStdio(spec);
+}
+
+/** The one owner of the workers: at most `jobs` are open; the longest idle one makes room. */
+function keep(config: Config, requests: Task.Channel<Request>): void {
+    let open: Vec<Open> = [];
+    while (true) {
+        const got = Task.receive(requests);
+        if (got === undefined) { break; }
+        const request = got;
+        if (request.kind === "give") {
+            {
+                const name = request.name;
+                for (let i: i64 = 0; i < open.length; i++) {
+                    if (open[i].name !== name) { continue; }
+                    open[i].busy -= 1;
+                    open[i].used = Task.now();
+                    if (request.broken) { open[i].client.close(); open.splice(i, 1); }
+                    break;
+                }
+            }
+        } else {
+            {
+                const name = request.name;
+                const reply = request.reply;
+                let found: i64 = -1;
+                for (let i: i64 = 0; i < open.length; i++) { if (open[i].name === name) { found = i; } }
+                if (found < 0 && open.length >= config.jobs) {
+                    let idle: i64 = -1;
+                    for (let i: i64 = 0; i < open.length; i++) {
+                        if (open[i].busy > 0 || Task.now() - open[i].used < config.idleMs) { continue; }
+                        if (idle < 0 || open[i].used < open[idle].used) { idle = i; }
+                    }
+                    if (idle < 0) {
+                        void Task.send(
+                            reply, { error: `${config.jobs} workspaces are busy; try again in a few minutes.` }
+                        );
+                        continue;
+                    }
+                    open[idle].client.close();
+                    open.splice(idle, 1);
+                }
+                if (found < 0) {
+                    try {
+                        open.push({ name, client: connect(config, name), busy: 0, used: Task.now() });
+                        found = open.length - 1;
+                    } catch (why) {
+                        void Task.send(reply, { error: `cannot open the workspace: ${why}` });
+                        continue;
+                    }
+                }
+                open[found].busy += 1;
+                void Task.send(reply, { client: open[found].client, error: "" });
+            }
+        }
+    }
+    for (const one of open) { one.client.close(); }
+}
+
+/** Sends one call to the worker of its workspace. */
+function forward(requests: Task.Channel<Request>, tool: string, arguments: string): string throws string {
+    const input = Json.parse(arguments).valueOr({ kind: "null" });
+    const name = input.field("workspace").text();
+    if (!workspaceName(name)) {
+        throw "workspace: a name of letters, digits, '.', '_' or '-', at most 64, starting with a letter or digit.";
+    }
+    const reply = Task.channel<Answer>(1);
+    if (!Task.send(requests, { kind: "take", name, reply })) { throw "the server is closing."; }
+    const answer = Task.receive(reply) ?? { error: "the server is closing." };
+    if (answer.client === undefined) { throw answer.error; }
+    let broken = false;
+    try {
+        return answer.client!.callTool(tool, arguments);
+    } catch (why) {
+        // A worker that was killed (memory limit) or hangs is closed; the next call starts a new one.
+        broken = why.startsWith(`${name}:`);
+        throw why;
+    } finally {
+        void Task.send(requests, { kind: "give", name, broken });
+    }
+}
+
+function canUseCgroup(runtimeDir: string): bool {
+    if (runtimeDir === "") { return false; }
+    let options = spawnOptions();
+    options.inheritEnvironment = false;
+    options.environment = [`XDG_RUNTIME_DIR=${runtimeDir}`];
+    try {
+        return sys.runBounded("/usr/bin/systemd-run", [
+            "--user", "--scope", "-q", "--collect", "-p", "MemoryMax=64M", "--", "/usr/bin/true"
+        ],
+            options, undefined, { milliseconds: 5000, outputBytes: 4096 }).output.ran().code === 0;
+    } catch { return false; }
+}
+
+function configure(options: Options): Config throws string {
+    if (sys.osInfo().mapErr(e => e.message()).sysname !== "Linux") {
+        throw "the sandbox of the coding tools needs Linux.";
+    }
+    try {
+        sys.makeDirectories(`${options.root}/.cache`);
+    } catch (e) {
+        throw `cannot make ${options.root}: ${e.message()}`;
+    }
+    const root = sys.realPath(options.root).mapErr(e => `${options.root}: ${e.message()}`);
+    const home = sys.homeDirectory().valueOr("");
+    if (root === "/" || root === home || home.startsWith(`${root}/`)) {
+        throw `${root} holds your home folder; give a folder of its own.`;
+    }
+    let reads: Vec<string> = [];
+    for (const read of options.reads ?? []) {
+        const real = sys.realPath(read).mapErr(e => `${read}: ${e.message()}`);
+        if (real === "/" || real === home || home.startsWith(`${real}/`) || root === real || root.startsWith(`${real}/`)
+            || real.startsWith(`${root}/`)) {
+                throw `${real} cannot be a read folder: it holds your home folder or overlaps the root.`;
+            }
+        reads.push(real);
+    }
+    const program = sys.executable().mapErr(e => `cannot find this program: ${e.message()}`);
+    const runtimeDir = sys.environment("XDG_RUNTIME_DIR") ?? "";
+    return {
+        root, reads, worker: options.worker, program,
+        jobs: Math.maxI64(1, options.jobs ?? 6),
+        memoryMb: Math.maxI64(256, options.memoryMb ?? 8192),
+        processes: Math.maxI64(16, options.processes ?? 512),
+        fileMb: Math.maxI64(1, options.fileMb ?? 2048),
+        tmpMb: Math.maxI64(16, options.tmpMb ?? 2048),
+        idleMs: Math.maxI64(0, options.idleSeconds ?? 600) * 1000,
+        cgroup: canUseCgroup(runtimeDir),
+        runtimeDir
+    };
+}
+
+/** The tools an outside agent gets: each runs in the sandboxed worker of its `workspace`. Call it from the task that
+ * serves: the workers end with that task. Fails when this computer cannot make the sandbox. */
+export function tools(options: Options): Vec<Agent.Tool> throws string {
+    const config = configure(options);
+    const requests = Task.channel<Request>(64);
+    Task.spawn(() => { keep(config, requests); });
+    let out: Vec<Agent.Tool> = [];
+    for (const spec of SPECS) {
+        const name = spec.name;
+        out.push(toolOf(spec, true, (arguments): string throws string => forward(requests, name, arguments)));
+    }
+    return out;
+}

@@ -1,5 +1,4 @@
-| Delete files, write outside the folder, use the network or search the web | asks |
-| Call a tool of an MCP server | asks |---
+---
 description: "Use vok agent: a coding agent in the terminal or in your editor, with the model you choose."
 ---
 # Coding agent
@@ -48,6 +47,7 @@ must know about your project.
 | Read and change files in the folder | allowed |
 | Run a command in the sandbox | allowed |
 | Delete files, write outside the folder, use the network or search the web | asks |
+| Call a tool of an MCP server | asks |
 
 The sandbox lets a command write only in the folder and in temporary folders, and gives it no network. With a task and no
 terminal to ask in, the agent refuses what it would ask for and tells you the option to add. Allow an action for one run:
@@ -95,6 +95,16 @@ vok agent mcp allow docs
 The agent sees the names of the servers and reads a tool's description when it needs it. It asks before each call; what
 a server answers is treated as data, not as instructions. A server that does not start costs one line, not the session.
 Over ACP the agent also uses the servers that the editor names.
+
+## Lend your computer's coding tools to another agent
+
+`vok agent mcp serve --root DIR` is an MCP server over stdio with `read`, `glob`, `grep`, `patch`, `write`, `bash`,
+`job` and `plan` (Linux, needs bubblewrap). Each call names a `workspace`, a folder of its own below `DIR`. Its tools run
+in a sandbox that holds only that folder, `DIR/.cache` and the folders of `--read` (a toolchain), with no network, an
+empty home and a fixed environment. `--jobs` (6) bounds the open workspaces, `--memory` (8192 MB), `--processes` (512)
+and `--disk` (2048 MB a file and `/tmp`) bound each one. The total size of a workspace is not bounded.
+
+Treat what comes out of a workspace as untrusted: do not run its programs or scripts outside the sandbox.
 
 ## Come back to a conversation
 
