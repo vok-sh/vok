@@ -152,7 +152,7 @@ caught divide by zero
 - `std::string` and `std::string_view` are `string`.
 - A class with members other than scalar and pointer fields is a record `{ handle: u64 }`, the address of the object.
   `new Name(...)` runs its first constructor, and its public methods are methods of the record. A static method is the
-  function `Name_method`. `close()` deletes the object; call it once.
+  function `Name_method`. `dispose()` deletes the object; call it once.
 - A function that is not `noexcept` catches a C++ exception and throws its message as a `string`.
 - The names of a namespace are the exports, without the namespace.
 

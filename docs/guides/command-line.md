@@ -14,8 +14,8 @@ machine-readable output for AI agents. Editors and debuggers have their own guid
 
 ## Before you start
 
-Run `vok help`. It prints what Vok is, every command by group, examples and the docs address, and exits with
-status 0. `vok` with no arguments does the same. The repository's own commands are listed only in a source checkout.
+Run `vok help`. It prints every command by group and exits with status 0. `vok` with no arguments does the same.
+A source checkout prints `Usage: vok COMMAND [ARGUMENT...]` with the repository's own commands grouped alongside them.
 
 ```sh
 vok help
@@ -23,13 +23,14 @@ vok help check
 ```
 
 ```text
-Vok 0.1.0: natively compiled TypeScript, with the whole stack built in.
+usage: vok <command> [arguments...]
 
-Usage: vok COMMAND [ARGUMENT...]
+Modular developer commands (loaded on demand):
+  check | run | build | test | verify | live | fmt | doc | init | env | doctor | upgrade
+  debug | profile | structure | lsp | repl | codec
+  uninstall [--yes] [--credentials]            Remove the installed toolchain
 
-Commands:
-  init [DIR]       Create a project (--template todo or visits for an app)
-  run FILE         Build and run a program (.vok, .ts, .js or .py)
+Local AI and inference (@vok/llm):
   …
 ```
 
@@ -196,8 +197,10 @@ vok check main.vok
 ```
 
 ```text
-0 cached, 1 run, 0 failed
+✓ greet.test.vok  1 passed
 ```
+
+When nothing has changed since the last check, `vok check` prints nothing and exits with status 0.
 
 An error shows its file, line, column, code and source line. The exit status is 1.
 
@@ -641,7 +644,7 @@ printf 'function square(x: i64): i64 { return x * x; }\nconst n = square(7);\nn 
 ```
 
 ```text
-Vok REPL. :show, :reset, :quit
+Vok REPL. :help for help, Ctrl-D to quit
 vok> vok> vok> 50
 vok>
 ```
@@ -666,8 +669,8 @@ vok codec user.vok User
 
 For each record `T` (and nested records it references), `vok codec` generates:
 
-- `encodeT(value: T): string` and `writeT(out: mut Json.Writer, value: T): void`
-- `decodeT(text: string): T throws JsonError` and `readT(reader: mut Json.Reader): T throws JsonError`
+- `export function encodeT(value: T): string` and internal `writeT(out: mut bytes, value: T): void`
+- `export function decodeT(text: string): T throws JsonError` and internal `readT(r: mut JsonReader): Option<T>`
 
 Integers preserve exact range checks, `Option` fields accept absent or `null` values, unknown keys are skipped cleanly, and any later field change in `T` fails compilation loudly until regenerated.
 
@@ -712,7 +715,7 @@ the output.
 | Task | Command | Output |
 | --- | --- | --- |
 | Identify the toolchain and its operations | `vok capabilities` | JSON (`vok.capabilities.v1`) |
-| Get source diagnostics, without tests or execution | `vok check --json FILE` | JSON, or nothing |
+| Get source diagnostics, without tests or execution | `vok check --json FILE` | JSON (`{"ok":…,"errors":[…],"warnings":[…]}`) |
 | Run tests and read each result | `vok test --json FILE...` ([Test a program](#test-a-program)) | One JSON line for each file |
 | Stop at lines and faults and read the frames and variables | `vok debug --json FILE` with DAP requests on standard input, or `--break FILE:LINE`; `vok debug --attach PID` for a running program ([Debugging](debugging.md#for-an-agent-or-a-script)) | DAP messages as JSON lines |
 | Read declarations, effects and the source hash | `vok outline --json FILE` | JSON |
@@ -739,18 +742,18 @@ vok capabilities
 
 ### Source diagnostics as JSON
 
-`vok check --json FILE` skips tests and prints `[]` for a clean check. An error produces
-a JSON object and exit status 1. `vok verify --json` includes this result in `diagnostics`.
+`vok check --json FILE` skips tests and prints `{"ok":true,"errors":[],"warnings":[]}` for a clean check.
+An error produces `{"ok":false,"errors":[…],"warnings":[…]}` and exit status 1. `vok verify --json` includes this result in `diagnostics`.
 
 ```sh
 vok check --json bad.vok
 ```
 
 ```text
-{"error":{"code":"E_TYPE","token":8,"error_id":"vok.native.E_TYPE.8","stable_id":"main","location":{"buffer":"prepared_input","encoding":"utf8_bytes","start":55,"end":56,"source":{"path":"","start":55,"end":56}},"call_site":null,…,"counterexample":{"available":false,…},"replay":{"available":false,…}}}
+{"ok":false,"errors":[{"code":"E_TYPE","token":44648,"detail":"expected i64, got string","message":"type mismatch: expected i64, got string","error_id":"vok.native.E_TYPE.44648","stable_id":"main","location":{"buffer":"prepared_input","encoding":"utf8_bytes","start":34,"end":35,"source":{"path":"bad.vok","start":34,"end":35},…},"expected":"i64","observed":"string","call_site":null,…,"counterexample":{"available":false,…},"replay":{"available":false,…}}],"warnings":[]}
 ```
 
-- Read `errors` when present. Otherwise read `error`. The first issue also appears in `error`.
+- Read `ok`, `errors`, and `warnings`.
   A type mismatch with a known pair includes `expected` and `observed`.
 - Use `location.source` for the file and half-open UTF-8 byte range. The outer offsets
   refer to the prepared input. An edit has its own `fix.location.source` and replacement `fix.text`.
@@ -765,7 +768,7 @@ vok outline greet.vok
 ```
 
 ```text
-greet.vok:1  export function greeting(name: string): string  effects {fail}
+greet.vok:1  export function greeting(name: string): string  effects {fail, alloc}
 ```
 
 A script reads the same as JSON:
@@ -775,7 +778,7 @@ vok outline --json greet.vok
 ```
 
 ```text
-{"hash":"1da311351ed16034","entry":"","declarations":[{"name":"greeting","kind":"function","start":0,"end":85,"location":{"path":"","start":0,"end":85},…,"effects":"fail","exported":true,"parameters":[{"name":"name","type":"string",…}],"result":"string",…}],"files":[…],"symbols":[…],"bindings":[…]}
+{"hash":"1da311351ed16034","entry":"","checked":true,"declarations":[{"name":"greeting","kind":"function","start":0,"end":85,"location":{"path":"","start":0,"end":85},…,"effects":"fail, alloc","exported":true,"parameters":[{"name":"name","type":"string",…}],"result":"string",…}],"files":[…],"symbols":[…],"bindings":[…]}
 ```
 
 - `hash` is the base of an edit request.
