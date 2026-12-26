@@ -128,6 +128,7 @@ struct Stream {
     uint64_t peer_text; int64_t peer_length;  /* the client address, for each request, as program bytes: the socket's, formatted once, or the one that a PROXY header gave */
     int peer_fixed;  /* a PROXY header gave it (fix_peer), once */
     int proxy;  /* a listener whose connections start with a PROXY header (listener_proxy) */
+    int handed;  /* a listener adopted from a parent process or service manager (vok_system_handed) */
     Vok_Buffer *inbox;  /* the I/O buffer every read reuses */
     /* Read ahead (a connection of a Ready set, or one given bytes back): the
      * runtime reads whenever data arrives into ahead[start, end). */
@@ -158,6 +159,7 @@ struct Ready {
     Stream *listener; Vok_IOOp *accepting; Vok_TCP *incoming;
     uint32_t members, paused;  /* connections held; accepting waits while out of descriptors */
     int64_t idle, failed;  /* idle limit in ms (0: none); why accepting stopped */
+    int proxy;  /* snapshot of listener->proxy so detaching the listener keeps PROXY framing active */
     uint64_t stamp; int64_t stamp_length, stamp_second;  /* bytes kept for one second of the wall clock (vok_system_ready_stamp) */
     int64_t looked, timed; int64_t taken, pace;  /* when the loop last ran for wait() and when the clock was last read, the connections taken since, and after how many it is read (ready_look) */
     uint32_t idle_least, spare; int64_t idle_since;  /* the fewest tasks that waited in wait() since IDLE_SINCE, and how many of the time before may end (vok_system_ready_spare) */
@@ -1984,6 +1986,10 @@ static void ready_accepted(void *user, Vok_IOResult result) {
     Ready *ready = user; Vok_TCP *tcp = ready->incoming;
     ready->accepting = NULL; ready->incoming = NULL;
     if (ready->closer) { vok_task_wake(ready->closer); if (tcp) vok_services_tcp_close(ready->world, tcp, dropped, NULL); return; }
+    if (!ready->listener) {
+        if (tcp) vok_services_tcp_close(ready->world, tcp, dropped, NULL);
+        return;
+    }
     /* Out of descriptors (RLIMIT_NOFILE, the one bound on connections): accept
      * again once a connection leaves; the waiting ones stay in the backlog. */
     if ((result.status == UV_EMFILE || result.status == UV_ENFILE) && ready->members) { ready->paused = 1; return; }
@@ -2046,9 +2052,26 @@ int64_t vok_system_ready_accept(int32_t *status, Vok_Context *context, int64_t h
     if (!source) return 0;
     Ready *ready = self->group;
     if (ready->listener) return UV_EBUSY;
-    ready->listener = source; ready->failed = 0;
+    ready->listener = source; ready->proxy = source->proxy; ready->failed = 0;
     ready_accept_next(ready);
     return ready->failed;
+}
+/* Detach the listener from the set (END == 0: keep serving existing connections; END != 0: also stop wait() and
+ * wake all waiters without freeing the handle so running workers can finish answering and reading the clock). */
+int64_t vok_system_ready_stop(int32_t *status, Vok_Context *context, int64_t handle, int64_t end) {
+    (void)context;
+    Stream *self = find(status, handle, 1u << READY);
+    if (!self) return 0;
+    Ready *ready = self->group;
+    if (self->closing || ready->closer) return 0;
+    ready->listener = NULL;
+    ready->paused = 0;
+    if (ready->accepting) vok_io_cancel(ready->accepting);
+    if (end) {
+        if (!ready->failed) ready->failed = UV_ECANCELED;
+        ready_wake_all(ready);
+    }
+    return 0;
 }
 /* A member for the crossing channel CHANNEL, reported by wait() once per watch when it may have a value or was closed.
  * One set watches a channel: a second one is reported at once each time. */
@@ -2130,7 +2153,7 @@ int64_t vok_system_ready_answer(int32_t *status, Vok_Context *context, int64_t h
     Stream *self = find(status, handle, 1u << READY); Stream *stream = self ? find(status, connection, 1u << TCP_STREAM | 1u << CHANNEL) : NULL;
     if (!stream) return 0;
     if (length > 0) {
-        int64_t written = send_soon(context, stream, address, length, !self->group->head && !vok_task_others(context));
+        int64_t written = send_soon(context, stream, address, length, self->group->failed || (!self->group->head && !vok_task_others(context)));
         if (written == UV_EAGAIN) written = vok_system_write(status, context, connection, address, length);
         if (*status) return 0;
         if (written < 0) return written;
@@ -2631,6 +2654,7 @@ int64_t vok_system_handed(int32_t *status, Vok_Context *context, int64_t system,
     if (!stream->tcp) { close_stream(context, stream); *status = VOK_FAULT_MEMORY; return 0; }
     int32_t error = vok_services_tcp_adopt(context->world_services, stream->tcp, 3 + (int)index, &stream->port);
     if (error) { close_stream(context, stream); return error; }
+    stream->handed = 1;
     return handle_of(stream);
 }
 int64_t vok_system_port(int32_t *status, Vok_Context *context, int64_t listener) {
@@ -2778,7 +2802,7 @@ int64_t vok_system_fix_peer(int32_t *status, Vok_Context *context, int64_t handl
 /* Whether the listener of a Ready set expects a PROXY header at the start of each connection. */
 int64_t vok_system_ready_proxy(int32_t *status, Vok_Context *context, int64_t handle) {
     (void)context; Stream *self = find(status, handle, 1u << READY);
-    return self && self->group->listener && self->group->listener->proxy;
+    return self && self->group->proxy;
 }
 /* A listener whose connections start with a PROXY header (a balancer's): set it before a Ready set accepts from it. */
 int64_t vok_system_listener_proxy(int32_t *status, Vok_Context *context, int64_t handle, int64_t on) {
@@ -2786,6 +2810,11 @@ int64_t vok_system_listener_proxy(int32_t *status, Vok_Context *context, int64_t
     if (!self) return 0;
     self->proxy = on != 0;
     return 1;
+}
+/* Whether this listener was adopted via vok_system_handed (parent SpawnOptions.handed or systemd socket activation). */
+int64_t vok_system_listener_handed(int32_t *status, Vok_Context *context, int64_t handle) {
+    (void)context; Stream *self = find(status, handle, 1u << LISTENER);
+    return self && self->handed;
 }
 int64_t vok_system_sender_port(int32_t *status, Vok_Context *context, int64_t handle) {
     (void)context; Stream *stream = find(status, handle, 1u << DATAGRAM);
@@ -3235,10 +3264,15 @@ int64_t vok_system_kill(int32_t *status,Vok_Context *context,int64_t system,int6
     int platform=vok_signal_platform(signal);if(platform<0)return UV_EINVAL;
     return kill((pid_t)pid,platform)==0?0:-errno;
 }
-/* Stream.shutdown: ends a connection's write side (the peer reads its end); reads go on. 0, or a negative code. */
+/* Stream.shutdown: ends a connection's write side (TLS close_notify if layered, keeping reads open, then TCP FIN). 0, or a negative code. */
 int64_t vok_system_shutdown(int32_t *status,Vok_Context *context,int64_t handle) {
     Stream *stream=find(status,handle,1u<<TCP_STREAM|1u<<PIPE_STREAM);if(!stream)return 0;
     if(!stream->tcp)return UV_ENOTSOCK;
+    if(stream->layer&&stream->layer->shutdown){
+        const uint32_t generation=stream->generation;
+        enter(stream);stream->layer->shutdown(status,context,stream->layer_state,handle);leave(stream);
+        if(*status||!still(stream,generation))return 0;
+    }
     return vok_services_tcp_shutdown(context->world_services,stream->tcp);
 }
 int64_t vok_system_child_kill(int32_t *status,Vok_Context *context,int64_t handle,int64_t signal) {

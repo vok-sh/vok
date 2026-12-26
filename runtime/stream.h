@@ -17,6 +17,7 @@ typedef struct {
     int64_t (*read)(int32_t *status, Vok_Context *, void *state, int64_t handle, int64_t limit, Vok_OwnedSlice *out);
     int64_t (*write)(int32_t *status, Vok_Context *, void *state, int64_t handle, const void *data, int64_t length);
     void (*finish)(int32_t *status, Vok_Context *, void *state, int64_t handle);
+    void (*shutdown)(int32_t *status, Vok_Context *, void *state, int64_t handle);
     void (*release)(void *state);
     /* Text for a failure code in [last, first], or NULL. */
     const char *(*describe)(int64_t code);

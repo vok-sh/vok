@@ -780,12 +780,24 @@ export function vok_system_ready_accept(ready, listener) {
     const server = handleOf(listener, LISTENER);
     if (set.listener) { return -os.constants.errno.EBUSY; }
     set.listener = server;
+    set.proxy = Boolean(server.proxy);
     set.failed = 0;
     server.intake = (socket) => { watchEntry(set, handles.get(openConnection(socket))); };
     server.intakeFail = (errno) => { failSet(set, errno); };
     for (const socket of server.pending.splice(0)) { server.intake(socket); }
     if (server.failure) { failSet(set, server.failure); }
     return set.failed;
+}
+// Detaches the listener from the set; when end != 0 also wakes all waiters without freeing the handle.
+export function vok_system_ready_stop(ready, end) {
+    const set = handleOf(ready, READY);
+    if (set.listener) {
+        set.listener.intake = null;
+        set.listener.intakeFail = null;
+        set.listener = null;
+    }
+    if (end) { failSet(set, -os.constants.errno.ECANCELED); }
+    return 0;
 }
 // Reports the connection once when it is ready; the set holds it meanwhile. A connection held by another set is EBUSY.
 export function vok_system_ready_watch(ready, stream) {
@@ -1072,11 +1084,14 @@ export function vok_system_fix_peer(stream, address) {
 // Whether the listener of a Ready set expects a PROXY header at the start of each connection.
 export function vok_system_ready_proxy(ready) {
     const set = handleOf(ready, READY);
-    return set.listener && set.listener.proxy ? 1 : 0;
+    return set.proxy ? 1 : 0;
 }
 export function vok_system_listener_proxy(listener, on) {
     handleOf(listener, LISTENER).proxy = on !== 0;
     return 1;
+}
+export function vok_system_listener_handed(listener) {
+    return handleOf(listener, LISTENER).handed ? 1 : 0;
 }
 /** uname as the native runtime gives it: "HOSTNAME\nSYSNAME\nRELEASE\nVERSION\nMACHINE". */
 export function vok_system_host(system) {

@@ -50,13 +50,14 @@ void vok_tls_secure_zero(void *ptr, int64_t n) {
 int64_t vok_tls_layer_read(int32_t *status, Vok_Context *context, void *state, int64_t handle, int64_t limit, Vok_OwnedSlice *out);
 int64_t vok_tls_layer_write(int32_t *status, Vok_Context *context, void *state, int64_t handle, const void *data, int64_t length);
 void vok_tls_layer_finish(int32_t *status, Vok_Context *context, void *state, int64_t handle);
+void vok_tls_layer_shutdown(int32_t *status, Vok_Context *context, void *state, int64_t handle);
 void vok_tls_layer_release(void *state);
 const char *vok_tls_layer_describe(int64_t code);
 int vok_tls_layer_pending(void *state);
 void vok_tls_credentials_end(Vok_Context *context, Vok_TaskDefer *end);
 
 static const Vok_StreamLayer engine_layer = {
-    vok_tls_layer_read, vok_tls_layer_write, vok_tls_layer_finish, vok_tls_layer_release,
+    vok_tls_layer_read, vok_tls_layer_write, vok_tls_layer_finish, vok_tls_layer_shutdown, vok_tls_layer_release,
     vok_tls_layer_describe, VOK_TLS_PROTOCOL, VOK_TLS_LAST, vok_tls_layer_pending,
 };
 

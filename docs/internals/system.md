@@ -1074,7 +1074,9 @@ answers every request with `reply: (Http.Request) => Http.ReplyPlan`, the same r
 `server.dispose()`. A request body streams through `head` (`Http.RequestHead`) like an HTTP/2 upload, or is read whole up to
 `Http.MOST_BODY` without it. Header fields use QPACK with the static table only (the server announces a dynamic table of capacity
 0). `Http3.serveTls(listener, credentials, answer, uploads)` serves all versions: HTTP/1.1 and HTTP/2 on the listener, HTTP/3 on the
-same address and port number over UDP, which its answers over TCP advertise (`Alt-Svc`). When the UDP port cannot be opened it says so
+same address and port number over UDP, which its answers over TCP advertise (`Alt-Svc`). Optional `draining` and `closeSet` cells
+send HTTP/2 and HTTP/3 `GOAWAY`, reject new streams (`H3_REQUEST_REJECTED`), wait for acknowledged delivery (`Connection.waitAcked`),
+and close drained connections cleanly. When the UDP port cannot be opened it says so
 on standard error and serves the others. `Server.listen` with a domain uses it. A certificate that is renewed (`Credentials.replace`) reaches an open listener: the next
 handshake offers it. `tests/sdk/http/http3.vok` and `tests/sdk/http/servetls.test.vok` run a client and a server of their own against each other.
 
