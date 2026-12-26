@@ -127,7 +127,8 @@ TPC-H and ClickBench share that comparison in `bench/db/answer.vok`. A local res
 :::bench{suite="db/tpch"}
 :::
 
-10M-row OLAP is being re-measured with VokDB 0.6.1 and DuckDB 2.0.1.
+:::bench{suite="db/olap"}
+:::
 
 ### VokDB: typed records in a program
 
