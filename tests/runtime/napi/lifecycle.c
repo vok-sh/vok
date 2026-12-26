@@ -7,8 +7,7 @@
 
 static int64_t wraps[3];
 static int finalized, cleaned, instance_calls;
-static void peer(void **from, void *to) {
-    Request *q = &co_current->request;
+static void serve(Request *q) {
     q->status = napi_ok;
     if (q->op == OP_WRAP) {
         if (wraps[q->a[0]]) q->status = napi_invalid_arg;
@@ -23,10 +22,9 @@ static void finalized_data(napi_env env, void *data, void *hint) { finalized |= 
 static void finalized_instance(napi_env env, void *data, void *hint) { instance_calls++; }
 static void cleanup(void *data) { cleaned = cleaned * 10 + (int)(intptr_t)data; }
 
-int main(void) {
-    Co co = {0}; co_current = &co; switch_to = peer;
-    napi_env env = env_of();
-    int shared;
+static int shared, ended;
+/* The addon's side: it runs on a coroutine, and each request leaves it for main's loop. */
+static napi_value addon(napi_env env, napi_callback_info info) {
     void *out = NULL;
     assert(napi_wrap(env, (napi_value)1, &shared, finalized_data, (void *)1, NULL) == napi_ok);
     assert(napi_wrap(env, (napi_value)2, &shared, finalized_data, (void *)2, NULL) == napi_ok);
@@ -43,6 +41,14 @@ int main(void) {
     assert(napi_add_env_cleanup_hook(env, cleanup, (void *)2) == napi_ok);
     assert(napi_add_env_cleanup_hook(env, cleanup, (void *)3) == napi_ok);
     assert(napi_remove_env_cleanup_hook(env, cleanup, (void *)2) == napi_ok);
+    ended = 1;
+    return NULL;
+}
+
+int main(void) {
+    Request *q = voknapi_enter(NULL, NULL, (int64_t)addon, CALL_VALUE, 0, 0);
+    while (q->op != OP_DONE) { serve(q); q = voknapi_resume(NULL, NULL, q); }
+    assert(ended);
     voknapi_teardown();
     assert(finalized == 6 && cleaned == 31 && instance_calls == 1);
     voknapi_teardown();
