@@ -132,8 +132,11 @@ TPC-H and ClickBench share that comparison in `bench/db/answer.vok`. A local res
 
 ### VokDB: typed records in a program
 
-We took this comparison with DuckDB down on 2026-12-25: we have no record that proves which version of DuckDB ran. We will
-measure again and give the version of each program.
+One million typed records go in through `Db.insertAll` and come back through `Query`, with VokDB 0.6.1 in the program's
+process, in memory and on disk, beside DuckDB 2.0.1 on the same machine (`bench/db/records/README.md`).
+
+:::bench{suite="db/records"}
+:::
 
 ### VokDB: transactions and durability
 
