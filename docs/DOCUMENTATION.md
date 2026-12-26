@@ -30,6 +30,7 @@ The same rule is never copied between roles. A page may explain a concept briefl
 | CLI workflow | [`guides/command-line.md`](guides/command-line.md) | [`internals/tools.md`](internals/tools.md) |
 | Building CLI tools (`vok/cli`) | [`guides/cli.md`](guides/cli.md) | [`guides/command-line.md`](guides/command-line.md), [`sdk/README.md`](https://github.com/vok-sh/vok/blob/main/sdk/README.md) |
 | Editors and the language server | [`guides/editors.md`](guides/editors.md) | [`internals/tools.md`](internals/tools.md), `tools/vscode/README.md` (the extension's store page) |
+| `vok agent`, the coding agent | [`guides/agent.md`](guides/agent.md) | `tools/agent`, `ai/agent` |
 | Debugging | [`guides/debugging.md`](guides/debugging.md) | [`internals/tools.md`](internals/tools.md#debugger) |
 | Packages and registries | [`guides/packages.md`](guides/packages.md) | [`reference/settings.md`](reference/settings.md) |
 | VHTML syntax | [`reference/vhtml.md`](reference/vhtml.md) | [`guides/app.md`](guides/app.md), [`internals/app.md`](internals/app.md) |
