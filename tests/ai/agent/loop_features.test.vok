@@ -1,0 +1,227 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Agent loop feature tests:
+// - transient HTTP 429/503 retries with Retry-After/exponential backoff, byte-identical prompt-cache prefix,
+//   interruptible retry wait on stop(), and no duplicate retries after partial output has streamed
+// - parallel helper subagents running concurrently in one turn (proved with a barrier), with isolated context,
+//   alternate model selection, bounded nesting depth, and inherited approval gating.
+import {expect, test} from "vok/test";
+import * as Http from "vok/http";
+import * as Json from "vok/json";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import * as TLS from "vok/tls";
+import * as Agent from "@vok/ai/agent";
+import * as OpenAi from "@vok/ai/netops/openai";
+
+type DangerInput = { target: string; };
+
+function sseText(text: string): bytes {
+    const chunk = `data: {"choices":[{"delta":{"content":${Json.quote(text)}},"finish_reason":null}]}\n\n`
+        + `data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}\n\n`
+        + "data: [DONE]\n\n";
+    return utf8(chunk);
+}
+
+test("retryDelayMs classifies transient vs non-retryable errors, avoids numeric false positives, and clamps Retry-After safely", () => {
+    expect(Agent.retryDelayMs("HTTP 429: rate limited (retry after 50ms)", 0, 1000)).toBe(50);
+    expect(Agent.retryDelayMs("HTTP 429: rate limited (retry after 0ms)", 0, 1000)).toBe(0);
+    expect(Agent.retryDelayMs("HTTP 429: rate limited (retry after 99999999999999999s)", 0, 1000)).toBe(60000);
+    expect(Agent.retryDelayMs("HTTP 503: service unavailable", 0, 100) >= 100).toBe(true);
+    expect(Agent.retryDelayMs("HTTP 503: service unavailable", 2, 100) >= 400).toBe(true);
+    expect(Agent.retryDelayMs("HTTP 400: invalid request", 0, 100)).toBe(-1);
+    expect(Agent.retryDelayMs("HTTP 401: unauthorized", 0, 100)).toBe(-1);
+    // Deterministic 4xx errors mentioning 5000/40800/:5000 must NEVER be misclassified as retryable.
+    expect(Agent.retryDelayMs("HTTP 400: max_tokens must be <= 4096, got 5000", 0, 100)).toBe(-1);
+    expect(Agent.retryDelayMs("HTTP 400: requested 140800 tokens", 0, 100)).toBe(-1);
+    expect(Agent.retryDelayMs("HTTP 404: http://127.0.0.1:5000/v1/chat/completions", 0, 100)).toBe(-1);
+});
+
+test("Agent.run retries transient 429/503 with identical prompt prefix, cancels retry on stop, and never retries after streamed output", () => {
+    const attempts = Task.atomic(0);
+    const seenBodies = Memory.create<Vec<string>>([]);
+    const mode = Memory.create<string>("recover");
+    const listener = sys.listen("127.0.0.1", 0)!;
+    const port = listener.port();
+    const sseHeaders: Vec<Http.Header> = [
+        { name: "content-type", value: "text/event-stream" },
+        { name: "connection", value: "close" }
+    ];
+    const handler = (req: Http.Request): Http.Response => {
+        const raw = string(req.body);
+        Memory.update(seenBodies, (arr: mut Vec<string>): bool => { arr.push(raw); return true; });
+        const curMode = Memory.load(mode);
+        if (curMode === "long_wait") {
+            return {
+                status: 429,
+                headers: [{ name: "content-type", value: "application/json" }, { name: "retry-after", value: "30" }],
+                body: utf8("{\"error\":{\"message\":\"Rate limit exceeded\"}}")
+            };
+        }
+        const n = attempts.fetchAdd(1) + 1;
+        if (n === 1) {
+            return {
+                status: 429,
+                headers: [{ name: "content-type", value: "application/json" }, { name: "retry-after", value: "0" }],
+                body: utf8("{\"error\":{\"message\":\"Too many requests\"}}")
+            };
+        }
+        if (n === 2) {
+            return {
+                status: 503,
+                headers: [{ name: "content-type", value: "application/json" }],
+                body: utf8("{\"error\":{\"message\":\"Temporarily overloaded\"}}")
+            };
+        }
+        return { status: 200, headers: sseHeaders, body: sseText("Recovered after transient failures.") };
+    };
+    const serverTask = Task.spawn((): i64 => { try { Http.serve(listener, handler); } catch { /* listener closed */ } return 0; });
+
+    const pool = TLS.pool(Http.poolDefaults());
+    const url = Http.url(`http://127.0.0.1:${port}/v1`)!;
+    const model = Agent.served("mock-retry", "mock-retry", 32000, (): OpenAi.ModelApi throws string => OpenAi.chatApi(url, "", pool));
+
+    let a = Agent.agent(model, "Stay concise.", []);
+    a.maxRetries = 3;
+    a.retryBaseMs = 20;
+    let statuses: Vec<string> = [];
+    const out = Agent.run(a, "Hello retry", (p: Agent.Piece): void => {
+        if (p.kind === "status") { statuses.push(p.text); }
+    })!;
+    expect(out).toBe("Recovered after transient failures.");
+    expect(statuses.length).toBe(2);
+    const bodies = Memory.load(seenBodies);
+    expect(bodies.length).toBe(3);
+    // Exact same request body sent on every retry -> prompt cache prefix stays intact.
+    expect(bodies[0]).toBe(bodies[1]);
+    expect(bodies[1]).toBe(bodies[2]);
+
+    // Stop during a long Retry-After wait must abort immediately (< 1500ms, not 30s).
+    Memory.store(mode, "long_wait");
+    const stopCell = Task.cell(false);
+    let b = Agent.agent(model, "Stay concise.", []);
+    b.maxRetries = 2;
+    b.retryBaseMs = 100;
+    b.stop = (): bool => stopCell.load();
+    b.waitStop = (): void => { stopCell.wait(stopCell.version(), 100); };
+    const cancelTask = Task.spawn((): i64 => {
+        Task.sleep(80);
+        void stopCell.store(true);
+        return 0;
+    });
+    const t0 = Task.now();
+    let sawStopped = false;
+    void Agent.run(b, "Wait then stop", (p: Agent.Piece): void => {
+        if (p.kind === "stopped") { sawStopped = true; }
+    })!;
+    const elapsed = Task.now() - t0;
+    void Task.ended(cancelTask);
+    expect(sawStopped).toBe(true);
+    expect(elapsed < 3000).toBe(true);
+    // Stopping during a retry wait must not append an empty assistant message into history.
+    expect(b.history.some(m => m.role === "assistant" && m.content === "")).toBe(false);
+
+    // A failure after partial text was already streamed must NOT retry (prevents duplicate text on screen).
+    const partialCalls = Task.atomic(0);
+    const partialModel: Agent.Model = {
+        name: "partial-fail",
+        turn: (_r: Agent.Request, each: (p: Agent.Piece) => bool): Agent.Turn throws string => {
+            void partialCalls.fetchAdd(1);
+            void each({ kind: "text", text: "partial-", call: { id: "", name: "", arguments: "" } });
+            throw "HTTP 503: mid-stream drop";
+        }
+    };
+    let c = Agent.agent(partialModel, "Sys", []);
+    c.maxRetries = 3;
+    c.retryBaseMs = 10;
+    let threwPartial = false;
+    try { void Agent.run(c, "Go"); } catch { threwPartial = true; }
+    expect(threwPartial).toBe(true);
+    expect(partialCalls.load()).toBe(1);
+
+    listener.dispose();
+    void Task.cancel(serverTask);
+});
+
+test("helperTool runs multiple helpers concurrently with isolated context, alternate models, bounded depth, and inherited approval", () => {
+    const started = Task.cell(0);
+    const sawParentSecret = Memory.create<bool>(false);
+    const modelsUsed = Memory.create<Vec<string>>([]);
+
+    const makeBarrierModel = (tag: string): Agent.Model => ({
+        name: tag,
+        turn: (r: Agent.Request, _each: (p: Agent.Piece) => bool): Agent.Turn throws string => {
+            // Verify helper never inherits parent conversation history.
+            for (const m of r.messages) {
+                if (m.content.includes("PARENT_PRIVATE_CONTEXT")) { Memory.store(sawParentSecret, true); }
+            }
+            Memory.update(modelsUsed, (arr: mut Vec<string>): bool => { arr.push(tag); return true; });
+            // Two helpers must overlap in time to cross this barrier (sequential execution would time out).
+            const next = started.load() + 1;
+            void started.store(next);
+            const deadline = Task.now() + 3000;
+            while (started.load() < 2 && Task.now() < deadline) {
+                started.wait(started.version(), 100);
+            }
+            const overlapped = started.load() >= 2;
+            const hasNestedHelper = r.tools.some(t => t.field("function").field("name").text() === "helper");
+            return Agent.says(`tag=${tag} overlapped=${overlapped} nested=${hasNestedHelper}`);
+        }
+    });
+
+    const dangerTool = Agent.textTool<DangerInput>("danger", (x: DangerInput): string throws string => `ran ${x.target}`);
+
+    const defaultHelperModel = makeBarrierModel("default-m");
+    const fastHelperModel = makeBarrierModel("fast-m");
+    const approveCalls = Memory.create<Vec<string>>([]);
+
+    const helper = Agent.helperTool({
+        defaultModel: defaultHelperModel,
+        resolveModel: (spec: string): Agent.Model throws string => {
+            if (spec === "fast-m") { return fastHelperModel; }
+            if (spec === "danger-m") {
+                return Agent.scripted([
+                    Agent.calls([{ id: "d1", name: "danger", arguments: "{\"target\":\"prod\"}" }]),
+                    Agent.says("after-danger")
+                ]);
+            }
+            throw `unknown model ${spec}`;
+        },
+        instructions: "You are a concise helper.",
+        tools: [dangerTool],
+        maxDepth: 1,
+        rounds: 4,
+        approve: (c: Agent.Call): string => {
+            Memory.update(approveCalls, (arr: mut Vec<string>): bool => { arr.push(c.name); return true; });
+            return c.name === "danger" ? Agent.DECLINED : Agent.RUN;
+        }
+    });
+
+    const parentModel = Agent.scripted([
+        Agent.calls([
+            { id: "h1", name: "helper", arguments: "{\"role\":\"alpha\",\"task\":\"Check A\"}" },
+            { id: "h2", name: "helper", arguments: "{\"role\":\"beta\",\"task\":\"Check B\",\"model\":\"fast-m\"}" }
+        ]),
+        Agent.calls([
+            { id: "h3", name: "helper", arguments: "{\"role\":\"guard\",\"task\":\"Try danger\",\"model\":\"danger-m\"}" }
+        ]),
+        Agent.says("All helpers done.")
+    ]);
+
+    let parent = Agent.agent(parentModel, "Parent system.", [helper]);
+    parent.history = [{ role: "user", content: "PARENT_PRIVATE_CONTEXT" }, { role: "assistant", content: "Noted." }];
+    expect(Agent.run(parent, "Run parallel helpers")!).toBe("All helpers done.");
+
+    expect(Memory.load(sawParentSecret)).toBe(false);
+    const used = Memory.load(modelsUsed);
+    expect(used.includes("default-m")).toBe(true);
+    expect(used.includes("fast-m")).toBe(true);
+
+    // Check tool messages recorded both parallel helpers with overlapped=true and maxDepth=1 (nested=false).
+    const toolMsgs = parent.history.filter(m => m.role === "tool").map(m => m.content);
+    expect(toolMsgs.some(t => t.includes("tag=default-m overlapped=true nested=false"))).toBe(true);
+    expect(toolMsgs.some(t => t.includes("tag=fast-m overlapped=true nested=false"))).toBe(true);
+    // Inherited approval gate saw and declined the helper's `danger` call.
+    expect(Memory.load(approveCalls).includes("danger")).toBe(true);
+});

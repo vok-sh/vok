@@ -4,8 +4,11 @@
 // ACP stdio server host for `vok agent --acp`: bridges @vok/ai/agent/acp (`Acp.serveStdio` + `Acp.runOnLoop`)
 // onto the shared session store, sandbox, context/skills, permission policy, and single agent loop.
 import * as Http from "vok/http";
+import * as Json from "vok/json";
+import {Json as JsonValue} from "vok/json";
 import * as Memory from "vok/memory";
 import * as Path from "vok/path";
+import * as Task from "vok/task";
 import * as Text from "vok/text";
 import * as Agent from "@vok/ai/agent";
 import * as Acp from "@vok/ai/agent/acp";
@@ -48,7 +51,11 @@ function isFullAccessMode(modeId: string): bool {
 function makePolicyForMode(workDir: string, opts: Runner.Options, modeId: string): Policy.Policy {
     const allowAll = isFullAccessMode(modeId);
     const sandboxed = !opts.noSandbox;
-    let p = Policy.defaultPolicy(workDir, opts.allows, allowAll, sandboxed);
+    const cfg = Policy.loadConfig(workDir, opts.configPath, opts.trustProjectConfig);
+    let p = Policy.defaultPolicy(workDir, [], false, sandboxed);
+    for (const r of cfg.permissions) { p.rules.push(r); }
+    const projRestrictions = cfg.projectRestrictions ?? [];
+    if (projRestrictions.length > 0) { p.restrictions = projRestrictions; }
     if (modeId === "plan") {
         p.rules.push({ action: "write", resource: "*", effect: "deny" });
         p.rules.push({ action: "bash", resource: "*", effect: "deny" });
@@ -56,7 +63,13 @@ function makePolicyForMode(workDir: string, opts: Runner.Options, modeId: string
         p.rules.push({ action: "delete", resource: "*", effect: "deny" });
         p.rules.push({ action: "net", resource: "*", effect: "deny" });
         p.rules.push({ action: "mcp", resource: "*", effect: "deny" });
+        return p;
     }
+    for (const spec of opts.allows) {
+        const parsed = Policy.parseAllow(spec);
+        if (parsed !== undefined) { p.sessionAllows.push(parsed!); }
+    }
+    if (allowAll) { p.sessionAllows.push({ action: "*", resource: "*", effect: "allow" }); }
     return p;
 }
 
@@ -157,11 +170,20 @@ function executePromptTurn(
         return netAllowed ? onlineShell(command, input, seconds) : offlineShell(command, input, seconds);
     };
 
+    const cfg = Policy.loadConfig(workDir, opts.configPath, opts.trustProjectConfig);
+    const hasPreHooks = cfg.hooks.some(h => h.event === "PreToolUse");
+    const gateReadOnly = hasPreHooks
+        || cfg.permissions.some(r => r.effect !== "allow")
+        || (cfg.projectRestrictions ?? []).length > 0;
     const skills = Context.discoverSkills(workDir);
-    let tools = Coding.tools(dynamicShell);
-    if (skills.length > 0) { tools.push(Context.skillTool(skills)); }
+    let baseTools = Coding.tools(dynamicShell);
+    if (skills.length > 0) { baseTools.push(Context.skillTool(skills)); }
+    baseTools = Runner.wrapToolsForHooksAndPolicy(baseTools, cfg.hooks, workDir, gateReadOnly);
+    let tools: Vec<Agent.Tool> = [];
+    for (const bt of baseTools) { tools.push(bt); }
+    const baseInstructions = Runner.buildInstructions(workDir, skills);
     let mcpCloses: Vec<() => void> = [];
-    let a = Agent.agent(model, Runner.buildInstructions(workDir, skills), tools);
+    let a = Agent.agent(model, baseInstructions, tools);
     a.history = session.history;
     a.tokens = session.tokens;
     a.input = session.input;
@@ -171,57 +193,145 @@ function executePromptTurn(
     a.compactAt = opts.compactAt;
     a.keepRecent = 6;
 
+    const checkPreHooks = (name: string, argsJson: string): Option<string> => {
+        if (!hasPreHooks) { return undefined; }
+        const payload = Json.stringify({
+            kind: "object",
+            keys: ["event", "tool", "arguments", "cwd"],
+            values: [JsonValue.string("PreToolUse"), JsonValue.string(name), JsonValue.string(argsJson), JsonValue.string(workDir)]
+        });
+        const pre = Policy.runHooks(cfg.hooks, "PreToolUse", name, payload, workDir);
+        if (pre.blocked) { return pre.reason; }
+        return undefined;
+    };
+
+    const acpApproveCall = (c: Agent.Call): string => {
+        const preBlock = checkPreHooks(c.name, c.arguments);
+        if (preBlock !== undefined) { return `Blocked by PreToolUse hook: ${preBlock!}`; }
+        const matched = tools.find(t => t.name === c.name);
+        const readOnly = matched !== undefined ? matched!.readOnly : false;
+        const checks = Policy.classifyCall(workDir, c.name, c.arguments, readOnly);
+        const curPolicy = Memory.load(policyRef);
+        let needAsk = false;
+        for (const ch of checks) {
+            const eff = Policy.evaluate(curPolicy, ch.action, ch.resource, ch.reason).effect;
+            if (eff === "deny") { return Agent.DECLINED; }
+            if (eff === "ask") { needAsk = true; }
+        }
+        if (!needAsk) { return Agent.RUN; }
+        const outcome = askPermission({
+            idRaw: "0",
+            idKey: "0",
+            sessionId,
+            toolCallId: c.id,
+            name: c.name,
+            title: `${c.name} ${Text.clip(c.arguments, 80)}`,
+            inputJson: c.arguments,
+            options: [
+                { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+                { optionId: "allow_always", name: "Allow for session", kind: "allow_always" },
+                { optionId: "reject_once", name: "Reject", kind: "reject_once" }
+            ]
+        });
+        if (outcome.kind === "selected" && outcome.optionId === "allow_once") {
+            for (const ch of checks) {
+                if (ch.action === "net") {
+                    Memory.update(oneShotNet, (items: mut Vec<string>): bool => { items.push(ch.resource); return true; });
+                }
+            }
+            return Agent.RUN;
+        }
+        if (outcome.kind === "selected" && outcome.optionId === "allow_always") {
+            Memory.update(policyRef, (p: mut Policy.Policy): bool => {
+                for (const ch of checks) {
+                    if (Policy.evaluate(p, ch.action, ch.resource, ch.reason).effect === "ask") {
+                        Policy.allowForSession(p, ch.action, "*");
+                    }
+                }
+                return true;
+            });
+            return Agent.RUN;
+        }
+        return Agent.DECLINED;
+    };
+
     const handle = Session.beginTurn(storeDir, session, live.nextTurn);
     let stopReason = "end_turn";
     try {
-        for (const t of openMcpSessions(live.mcpServers, mcpCloses)) { tools.push(t); }
+        const mcpTools = Runner.wrapToolsForHooksAndPolicy(openMcpSessions(live.mcpServers, mcpCloses), cfg.hooks, workDir, gateReadOnly);
+        for (const t of mcpTools) { tools.push(t); }
+        let helper = Agent.helperTool({
+            defaultModel: model,
+            resolveModel: (spec: string): Agent.Model throws string => Runner.resolveHelperModel(opts, spec),
+            instructions: baseInstructions,
+            tools: baseTools,
+            maxDepth: 2,
+            rounds: Math.minI64(opts.rounds, 24),
+            mostRead: 16000,
+            stop: cancelled,
+            waitStop: (): void => { Task.sleep(50); },
+            approve: acpApproveCall
+        });
+        helper = Runner.wrapToolsForHooksAndPolicy([helper], cfg.hooks, workDir, gateReadOnly)[0];
+        tools.push(helper);
         a.tools = tools;
-        stopReason = Acp.runOnLoop(
-            a,
-            sessionId,
-            promptText,
-            emit,
-            (req: Acp.PermissionRequest): Acp.PermissionOutcome => {
-                const matched = tools.find(t => t.name === req.name);
-                const readOnly = matched !== undefined ? matched!.readOnly : false;
-                const checks = Policy.classifyCall(workDir, req.name, req.inputJson, readOnly);
-                const curPolicy = Memory.load(policyRef);
-                for (const ch of checks) {
-                    if (Policy.evaluate(curPolicy, ch.action, ch.resource, ch.reason).effect === "deny") {
+        try {
+            stopReason = Acp.runOnLoop(
+                a,
+                sessionId,
+                promptText,
+                emit,
+                (req: Acp.PermissionRequest): Acp.PermissionOutcome => {
+                    if (checkPreHooks(req.name, req.inputJson) !== undefined) {
                         return { kind: "cancelled" };
                     }
-                }
-                const outcome = askPermission(req);
-                if (outcome.kind === "selected" && outcome.optionId === "allow_once") {
+                    const matched = tools.find(t => t.name === req.name);
+                    const readOnly = matched !== undefined ? matched!.readOnly : false;
+                    const checks = Policy.classifyCall(workDir, req.name, req.inputJson, readOnly);
+                    const curPolicy = Memory.load(policyRef);
+                    let needAsk = false;
                     for (const ch of checks) {
-                        if (ch.action === "net") {
-                            Memory.update(oneShotNet, (items: mut Vec<string>): bool => { items.push(ch.resource); return true; });
+                        const eff = Policy.evaluate(curPolicy, ch.action, ch.resource, ch.reason).effect;
+                        if (eff === "deny") { return { kind: "cancelled" }; }
+                        if (eff === "ask") { needAsk = true; }
+                    }
+                    if (!needAsk) { return { kind: "selected", optionId: "allow_once" }; }
+                    const outcome = askPermission(req);
+                    if (outcome.kind === "selected" && outcome.optionId === "allow_once") {
+                        for (const ch of checks) {
+                            if (ch.action === "net") {
+                                Memory.update(oneShotNet, (items: mut Vec<string>): bool => { items.push(ch.resource); return true; });
+                            }
                         }
                     }
-                }
-                return outcome;
-            },
-            cancelled,
-            workDir,
-            (c: Agent.Call): bool => {
-                const matched = tools.find(t => t.name === c.name);
-                const readOnly = matched !== undefined ? matched!.readOnly : false;
-                return Policy.decideCall(Memory.load(policyRef), c.name, c.arguments, readOnly).effect !== "allow";
-            },
-            (c: Agent.Call): void => {
-                const matched = tools.find(t => t.name === c.name);
-                const readOnly = matched !== undefined ? matched!.readOnly : false;
-                const checks = Policy.classifyCall(workDir, c.name, c.arguments, readOnly);
-                Memory.update(policyRef, (p: mut Policy.Policy): bool => {
-                    for (const ch of checks) {
-                        if (Policy.evaluate(p, ch.action, ch.resource, ch.reason).effect === "ask") {
-                            Policy.allowForSession(p, ch.action, "*");
+                    return outcome;
+                },
+                cancelled,
+                workDir,
+                (c: Agent.Call): bool => {
+                    if (hasPreHooks) { return true; }
+                    const matched = tools.find(t => t.name === c.name);
+                    const readOnly = matched !== undefined ? matched!.readOnly : false;
+                    return Policy.decideCall(Memory.load(policyRef), c.name, c.arguments, readOnly).effect !== "allow";
+                },
+                (c: Agent.Call): void => {
+                    const matched = tools.find(t => t.name === c.name);
+                    const readOnly = matched !== undefined ? matched!.readOnly : false;
+                    const checks = Policy.classifyCall(workDir, c.name, c.arguments, readOnly);
+                    Memory.update(policyRef, (p: mut Policy.Policy): bool => {
+                        for (const ch of checks) {
+                            if (Policy.evaluate(p, ch.action, ch.resource, ch.reason).effect === "ask") {
+                                Policy.allowForSession(p, ch.action, "*");
+                            }
                         }
-                    }
-                    return true;
-                });
-            }
-        );
+                        return true;
+                    });
+                }
+            );
+        } catch (err) {
+            stopReason = "error";
+            throw err;
+        }
     } finally {
         Memory.store(oneShotNet, []);
         for (const closeFn of mcpCloses) { closeFn(); }
@@ -245,6 +355,14 @@ function executePromptTurn(
             return true;
         });
         try { Session.save(storeDir, mergedSession); } catch { /* never mask an in-flight turn error */ }
+        if (cfg.hooks.some(h => h.event === "Stop")) {
+            const stopPayload = Json.stringify({
+                kind: "object",
+                keys: ["event", "sessionId", "cwd", "stopReason"],
+                values: [JsonValue.string("Stop"), JsonValue.string(sessionId), JsonValue.string(workDir), JsonValue.string(stopReason)]
+            });
+            void Policy.runHooks(cfg.hooks, "Stop", "", stopPayload, workDir);
+        }
     }
     return stopReason;
 }

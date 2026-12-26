@@ -182,6 +182,10 @@ export type Agent = {
     repeatExempt?: Vec<string>;
     /** Optional pre-finish verification gate: return a non-empty audit prompt to keep working before concluding. */
     beforeFinish?: (text: string, history: Vec<Message>) => Option<string>;
+    /** Maximum retry attempts for transient model/network failures (default 3; 0 disables retries). */
+    maxRetries?: i64;
+    /** Base exponential backoff in milliseconds before retrying a transient failure (default 1000). */
+    retryBaseMs?: i64;
     tokens: i64;
     input: i64;
     cached: i64;
@@ -609,7 +613,7 @@ function rounds(
         }
         // A stop asked for while the model writes ends its turn at the next piece (the model sees `each` say false).
         const shown = (p: Piece): bool => { each(p); if (stop()) { halted = true; } return !halted; };
-        const turn = a.model.turn(request, shown);
+        const turn = turnWithRetry(a, request, shown, each, stop);
         // A stop that cut the turn while it waited (no piece came to see it) ends the run too.
         if (stop()) { halted = true; }
         tokens += turn.tokens;
@@ -625,6 +629,9 @@ function rounds(
         // A stopped turn's calls may be cut short, so none runs; its text stays in the conversation.
         if (request.answer || halted) { calls = []; }
         said.calls = calls;
+        if (halted && turn.text === "" && turn.reasoning === "" && calls.length === 0) {
+            return { text: "", stopped: true };
+        }
         a.history.push(said);
         if (halted) { return { text: turn.text, stopped: true }; }
         if (calls.length === 0) {
@@ -1033,9 +1040,251 @@ export function streamed(
     api: OpenAi.ModelApi, name: string, window: i64, r: Request, each: (p: Piece) => bool
 ): Turn throws string {
     const asked = r.settings ?? settings();
-    return answered(
-        OpenAi.stream(api, name, asked.effort, wire(r), wireTools(r), r.answer, asked.sampling), window, each
-    );
+    let ans: OpenAi.Answer;
+    try {
+        ans = OpenAi.opened(api, name, asked.effort, wire(r), wireTools(r), r.answer, asked.sampling);
+    } catch (ref) {
+        let msg = ref.message;
+        if (ref.status > 0 && !msg.startsWith("HTTP ")) {
+            msg = `HTTP ${ref.status}: ${msg}`;
+        }
+        if (ref.after !== undefined && ref.after! >= 0) {
+            msg = `${msg} (retry after ${ref.after!}ms)`;
+        }
+        throw msg;
+    }
+    return answered(ans, window, each);
+}
+
+function isAsciiDigit(b: u8): bool { return b >= 48u && b <= 57u; }
+
+function extractHttpStatus(lower: string): i64 {
+    const prefixes: Vec<string> = ["http ", "status ", "status="];
+    for (const prefix of prefixes) {
+        let pos: i64 = 0;
+        while (pos < lower.byteLength) {
+            const rel = lower.byteSlice(pos, lower.byteLength).byteIndexOf(prefix);
+            if (rel < 0) { break; }
+            const start = pos + rel + prefix.byteLength;
+            if (start + 3 <= lower.byteLength
+                && isAsciiDigit(lower.byteAt(start))
+                && isAsciiDigit(lower.byteAt(start + 1))
+                && isAsciiDigit(lower.byteAt(start + 2))
+                && (start + 3 === lower.byteLength || !isAsciiDigit(lower.byteAt(start + 3)))) {
+                const code = Text.parseI64(lower.byteSlice(start, start + 3)).valueOr(-1);
+                if (code >= 100 && code <= 599) { return code; }
+            }
+            pos = start;
+        }
+    }
+    return -1;
+}
+
+function extractRetryAfterMs(err: string): i64 {
+    const marker = "retry after ";
+    const lower = err.asciiLowerCase();
+    const at = lower.byteIndexOf(marker);
+    if (at < 0) { return -1; }
+    let i = at + marker.byteLength;
+    let digits = "";
+    while (i < lower.byteLength && isAsciiDigit(lower.byteAt(i))) {
+        if (digits.byteLength < 12) { digits += lower.byteSlice(i, i + 1); }
+        i += 1;
+    }
+    if (digits === "") { return -1; }
+    const n = Text.parseI64(digits).valueOr(60000);
+    if (n < 0) { return -1; }
+    const rest = lower.byteSlice(i, lower.byteLength).trimStart();
+    if (rest.startsWith("ms")) { return Math.minI64(n, 60000); }
+    if (rest.startsWith("s")) { return Math.minI64(n, 60) * 1000; }
+    return Math.minI64(n, 60000);
+}
+
+/** Returns the retry wait in milliseconds for a transient model/network error ERR on ATTEMPT (0-based), or -1 if non-retryable. */
+export function retryDelayMs(err: string, attempt: i64, baseMs: i64 = 1000): i64 {
+    const lower = err.asciiLowerCase();
+    const status = extractHttpStatus(lower);
+    let transient = false;
+    if (status > 0) {
+        if (status === 408 || status === 429 || (status >= 500 && status <= 599)) {
+            transient = true;
+        } else {
+            return -1;
+        }
+    } else {
+        transient = lower.includes("rate limit")
+            || lower.includes("too many requests")
+            || lower.includes("overloaded")
+            || lower.includes("temporarily unavailable")
+            || lower.includes("could not connect")
+            || lower.includes("connection reset")
+            || lower.includes("timed out")
+            || lower.includes("timeout")
+            || lower.includes(OpenAi.INTERRUPTED.asciiLowerCase());
+    }
+    if (!transient) { return -1; }
+    const hinted = extractRetryAfterMs(err);
+    if (hinted >= 0) { return hinted; }
+    const base = baseMs > 0 ? baseMs : 1000;
+    const shift = attempt < 0 ? 0 : (attempt > 5 ? 5 : attempt);
+    const exp = Math.minI64(base * (1 << shift), 30000);
+    const jitterSpan = Math.maxI64(1, Math.minI64(250, base / 4));
+    const jitter = ((attempt + 1) * 137) % jitterSpan;
+    return exp + jitter;
+}
+
+function waitInterruptible(ms: i64, stop: () => bool, waitStop: () => void): bool {
+    if (ms <= 0) { return !stop(); }
+    const deadline = Task.now() + ms;
+    while (!stop()) {
+        const left = deadline - Task.now();
+        if (left <= 0) { return true; }
+        const slice = left < 250 ? left : 250;
+        const before = Task.now();
+        const w = Task.promiseOfThrowing((): i64 throws string => { waitStop(); return 0; });
+        try { void w.within(slice, (): string => "interrupted"); } catch { /* retry slice wake/fault */ }
+        // Guard against immediate-returning waitStop() implementations so we never busy-spin at 100% CPU.
+        if (!stop() && Task.now() - before < 5) {
+            const rem = deadline - Task.now();
+            if (rem > 0) { Task.sleep(rem < 50 ? rem : 50); }
+        }
+    }
+    return false;
+}
+
+function turnWithRetry(
+    a: Agent, request: Request, shown: (p: Piece) => bool, each: (p: Piece) => void, stop: () => bool
+): Turn throws string {
+    const maxRetries = a.maxRetries !== undefined ? Math.maxI64(0, a.maxRetries!) : 3;
+    const baseMs = a.retryBaseMs !== undefined && a.retryBaseMs! > 0 ? a.retryBaseMs! : 1000;
+    const none: Call = { id: "", name: "", arguments: "" };
+    let attempt: i64 = 0;
+    while (true) {
+        let sawOutput = false;
+        const guarded = (p: Piece): bool => {
+            if (p.kind === "text" || p.kind === "reasoning") { sawOutput = true; }
+            return shown(p);
+        };
+        try {
+            return a.model.turn(request, guarded);
+        } catch (err) {
+            if (sawOutput || stop() || attempt >= maxRetries) { throw err; }
+            const waitMs = retryDelayMs(err, attempt, baseMs);
+            if (waitMs < 0) { throw err; }
+            each({
+                kind: "status",
+                text: `Retrying (${attempt + 1}/${maxRetries}) in ${waitMs}ms after transient error: ${Text.clip(err, 120)}`,
+                call: none
+            });
+            if (!waitInterruptible(waitMs, stop, a.waitStop)) {
+                return { text: "", reasoning: "", calls: [], details: [], tokens: 0, input: 0, window: 0, cached: 0 };
+            }
+            attempt += 1;
+        }
+    }
+}
+
+/** Configuration for a parallel subagent helper tool built on the same agent loop. */
+export type HelperOptions = {
+    /** Tool name exposed to the parent agent (default "helper"). */
+    name?: string;
+    /** Default model used when the helper call omits `model`. */
+    defaultModel: Model;
+    /** Optional resolver for an alternate model spec requested by a helper call. */
+    resolveModel?: (spec: string) => Model throws string;
+    /** Base system instructions for each helper run. */
+    instructions: string;
+    /** Base tools available inside each helper. */
+    tools: Vec<Tool>;
+    /** Maximum helper nesting depth (default 2; 0 disables spawning). */
+    maxDepth?: i64;
+    /** Current nesting depth (default 0). */
+    depth?: i64;
+    /** Maximum tool rounds per helper invocation (default 12). */
+    rounds?: i64;
+    /** Optional token limit per helper invocation (0: unlimited). */
+    maxTokens?: i64;
+    /** Optional wall-clock limit in ms per helper invocation (0: unlimited). */
+    maxMs?: i64;
+    /** Maximum characters retained per tool result inside a helper (default 16000). */
+    mostRead?: i64;
+    /** Inherited stop check from the parent agent. */
+    stop?: () => bool;
+    /** Inherited stop waiter from the parent agent. */
+    waitStop?: () => void;
+    /** Inherited tool approval gate from the parent agent. */
+    approve?: (c: Call) => string;
+    /** Optional progress callback receiving helper label and streamed pieces. */
+    onPiece?: (label: string, p: Piece) => void;
+};
+
+/** Delegate a self-contained subtask to an independent helper agent with its own fresh context.
+ * Multiple helper calls in one assistant turn run concurrently in parallel; each may optionally request a different model. */
+type HelperInput = {
+    /** Short label naming this helper's role (e.g. "reader", "verifier"). */
+    role?: string;
+    /** Clear, self-contained task description and what the helper should return. */
+    task: string;
+    /** Optional alternate model spec for this helper (defaults to the parent model). */
+    model?: string;
+    /** Optional maximum tool rounds for this helper (clamped to the parent cap). */
+    rounds?: i64;
+};
+
+/** Returns a non-serial tool that runs independent helper subagents concurrently on the same loop, each with its own context and optional model. */
+export function helperTool(opts: HelperOptions): Tool {
+    const toolName = (opts.name ?? "").trim() !== "" ? opts.name!.trim() : "helper";
+    const depth = opts.depth !== undefined && opts.depth! >= 0 ? opts.depth! : 0;
+    const maxDepth = opts.maxDepth !== undefined ? opts.maxDepth! : 2;
+    const capRounds = opts.rounds !== undefined && opts.rounds! > 0 ? opts.rounds! : 12;
+    const baseTools = opts.tools.filter(t => t.name !== toolName);
+    let t = textTool<HelperInput>(toolName, (input: HelperInput): string throws string => {
+        if (depth >= maxDepth) { throw `Helper nesting limit (${maxDepth}) reached.`; }
+        const task = input.task.trim();
+        if (task === "") { throw "Helper task must not be empty."; }
+        const label = (input.role ?? "").trim() !== "" ? input.role!.trim() : "helper";
+        const wantModel = (input.model ?? "").trim();
+        let chosen = opts.defaultModel;
+        if (wantModel !== "" && wantModel !== opts.defaultModel.name) {
+            if (opts.resolveModel === undefined) {
+                throw `No model resolver configured for helper model "${wantModel}".`;
+            }
+            chosen = opts.resolveModel!(wantModel);
+        }
+        const stopFn = opts.stop ?? going;
+        const waitFn = opts.waitStop;
+        const model = opts.stop !== undefined && waitFn !== undefined
+            ? stoppable(chosen, stopFn, waitFn!)
+            : chosen;
+        let childTools: Vec<Tool> = [];
+        for (const ct of baseTools) { childTools.push(ct); }
+        if (depth + 1 < maxDepth) {
+            childTools.push(helperTool({ ...opts, name: toolName, depth: depth + 1, tools: baseTools }));
+        }
+        let child = agent(model, opts.instructions, childTools);
+        const askedRounds = input.rounds !== undefined && input.rounds! > 0 ? input.rounds! : capRounds;
+        child.rounds = Math.minI64(askedRounds, capRounds);
+        child.maxTokens = opts.maxTokens ?? 0;
+        child.maxMs = opts.maxMs ?? 0;
+        child.mostRead = opts.mostRead !== undefined && opts.mostRead! > 0 ? opts.mostRead! : 16000;
+        child.stop = stopFn;
+        if (waitFn !== undefined) { child.waitStop = waitFn!; }
+        if (opts.approve !== undefined) { child.approve = opts.approve!; }
+        let stoppedText = "";
+        let wasStopped = false;
+        const answer = run(child, task, (p: Piece): void => {
+            if (p.kind === "stopped") { wasStopped = true; stoppedText = p.text; }
+            if (opts.onPiece !== undefined) { opts.onPiece!(label, p); }
+        });
+        if (wasStopped) {
+            return `[helper:${label} model=${chosen.name} stopped]\n${stoppedText}`;
+        }
+        return `[helper:${label} model=${chosen.name} tokens=${child.tokens}]\n${answer}`;
+    });
+    t.serial = false;
+    t.readOnly = false;
+    t.requiresApproval = false;
+    return t;
 }
 /** The turn answer `opened` writes (OpenAi.opened), which it closes; `window` is the model's context window (0: unknown). */
 export function answered(opened: OpenAi.Answer, window: i64, each: (p: Piece) => bool): Turn throws string {
