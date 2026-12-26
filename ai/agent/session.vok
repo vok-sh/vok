@@ -1,0 +1,581 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/agent/session: persistent conversation sessions and whole-turn undo covering both
+// file tools and shell commands. In a git repository, snapshots use a private temporary GIT_INDEX_FILE
+// scoped to the session's cwd (never modifying the user's real index or stash, preserving binary files,
+// symlinks, and non-ASCII filenames); outside git, bounded folder snapshots skip symlinks/FIFOs and warn
+// upfront when a folder exceeds the limit. Undo refuses to overwrite files edited since the turn ended.
+import {CaptureBudget, spawnOptions} from "vok/system";
+import * as Path from "vok/path";
+import * as Json from "vok/json";
+import * as Text from "vok/text";
+import {sha256} from "vok/crypto";
+import * as Agent from "../agent.vok";
+
+/** Limits for non-git folder snapshots so large trees warn up front instead of hanging or filling disk. */
+const SNAPSHOT_MAX_FILES: i64 = 2000;
+const SNAPSHOT_MAX_BYTES: i64 = 67108864;
+const SNAPSHOT_MAX_ONE_FILE: i64 = 4194304;
+const GIT_BUDGET: CaptureBudget = { milliseconds: 30000, outputBytes: 16777216 };
+
+/** One file touched during a turn: relative path, change kind ("A"|"M"|"D"), git mode (e.g. "120000" for symlink),
+ * post-turn hash, and pre-turn backup blob. */
+export type TouchedFile = {
+    path: string;
+    status: string;
+    mode?: string;
+    afterHash: string;
+    blob: string;
+};
+
+/** Whole-turn undo record persisted with the session. */
+export type TurnUndo = {
+    turn: i64;
+    timestamp: i64;
+    kind: "git" | "copy";
+    root: string;
+    beforeTree: string;
+    afterTree: string;
+    files: Vec<TouchedFile>;
+};
+
+/** Pre-turn snapshot state returned by `beginTurn` and consumed by `finishTurn`. */
+export type TurnHandle = {
+    turn: i64;
+    kind: "git" | "copy" | "none";
+    root: string;
+    /** Subpath under `root` scoped for git snapshots ("." for repo root). */
+    scopeRel: string;
+    beforeTree: string;
+    /** Relative path -> sha256 hex (used by non-git copy snapshots). */
+    beforeHashes: Map<string, string>;
+    /** Directory holding pre-turn copies for non-git snapshots ("" for git). */
+    stageDir: string;
+    /** Non-empty warning shown BEFORE the turn when whole-turn undo is unavailable (e.g. folder exceeds limit). */
+    warning: string;
+};
+
+/** Outcome of `undoLastTurn`: files restored/removed, and files refused because the user edited them since the turn. */
+export type UndoResult = { restored: Vec<string>; refused: Vec<string>; };
+
+/** One persisted agent conversation session. */
+export type Session = {
+    id: string;
+    cwd: string;
+    model: string;
+    title: string;
+    created: i64;
+    updated: i64;
+    history: Vec<Agent.Message>;
+    tokens: i64;
+    input: i64;
+    cached: i64;
+    turns: Vec<TurnUndo>;
+};
+
+/** Compact summary of a saved session for listings. */
+export type Summary = { id: string; cwd: string; title: string; updated: i64; model: string; };
+
+type IndexEntry = { cwd: string; sessionId: string; updated: i64; };
+
+function isWindows(): bool {
+    try { return sys.osInfo().sysname === "Windows_NT"; } catch { return false; }
+}
+
+function sameCwd(a: string, b: string): bool {
+    const na = Path.normalize(a.replaceAll("\\", "/")).withoutSuffix("/");
+    const nb = Path.normalize(b.replaceAll("\\", "/")).withoutSuffix("/");
+    return isWindows() ? na.asciiLowerCase() === nb.asciiLowerCase() : na === nb;
+}
+
+/** Platform-native folder storing shared agent sessions (overridable for tests). */
+export function sessionsDir(overrideDir: string = ""): string {
+    if (overrideDir.trim() !== "") { return Path.normalize(overrideDir.trim()); }
+    let os = "";
+    try { os = sys.osInfo().sysname; } catch { os = ""; }
+    if (os === "Windows_NT") {
+        const base = (sys.environment("LOCALAPPDATA") ?? sys.environment("USERPROFILE") ?? ".").replaceAll("\\", "/");
+        return `${base}/vok/agent/sessions`;
+    }
+    if (os === "Darwin") {
+        const home = sys.homeDirectory().valueOr(sys.environment("HOME") ?? "/tmp");
+        return `${home}/Library/Application Support/vok/agent/sessions`;
+    }
+    const xdg = (sys.environment("XDG_DATA_HOME") ?? "").trim();
+    if (xdg !== "") { return `${xdg}/vok/agent/sessions`; }
+    const home = sys.homeDirectory().valueOr(sys.environment("HOME") ?? "/tmp");
+    return `${home}/.local/share/vok/agent/sessions`;
+}
+
+function freshId(): string {
+    const rnd = Text.hexEncode(sys.randomBytes(6).valueOr(utf8(`${sys.processId()}`)));
+    return `s_${sys.time()}_${rnd}`;
+}
+
+/** Whether ID is a safe single-segment session filename stem (rejects reserved "index" and traversal chars). */
+export function validSessionId(id: string): bool {
+    if (id === "" || id === "index" || id.byteLength > 128) { return false; }
+    for (const i of range(0, id.byteLength)) {
+        const b = id.byteAt(i);
+        const ok = (b >= 48u && b <= 57u) || (b >= 65u && b <= 90u) || (b >= 97u && b <= 122u) || b === 45u || b === 95u;
+        if (!ok) { return false; }
+    }
+    return true;
+}
+
+function safeRelPath(rel: string): bool {
+    if (rel === "" || rel.includes("\u0000")) { return false; }
+    const norm = Path.normalize(rel.replaceAll("\\", "/"));
+    if (Path.isAbsolute(norm) || norm === "." || norm === ".." || norm.startsWith("../")) { return false; }
+    if (norm.byteLength >= 2 && norm.byteAt(1) === 58u) { return false; }
+    return true;
+}
+
+function safeBlobPath(dir: string, sessionId: string, blob: string): bool {
+    if (blob === "" || blob.includes("\u0000")) { return false; }
+    const base = Path.normalize(`${dir}/${sessionId}.undo`.replaceAll("\\", "/")).withoutSuffix("/");
+    const norm = Path.normalize(blob.replaceAll("\\", "/"));
+    return isWindows()
+        ? norm.asciiLowerCase().startsWith(`${base.asciiLowerCase()}/`)
+        : norm.startsWith(`${base}/`);
+}
+
+/** Creates a new empty session bound to CWD and MODEL. */
+export function newSession(cwd: string, model: string): Session {
+    const abs = sys.realPath(cwd).valueOr(Path.normalize(cwd));
+    const now = sys.time();
+    return {
+        id: freshId(),
+        cwd: abs,
+        model,
+        title: "",
+        created: now,
+        updated: now,
+        history: [],
+        tokens: 0,
+        input: 0,
+        cached: 0,
+        turns: []
+    };
+}
+
+function sessionPath(dir: string, id: string): string { return `${dir}/${id}.json`; }
+function indexPath(dir: string): string { return `${dir}/index.json`; }
+
+function readIndex(dir: string): Vec<IndexEntry> {
+    const p = indexPath(dir);
+    if (!sys.exists(p)) { return []; }
+    try { return Json.decode<Vec<IndexEntry>>(sys.readText(p)); } catch { return []; }
+}
+
+function writeIndex(dir: string, entries: Vec<IndexEntry>): void {
+    try { sys.replaceFile(indexPath(dir), utf8(Json.encode<Vec<IndexEntry>>(entries)), false); } catch { /* best effort */ }
+}
+
+/** Persists session S to DIR and updates the per-cwd latest-session index. */
+export function save(dir: string, s: Session): void throws string {
+    if (!validSessionId(s.id)) { throw `Invalid session id: ${s.id}`; }
+    try { sys.makeDirectories(dir); } catch (e) { throw `Cannot create sessions directory ${dir}: ${e.message()}`; }
+    const stamped: Session = { ...s, updated: sys.time() };
+    const encoded = utf8(Json.encode<Session>(stamped));
+    try { sys.replaceFile(sessionPath(dir, stamped.id), encoded, false); } catch (e) {
+        throw `Cannot save session ${stamped.id}: ${e.message()}`;
+    }
+    const normCwd = Path.normalize(stamped.cwd.replaceAll("\\", "/"));
+    let entries = readIndex(dir).filter(e => !sameCwd(e.cwd, normCwd));
+    entries.push({ cwd: normCwd, sessionId: stamped.id, updated: stamped.updated });
+    writeIndex(dir, entries);
+}
+
+/** Loads session ID from DIR, or returns undefined if missing or unreadable. */
+export function load(dir: string, id: string): Option<Session> {
+    if (!validSessionId(id)) { return undefined; }
+    const p = sessionPath(dir, id);
+    if (!sys.exists(p)) { return undefined; }
+    try { return Json.decode<Session>(sys.readText(p)); } catch { return undefined; }
+}
+
+/** Loads the most recent saved session for CWD, falling back to scanning DIR if index.json raced. */
+export function latestForCwd(dir: string, cwd: string): Option<Session> {
+    const abs = Path.normalize(sys.realPath(cwd).valueOr(cwd).replaceAll("\\", "/"));
+    for (const e of readIndex(dir)) {
+        if (sameCwd(e.cwd, abs)) {
+            const loaded = load(dir, e.sessionId);
+            if (loaded !== undefined) { return loaded; }
+        }
+    }
+    for (const item of list(dir)) {
+        if (sameCwd(item.cwd, abs)) { return load(dir, item.id); }
+    }
+    return undefined;
+}
+
+/** Lists all saved sessions in DIR, newest first. */
+export function list(dir: string): Vec<Summary> {
+    if (!sys.exists(dir)) { return []; }
+    let names: Vec<string> = [];
+    try {
+        using d = sys.directory(dir);
+        names = d.list("");
+    } catch { return []; }
+    let out: Vec<Summary> = [];
+    for (const n of names) {
+        if (!n.endsWith(".json") || n === "index.json") { continue; }
+        const id = n.byteSlice(0, n.byteLength - 5);
+        const s = load(dir, id);
+        if (s !== undefined) {
+            out.push({ id: s!.id, cwd: s!.cwd, title: s!.title, updated: s!.updated, model: s!.model });
+        }
+    }
+    out.sort((a, b) => a.updated > b.updated);
+    return out;
+}
+
+// ---- Whole-turn undo (private git index in git repos; bounded copies outside git) -----------------------------------
+
+function gitRootOf(cwd: string): string {
+    const r = sys.ranBounded("git", ["-C", cwd, "rev-parse", "--show-toplevel"], spawnOptions(), undefined, GIT_BUDGET);
+    if (r.code !== 0) { return ""; }
+    return Path.normalize(r.out.trim().replaceAll("\\", "/"));
+}
+
+function scopeRelativeToGit(gitRoot: string, cwd: string): string {
+    const r = sys.ranBounded("git", ["-C", cwd, "rev-parse", "--show-prefix"], spawnOptions(), undefined, GIT_BUDGET);
+    if (r.code !== 0) { return "."; }
+    const prefix = r.out.trim().withoutSuffix("/");
+    return prefix === "" ? "." : prefix;
+}
+
+function gitSnapshotTree(gitRoot: string, scopeRel: string, indexFile: string): string {
+    try { sys.makeDirectories(Path.dirname(indexFile)); } catch { return ""; }
+    if (sys.exists(indexFile)) {
+        try { using d = sys.directory(Path.dirname(indexFile)); d.remove(Path.basename(indexFile)); } catch { /* stale temp index cleanup is best effort */ }
+    }
+    let opts = spawnOptions();
+    opts.environment = [`GIT_INDEX_FILE=${indexFile}`];
+    const added = sys.ranBounded("git", ["-C", gitRoot, "add", "-A", "--", scopeRel], opts, undefined, GIT_BUDGET);
+    if (added.code !== 0) { return ""; }
+    const written = sys.ranBounded("git", ["-C", gitRoot, "write-tree"], opts, undefined, GIT_BUDGET);
+    try { using d = sys.directory(Path.dirname(indexFile)); d.remove(Path.basename(indexFile)); } catch { /* temp index cleanup is best effort */ }
+    if (written.code !== 0) { return ""; }
+    return written.out.trim();
+}
+
+function gitWorktreeHash(gitRoot: string, relPath: string): string {
+    const abs = `${gitRoot}/${relPath}`;
+    let kind = "";
+    try { kind = sys.info(abs).kind; } catch { return ""; }
+    if (kind === "link") {
+        // Symlinks in git store their raw link target text as the blob object.
+        try {
+            using d = sys.directory(Path.dirname(abs));
+            const target = d.readLink(Path.basename(abs));
+            const r = sys.ranBounded("git", ["-C", gitRoot, "hash-object", "--stdin"], spawnOptions(), utf8(target), GIT_BUDGET);
+            return r.code === 0 ? r.out.trim() : "";
+        } catch { return ""; }
+    }
+    const r = sys.ranBounded(
+        "git", ["-C", gitRoot, "hash-object", "--path", relPath, "--", abs], spawnOptions(), undefined, GIT_BUDGET
+    );
+    return r.code === 0 ? r.out.trim() : "";
+}
+
+/** Reads raw binary bytes of a git blob without UTF-8 lossy conversion. */
+function gitReadBlob(gitRoot: string, tree: string, relPath: string): Option<bytes> {
+    try {
+        const got = sys.runBounded("git", ["-C", gitRoot, "cat-file", "blob", `${tree}:${relPath}`], spawnOptions(), undefined, GIT_BUDGET);
+        if (got.output.status.exitCode() !== 0 || got.outputLimit) { return undefined; }
+        return got.output.stdout;
+    } catch {
+        return undefined;
+    }
+}
+
+/** Parses `git -c core.quotePath=false diff-tree -z -r --raw --no-renames` output into exact touched entries. */
+function parseGitDiffRawZ(raw: bytes): Vec<TouchedFile> {
+    let fields: Vec<string> = [];
+    let start: i64 = 0;
+    for (const i of range(0, raw.length)) {
+        if (raw[i] === 0u) {
+            fields.push(string(raw.slice(start, i)));
+            start = i + 1;
+        }
+    }
+    let out: Vec<TouchedFile> = [];
+    let idx: i64 = 0;
+    while (idx + 1 < fields.length) {
+        const meta = fields[idx];
+        const path = fields[idx + 1];
+        idx += 2;
+        // Raw format: ":<srcMode> <dstMode> <srcSha> <dstSha> <status>"
+        if (!meta.startsWith(":")) { continue; }
+        const parts = meta.byteSlice(1, meta.byteLength).split(" ");
+        if (parts.length < 5) { continue; }
+        const srcMode = parts[0];
+        const dstMode = parts[1];
+        const dstSha = parts[3];
+        const status = parts[4];
+        const mode = status === "A" ? dstMode : srcMode;
+        const afterHash = status === "D" ? "" : dstSha;
+        if (safeRelPath(path)) {
+            out.push({ path, status, mode, afterHash, blob: "" });
+        }
+    }
+    return out;
+}
+
+function fileHash(path: string): string {
+    try { return Text.hexEncode(sha256(sys.readBounded(path, SNAPSHOT_MAX_ONE_FILE))); } catch { return ""; }
+}
+
+function skippedSegment(name: string): bool {
+    return name === ".git" || name === "node_modules" || name === "__pycache__" || name === ".vok-cache";
+}
+
+function scanNonGit(
+    root: string, relPrefix: string, stageDir: string, copyFiles: bool,
+    hashes: mut Map<string, string>, totalBytes: mut Vec<i64>
+): string {
+    let entries: Vec<string> = [];
+    const curDir = relPrefix === "" ? root : `${root}/${relPrefix}`;
+    try {
+        using d = sys.directory(curDir);
+        entries = d.list("");
+    } catch { return ""; }
+    for (const name of entries) {
+        if (name === "" || skippedSegment(name)) { continue; }
+        const rel = relPrefix === "" ? name : `${relPrefix}/${name}`;
+        const abs = `${root}/${rel}`;
+        let kind = "";
+        let size: i64 = 0;
+        try {
+            const st = sys.info(abs);
+            kind = st.kind;
+            size = st.size;
+        } catch { continue; }
+        if (kind === "directory") {
+            const err = scanNonGit(root, rel, stageDir, copyFiles, hashes, totalBytes);
+            if (err !== "") { return err; }
+            continue;
+        }
+        // Skip symlinks, FIFOs, sockets, and device nodes so readBounded never blocks, OOMs, or follows external targets.
+        if (kind !== "file") { continue; }
+        if (hashes.size >= SNAPSHOT_MAX_FILES) {
+            return `Folder has more than ${SNAPSHOT_MAX_FILES} files; shell changes in this turn cannot be undone automatically.`;
+        }
+        if (size > SNAPSHOT_MAX_ONE_FILE) {
+            return `File ${rel} exceeds ${SNAPSHOT_MAX_ONE_FILE} bytes; shell changes in this turn cannot be undone automatically.`;
+        }
+        totalBytes[0] += size;
+        if (totalBytes[0] > SNAPSHOT_MAX_BYTES) {
+            return `Folder exceeds ${SNAPSHOT_MAX_BYTES} bytes; shell changes in this turn cannot be undone automatically.`;
+        }
+        let data = b"";
+        try { data = sys.readBounded(abs, SNAPSHOT_MAX_ONE_FILE); } catch { continue; }
+        const h = Text.hexEncode(sha256(data));
+        hashes.set(rel, h);
+        if (copyFiles && stageDir !== "") {
+            const dest = `${stageDir}/${h}.blob`;
+            if (!sys.exists(dest)) {
+                try { sys.makeDirectories(stageDir); sys.replaceFile(dest, data, false); } catch {
+                    return `Could not write undo snapshot for ${rel}; shell changes cannot be undone.`;
+                }
+            }
+        }
+    }
+    return "";
+}
+
+/** Captures a pre-turn workspace snapshot before the agent runs (covers both file tools and shell commands).
+ * If full-turn undo cannot be guaranteed, returns a non-empty `warning` to display BEFORE the turn runs. */
+export function beginTurn(dir: string, s: Session, turn: i64): TurnHandle {
+    if (!validSessionId(s.id)) {
+        return {
+            turn, kind: "none", root: s.cwd, scopeRel: ".", beforeTree: "",
+            beforeHashes: new Map<string, string>(), stageDir: "", warning: "Invalid session id; undo disabled."
+        };
+    }
+    const undoRoot = `${dir}/${s.id}.undo`;
+    const gitRoot = gitRootOf(s.cwd);
+    if (gitRoot !== "") {
+        const scopeRel = scopeRelativeToGit(gitRoot, s.cwd);
+        const tree = gitSnapshotTree(gitRoot, scopeRel, `${undoRoot}/t${turn}.before.idx`);
+        if (tree !== "") {
+            return {
+                turn, kind: "git", root: gitRoot, scopeRel, beforeTree: tree,
+                beforeHashes: new Map<string, string>(), stageDir: "", warning: ""
+            };
+        }
+    }
+    const stageDir = `${undoRoot}/t${turn}.blobs`;
+    let hashes = new Map<string, string>();
+    let totalBytes: Vec<i64> = [0];
+    const warning = scanNonGit(s.cwd, "", stageDir, true, hashes, totalBytes);
+    if (warning !== "") {
+        try { sys.removeTree(stageDir); } catch {}
+        return {
+            turn, kind: "none", root: s.cwd, scopeRel: ".", beforeTree: "",
+            beforeHashes: new Map<string, string>(), stageDir: "", warning
+        };
+    }
+    return { turn, kind: "copy", root: s.cwd, scopeRel: ".", beforeTree: "", beforeHashes: hashes, stageDir, warning: "" };
+}
+
+/** Finalizes a turn snapshot, recording touched files (added, modified, deleted) onto session S.
+ * Returns a non-empty warning string if post-turn capture hit non-git folder limits (cleaning up staged blobs). */
+export function finishTurn(dir: string, s: mut Session, handle: TurnHandle): string {
+    if (handle.kind === "none" || !validSessionId(s.id)) { return ""; }
+    if (handle.kind === "git") {
+        const undoRoot = `${dir}/${s.id}.undo`;
+        const afterTree = gitSnapshotTree(handle.root, handle.scopeRel, `${undoRoot}/t${handle.turn}.after.idx`);
+        if (afterTree === "" || afterTree === handle.beforeTree) { return ""; }
+        let rawDiff = b"";
+        try {
+            const got = sys.runBounded(
+                "git",
+                ["-c", "core.quotePath=false", "-C", handle.root, "diff-tree", "-z", "-r", "--raw", "--no-renames", handle.beforeTree, afterTree],
+                spawnOptions(),
+                undefined,
+                GIT_BUDGET
+            );
+            if (got.output.status.exitCode() !== 0 || got.outputLimit) { return ""; }
+            rawDiff = got.output.stdout;
+        } catch { return ""; }
+        const touched = parseGitDiffRawZ(rawDiff);
+        if (touched.length === 0) { return ""; }
+        s.turns.push({
+            turn: handle.turn, timestamp: sys.time(), kind: "git", root: handle.root,
+            beforeTree: handle.beforeTree, afterTree, files: touched
+        });
+        return "";
+    }
+    let afterHashes = new Map<string, string>();
+    let totalBytes: Vec<i64> = [0];
+    const scanErr = scanNonGit(handle.root, "", "", false, afterHashes, totalBytes);
+    if (scanErr !== "") {
+        if (handle.stageDir !== "" && sys.exists(handle.stageDir)) {
+            try { sys.removeTree(handle.stageDir); } catch {}
+        }
+        return scanErr;
+    }
+    let touched: Vec<TouchedFile> = [];
+    let keepBlobs = new Set<string>();
+    for (const rel of [...handle.beforeHashes.keys()]) {
+        const beforeH = handle.beforeHashes.get(rel) ?? "";
+        const afterH = afterHashes.get(rel);
+        if (afterH === undefined) {
+            const blob = `${handle.stageDir}/${beforeH}.blob`;
+            keepBlobs.add(`${beforeH}.blob`);
+            touched.push({ path: rel, status: "D", afterHash: "", blob });
+        } else if (afterH! !== beforeH) {
+            const blob = `${handle.stageDir}/${beforeH}.blob`;
+            keepBlobs.add(`${beforeH}.blob`);
+            touched.push({ path: rel, status: "M", afterHash: afterH!, blob });
+        }
+    }
+    for (const rel of [...afterHashes.keys()]) {
+        if (!handle.beforeHashes.has(rel)) {
+            touched.push({ path: rel, status: "A", afterHash: afterHashes.get(rel) ?? "", blob: "" });
+        }
+    }
+    if (sys.exists(handle.stageDir)) {
+        try {
+            using d = sys.directory(handle.stageDir);
+            for (const f of d.list("")) {
+                if (!keepBlobs.has(f)) { try { d.remove(f); } catch { /* best-effort blob prune */ } }
+            }
+        } catch { /* best-effort stage directory prune */ }
+    }
+    if (touched.length === 0) {
+        try { sys.removeTree(handle.stageDir); } catch {}
+        return "";
+    }
+    s.turns.push({
+        turn: handle.turn, timestamp: sys.time(), kind: "copy", root: handle.root,
+        beforeTree: "", afterTree: "", files: touched
+    });
+    return "";
+}
+
+function removeFileIfPresent(absPath: string): void throws string {
+    let exists = false;
+    try { void sys.info(absPath); exists = true; } catch { exists = false; }
+    if (!exists) { return; }
+    try {
+        using d = sys.directory(Path.dirname(absPath));
+        d.remove(Path.basename(absPath));
+    } catch (e) { throw `Cannot remove ${absPath}: ${e.message()}`; }
+}
+
+/** Reverts the last turn's file changes in session S.
+ * Any file modified by the user after the turn ended is refused (left untouched) and named in `result.refused`. */
+export function undoLastTurn(dir: string, s: mut Session): UndoResult throws string {
+    if (!validSessionId(s.id)) { throw `Invalid session id: ${s.id}`; }
+    if (s.turns.length === 0) { return { restored: [], refused: [] }; }
+    const last = s.turns[s.turns.length - 1];
+    let restored: Vec<string> = [];
+    let refused: Vec<string> = [];
+    for (const f of last.files) {
+        if (!safeRelPath(f.path)) { throw `Refusing unsafe undo path: ${f.path}`; }
+        const abs = `${last.root}/${f.path}`;
+        let exists = false;
+        try { void sys.info(abs); exists = true; } catch { exists = false; }
+        // If an agent-added file was already deleted by the user, it is already reverted.
+        if (f.status === "A" && !exists) {
+            restored.push(f.path);
+            continue;
+        }
+        let editedSince = false;
+        if (last.kind === "git") {
+            if (f.status === "D") {
+                editedSince = exists;
+            } else {
+                const nowHash = gitWorktreeHash(last.root, f.path);
+                editedSince = nowHash === "" || nowHash !== f.afterHash;
+            }
+        } else {
+            if (f.status === "D") {
+                editedSince = exists;
+            } else {
+                const nowHash = exists ? fileHash(abs) : "";
+                editedSince = nowHash === "" || nowHash !== f.afterHash;
+            }
+        }
+        if (editedSince) {
+            refused.push(f.path);
+            continue;
+        }
+        if (f.status === "A") {
+            removeFileIfPresent(abs);
+            restored.push(f.path);
+            continue;
+        }
+        const parent = Path.dirname(abs);
+        if (parent !== "") {
+            try { sys.makeDirectories(parent); } catch (e) { throw `Cannot recreate folder ${parent}: ${e.message()}`; }
+        }
+        if (last.kind === "git") {
+            const raw = gitReadBlob(last.root, last.beforeTree, f.path);
+            if (raw === undefined) { throw `Cannot read pre-turn git blob for ${f.path}`; }
+            if ((f.mode ?? "") === "120000") {
+                removeFileIfPresent(abs);
+                try { void sys.symlinkPath(string(raw!), abs); } catch (e) {
+                    throw `Cannot restore symlink ${f.path}: ${e.message()}`;
+                }
+            } else {
+                try { sys.replaceFile(abs, raw!, false); } catch (e) { throw `Cannot restore ${f.path}: ${e.message()}`; }
+            }
+        } else {
+            if (!safeBlobPath(dir, s.id, f.blob)) { throw `Refusing unsafe undo blob path: ${f.blob}`; }
+            let data = b"";
+            try { data = sys.readBounded(f.blob, SNAPSHOT_MAX_ONE_FILE); } catch (e) { throw `Cannot read undo backup for ${f.path}: ${e.message()}`; }
+            try { sys.replaceFile(abs, data, false); } catch (e) { throw `Cannot restore ${f.path}: ${e.message()}`; }
+        }
+        restored.push(f.path);
+    }
+    // Pop the turn after applying all non-conflicting reverts so earlier turns remain reachable.
+    s.turns = s.turns.slice(0, s.turns.length - 1);
+    save(dir, s);
+    return { restored, refused };
+}
