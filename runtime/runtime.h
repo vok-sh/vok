@@ -82,8 +82,8 @@ typedef struct {
     int64_t argument_bits[VOK_TRACE_ARGUMENTS];
     char argument_text[VOK_TRACE_ARGUMENTS][VOK_TRACE_TEXT_BYTES];
     /* Deterministic per-task cooperative loop fuel (word 72, byte offset 576).
-     * 0 = unlimited; > 0 = remaining loop ticks, faulting VOK_FAULT_TIMEOUT
-     * (R016) when decremented to 0. Loops read it only while VOK_GRANT_FUEL is set. */
+     * 0 = unlimited; > 0 = remaining loop ticks; -1 = exhausted. Loops read it
+     * only while VOK_GRANT_FUEL is set and fault VOK_FAULT_TIMEOUT (R016) at 1 or below. */
     int64_t fuel_remaining;
 } Vok_Context;
 

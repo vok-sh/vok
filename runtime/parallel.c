@@ -98,6 +98,8 @@ typedef struct {
     void *live_generation;
     /* The caller's task and span (runtime/profile.h): a pool thread's samples in the section are theirs. */
     uint64_t profile_task, profile_span;
+    /* Copy of the caller's deterministic step fuel (0: unlimited, >0: remaining, -1: exhausted). */
+    int64_t fuel;
     /* The frames of the first index that faulted, as its thread's context held them: the caller's report goes on from
      * them. Without them a fault in a body named only `parallel` and its callers, not where it failed. */
     Vok_Context fault;
@@ -190,6 +192,11 @@ static void work_on(Work *work, int64_t floor, int64_t until, const uint64_t *jo
         if (joined && __atomic_load_n(&generation, __ATOMIC_ACQUIRE) != *joined) break;
         int64_t index = atomic_fetch_add_explicit(&work->next, 1, memory_order_relaxed);
         if (index >= work->count) break;
+        /* Each index receives the same copy of the caller's fuel so results do not depend on thread scheduling. */
+        if (work->fuel != 0) {
+            context.fuel_remaining = work->fuel;
+            context.grants |= VOK_GRANT_FUEL;
+        }
         int32_t status = work->run(&context, work->shared, index, work->cells + index * work->size);
         if (status) { int expected = 0; if (atomic_compare_exchange_strong(&work->status, &expected, status)) traced(&work->fault, &context); break; }
         (*ran)++;
@@ -453,6 +460,7 @@ int32_t vok_parallel(Vok_Context *ctx, Vok_ParallelRun run, void *shared, int64_
     Work work = { run, shared, cells, count, size, initial_budget, NULL, 0, 0, 0, 0, -1, NULL, 0, 0, 0, NULL };
     work.live_generation = vok_live_pin(1);
     work.profile_task = vok_profile_task; work.profile_span = vok_profile_span;
+    work.fuel = ctx->fuel_remaining;
     _Atomic int64_t *outer = (_Atomic int64_t *)(uintptr_t)ctx->reserved1;
     work.pool = outer ? outer : &work.budget;
     size_t slot = ((uintptr_t)run >> 4) % COSTS;
@@ -533,6 +541,7 @@ int32_t vok_parallel(Vok_Context *ctx, Vok_ParallelRun run, void *shared, int64_
     /* Every thread has left the section: its pin (vok_live_pin) is released. */
     vok_live_unpin(work.live_generation);
     const int32_t status = atomic_load(&work.status);
+    if (status == VOK_FAULT_TIMEOUT && ctx->fuel_remaining != 0) ctx->fuel_remaining = -1;
     if (status) traced(ctx, &work.fault);
     return status;
 }
