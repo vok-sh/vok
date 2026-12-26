@@ -1067,6 +1067,7 @@ export function vok_system_open_path(system, path, mode) {
 // server asked for each request's descriptor, and the stubs that threw failed every request on node.
 export function vok_system_descriptor(stream) { return -1; }
 export function vok_system_peer_closed(fd) { return 0; }
+export function vok_system_try_write(stream, data) { return 0; }
 // The peer of a connection as an address, or a listener's own (runtime/system.c vok_system_peer); a PROXY header fixes a peer once.
 export function vok_system_peer(stream) {
     const entry = handleOf(stream, STANDARD, FILE, TCP, LISTENER);
@@ -1109,7 +1110,7 @@ export const {
     vok_system_copy_file, vok_system_attribute, vok_system_set_attribute, vok_system_watch,
     vok_system_watch_add, vok_system_clone_file, vok_system_stage, vok_system_sync_filesystem,
     vok_system_file_lock, vok_system_file_lock_wait, vok_system_temporary, vok_system_temporary_path,
-    vok_system_executable_path, vok_system_try_write,
+    vok_system_executable_path,
     vok_system_write_queued, vok_system_unsent, vok_system_read_many, vok_system_listen_unix,
     vok_system_connect_unix, vok_system_backlog, vok_system_bind, vok_system_send,
     vok_system_receive, vok_system_datagram_option, vok_system_sender, vok_system_sender_port,

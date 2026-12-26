@@ -4,7 +4,7 @@
 // PostgreSQL protocol v3 over System's Stream. One operation owns a connection
 // until ReadyForQuery; rows are owned UTF-8 text, SQL NULL is Option.none().
 import {Option} from "vok/core";
-import {System, Stream, IoError} from "vok/system";
+import {System, Stream, IoError, peerClosed} from "vok/system";
 import {isAbsolute} from "vok/path";
 import * as Memory from "vok/memory";
 import * as Task from "vok/task";
@@ -384,6 +384,20 @@ function write(stream: Stream, data: bytes): bool throws PgError {
     try { n = stream.write(data); } catch (e) { throw io(e); }
     if (n !== data.length) { throw failure("short protocol write"); }
     return true;
+}
+/** Writes DATA for a loan's exchange or pipeline: on the first send (`!s.sent`), probes with tryWrite first so
+ * `s.unsent` is set only when zero bytes reached the socket (never after a partial write of a large pipeline). */
+function writeFirst(s: mut State, stream: Stream, data: bytes): void throws PgError {
+    if (s.sent) { write(stream, data); return; }
+    if (stream.descriptor() < 0) {
+        try { write(stream, data); s.sent = true; return; } catch (e) { s.unsent = true; throw e; }
+    }
+    let n: i64 = 0;
+    try { n = stream.tryWrite(data); } catch (e) { s.unsent = true; throw io(e); }
+    s.sent = true;
+    if (n === data.length) { return; }
+    if (n > 0) { write(stream, data.slice(n, data.length)); return; }
+    write(stream, data);
 }
 function fill(s: mut State, stream: Stream, need: i64): bool throws PgError {
     while (s.buffer.length - s.at < need) {
@@ -785,8 +799,7 @@ function exchange(self: Connection, data: bytes, known: Prepared, input: CopyFro
     let s = Memory.take(self._state);
     try {
         if (s.closed) { throw failure("connection is closed"); }
-        try { write(self._stream, data); } catch (e) { s.unsent = !s.sent; throw e; }
-        s.sent = true;
+        writeFirst(s, self._stream, data);
         return receive(s, self._stream, known, input);
     } catch (e) {
         if (!s.closed && e.sqlstate === "") { self._stream.dispose(); s.closed = true; }
@@ -962,7 +975,7 @@ export function Connection.pipelined(self: Connection, runs: Vec<Run>): Vec<Outc
         }
         let broken: PgError | undefined = undefined;
         if (out.length > 0) {
-            try { write(self._stream, out); s.sent = true; } catch (e) { broken = e; s.unsent = !s.sent; }
+            try { writeFirst(s, self._stream, out); } catch (e) { broken = e; }
         }
         for (const i of range(0, runs.length)) {
             const use2 = uses[i];
@@ -1165,18 +1178,33 @@ export function Pool.with<T, E>(self: Pool, work: (c: Connection) => T throws E,
     try { c = acquire(self); } catch (e) { throw failure(e); }
     try { return work(c); } catch (e) {
         // A connection the server dropped while it was idle fails at its first write, and the server got nothing of
-        // the work: it runs once more on a new connection. Any other failure is the work's.
+        // the work: reopen this slot directly and run once more. Never release before retrying: a failed reopen
+        // still runs `finally` and would push a second copy into `_idle`.
         if (!Memory.load(c._state).unsent) { throw e; }
-        release(self, c);
-        try { c = acquire(self); } catch (again) { throw failure(again); }
+        try { c = reopen(self, c); } catch (again) { throw failure(again); }
         return work(c);
     } finally { release(self, c); }
+}
+/** Whether an idle pooled connection is closed locally or its peer has already closed its side. */
+function stale(connection: Connection): bool {
+    if (Memory.load(connection._busy) !== FREE) { return false; }
+    if (Memory.load(connection._state).closed) { return true; }
+    const fd = connection._stream.descriptor();
+    return fd >= 0 && peerClosed(fd);
+}
+/** Closes a broken pooled connection and opens a fresh one for the same slot. */
+function reopen(self: Pool, connection: Connection): Connection throws PgError {
+    connection.dispose();
+    const fresh = opened(self._options);
+    Memory.update(fresh._state, (s: mut State): bool => { s.sent = false; s.unsent = false; return true; });
+    return fresh;
 }
 function acquire(self: Pool): Connection throws PgError {
     const lent = Task.receive(self._idle);
     if (lent !== undefined) {
         let connection = lent;
-        if (Memory.load(connection._busy) === FREE && Memory.load(connection._state).closed) {
+        if (stale(connection)) {
+            connection.dispose();
             try {
                 const fresh = opened(self._options);
                 connection = fresh;
@@ -1229,17 +1257,32 @@ export function Pool.query(self: Pool, sql: string, params: Vec<Option<string>>)
 /** As a leader: writes every waiting run on one connection and answers each, then wakes a waiting
  * run to lead the runs that came meanwhile, or stops leading. */
 function lead(self: Pool): void {
-    try { const connection = acquire(self); const calls = Memory.update(self._waiting, (w: mut Waiting): Vec<Call> => {
-        const taken = w.calls;
-        w.calls = [];
-        return taken;
-    });
-        let runs: Vec<Run> = []; for (const call of calls) { runs.push(call.run); }
-        const answers = connection.pipelined(runs);
-        release(self, connection);
+    try {
+        let connection = acquire(self);
+        let calls: Vec<Call> = [];
+        let answers: Vec<Outcome> = [];
+        try {
+            calls = Memory.update(self._waiting, (w: mut Waiting): Vec<Call> => {
+                const taken = w.calls;
+                w.calls = [];
+                return taken;
+            });
+            let runs: Vec<Run> = []; for (const call of calls) { runs.push(call.run); }
+            answers = connection.pipelined(runs);
+            if (runs.length > 0 && Memory.load(connection._state).unsent) {
+                try {
+                    connection = reopen(self, connection);
+                    answers = connection.pipelined(runs);
+                } catch (again) {
+                    answers = [];
+                    for (const run of runs) { answers.push({ kind: "failed", error: again }); }
+                }
+            }
+        } finally { release(self, connection); }
         for (const i of range(0, calls.length)) {
             Task.respond(self._replies[calls[i].slot], { kind: "answer", result: answers[i] });
-    } } catch (e) { const calls = Memory.update(self._waiting, (w: mut Waiting): Vec<Call> => {
+        }
+    } catch (e) { const calls = Memory.update(self._waiting, (w: mut Waiting): Vec<Call> => {
         const taken = w.calls;
         w.calls = [];
         return taken;

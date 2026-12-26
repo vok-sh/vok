@@ -149,15 +149,19 @@ function serve(listener: Listener, mode: i64): bool throws IoError {
     const stream = listener.accept();
     return handle(stream, mode);
 }
-/** A pool's server: three connections, each served by its own task. */
-function servePool(listener: Listener): bool throws IoError {
+/** A pool's server: COUNT connections, each served by its own task with MODE. */
+function serveN(listener: Listener, count: i64, mode: i64): bool throws IoError {
     let handlers: Vec<Task.Promise<bool, IoError>> = [];
-    for (const i of range(0, 3)) {
+    for (const i of range(0, count)) {
         const stream = listener.accept();
-        handlers.push((async (): bool throws IoError => { return handle(stream, 20); })());
+        handlers.push((async (): bool throws IoError => { return handle(stream, mode); })());
     }
     for (const h of handlers) { ok(await h); }
     return true;
+}
+/** A pool's server: three connections, each served by its own task. */
+function servePool(listener: Listener): bool throws IoError {
+    return serveN(listener, 3, 20);
 }
 function handle(stream: Stream, mode: i64): bool throws IoError {
     stream.timeout(10000); let p: Peer = { stream, buffer: b"", at: 0 };
@@ -182,12 +186,17 @@ function handle(stream: Stream, mode: i64): bool throws IoError {
         // Deliberate fragmentation of the header and startup frame.
         stream.write(out.slice(0, 2)); Task.pause(); stream.write(out.slice(2, out.length));
     }
-    if (mode === 20 || mode === 21) {
-        // A pooled connection: queries until the pool closes it, or (21) one query and then the server goes away.
+    if (mode === 20 || mode === 21 || mode === 22) {
+        // A pooled connection: queries until the pool closes it, (21) one query then close, or (22) one query then
+        // unsolicited FATAL 57P01 + close (clean PostgreSQL shutdown with unread bytes ahead of FIN).
         while (true) {
             try { extended(p, "pooled", empty); } catch { break; }
             out = b""; command(out, "SELECT 7"); finish(out, "I"); stream.write(out);
             if (mode === 21) { break; }
+            if (mode === 22) {
+                stream.write(Pg.fatalMessage("57P01", "terminating connection due to administrator command"));
+                break;
+            }
         }
         stream.dispose(); return true;
     }
@@ -449,6 +458,159 @@ test("a pool whose server restarts lends the connection a finished task opened a
     expect((await shared())!).toBe(7);
     pool.dispose();
     expect((await again)!).toBe(true);
+    listener.dispose();
+});
+
+test("a multi-connection pool survives server restart without double-releasing or failing the first request", () => {
+    let listener = sys.listen("127.0.0.1", 0)!;
+    const port = listener.port();
+    const first = (async (): bool throws IoError => { return serveN(listener, 3, 21); })();
+    const pool = Pg.pool(Pg.Options("127.0.0.1", port, "user", "pencil", "database", undefined), 3)!;
+    // Use all 3 connections once so the server closes every idle socket (mode 21).
+    for (const _i of range(0, 3)) { expect(pooled(pool)!).toBe(7); }
+    expect((await first)!).toBe(true);
+    listener.dispose();
+    // While the server is away, failing loans and retries must never double-release into _idle.
+    for (const _i of range(0, 5)) {
+        let failed = false;
+        try { void pooled(pool); } catch { failed = true; }
+        expect(failed).toBe(true);
+    }
+    for (const _i of range(0, 2)) {
+        let failed = false;
+        try { void pool.query("pooled", []); } catch { failed = true; }
+        expect(failed).toBe(true);
+    }
+    // Restart on the same port: the very first request on both Pool.with and Pool.query must succeed,
+    // and releasing after every query must never block.
+    listener = sys.listen("127.0.0.1", port)!;
+    const again = (async (): bool throws IoError => { return serveN(listener, 3, 20); })();
+    expect(pooled(pool)!).toBe(7);
+    expect((pool.query("pooled", [])!).affected).toBe(7);
+    for (const _i of range(0, 12)) {
+        expect(pooled(pool)!).toBe(7);
+        expect((pool.query("pooled", [])!).affected).toBe(7);
+    }
+    pool.dispose();
+    expect((await again)!).toBe(true);
+    listener.dispose();
+});
+
+test("a pool replaces idle connections that received FATAL 57P01 before server close", () => {
+    let listener = sys.listen("127.0.0.1", 0)!;
+    const port = listener.port();
+    const first = (async (): bool throws IoError => { return serveN(listener, 2, 22); })();
+    const pool = Pg.pool(Pg.Options("127.0.0.1", port, "user", "pencil", "database", undefined), 2)!;
+    expect(pooled(pool)!).toBe(7);
+    expect(pooled(pool)!).toBe(7);
+    expect((await first)!).toBe(true);
+    listener.dispose();
+    listener = sys.listen("127.0.0.1", port)!;
+    const again = (async (): bool throws IoError => { return serveN(listener, 2, 20); })();
+    // Both Pool.with and Pool.query must detect peer close despite unread FATAL bytes and succeed on the first call.
+    expect(pooled(pool)!).toBe(7);
+    expect((pool.query("pooled", [])!).affected).toBe(7);
+    pool.dispose();
+    expect((await again)!).toBe(true);
+    listener.dispose();
+});
+
+test("Pool.with unsent retry reopens directly on broken pipe and never double-releases when reopen fails", () => {
+    using dir = sys.temporaryDir()!;
+    const sockDir = dir.temporaryPath()!;
+    const sockPath = `${sockDir}/.s.PGSQL.5432`;
+    let listener = sys.listenUnix(sockPath)!;
+    const drop = Task.channel<bool>(1);
+    const dropped = Task.channel<bool>(1);
+    const authOnly = (s: Stream): bool throws IoError => {
+        s.timeout(10000);
+        let p: Peer = { stream: s, buffer: b"", at: 0 };
+        const length = take(p, 4); void take(p, i64(length.readU32BE(0)) - 4);
+        let out = b""; auth(out, 0, b""); finish(out, "I"); s.write(out);
+        return true;
+    };
+    const first = (async (): bool throws IoError => {
+        // Accept and authenticate all 3 initial sockets regardless of accept order, then drop all 3 on `drop`.
+        let initial: Vec<Stream> = [];
+        for (const _i of range(0, 3)) {
+            const s = listener.accept();
+            ok(authOnly(s));
+            initial.push(s);
+        }
+        void Task.receive(drop);
+        for (const s of initial) { s.dispose(); }
+        // Close listener before acknowledging drop so reopen() fails, exercising the double-release regression path.
+        listener.dispose();
+        Task.send(dropped, true);
+        return true;
+    })();
+    const options = Pg.Options(sockDir, 5432, "user", "pencil", "database", undefined);
+    const pool = Pg.pool(options, 3)!;
+    // Acquire a live connection (stale() is false), then drop all server sockets + listener before first write ->
+    // EPIPE -> unsent=true -> reopen fails -> finally must release exactly once (not twice).
+    let threw = false;
+    let firstAttempt = true;
+    try {
+        void pool.with((db: Pg.Connection): i64 throws Pg.PgError => {
+            if (firstAttempt) {
+                firstAttempt = false;
+                Task.send(drop, true);
+                void Task.receive(dropped);
+            }
+            return db.query("pooled", []).affected;
+        }, e => e);
+    } catch { threw = true; }
+    expect(threw).toBe(true);
+    expect((await first)!).toBe(true);
+    // Restart listener: first Pool.with reopens dead slot 1 into a1, then drops a1 after acquire() while the listener
+    // stays up so unsent -> reopen succeeds directly into a1Retry; slots 2 and 3 reopen cleanly into a2/a3.
+    listener = sys.listenUnix(sockPath)!;
+    const drop2 = Task.channel<bool>(1);
+    const dropped2 = Task.channel<bool>(1);
+    const second = (async (): bool throws IoError => {
+        const a1 = listener.accept();
+        ok(authOnly(a1));
+        void Task.receive(drop2);
+        a1.dispose();
+        Task.send(dropped2, true);
+        const a1Retry = listener.accept();
+        const h1 = (async (): bool throws IoError => { return handle(a1Retry, 20); })();
+        const a2 = listener.accept();
+        const h2 = (async (): bool throws IoError => { return handle(a2, 20); })();
+        const a3 = listener.accept();
+        const h3 = (async (): bool throws IoError => { return handle(a3, 20); })();
+        ok(await h1); ok(await h2); ok(await h3);
+        return true;
+    })();
+    // Trigger unsent -> reopen succeeding directly inside Pool.with on a1!
+    let droppedOnce = false;
+    const got = pool.with((db: Pg.Connection): i64 throws Pg.PgError => {
+        if (!droppedOnce) {
+            droppedOnce = true;
+            Task.send(drop2, true);
+            void Task.receive(dropped2);
+        }
+        return db.query("pooled", []).affected;
+    }, e => e)!;
+    expect(got).toBe(7);
+    // Hold all 3 slots concurrently and release them: if double-release had injected a 4th item into _idle, releasing would park forever.
+    const barrier = Task.channel<bool>(3);
+    const releaseAll = Task.channel<bool>(3);
+    const hold = async (): i64 throws Pg.PgError => {
+        return pool.with((db: Pg.Connection): i64 throws Pg.PgError => {
+            Task.send(barrier, true);
+            void Task.receive(releaseAll);
+            return db.query("pooled", []).affected;
+        }, e => e);
+    };
+    const h1 = hold(); const h2 = hold(); const h3 = hold();
+    for (const _i of range(0, 3)) { void Task.receive(barrier); }
+    for (const _i of range(0, 3)) { Task.send(releaseAll, true); }
+    expect((await h1)!).toBe(7);
+    expect((await h2)!).toBe(7);
+    expect((await h3)!).toBe(7);
+    pool.dispose();
+    expect((await second)!).toBe(true);
     listener.dispose();
 });
 

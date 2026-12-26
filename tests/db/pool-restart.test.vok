@@ -1,0 +1,197 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Restarting VokDB under an HTTP server with a periodic background task:
+// 1. Queries failing while VokDB is down must not double-release a connection into the pool's idle channel
+//    (an extra connection in a capacity-N channel caused alternating stalls between a 2-query background
+//    sleeper and 1-query requests).
+// 2. After VokDB restarts, the very first request succeeds immediately with no broken-pipe failure, and 1,000
+//    requests on kept HTTP connections complete without waiting on the sleeping task.
+import {expect, test} from "vok/test";
+import * as Http from "vok/http";
+import * as Pg from "vok/sql/postgres";
+import * as Sql from "vok/sql";
+import * as Task from "vok/task";
+import {Stream} from "vok/system";
+import {fail, scratch} from "@vok/tools/harness";
+import {serveReporting, defaultOptions} from "../../db/server/server.vok";
+
+type RunningDb = { task: Task.Task<i64>; port: i64; };
+
+function startDb(dir: string, socketDir: string, port: i64): RunningDb {
+    const bound = Task.cell<i64>(0);
+    const options = { ...defaultOptions(dir), host: "", port, socket: socketDir, threads: 1 };
+    const task = Task.spawn(() => {
+        try { serveReporting(options, bound); } catch (m) { fail(`vokdb serve: ${m}`); }
+        return 0;
+    });
+    while (bound.load() === 0) { Task.sleep(1); }
+    if (bound.load() < 0) { fail(`vokdb did not start in ${dir}`); }
+    return { task, port: bound.load() };
+}
+
+function stopDb(db: RunningDb): void {
+    Task.cancel(db.task);
+    try { Task.join(db.task); } catch {}
+}
+
+/** Sends one GET /health on a kept HTTP/1.1 TCP stream and returns its status line and elapsed ms. */
+function keptGet(stream: Stream, path: string): [i64, i64] {
+    const started = Task.now();
+    stream.write(utf8(`GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n`))!;
+    let buf = b"";
+    let headEnd: i64 = -1;
+    while (headEnd < 0) {
+        const chunk = stream.read(4096)!;
+        if (chunk.length === 0) { fail("kept connection closed before headers"); }
+        buf += chunk;
+        headEnd = buf.indexOf(b"\r\n\r\n", 0);
+    }
+    const head = string(buf.slice(0, headEnd));
+    let status: i64 = 0;
+    let contentLength: i64 = 0;
+    const lines = head.split("\r\n");
+    if (lines.length > 0) {
+        const parts = lines[0].split(" ");
+        if (parts.length >= 2) { status = parts[1].parseI64().valueOr(0); }
+    }
+    for (const i of range(1, lines.length)) {
+        const line = lines[i].asciiLowerCase();
+        if (line.startsWith("content-length:")) {
+            contentLength = line.byteSlice("content-length:".byteLength, line.byteLength).trim().parseI64().valueOr(0);
+        }
+    }
+    const need = headEnd + 4 + contentLength;
+    while (buf.length < need) {
+        const chunk = stream.read(4096)!;
+        if (chunk.length === 0) { fail("kept connection closed before body"); }
+        buf += chunk;
+    }
+    return [status, Task.now() - started];
+}
+
+test("VokDB restart under a server with a sleeping task keeps first request ok and 1,000 kept requests fast", () => {
+    const root = scratch().path;
+    const dataDir = `${root}/data`;
+    const sockDir = `${root}/sock`;
+    sys.makeDirectories(dataDir)!;
+    sys.makeDirectories(sockDir)!;
+
+    let running = startDb(dataDir, sockDir, 5432);
+    const dbPort: i64 = 5432;
+    const dbUrl = `postgres://app:@:${dbPort}/app?host=${sockDir}&pool=3`;
+    const db = Sql.open(dbUrl)!;
+    const directPool = Pg.pool(Pg.optionsOf(dbUrl)!, 3)!;
+
+    // Periodic 500 ms background task making 2 DB queries per tick.
+    const ticks = Task.cell<i64>(0);
+    const sleeper = Task.spawn((): i64 => {
+        while (true) {
+            Task.sleep(500);
+            try { void db.query("SELECT 1"); } catch {}
+            try { void db.query("SELECT 2"); } catch {}
+            ticks.store(ticks.load() + 1);
+        }
+        return 0;
+    });
+
+    const listener = sys.listen("127.0.0.1", 0)!;
+    const httpPort = listener.port();
+    const server = Task.spawn((): i64 => {
+        try {
+            return Http.serve(listener, (request: Http.Request): Http.Response => {
+                if (Http.pathOf(request) === "/pipelined") {
+                    try {
+                        void directPool.query("SELECT 1", []);
+                        return Http.text(200, "ok");
+                    } catch (e) {
+                        return Http.text(503, e.message);
+                    }
+                }
+                try {
+                    void db.query("SELECT 1");
+                    return Http.text(200, "ok");
+                } catch (e) {
+                    return Http.text(503, e.message);
+                }
+            });
+        } catch { return 0; }
+    });
+
+    let connA: Option<Stream> = undefined;
+    let connB: Option<Stream> = undefined;
+    try {
+        // Warm up every pooled connection before the restart.
+        const warmup = sys.connect("127.0.0.1", httpPort)!;
+        try {
+            for (const _i of range(0, 6)) {
+                const [code, _ms] = keptGet(warmup, "/health");
+                expect(code).toBe(200);
+                const [pcode, _pms] = keptGet(warmup, "/pipelined");
+                expect(pcode).toBe(200);
+            }
+        } finally { warmup.dispose(); }
+
+        // Restart 1: hit both Pool.with and Pool.query while VokDB is down so idle connections fail and reopen fails,
+        // exercising the path that previously double-released into _idle.
+        stopDb(running);
+        const downClient = sys.connect("127.0.0.1", httpPort)!;
+        try {
+            for (const _i of range(0, 4)) {
+                const [code, _ms] = keptGet(downClient, "/health");
+                expect(code).toBe(503);
+            }
+            for (const _i of range(0, 2)) {
+                const [pcode, _pms] = keptGet(downClient, "/pipelined");
+                expect(pcode).toBe(503);
+            }
+        } finally { downClient.dispose(); }
+
+        running = startDb(dataDir, sockDir, dbPort);
+
+        // The very first request after VokDB comes back must succeed on both Pool.with and Pool.query.
+        const after1 = sys.connect("127.0.0.1", httpPort)!;
+        try {
+            const [first1, _ms1] = keptGet(after1, "/health");
+            expect(first1).toBe(200);
+            const [firstP1, _pms1] = keptGet(after1, "/pipelined");
+            expect(firstP1).toBe(200);
+        } finally { after1.dispose(); }
+
+        // Let the sleeping task run at least one full tick after recovery so any excess idle slot would be observed.
+        const beforeTicks = ticks.load();
+        while (ticks.load() === beforeTicks) { Task.sleep(10); }
+
+        // Restart 2: immediate restart with all idle connections stale and zero requests during downtime.
+        stopDb(running);
+        running = startDb(dataDir, sockDir, dbPort);
+
+        // First request on each pool path immediately succeeds (no broken pipe).
+        connA = sys.connect("127.0.0.1", httpPort)!;
+        connB = sys.connect("127.0.0.1", httpPort)!;
+        const [first2, _first2Ms] = keptGet(connA!, "/health");
+        expect(first2).toBe(200);
+        const [firstP2, _firstP2Ms] = keptGet(connB!, "/pipelined");
+        expect(firstP2).toBe(200);
+
+        // 1,000 requests on kept connections after reconnect: none over 100 ms.
+        let slow: i64 = 0;
+        for (const i of range(0, 1000)) {
+            const target = i % 2 === 0 ? connA! : connB!;
+            const path = i % 5 === 0 ? "/pipelined" : "/health";
+            const [code, ms] = keptGet(target, path);
+            expect(code).toBe(200);
+            if (ms > 100) { slow += 1; }
+        }
+        expect(slow).toBe(0);
+    } finally {
+        if (connA !== undefined) { connA!.dispose(); }
+        if (connB !== undefined) { connB!.dispose(); }
+        Task.cancel(sleeper); try { Task.join(sleeper); } catch {}
+        listener.dispose();
+        try { Task.join(server); } catch {}
+        directPool.dispose();
+        db.dispose();
+        stopDb(running);
+    }
+});

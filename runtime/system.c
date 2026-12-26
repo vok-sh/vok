@@ -42,6 +42,7 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
+#include <poll.h>
 #include <termios.h>
 #include <pwd.h>
 #include <grp.h>
@@ -1515,13 +1516,18 @@ int64_t vok_system_reset_on_close(int32_t *status, Vok_Context *context, int64_t
     return setsockopt(fd, SOL_SOCKET, SO_LINGER, &abortive, sizeof abortive) ? -errno : 0;
 #endif
 }
-/* 1 when the peer of socket descriptor FD has closed its side, 0 while it is open, has bytes waiting, or FD is no
- * socket: a recv of one byte with MSG_PEEK takes nothing (a TLS layer's records stay where they are), from any thread.
- * A server asks it between the parts of a long statement, whose client may have left (psql's timeout). */
+/* 1 when the peer of socket descriptor FD has closed its side, 0 while it is open or FD is no socket: on Linux a
+ * non-blocking poll checks POLLRDHUP/POLLHUP/POLLERR first so a peer that sent a final record (TLS close_notify or
+ * PostgreSQL FATAL) before closing is detected immediately; recv with MSG_PEEK follows without taking any bytes.
+ * Safe from any thread; a server asks it between the parts of a long statement, whose client may have left. */
 int64_t vok_system_peer_closed(int32_t *status, Vok_Context *context, int64_t fd) {
     (void)status; (void)context;
 #ifndef _WIN32
     if (fd < 0) return 0;
+#if defined(__linux__) && defined(POLLRDHUP)
+    struct pollfd pfd = {(int)fd, POLLRDHUP, 0};
+    if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLRDHUP | POLLHUP | POLLERR))) return 1;
+#endif
     char byte; ssize_t count = recv((int)fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
     if (count == 0) return 1;
     if (count < 0 && (errno == ECONNRESET || errno == EPIPE || errno == ENOTCONN)) return 1;
