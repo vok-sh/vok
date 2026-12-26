@@ -103,3 +103,21 @@ try:
 except ExceptionGroup as e:
     print("bare-raise-single:", e.message, [type(x).__name__ for x in e.exceptions])
 
+# Subclass with derive keeps its type in split, subgroup, and except*.
+class TaggedGroup(ExceptionGroup):
+    def __new__(cls, message, excs, tag="t"):
+        obj = super().__new__(cls, message, excs)
+        obj.tag = tag
+        return obj
+    def derive(self, excs):
+        return TaggedGroup(self.message, excs, self.tag)
+
+tm, tr = TaggedGroup("m", [ValueError(1), KeyError(2)], "x").split(KeyError)
+print("derive-split:", type(tm).__name__, tm.tag, type(tr).__name__, tr.tag)
+try:
+    try:
+        raise TaggedGroup("m", [ValueError(1), KeyError(2)], "y")
+    except* KeyError as e:
+        print("derive-star:", type(e).__name__, e.tag, [type(x).__name__ for x in e.exceptions])
+except TaggedGroup as e:
+    print("derive-rest:", type(e).__name__, e.tag, [type(x).__name__ for x in e.exceptions])

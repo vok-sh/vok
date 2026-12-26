@@ -196,6 +196,8 @@ print(
     type(iter("a")).__name__,
     type(iter({1})).__name__,
     type(iter(range(2))).__name__,
+    type(zip()).__name__,
+    list(zip()),
 )
 
 
