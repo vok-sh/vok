@@ -1,0 +1,428 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// ACP stdio server host for `vok agent --acp`: bridges @vok/ai/agent/acp (`Acp.serveStdio` + `Acp.runOnLoop`)
+// onto the shared session store, sandbox, context/skills, permission policy, and single agent loop.
+import * as Http from "vok/http";
+import * as Memory from "vok/memory";
+import * as Path from "vok/path";
+import * as Text from "vok/text";
+import * as Agent from "@vok/ai/agent";
+import * as Acp from "@vok/ai/agent/acp";
+import * as Coding from "@vok/ai/agent/coding";
+import * as Context from "@vok/ai/agent/context";
+import * as Mcp from "@vok/ai/agent/mcp";
+import * as Policy from "@vok/ai/agent/policy";
+import * as Sandbox from "@vok/ai/agent/sandbox";
+import * as Session from "@vok/ai/agent/session";
+import * as Runner from "./runner.vok";
+
+/** Version reported in ACP `agentInfo` and `vok agent --version`. */
+export const AGENT_VERSION = "0.6.2";
+
+const VALID_MODES: Vec<string> = ["default", "ask", "auto-edit", "accept-edits", "auto", "yolo", "full-access", "plan"];
+
+type LiveSession = {
+    session: Session.Session;
+    modeId: string;
+    modelId: string;
+    model: Agent.Model;
+    policy: Policy.Policy;
+    mcpServers: Vec<Acp.McpServer>;
+    nextTurn: i64;
+};
+
+function defaultModes(): Vec<Acp.ModeInfo> {
+    return [
+        { id: "default", name: "Default", description: "Free inside the sandbox; asks before external writes, delete, or network." },
+        { id: "auto-edit", name: "Auto-edit", description: "Allows workspace edits and sandboxed commands without prompting." },
+        { id: "auto", name: "Auto", description: "Allows all tool calls without prompting." },
+        { id: "plan", name: "Plan", description: "Read-only inspection and planning mode." }
+    ];
+}
+
+function isFullAccessMode(modeId: string): bool {
+    return modeId === "auto" || modeId === "yolo" || modeId === "full-access";
+}
+
+function makePolicyForMode(workDir: string, opts: Runner.Options, modeId: string): Policy.Policy {
+    const allowAll = isFullAccessMode(modeId);
+    const sandboxed = !opts.noSandbox;
+    let p = Policy.defaultPolicy(workDir, opts.allows, allowAll, sandboxed);
+    if (modeId === "plan") {
+        p.rules.push({ action: "write", resource: "*", effect: "deny" });
+        p.rules.push({ action: "bash", resource: "*", effect: "deny" });
+        p.rules.push({ action: "external_write", resource: "*", effect: "deny" });
+        p.rules.push({ action: "delete", resource: "*", effect: "deny" });
+        p.rules.push({ action: "net", resource: "*", effect: "deny" });
+        p.rules.push({ action: "mcp", resource: "*", effect: "deny" });
+    }
+    return p;
+}
+
+function historyTurnsOf(history: Vec<Agent.Message>): Vec<Acp.HistoryTurn> {
+    let out: Vec<Acp.HistoryTurn> = [];
+    for (const m of history) {
+        if ((m.role === "user" || m.role === "assistant") && m.content.trim() !== "") {
+            out.push({ role: m.role === "user" ? "user" : "assistant", text: m.content });
+        }
+    }
+    return out;
+}
+
+function summaryOf(s: Session.Session): Acp.SessionSummary {
+    return {
+        sessionId: s.id,
+        cwd: s.cwd,
+        title: s.title,
+        updatedAt: `${s.updated}`
+    };
+}
+
+function normalizeCwd(p: string): string {
+    return Path.normalize(p.replaceAll("\\", "/")).withoutSuffix("/");
+}
+
+function sameFolder(a: string, b: string): bool {
+    const na = normalizeCwd(a);
+    const nb = normalizeCwd(b);
+    return Sandbox.osName() === "Windows_NT" ? na.asciiLowerCase() === nb.asciiLowerCase() : na === nb;
+}
+
+/** Resolves symlinked directories first (e.g. macOS `/tmp`), then verifies the target is a directory. */
+function validDir(raw: string, fallback: string): string throws string {
+    const chosen = raw.trim() !== "" ? raw.trim() : fallback;
+    const real = sys.realPath(chosen).valueOr("");
+    let ok = false;
+    if (real !== "") {
+        try { ok = sys.info(real).kind === "directory"; } catch { ok = false; }
+    }
+    if (!ok) { throw `Working directory does not exist or is not a folder: ${chosen}`; }
+    return real;
+}
+
+function isLoopbackHost(host: string): bool {
+    const h = host.asciiLowerCase();
+    return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+}
+
+function openMcpSessions(servers: Vec<Acp.McpServer>, closes: mut Vec<() => void>): Vec<Agent.Tool> {
+    let tools: Vec<Agent.Tool> = [];
+    for (const s of servers) {
+        const addr = s.url.trim();
+        if (addr === "") { continue; }
+        const parsed = Http.url(addr);
+        if (parsed === undefined) { continue; }
+        // Only allow private/loopback transport for explicit loopback editor MCP bridges; keep SSRF protection for remote URLs.
+        const inside = isLoopbackHost(parsed!.host);
+        const plugin: Mcp.Plugin = {
+            id: s.name !== "" ? s.name : "mcp",
+            name: s.name !== "" ? s.name : "mcp",
+            address: addr,
+            headers: s.headers.map((h): Mcp.Header => ({ name: h.name, value: h.value })),
+            enabled: true
+        };
+        try {
+            const opened = Mcp.openTools(plugin, inside);
+            closes.push(opened.close);
+            for (const t of opened.tools) { tools.push(t); }
+        } catch { /* unreachable optional MCP server does not abort session */ }
+    }
+    return tools;
+}
+
+function executePromptTurn(
+    opts: Runner.Options,
+    storeDir: string,
+    liveRef: Ref<Map<string, LiveSession>>,
+    sessionId: string,
+    live: LiveSession,
+    promptText: string,
+    emit: (u: Acp.SessionUpdate) => void,
+    askPermission: (req: Acp.PermissionRequest) => Acp.PermissionOutcome,
+    cancelled: () => bool
+): string throws string {
+    let session = live.session;
+    const workDir = session.cwd;
+    const model = live.model;
+
+    const policyRef = Memory.create<Policy.Policy>(live.policy);
+    const oneShotNet = Memory.create<Vec<string>>([]);
+    const offlineShell = Sandbox.shell(Sandbox.defaultPolicy(workDir, false, opts.noSandbox));
+    const onlineShell = Sandbox.shell(Sandbox.defaultPolicy(workDir, true, opts.noSandbox));
+    const dynamicShell: Coding.Shell = (command, input, seconds) => {
+        const cur = Memory.load(policyRef);
+        const netAllowed = Policy.evaluate(cur, "net", command, "").effect === "allow"
+            || Runner.consumeOneShotNet(oneShotNet, command);
+        return netAllowed ? onlineShell(command, input, seconds) : offlineShell(command, input, seconds);
+    };
+
+    const skills = Context.discoverSkills(workDir);
+    let tools = Coding.tools(dynamicShell);
+    if (skills.length > 0) { tools.push(Context.skillTool(skills)); }
+    let mcpCloses: Vec<() => void> = [];
+    let a = Agent.agent(model, Runner.buildInstructions(workDir, skills), tools);
+    a.history = session.history;
+    a.tokens = session.tokens;
+    a.input = session.input;
+    a.cached = session.cached;
+    a.rounds = opts.rounds;
+    a.mostRead = 24000;
+    a.compactAt = opts.compactAt;
+    a.keepRecent = 6;
+
+    const handle = Session.beginTurn(storeDir, session, live.nextTurn);
+    let stopReason = "end_turn";
+    try {
+        for (const t of openMcpSessions(live.mcpServers, mcpCloses)) { tools.push(t); }
+        a.tools = tools;
+        stopReason = Acp.runOnLoop(
+            a,
+            sessionId,
+            promptText,
+            emit,
+            (req: Acp.PermissionRequest): Acp.PermissionOutcome => {
+                const matched = tools.find(t => t.name === req.name);
+                const readOnly = matched !== undefined ? matched!.readOnly : false;
+                const checks = Policy.classifyCall(workDir, req.name, req.inputJson, readOnly);
+                const curPolicy = Memory.load(policyRef);
+                for (const ch of checks) {
+                    if (Policy.evaluate(curPolicy, ch.action, ch.resource, ch.reason).effect === "deny") {
+                        return { kind: "cancelled" };
+                    }
+                }
+                const outcome = askPermission(req);
+                if (outcome.kind === "selected" && outcome.optionId === "allow_once") {
+                    for (const ch of checks) {
+                        if (ch.action === "net") {
+                            Memory.update(oneShotNet, (items: mut Vec<string>): bool => { items.push(ch.resource); return true; });
+                        }
+                    }
+                }
+                return outcome;
+            },
+            cancelled,
+            workDir,
+            (c: Agent.Call): bool => {
+                const matched = tools.find(t => t.name === c.name);
+                const readOnly = matched !== undefined ? matched!.readOnly : false;
+                return Policy.decideCall(Memory.load(policyRef), c.name, c.arguments, readOnly).effect !== "allow";
+            },
+            (c: Agent.Call): void => {
+                const matched = tools.find(t => t.name === c.name);
+                const readOnly = matched !== undefined ? matched!.readOnly : false;
+                const checks = Policy.classifyCall(workDir, c.name, c.arguments, readOnly);
+                Memory.update(policyRef, (p: mut Policy.Policy): bool => {
+                    for (const ch of checks) {
+                        if (Policy.evaluate(p, ch.action, ch.resource, ch.reason).effect === "ask") {
+                            Policy.allowForSession(p, ch.action, "*");
+                        }
+                    }
+                    return true;
+                });
+            }
+        );
+    } finally {
+        Memory.store(oneShotNet, []);
+        for (const closeFn of mcpCloses) { closeFn(); }
+        void Session.finishTurn(storeDir, session, handle);
+        if (session.title === "") { session.title = Text.clip(promptText.replaceAll("\n", " ").trim(), 60); }
+        session.history = a.history;
+        session.tokens = a.tokens;
+        session.input = a.input;
+        session.cached = a.cached;
+        let mergedSession = session;
+        Memory.update(liveRef, (m: mut Map<string, LiveSession>): bool => {
+            const cur = m.get(sessionId) ?? live;
+            mergedSession = { ...session, model: cur.modelId };
+            const mergedPolicy = cur.modeId === live.modeId ? Memory.load(policyRef) : cur.policy;
+            m.set(sessionId, {
+                ...cur,
+                session: mergedSession,
+                policy: mergedPolicy,
+                nextTurn: Math.maxI64(cur.nextTurn, live.nextTurn + 1)
+            });
+            return true;
+        });
+        try { Session.save(storeDir, mergedSession); } catch { /* never mask an in-flight turn error */ }
+    }
+    return stopReason;
+}
+
+/** Builds an `Acp.ServerHost` backed by `Runner.resolveModel`, `@vok/ai/agent`, and the shared session/sandbox/policy store. */
+export function buildServerHost(opts: Runner.Options, defaultCwd: string, defaultModel: Agent.Model): Acp.ServerHost {
+    const storeDir = Session.sessionsDir(opts.sessionsDir);
+    const liveRef = Memory.create<Map<string, LiveSession>>(new Map<string, LiveSession>());
+    const defaultMode = opts.allowAll ? "auto" : "default";
+
+    const getLive = (id: string): LiveSession throws string => {
+        const cur = Memory.load(liveRef).get(id);
+        if (cur !== undefined) { return cur!; }
+        const loaded = Session.load(storeDir, id);
+        if (loaded === undefined) { throw `Unknown ACP session: ${id}`; }
+        const s = loaded!;
+        let resolvedModel = defaultModel;
+        if (s.model !== "" && s.model !== defaultModel.name) {
+            try { resolvedModel = Runner.resolveModel({ ...opts, model: s.model }); } catch { resolvedModel = defaultModel; }
+        }
+        const live: LiveSession = {
+            session: s,
+            modeId: defaultMode,
+            modelId: resolvedModel.name,
+            model: resolvedModel,
+            policy: makePolicyForMode(s.cwd, opts, defaultMode),
+            mcpServers: [],
+            nextTurn: s.turns.length > 0 ? s.turns[s.turns.length - 1].turn + 1 : 1
+        };
+        Memory.update(liveRef, (m: mut Map<string, LiveSession>): bool => { m.set(id, live); return true; });
+        return live;
+    };
+
+    const putLive = (id: string, live: LiveSession): void => {
+        Memory.update(liveRef, (m: mut Map<string, LiveSession>): bool => { m.set(id, live); return true; });
+    };
+
+    return {
+        agentName: "vok-agent",
+        agentVersion: AGENT_VERSION,
+        modes: defaultModes(),
+        models: [{ modelId: defaultModel.name, name: defaultModel.name, description: "Configured Vok agent model" }],
+        defaultMode,
+        defaultModel: defaultModel.name,
+
+        createSession: (cwd: string, mcpServers: Vec<Acp.McpServer>): Acp.SessionSummary throws string => {
+            const workDir = validDir(cwd, defaultCwd);
+            const s = Session.newSession(workDir, defaultModel.name);
+            Session.save(storeDir, s);
+            putLive(s.id, {
+                session: s,
+                modeId: defaultMode,
+                modelId: defaultModel.name,
+                model: defaultModel,
+                policy: makePolicyForMode(workDir, opts, defaultMode),
+                mcpServers,
+                nextTurn: 1
+            });
+            return summaryOf(s);
+        },
+
+        loadSession: (sessionId: string, cwd: string): Option<Acp.LoadedSession> throws string => {
+            const found = Session.load(storeDir, sessionId);
+            if (found === undefined) { return undefined; }
+            let s = found!;
+            if (cwd.trim() !== "") { s = { ...s, cwd: validDir(cwd, s.cwd) }; }
+            const existing = Memory.load(liveRef).get(sessionId);
+            const modeId = existing !== undefined ? existing!.modeId : defaultMode;
+            let resolvedModel = existing !== undefined ? existing!.model : defaultModel;
+            if (existing === undefined && s.model !== "" && s.model !== defaultModel.name) {
+                try { resolvedModel = Runner.resolveModel({ ...opts, model: s.model }); } catch { resolvedModel = defaultModel; }
+            }
+            const modelId = resolvedModel.name;
+            putLive(sessionId, {
+                session: s,
+                modeId,
+                modelId,
+                model: resolvedModel,
+                policy: makePolicyForMode(s.cwd, opts, modeId),
+                mcpServers: existing !== undefined ? existing!.mcpServers : [],
+                nextTurn: s.turns.length > 0 ? s.turns[s.turns.length - 1].turn + 1 : 1
+            });
+            return {
+                summary: summaryOf(s),
+                modeId,
+                modelId,
+                history: historyTurnsOf(s.history)
+            };
+        },
+
+        listSessions: (cwd: string): Vec<Acp.SessionSummary> throws string => {
+            const filter = cwd.trim() !== "" ? sys.realPath(cwd.trim()).valueOr(Path.normalize(cwd.trim())) : "";
+            let out: Vec<Acp.SessionSummary> = [];
+            for (const s of Session.list(storeDir)) {
+                if (filter !== "" && !sameFolder(s.cwd, filter)) { continue; }
+                out.push({ sessionId: s.id, cwd: s.cwd, title: s.title, updatedAt: `${s.updated}` });
+            }
+            return out;
+        },
+
+        setMode: (sessionId: string, modeId: string): void throws string => {
+            const clean = modeId.trim();
+            if (!VALID_MODES.includes(clean)) {
+                throw `Unknown mode: ${modeId}`;
+            }
+            const live = getLive(sessionId);
+            Memory.update(liveRef, (m: mut Map<string, LiveSession>): bool => {
+                const cur = m.get(sessionId) ?? live;
+                m.set(sessionId, {
+                    ...cur,
+                    modeId: clean,
+                    policy: makePolicyForMode(cur.session.cwd, opts, clean)
+                });
+                return true;
+            });
+        },
+
+        setModel: (sessionId: string, modelId: string): void throws string => {
+            const live = getLive(sessionId);
+            const clean = modelId.trim();
+            if (clean === "" || clean.includes(" ") || clean.includes("\n") || clean.includes("\r")) {
+                throw `Invalid model id: ${modelId}`;
+            }
+            const routed = Agent.route(clean).place !== "";
+            const nextOpts: Runner.Options = routed ? { ...opts, url: "", model: clean } : { ...opts, model: clean };
+            const resolved = clean === defaultModel.name
+                ? defaultModel
+                : Runner.resolveModel(nextOpts);
+            let updatedSession: Session.Session = { ...live.session, model: resolved.name };
+            Memory.update(liveRef, (m: mut Map<string, LiveSession>): bool => {
+                const cur = m.get(sessionId) ?? live;
+                updatedSession = { ...cur.session, model: resolved.name };
+                m.set(sessionId, { ...cur, session: updatedSession, modelId: resolved.name, model: resolved });
+                return true;
+            });
+            Session.save(storeDir, updatedSession);
+        },
+
+        runPrompt: (
+            sessionId: string,
+            promptText: string,
+            emit: (u: Acp.SessionUpdate) => void,
+            askPermission: (req: Acp.PermissionRequest) => Acp.PermissionOutcome,
+            cancelled: () => bool
+        ): string throws string => {
+            return executePromptTurn(opts, storeDir, liveRef, sessionId, getLive(sessionId), promptText, emit, askPermission, cancelled);
+        }
+    };
+}
+
+/** Serves the Vok coding agent over ACP JSON-RPC 2.0 stdio (`vok agent --acp`). */
+export function runAcp(opts: Runner.Options): i64 {
+    if (opts.help) {
+        try { void sys.stdout()!.write(utf8(Runner.HELP_TEXT)); } catch { /* stdout closed */ }
+        return 0;
+    }
+    let defaultCwd = opts.cwd !== "" ? opts.cwd : "";
+    if (defaultCwd === "") {
+        try { defaultCwd = sys.currentDirectory(); } catch (e) {
+            try { void sys.stderr()!.write(utf8(`vok agent --acp: ${e.message()}\n`)); } catch { /* stderr closed */ }
+            return 1;
+        }
+    }
+    let workDir = "";
+    try { workDir = validDir(defaultCwd, defaultCwd); } catch (e) {
+        try { void sys.stderr()!.write(utf8(`vok agent --acp: ${e}\n`)); } catch { /* stderr closed */ }
+        return 2;
+    }
+    let model: Agent.Model;
+    try { model = Runner.resolveModel(opts); } catch (why) {
+        try { void sys.stderr()!.write(utf8(`${why}\n`)); } catch { /* stderr closed */ }
+        return 2;
+    }
+    try {
+        Acp.serveStdio(buildServerHost(opts, workDir, model));
+        return 0;
+    } catch (why) {
+        try { void sys.stderr()!.write(utf8(`vok agent --acp: ${why}\n`)); } catch { /* stderr closed */ }
+        return 1;
+    }
+}

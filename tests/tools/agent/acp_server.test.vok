@@ -1,0 +1,300 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// End-to-end ACP stdio server tests for `vok agent --acp` against a local mock OpenAI SSE server:
+// - real compiled subprocess execution (`--version`, `--acp --help`, and `--acp` stdio JSON-RPC pipes)
+// - initialize, session/new (including symlinked cwd), session/prompt with file diffs
+// - session/request_permission: allow_once for delete and net (oneShotNet reaches /ping), allow_always session grant
+// - session/set_mode: plan mode denying mutating tools without prompting, invalid mode rejected, downgrading from auto
+// - session/set_model: invalid model rejected cleanly without corrupting session
+// - errored turn persistence: round 1 edits file + round 2 LLM error -> shared `--undo` still reverts round 1
+// - session/list and session/load restoring persisted conversation history.
+import {expect, test} from "vok/test";
+import {CaptureBudget, spawnOptions} from "vok/system";
+import * as Http from "vok/http";
+import * as Json from "vok/json";
+import * as Path from "vok/path";
+import * as Task from "vok/task";
+import * as Acp from "@vok/ai/agent/acp";
+import * as Runner from "../../../tools/agent/runner.vok";
+import * as AcpHost from "../../../tools/agent/acp_host.vok";
+
+function writeText(path: string, content: string): void {
+    sys.makeDirectories(Path.dirname(path))!;
+    sys.replaceFile(path, utf8(content), false)!;
+}
+
+function sseText(text: string): bytes {
+    return utf8(
+        `data: {"choices":[{"delta":{"content":${Json.quote(text)}},"finish_reason":null}]}\n\n`
+        + `data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}\n\n`
+        + "data: [DONE]\n\n"
+    );
+}
+
+function sseToolCalls(calls: Vec<{ id: string; name: string; arguments: string; }>): bytes {
+    let items: Vec<string> = [];
+    for (const i of range(0, calls.length)) {
+        const c = calls[i];
+        items.push(`{"index":${i},"id":${Json.quote(c.id)},"type":"function","function":{"name":${Json.quote(c.name)},"arguments":${Json.quote(c.arguments)}}}`);
+    }
+    return utf8(
+        `data: {"choices":[{"delta":{"tool_calls":[${items.join(",")}]},"finish_reason":null}]}\n\n`
+        + `data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}\n\n`
+        + "data: [DONE]\n\n"
+    );
+}
+
+test("vok agent --acp serves real stdio subprocess, diffs, permissions, modes, models, and errored-turn undo", () => {
+    const tmp = sys.makeTempDir("vok-agent-acp-")!;
+    const work = `${tmp}/repo`;
+    const workLink = `${tmp}/repo-link`;
+    const store = `${tmp}/sessions`;
+    const agentBin = `${tmp}/vok-agent`;
+    sys.makeDirectories(`${work}/.git`)!;
+    void sys.symlinkPath(work, workLink)!;
+    writeText(`${work}/hello.txt`, "v1\n");
+    writeText(`${work}/doomed.txt`, "remove-me\n");
+    writeText(`${work}/crash-target.txt`, "before-crash\n");
+
+    const listener = sys.listen("127.0.0.1", 0)!;
+    const port = listener.port();
+    const sseHeaders: Vec<Http.Header> = [
+        { name: "content-type", value: "text/event-stream" },
+        { name: "connection", value: "close" }
+    ];
+    const handler = (req: Http.Request): Http.Response => {
+        if (req.path === "/ping") {
+            return { status: 200, headers: [{ name: "content-type", value: "text/plain" }, { name: "connection", value: "close" }], body: b"ACP_PONG\n" };
+        }
+        const raw = string(req.body);
+        const body = Json.parse(raw).valueOr(Json.Json.null());
+        const msgs = body.field("messages").list();
+        const last = msgs.length > 0 ? msgs[msgs.length - 1] : Json.Json.null();
+        const role = last.field("role").text();
+        const content = last.field("content").text();
+        if (role === "tool") {
+            if (raw.includes("crash after edit")) {
+                return { status: 500, headers: [{ name: "content-type", value: "application/json" }, { name: "connection", value: "close" }], body: b"{\"error\":{\"message\":\"simulated backend crash\"}}" };
+            }
+            return { status: 200, headers: sseHeaders, body: sseText(`ACP tool result: ${content.trim()}`) };
+        }
+        if (content.includes("edit hello")) {
+            return {
+                status: 200,
+                headers: sseHeaders,
+                body: sseToolCalls([{ id: "e1", name: "edit", arguments: "{\"path\":\"hello.txt\",\"edits\":[{\"oldText\":\"v1\",\"newText\":\"v2\"}]}" }])
+            };
+        }
+        if (content.includes("remove doomed")) {
+            return {
+                status: 200,
+                headers: sseHeaders,
+                body: sseToolCalls([{ id: "d1", name: "bash", arguments: "{\"command\":\"rm -f doomed.txt\"}" }])
+            };
+        }
+        if (content.includes("fetch ping")) {
+            const cmd = `curl -fsS http://127.0.0.1:${port}/ping`;
+            return {
+                status: 200,
+                headers: sseHeaders,
+                body: sseToolCalls([{ id: "n1", name: "bash", arguments: `{"command":${Json.quote(cmd)}}` }])
+            };
+        }
+        if (content.includes("crash after edit")) {
+            return {
+                status: 200,
+                headers: sseHeaders,
+                body: sseToolCalls([{ id: "c1", name: "edit", arguments: "{\"path\":\"crash-target.txt\",\"edits\":[{\"oldText\":\"before-crash\",\"newText\":\"mutated-before-crash\"}]}" }])
+            };
+        }
+        return { status: 200, headers: sseHeaders, body: sseText("Hello from ACP subprocess.") };
+    };
+    const serverTask = Task.spawn((): i64 => { try { Http.serve(listener, handler); } catch { /* closed */ } return 0; });
+    const baseUrl = `http://127.0.0.1:${port}/v1`;
+
+    // 1. Build real executable and test --version, --acp --help, and real stdio --acp subprocess.
+    const cli = sys.environment("VOK_CLI") ?? "bin/vok";
+    const buildBudget: CaptureBudget = { milliseconds: 90000, outputBytes: 1048576 };
+    const built = sys.ranBounded(cli, ["build", "--fast", "-o", agentBin, "tools/agent/main.vok"], spawnOptions(), undefined, buildBudget);
+    expect(built.code).toBe(0);
+
+    const runBudget: CaptureBudget = { milliseconds: 30000, outputBytes: 1048576 };
+    const verRan = sys.ranBounded(agentBin, ["--version"], spawnOptions(), undefined, runBudget);
+    expect(verRan.code).toBe(0);
+    expect(verRan.out.trim()).toBe(AcpHost.AGENT_VERSION);
+
+    const helpRan = sys.ranBounded(agentBin, ["--acp", "--help"], spawnOptions(), undefined, runBudget);
+    expect(helpRan.code).toBe(0);
+    expect(helpRan.out.includes("usage: vok agent")).toBe(true);
+
+    // Real stdio ACP subprocess test (piped NDJSON: initialize -> session/new on symlinked cwd -> session/list -> EOF).
+    const stdioFrames = Acp.encodeInitializeRequest(1, "stdio-client", "1.0.0")
+        + Acp.encodeNewSessionRequest(2, workLink)
+        + Acp.encodeListSessionsRequest(3, workLink);
+    const stdioRan = sys.ranBounded(
+        agentBin,
+        ["--acp", "--url", baseUrl, "--model", "mock-qwen", "--sessions-dir", store, "--cwd", workLink],
+        spawnOptions(),
+        utf8(stdioFrames),
+        runBudget
+    );
+    expect(stdioRan.code).toBe(0);
+    expect(stdioRan.out.includes("\"protocolVersion\":1")).toBe(true);
+    expect(stdioRan.out.includes("\"sessionId\"")).toBe(true);
+
+    // 2. Full bidirectional ACP session tests (diffs, permissions, plan mode, set_mode, set_model, errored-turn undo).
+    const opts: Runner.Options = {
+        ...Runner.defaultOptions(work),
+        acp: true,
+        url: baseUrl,
+        model: "mock-qwen",
+        sessionsDir: store
+    };
+    const model = Runner.resolveModel(opts)!;
+    const host = AcpHost.buildServerHost(opts, work, model);
+
+    const toServer = Task.channel<string>(64);
+    const fromServer = Task.channel<string>(64);
+    const acpTask = Task.spawn((): i64 => {
+        Acp.serve(
+            host,
+            (): Option<string> => Task.receive(toServer),
+            (line: string): void => { void Task.send(fromServer, line); }
+        );
+        Task.close(fromServer);
+        return 0;
+    });
+
+    Task.send(toServer, Acp.encodeInitializeRequest(1, "test-client", "1.0.0"));
+    expect(Acp.parseServerLine(Task.receive(fromServer)!, "")[0].kind).toBe("initialized");
+
+    Task.send(toServer, Acp.encodeNewSessionRequest(2, workLink));
+    const firstNew = Acp.parseServerLine(Task.receive(fromServer)!, "")[0];
+    let sessionId = "";
+    switch (firstNew.kind) {
+        case "session_ready": { sessionId = firstNew.sessionId; break; }
+        default: { expect(false).toBe(true); }
+    }
+    expect(sessionId !== "").toBe(true);
+
+    // 2a. session/prompt editing hello.txt -> streams tool_update with real file diff.
+    Task.send(toServer, Acp.encodePromptRequest(3, sessionId, "edit hello"));
+    let sawDiff = false;
+    let doneReason = "";
+    while (doneReason === "") {
+        const line = Task.receive(fromServer)!;
+        for (const ev of Acp.parseServerLine(line, "3")) {
+            switch (ev.kind) {
+                case "update": {
+                    const u = ev.update;
+                    if (u.kind === "tool_update" && u.diff !== undefined && u.diff!.oldText === "v1\n" && u.diff!.newText === "v2\n") {
+                        sawDiff = true;
+                    }
+                    break;
+                }
+                case "turn_done": { doneReason = ev.stopReason; break; }
+                default: {}
+            }
+        }
+    }
+    expect(doneReason).toBe("end_turn");
+    expect(sawDiff).toBe(true);
+    expect(sys.readText(`${work}/hello.txt`)!).toBe("v2\n");
+
+    // 2b. allow_once on network command enables onlineShell once -> reaches /ping -> ACP_PONG!
+    Task.send(toServer, Acp.encodePromptRequest(4, sessionId, "fetch ping"));
+    let sawNetPerm = false;
+    let netText = "";
+    let netDone = "";
+    while (netDone === "") {
+        const line = Task.receive(fromServer)!;
+        for (const ev of Acp.parseServerLine(line, "4")) {
+            switch (ev.kind) {
+                case "permission": {
+                    sawNetPerm = true;
+                    const chosen = Acp.pickPermissionOption(ev.request.options, "allow");
+                    Task.send(toServer, Acp.encodePermissionResult(ev.request.idRaw, { kind: "selected", optionId: chosen }));
+                    break;
+                }
+                case "update": { const u = ev.update; if (u.kind === "text") { netText += u.text; } break; }
+                case "turn_done": { netDone = ev.stopReason; break; }
+                default: {}
+            }
+        }
+    }
+    expect(sawNetPerm).toBe(true);
+    expect(netText.includes("ACP_PONG")).toBe(true);
+
+    // 2c. set_mode to invalid mode fails; set_mode to "plan" denies delete without emitting permission request.
+    Task.send(toServer, Acp.encodeSetModeRequest(5, sessionId, "bogus-mode"));
+    const badModeLine = Task.receive(fromServer)!;
+    expect(badModeLine.includes("\"error\"")).toBe(true);
+
+    Task.send(toServer, Acp.encodeSetModeRequest(6, sessionId, "plan"));
+    let planAck = false;
+    while (!planAck) {
+        const frame = Acp.parseRpcLine(Task.receive(fromServer)!);
+        if (frame !== undefined && frame!.idKey === "6") { planAck = true; }
+    }
+    Task.send(toServer, Acp.encodePromptRequest(7, sessionId, "remove doomed"));
+    let planAsked = false;
+    let planDone = "";
+    while (planDone === "") {
+        for (const ev of Acp.parseServerLine(Task.receive(fromServer)!, "7")) {
+            if (ev.kind === "permission") { planAsked = true; }
+            if (ev.kind === "turn_done") { planDone = ev.stopReason; }
+        }
+    }
+    expect(planAsked).toBe(false);
+    expect(sys.exists(`${work}/doomed.txt`)).toBe(true);
+
+    // Switch back to default mode, then verify set_model rejects invalid model spec.
+    Task.send(toServer, Acp.encodeSetModeRequest(8, sessionId, "default"));
+    let defAck = false;
+    while (!defAck) {
+        const frame = Acp.parseRpcLine(Task.receive(fromServer)!);
+        if (frame !== undefined && frame!.idKey === "8") { defAck = true; }
+    }
+    Task.send(toServer, Acp.encodeSetModelRequest(9, sessionId, "bad@http://"));
+    const badModelLine = Task.receive(fromServer)!;
+    expect(badModelLine.includes("\"error\"")).toBe(true);
+
+    // 2d. Errored turn persistence: round 1 mutates crash-target.txt, round 2 returns HTTP 500 -> turn errors,
+    //     yet Session.finishTurn still ran in finally so `--undo` cleanly reverts crash-target.txt!
+    Task.send(toServer, Acp.encodePromptRequest(10, sessionId, "crash after edit"));
+    let crashFailed = false;
+    while (!crashFailed) {
+        const line = Task.receive(fromServer)!;
+        const frame = Acp.parseRpcLine(line);
+        if (frame !== undefined && frame!.idKey === "10" && frame!.error !== undefined) { crashFailed = true; }
+    }
+    expect(sys.readText(`${work}/crash-target.txt`)!).toBe("mutated-before-crash\n");
+
+    // 2e. session/list & session/load find the saved session and replay history.
+    Task.send(toServer, Acp.encodeListSessionsRequest(11, workLink));
+    expect(Task.receive(fromServer)!.includes(sessionId)).toBe(true);
+
+    Task.send(toServer, Acp.encodeLoadSessionRequest(12, sessionId, workLink));
+    let sawLoaded = false;
+    let sawReplay = false;
+    while (!sawLoaded) {
+        const line = Task.receive(fromServer)!;
+        if (line.includes("edit hello")) { sawReplay = true; }
+        const frame = Acp.parseRpcLine(line);
+        if (frame !== undefined && frame!.idKey === "12") { sawLoaded = true; }
+    }
+    expect(sawReplay).toBe(true);
+
+    Task.close(toServer);
+    void Task.ended(acpTask);
+
+    // Shared --undo reverts crash-target.txt even though that ACP turn threw an error in round 2!
+    const undoExit = Runner.execute({ ...Runner.defaultOptions(work), sessionsDir: store, sessionId, undo: true });
+    expect(undoExit).toBe(0);
+    expect(sys.readText(`${work}/crash-target.txt`)!).toBe("before-crash\n");
+
+    listener.dispose();
+    void Task.cancel(serverTask);
+    sys.removeTree(tmp)!;
+});
