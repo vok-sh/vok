@@ -57,6 +57,11 @@ const MOST_RESULT: i64 = 60_000;
 /** Hard byte cap for one stdio JSON-RPC line and for total skipped bytes in one request (guards against 50 MB floods). */
 const MAX_STDIO_FRAME: i64 = 16_777_216;
 const MAX_SKIPPED_FRAMES: i64 = 4096;
+const MAX_MRTR_ROUNDS: i64 = 8;
+const MAX_MRTR_REQUESTS: i64 = 16;
+const MAX_REQUEST_STATE_BYTES: i64 = 65_536;
+const MAX_ERA_CACHE: i64 = 256;
+const MAX_UPDATED_URIS: i64 = 256;
 const STDERR_TAIL_BYTES: i64 = 4096;
 const DEFAULT_TIMEOUT_MS: i64 = 30_000;
 const PROBE_MAX_MS: i64 = 2000;
@@ -71,116 +76,541 @@ const MODERN_VERSIONS = [PROTOCOL_LATEST];
 const LEGACY_VERSIONS = [PROTOCOL_2025_11, PROTOCOL, "2025-03-26", "2024-11-05"];
 const ALL_VERSIONS = [PROTOCOL_LATEST, PROTOCOL_2025_11, PROTOCOL];
 
-// ---- The client --------------------------------------------------------------------------------------------------
-/** One JSON-RPC answer of an MCP server: its result, or why there is none; its HTTP status; and the session the server named. */
-type RpcAnswer = { result: JsonValue; error: string; session: string; status: i64; };
+// ---- Shared MCP feature types (resources, prompts, elicitation, live changes) -----------------------------------
+/** One MCP resource exposed by a server (`resources/list`). */
+export type Resource = { uri: string; name: string; title: string; description: string; mimeType: string; };
+/** One parameterized MCP resource template (`resources/templates/list`). */
+export type ResourceTemplate = { uriTemplate: string; name: string; title: string; description: string; mimeType: string; };
+/** One content entry returned by `resources/read` (text or base64-encoded binary blob). */
+export type ResourceContent = { uri: string; mimeType: string; text: string; blobBase64: string; };
+/** One argument accepted by a server prompt template. */
+export type PromptArg = { name: string; description: string; required: bool; };
+/** One prompt template advertised by a server (`prompts/list`). */
+export type Prompt = { name: string; title: string; description: string; arguments: Vec<PromptArg>; };
+/** One rendered message inside a `prompts/get` response. */
+export type PromptMessage = { role: string; text: string; };
+/** The result of `prompts/get`. */
+export type PromptResult = { description: string; messages: Vec<PromptMessage>; };
+/** A question a server asks the person via MCP elicitation (2026-07-28 MRTR or legacy `elicitation/create`). */
+export type ElicitRequest = {
+    server: string;
+    mode: string; // "form" | "url"
+    message: string;
+    requestedSchema: JsonValue;
+    url: string;
+};
+/** The person's reply to an elicitation question: action is "accept", "decline", or "cancel". */
+export type ElicitResponse = { action: string; content: JsonValue; };
+/** Host callback that presents an elicitation question to the person and returns their answer. */
+export type ElicitHandler = (req: ElicitRequest) => ElicitResponse;
+/** Server-announced list/resource changes collected for the next agent turn. */
+export type ChangeSet = { tools: bool; resources: bool; prompts: bool; updatedUris: Vec<string>; };
+/** Optional resource and prompt handlers exposed by an MCP server alongside its tools. */
+export type ServerHooks = {
+    resources?: () => Vec<Resource>;
+    resourceTemplates?: () => Vec<ResourceTemplate>;
+    readResource?: (uri: string) => Vec<ResourceContent> throws string;
+    prompts?: () => Vec<Prompt>;
+    getPrompt?: (name: string, arguments: JsonValue) => PromptResult throws string;
+};
 
-/** Parses a text/event-stream body, returning the last JSON-RPC response whose `id` matches ID. */
+function emptyHooks(): ServerHooks { return {}; }
+function emptyChanges(): ChangeSet { return { tools: false, resources: false, prompts: false, updatedUris: [] }; }
+
+function clientCapabilitiesFor(onElicit: Option<ElicitHandler>): JsonValue {
+    if (onElicit === undefined) { return { kind: "object", keys: [], values: [] }; }
+    return {
+        kind: "object",
+        keys: ["elicitation"],
+        values: [{
+            kind: "object",
+            keys: ["form", "url"],
+            values: [{ kind: "object", keys: [], values: [] }, { kind: "object", keys: [], values: [] }]
+        }]
+    };
+}
+
+function parseElicitRequest(serverName: string, params: JsonValue): ElicitRequest throws string {
+    if (!params.isObject()) { throw `${serverName}: elicitation/create params must be a JSON object.`; }
+    const rawModeVal = params.get("mode");
+    let mode = "form";
+    if (rawModeVal !== undefined && rawModeVal!.kind !== "null") {
+        if (rawModeVal!.kind !== "string") { throw `${serverName}: invalid elicitation mode.`; }
+        const m = rawModeVal!.text().trim();
+        if (m !== "" && m !== "form" && m !== "url") { throw `${serverName}: unsupported elicitation mode "${cleanText(m, 40)}".`; }
+        if (m === "url") { mode = "url"; }
+    }
+    const rawUrl = params.field("url").text().trim();
+    if (mode === "url") {
+        const parsed = Http.url(rawUrl);
+        if (parsed === undefined || Http.hasCtl(rawUrl)) {
+            throw `${serverName}: URL elicitation requires a valid http:// or https:// URL.`;
+        }
+    }
+    const schema = params.field("requestedSchema");
+    return {
+        server: serverName,
+        mode,
+        message: cleanText(params.field("message").text(), 2000),
+        requestedSchema: schema.isObject() ? schema : { kind: "object", keys: [], values: [] },
+        url: mode === "url" ? rawUrl : ""
+    };
+}
+
+function encodeElicitResponse(mode: string, resp: ElicitResponse): JsonValue {
+    const act = resp.action === "accept" || resp.action === "decline" || resp.action === "cancel" ? resp.action : "decline";
+    if (act === "accept" && mode === "form") {
+        const body: JsonValue = resp.content.isObject() ? resp.content : { kind: "object", keys: [], values: [] };
+        return {
+            kind: "object",
+            keys: ["action", "content"],
+            values: [{ kind: "string", value: act }, body]
+        };
+    }
+    return { kind: "object", keys: ["action"], values: [{ kind: "string", value: act }] };
+}
+
+/** Runs an MCP 2026-07-28 Multi Round-Trip Request (MRTR) loop on top of SEND when MODERN is true.
+ * Handles `resultType: "input_required"` by invoking ONELICIT for each `elicitation/create` entry, echoing opaque
+ * `requestState` verbatim, and retrying up to MAX_MRTR_ROUNDS times with fresh request IDs. */
+function runMrtrLoop(
+    serverName: string, modern: bool, initialParams: JsonValue, onElicit: Option<ElicitHandler>,
+    send: (params: JsonValue, caps: JsonValue) => JsonValue throws string
+): JsonValue throws string {
+    const caps = clientCapabilitiesFor(onElicit);
+    if (!modern) { return send(initialParams, caps); }
+    let currentParams = initialParams;
+    for (const _ of range(0, MAX_MRTR_ROUNDS + 1)) {
+        const res = send(currentParams, caps);
+        const rawType = res.get("resultType");
+        const rType = rawType !== undefined && rawType!.kind === "string" ? rawType!.text() : "";
+        if (rType === "" || rType === "complete") { return res; }
+        if (rType !== "input_required") {
+            throw `${serverName}: unsupported resultType "${cleanText(rType, 40)}".`;
+        }
+        let nextParams = initialParams;
+        const rawState = res.get("requestState");
+        let hasState = false;
+        if (rawState !== undefined && rawState!.kind !== "null") {
+            if (rawState!.kind !== "string" || rawState!.text().byteLength > MAX_REQUEST_STATE_BYTES) {
+                throw `${serverName}: invalid or oversized MRTR requestState.`;
+            }
+            nextParams = nextParams.with("requestState", rawState!);
+            hasState = true;
+        }
+        const rawReqs = res.get("inputRequests");
+        let hasReqs = false;
+        if (rawReqs !== undefined && rawReqs!.kind !== "null") {
+            const reqObj = rawReqs!;
+            if (!reqObj.isObject()) { throw `${serverName}: MRTR inputRequests must be a JSON object.`; }
+            switch (reqObj.kind) {
+                case "object": {
+                    if (reqObj.keys.length > MAX_MRTR_REQUESTS) {
+                        throw `${serverName}: MRTR inputRequests exceeds limit (${MAX_MRTR_REQUESTS}).`;
+                    }
+                    if (reqObj.keys.length > 0) {
+                        if (onElicit === undefined) {
+                            throw `${serverName}: server requested user input (elicitation) but no handler is configured.`;
+                        }
+                        hasReqs = true;
+                        let rKeys: Vec<string> = [];
+                        let rVals: Vec<JsonValue> = [];
+                        for (let i: i64 = 0; i < reqObj.keys.length; i++) {
+                            const k = reqObj.keys[i];
+                            const item = reqObj.values[i];
+                            const m = item.field("method").text();
+                            if (m !== "elicitation/create") {
+                                throw `${serverName}: unsupported MRTR inputRequest method "${cleanText(m, 64)}".`;
+                            }
+                            const eReq = parseElicitRequest(serverName, item.field("params"));
+                            const eAns = onElicit!(eReq);
+                            rKeys.push(k);
+                            rVals.push(encodeElicitResponse(eReq.mode, eAns));
+                        }
+                        nextParams = nextParams.with("inputResponses", { kind: "object", keys: rKeys, values: rVals });
+                    }
+                    break;
+                }
+                case "null": { break; } case "boolean": { break; } case "number": { break; } case "string": { break; } case "array": { break; }
+            }
+        }
+        if (!hasReqs && !hasState) {
+            throw `${serverName}: input_required result omitted both inputRequests and requestState.`;
+        }
+        currentParams = nextParams;
+    }
+    throw `${serverName}: exceeded ${MAX_MRTR_ROUNDS} MRTR elicitation rounds.`;
+}
+
+function nextPageCursor(serverName: string, method: string, listed: JsonValue, seen: mut Vec<string>): string throws string {
+    const raw = listed.get("nextCursor");
+    if (raw === undefined || raw!.kind === "null") { return ""; }
+    if (raw!.kind !== "string") { throw `${serverName}: ${method} nextCursor must be a string.`; }
+    const cur = raw!.text();
+    if (cur === "") { return ""; }
+    if (seen.includes(cur)) { throw `${serverName}: ${method} repeated pagination cursor.`; }
+    seen.push(cur);
+    return cur;
+}
+
+function parseResourcesPage(listed: JsonValue, out: mut Vec<Resource>): void {
+    for (const r of listed.field("resources").list()) {
+        if (out.length >= MOST_TOOLS * 4) { break; }
+        const uri = r.field("uri").text();
+        if (uri === "") { continue; }
+        out.push({
+            uri,
+            name: r.field("name").text(),
+            title: r.field("title").text(),
+            description: Text.clip(r.field("description").text(), 1000),
+            mimeType: r.field("mimeType").text()
+        });
+    }
+}
+
+function parseTemplatesPage(listed: JsonValue, out: mut Vec<ResourceTemplate>): void {
+    for (const r of listed.field("resourceTemplates").list()) {
+        if (out.length >= MOST_TOOLS * 4) { break; }
+        const tmpl = r.field("uriTemplate").text();
+        if (tmpl === "") { continue; }
+        out.push({
+            uriTemplate: tmpl,
+            name: r.field("name").text(),
+            title: r.field("title").text(),
+            description: Text.clip(r.field("description").text(), 1000),
+            mimeType: r.field("mimeType").text()
+        });
+    }
+}
+
+function parseResourceContents(serverName: string, result: JsonValue): Vec<ResourceContent> throws string {
+    let out: Vec<ResourceContent> = [];
+    for (const c of result.field("contents").list()) {
+        const blob = c.field("blob").text();
+        if (blob.byteLength > MOST_BYTES) {
+            throw `${serverName}: resource blob exceeds ${MOST_BYTES} bytes.`;
+        }
+        out.push({
+            uri: c.field("uri").text(),
+            mimeType: c.field("mimeType").text(),
+            text: Text.clip(c.field("text").text(), MOST_RESULT),
+            blobBase64: blob
+        });
+    }
+    return out;
+}
+
+function parsePromptsPage(listed: JsonValue, out: mut Vec<Prompt>): void {
+    for (const p of listed.field("prompts").list()) {
+        if (out.length >= MOST_TOOLS * 4) { break; }
+        const name = p.field("name").text();
+        if (name === "") { continue; }
+        let args: Vec<PromptArg> = [];
+        for (const a of p.field("arguments").list()) {
+            const an = a.field("name").text();
+            if (an === "") { continue; }
+            args.push({
+                name: an,
+                description: Text.clip(a.field("description").text(), 500),
+                required: a.field("required").booleanOr(false)
+            });
+        }
+        out.push({
+            name,
+            title: p.field("title").text(),
+            description: Text.clip(p.field("description").text(), 1000),
+            arguments: args
+        });
+    }
+}
+
+function parsePromptResult(result: JsonValue): PromptResult {
+    let messages: Vec<PromptMessage> = [];
+    for (const m of result.field("messages").list()) {
+        const role = m.field("role").text();
+        const c = m.field("content");
+        let text = "";
+        if (c.isObject()) {
+            const kind = c.field("type").text();
+            if (kind === "text") { text = c.field("text").text(); }
+            else if (kind === "resource") { text = c.field("resource").field("text").text(); }
+            else { text = `[${kind}]`; }
+        } else {
+            text = c.text();
+        }
+        messages.push({ role: role !== "" ? role : "user", text: Text.clip(text, MOST_RESULT) });
+    }
+    return { description: Text.clip(result.field("description").text(), 1000), messages };
+}
+
+/** Encodes an MCP Streamable HTTP header value per 2026-07-28 RFC 9110 rules (`=?base64?...?=` when unsafe). */
+export function encodeHeaderValue(val: string): string {
+    const raw = utf8(val);
+    let safe = raw.length > 0 && raw[0] !== 32u && raw[0] !== 9u
+        && raw[raw.length - 1] !== 32u && raw[raw.length - 1] !== 9u
+        && !(val.startsWith("=?base64?") && val.endsWith("?="));
+    if (safe) {
+        for (const b of raw) {
+            if (!(b === 9u || (b >= 32u && b <= 126u))) { safe = false; break; }
+        }
+    }
+    if (safe) { return val; }
+    return `=?base64?${Text.base64Encode(raw)}?=`;
+}
+
+// ---- The Streamable HTTP client ----------------------------------------------------------------------------------
+/** One JSON-RPC answer of an MCP HTTP server: its result, JSON-RPC error details, HTTP status, session id, and uncertainty flag. */
+type RpcAnswer = {
+    result: JsonValue;
+    error: string;
+    errorCode: i64;
+    errorData: JsonValue;
+    session: string;
+    status: i64;
+    uncertain: bool;
+};
+
+function httpEraKey(p: Plugin, inside: bool): string {
+    return `http:${p.id}\u0000${inside ? "1" : "0"}\u0000${p.address}`;
+}
+
+function isProtocolHeaderName(name: string): bool {
+    const low = name.asciiLowerCase();
+    return low === "mcp-protocol-version" || low === "mcp-method" || low === "mcp-name" || low === "mcp-session-id";
+}
+
+/** Parses a text/event-stream body, returning the last JSON-RPC response whose exact integer `id` matches ID. */
 function parseSse(text: string, id: i64): JsonValue {
     let answer: JsonValue = { kind: "null" };
-    for (const ev of Http.drainEvents(`${text}\n\n`).events) {
+    for (const ev of Http.drainEvents(text).events) {
         try {
-            const j = Json.parse(ev.data);
-            if (j.field("id").integerOr(-1) === id) { answer = j; }
+            const j = Json.parseUnique(ev.data);
+            const rawId = j.get("id");
+            if (rawId !== undefined && exactIntId(rawId!, id) && j.get("method") === undefined) { answer = j; }
         } catch { /* an event that is not JSON is not the answer */ }
     }
     return answer;
 }
 
-/** Sends METHOD (PARAMS) to plugin `p` as request ID, or as a notification when ID is negative, in SESSION. The server
- * answers with JSON or with an event stream that carries it. Only public Internet addresses are reached unless
- * `inside` (a server on this computer or its network, which the person running it chose). */
-function rpc(
-    p: Plugin, inside: bool, session: string, id: i64, method: string, params: JsonValue
+/** Sends one HTTP POST JSON-RPC request or notification with explicit protocol era (modern 2026-07-28 or legacy). */
+function rpcRaw(
+    p: Plugin, inside: bool, session: string, version: string, modern: bool, id: i64, method: string,
+    params: JsonValue, clientCaps: JsonValue
 ): RpcAnswer {
     const at = Http.url(p.address);
     if (at === undefined) {
-        return { result: { kind: "null" }, error: `The address must use HTTP or HTTPS: ${p.address}`, session, status: 0 };
+        return {
+            result: { kind: "null" }, error: `The address must use HTTP or HTTPS: ${p.address}`,
+            errorCode: 0, errorData: { kind: "null" }, session, status: 0, uncertain: false
+        };
     }
     let headers = [
         ({ name: "accept", value: "application/json, text/event-stream" } satisfies Header),
         { name: "content-type", value: "application/json" },
-        { name: "mcp-protocol-version", value: PROTOCOL }
+        { name: "mcp-protocol-version", value: version }
     ];
+    if (modern && id >= 0) {
+        headers.push({ name: "mcp-method", value: method });
+        const targetName = method === "resources/read"
+            ? params.field("uri").text()
+            : (method === "tools/call" || method === "prompts/get" ? params.field("name").text() : "");
+        if (targetName !== "") { headers.push({ name: "mcp-name", value: encodeHeaderValue(targetName) }); }
+    }
     let secretNames: Vec<string> = ["mcp-session-id"];
-    for (const h of p.headers) { headers.push({ name: h.name, value: h.value }); secretNames.push(h.name); }
-    if (session !== "") { headers.push({ name: "mcp-session-id", value: session }); }
+    for (const h of p.headers) {
+        if (isProtocolHeaderName(h.name)) { continue; }
+        headers.push({ name: h.name, value: h.value });
+        secretNames.push(h.name);
+    }
+    if (!modern && session !== "") { headers.push({ name: "mcp-session-id", value: session }); }
+    const wireParams = modern && id >= 0 ? withModernMeta(params, version, clientCaps) : params;
     const message = id >= 0
-    ? Json.rpcCall(Json.ofInteger(id), method, params)
-    : Json.rpcNotice(method, params);
+        ? Json.rpcCall(Json.ofInteger(id), method, wireParams)
+        : Json.rpcNotice(method, wireParams);
+    // Never silently follow HTTP redirects on tools/call (307/308 would double-send POST; 301/302 would turn POST into GET).
+    const maxRedirects: i64 = method === "tools/call" ? 0 : 3;
     let opened: Option<TLS.Opened> = undefined;
     try {
-        const got = TLS.openPublic(
-            at, { method: "POST", path: at.target, headers, body: utf8(Json.stringify(message)) }, 3, inside, secretNames
+        opened = TLS.openPublic(
+            at, { method: "POST", path: at.target, headers, body: utf8(Json.stringify(message)) }, maxRedirects, inside, secretNames
         );
-        opened = got;
-    } catch (why) { return { result: { kind: "null" }, error: why, session, status: 0 }; }
+    } catch (why) {
+        const preSend = why.includes("not on the public Internet") || why.includes("must use HTTP") || why.includes("private");
+        return {
+            result: { kind: "null" }, error: why, errorCode: 0, errorData: { kind: "null" },
+            session, status: 0, uncertain: !preSend
+        };
+    }
     const o = opened!;
     let incoming = o.incoming;
     const status = incoming.status;
-    const kept = Http.header(incoming.headers, "mcp-session-id") ?? session;
+    const contentType = (Http.header(incoming.headers, "content-type") ?? "").asciiLowerCase();
+    const kept = modern ? "" : (Http.header(incoming.headers, "mcp-session-id") ?? session);
     let received = b"";
     let cut: Option<string> = undefined;
     try { received = incoming.restUpTo(MOST_BYTES); } catch (e) { cut = e.message; }
     incoming.dispose();
     if (cut !== undefined) {
-        return { result: { kind: "null" }, error: `The answer was cut off: ${cut}`, session: kept, status };
-    }
-    let text = "";
-    if (received.isUtf8(0, received.length)) { text = string(received); }
-    if (status < 200 || status >= 300) {
-        return { result: { kind: "null" }, error: `HTTP ${status}: ${Text.clip(text, 300)}`, session: kept, status };
-    }
-    if (id < 0) { return { result: { kind: "null" }, error: "", session: kept, status }; }
-    let answer: JsonValue = { kind: "null" };
-    try { const j = Json.parse(text); answer = j; } catch { answer = parseSse(text, id); }
-    if (answer.field("error").isObject()) {
         return {
-            result: { kind: "null" }, error: answer.field("error").field("message").text(), session: kept, status
+            result: { kind: "null" }, error: `The answer was cut off: ${cut}`,
+            errorCode: 0, errorData: { kind: "null" }, session: kept, status, uncertain: true
         };
     }
-    if (!answer.field("result").isObject()) {
-        return { result: { kind: "null" }, error: "It did not answer MCP's JSON-RPC.", session: kept, status };
+    if (!received.isUtf8(0, received.length)) {
+        return {
+            result: { kind: "null" }, error: "The server returned invalid UTF-8.",
+            errorCode: 0, errorData: { kind: "null" }, session: kept, status, uncertain: true
+        };
     }
-    return { result: answer.field("result"), error: "", session: kept, status };
+    const text = string(received);
+    if (id < 0 && status >= 200 && status < 300) {
+        return {
+            result: { kind: "null" }, error: "", errorCode: 0, errorData: { kind: "null" },
+            session: kept, status, uncertain: false
+        };
+    }
+    let answer: JsonValue = { kind: "null" };
+    if (text.trim() !== "") {
+        if (contentType.includes("text/event-stream")) {
+            answer = parseSse(text, id);
+        } else {
+            try { answer = Json.parseUnique(text); } catch { answer = { kind: "null" }; }
+        }
+    }
+    if (answer.isObject() && answer.field("error").isObject()) {
+        const err = answer.field("error");
+        const code = err.field("code").integerOr(-32000);
+        const msg = err.field("message").text();
+        return {
+            result: { kind: "null" },
+            error: status < 200 || status >= 300 ? `HTTP ${status}: ${msg !== "" ? msg : Text.clip(text, 300)}` : msg,
+            errorCode: code,
+            errorData: err.field("data"),
+            session: kept, status, uncertain: status === 408 || status === 499 || status >= 500
+        };
+    }
+    if (status < 200 || status >= 300) {
+        const mayHaveRun = status === 408 || status === 499 || status >= 500 || (status >= 300 && status < 400);
+        return {
+            result: { kind: "null" }, error: `HTTP ${status}: ${Text.clip(text, 300)}`,
+            errorCode: 0, errorData: { kind: "null" }, session: kept, status, uncertain: mayHaveRun
+        };
+    }
+    const respId = answer.get("id");
+    const idOk = respId !== undefined && exactIntId(respId!, id) && answer.get("method") === undefined;
+    if (!answer.isObject() || !idOk || !answer.field("result").isObject()) {
+        // HTTP 2xx with truncated/missing JSON-RPC response (e.g. clean EOF mid-SSE): call may have executed!
+        return {
+            result: { kind: "null" }, error: "It did not answer MCP's JSON-RPC.",
+            errorCode: 0, errorData: { kind: "null" }, session: kept, status, uncertain: true
+        };
+    }
+    return {
+        result: answer.field("result"), error: "", errorCode: 0, errorData: { kind: "null" },
+        session: kept, status, uncertain: false
+    };
 }
-/** Closes an MCP Streamable HTTP session via DELETE when the server assigned a session id. */
-function end(p: Plugin, inside: bool, session: string): void {
+
+function isModernHttpError(code: i64): bool {
+    return code === ERR_HEADER_MISMATCH || code === ERR_MISSING_CAPABILITY || code === ERR_UNSUPPORTED_VERSION;
+}
+
+/** Closes a legacy MCP Streamable HTTP session via DELETE when the server assigned a session id. */
+function end(p: Plugin, inside: bool, session: string, version: string = PROTOCOL): void {
     if (session === "") { return; }
     const at = Http.url(p.address);
     if (at === undefined) { return; }
     let headers = [
-        ({ name: "mcp-protocol-version", value: PROTOCOL } satisfies Header),
+        ({ name: "mcp-protocol-version", value: version } satisfies Header),
         { name: "mcp-session-id", value: session }
     ];
     let secretNames: Vec<string> = ["mcp-session-id"];
-    for (const h of p.headers) { headers.push({ name: h.name, value: h.value }); secretNames.push(h.name); }
+    for (const h of p.headers) {
+        if (isProtocolHeaderName(h.name)) { continue; }
+        headers.push({ name: h.name, value: h.value });
+        secretNames.push(h.name);
+    }
     try {
         const o = TLS.openPublic(at, { method: "DELETE", path: at.target, headers, body: b"" }, 3, inside, secretNames);
         o.incoming.dispose();
     } catch { /* best-effort session teardown */ }
 }
-/** A session with plugin `p`: initialize, then the initialized notification. */
-function begin(p: Plugin, inside: bool): RpcAnswer {
+
+type HttpSessionState = { modern: bool; protocol: string; session: string; };
+
+/** Opens or detects the MCP era for HTTP plugin P: tries remembered era first, else probes 2026-07-28 (`server/discover`)
+ * and falls back to legacy `initialize` (`2025-11-25`/`2025-06-18`) only on non-modern 400/404/405 or -32601. */
+function openHttpEra(p: Plugin, inside: bool, clientCaps: JsonValue): HttpSessionState throws string {
+    const key = httpEraKey(p, inside);
+    const cached = rememberedEra(key);
+    if (cached !== undefined && cached!.modern) {
+        return { modern: true, protocol: cached!.protocol, session: "" };
+    }
+    if (cached !== undefined && !cached!.modern) {
+        const leg = beginLegacyHttp(p, inside, cached!.protocol, clientCaps);
+        if (leg.error === "") { return { modern: false, protocol: leg.protocol, session: leg.session }; }
+        // Only evict cached legacy era if server rejected initialize (400/404/405/-32601), not on 401/403/429/5xx/network.
+        if (leg.status !== 400 && leg.status !== 404 && leg.status !== 405 && leg.errorCode !== Json.RPC_METHOD_NOT_FOUND) {
+            throw `${p.name}: ${leg.error}`;
+        }
+        forgetEra(key);
+    }
+    const probed = rpcRaw(
+        p, inside, "", PROTOCOL_LATEST, true, 1, "server/discover", { kind: "object", keys: [], values: [] }, clientCaps
+    );
+    if (probed.error === "") {
+        const versions = probed.result.field("supportedVersions").list();
+        const chosen = versions.length > 0 ? pickVersion(versions, MODERN_VERSIONS) : PROTOCOL_LATEST;
+        if (chosen === "") { throw `${p.name}: no mutually supported modern MCP version.`; }
+        rememberEra(key, { modern: true, protocol: chosen });
+        return { modern: true, protocol: chosen, session: "" };
+    }
+    if (probed.errorCode === ERR_UNSUPPORTED_VERSION) {
+        const mod = pickVersion(probed.errorData.field("supported").list(), MODERN_VERSIONS);
+        if (mod !== "") {
+            rememberEra(key, { modern: true, protocol: mod });
+            return { modern: true, protocol: mod, session: "" };
+        }
+        throw `${p.name}: ${probed.error}`;
+    }
+    if (isModernHttpError(probed.errorCode)) { throw `${p.name}: ${probed.error}`; }
+    // Restrict legacy fallback per 2026-07-28 spec to non-modern 400/404/405 or JSON-RPC -32601 (never 5xx/429/401/403).
+    const canFallback = probed.status === 400 || probed.status === 404 || probed.status === 405
+        || (probed.status === 200 && probed.errorCode === Json.RPC_METHOD_NOT_FOUND);
+    if (!canFallback) { throw `${p.name}: ${probed.error}`; }
+    const leg = beginLegacyHttp(p, inside, PROTOCOL_2025_11, clientCaps);
+    if (leg.error !== "") { throw `${p.name}: ${leg.error}`; }
+    rememberEra(key, { modern: false, protocol: leg.protocol });
+    return { modern: false, protocol: leg.protocol, session: leg.session };
+}
+
+type LegacyHttpInit = { error: string; session: string; protocol: string; status: i64; errorCode: i64; };
+
+function beginLegacyHttp(p: Plugin, inside: bool, version: string, clientCaps: JsonValue): LegacyHttpInit {
     const info: JsonValue = {
         kind: "object",
         keys: ["name", "version"],
         values: [{ kind: "string", value: "vok" }, { kind: "string", value: "1" }]
     };
-    const begun = rpc(
-        p, inside, "", 1, "initialize",
+    const begun = rpcRaw(
+        p, inside, "", version, false, 1, "initialize",
         {
             kind: "object",
             keys: ["protocolVersion", "capabilities", "clientInfo"],
-            values: [{ kind: "string", value: PROTOCOL }, { kind: "object", keys: [], values: [] }, info]
-        }
+            values: [{ kind: "string", value: version }, clientCaps, info]
+        },
+        clientCaps
     );
-    if (begun.error === "") {
-        rpc(
-            p, inside, begun.session, -1, "notifications/initialized", { kind: "object", keys: [], values: [] }
-        );
+    if (begun.error !== "") {
+        return { error: begun.error, session: begun.session, protocol: version, status: begun.status, errorCode: begun.errorCode };
     }
-    return begun;
+    const negotiated = begun.result.field("protocolVersion").text().trim();
+    const proto = negotiated !== "" ? negotiated : version;
+    void(rpcRaw(
+        p, inside, begun.session, proto, false, -1, "notifications/initialized",
+        { kind: "object", keys: [], values: [] }, clientCaps
+    ));
+    return { error: "", session: begun.session, protocol: proto, status: begun.status, errorCode: 0 };
 }
 /** A name a model API accepts for tool TOOL of plugin NAME: NAME_TOOL in [a-zA-Z0-9_], at most 64 characters. */
 export function toolName(name: string, tool: string): string { return Rpc.toolName(name, tool); }
@@ -216,31 +646,257 @@ function parseToolPage(name: string, listed: JsonValue, out: mut Vec<RemoteTool>
     }
 }
 
+/** Sends a read-only HTTP RPC with automatic cache eviction if a remembered modern server downgraded to legacy. */
+function rpcReadWithEvict(
+    p: Plugin, inside: bool, st: mut HttpSessionState, id: i64, method: string, params: JsonValue, caps: JsonValue
+): RpcAnswer throws string {
+    const first = rpcRaw(p, inside, st.session, st.protocol, st.modern, id, method, params, caps);
+    if (first.error === "" || !st.modern || isModernHttpError(first.errorCode)) { return first; }
+    const downgrade = first.status === 400 || first.status === 404 || first.status === 405;
+    if (!downgrade) { return first; }
+    forgetEra(httpEraKey(p, inside));
+    const reopened = openHttpEra(p, inside, caps);
+    st = reopened;
+    return rpcRaw(p, inside, st.session, st.protocol, st.modern, id, method, params, caps);
+}
+
 /** Discover protocol tool declarations once, retaining the server's original names. */
 export function discover(p: Plugin, inside: bool = false): Vec<RemoteTool> throws string {
-    const s = begin(p, inside);
-    if (s.error !== "") { throw `${p.name}: ${s.error}`; }
+    const caps: JsonValue = { kind: "object", keys: [], values: [] };
+    let st = openHttpEra(p, inside, caps);
     try {
         let out: Vec<RemoteTool> = [];
         let rawNames: Vec<string> = [];
+        let seenCursors: Vec<string> = [];
         let cursor = "";
         for (const page of range(0, MOST_PAGES)) {
             let params: JsonValue = { kind: "object", keys: [], values: [] };
             if (cursor !== "") {
                 params = { kind: "object", keys: ["cursor"], values: [{ kind: "string", value: cursor }] };
             }
-            const listed = rpc(p, inside, s.session, 2 + page, "tools/list", params);
+            const listed = rpcReadWithEvict(p, inside, st, 2 + page, "tools/list", params, caps);
             if (listed.error !== "") { throw `${p.name}: ${listed.error}`; }
             parseToolPage(p.name, listed.result, out, rawNames);
-            cursor = listed.result.field("nextCursor").text();
+            cursor = nextPageCursor(p.name, "tools/list", listed.result, seenCursors);
             if (cursor === "") { break; }
         }
         if (cursor !== "") { throw `${p.name} lists more than ${MOST_PAGES} pages of tools.`; }
         if (out.length === 0) { throw `${p.name} lists no tools.`; }
         return out;
     } finally {
-        end(p, inside, s.session);
+        if (!st.modern) { end(p, inside, st.session, st.protocol); }
     }
+}
+
+/** Lists resources exposed by an HTTP MCP server (`resources/list`, paginated). */
+export function listResources(p: Plugin, inside: bool = false): Vec<Resource> throws string {
+    const caps: JsonValue = { kind: "object", keys: [], values: [] };
+    let st = openHttpEra(p, inside, caps);
+    try {
+        let out: Vec<Resource> = [];
+        let seenCursors: Vec<string> = [];
+        let cursor = "";
+        for (const page of range(0, MOST_PAGES)) {
+            let params: JsonValue = { kind: "object", keys: [], values: [] };
+            if (cursor !== "") { params = { kind: "object", keys: ["cursor"], values: [{ kind: "string", value: cursor }] }; }
+            const listed = rpcReadWithEvict(p, inside, st, 2 + page, "resources/list", params, caps);
+            if (listed.error !== "") { throw `${p.name}: ${listed.error}`; }
+            parseResourcesPage(listed.result, out);
+            cursor = nextPageCursor(p.name, "resources/list", listed.result, seenCursors);
+            if (cursor === "") { break; }
+        }
+        if (cursor !== "") { throw `${p.name} lists more than ${MOST_PAGES} pages of resources.`; }
+        return out;
+    } finally {
+        if (!st.modern) { end(p, inside, st.session, st.protocol); }
+    }
+}
+
+/** Lists resource URI templates exposed by an HTTP MCP server (`resources/templates/list`, paginated). */
+export function listResourceTemplates(p: Plugin, inside: bool = false): Vec<ResourceTemplate> throws string {
+    const caps: JsonValue = { kind: "object", keys: [], values: [] };
+    let st = openHttpEra(p, inside, caps);
+    try {
+        let out: Vec<ResourceTemplate> = [];
+        let seenCursors: Vec<string> = [];
+        let cursor = "";
+        for (const page of range(0, MOST_PAGES)) {
+            let params: JsonValue = { kind: "object", keys: [], values: [] };
+            if (cursor !== "") { params = { kind: "object", keys: ["cursor"], values: [{ kind: "string", value: cursor }] }; }
+            const listed = rpcReadWithEvict(p, inside, st, 2 + page, "resources/templates/list", params, caps);
+            if (listed.error !== "") { throw `${p.name}: ${listed.error}`; }
+            parseTemplatesPage(listed.result, out);
+            cursor = nextPageCursor(p.name, "resources/templates/list", listed.result, seenCursors);
+            if (cursor === "") { break; }
+        }
+        if (cursor !== "") { throw `${p.name} lists more than ${MOST_PAGES} pages of resource templates.`; }
+        return out;
+    } finally {
+        if (!st.modern) { end(p, inside, st.session, st.protocol); }
+    }
+}
+
+/** Reads resource URI from an HTTP MCP server (`resources/read`), supporting 2026-07-28 MRTR elicitation. */
+export function readResource(
+    p: Plugin, inside: bool, uri: string, onElicit: Option<ElicitHandler> = undefined
+): Vec<ResourceContent> throws string {
+    let st = openHttpEra(p, inside, clientCapabilitiesFor(onElicit));
+    let seq: i64 = 2;
+    try {
+        const res = runMrtrLoop(
+            p.name, st.modern,
+            { kind: "object", keys: ["uri"], values: [{ kind: "string", value: uri }] },
+            onElicit,
+            (params, caps): JsonValue throws string => {
+                const id = seq;
+                seq += 1;
+                const ans = rpcRaw(p, inside, st.session, st.protocol, st.modern, id, "resources/read", params, caps);
+                if (ans.error !== "") { throw `${p.name}: ${ans.error}`; }
+                return ans.result;
+            }
+        );
+        return parseResourceContents(p.name, res);
+    } finally {
+        if (!st.modern) { end(p, inside, st.session, st.protocol); }
+    }
+}
+
+/** Lists prompt templates exposed by an HTTP MCP server (`prompts/list`, paginated). */
+export function listPrompts(p: Plugin, inside: bool = false): Vec<Prompt> throws string {
+    const caps: JsonValue = { kind: "object", keys: [], values: [] };
+    let st = openHttpEra(p, inside, caps);
+    try {
+        let out: Vec<Prompt> = [];
+        let seenCursors: Vec<string> = [];
+        let cursor = "";
+        for (const page of range(0, MOST_PAGES)) {
+            let params: JsonValue = { kind: "object", keys: [], values: [] };
+            if (cursor !== "") { params = { kind: "object", keys: ["cursor"], values: [{ kind: "string", value: cursor }] }; }
+            const listed = rpcReadWithEvict(p, inside, st, 2 + page, "prompts/list", params, caps);
+            if (listed.error !== "") { throw `${p.name}: ${listed.error}`; }
+            parsePromptsPage(listed.result, out);
+            cursor = nextPageCursor(p.name, "prompts/list", listed.result, seenCursors);
+            if (cursor === "") { break; }
+        }
+        if (cursor !== "") { throw `${p.name} lists more than ${MOST_PAGES} pages of prompts.`; }
+        return out;
+    } finally {
+        if (!st.modern) { end(p, inside, st.session, st.protocol); }
+    }
+}
+
+/** Renders prompt NAME with ARGUMENTS from an HTTP MCP server (`prompts/get`), supporting MRTR elicitation. */
+export function getPrompt(
+    p: Plugin, inside: bool, name: string, arguments: JsonValue, onElicit: Option<ElicitHandler> = undefined
+): PromptResult throws string {
+    let st = openHttpEra(p, inside, clientCapabilitiesFor(onElicit));
+    let seq: i64 = 2;
+    const baseParams: JsonValue = arguments.isObject()
+        ? { kind: "object", keys: ["name", "arguments"], values: [{ kind: "string", value: name }, arguments] }
+        : { kind: "object", keys: ["name"], values: [{ kind: "string", value: name }] };
+    try {
+        const res = runMrtrLoop(
+            p.name, st.modern, baseParams, onElicit,
+            (params, caps): JsonValue throws string => {
+                const id = seq;
+                seq += 1;
+                const ans = rpcRaw(p, inside, st.session, st.protocol, st.modern, id, "prompts/get", params, caps);
+                if (ans.error !== "") { throw `${p.name}: ${ans.error}`; }
+                return ans.result;
+            }
+        );
+        return parsePromptResult(res);
+    } finally {
+        if (!st.modern) { end(p, inside, st.session, st.protocol); }
+    }
+}
+
+/** Subscribes incrementally to 2026-07-28 `subscriptions/listen` change notifications over Streamable HTTP SSE until
+ * ONCHANGE returns false or the stream ends. Streams event-by-event via `incoming.event()` without buffering to EOF. */
+export function listenChanges(
+    p: Plugin, inside: bool, onChange: (c: ChangeSet) => bool, resourceUris: Vec<string> = []
+): void throws string {
+    const at = Http.url(p.address);
+    if (at === undefined) { throw `The address must use HTTP or HTTPS: ${p.address}`; }
+    let uriItems: Vec<JsonValue> = [];
+    for (const u of resourceUris) { uriItems.push({ kind: "string", value: u }); }
+    let nKeys = ["toolsListChanged", "resourcesListChanged", "promptsListChanged"];
+    let nVals: Vec<JsonValue> = [{ kind: "boolean", value: true }, { kind: "boolean", value: true }, { kind: "boolean", value: true }];
+    if (uriItems.length > 0) {
+        nKeys.push("resourceSubscriptions");
+        nVals.push({ kind: "array", items: uriItems });
+    }
+    const params = withModernMeta(
+        { kind: "object", keys: ["notifications"], values: [{ kind: "object", keys: nKeys, values: nVals }] },
+        PROTOCOL_LATEST,
+        { kind: "object", keys: [], values: [] }
+    );
+    let headers = [
+        ({ name: "accept", value: "text/event-stream, application/json" } satisfies Header),
+        { name: "content-type", value: "application/json" },
+        { name: "mcp-protocol-version", value: PROTOCOL_LATEST },
+        { name: "mcp-method", value: "subscriptions/listen" }
+    ];
+    let secretNames: Vec<string> = [];
+    for (const h of p.headers) {
+        if (isProtocolHeaderName(h.name)) { continue; }
+        headers.push({ name: h.name, value: h.value });
+        secretNames.push(h.name);
+    }
+    const body = utf8(Json.stringify(Json.rpcCall(Json.ofInteger(1), "subscriptions/listen", params)));
+    const opened = TLS.openPublic(at, { method: "POST", path: at.target, headers, body }, 3, inside, secretNames);
+    let incoming = opened.incoming;
+    try {
+        if (incoming.status < 200 || incoming.status >= 300) {
+            const snippet = Text.clip(string(incoming.restUpTo(4096).valueOr(b"")), 300);
+            throw `${p.name}: subscriptions/listen HTTP ${incoming.status}: ${snippet}`;
+        }
+        const ct = (Http.header(incoming.headers, "content-type") ?? "").asciiLowerCase();
+        if (!ct.includes("text/event-stream")) {
+            const raw = incoming.restUpTo(MOST_BYTES).mapErr(e => `${p.name}: subscriptions/listen cut off: ${e.message}`);
+            const text = raw.isUtf8(0, raw.length) ? string(raw) : "";
+            const parsed = Json.parseUnique(text).maybe();
+            if (parsed !== undefined && parsed!.field("error").isObject()) {
+                throw `${p.name}: ${parsed!.field("error").field("message").text()}`;
+            }
+            throw `${p.name}: subscriptions/listen expected text/event-stream, got ${ct !== "" ? ct : "none"}.`;
+        }
+        let subId = "";
+        while (true) {
+            let ev: Option<Http.Event> = undefined;
+            try { ev = incoming.event(); } catch (e) { throw `${p.name}: subscriptions/listen stream error: ${e.message}`; }
+            if (ev === undefined) { break; }
+            const msg = Json.parseUnique(ev!.data).maybe();
+            if (msg === undefined || !msg!.isObject()) { continue; }
+            if (msg!.field("error").isObject()) {
+                throw `${p.name}: ${msg!.field("error").field("message").text()}`;
+            }
+            const method = msg!.field("method").text();
+            if (method === "notifications/subscriptions/acknowledged") {
+                const sid = msg!.field("params").field("subscriptionId").text();
+                if (sid !== "") { subId = sid; }
+                continue;
+            }
+            const tagged = msg!.field("params").field("_meta").field("io.modelcontextprotocol/subscriptionId").text();
+            if (subId !== "" && tagged !== "" && tagged !== subId) { continue; }
+            const change = notificationToChange(msg!);
+            if (change !== undefined && !onChange(change!)) { break; }
+        }
+    } finally {
+        incoming.dispose();
+    }
+}
+
+function notificationToChange(msg: JsonValue): Option<ChangeSet> {
+    const m = msg.field("method").text();
+    if (m === "notifications/tools/list_changed") { return { tools: true, resources: false, prompts: false, updatedUris: [] }; }
+    if (m === "notifications/resources/list_changed") { return { tools: false, resources: true, prompts: false, updatedUris: [] }; }
+    if (m === "notifications/prompts/list_changed") { return { tools: false, resources: false, prompts: true, updatedUris: [] }; }
+    if (m === "notifications/resources/updated") {
+        const uri = msg.field("params").field("uri").text();
+        return { tools: false, resources: false, prompts: false, updatedUris: uri !== "" ? [uri] : [] };
+    }
+    return undefined;
 }
 
 function parseCallInput(arguments: string): JsonValue throws string {
@@ -273,29 +929,27 @@ function formatToolResult(result: JsonValue): string throws string {
     return said;
 }
 
-function formatCallAnswer(p: Plugin, answer: RpcAnswer): string throws string {
-    if (answer.error !== "") { throw `${p.name}: ${answer.error}`; }
-    return formatToolResult(answer.result);
-}
-
-/** Calls TOOL of plugin `p` reusing a cached session id when the server supports stateful sessions,
- * serializing session initialization via `sessionLock` and re-initializing once on HTTP 404/400. */
+/** Calls TOOL of plugin `p` reusing a cached session (legacy) or stateless 2026-07-28 requests.
+ * Never auto-retries a non-idempotent tool call after send; on broken stream/timeout/408/5xx/truncated 2xx
+ * tells the caller "the call may have happened". */
 function callReusing(
-    p: Plugin, inside: bool, sessionRef: Ref<string>, sessionLock: Task.Channel<bool>, seqRef: Ref<i64>, tool: string, arguments: string
+    p: Plugin, inside: bool, eraRef: Ref<Option<HttpSessionState>>, sessionLock: Task.Channel<bool>, seqRef: Ref<i64>,
+    tool: string, arguments: string, safeToRetry: bool, onElicit: Option<ElicitHandler>
 ): string throws string {
     const input = parseCallInput(arguments);
-    let session = Memory.load(sessionRef);
+    const caps = clientCapabilitiesFor(onElicit);
+    let stOpt = Memory.load(eraRef);
     let initializedHere = false;
-    if (session === "") {
+    if (stOpt === undefined) {
+        using _shield = Task.shield();
         Task.receive(sessionLock);
         try {
-            session = Memory.load(sessionRef);
-            if (session === "") {
-                const s = begin(p, inside);
-                if (s.error !== "") { throw `${p.name}: ${s.error}`; }
-                session = s.session;
+            stOpt = Memory.load(eraRef);
+            if (stOpt === undefined) {
+                const opened = openHttpEra(p, inside, caps);
+                stOpt = opened;
                 initializedHere = true;
-                if (session !== "") { Memory.store(sessionRef, session); }
+                Memory.store(eraRef, stOpt);
             }
         } finally {
             Task.send(sessionLock, true);
@@ -304,38 +958,75 @@ function callReusing(
     const nextId = (): i64 => {
         return Memory.update(seqRef, (cur: mut i64): i64 => { const id = cur; cur += 1; return id; });
     };
-    const params: JsonValue = {
+    const baseParams: JsonValue = {
         kind: "object", keys: ["name", "arguments"], values: [{ kind: "string", value: tool }, input]
     };
-    let answer = rpc(p, inside, session, nextId(), "tools/call", params);
-    if (answer.error !== "" && !initializedHere && (answer.status === 404 || answer.status === 400)) {
-        Task.receive(sessionLock);
-        try {
-            const current = Memory.load(sessionRef);
-            if (current === session || current === "") {
-                Memory.store(sessionRef, "");
-                const s = begin(p, inside);
-                if (s.error !== "") { throw `${p.name}: ${s.error}`; }
-                session = s.session;
-                if (session !== "") { Memory.store(sessionRef, session); }
-            } else {
-                session = current;
+    const res = runMrtrLoop(p.name, stOpt!.modern, baseParams, onElicit, (params, reqCaps): JsonValue throws string => {
+        let st = stOpt!;
+        let answer = rpcRaw(p, inside, st.session, st.protocol, st.modern, nextId(), "tools/call", params, reqCaps);
+        if (!st.modern && answer.error !== "" && !initializedHere && answer.status === 404) {
+            if (!safeToRetry) {
+                using _shield = Task.shield();
+                Task.receive(sessionLock);
+                try {
+                    const cur = Memory.load(eraRef);
+                    if (cur !== undefined && cur!.session === st.session) { Memory.store(eraRef, undefined); }
+                } finally {
+                    Task.send(sessionLock, true);
+                }
+                const note = st.session !== "" ? "HTTP 404 session expired" : "HTTP 404";
+                throw `${p.name}: ${note}; the call may have happened`;
             }
-        } finally {
-            Task.send(sessionLock, true);
+            {
+                using _shield = Task.shield();
+                Task.receive(sessionLock);
+                try {
+                    const cur = Memory.load(eraRef);
+                    if (cur === undefined || cur!.session === st.session) {
+                        const refreshed = openHttpEra(p, inside, reqCaps);
+                        st = refreshed;
+                        Memory.store(eraRef, st);
+                    } else {
+                        st = cur!;
+                    }
+                } finally {
+                    Task.send(sessionLock, true);
+                }
+            }
+            stOpt = st;
+            answer = rpcRaw(p, inside, st.session, st.protocol, st.modern, nextId(), "tools/call", params, reqCaps);
         }
-        answer = rpc(p, inside, session, nextId(), "tools/call", params);
-    }
-    if (answer.session !== "" && answer.session !== session) { Memory.store(sessionRef, answer.session); }
-    return formatCallAnswer(p, answer);
+        if (!st.modern && answer.session !== "" && answer.session !== st.session) {
+            using _shield = Task.shield();
+            Task.receive(sessionLock);
+            try {
+                const cur = Memory.load(eraRef);
+                if (cur !== undefined && cur!.session === st.session) {
+                    st = { ...st, session: answer.session };
+                    stOpt = st;
+                    Memory.store(eraRef, st);
+                }
+            } finally {
+                Task.send(sessionLock, true);
+            }
+        }
+        if (answer.error !== "") {
+            const uncertain = answer.uncertain ? "; the call may have happened" : "";
+            throw `${p.name}: ${answer.error}${uncertain}`;
+        }
+        return answer.result;
+    });
+    return formatToolResult(res);
 }
 
 /** A discovered MCP toolset together with a close hook for its reusable session. */
 export type ToolSession = { tools: Vec<Agent.Tool>; close: () => void; };
 /** Opens a reusable MCP toolset with an explicit `close` hook to release the remote session cleanly. */
-export function openTools(p: Plugin, inside: bool = false): ToolSession throws string {
+export function openTools(
+    p: Plugin, inside: bool = false, onElicit: Option<ElicitHandler> = undefined
+): ToolSession throws string {
     const found = discover(p, inside);
-    const sessionRef = Memory.create<string>("");
+    const eraRef = Memory.create<Option<HttpSessionState>>(undefined);
     const sessionLock = Task.channel<bool>(1);
     Task.send(sessionLock, true);
     const seqRef = Memory.create<i64>(2);
@@ -344,21 +1035,29 @@ export function openTools(p: Plugin, inside: bool = false): ToolSession throws s
     for (const remote of found) {
         const plugin = p;
         const original = remote.name;
+        const safeRetry = remote.readOnly || remote.idempotent;
         const modelName = Rpc.uniqueToolName(p.name, original, usedNames);
         usedNames.push(modelName);
         out.push({ name: modelName, description: remote.description, parameters: remote.parameters,
             readOnly: remote.readOnly, destructive: remote.destructive, idempotent: remote.idempotent,
             requiresApproval: !remote.readOnly, serial: !remote.readOnly,
-            run: arguments => callReusing(plugin, inside, sessionRef, sessionLock, seqRef, original, arguments) });
+            run: arguments => callReusing(plugin, inside, eraRef, sessionLock, seqRef, original, arguments, safeRetry, onElicit) });
     }
     const pluginRef = p;
     return {
         tools: out,
         close: (): void => {
-            const sid = Memory.load(sessionRef);
-            if (sid !== "") {
-                Memory.store(sessionRef, "");
-                end(pluginRef, inside, sid);
+            using _shield = Task.shield();
+            Task.receive(sessionLock);
+            let old: Option<HttpSessionState> = undefined;
+            try {
+                old = Memory.load(eraRef);
+                Memory.store(eraRef, undefined);
+            } finally {
+                Task.send(sessionLock, true);
+            }
+            if (old !== undefined && !old!.modern && old!.session !== "") {
+                end(pluginRef, inside, old!.session, old!.protocol);
             }
         }
     };
@@ -367,21 +1066,36 @@ export function openTools(p: Plugin, inside: bool = false): ToolSession throws s
 export function tools(p: Plugin, inside: bool = false): Vec<Agent.Tool> throws string {
     return openTools(p, inside).tools;
 }
-/** Calls TOOL of plugin `p` with ARGUMENTS (a JSON object's text) in a session of its own and closes the session:
- * the text of its content (its structured content when it has none); a result the server marks isError is the call's error. */
-export function call(p: Plugin, inside: bool, tool: string, arguments: string): string throws string {
+/** Calls TOOL of plugin `p` with ARGUMENTS (a JSON object's text), supporting 2026-07-28 MRTR elicitation and
+ * legacy fallback. Never auto-retries after send. */
+export function callWith(
+    p: Plugin, inside: bool, tool: string, arguments: string, onElicit: Option<ElicitHandler> = undefined
+): string throws string {
     const input = parseCallInput(arguments);
-    const s = begin(p, inside);
-    if (s.error !== "") { throw `${p.name}: ${s.error}`; }
+    const st = openHttpEra(p, inside, clientCapabilitiesFor(onElicit));
+    let seq: i64 = 2;
+    const baseParams: JsonValue = {
+        kind: "object", keys: ["name", "arguments"], values: [{ kind: "string", value: tool }, input]
+    };
     try {
-        const answer = rpc(
-            p, inside, s.session, 2, "tools/call",
-            { kind: "object", keys: ["name", "arguments"], values: [{ kind: "string", value: tool }, input] }
-        );
-        return formatCallAnswer(p, answer);
+        const res = runMrtrLoop(p.name, st.modern, baseParams, onElicit, (params, caps): JsonValue throws string => {
+            const id = seq;
+            seq += 1;
+            const answer = rpcRaw(p, inside, st.session, st.protocol, st.modern, id, "tools/call", params, caps);
+            if (answer.error !== "") {
+                const uncertain = answer.uncertain ? "; the call may have happened" : "";
+                throw `${p.name}: ${answer.error}${uncertain}`;
+            }
+            return answer.result;
+        });
+        return formatToolResult(res);
     } finally {
-        end(p, inside, s.session);
+        if (!st.modern) { end(p, inside, st.session, st.protocol); }
     }
+}
+/** Calls TOOL of plugin `p` with ARGUMENTS (a JSON object's text) and closes any legacy session. */
+export function call(p: Plugin, inside: bool, tool: string, arguments: string): string throws string {
+    return callWith(p, inside, tool, arguments, undefined);
 }
 /** The tools of the enabled plugins of `plugins`, and why each plugin that could not be read was left out. */
 export type Offered = { tools: Vec<Agent.Tool>; problems: Vec<string>; };
@@ -478,11 +1192,11 @@ function cleanText(text: string, limit: i64): string {
     return Text.clip(string(out).trim(), limit);
 }
 
-/** Dispatches one parsed JSON-RPC message against SERVER and TOOLS (transport-independent: HTTP and stdio).
+/** Dispatches one parsed JSON-RPC message against SERVER, TOOLS, and optional HOOKS (resources, prompts).
  * Supports 2026-07-28 (`server/discover`, per-request `_meta`, `resultType`) and legacy `initialize`/`ping`.
  * Returns none for notifications (no `id`). */
-export function dispatchMessage(
-    message: JsonValue, server: Server, tools: Vec<Agent.Tool>
+export function dispatchWith(
+    message: JsonValue, server: Server, tools: Vec<Agent.Tool>, hooks: ServerHooks
 ): Option<JsonValue> {
     if (!message.isObject()) {
         return Json.rpcError({ kind: "null" }, Json.RPC_INVALID_REQUEST, "A request must be a JSON object.");
@@ -513,8 +1227,8 @@ export function dispatchMessage(
             return Json.rpcError(id, Json.RPC_METHOD_NOT_FOUND, "initialize is not supported on revision 2026-07-28; use server/discover.");
         }
     }
-    if (method === "server/discover") { return Json.rpcResult(id, discoverResult(server)); }
-    if (method === "initialize") { return Json.rpcResult(id, initializeResult(params, server)); }
+    if (method === "server/discover") { return Json.rpcResult(id, discoverResult(server, hooks)); }
+    if (method === "initialize") { return Json.rpcResult(id, initializeResult(params, server, hooks)); }
     if (method === "ping") { return Json.rpcResult(id, { kind: "object", keys: [], values: [] }); }
     if (method === "tools/list") {
         let listed = toolList(tools);
@@ -522,6 +1236,143 @@ export function dispatchMessage(
         return Json.rpcResult(id, listed);
     }
     if (method === "tools/call") { return dispatchToolCall(id, params, server, tools, isModern); }
+    return dispatchResourcesOrPrompts(id, method, params, server, hooks, isModern);
+}
+
+/** Dispatches one parsed JSON-RPC message against SERVER and TOOLS (no resources/prompts hooks). */
+export function dispatchMessage(
+    message: JsonValue, server: Server, tools: Vec<Agent.Tool>
+): Option<JsonValue> {
+    return dispatchWith(message, server, tools, emptyHooks());
+}
+
+function serverCapabilitiesJson(hooks: ServerHooks): JsonValue {
+    let keys = ["tools"];
+    let values: Vec<JsonValue> = [
+        { kind: "object", keys: ["listChanged"], values: [{ kind: "boolean", value: false }] }
+    ];
+    if (hooks.resources !== undefined || hooks.resourceTemplates !== undefined || hooks.readResource !== undefined) {
+        keys.push("resources");
+        values.push({ kind: "object", keys: ["listChanged"], values: [{ kind: "boolean", value: false }] });
+    }
+    if (hooks.prompts !== undefined || hooks.getPrompt !== undefined) {
+        keys.push("prompts");
+        values.push({ kind: "object", keys: ["listChanged"], values: [{ kind: "boolean", value: false }] });
+    }
+    return { kind: "object", keys, values };
+}
+
+function dispatchResourcesOrPrompts(
+    id: JsonValue, method: string, params: JsonValue, server: Server, hooks: ServerHooks, isModern: bool
+): JsonValue {
+    const hasResources = hooks.resources !== undefined || hooks.resourceTemplates !== undefined || hooks.readResource !== undefined;
+    const hasPrompts = hooks.prompts !== undefined || hooks.getPrompt !== undefined;
+    if (method === "resources/list" && hasResources) {
+        let items: Vec<JsonValue> = [];
+        const list = hooks.resources !== undefined ? hooks.resources!() : [];
+        for (const r of list) {
+            let k = ["uri", "name"];
+            let v: Vec<JsonValue> = [{ kind: "string", value: r.uri }, { kind: "string", value: r.name }];
+            if (r.title !== "") { k.push("title"); v.push({ kind: "string", value: r.title }); }
+            if (r.description !== "") { k.push("description"); v.push({ kind: "string", value: r.description }); }
+            if (r.mimeType !== "") { k.push("mimeType"); v.push({ kind: "string", value: r.mimeType }); }
+            items.push({ kind: "object", keys: k, values: v });
+        }
+        let res: JsonValue = { kind: "object", keys: ["resources"], values: [{ kind: "array", items }] };
+        if (isModern) { res = withModernResultMeta(res, server, true); }
+        return Json.rpcResult(id, res);
+    }
+    if (method === "resources/templates/list" && hooks.resourceTemplates !== undefined) {
+        let items: Vec<JsonValue> = [];
+        for (const r of hooks.resourceTemplates!()) {
+            let k = ["uriTemplate", "name"];
+            let v: Vec<JsonValue> = [{ kind: "string", value: r.uriTemplate }, { kind: "string", value: r.name }];
+            if (r.title !== "") { k.push("title"); v.push({ kind: "string", value: r.title }); }
+            if (r.description !== "") { k.push("description"); v.push({ kind: "string", value: r.description }); }
+            if (r.mimeType !== "") { k.push("mimeType"); v.push({ kind: "string", value: r.mimeType }); }
+            items.push({ kind: "object", keys: k, values: v });
+        }
+        let res: JsonValue = { kind: "object", keys: ["resourceTemplates"], values: [{ kind: "array", items }] };
+        if (isModern) { res = withModernResultMeta(res, server, true); }
+        return Json.rpcResult(id, res);
+    }
+    if (method === "resources/read" && hooks.readResource !== undefined) {
+        const uri = params.field("uri").text();
+        if (uri === "") { return Json.rpcError(id, Json.RPC_INVALID_PARAMS, "Resource uri is required."); }
+        let read: Vec<ResourceContent> = [];
+        try { read = hooks.readResource!(uri); } catch (why) {
+            return Json.rpcError(id, Json.RPC_INVALID_PARAMS, why);
+        }
+        let contents: Vec<JsonValue> = [];
+        for (const c of read) {
+            let k = ["uri"];
+            let v: Vec<JsonValue> = [{ kind: "string", value: c.uri !== "" ? c.uri : uri }];
+            if (c.mimeType !== "") { k.push("mimeType"); v.push({ kind: "string", value: c.mimeType }); }
+            if (c.blobBase64 !== "") { k.push("blob"); v.push({ kind: "string", value: c.blobBase64 }); }
+            else { k.push("text"); v.push({ kind: "string", value: c.text }); }
+            contents.push({ kind: "object", keys: k, values: v });
+        }
+        let res: JsonValue = { kind: "object", keys: ["contents"], values: [{ kind: "array", items: contents }] };
+        if (isModern) { res = withModernResultMeta(res, server, true); }
+        return Json.rpcResult(id, res);
+    }
+    if (method === "prompts/list" && hasPrompts) {
+        let items: Vec<JsonValue> = [];
+        const list = hooks.prompts !== undefined ? hooks.prompts!() : [];
+        for (const p of list) {
+            let argItems: Vec<JsonValue> = [];
+            for (const a of p.arguments) {
+                argItems.push({
+                    kind: "object",
+                    keys: ["name", "description", "required"],
+                    values: [
+                        { kind: "string", value: a.name },
+                        { kind: "string", value: a.description },
+                        { kind: "boolean", value: a.required }
+                    ]
+                });
+            }
+            let k = ["name", "arguments"];
+            let v: Vec<JsonValue> = [{ kind: "string", value: p.name }, { kind: "array", items: argItems }];
+            if (p.title !== "") { k.push("title"); v.push({ kind: "string", value: p.title }); }
+            if (p.description !== "") { k.push("description"); v.push({ kind: "string", value: p.description }); }
+            items.push({ kind: "object", keys: k, values: v });
+        }
+        let res: JsonValue = { kind: "object", keys: ["prompts"], values: [{ kind: "array", items }] };
+        if (isModern) { res = withModernResultMeta(res, server, true); }
+        return Json.rpcResult(id, res);
+    }
+    if (method === "prompts/get" && hooks.getPrompt !== undefined) {
+        const name = params.field("name").text();
+        if (name === "") { return Json.rpcError(id, Json.RPC_INVALID_PARAMS, "Prompt name is required."); }
+        const rawArgs = params.get("arguments");
+        if (rawArgs !== undefined && rawArgs!.kind !== "null" && !rawArgs!.isObject()) {
+            return Json.rpcError(id, Json.RPC_INVALID_PARAMS, "Prompt arguments must be a JSON object.");
+        }
+        const args: JsonValue = rawArgs !== undefined && rawArgs!.isObject() ? rawArgs! : { kind: "object", keys: [], values: [] };
+        let got: PromptResult;
+        try { got = hooks.getPrompt!(name, args); } catch (why) {
+            return Json.rpcError(id, Json.RPC_INVALID_PARAMS, why);
+        }
+        let msgs: Vec<JsonValue> = [];
+        for (const m of got.messages) {
+            msgs.push({
+                kind: "object",
+                keys: ["role", "content"],
+                values: [
+                    { kind: "string", value: m.role },
+                    { kind: "object", keys: ["type", "text"], values: [{ kind: "string", value: "text" }, { kind: "string", value: m.text }] }
+                ]
+            });
+        }
+        let res: JsonValue = {
+            kind: "object",
+            keys: ["description", "messages"],
+            values: [{ kind: "string", value: got.description }, { kind: "array", items: msgs }]
+        };
+        if (isModern) { res = withModernResultMeta(res, server, false); }
+        return Json.rpcResult(id, res);
+    }
     return Json.rpcError(id, Json.RPC_METHOD_NOT_FOUND, `Unknown method: ${method}`);
 }
 
@@ -571,7 +1422,7 @@ function withModernResultMeta(result: JsonValue, server: Server, cacheable: bool
     return out;
 }
 
-function discoverResult(server: Server): JsonValue {
+function discoverResult(server: Server, hooks: ServerHooks): JsonValue {
     let versions: Vec<JsonValue> = [];
     for (const v of ALL_VERSIONS) { versions.push({ kind: "string", value: v }); }
     const base: JsonValue = {
@@ -579,18 +1430,14 @@ function discoverResult(server: Server): JsonValue {
         keys: ["supportedVersions", "capabilities", "instructions"],
         values: [
             { kind: "array", items: versions },
-            {
-                kind: "object",
-                keys: ["tools"],
-                values: [{ kind: "object", keys: ["listChanged"], values: [{ kind: "boolean", value: false }] }]
-            },
+            serverCapabilitiesJson(hooks),
             { kind: "string", value: server.instructions }
         ]
     };
     return withModernResultMeta(base, server, true);
 }
 
-function initializeResult(params: JsonValue, server: Server): JsonValue {
+function initializeResult(params: JsonValue, server: Server, hooks: ServerHooks): JsonValue {
     const reqVer = params.field("protocolVersion").text().trim();
     const negotiated = LEGACY_VERSIONS.includes(reqVer) ? reqVer : PROTOCOL;
     return {
@@ -598,11 +1445,7 @@ function initializeResult(params: JsonValue, server: Server): JsonValue {
         keys: ["protocolVersion", "capabilities", "serverInfo", "instructions"],
         values: [
             { kind: "string", value: negotiated },
-            {
-                kind: "object",
-                keys: ["tools"],
-                values: [{ kind: "object", keys: ["listChanged"], values: [{ kind: "boolean", value: false }] }]
-            },
+            serverCapabilitiesJson(hooks),
             serverInfoJson(server),
             { kind: "string", value: server.instructions }
         ]
@@ -641,15 +1484,41 @@ function decodeHeaderValue(raw: string): Option<string> {
         if (decoded === undefined || !decoded!.isUtf8(0, decoded!.length)) { return undefined; }
         return string(decoded!);
     }
+    for (const b of utf8(raw)) {
+        if (!(b === 9u || (b >= 32u && b <= 126u))) { return undefined; }
+    }
     return raw;
+}
+
+function headerCount(headers: Vec<Header>, lowerName: string): i64 {
+    let n: i64 = 0;
+    for (const h of headers) { if (h.name.asciiLowerCase() === lowerName) { n += 1; } }
+    return n;
+}
+
+function hasModernEnvelope(request: Http.Request, message: JsonValue): bool {
+    if (message.field("params").field("_meta").get("io.modelcontextprotocol/protocolVersion") !== undefined) { return true; }
+    if (Http.header(request.headers, "mcp-method") !== undefined || Http.header(request.headers, "mcp-name") !== undefined) {
+        return true;
+    }
+    const hv = (Http.header(request.headers, "mcp-protocol-version") ?? "").trim();
+    return MODERN_VERSIONS.includes(hv);
 }
 
 function validateModernHeaders(request: Http.Request, message: JsonValue): Option<JsonValue> {
     const rawId = message.get("id");
     const id: JsonValue = rawId !== undefined && validRpcId(rawId!) ? rawId! : { kind: "null" };
-    const bodyVer = message.field("params").field("_meta").field("io.modelcontextprotocol/protocolVersion").text().trim();
+    if (
+        headerCount(request.headers, "mcp-protocol-version") > 1
+            || headerCount(request.headers, "mcp-method") > 1
+            || headerCount(request.headers, "mcp-name") > 1
+    ) {
+        return Json.rpcError(id, ERR_HEADER_MISMATCH, "Duplicate MCP metadata headers are not allowed.");
+    }
+    const rawBodyVer = message.field("params").field("_meta").get("io.modelcontextprotocol/protocolVersion");
+    const bodyVer = rawBodyVer !== undefined && rawBodyVer!.kind === "string" ? rawBodyVer!.text().trim() : "";
     const hdrVer = (Http.header(request.headers, "mcp-protocol-version") ?? "").trim();
-    if (hdrVer === "" || hdrVer !== bodyVer) {
+    if (hdrVer === "" || bodyVer === "" || hdrVer !== bodyVer) {
         return Json.rpcError(id, ERR_HEADER_MISMATCH, "MCP-Protocol-Version header is missing or does not match body _meta.");
     }
     const hdrMethod = (Http.header(request.headers, "mcp-method") ?? "").trim();
@@ -674,18 +1543,18 @@ function validateModernHeaders(request: Http.Request, message: JsonValue): Optio
     return undefined;
 }
 
-/** One JSON-RPC message to the stateless MCP server `server` whose tools are `tools`, answered with JSON:
- * server/discover, initialize, ping, and the tool list and tool calls (the tool's error is a result the client reads
- * as isError). A notification gets 202 and no answer; batches are not accepted. */
-export function handle(request: Http.Request, server: Server, tools: Vec<Agent.Tool>): Http.Response {
+/** One JSON-RPC message to the stateless MCP server `server` whose tools are `tools` and optional `hooks`. */
+export function handleWith(
+    request: Http.Request, server: Server, tools: Vec<Agent.Tool>, hooks: ServerHooks
+): Http.Response {
     let message: JsonValue = { kind: "null" };
     try { const m = Rpc.rpcMessage(request); message = m; } catch (refused) { return refused; }
-    const isModern = message.field("params").field("_meta").get("io.modelcontextprotocol/protocolVersion") !== undefined;
+    const isModern = hasModernEnvelope(request, message);
     if (isModern) {
         const mismatch = validateModernHeaders(request, message);
         if (mismatch !== undefined) { return Http.json(400, utf8(Json.stringify(mismatch!))); }
     }
-    const reply = dispatchMessage(message, server, tools);
+    const reply = dispatchWith(message, server, tools, hooks);
     if (reply === undefined) {
         return { status: 202, headers: [{ name: "cache-control", value: "no-store" }], body: b"" };
     }
@@ -699,9 +1568,16 @@ export function handle(request: Http.Request, server: Server, tools: Vec<Agent.T
     return Http.json(status, utf8(Json.stringify(reply!)));
 }
 
-/** Runs the MCP server loop over process stdin/stdout until stdin EOF (stdout carries newline-delimited JSON-RPC only). */
-export function serveStdio(
-    server: Server, tools: Vec<Agent.Tool>, onClientName: Option<(name: string) => void> = undefined
+/** One JSON-RPC message to the stateless MCP server `server` whose tools are `tools`, answered with JSON:
+ * server/discover, initialize, ping, and the tool list and tool calls (the tool's error is a result the client reads
+ * as isError). A notification gets 202 and no answer; batches are not accepted. */
+export function handle(request: Http.Request, server: Server, tools: Vec<Agent.Tool>): Http.Response {
+    return handleWith(request, server, tools, emptyHooks());
+}
+
+/** Runs the MCP server loop over process stdin/stdout until stdin EOF with optional resource/prompt hooks. */
+export function serveStdioWith(
+    server: Server, tools: Vec<Agent.Tool>, hooks: ServerHooks, onClientName: Option<(name: string) => void> = undefined
 ): i64 throws string {
     const stdin = sys.stdin().mapErr(e => `cannot open stdin: ${e.reason()}`);
     let stdoutOpt: Option<Stream> = undefined;
@@ -739,7 +1615,7 @@ export function serveStdio(
                 const cname = extractClientName(msg);
                 if (cname !== "") { clientNamed = true; onClientName!(cname); }
             }
-            const reply = dispatchMessage(msg, server, tools);
+            const reply = dispatchWith(msg, server, tools, hooks);
             if (reply !== undefined) {
                 try { void(stdout.write(utf8(`${Json.stringify(reply!)}\n`))); } catch { break; }
             }
@@ -749,6 +1625,13 @@ export function serveStdio(
         stdout.dispose();
     }
     return 0;
+}
+
+/** Runs the MCP server loop over process stdin/stdout until stdin EOF (stdout carries newline-delimited JSON-RPC only). */
+export function serveStdio(
+    server: Server, tools: Vec<Agent.Tool>, onClientName: Option<(name: string) => void> = undefined
+): i64 throws string {
+    return serveStdioWith(server, tools, emptyHooks(), onClientName);
 }
 
 function extractClientName(msg: JsonValue): string {
@@ -777,7 +1660,11 @@ function eraKey(spec: LocalServer): string {
 function rememberedEra(key: string): Option<RememberedEra> { return Memory.load(ERA_CACHE).get(key); }
 
 function rememberEra(key: string, era: RememberedEra): void {
-    Memory.update(ERA_CACHE, (m: mut Map<string, RememberedEra>): bool => { m.set(key, era); return true; });
+    Memory.update(ERA_CACHE, (m: mut Map<string, RememberedEra>): bool => {
+        if (!m.has(key) && m.size() >= MAX_ERA_CACHE) { m = new Map<string, RememberedEra>(); }
+        m.set(key, era);
+        return true;
+    });
 }
 
 function forgetEra(key: string): void {
@@ -817,7 +1704,10 @@ type StdioMeta = {
 };
 type StdioAnswer = { ok: bool; result: JsonValue; error: string; };
 type StdioCmd =
-    | { kind: "request"; method: string; params: JsonValue; timeoutMs: i64; retryable: bool; reply: Task.Channel<StdioAnswer>; }
+    | {
+        kind: "request"; method: string; params: JsonValue; timeoutMs: i64; retryable: bool;
+        clientCaps: JsonValue; onElicit: Option<ElicitHandler>; reply: Task.Channel<StdioAnswer>;
+      }
     | { kind: "notify"; method: string; params: JsonValue; reply: Task.Channel<string>; }
     | { kind: "close"; reply: Task.Channel<bool>; };
 
@@ -832,6 +1722,7 @@ export type StdioClient = {
     actor: Task.Task<bool>;
     meta: Ref<StdioMeta>;
     stderr: Ref<bytes>;
+    changes: Ref<ChangeSet>;
     waiterSeq: Ref<i64>;
     waiters: Ref<Vec<AnswerWaiter>>;
     notifyWaiters: Ref<Vec<NotifyWaiter>>;
@@ -1079,10 +1970,28 @@ type StdioReply = {
     written: bool;
 };
 
+function recordChange(changesRef: Ref<ChangeSet>, msg: JsonValue): void {
+    const ch = notificationToChange(msg);
+    if (ch === undefined) { return; }
+    const got = ch!;
+    Memory.update(changesRef, (cur: mut ChangeSet): bool => {
+        if (got.tools) { cur.tools = true; }
+        if (got.resources) { cur.resources = true; }
+        if (got.prompts) { cur.prompts = true; }
+        for (const u of got.updatedUris) {
+            if (cur.updatedUris.length < MAX_UPDATED_URIS && !cur.updatedUris.includes(u)) {
+                cur.updatedUris.push(u);
+            }
+        }
+        return true;
+    });
+}
+
 function sendStdioRpc(
-    spec: LocalServer, proc: mut StdioProc, id: i64, method: string, params: JsonValue, timeoutMs: i64, modern: bool
+    spec: LocalServer, proc: mut StdioProc, id: i64, method: string, params: JsonValue, timeoutMs: i64, modern: bool,
+    changesRef: Ref<ChangeSet>, onElicit: Option<ElicitHandler>
 ): StdioReply {
-    const deadline = Task.now() + timeoutMs;
+    let deadline = Task.now() + timeoutMs;
     const req = Json.rpcCall(Json.ofInteger(id), method, params);
     const writeMs = timeoutMs < 5000 ? timeoutMs : 5000;
     try {
@@ -1090,11 +1999,12 @@ function sendStdioRpc(
     } catch (why) {
         return {
             ok: false, result: { kind: "null" }, errorCode: 0, errorMessage: "", errorData: { kind: "null" },
-            transportError: why, timedOut: why.asciiLowerCase().includes("timed out"), flood: false, written: false
+            transportError: why, timedOut: why.asciiLowerCase().includes("timed out"), flood: false, written: true
         };
     }
     let totalBytes: i64 = 0;
     let skipped: i64 = 0;
+    let elicitRounds: i64 = 0;
     while (true) {
         const left = deadline - Task.now();
         if (left <= 0) {
@@ -1174,8 +2084,42 @@ function sendStdioRpc(
                 transportError: "", timedOut: false, flood: false, written: true
             };
         }
-        // Only on legacy revisions may servers send JSON-RPC requests; reply -32601 so they do not deadlock.
+        if (msgId === undefined && hasMethod) {
+            recordChange(changesRef, msg);
+        }
+        // Only on legacy revisions may servers send JSON-RPC requests; handle elicitation/create or reply -32601.
         if (!modern && msgId !== undefined && validRpcId(msgId!) && msg.field("method").text() !== "") {
+            const srvMethod = msg.field("method").text();
+            if (srvMethod === "elicitation/create" && onElicit !== undefined && elicitRounds < MAX_MRTR_ROUNDS) {
+                elicitRounds += 1;
+                const rawParams = msg.field("params");
+                let eReqOpt: Option<ElicitRequest> = undefined;
+                let parseErr = "";
+                try { eReqOpt = parseElicitRequest(spec.name, rawParams); } catch (why) { parseErr = why; }
+                if (eReqOpt === undefined) {
+                    const errReply = Json.rpcError(msgId!, Json.RPC_INVALID_PARAMS, parseErr);
+                    try { writeStdioFrame(proc, errReply, WRITE_SHORT_MS); } catch (why) {
+                        return {
+                            ok: false, result: { kind: "null" }, errorCode: 0, errorMessage: "", errorData: { kind: "null" },
+                            transportError: why, timedOut: false, flood: false, written: true
+                        };
+                    }
+                    continue;
+                }
+                const eReq = eReqOpt!;
+                const tBefore = Task.now();
+                const eAns = onElicit!(eReq);
+                // Pause the RPC deadline during human elicitation think-time.
+                deadline += Task.now() - tBefore;
+                const reply = Json.rpcResult(msgId!, encodeElicitResponse(eReq.mode, eAns));
+                try { writeStdioFrame(proc, reply, WRITE_SHORT_MS); } catch (why) {
+                    return {
+                        ok: false, result: { kind: "null" }, errorCode: 0, errorMessage: "", errorData: { kind: "null" },
+                        transportError: why, timedOut: false, flood: false, written: true
+                    };
+                }
+                continue;
+            }
             const reply = Json.rpcError(msgId!, Json.RPC_METHOD_NOT_FOUND, "Client does not handle this server request.");
             try { writeStdioFrame(proc, reply, WRITE_SHORT_MS); } catch {}
         }
@@ -1213,7 +2157,9 @@ function effectiveTimeout(spec: LocalServer): i64 {
     return t > 0 ? t : DEFAULT_TIMEOUT_MS;
 }
 
-function negotiateStdio(spec: LocalServer, state: mut StdioState, stderrRef: Ref<bytes>): void throws string {
+function negotiateStdio(
+    spec: LocalServer, state: mut StdioState, stderrRef: Ref<bytes>, changesRef: Ref<ChangeSet>, initCaps: JsonValue
+): void throws string {
     const timeoutMs = effectiveTimeout(spec);
     const probeMs = timeoutMs < PROBE_MAX_MS ? timeoutMs : PROBE_MAX_MS;
     const graceMs = spec.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS;
@@ -1223,7 +2169,7 @@ function negotiateStdio(spec: LocalServer, state: mut StdioState, stderrRef: Ref
     let proc = state.proc!;
     if (cached !== undefined && !cached!.modern) {
         try {
-            legacyHandshakeStdio(spec, proc, state, stderrRef, cached!.protocol, timeoutMs, key);
+            legacyHandshakeStdio(spec, proc, state, stderrRef, changesRef, cached!.protocol, timeoutMs, key, initCaps);
             return;
         } catch {
             // Cached legacy server may have been upgraded to modern-only: evict cache and re-probe once.
@@ -1240,8 +2186,8 @@ function negotiateStdio(spec: LocalServer, state: mut StdioState, stderrRef: Ref
     const wantVer = cached !== undefined ? cached!.protocol : PROTOCOL_LATEST;
     const probeId = state.nextId;
     state.nextId += 1;
-    const discoverParams = withModernMeta({ kind: "object", keys: [], values: [] }, wantVer, { kind: "object", keys: [], values: [] });
-    const probed = sendStdioRpc(spec, proc, probeId, "server/discover", discoverParams, probeMs, true);
+    const discoverParams = withModernMeta({ kind: "object", keys: [], values: [] }, wantVer, initCaps);
+    const probed = sendStdioRpc(spec, proc, probeId, "server/discover", discoverParams, probeMs, true, changesRef, undefined);
     if (probed.ok) {
         const versions = probed.result.field("supportedVersions").list();
         const chosen = versions.length > 0 ? pickVersion(versions, MODERN_VERSIONS) : wantVer;
@@ -1270,8 +2216,8 @@ function negotiateStdio(spec: LocalServer, state: mut StdioState, stderrRef: Ref
         if (mod !== "") {
             const retryId = state.nextId;
             state.nextId += 1;
-            const retryParams = withModernMeta({ kind: "object", keys: [], values: [] }, mod, { kind: "object", keys: [], values: [] });
-            const retry = sendStdioRpc(spec, proc, retryId, "server/discover", retryParams, timeoutMs, true);
+            const retryParams = withModernMeta({ kind: "object", keys: [], values: [] }, mod, initCaps);
+            const retry = sendStdioRpc(spec, proc, retryId, "server/discover", retryParams, timeoutMs, true, changesRef, undefined);
             if (!retry.ok) {
                 const exitInfo = stopStdioProc(proc, graceMs, forceMs, true);
                 state.proc = undefined;
@@ -1304,11 +2250,12 @@ function negotiateStdio(spec: LocalServer, state: mut StdioState, stderrRef: Ref
         proc = spawnStdioProc(spec, stderrRef);
         state.proc = proc;
     }
-    legacyHandshakeStdio(spec, proc, state, stderrRef, PROTOCOL_2025_11, timeoutMs, key);
+    legacyHandshakeStdio(spec, proc, state, stderrRef, changesRef, PROTOCOL_2025_11, timeoutMs, key, initCaps);
 }
 
 function legacyHandshakeStdio(
-    spec: LocalServer, proc: mut StdioProc, state: mut StdioState, stderrRef: Ref<bytes>, version: string, timeoutMs: i64, key: string
+    spec: LocalServer, proc: mut StdioProc, state: mut StdioState, stderrRef: Ref<bytes>, changesRef: Ref<ChangeSet>,
+    version: string, timeoutMs: i64, key: string, initCaps: JsonValue
 ): void throws string {
     const graceMs = spec.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS;
     const forceMs = spec.forceKillMs ?? DEFAULT_FORCE_KILL_MS;
@@ -1319,11 +2266,11 @@ function legacyHandshakeStdio(
         keys: ["protocolVersion", "capabilities", "clientInfo"],
         values: [
             { kind: "string", value: version },
-            { kind: "object", keys: [], values: [] },
+            initCaps,
             { kind: "object", keys: ["name", "version"], values: [{ kind: "string", value: "vok" }, { kind: "string", value: "1" }] }
         ]
     };
-    const reply = sendStdioRpc(spec, proc, id, "initialize", initParams, timeoutMs, false);
+    const reply = sendStdioRpc(spec, proc, id, "initialize", initParams, timeoutMs, false, changesRef, undefined);
     if (!reply.ok) {
         forgetEra(key);
         const exitInfo = stopStdioProc(proc, graceMs, forceMs, true);
@@ -1369,7 +2316,7 @@ function publishMeta(metaRef: Ref<StdioMeta>, st: StdioState): void {
 }
 
 function ensureStdioLive(
-    spec: LocalServer, state: mut StdioState, stderrRef: Ref<bytes>, metaRef: Ref<StdioMeta>
+    spec: LocalServer, state: mut StdioState, stderrRef: Ref<bytes>, metaRef: Ref<StdioMeta>, changesRef: Ref<ChangeSet>, initCaps: JsonValue
 ): void throws string {
     if (state.closed) { throw `${spec.name}: stdio client is closed.`; }
     if (state.proc !== undefined && state.proc!.alive) { return; }
@@ -1391,7 +2338,7 @@ function ensureStdioLive(
             const proc = spawnStdioProc(spec, stderrRef);
             state.proc = proc;
             publishMeta(metaRef, state);
-            negotiateStdio(spec, state, stderrRef);
+            negotiateStdio(spec, state, stderrRef, changesRef, initCaps);
             publishMeta(metaRef, state);
             return;
         } catch (why) {
@@ -1404,8 +2351,8 @@ function ensureStdioLive(
 }
 
 function handleActorRequest(
-    spec: LocalServer, st: mut StdioState, stderrRef: Ref<bytes>, metaRef: Ref<StdioMeta>,
-    method: string, params: JsonValue, timeoutMs: i64, retryable: bool
+    spec: LocalServer, st: mut StdioState, stderrRef: Ref<bytes>, metaRef: Ref<StdioMeta>, changesRef: Ref<ChangeSet>,
+    initCaps: JsonValue, method: string, params: JsonValue, timeoutMs: i64, retryable: bool, clientCaps: JsonValue, onElicit: Option<ElicitHandler>
 ): StdioAnswer {
     const limit = timeoutMs > 0 ? timeoutMs : effectiveTimeout(spec);
     const graceMs = spec.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS;
@@ -1414,17 +2361,15 @@ function handleActorRequest(
     let attempts: i64 = 0;
     while (true) {
         try {
-            ensureStdioLive(spec, st, stderrRef, metaRef);
+            ensureStdioLive(spec, st, stderrRef, metaRef, changesRef, initCaps);
         } catch (why) {
             return { ok: false, result: { kind: "null" }, error: why };
         }
         let proc = st.proc!;
         const id = st.nextId;
         st.nextId += 1;
-        const sentParams = st.modern
-            ? withModernMeta(params, st.protocol, { kind: "object", keys: [], values: [] })
-            : params;
-        const reply = sendStdioRpc(spec, proc, id, method, sentParams, limit, st.modern);
+        const sentParams = st.modern ? withModernMeta(params, st.protocol, clientCaps) : params;
+        const reply = sendStdioRpc(spec, proc, id, method, sentParams, limit, st.modern, changesRef, onElicit);
         if (reply.ok) {
             st.proc = proc;
             st.consecutiveFailures = 0;
@@ -1451,7 +2396,8 @@ function handleActorRequest(
 }
 
 function runStdioActor(
-    spec: LocalServer, inbox: Task.Channel<StdioCmd>, metaRef: Ref<StdioMeta>, stderrRef: Ref<bytes>, ready: Task.Channel<string>
+    spec: LocalServer, inbox: Task.Channel<StdioCmd>, metaRef: Ref<StdioMeta>, stderrRef: Ref<bytes>,
+    changesRef: Ref<ChangeSet>, initCaps: JsonValue, ready: Task.Channel<string>
 ): bool {
     const graceMs = spec.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS;
     const forceMs = spec.forceKillMs ?? DEFAULT_FORCE_KILL_MS;
@@ -1471,7 +2417,7 @@ function runStdioActor(
         const proc = spawnStdioProc(spec, stderrRef);
         st.proc = proc;
         publishMeta(metaRef, st);
-        negotiateStdio(spec, st, stderrRef);
+        negotiateStdio(spec, st, stderrRef, changesRef, initCaps);
         publishMeta(metaRef, st);
         void(Task.respond(ready, ""));
     } catch (why) {
@@ -1491,14 +2437,16 @@ function runStdioActor(
         const cmd = next!;
         switch (cmd.kind) {
             case "request": {
-                const ans = handleActorRequest(spec, st, stderrRef, metaRef, cmd.method, cmd.params, cmd.timeoutMs, cmd.retryable);
+                const ans = handleActorRequest(
+                    spec, st, stderrRef, metaRef, changesRef, initCaps, cmd.method, cmd.params, cmd.timeoutMs, cmd.retryable, cmd.clientCaps, cmd.onElicit
+                );
                 void(Task.respond(cmd.reply, ans));
                 break;
             }
             case "notify": {
                 let err = "";
                 try {
-                    ensureStdioLive(spec, st, stderrRef, metaRef);
+                    ensureStdioLive(spec, st, stderrRef, metaRef, changesRef, initCaps);
                     let proc = st.proc!;
                     try {
                         writeStdioFrame(proc, Json.rpcNotice(cmd.method, cmd.params), WRITE_SHORT_MS);
@@ -1539,19 +2487,27 @@ function runStdioActor(
 
 /** Launches a local MCP server over stdio owned by an isolated actor task, drains stderr separately,
  * and negotiates 2026-07-28 with remembered legacy fallback. */
-export function connectStdio(spec: LocalServer): StdioClient throws string {
+export function connectStdio(spec: LocalServer, advertiseElicit: bool = false): StdioClient throws string {
     const inbox = Task.channel<StdioCmd>(32);
     const meta = Memory.create<StdioMeta>({ pid: 0, protocol: PROTOCOL_LATEST, restarts: 0, closed: false });
     const stderr = Memory.create<bytes>(b"");
+    const changes = Memory.create<ChangeSet>(emptyChanges());
     const ready = Task.channel<string>(1);
-    const actor = Task.spawn((): bool => runStdioActor(spec, inbox, meta, stderr, ready));
+    const initCaps: JsonValue = advertiseElicit
+        ? {
+            kind: "object",
+            keys: ["elicitation"],
+            values: [{ kind: "object", keys: ["form", "url"], values: [{ kind: "object", keys: [], values: [] }, { kind: "object", keys: [], values: [] }] }]
+          }
+        : { kind: "object", keys: [], values: [] };
+    const actor = Task.spawn((): bool => runStdioActor(spec, inbox, meta, stderr, changes, initCaps, ready));
     const err = Task.receive(ready) ?? `${spec.name}: stdio actor stopped during startup.`;
     if (err !== "") {
         void Task.ended(actor);
         throw err;
     }
     return {
-        spec, inbox, actor, meta, stderr,
+        spec, inbox, actor, meta, stderr, changes,
         waiterSeq: Memory.create<i64>(1),
         waiters: Memory.create<Vec<AnswerWaiter>>([]),
         notifyWaiters: Memory.create<Vec<NotifyWaiter>>([])
@@ -1576,17 +2532,18 @@ function dropNotifyWaiter(ref: Ref<Vec<NotifyWaiter>>, seq: i64): void {
     });
 }
 
-/** Sends one JSON-RPC request over stdio. A tool call is never sent twice automatically; on crash or timeout after
- * transmission, the error reports that the call may have happened. */
-export function StdioClient.request(
-    self: StdioClient, method: string, params: JsonValue, timeoutMs: i64 = 0, retryable: bool = false
+function sendClientRequest(
+    self: StdioClient, method: string, params: JsonValue, timeoutMs: i64, retryable: bool,
+    clientCaps: JsonValue, onElicit: Option<ElicitHandler>
 ): JsonValue throws string {
     if (Memory.load(self.meta).closed) { throw `${self.spec.name}: stdio client is closed.`; }
     const reply = Task.channel<StdioAnswer>(1);
     const seq = nextWaiterSeq(self.waiterSeq);
     Memory.update(self.waiters, (list: mut Vec<AnswerWaiter>): bool => { list.push({ seq, ch: reply }); return true; });
     try {
-        if (Memory.load(self.meta).closed || !Task.send(self.inbox, { kind: "request", method, params, timeoutMs, retryable, reply })) {
+        if (Memory.load(self.meta).closed || !Task.send(self.inbox, {
+            kind: "request", method, params, timeoutMs, retryable, clientCaps, onElicit, reply
+        })) {
             throw `${self.spec.name}: stdio client is closed.`;
         }
         const ans = Task.receive(reply);
@@ -1596,6 +2553,14 @@ export function StdioClient.request(
     } finally {
         dropAnswerWaiter(self.waiters, seq);
     }
+}
+
+/** Sends one JSON-RPC request over stdio. A tool call is never sent twice automatically; on crash or timeout after
+ * transmission, the error reports that the call may have happened. */
+export function StdioClient.request(
+    self: StdioClient, method: string, params: JsonValue, timeoutMs: i64 = 0, retryable: bool = false
+): JsonValue throws string {
+    return sendClientRequest(self, method, params, timeoutMs, retryable, { kind: "object", keys: [], values: [] }, undefined);
 }
 
 /** Sends a JSON-RPC notification to the local MCP server (expects no reply). */
@@ -1638,15 +2603,113 @@ export function StdioClient.discoverTools(self: StdioClient): Vec<RemoteTool> th
     return out;
 }
 
-/** Calls TOOL on this stdio MCP server with JSON object ARGUMENTS. Never auto-retried after send. */
-export function StdioClient.callTool(self: StdioClient, tool: string, arguments: string): string throws string {
+/** Calls TOOL on this stdio MCP server with JSON object ARGUMENTS, supporting 2026-07-28 MRTR and legacy
+ * `elicitation/create`. Never auto-retried after send. */
+export function StdioClient.callToolWith(
+    self: StdioClient, tool: string, arguments: string, onElicit: Option<ElicitHandler> = undefined
+): string throws string {
     const input = parseCallInput(arguments);
-    const params: JsonValue = {
+    const baseParams: JsonValue = {
         kind: "object",
         keys: ["name", "arguments"],
         values: [{ kind: "string", value: tool }, input]
     };
-    return formatToolResult(self.request("tools/call", params, 0, false));
+    const isModern = MODERN_VERSIONS.includes(self.protocol());
+    const res = runMrtrLoop(self.spec.name, isModern, baseParams, onElicit, (params, caps): JsonValue throws string => {
+        return sendClientRequest(self, "tools/call", params, 0, false, caps, onElicit);
+    });
+    return formatToolResult(res);
+}
+
+/** Calls TOOL on this stdio MCP server with JSON object ARGUMENTS. Never auto-retried after send. */
+export function StdioClient.callTool(self: StdioClient, tool: string, arguments: string): string throws string {
+    return self.callToolWith(tool, arguments, undefined);
+}
+
+/** Lists resources exposed by this stdio MCP server (`resources/list`, paginated). */
+export function StdioClient.listResources(self: StdioClient): Vec<Resource> throws string {
+    let out: Vec<Resource> = [];
+    let seenCursors: Vec<string> = [];
+    let cursor = "";
+    for (const _ of range(0, MOST_PAGES)) {
+        let params: JsonValue = { kind: "object", keys: [], values: [] };
+        if (cursor !== "") { params = { kind: "object", keys: ["cursor"], values: [{ kind: "string", value: cursor }] }; }
+        const listed = self.request("resources/list", params, 0, true);
+        parseResourcesPage(listed, out);
+        cursor = nextPageCursor(self.spec.name, "resources/list", listed, seenCursors);
+        if (cursor === "") { break; }
+    }
+    if (cursor !== "") { throw `${self.spec.name} lists more than ${MOST_PAGES} pages of resources.`; }
+    return out;
+}
+
+/** Lists resource URI templates exposed by this stdio MCP server (`resources/templates/list`, paginated). */
+export function StdioClient.listResourceTemplates(self: StdioClient): Vec<ResourceTemplate> throws string {
+    let out: Vec<ResourceTemplate> = [];
+    let seenCursors: Vec<string> = [];
+    let cursor = "";
+    for (const _ of range(0, MOST_PAGES)) {
+        let params: JsonValue = { kind: "object", keys: [], values: [] };
+        if (cursor !== "") { params = { kind: "object", keys: ["cursor"], values: [{ kind: "string", value: cursor }] }; }
+        const listed = self.request("resources/templates/list", params, 0, true);
+        parseTemplatesPage(listed, out);
+        cursor = nextPageCursor(self.spec.name, "resources/templates/list", listed, seenCursors);
+        if (cursor === "") { break; }
+    }
+    if (cursor !== "") { throw `${self.spec.name} lists more than ${MOST_PAGES} pages of resource templates.`; }
+    return out;
+}
+
+/** Reads resource URI from this stdio MCP server (`resources/read`), supporting MRTR & legacy elicitation. */
+export function StdioClient.readResource(
+    self: StdioClient, uri: string, onElicit: Option<ElicitHandler> = undefined
+): Vec<ResourceContent> throws string {
+    const baseParams: JsonValue = { kind: "object", keys: ["uri"], values: [{ kind: "string", value: uri }] };
+    const isModern = MODERN_VERSIONS.includes(self.protocol());
+    const res = runMrtrLoop(self.spec.name, isModern, baseParams, onElicit, (params, caps): JsonValue throws string => {
+        return sendClientRequest(self, "resources/read", params, 0, true, caps, onElicit);
+    });
+    return parseResourceContents(self.spec.name, res);
+}
+
+/** Lists prompt templates exposed by this stdio MCP server (`prompts/list`, paginated). */
+export function StdioClient.listPrompts(self: StdioClient): Vec<Prompt> throws string {
+    let out: Vec<Prompt> = [];
+    let seenCursors: Vec<string> = [];
+    let cursor = "";
+    for (const _ of range(0, MOST_PAGES)) {
+        let params: JsonValue = { kind: "object", keys: [], values: [] };
+        if (cursor !== "") { params = { kind: "object", keys: ["cursor"], values: [{ kind: "string", value: cursor }] }; }
+        const listed = self.request("prompts/list", params, 0, true);
+        parsePromptsPage(listed, out);
+        cursor = nextPageCursor(self.spec.name, "prompts/list", listed, seenCursors);
+        if (cursor === "") { break; }
+    }
+    if (cursor !== "") { throw `${self.spec.name} lists more than ${MOST_PAGES} pages of prompts.`; }
+    return out;
+}
+
+/** Renders prompt NAME with ARGUMENTS from this stdio MCP server (`prompts/get`), supporting MRTR & legacy elicitation. */
+export function StdioClient.getPrompt(
+    self: StdioClient, name: string, arguments: JsonValue, onElicit: Option<ElicitHandler> = undefined
+): PromptResult throws string {
+    const baseParams: JsonValue = arguments.isObject()
+        ? { kind: "object", keys: ["name", "arguments"], values: [{ kind: "string", value: name }, arguments] }
+        : { kind: "object", keys: ["name"], values: [{ kind: "string", value: name }] };
+    const isModern = MODERN_VERSIONS.includes(self.protocol());
+    const res = runMrtrLoop(self.spec.name, isModern, baseParams, onElicit, (params, caps): JsonValue throws string => {
+        return sendClientRequest(self, "prompts/get", params, 0, true, caps, onElicit);
+    });
+    return parsePromptResult(res);
+}
+
+/** Returns and clears accumulated list/resource change notifications received from the server for the next turn. */
+export function StdioClient.consumeChanges(self: StdioClient): ChangeSet {
+    return Memory.update(self.changes, (cur: mut ChangeSet): ChangeSet => {
+        const snapshot = cur;
+        cur = emptyChanges();
+        return snapshot;
+    });
 }
 
 /** The rolling tail of bytes written by the local server to stderr (UTF-8 safe, never mixed with stdout JSON-RPC). */
@@ -1697,8 +2760,10 @@ export function StdioClient.close(self: StdioClient): void {
 }
 
 /** Launches a local stdio MCP server, discovers its tools, and returns a reusable ToolSession with orphan-free `close`. */
-export function openStdioTools(spec: LocalServer): ToolSession throws string {
-    const client = connectStdio(spec);
+export function openStdioTools(
+    spec: LocalServer, onElicit: Option<ElicitHandler> = undefined
+): ToolSession throws string {
+    const client = connectStdio(spec, onElicit !== undefined);
     let found: Vec<RemoteTool> = [];
     try {
         found = client.discoverTools();
@@ -1721,7 +2786,7 @@ export function openStdioTools(spec: LocalServer): ToolSession throws string {
             idempotent: remote.idempotent,
             requiresApproval: !remote.readOnly,
             serial: !remote.readOnly,
-            run: arguments => client.callTool(original, arguments)
+            run: arguments => client.callToolWith(original, arguments, onElicit)
         });
     }
     return { tools: out, close: (): void => { client.close(); } };
