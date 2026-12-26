@@ -75,7 +75,9 @@ turn cap. Pass `--loop INTERVAL` (with optional `--loop-count N`, e.g. `30s`, `5
 `/loop INTERVAL [Nx] PROMPT` to re-run a check on a recurring interval until the count finishes or you press Ctrl-C.
 
 The agent reads `AGENTS.md` and `CLAUDE.md` from your folder up to the root of its Git repository. Write there what it
-must know about your project. For persistent cross-session notes, use `/memory` (`show`, `add NOTE`, `user NOTE`,
+must know about your project. It also loads skills (`SKILL.md` in `.vok/skills`, `.agents/skills`, `.claude/skills`, or
+your home folder) on demand via `load_skill`, and ships a built-in `review` skill for independent helper-based code
+review (find, prove, then report; override it anytime with your own `review` skill). For persistent cross-session notes, use `/memory` (`show`, `add NOTE`, `user NOTE`,
 `forget [--user] TEXT`, `clear [project|user|all]`, `path`): project notes live in `<repo>/.vok/memory.md` and user
 preferences live in `~/.config/vok/memory.md` (`%APPDATA%\vok\memory.md` on Windows), loaded automatically on startup
 and updated live when changed.
