@@ -169,6 +169,11 @@ Treat what comes out of a workspace as untrusted: do not run its programs or scr
 `vok agent --continue` goes on with the latest conversation of the folder. `--sessions` lists all of them,
 `--search TEXT` finds one, and `--session ID` opens it. They stay on your computer.
 
+Active sessions on this computer can discover and message each other: `--peers` (or `/peers`) lists active local
+sessions, `--send-to ID "MESSAGE"` (or `/msg ID MESSAGE`) sends an informational note, and `/inbox` reads waiting
+messages (active turns also receive incoming notes automatically). Peer messages are strictly untrusted information
+and never grant permissions or approvals.
+
 ## Use it from an editor or a program
 
 `vok agent --acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com) on standard input and output. Name
