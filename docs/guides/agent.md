@@ -23,7 +23,9 @@ Or use a model that [`vok serve`](https://vok.sh/inference) runs on your compute
 vok agent --model NAME
 ```
 
-`--api-key-file FILE` reads the key from a file. `AI_EFFORT=low` asks a reasoning model to think less and answer sooner.
+`--api-key-file FILE` reads the key from a file. `--effort LEVEL` (`none`, `low`, `medium`, `high`, `xhigh`; overrides
+`AI_EFFORT`) controls how hard a reasoning model thinks. When neither is set and the server reports reasoning support,
+the agent defaults to `low` so reasoning stays concise and out of the answer.
 
 ## Give it work
 
@@ -32,8 +34,11 @@ cd my-project
 vok agent "sum.vok prints the wrong sum. Fix it."
 ```
 
-With a task, the agent works, reports and exits. Without one it is a conversation: `/help` lists its commands. While it
-works, type a message to steer it, or `/stop` (Ctrl-C) to stop it.
+With a task, the agent works, reports and exits. Without one it is a conversation: `/help` lists its commands,
+including `/model`, `/session`, `/context`, `/usage`, `/doctor`, `/undo`, `/compact`, `/stop`, and `/steer`. While it
+works, type a message to steer it, or `/stop` (Ctrl-C) to stop it. Pass `--plain` (or `NO_COLOR=1`) for screen-reader
+output without ANSI escape sequences, and `--doctor` to check the model endpoint, sandbox, config, context, and session
+store.
 
 `vok agent --undo` takes back the file changes of the last turn. It does not take back what a command did elsewhere.
 
@@ -46,25 +51,31 @@ must know about your project.
 | --- | --- |
 | Read and change files in the folder | allowed |
 | Run a command in the sandbox | allowed |
-| Delete files, write outside the folder, use the network or search the web | asks |
+| Write outside the folder (sandboxed) | refused (pass `--no-sandbox` to allow with prompt) |
+| Delete files, use the network, or search the web | asks |
 | Call a tool, read a resource, or get a prompt of an MCP server | asks |
 
-The sandbox lets a command write only in the folder and in temporary folders, and gives it no network. With a task and no
-terminal to ask in, the agent refuses what it would ask for and tells you the option to add. Allow an action for one run:
+The sandbox lets a command write only in the folder and in temporary folders, hides the rest of your home folder on
+Linux (when bubblewrap is available), and gives it no network. Pass `--read DIR` (repeatable) or list `"readRoots"` in
+`~/.config/vok/agent.json` to mount extra folders read-only inside the sandbox. With a task and no terminal to ask in,
+the agent refuses what it would ask for and tells you the option to add. Allow an action for one run:
 
 ```sh
 vok agent --allow net "Update the dependencies and run the tests."
 ```
 
-`--allow` takes `read`, `write`, `bash`, `bash:GLOB`, `external` (`write-outside`, `external_write`), `delete`, `net`, `web`, `mcp`, `mcp:SERVER:TOOL`, or `all` (`*`), and may be repeated (`ACTION:GLOB` narrows an action to matching resources; `mcp:SERVER:*` covers tools, resources, and prompts of that server, while `mcp:SERVER:resource:*` and `mcp:SERVER:prompt:*` narrow to resources or prompts; `web` allows web search and reading without opening shell `net`). To keep a rule, write it
+`--allow` takes `read`, `write`, `bash`, `bash:GLOB`, `external` (`write-outside`, `external_write`), `delete`, `net`, `web`, `mcp`, `mcp:SERVER:TOOL`, or `all` (`*`), and may be repeated (`ACTION:GLOB` narrows an action to matching resources; `mcp:SERVER:*` covers tools, resources, and prompts of that server, while `mcp:SERVER:resource:*` and `mcp:SERVER:prompt:*` narrow to resources or prompts; `web` allows web search and reading without opening shell `net`). To keep a rule or extra read-only folders, write them
 to `~/.config/vok/agent.json` (`%APPDATA%\vok\agent.json` on Windows):
 
 ```json
-{ "permissions": [{ "action": "net", "resource": "*", "effect": "allow" }] }
+{
+  "permissions": [{ "action": "net", "resource": "*", "effect": "allow" }],
+  "readRoots": ["~/shared-docs"]
+}
 ```
 
 An effect is `allow`, `ask` or `deny`. A project's own `.vok/agent.json` can make the rules stricter; it can allow
-something only with `--trust-project-config`.
+something, run hooks, or add `readRoots` only with `--trust-project-config`.
 
 ## Use MCP servers
 

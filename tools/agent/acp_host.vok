@@ -11,6 +11,7 @@ import * as Task from "vok/task";
 import * as Text from "vok/text";
 import * as Agent from "@vok/ai/agent";
 import * as Acp from "@vok/ai/agent/acp";
+import * as Coding from "@vok/ai/agent/coding";
 import * as Context from "@vok/ai/agent/context";
 import * as Mcp from "@vok/ai/agent/mcp";
 import * as Policy from "@vok/ai/agent/policy";
@@ -30,6 +31,10 @@ type LiveSession = {
     modeId: string;
     modelId: string;
     model: Agent.Model;
+    /** Tri-state vision capability: true=supports images, false=text-only, undefined=unknown (/models omitted or timed out). */
+    visionSupport: Option<bool>;
+    /** Canonical read-only sandbox roots frozen once per session (never re-resolved per turn). */
+    readRoots: Vec<string>;
     policy: Policy.Policy;
     nextTurn: i64;
     kit: Toolset.Kit;
@@ -162,78 +167,203 @@ export function makeAcpElicitHandler(
     };
 }
 
-function executePromptTurn(
-    opts: Runner.Options,
+function toAcpPlanEntries(snap: Coding.PlanSnapshot): Vec<Acp.PlanEntry> {
+    let entries: Vec<Acp.PlanEntry> = [];
+    for (const s of snap.steps) {
+        const status = s.status === "done"
+            ? "completed"
+            : (s.status === "in_progress" ? "in_progress" : "pending");
+        let content = s.status === "blocked" ? `[blocked] ${s.title}` : s.title;
+        if (s.note !== undefined && s.note!.trim() !== "") {
+            content = `${content} — ${s.note!.trim()}`;
+        }
+        entries.push({ content, priority: "medium", status });
+    }
+    return entries;
+}
+
+function makeAcpAskHandler(
+    sessionId: string,
+    askSeq: Ref<i64>,
+    askCallIds: Ref<Vec<string>>,
+    canAsk: () => bool,
+    askPermission: (req: Acp.PermissionRequest) => Acp.PermissionOutcome,
+    cancelled: () => bool
+): Coding.AskHandler {
+    return (q: Coding.AskQuestion): Coding.AskAnswer throws string => {
+        if (cancelled()) { return { selected: [], cancelled: true }; }
+        if (!canAsk()) {
+            throw "Interactive ask is disabled in full-access/auto mode; choose the best option autonomously and explain it.";
+        }
+        if (q.multiSelect) {
+            throw "ACP clients support single-choice selection only; re-ask with multiSelect: false.";
+        }
+        let seq: i64 = 0;
+        Memory.update(askSeq, (n: mut i64): bool => { n += 1; seq = n; return true; });
+        const prefix = `ask_${seq}_choice_`;
+        const cancelId = `ask_${seq}_cancel`;
+        let options: Vec<Acp.PermissionOption> = [];
+        let choiceById = new Map<string, string>();
+        for (const i of range(0, q.choices.length)) {
+            const c = q.choices[i];
+            const desc = c.description !== undefined && c.description!.trim() !== "" ? ` — ${c.description!.trim()}` : "";
+            const oid = `${prefix}${i}`;
+            choiceById.set(oid, c.label);
+            options.push({ optionId: oid, name: `${c.label}${desc}`, kind: "allow_once" });
+        }
+        options.push({
+            optionId: cancelId,
+            name: q.allowFreeText ? "Cancel (or reply in chat)" : "Cancel",
+            kind: "reject_once"
+        });
+        const inputJson = Json.stringify({
+            kind: "object",
+            keys: ["question", "choices", "allowFreeText"],
+            values: [
+                JsonValue.string(q.question),
+                { kind: "array", items: q.choices.map(c => JsonValue.string(c.label)) },
+                { kind: "boolean", value: q.allowFreeText }
+            ]
+        });
+        let liveCallId = "";
+        Memory.update(askCallIds, (ids: mut Vec<string>): bool => {
+            if (ids.length === 0) { return false; }
+            liveCallId = ids[0];
+            ids = ids.slice(1, ids.length);
+            return true;
+        });
+        const toolCallId = liveCallId !== "" ? liveCallId : `ask_${seq}`;
+        const outcome = askPermission({
+            idRaw: "0",
+            idKey: "0",
+            sessionId,
+            toolCallId,
+            name: "ask",
+            title: q.question,
+            inputJson,
+            options
+        });
+        if (outcome.kind !== "selected" || outcome.optionId === cancelId) {
+            return { selected: [], cancelled: true };
+        }
+        const matched = choiceById.get(outcome.optionId);
+        if (matched !== undefined) {
+            return { selected: [matched!] };
+        }
+        // Reject unknown or stale optionIds rather than fabricating an answer.
+        return { selected: [], cancelled: true };
+    };
+}
+
+/** Wraps M so outgoing requests to a known text-only model omit prior images without mutating stored session history. */
+function withoutImages(m: Agent.Model): Agent.Model {
+    return {
+        ...m,
+        turn: (req: Agent.Request, each: (p: Agent.Piece) => bool): Agent.Turn throws string => {
+            let msgs: Vec<Agent.Message> = [];
+            for (const msg of req.messages) {
+                if ((msg.images ?? []).length > 0) {
+                    const note = msg.content.trim() !== ""
+                        ? `${msg.content}\n\n[previous image omitted: active model does not support images]`
+                        : "[previous image omitted: active model does not support images]";
+                    msgs.push({ ...msg, content: note, images: undefined });
+                } else {
+                    msgs.push(msg);
+                }
+            }
+            return m.turn({ ...req, messages: msgs }, each);
+        }
+    };
+}
+
+function persistAcpTurn(
     storeDir: string,
     liveRef: Ref<Map<string, LiveSession>>,
     sessionId: string,
     live: LiveSession,
+    session: mut Session.Session,
+    a: Agent.Agent,
+    policyRef: Ref<Policy.Policy>,
     promptText: string,
-    emit: (u: Acp.SessionUpdate) => void,
-    askPermission: (req: Acp.PermissionRequest) => Acp.PermissionOutcome,
-    cancelled: () => bool
-): string throws string {
-    let session = live.session;
-    const workDir = session.cwd;
-    const model = live.model;
-
-    const policyRef = Memory.create<Policy.Policy>({ ...live.policy, rules: McpHub.bound(live.kit.mcp, live.policy.rules) });
-    const oneShotNet = Memory.create<Vec<string>>([]);
-    const network = (command: string): bool =>
-        Policy.evaluate(Memory.load(policyRef), "net", command, "").effect === "allow"
-            || Runner.consumeOneShotNet(oneShotNet, command);
-
-    const cfg = Policy.loadConfig(workDir, opts.configPath, opts.trustProjectConfig);
-    const hasPreHooks = cfg.hooks.some(h => h.event === "PreToolUse");
-    const gateReadOnly = hasPreHooks
-        || cfg.permissions.some(r => r.effect !== "allow")
-        || (cfg.projectRestrictions ?? []).length > 0;
-    const skills = Context.discoverSkills(workDir);
-    const kit = live.kit;
-    let baseTools = Toolset.tools(kit, workDir, skills, opts.noSandbox, network, path =>
-        Policy.evaluate(Memory.load(policyRef), "read", path, "").effect === "allow");
-    baseTools = Runner.wrapToolsForHooksAndPolicy(baseTools, cfg.hooks, workDir, gateReadOnly);
-    let tools: Vec<Agent.Tool> = [];
-    for (const bt of baseTools) { tools.push(bt); }
-    tools.push(kit.plan.tool());
-    const baseInstructions = Runner.buildInstructions(workDir, skills) + Toolset.servers(kit);
-    const acpElicit = makeAcpElicitHandler(sessionId, askPermission);
-    Toolset.beginTurn(kit, cancelled, acpElicit);
-    let a = Agent.agent(model, baseInstructions, tools);
-    a.history = session.history;
-    a.tokens = session.tokens;
-    a.input = session.input;
-    a.cached = session.cached;
-    a.rounds = opts.rounds;
-    a.mostRead = 24000;
-    a.compactAt = opts.compactAt;
-    a.keepRecent = 6;
-    Toolset.attach(a, kit);
-
-    const checkPreHooks = (name: string, argsJson: string): Option<string> => {
-        if (!hasPreHooks) { return undefined; }
-        const payload = Json.stringify({
-            kind: "object",
-            keys: ["event", "tool", "arguments", "cwd"],
-            values: [JsonValue.string("PreToolUse"), JsonValue.string(name), JsonValue.string(argsJson), JsonValue.string(workDir)]
+    hasImages: bool,
+    handle: Session.TurnHandle,
+    hooks: Vec<Policy.Hook>,
+    workDir: string,
+    stopReason: string
+): void {
+    void Session.finishTurn(storeDir, session, handle);
+    if (session.title === "") {
+        const cleaned = Text.clip(promptText.replaceAll("\n", " ").trim(), 60);
+        session.title = cleaned !== "" ? cleaned : (hasImages ? "[Image]" : "");
+    }
+    session.history = a.history;
+    session.tokens = a.tokens;
+    session.input = a.input;
+    session.cached = a.cached;
+    const snapshot = session;
+    let mergedSession = snapshot;
+    Memory.update(liveRef, (m: mut Map<string, LiveSession>): bool => {
+        const cur = m.get(sessionId) ?? live;
+        mergedSession = { ...snapshot, model: cur.modelId };
+        const mergedPolicy = cur.modeId === live.modeId ? Memory.load(policyRef) : cur.policy;
+        m.set(sessionId, {
+            ...cur,
+            session: mergedSession,
+            policy: mergedPolicy,
+            nextTurn: Math.maxI64(cur.nextTurn, live.nextTurn + 1)
         });
-        const pre = Policy.runHooks(cfg.hooks, "PreToolUse", name, payload, workDir);
-        if (pre.blocked) { return pre.reason; }
-        return undefined;
-    };
+        return true;
+    });
+    try { Session.save(storeDir, mergedSession); } catch { /* never mask an in-flight turn error */ }
+    if (hooks.some(h => h.event === "Stop")) {
+        const stopPayload = Json.stringify({
+            kind: "object",
+            keys: ["event", "sessionId", "cwd", "stopReason"],
+            values: [JsonValue.string("Stop"), JsonValue.string(sessionId), JsonValue.string(workDir), JsonValue.string(stopReason)]
+        });
+        void Policy.runHooks(hooks, "Stop", "", stopPayload, workDir);
+    }
+}
 
-    const acpApproveCall = (c: Agent.Call): string => {
-        const preBlock = checkPreHooks(c.name, c.arguments);
-        if (preBlock !== undefined) { return `Blocked by PreToolUse hook: ${preBlock!}`; }
+function makeAskTrackingEmit(
+    askCallIds: Ref<Vec<string>>, emit: (u: Acp.SessionUpdate) => void
+): (u: Acp.SessionUpdate) => void {
+    return (u: Acp.SessionUpdate): void => {
+        if (u.kind === "tool_call" && u.name === "ask") {
+            const callId = u.toolCallId;
+            Memory.update(askCallIds, (ids: mut Vec<string>): bool => { ids.push(callId); return true; });
+        } else if (u.kind === "tool_update" && u.name === "ask") {
+            const callId = u.toolCallId;
+            Memory.update(askCallIds, (ids: mut Vec<string>): bool => {
+                const idx = ids.indexOf(callId);
+                if (idx < 0) { return false; }
+                ids = ids.slice(0, idx).concat(ids.slice(idx + 1, ids.length));
+                return true;
+            });
+        }
+        emit(u);
+    };
+}
+
+function makeAcpHelperApprover(
+    sessionId: string,
+    workDir: string,
+    tools: Vec<Agent.Tool>,
+    policyRef: Ref<Policy.Policy>,
+    oneShotNet: Ref<Vec<string>>,
+    denyReasonFor: (name: string, argsJson: string) => Option<string>,
+    askPermission: (req: Acp.PermissionRequest) => Acp.PermissionOutcome
+): (c: Agent.Call) => string {
+    return (c: Agent.Call): string => {
+        const denied = denyReasonFor(c.name, c.arguments);
+        if (denied !== undefined) { return denied!; }
         const matched = tools.find(t => t.name === c.name);
         const readOnly = matched !== undefined ? matched!.readOnly : false;
         const checks = Policy.classifyCall(workDir, c.name, c.arguments, readOnly);
         const curPolicy = Memory.load(policyRef);
         let needAsk = false;
         for (const ch of checks) {
-            const eff = Policy.evaluate(curPolicy, ch.action, ch.resource, ch.reason).effect;
-            if (eff === "deny") { return Agent.DECLINED; }
-            if (eff === "ask") { needAsk = true; }
+            if (Policy.evaluate(curPolicy, ch.action, ch.resource, ch.reason).effect === "ask") { needAsk = true; }
         }
         if (!needAsk) { return Agent.RUN; }
         const canSave = checks.every(ch => Runner.scopeOf(ch.action, ch.resource) !== "-");
@@ -272,15 +402,118 @@ function executePromptTurn(
         }
         return Agent.DECLINED;
     };
+}
+
+function executePromptTurn(
+    opts: Runner.Options,
+    storeDir: string,
+    liveRef: Ref<Map<string, LiveSession>>,
+    askSeq: Ref<i64>,
+    sessionId: string,
+    live: LiveSession,
+    promptText: string,
+    images: Vec<string>,
+    emit: (u: Acp.SessionUpdate) => void,
+    askPermission: (req: Acp.PermissionRequest) => Acp.PermissionOutcome,
+    cancelled: () => bool
+): string throws string {
+    if (images.length > 0 && live.visionSupport === false) {
+        throw `Model ${live.modelId} does not support image prompts.`;
+    }
+    let session = live.session;
+    const workDir = session.cwd;
+    const model = live.visionSupport === false ? withoutImages(live.model) : live.model;
+
+    const policyRef = Memory.create<Policy.Policy>({ ...live.policy, rules: McpHub.bound(live.kit.mcp, live.policy.rules) });
+    const oneShotNet = Memory.create<Vec<string>>([]);
+    const network = (command: string): bool =>
+        Policy.evaluate(Memory.load(policyRef), "net", command, "").effect === "allow"
+            || Runner.consumeOneShotNet(oneShotNet, command);
+
+    const cfg = Policy.loadConfig(workDir, opts.configPath, opts.trustProjectConfig);
+    // Re-verify canonical identity of frozen readRoots before building this turn's tools so a directory swapped
+    // for a symlink to a hidden HOME subfolder between turns is dropped before Sandbox.preparer sees it.
+    const readRoots = Sandbox.verifyFrozenReadRoots(live.readRoots, workDir);
+    const sandboxed = !opts.noSandbox;
+    const mountMasked = sandboxed && Sandbox.hasBubblewrap();
+    const hasPreHooks = cfg.hooks.some(h => h.event === "PreToolUse");
+    const gateReadOnly = hasPreHooks
+        || cfg.permissions.some(r => r.effect !== "allow")
+        || (cfg.projectRestrictions ?? []).length > 0;
+    const skills = Context.discoverSkills(workDir);
+    const kit = live.kit;
+    const askCallIds = Memory.create<Vec<string>>([]);
+    // Keep the `ask` tool and guide constant across ACP mode switches so switching default <-> auto preserves the
+    // KV-cache prefix; refuse `ask` dynamically when full-access/auto mode is active.
+    const canAsk = (): bool => {
+        const curMode = (Memory.load(liveRef).get(sessionId) ?? live).modeId;
+        return !isFullAccessMode(curMode);
+    };
+    const askHandler = makeAcpAskHandler(sessionId, askSeq, askCallIds, canAsk, askPermission, cancelled);
+    let baseTools = Toolset.tools(kit, workDir, skills, opts.noSandbox, network, path =>
+        Policy.evaluate(Memory.load(policyRef), "read", path, "").effect === "allow", readRoots, askHandler);
+    baseTools = Runner.wrapToolsForHooksAndPolicy(baseTools, cfg.hooks, workDir, gateReadOnly);
+    const helperTools = baseTools.filter(t => t.name !== "ask");
+    let tools: Vec<Agent.Tool> = [];
+    for (const bt of baseTools) { tools.push(bt); }
+    tools.push(kit.plan.tool());
+    const baseInstructions = Runner.buildInstructions(workDir, skills, sandboxed, mountMasked, readRoots, true) + Toolset.servers(kit);
+    const helperInstructions = Runner.buildInstructions(workDir, skills, sandboxed, mountMasked, readRoots, false) + Toolset.servers(kit);
+    const acpElicit = makeAcpElicitHandler(sessionId, askPermission);
+    Toolset.beginTurn(kit, cancelled, acpElicit);
+    let a = Agent.agent(model, baseInstructions, tools);
+    a.history = session.history;
+    a.tokens = session.tokens;
+    a.input = session.input;
+    a.cached = session.cached;
+    a.rounds = opts.rounds;
+    a.mostRead = 24000;
+    a.compactAt = opts.compactAt;
+    a.keepRecent = 6;
+    Toolset.attach(a, kit);
+
+    const checkPreHooks = (name: string, argsJson: string): Option<string> => {
+        if (!hasPreHooks) { return undefined; }
+        const payload = Json.stringify({
+            kind: "object",
+            keys: ["event", "tool", "arguments", "cwd"],
+            values: [JsonValue.string("PreToolUse"), JsonValue.string(name), JsonValue.string(argsJson), JsonValue.string(workDir)]
+        });
+        const pre = Policy.runHooks(cfg.hooks, "PreToolUse", name, payload, workDir);
+        if (pre.blocked) { return pre.reason; }
+        return undefined;
+    };
+
+    const denyReasonFor = (name: string, argsJson: string): Option<string> => {
+        const preBlock = checkPreHooks(name, argsJson);
+        if (preBlock !== undefined) { return `Blocked by PreToolUse hook: ${preBlock!}`; }
+        const matched = tools.find(t => t.name === name);
+        const readOnly = matched !== undefined ? matched!.readOnly : false;
+        const checks = Policy.classifyCall(workDir, name, argsJson, readOnly);
+        const curPolicy = Memory.load(policyRef);
+        for (const ch of checks) {
+            const d = Policy.evaluate(curPolicy, ch.action, ch.resource, ch.reason);
+            if (d.effect === "deny") {
+                return d.action === "external_write" && curPolicy.sandboxed ? d.reason : Agent.DECLINED;
+            }
+        }
+        return undefined;
+    };
+
+    const acpApproveCall = makeAcpHelperApprover(sessionId, workDir, tools, policyRef, oneShotNet, denyReasonFor, askPermission);
 
     const handle = Session.beginTurn(storeDir, session, live.nextTurn);
+    let planToken: i64 = 0;
     let stopReason = "end_turn";
     try {
+        planToken = Toolset.setPlanSink(kit, (snap: Coding.PlanSnapshot): void => {
+            emit({ kind: "plan", entries: toAcpPlanEntries(snap) });
+        });
         let helper = Agent.helperTool({
             defaultModel: model,
             resolveModel: (spec: string): Agent.Model throws string => Runner.resolveHelperModel(opts, spec),
-            instructions: baseInstructions,
-            tools: baseTools,
+            instructions: helperInstructions,
+            tools: helperTools,
             maxDepth: 2,
             rounds: Math.minI64(opts.rounds, 24),
             mostRead: 16000,
@@ -296,20 +529,15 @@ function executePromptTurn(
                 a,
                 sessionId,
                 promptText,
-                emit,
+                makeAskTrackingEmit(askCallIds, emit),
                 (req: Acp.PermissionRequest): Acp.PermissionOutcome => {
-                    if (checkPreHooks(req.name, req.inputJson) !== undefined) {
-                        return { kind: "cancelled" };
-                    }
                     const matched = tools.find(t => t.name === req.name);
                     const readOnly = matched !== undefined ? matched!.readOnly : false;
                     const checks = Policy.classifyCall(workDir, req.name, req.inputJson, readOnly);
                     const curPolicy = Memory.load(policyRef);
                     let needAsk = false;
                     for (const ch of checks) {
-                        const eff = Policy.evaluate(curPolicy, ch.action, ch.resource, ch.reason).effect;
-                        if (eff === "deny") { return { kind: "cancelled" }; }
-                        if (eff === "ask") { needAsk = true; }
+                        if (Policy.evaluate(curPolicy, ch.action, ch.resource, ch.reason).effect === "ask") { needAsk = true; }
                     }
                     if (!needAsk) { return { kind: "selected", optionId: "allow_once" }; }
                     const outcome = askPermission(req);
@@ -325,10 +553,9 @@ function executePromptTurn(
                 cancelled,
                 workDir,
                 (c: Agent.Call): bool => {
-                    if (hasPreHooks) { return true; }
                     const matched = tools.find(t => t.name === c.name);
                     const readOnly = matched !== undefined ? matched!.readOnly : false;
-                    return Policy.decideCall(Memory.load(policyRef), c.name, c.arguments, readOnly).effect !== "allow";
+                    return Policy.decideCall(Memory.load(policyRef), c.name, c.arguments, readOnly).effect === "ask";
                 },
                 (c: Agent.Call): void => {
                     const matched = tools.find(t => t.name === c.name);
@@ -342,7 +569,11 @@ function executePromptTurn(
                         }
                         return true;
                     });
-                }
+                },
+                undefined,
+                undefined,
+                (c: Agent.Call): Option<string> => denyReasonFor(c.name, c.arguments),
+                images
             );
         } catch (err) {
             stopReason = "error";
@@ -350,42 +581,22 @@ function executePromptTurn(
         }
     } finally {
         Toolset.endTurn(kit);
-        Memory.store(oneShotNet, []);
-        void Session.finishTurn(storeDir, session, handle);
-        if (session.title === "") { session.title = Text.clip(promptText.replaceAll("\n", " ").trim(), 60); }
-        session.history = a.history;
-        session.tokens = a.tokens;
-        session.input = a.input;
-        session.cached = a.cached;
-        let mergedSession = session;
-        Memory.update(liveRef, (m: mut Map<string, LiveSession>): bool => {
-            const cur = m.get(sessionId) ?? live;
-            mergedSession = { ...session, model: cur.modelId };
-            const mergedPolicy = cur.modeId === live.modeId ? Memory.load(policyRef) : cur.policy;
-            m.set(sessionId, {
-                ...cur,
-                session: mergedSession,
-                policy: mergedPolicy,
-                nextTurn: Math.maxI64(cur.nextTurn, live.nextTurn + 1)
-            });
-            return true;
-        });
-        try { Session.save(storeDir, mergedSession); } catch { /* never mask an in-flight turn error */ }
-        if (cfg.hooks.some(h => h.event === "Stop")) {
-            const stopPayload = Json.stringify({
-                kind: "object",
-                keys: ["event", "sessionId", "cwd", "stopReason"],
-                values: [JsonValue.string("Stop"), JsonValue.string(sessionId), JsonValue.string(workDir), JsonValue.string(stopReason)]
-            });
-            void Policy.runHooks(cfg.hooks, "Stop", "", stopPayload, workDir);
+        Memory.store(askCallIds, []);
+        if (planToken !== 0) { Toolset.clearPlanSink(kit, planToken); }
+        const open = Toolset.openJobs(kit);
+        if (open !== "") {
+            emit({ kind: "text", text: `\n\n[warning] ${open}` });
         }
+        Memory.store(oneShotNet, []);
+        persistAcpTurn(storeDir, liveRef, sessionId, live, session, a, policyRef, promptText, images.length > 0, handle, cfg.hooks, workDir, stopReason);
     }
     return stopReason;
 }
 
 /** Builds an `Acp.ServerHost` backed by `Runner.resolveModel`, `@vok/ai/agent`, and the shared session/sandbox/policy store. */
 export function buildServerHost(
-    opts: Runner.Options, defaultCwd: string, defaultModel: Agent.Model, kits?: Ref<Vec<Toolset.Kit>>
+    opts: Runner.Options, defaultCwd: string, defaultModel: Agent.Model, kits?: Ref<Vec<Toolset.Kit>>,
+    defaultResolved?: Runner.ResolvedModel
 ): Acp.ServerHost {
     // The caller of KITS closes them when it stops serving, so that no job outlives the server.
     const say = (line: string): void => {
@@ -399,7 +610,16 @@ export function buildServerHost(
     };
     const storeDir = Session.sessionsDir(opts.sessionsDir);
     const liveRef = Memory.create<Map<string, LiveSession>>(new Map<string, LiveSession>());
+    const askSeq = Memory.create<i64>(0);
     const defaultMode = opts.allowAll ? "auto" : "default";
+    const defaultVisionSupport: Option<bool> = defaultResolved !== undefined
+        ? defaultResolved!.info?.vision
+        : Runner.probeModelInfo(opts, defaultModel.name)?.vision;
+
+    const sessionReadRoots = (cwd: string): Vec<string> throws string => {
+        const cfg = Policy.loadConfig(cwd, opts.configPath, opts.trustProjectConfig);
+        return Runner.resolveReadRoots(opts, cfg, cwd);
+    };
 
     const getLive = (id: string): LiveSession throws string => {
         const cur = Memory.load(liveRef).get(id);
@@ -408,14 +628,22 @@ export function buildServerHost(
         if (loaded === undefined) { throw `Unknown ACP session: ${id}`; }
         const s = loaded!;
         let resolvedModel = defaultModel;
+        let visionSupport: Option<bool> = defaultVisionSupport;
         if (s.model !== "" && s.model !== defaultModel.name) {
-            try { resolvedModel = Runner.resolveModel({ ...opts, model: s.model }); } catch { resolvedModel = defaultModel; }
+            try {
+                const nextOpts = { ...opts, model: s.model };
+                const got = Runner.resolveModelWithInfo(nextOpts, true);
+                resolvedModel = got.model;
+                visionSupport = got.info?.vision;
+            } catch { resolvedModel = defaultModel; visionSupport = defaultVisionSupport; }
         }
         const live: LiveSession = {
             session: s,
             modeId: defaultMode,
             modelId: resolvedModel.name,
             model: resolvedModel,
+            visionSupport,
+            readRoots: sessionReadRoots(s.cwd),
             policy: makePolicyForMode(s.cwd, opts, defaultMode),
             nextTurn: s.turns.length > 0 ? s.turns[s.turns.length - 1].turn + 1 : 1,
             // A prompt for a session that was not opened here: no MCP, whose tasks would end with this turn.
@@ -436,9 +664,11 @@ export function buildServerHost(
         models: [{ modelId: defaultModel.name, name: defaultModel.name, description: "Configured Vok agent model" }],
         defaultMode,
         defaultModel: defaultModel.name,
+        supportsImage: defaultVisionSupport === true,
 
         createSession: (cwd: string, mcpServers: Vec<Acp.McpServer>): Acp.SessionSummary throws string => {
             const workDir = validDir(cwd, defaultCwd);
+            const readRoots = sessionReadRoots(workDir);
             const s = Session.newSession(workDir, defaultModel.name);
             Session.save(storeDir, s);
             putLive(s.id, {
@@ -446,6 +676,8 @@ export function buildServerHost(
                 modeId: defaultMode,
                 modelId: defaultModel.name,
                 model: defaultModel,
+                visionSupport: defaultVisionSupport,
+                readRoots,
                 policy: makePolicyForMode(workDir, opts, defaultMode),
                 nextTurn: 1,
                 kit: openKit(workDir, mcpServers)
@@ -461,8 +693,15 @@ export function buildServerHost(
             const existing = Memory.load(liveRef).get(sessionId);
             const modeId = existing !== undefined ? existing!.modeId : defaultMode;
             let resolvedModel = existing !== undefined ? existing!.model : defaultModel;
+            let visionSupport: Option<bool> = existing !== undefined ? existing!.visionSupport : defaultVisionSupport;
+            const readRoots = existing !== undefined ? existing!.readRoots : sessionReadRoots(s.cwd);
             if (existing === undefined && s.model !== "" && s.model !== defaultModel.name) {
-                try { resolvedModel = Runner.resolveModel({ ...opts, model: s.model }); } catch { resolvedModel = defaultModel; }
+                try {
+                    const nextOpts = { ...opts, model: s.model };
+                    const got = Runner.resolveModelWithInfo(nextOpts, true);
+                    resolvedModel = got.model;
+                    visionSupport = got.info?.vision;
+                } catch { resolvedModel = defaultModel; visionSupport = defaultVisionSupport; }
             }
             const modelId = resolvedModel.name;
             putLive(sessionId, {
@@ -470,6 +709,8 @@ export function buildServerHost(
                 modeId,
                 modelId,
                 model: resolvedModel,
+                visionSupport,
+                readRoots,
                 policy: makePolicyForMode(s.cwd, opts, modeId),
                 nextTurn: s.turns.length > 0 ? s.turns[s.turns.length - 1].turn + 1 : 1,
                 kit: existing !== undefined ? existing!.kit : openKit(s.cwd, mcpServers)
@@ -524,14 +765,18 @@ export function buildServerHost(
             }
             const routed = Agent.route(clean).place !== "";
             const nextOpts: Runner.Options = routed ? { ...opts, url: "", model: clean } : { ...opts, model: clean };
-            const resolved = clean === defaultModel.name
-                ? defaultModel
-                : Runner.resolveModel(nextOpts);
+            let resolved = defaultModel;
+            let nextVision: Option<bool> = defaultVisionSupport;
+            if (clean !== defaultModel.name) {
+                const got = Runner.resolveModelWithInfo(nextOpts, true);
+                resolved = got.model;
+                nextVision = got.info?.vision;
+            }
             let updatedSession: Session.Session = { ...live.session, model: resolved.name };
             Memory.update(liveRef, (m: mut Map<string, LiveSession>): bool => {
                 const cur = m.get(sessionId) ?? live;
                 updatedSession = { ...cur.session, model: resolved.name };
-                m.set(sessionId, { ...cur, session: updatedSession, modelId: resolved.name, model: resolved });
+                m.set(sessionId, { ...cur, session: updatedSession, modelId: resolved.name, model: resolved, visionSupport: nextVision });
                 return true;
             });
             Session.save(storeDir, updatedSession);
@@ -544,7 +789,18 @@ export function buildServerHost(
             askPermission: (req: Acp.PermissionRequest) => Acp.PermissionOutcome,
             cancelled: () => bool
         ): string throws string => {
-            return executePromptTurn(opts, storeDir, liveRef, sessionId, getLive(sessionId), promptText, emit, askPermission, cancelled);
+            return executePromptTurn(opts, storeDir, liveRef, askSeq, sessionId, getLive(sessionId), promptText, [], emit, askPermission, cancelled);
+        },
+
+        runPromptWithImages: (
+            sessionId: string,
+            promptText: string,
+            images: Vec<string>,
+            emit: (u: Acp.SessionUpdate) => void,
+            askPermission: (req: Acp.PermissionRequest) => Acp.PermissionOutcome,
+            cancelled: () => bool
+        ): string throws string => {
+            return executePromptTurn(opts, storeDir, liveRef, askSeq, sessionId, getLive(sessionId), promptText, images, emit, askPermission, cancelled);
         }
     };
 }
@@ -567,14 +823,24 @@ export function runAcp(opts: Runner.Options): i64 {
         try { void sys.stderr()!.write(utf8(`vok agent --acp: ${e}\n`)); } catch { /* stderr closed */ }
         return 2;
     }
-    let model: Agent.Model;
-    try { model = Runner.resolveModel(opts); } catch (why) {
+    try {
+        const cfg = Policy.loadConfig(workDir, opts.configPath, opts.trustProjectConfig);
+        void Runner.resolveReadRoots(opts, cfg, workDir);
+    } catch (why) {
+        try { void sys.stderr()!.write(utf8(`${why}\n`)); } catch { /* stderr closed */ }
+        return 2;
+    }
+    if (!opts.noSandbox && opts.allows.some(s => Policy.parseAllow(s)?.action === "external_write")) {
+        try { void sys.stderr()!.write(utf8("vok agent --acp: note: --allow external has no effect while sandboxed; pass --no-sandbox to allow writes outside the workspace.\n")); } catch { /* stderr closed */ }
+    }
+    let resolved: Runner.ResolvedModel;
+    try { resolved = Runner.resolveModelWithInfo(opts, true); } catch (why) {
         try { void sys.stderr()!.write(utf8(`${why}\n`)); } catch { /* stderr closed */ }
         return 2;
     }
     const kits = Memory.create<Vec<Toolset.Kit>>([]);
     try {
-        Acp.serveStdio(buildServerHost(opts, workDir, model, kits));
+        Acp.serveStdio(buildServerHost(opts, workDir, resolved.model, kits, resolved));
         return 0;
     } catch (why) {
         try { void sys.stderr()!.write(utf8(`vok agent --acp: ${why}\n`)); } catch { /* stderr closed */ }
