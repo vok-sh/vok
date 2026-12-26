@@ -33,3 +33,6 @@ try:
     json.loads('"abc')
 except json.JSONDecodeError as e:
     print(e)
+# The C library's struct tm names its zone, in UTC too (time.gmtime ended the process).
+print(time.gmtime(0)[:6], time.gmtime(0).tm_zone, time.gmtime(1e9).tm_gmtoff, time.strftime("%Y-%m-%d %Z", time.gmtime(86400)))
+print(time.asctime(time.gmtime(0)), len(time.localtime(0).tm_zone) > 0)
