@@ -107,6 +107,7 @@ uint32_t vok_thread_tag(void);
 void *vok_block_alloc(uint64_t size);
 void vok_block_free(void *block, uint64_t size);
 void vok_block_free_small(void *block, int64_t index);
+void vok_block_free_small_batch(int64_t page, int64_t head, int64_t tail, int64_t count, int64_t index);
 void *vok_block_resize(void *block, uint64_t old, uint64_t size);
 /* Before a thread waits: the blocks other threads freed into its inbox go back to its pages, and its empty pages go
  * back to the system, all of them when ALL (the thread may sleep long), else those empty for IDLE_MS. */
