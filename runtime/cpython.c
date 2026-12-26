@@ -80,12 +80,8 @@ static const char *in_text(In *i, size_t *n) {
 /* ---- the ops of both directions (vm/pycapi.vok capiServe serves them there, serve() here) */
 enum { OP_GETATTR = 1, OP_SETATTR, OP_CALL, OP_REPR, OP_STR, OP_HASH, OP_TRUE, OP_LEN, OP_ITER, OP_NEXT, OP_GETITEM,
        OP_SETITEM, OP_DELITEM, OP_CONTAINS, OP_COMPARE, OP_ISINSTANCE, OP_ISSUBCLASS, OP_INDEX, OP_INT, OP_FLOAT,
-       OP_BINARY, OP_IMPORT, OP_GET, OP_NEW, OP_CALLMETHOD, OP_INIT, OP_CALLTYPEMETHOD,
-       OP_END = 32 };
-/* The binary operators of OP_BINARY, in vm/pycapi.vok's OP_ADD.. order, then divmod. */
-static PyObject *(*const binaries[])(PyObject *, PyObject *) = { PyNumber_Add, PyNumber_Subtract, PyNumber_Multiply,
-    PyNumber_TrueDivide, PyNumber_FloorDivide, PyNumber_Remainder, NULL, PyNumber_MatrixMultiply, PyNumber_Lshift,
-    PyNumber_Rshift, PyNumber_And, PyNumber_Or, PyNumber_Xor, PyNumber_Divmod };
+       OP_BINARY, OP_IMPORT, OP_GET, OP_NEW, OP_CALLMETHOD, OP_INIT, OP_CALLTYPEMETHOD, OP_CALLCLASSMETHOD, OP_GETTYPEATTR, OP_VIEW, OP_SETTYPEATTR,
+       OP_END };
 /* What a class supports beyond attributes, repr, str, hash and comparison: vm/pycapi.vok capiFlags sends them for a vok
  * class, flags_of() for a CPython type. */
 enum { F_CALL = 1, F_ITER = 2, F_NEXT = 4, F_LEN = 8, F_GETITEM = 16, F_SETITEM = 32, F_CONTAINS = 64, F_GET = 128,
@@ -197,6 +193,17 @@ static void forget_marks(void) {
 /* ---- requests: C asks the vok side, on that side's stack */
 static void put(Out *o, PyObject *v);
 static PyObject *take(In *i);
+/* The type at address A as vok has it: one that is MAPPED (put_type) is at A - 1. */
+static PyTypeObject *type_at(int64_t a) { return (PyTypeObject *)(intptr_t)(a & ~(int64_t)1); }
+/* What TYPE or a base of it holds under NAME in its own dictionary, as it stands there (new); NULL with AttributeError. */
+static PyObject *held_by(PyTypeObject *type, PyObject *name) {
+    for (Py_ssize_t j = 0; j < PyTuple_GET_SIZE(type->tp_mro); j++) {
+        PyObject *dict = PyType_GetDict((PyTypeObject *)PyTuple_GET_ITEM(type->tp_mro, j)), *held = NULL;
+        int found = dict ? PyDict_GetItemRef(dict, name, &held) : 0; Py_XDECREF(dict);
+        if (found) return held;
+    }
+    PyErr_SetObject(PyExc_AttributeError, name); return NULL;
+}
 /* The bytearrays among a request's arguments (also in its argument tuple), which vok can write into: given in that order. */
 static struct { PyObject *of[8]; int count, open; } given;
 static PyObject *request(int op, int n, PyObject **args, const int64_t *ints, int nints) {
@@ -319,12 +326,19 @@ static int add_method(PyObject *t, const char *name, size_t n) {
     Py_DECREF(d);
     return r;
 }
+/* Whether mirror types laid out by SOLID hold weak references (_ssl takes one of its socket): as CPython's own class statement
+ * has it, kept before the object, so that no layout changes. */
+static int weakly_held(PyTypeObject *solid) {
+    return solid == &PyBaseObject_Type || ((solid->tp_flags & Py_TPFLAGS_HAVE_GC) && !solid->tp_weaklistoffset && !solid->tp_itemsize);
+}
+static int m_traverse(PyObject *o, visitproc visit, void *arg) { Py_VISIT(Py_TYPE(o)); return 0; }
 /* An instance of a mirror type gives its handle back, then is freed as its base frees it. */
 static void m_dealloc(PyObject *o) {
     PyTypeObject *t = Py_TYPE(o);
     int64_t h = handle_of(o);
     if (h) { table_put(&proxies, h, 0); table_put(&handles, ADDR(o), 0); release_handle(h); }
     PyTypeObject *solid = extra_of((PyObject *)t)->solid;
+    if (weakly_held(solid)) { PyObject_GC_UnTrack(o); PyObject_ClearWeakRefs(o); }
     solid->tp_dealloc(o);
     /* A heap base's dealloc lets go of the instance's type itself (CPython's subtype_dealloc does the same). */
     if (!(solid->tp_flags & Py_TPFLAGS_HEAPTYPE)) Py_DECREF(t);
@@ -378,10 +392,12 @@ static PyObject *mirror_type(const char *name, uint32_t flags, PyObject *bases) 
     /* Over a CPython base, an instance freed gives its handle back too: a stale one would name the next object made
      * at that address. */
     else SLOT(Py_tp_dealloc, m_dealloc);
+    int weak = weakly_held(solid);
+    if (weak) { SLOT(Py_tp_traverse, solid->tp_traverse ? solid->tp_traverse : m_traverse); if (solid->tp_clear) SLOT(Py_tp_clear, solid->tp_clear); }
 #undef SLOT
     slots[k].slot = 0; slots[k].pfunc = NULL;
     char *dup = must(strdup(name));
-    PyType_Spec spec = { dup, 0, 0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, slots };
+    PyType_Spec spec = { dup, 0, 0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | (weak ? Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_MANAGED_WEAKREF : 0), slots };
     PyObject *t = PyType_FromMetaclass(VokType, NULL, &spec, fixed);
     Py_DECREF(fixed);
     if (!t) { free(dup); return NULL; }
@@ -426,6 +442,26 @@ static PyObject *stand_in(int64_t h, uint32_t flags, PyObject *t, int solid, PyO
 }
 
 /* ---- the encoding of a value (vm/pycapi.vok capiPut / capiTake are the other side) */
+/* The CPython type whose slots object O has: past the mirror types of vok's own subclasses, whose slots ask vok. */
+static PyTypeObject *solid_of(PyObject *o) { PyTypeObject *t = Py_TYPE(o); return is_mirror((PyObject *)t) ? extra_of((PyObject *)t)->solid : t; }
+/* Binary operator K (nb_offsets, vm/pycapi.vok's binaryNames; 6 is power) of object SELF's own type on A and B, or NotImplemented: vok then asks the other operand. All of
+ * CPython's search (PyNumber_Add) would ask vok's operand, which asks this one again. */
+static const size_t nb_offsets[] = { offsetof(PyNumberMethods, nb_add), offsetof(PyNumberMethods, nb_subtract), offsetof(PyNumberMethods, nb_multiply),
+    offsetof(PyNumberMethods, nb_true_divide), offsetof(PyNumberMethods, nb_floor_divide), offsetof(PyNumberMethods, nb_remainder), 0,
+    offsetof(PyNumberMethods, nb_matrix_multiply), offsetof(PyNumberMethods, nb_lshift), offsetof(PyNumberMethods, nb_rshift),
+    offsetof(PyNumberMethods, nb_and), offsetof(PyNumberMethods, nb_or), offsetof(PyNumberMethods, nb_xor), offsetof(PyNumberMethods, nb_divmod) };
+static PyObject *own_binary(int k, PyObject *self, PyObject *a, PyObject *b, PyObject *modulus) {
+    PyTypeObject *t = solid_of(self); PyNumberMethods *nb = t->tp_as_number; PySequenceMethods *sq = t->tp_as_sequence;
+    if (k == 6) return nb && nb->nb_power ? nb->nb_power(a, b, modulus) : Py_NotImplemented;
+    binaryfunc f = nb ? *(binaryfunc *)((char *)nb + nb_offsets[k]) : NULL;
+    if (f) { PyObject *r = f(a, b); if (r != Py_NotImplemented) return r; }
+    if (k == 0 && sq && sq->sq_concat && self == a) return sq->sq_concat(a, b);
+    PyObject *count = self == a ? b : a;
+    if (k == 2 && sq && sq->sq_repeat && PyIndex_Check(count)) {
+        Py_ssize_t n = PyNumber_AsSsize_t(count, PyExc_OverflowError); return n == -1 && PyErr_Occurred() ? NULL : sq->sq_repeat(self, n);
+    }
+    return Py_NotImplemented;
+}
 static uint32_t flags_of(PyTypeObject *t) {
     PyNumberMethods *nb = t->tp_as_number; PyMappingMethods *mp = t->tp_as_mapping; PySequenceMethods *sq = t->tp_as_sequence;
     uint32_t f = 0;
@@ -438,7 +474,7 @@ static uint32_t flags_of(PyTypeObject *t) {
     if (sq && sq->sq_contains) f |= F_CONTAINS;
     if (t->tp_descr_get) f |= F_GET;
     if (nb && nb->nb_bool) f |= F_BOOL;
-    if (nb && nb->nb_add) f |= F_NUMBER;
+    if ((nb && (nb->nb_add || nb->nb_multiply || nb->nb_or || nb->nb_remainder || nb->nb_true_divide || nb->nb_and)) || (sq && (sq->sq_concat || sq->sq_repeat))) f |= F_NUMBER;
     if (nb && nb->nb_index) f |= F_INDEX;
     if (nb && nb->nb_int) f |= F_INT;
     if (nb && nb->nb_float) f |= F_FLOAT;
@@ -458,7 +494,7 @@ static void put_items(Out *o, char tag, PyObject *seq) {
     out_u8(o, (uint8_t)tag); out_u32(o, (uint32_t)n); for (Py_ssize_t i = 0; i < n; i++) put(o, items[i]);
 }
 /* A CPython type vok has no class for: its name, flags, bases, then the methods its mirror class calls by name
- * (KIND 1 for a classmethod or staticmethod), from the types up to the first builtin one. */
+ * (KIND 1 for a staticmethod, 3 for a classmethod) and its attributes (2, and 4 for those it sets itself), from the types up to the first builtin one. */
 /* A CPython type for vok: its mirror class. A type vok has a class of its own for (builtins, types) is that class
  * there, which cannot hold a CPython object; such an object's type crosses as MAPPED, a mirror class under that class,
  * at the type's address + 1 (take 'p' clears the bit). */
@@ -468,6 +504,8 @@ static void put_type(Out *o, PyTypeObject *t, int mapped) {
     if (!name) { PyErr_Clear(); name = t->tp_name; ln = (Py_ssize_t)strlen(name); }
     out_u8(o, 'q'); out_i64(o, ADDR(t) + (mapped ? 1 : 0)); out_text(o, name, (size_t)ln); Py_XDECREF(full);
     out_u32(o, flags_of(t));
+    /* its metaclass when that is C's own (ctypes'): a class statement over it then makes a C type */
+    PyTypeObject *meta = Py_TYPE(t); if (mapped || meta == &PyType_Type || is_mirror((PyObject *)t)) out_u8(o, 'N'); else put(o, (PyObject *)meta);
     if (mapped) { out_u32(o, 1); put(o, (PyObject *)t); }
     else {
         PyObject *bases = t->tp_bases; Py_ssize_t n = bases ? PyTuple_GET_SIZE(bases) : 0;
@@ -478,17 +516,20 @@ static void put_type(Out *o, PyTypeObject *t, int mapped) {
     for (Py_ssize_t i = 0; i < m; i++) {
         PyTypeObject *c = (PyTypeObject *)PyTuple_GET_ITEM(mro, i);
         if (handle_of((PyObject *)c) && !(mapped && c == t)) break;
-        PyObject *d = c->tp_dict; if (!d) continue;
+        /* tp_dict is NULL in a static type whose dict is each interpreter's own (_datetime's since 3.14). */
+        PyObject *d = PyType_GetDict(c); if (!d) { PyErr_Clear(); continue; }
         Py_ssize_t pos = 0; PyObject *key, *value;
         while (PyDict_Next(d, &pos, &key, &value)) {
             int kind;
             if (Py_IS_TYPE(value, &PyMethodDescr_Type) || PyFunction_Check(value)) kind = 0;
-            else if (Py_IS_TYPE(value, &PyClassMethodDescr_Type) || PyObject_TypeCheck(value, &PyClassMethod_Type) || PyObject_TypeCheck(value, &PyStaticMethod_Type)) kind = 1;
+            else if (PyObject_TypeCheck(value, &PyStaticMethod_Type)) kind = 1;
+            else if (Py_IS_TYPE(value, &PyClassMethodDescr_Type) || PyObject_TypeCheck(value, &PyClassMethod_Type)) kind = 3;
             else if (!PyUnicode_Check(key) || PyUnicode_READ_CHAR(key, 0) == '_' && PyUnicode_GET_LENGTH(key) > 1 && PyUnicode_READ_CHAR(key, 1) == '_') continue;
-            else kind = 2;   /* a constant, a nested class, a descriptor: read when used */
+            else kind = Py_TYPE(value)->tp_descr_set ? 4 : 2;   /* a data descriptor; a constant, a nested class: read when used */
             Py_ssize_t ln; const char *s = PyUnicode_AsUTF8AndSize(key, &ln); if (!s) { PyErr_Clear(); continue; }
             out_text(&names, s, (size_t)ln); out_u8(&names, (uint8_t)kind); count++;
         }
+        Py_DECREF(d);
     }
     out_u32(o, count); out_bytes(o, names.data, names.length); free(names.data);
 }
@@ -509,10 +550,6 @@ static void put(Out *o, PyObject *v) {
     if (t == &PySlice_Type) { PySliceObject *s = (PySliceObject *)v; out_u8(o, 'v'); put(o, s->start); put(o, s->stop); put(o, s->step); return; }
     if (t == &PyComplex_Type) { Py_complex c = PyComplex_AsCComplex(v); out_u8(o, 'x'); out_bytes(o, &c.real, 8); out_bytes(o, &c.imag, 8); return; }
     if (t == &PyUnicode_Type) { put_text(o, 's', v); return; }
-    if (t == &PyMemoryView_Type) {   /* one that is only read (a buffered writer's, for a raw stream) goes as its bytes, a view there too */
-        Py_buffer *b = PyMemoryView_GET_BUFFER(v);
-        if (b->readonly && b->itemsize == 1 && b->ndim == 1 && PyBuffer_IsContiguous(b, 'C')) { out_u8(o, 'm'); out_text(o, b->buf, (size_t)b->len); return; }
-    }
     if (t == &PyBytes_Type) { out_u8(o, 'b'); out_text(o, PyBytes_AS_STRING(v), (size_t)PyBytes_GET_SIZE(v)); return; }
     if (t == &PyByteArray_Type) { int back = given.open && given.count < 8; if (back) given.of[given.count++] = v; out_u8(o, back ? 'Y' : 'y'); out_text(o, PyByteArray_AS_STRING(v), (size_t)PyByteArray_GET_SIZE(v)); return; }
     if (taken.used && (t == &PyList_Type || t == &PyDict_Type || t == &PySet_Type || t == &PyByteArray_Type)) {
@@ -668,7 +705,7 @@ static PyObject *serve(int op, PyObject **a, int n, const int64_t *ints) {
     case OP_SETITEM: return PyObject_SetItem(a[0], a[1], a[2]) < 0 ? NULL : Py_None;
     case OP_DELITEM: return PyObject_DelItem(a[0], a[1]) < 0 ? NULL : Py_None;
     case OP_CONTAINS: { int t = PySequence_Contains(a[0], a[1]); return t < 0 ? NULL : PyBool_FromLong(t); }
-    case OP_COMPARE: return PyObject_RichCompare(a[0], a[1], (int)ints[0]);
+    case OP_COMPARE: { richcmpfunc f = solid_of(a[0])->tp_richcompare; return f ? f(a[0], a[1], (int)ints[0]) : Py_NotImplemented; }
     case OP_ISINSTANCE: { int t = PyObject_IsInstance(a[0], a[1]); return t < 0 ? NULL : PyBool_FromLong(t); }
     case OP_ISSUBCLASS: { int t = PyObject_IsSubclass(a[0], a[1]); return t < 0 ? NULL : PyBool_FromLong(t); }
     case OP_INDEX: return PyNumber_Index(a[0]);
@@ -676,9 +713,9 @@ static PyObject *serve(int op, PyObject **a, int n, const int64_t *ints) {
     case OP_FLOAT: return PyNumber_Float(a[0]);
     case OP_BINARY: {
         int64_t k = ints[0];
-        if (k == 6) return PyNumber_Power(a[0], a[1], n >= 3 && a[2] ? a[2] : Py_None);
-        if (k < 0 || k > 13 || !binaries[k]) { PyErr_SetString(PyExc_SystemError, "bad binary operator"); return NULL; }
-        return binaries[k](a[0], a[1]);
+        if (k < 0 || k > 13) { PyErr_SetString(PyExc_SystemError, "bad binary operator"); return NULL; }
+        int right = ints[1] != 0;   /* a[0] is on the right: __radd__ */
+        return own_binary((int)k, a[0], right ? a[1] : a[0], right ? a[0] : a[1], n >= 3 && a[2] ? a[2] : Py_None);
     }
     case OP_GET: {
         descrgetfunc g = Py_TYPE(a[0])->tp_descr_get;
@@ -696,19 +733,43 @@ static PyObject *serve(int op, PyObject **a, int n, const int64_t *ints) {
         return t->tp_new(t, a[1], k);
     }
     case OP_INIT: {   /* the tp_init of the CPython type at ints[0], on a vok subclass's instance */
-        PyTypeObject *t = (PyTypeObject *)(intptr_t)ints[0]; PyObject *k = a[2] == Py_None ? NULL : a[2];
+        PyTypeObject *t = type_at(ints[0]); PyObject *k = a[2] == Py_None ? NULL : a[2];
         if (!t->tp_init) return Py_None;
         return t->tp_init(a[0], a[1], k) < 0 ? NULL : Py_None;
     }
     case OP_END: return end_files();
     case OP_CALLTYPEMETHOD: {   /* the method NAME of the type at ints[0], called with the object first */
-        PyObject *f = PyObject_GetAttr((PyObject *)(intptr_t)ints[0], a[1]); if (!f) return NULL;
+        PyObject *f = PyObject_GetAttr((PyObject *)type_at(ints[0]), a[1]); if (!f) return NULL;
         Py_ssize_t m = PyTuple_GET_SIZE(a[2]); PyObject *args = PyTuple_New(m + 1);
         if (!args) { Py_DECREF(f); return NULL; }
         PyTuple_SET_ITEM(args, 0, Py_NewRef(a[0]));
         for (Py_ssize_t j = 0; j < m; j++) PyTuple_SET_ITEM(args, j + 1, Py_NewRef(PyTuple_GET_ITEM(a[2], j)));
         PyObject *r = PyObject_Call(f, args, a[3] == Py_None ? NULL : a[3]); Py_DECREF(f); Py_DECREF(args); return r;
     }
+    case OP_CALLCLASSMETHOD: {   /* the classmethod NAME that the type at ints[0] or a base of it holds, bound to class a[0]: a subclass whose own one calls super()'s does not meet itself */
+        PyObject *held = held_by(type_at(ints[0]), a[1]); if (!held) return NULL;
+        descrgetfunc get = Py_TYPE(held)->tp_descr_get; PyObject *f = get ? get(held, NULL, a[0]) : Py_NewRef(held); Py_DECREF(held);
+        if (!f) return NULL;
+        PyObject *r = PyObject_Call(f, a[2], a[3] == Py_None ? NULL : a[3]); Py_DECREF(f); return r;
+    }
+    case OP_GETTYPEATTR: {   /* the attribute NAME that the type at ints[0] or a base of it holds, read on object a[0], or on the type itself (None) */
+        PyObject *held = held_by(type_at(ints[0]), a[1]); if (!held) return NULL;
+        if (a[0] != Py_None && !Py_TYPE(held)->tp_descr_set) {   /* the object's own value comes before a constant of its class */
+            PyObject *own = PyObject_GenericGetDict(a[0], NULL), *value = NULL; if (!own) PyErr_Clear();
+            int found = own ? PyDict_GetItemRef(own, a[1], &value) : 0; Py_XDECREF(own);
+            if (found) { Py_DECREF(held); return value; }
+        }
+        descrgetfunc get = Py_TYPE(held)->tp_descr_get;
+        PyObject *r = !get ? Py_NewRef(held) : a[0] == Py_None ? get(held, NULL, (PyObject *)type_at(ints[0])) : get(held, a[0], (PyObject *)Py_TYPE(a[0]));
+        Py_DECREF(held); return r;
+    }
+    case OP_SETTYPEATTR: {   /* the same attribute set on object a[0] to a[2], or deleted */
+        PyObject *held = held_by(type_at(ints[0]), a[1]); if (!held) return NULL;
+        descrsetfunc set = Py_TYPE(held)->tp_descr_set; int bad = -1;
+        if (set) bad = set(held, a[0], a[2] == ABSENT ? NULL : a[2]); else PyErr_SetObject(PyExc_AttributeError, a[1]);
+        Py_DECREF(held); return bad < 0 ? NULL : Py_None;
+    }
+    case OP_VIEW: return PyMemoryView_FromObject(a[0]);
     case OP_CALLMETHOD: {
         PyObject *f = PyObject_GetAttr(a[0], a[1]); if (!f) return NULL;
         PyObject *r = PyObject_Call(f, a[2], a[3] == Py_None ? NULL : a[3]); Py_DECREF(f); return r;
