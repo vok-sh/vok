@@ -894,7 +894,9 @@ and `T | null` are `Option<T>`.
   expression.
 - `x!` is `x.unwrap()`: a fault when there is none. Of a value that is never absent (not an Option or Result), `x!` is `x`, as in TypeScript (`v[0]!`).
 - `x === undefined` and `x !== undefined` test the case and narrow `x`, as `x.kind` tests do. Where `x` is some, `x`
-  reads its value (`x.value`). `x.kind`, `x.value` and the Option methods still read the Option.
+  reads its value (`x.value`). `x.kind`, `x.value` and the Option methods still read the Option. An optional field of an
+  immutable record (`t.left` on a `const` or non-`mut` parameter) narrows in `if`, `else`, `?:`, `&&` and after an
+  early-exit guard; a mutable or class field can change in between, so copy it into a `const` first (`const left = t.left; if (left) { ... }`).
 - A parameter default is any expression: `function f(n: i64 = 1, tag?: string, items: Vec<i64> = make(n))`. A
   literal, `[]` or `undefined` is filled in at the call; any other default is computed in the function when the call
   leaves it out, and may read the parameters before it.
