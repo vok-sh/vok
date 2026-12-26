@@ -977,7 +977,7 @@ export async function taskUnheard() {
 }
 export async function taskGather(id) {
     const self = currentTask(), task = tasks.get(id);
-    if (task === undefined || task === self || task.gatheredBy !== undefined) fault("R014", "used after it ended or closed");
+    if (task === undefined || task === self || task.gatheredBy !== undefined) return 1;
     self.gathering += 1; task.gatheredBy = self;
     if (task.unheard !== undefined) await hear(task); else if (task.finished) react(task);
     return 0;
@@ -994,10 +994,11 @@ export async function taskGathered() {
     }
     const first = self.gatheredFirst; self.gathering = 0; self.gatheredFirst = 0; return first;
 }
-export async function taskLeave(id) {
-    const task = tasks.get(id); if (task === undefined) return 0;
-    task.heard = true; task.dropped = true;
-    if (task.unheard !== undefined) await hear(task); else if (task.finished) tasks.delete(id);
+// Below 0: a later await may take the task -GIVEN.
+export async function taskLeave(given) {
+    const id = Math.abs(given), task = tasks.get(id); if (task === undefined) return 0;
+    task.heard = true; if (given > 0) task.dropped = true;
+    if (task.unheard !== undefined) await hear(task); else if (task.finished && given > 0) tasks.delete(id);
     return 0;
 }
 export async function taskIdle(last) {
@@ -1010,10 +1011,12 @@ export async function taskRest() {
 // The report of the fault the last join returned: what the thrown value says, and where (vok_task_fault_report).
 let joinedReport = "";
 export function faultReport() { return joinedReport; }
-// ID below 0 is the `await` of the task -ID: when that has ended, the others run first (runtime/task.c vok_task_join).
+// ID below 0 is the `await` of the task -ID: when that has ended, the others run first, and 0 when another await took it (runtime/task.c
+// vok_task_join).
 export async function _task_join(given) {
-    const id = Math.abs(given), task = tasks.get(id); if (task === undefined) fault("R014", "used after it ended or closed");
-    if (given < 0 && task.finished && ready.length > 0) await nextTurn();
+    const id = Math.abs(given); let task = tasks.get(id);
+    if (given < 0 && (task === undefined || task.finished) && ready.length > 0) { await nextTurn(); task = tasks.get(id); }
+    if (task === undefined) { if (given < 0) return 0; fault("R014", "used after it ended or closed"); }
     if (!task.finished) {
         try {
             await suspension((wake) => {
@@ -1023,7 +1026,7 @@ export async function _task_join(given) {
                 }
                 return () => { const at = task.waiters.indexOf(wake); if (at >= 0) task.waiters.splice(at, 1); };
             });
-        } catch (e) { if (given < 0) { task.dropped = true; task.heard = true; } throw e; }
+        } catch (e) { if (given < 0) { task.heard = true; if (task.waiters.length === 0) task.dropped = true; } throw e; }
     }
     if (task.unheard !== undefined) { task.unheard = undefined; unheardTasks = unheardTasks.filter((one) => one !== task); }
     joinedReport = task.fault === 0 ? "" : String(task.error?.stack ?? task.error);

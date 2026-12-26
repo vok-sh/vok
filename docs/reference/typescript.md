@@ -117,6 +117,11 @@ Promise's value.
 The order is that of JavaScript. The body runs at the call up to its first wait, also in a call inside another one, and an `await` of a
 Promise that is settled lets the tasks that are ready run first. `Promise.all` is rejected by the first Promise that is rejected.
 
+In a `.ts` file a Promise that is kept in a variable, a field, a list or a Map can be awaited any number of times, by one task or by many at
+once, before or after it settles, and it can be in one `Promise.all` twice or in many: each `await` gives the same value or throws the same
+rejection. So `if (cached === null) { cached = read(); } return cached;` reads once for all its callers. `then`, `catch`, `finally`,
+`Promise.race` and `Promise.allSettled` are not there: use `await` with `try` and `catch`.
+
 In a `.ts` file, a call that is not awaited runs to its end, also when its caller has ended, and the program ends after it. It then counts for
 the memory of the program, not for a limit of its caller. A rejection that nothing awaits ends the program with its report and exit code 1. A
 server (vok/http, /app) reports it on the standard error and goes on. In a `.vok` file a task ends with the one that started it
@@ -167,7 +172,11 @@ In a `.ts` file, `p.f !== undefined`, or `p.f` alone as the condition, narrows t
 value: in the `if` block, in the body of a loop, in the first arm of `?:` and in the tests after it in `&&`, up to the
 statement that assigns the field or a part of its path. As in TypeScript, a call in the
 block does not end the narrowing. Each narrowed read is checked when it runs: if a call or another name cleared the
-field, the read fails with `R004`, where Node would go on with `undefined`.
+field, the read fails with `R004`, where Node would go on with `undefined`. A read that may be empty (a result or a place of type
+`T | null`, `${p.f}`, `console.log(p.f)`) gives the empty value, as Node does. A `let` of the module narrows as a field does.
+
+An assignment narrows too: after `p.f = v`, where `v` is there, `p.f` is its value. So it is after an `if` whose every way on leaves a
+value there: `if (cache === null) { cache = load(); } return cache;`.
 
 A `while (true)` (or `for (;;)`) with no `break` does not end, so a function needs no `return` after it.
 

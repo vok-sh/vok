@@ -1104,10 +1104,10 @@ int64_t vok_task_unheard(int32_t *status, Vok_Context *context) {
     self->unheard = 0;
     return lost && !self->cancelled;
 }
-/* Promise.all, in its own task: it takes the Promise of the task ID. */
+/* Promise.all, in its own task: it counts the Promise of the task ID. 1 when it cannot: another one counts it, or its task is over. */
 int64_t vok_task_gather(int32_t *status, Vok_Context *context, int64_t id) {
-    Vok_Scheduler *scheduler = of(context); Vok_Task *task = scheduler ? lookup(scheduler, id) : NULL;
-    if (!task || task == scheduler->current || task->gathered_by) { *status = refuse("Promise.all: a Promise of the list is not there: an await or a Promise.all took it already"); return 0; }
+    (void)status; Vok_Scheduler *scheduler = of(context); Vok_Task *task = scheduler ? lookup(scheduler, id) : NULL;
+    if (!task || task == scheduler->current || task->gathered_by) return 1;
     scheduler->current->gathering++; task->gathered_by = scheduler->current->id;
     if (task->unheard) hear(scheduler, task);
     else if (task->state == TASK_DONE) react(scheduler, task);
@@ -1123,12 +1123,12 @@ int64_t vok_task_gathered(int32_t *status, Vok_Context *context) {
     int64_t first = self->gathered_first; self->gathering = 0; self->gathered_first = 0;
     return first;
 }
-/* Promise.all of a .ts file failed: the task ID goes on, nobody takes its result, and its failure is seen to. */
+/* Promise.all of a .ts file failed: the task ID goes on, nobody takes its result, and its failure is seen to. Below 0: a later await may take it. */
 int64_t vok_task_leave(int32_t *status, Vok_Context *context, int64_t id) {
-    (void)status; Vok_Scheduler *scheduler = of(context); Vok_Task *task = scheduler ? lookup(scheduler, id) : NULL;
+    (void)status; Vok_Scheduler *scheduler = of(context); const int kept = id < 0; Vok_Task *task = scheduler ? lookup(scheduler, kept ? -id : id) : NULL;
     if (!task) return 0;
-    task->heard = 1; task->unjoined = 1; if (task->unheard) hear(scheduler, task);
-    else if (task->state == TASK_DONE) { free(task->report); task->report = NULL; retire(scheduler, task); }
+    task->heard = 1; if (!kept) task->unjoined = 1; if (task->unheard) hear(scheduler, task);
+    else if (task->state == TASK_DONE && !kept) { free(task->report); task->report = NULL; retire(scheduler, task); }
     return 0;
 }
 /* The timers' task waits until no other task is ready, as Node runs the next timer when no microtask is left; LAST: and no I/O is pending,
@@ -1158,8 +1158,10 @@ static Vok_Task *lookup(Vok_Scheduler *scheduler, int64_t id) {
     Vok_Task *task = id >= 1 && slot >= 0 && slot < scheduler->capacity ? scheduler->table[slot] : NULL;
     return task && task->id == id ? task : NULL;
 }
+/* The first that waited runs first; the list holds the last one first. */
 static void wake_waiters(Vok_Task *task) {
-    Vok_Task *waiter = task->waiters; task->waiters = NULL;
+    Vok_Task *waiter = NULL;
+    while (task->waiters) { Vok_Task *one = task->waiters; task->waiters = one->next_waiter; one->next_waiter = waiter; waiter = one; }
     while (waiter) { Vok_Task *next = waiter->next_waiter; waiter->next_waiter = NULL; vok_task_wake(waiter); waiter = next; }
 }
 static void unwait(Vok_Task *task, Vok_Task *waiter) {
@@ -1469,17 +1471,20 @@ int32_t vok_task_join(Vok_Context *context, int64_t id, int64_t *fault) {
     free_retired(scheduler);
     const int awaits = id < 0; if (awaits) id = -id;
     Vok_Task *task = lookup(scheduler, id);
-    if (awaits && task && task->state == TASK_DONE
+    /* An awaited Promise that is over has no task when another await took it: what it left is in the Promise (sdk/core/task.vok taken). */
+    if (awaits && (!task || task->state == TASK_DONE)
         && (scheduler->ready || vok_replay_mode != VOK_REPLAY_OFF || vok_services_io_pending(scheduler->services, 1))) {
         int32_t cut = vok_task_yield(context); if (cut) return cut;
         task = lookup(scheduler, id);
     }
+    if (awaits && !task) return 0;
     if (!task || task == scheduler->current) return refuse("Task.join: the task is not there (a join took it already), or it is the task that joins");
     if (task->unheard && task->state == TASK_DONE) unheard_leave(scheduler, task);
     int32_t status = await_done(scheduler, task, 1);
-    /* An await is the only one that takes its Promise: when it is cancelled, nobody will. */
-    if (status) { if (awaits) task->unjoined = task->heard = 1; return status; }
+    /* An await that is cancelled takes nothing: nobody will, unless another one waits. */
+    if (status) { if (awaits) { task->heard = 1; if (!task->joiners) task->unjoined = 1; } return status; }
     /* Another joiner took it meanwhile: it is gone, as a second join finds. */
+    if (task->slot < 0 && awaits) return 0;
     if (task->slot < 0) return refuse("Task.join: another join took the task while this one waited");
     /* A fault is its last use: Task.join takes only a value, and the report goes to this joiner. */
     *fault = task->fault;
