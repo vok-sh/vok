@@ -510,8 +510,8 @@ int32_t vok_process_call(Vok_Process *process,Vok_Entry entry,int64_t *result,in
      * its port silent, until systemd stopped it (2026-10-22). */
     if(status&&process->exit_on_fault){fflush(stdout);printf("runtime R%03d\n",status);fflush(NULL);_Exit(1);}
     vok_scheduler_finish(&call.context);
-    /* Stop host worker threads polling GPU pinned slabs before collect_world releases those slabs. */
-    vok_services_run_destroy_hook();
+    /* Stop host worker threads polling GPU pinned slabs owned by this World before collect_world releases those slabs. */
+    vok_services_run_destroy_hook(process->world);
     vok_live_release(vok_world_services_heap(process->world));
     vok_heap_unpin_all(vok_world_services_heap(process->world));
     int32_t collected=collect_world(process->world,&call.context);if(!status)status=collected;
@@ -537,6 +537,7 @@ int32_t vok_process_thread(Vok_ThreadRun run,void *box,int64_t *held,int *ran,ch
             int32_t leaving=hook(user,&call.context,VOK_THREAD_LEAVE);if(!status)status=leaving;
         }
         vok_scheduler_finish(&call.context);
+        vok_services_run_destroy_hook(process.world);
         vok_live_release(vok_world_services_heap(process.world));
         vok_heap_unpin_all(vok_world_services_heap(process.world));
         int32_t collected=collect_world(process.world,&call.context);if(!status)status=collected;

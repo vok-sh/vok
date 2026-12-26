@@ -68,13 +68,13 @@ Vok_Services *vok_services_create(Vok_ServiceLimits limits){
 Vok_Services *vok_services_create_with_limits(const Vok_ServiceLimits *limits){
     return limits?vok_services_create(*limits):NULL;
 }
-static void (*vok_services_destroy_hook)(void) = NULL;
-void vok_services_on_destroy(void (*fn)(void)){
+static void (*vok_services_destroy_hook)(Vok_WorldServices *) = NULL;
+void vok_services_on_destroy(void (*fn)(Vok_WorldServices *)){
     __atomic_store_n(&vok_services_destroy_hook, fn, __ATOMIC_RELEASE);
 }
-void vok_services_run_destroy_hook(void){
-    void (*hook)(void)=__atomic_load_n(&vok_services_destroy_hook,__ATOMIC_ACQUIRE);
-    if(hook)hook();
+void vok_services_run_destroy_hook(Vok_WorldServices *world){
+    void (*hook)(Vok_WorldServices *)=__atomic_load_n(&vok_services_destroy_hook,__ATOMIC_ACQUIRE);
+    if(hook)hook(world);
 }
 int32_t vok_services_destroy(Vok_Services **pointer){
     if(!pointer)return VOK_SERVICES_ARGUMENT;
@@ -85,7 +85,6 @@ int32_t vok_services_destroy(Vok_Services **pointer){
     error=vok_resources_can_destroy(services->resources);if(error)return error;
     if(services->io){error=services->io_ops->can_destroy(services->io);if(error)return error;}
     services->closing=1;
-    vok_services_run_destroy_hook();
     if(services->io){error=services->io_ops->destroy(services->io);if(error){services->closing=0;return error;}}
     error=vok_resources_destroy(services->resources);free(services);*pointer=NULL;return error;
 }
@@ -135,6 +134,7 @@ int32_t vok_world_services_release(Vok_WorldServices **pointer){
     if(world->references>1){world->references--;*pointer=NULL;return 0;}
     Vok_ServiceBarrier barrier;error=vok_world_services_barrier(world,&barrier);if(error)return error;
     if(barrier.blockers)return VOK_SERVICES_BUSY;
+    vok_services_run_destroy_hook(world);
     error=vok_heap_destroy(world->heap);if(error)return error;
     Vok_Services *services=world->services;
     if(world->previous)world->previous->next=world->next;else services->worlds=world->next;

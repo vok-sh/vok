@@ -194,9 +194,10 @@ int32_t vok_cpu_has(int64_t feature);
 int32_t vok_cpu_level(void);
 /* Integer matrix capabilities: AVX2, AVX-VNNI, AVX-512 VNNI, AMX INT8, Arm dot product. AMX still needs thread permission. */
 int64_t vok_machine_integer_features(void);
-/* Stop and join any active host MXFP4 cold-MoE worker pools before Native GPU slabs are unmapped on teardown. */
+/* Stop and join active host FP4 cold-MoE worker pools for one World (or all Worlds when NULL) before teardown. */
+void vok_math_mx4_moe_stop_world(struct Vok_WorldServices *world);
 void vok_math_mx4_moe_stop_all(void);
-void vok_services_on_destroy(void (*fn)(void));
+void vok_services_on_destroy(void (*fn)(struct Vok_WorldServices *));
 
 /* A context for calls on the calling thread's stack. */
 static inline Vok_Context vok_context(void) {

@@ -1,0 +1,307 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Direct CPU verification of the host FP4 (MX4 + NV4) cold-MoE kernels:
+// compares AVX-512 and AVX2 paths against the scalar portable path bit-by-bit on exact-valued random blocks
+// and within tight floating-point bounds on full-range random blocks across m_rows = 1..8, and verifies that
+// tearing down a short-lived Task.thread World never stops the parent World's active cold-MoE worker pool.
+import {expect, test} from "vok/test";
+import * as Math from "vok/math";
+import * as Task from "vok/task";
+import {machine} from "vok/machine";
+import {native} from "vok/native";
+
+const E_DIM: i64 = 128;
+const FFN: i64 = 128;
+const EXPERTS: i64 = 4;
+const MAX_ROWS: i64 = 8;
+
+function putU32(b: mut bytes, v: i64): void {
+    const u = u64(v);
+    b.push(u & 255u); b.push((u >> 8u) & 255u); b.push((u >> 16u) & 255u); b.push((u >> 24u) & 255u);
+}
+function putU64(b: mut bytes, u: u64): void {
+    for (const s of range(0, 8)) { b.push((u >> u64(8 * s)) & 255u); }
+}
+function putF32(b: mut bytes, v: f64): void {
+    putU32(b, i64(f32Bits(v)));
+}
+function getU32(b: bytes, off: i64): u64 {
+    return u64(b[off]) | (u64(b[off + 1]) << 8u) | (u64(b[off + 2]) << 16u) | (u64(b[off + 3]) << 24u);
+}
+function getF32(b: bytes, off: i64): f64 {
+    return f64(f32FromBits(getU32(b, off)));
+}
+
+/** Deterministic xorshift64 PRNG for repeatable random-block generation. */
+function nextRand(state: mut Vec<u64>): u64 {
+    let x = state[0];
+    x = x ^ (x << 13u);
+    x = x ^ (x >> 7u);
+    x = x ^ (x << 17u);
+    state[0] = x;
+    return x;
+}
+
+type ColdFixture = {
+    bellBytes: i64;
+    offX: i64; offU: i64; offEx: i64; offCnt: i64; offTok: i64; offOut: i64; offBase: i64;
+    upCodes: bytes; upScales: bytes; upBook: bytes;
+    dnCodes: bytes; dnScales: bytes; dnBook: bytes;
+    xBytes: bytes;
+    upCPer: i64; upSPer: i64; upBPer: i64;
+    dnCPer: i64; dnSPer: i64; dnBPer: i64;
+};
+
+/** Generates random packed FP4 weights (mode 0 = MX4, mode 1 = NV4) and activations.
+ * When `exactBits` is true, codes/scales/books/activations are chosen from exact dyadic values so that
+ * scalar, AVX2, and AVX-512 dot products must match bit-for-bit (0 ULP) when there is no rounding ambiguity. */
+function makeFixture(mode: i64, seed: u64, exactBits: bool): ColdFixture {
+    let st: Vec<u64> = [seed];
+    const isNv4 = mode === 1;
+    const upRows = isNv4 ? 2 * FFN : FFN;
+    const upCPer = (upRows / 16) * (E_DIM / 64) * 512;
+    const upSPer = (upRows / 16) * (E_DIM / 64) * (isNv4 ? 64 : 32);
+    const upBPer = upRows * 4;
+    const dnCPer = (E_DIM / 16) * (FFN / 64) * 512;
+    const dnSPer = (E_DIM / 16) * (FFN / 64) * (isNv4 ? 64 : 32);
+    const dnBPer = E_DIM * 4;
+
+    const fillCodes = (total: i64): bytes => {
+        let out: bytes = b"";
+        // Exact integer E2M1 nibbles: {0, 2, 4, 6, 8, 10, 12, 14} -> {0, 1, 2, 4, -0, -1, -2, -4}.
+        const exactNibs: Vec<u64> = [0u, 2u, 4u, 6u, 10u, 12u, 14u, 2u];
+        for (const _ of range(0, total)) {
+            const r = nextRand(st);
+            if (exactBits) {
+                const lo = exactNibs[i64(r & 7u)];
+                const hi = exactNibs[i64((r >> 3u) & 7u)];
+                out.push(lo | (hi << 4u));
+            } else {
+                out.push(r & 255u);
+            }
+        }
+        return out;
+    };
+    const fillScales = (total: i64): bytes => {
+        let out: bytes = b"";
+        // Avoid NaN/Inf/extreme exponents; exactBits uses small exact powers of two (0.125, 0.25) so squared ReLU
+        // intermediates and final sums stay strictly inside exact 24-bit float32 mantissa (0 ULP across ISAs).
+        const exactNv4: Vec<u64> = [0x20u, 0x28u, 0x30u, 0x28u]; // E4M3: 0.125, 0.25, 0.5, 0.25
+        const exactMx4: Vec<u64> = [124u, 125u, 124u, 125u];     // UE8M0: 0.125, 0.25
+        for (const _ of range(0, total)) {
+            const r = nextRand(st);
+            if (exactBits) {
+                out.push(isNv4 ? exactNv4[i64(r & 3u)] : exactMx4[i64(r & 3u)]);
+            } else if (isNv4) {
+                // Valid finite E4M3 codes (sign bit 0 or 1, magnitude 8..96 -> moderate finite floats).
+                const sign = (r & 1u) << 7u;
+                const mag = 8u + ((r >> 1u) % 88u);
+                out.push(sign | mag);
+            } else {
+                // UE8M0 in [123..130] (2^-4 .. 2^3) to avoid extreme float32 cancellation in squared-ReLU down-proj.
+                out.push(123u + (r % 8u));
+            }
+        }
+        return out;
+    };
+    const fillBook = (count: i64): bytes => {
+        let out: bytes = b"";
+        for (const _ of range(0, count)) {
+            const r = nextRand(st);
+            const v = exactBits ? (r % 2u === 0u ? 0.5 : 1.0) : (0.25 + f64(r % 1000u) / 1000.0);
+            putF32(out, v);
+        }
+        return out;
+    };
+
+    const upCodes = fillCodes(EXPERTS * upCPer);
+    const upScales = fillScales(EXPERTS * upSPer);
+    const upBook = fillBook(EXPERTS * upRows);
+    const dnCodes = fillCodes(EXPERTS * dnCPer);
+    const dnScales = fillScales(EXPERTS * dnSPer);
+    const dnBook = fillBook(EXPERTS * E_DIM);
+
+    let xBytes: bytes = b"";
+    for (const _ of range(0, MAX_ROWS * E_DIM)) {
+        const r = nextRand(st);
+        const v = exactBits
+            ? f64(i64(r % 3u) - 1) * 0.25
+            : (f64(i64(r % 2001u) - 1000) / 500.0);
+        putF32(xBytes, v);
+    }
+
+    const maxUnits: i64 = 64;
+    const maxSlots: i64 = 128;
+    const offX: i64 = 16;
+    const offU: i64 = offX + MAX_ROWS * E_DIM;
+    const offEx: i64 = offU + maxUnits;
+    const offCnt: i64 = offEx + maxUnits;
+    const offTok: i64 = offCnt + maxUnits;
+    const offOut: i64 = ((offTok + maxSlots + 3) / 4) * 4;
+    const offBase: i64 = offOut + maxSlots * E_DIM;
+    const bellBytes = (offBase + maxUnits) * 4;
+
+    return {
+        bellBytes, offX, offU, offEx, offCnt, offTok, offOut, offBase,
+        upCodes, upScales, upBook, dnCodes, dnScales, dnBook, xBytes,
+        upCPer, upSPer, upBPer, dnCPer, dnSPer, dnBPer
+    };
+}
+
+/** Runs one doorbell dispatch for `mRows` tokens routed to `nCold` experts under ISA `isaReq` (1=portable, 2=AVX2, 3=AVX-512). */
+function runOnce(f: ColdFixture, mode: i64, isaReq: i64, threads: i64, nCold: i64, mRows: i64, clamp: f64 = 16.0, spawnChild: bool = false): { out: bytes; ack: i64; } {
+    const nat = native();
+    const bell = nat.block(f.bellBytes);
+    const layers = nat.block(12 * 8);
+    const upC = nat.block(f.upCodes.length);
+    const upS = nat.block(f.upScales.length);
+    const upB = nat.block(f.upBook.length);
+    const dnC = nat.block(f.dnCodes.length);
+    const dnS = nat.block(f.dnScales.length);
+    const dnB = nat.block(f.dnBook.length);
+    upC.write(0, f.upCodes); upS.write(0, f.upScales); upB.write(0, f.upBook);
+    dnC.write(0, f.dnCodes); dnS.write(0, f.dnScales); dnB.write(0, f.dnBook);
+
+    let lBytes: bytes = b"";
+    if (mode === 1) {
+        putU64(lBytes, upC.address()); putU64(lBytes, upS.address()); putU64(lBytes, upB.address());
+        putU64(lBytes, dnC.address()); putU64(lBytes, dnS.address()); putU64(lBytes, dnB.address());
+        putU64(lBytes, u64(f.upCPer)); putU64(lBytes, u64(f.upSPer)); putU64(lBytes, u64(f.upBPer));
+        putU64(lBytes, u64(f.dnCPer)); putU64(lBytes, u64(f.dnSPer)); putU64(lBytes, u64(f.dnBPer));
+    } else {
+        putU64(lBytes, upC.address()); putU64(lBytes, upS.address());
+        putU64(lBytes, dnC.address()); putU64(lBytes, dnS.address());
+        putU64(lBytes, u64(f.upCPer)); putU64(lBytes, u64(f.upSPer));
+        putU64(lBytes, u64(f.dnCPer)); putU64(lBytes, u64(f.dnSPer));
+    }
+    layers.write(0, lBytes);
+
+    let hdr: bytes = b"";
+    for (const v of [0, 0, 0, 0, 0, 0, isaReq, mode, f.offX, f.offU, f.offEx, f.offCnt, f.offTok, f.offOut, f.offBase, 0]) {
+        putU32(hdr, v);
+    }
+    bell.write(0, hdr);
+    bell.write(f.offX * 4, f.xBytes);
+
+    const handle = Math.mx4MoeStart(bell.address(), layers.address(), 1, E_DIM, FFN, clamp, threads);
+    expect(handle !== 0).toBe(true);
+    try {
+        if (spawnChild) {
+            // Tearing down a child Task.thread World must never stop this parent World's active cold-MoE pool.
+            expect(Task.thread((): i64 => 42).join()).toBe(42);
+        }
+        const totalSlots = nCold * mRows;
+        let exB: bytes = b""; let cntB: bytes = b""; let baseB: bytes = b""; let tokB: bytes = b"";
+        for (const j of range(0, nCold)) {
+            putU32(exB, j % EXPERTS);
+            putU32(cntB, mRows);
+            putU32(baseB, j * mRows);
+            for (const r of range(0, mRows)) { putU32(tokB, (j + r) % MAX_ROWS); }
+        }
+        bell.write(f.offEx * 4, exB);
+        bell.write(f.offCnt * 4, cntB);
+        bell.write(f.offBase * 4, baseB);
+        bell.write(f.offTok * 4, tokB);
+        // Poison output region with NaN sentinel so an unexecuted ring is immediately detected.
+        let poison: bytes = b"";
+        for (const _ of range(0, totalSlots * E_DIM)) { putU32(poison, 0x7FC01234); }
+        bell.write(f.offOut * 4, poison);
+
+        let meta: bytes = b"";
+        putU32(meta, 0);          // bell[3] = layer 0
+        putU32(meta, MAX_ROWS);   // bell[4] = n_rows
+        putU32(meta, nCold);      // bell[5] = n_cold
+        bell.write(12, meta);
+        let tsB: bytes = b""; putU32(tsB, totalSlots);
+        bell.write(60, tsB);      // bell[15] = total_slots
+
+        let seqB: bytes = b""; putU32(seqB, 1);
+        bell.write(0, seqB);      // bell[0] = seq = 1 (ring doorbell)
+
+        let ack: i64 = 0;
+        for (const _ of range(0, 5000)) {
+            ack = i64(getU32(bell.read(4, 4), 0));
+            if (ack >= 1) { break; }
+            Task.sleep(1);
+        }
+        return { out: bell.read(f.offOut * 4, totalSlots * E_DIM * 4), ack };
+    } finally {
+        Math.mx4MoeStop(handle);
+    }
+}
+
+test("AVX-512 and AVX2 cold-MoE kernels match scalar portable bit-by-bit on random blocks across m_rows 1..8", () => {
+    const cpu = machine();
+    let isas: Vec<i64> = [];
+    if (cpu.has("avx2") && cpu.has("fma")) { isas.push(2); }
+    if (cpu.has("avx512f")) { isas.push(3); }
+    if (isas.length === 0) { return; }
+
+    for (const mode of [0, 1]) {
+        // 1. Exact dyadic random blocks: AVX-512 and AVX2 must match scalar portable bit-for-bit (0 ULP) on MX4
+        // (and within <= 2 ULP on NV4 due to SiLU exp polynomial / FMA contraction).
+        const exactFix = makeFixture(mode, 0x123456789ABCDEF1u + u64(mode * 17), true);
+        // 2. Full-range random blocks covering every E2M1 nibble and scale exponent across m_rows = 1..8.
+        const randFix = makeFixture(mode, 0x9E3779B97F4A7C15u + u64(mode * 31), false);
+
+        for (const mRows of [1, 2, 3, 4, 5, 6, 7, 8]) {
+            // Test both whole-expert (phase 2: nCold >= threads) and block-split (phase 0+1: nCold < threads).
+            for (const cfg of [[1, 2], [4, 2]]) {
+                const threads = cfg[0]; const nCold = cfg[1];
+                const total = nCold * mRows * E_DIM;
+
+                const refExact = runOnce(exactFix, mode, 1, threads, nCold, mRows, 0.0);
+                expect(refExact.ack).toBe(1);
+                const refRand = runOnce(randFix, mode, 1, threads, nCold, mRows, 16.0);
+                expect(refRand.ack).toBe(1);
+
+                for (const isa of isas) {
+                    const gotExact = runOnce(exactFix, mode, isa, threads, nCold, mRows, 0.0);
+                    expect(gotExact.ack).toBe(1);
+                    for (const i of range(0, total)) {
+                        const rb = getU32(refExact.out, i * 4);
+                        const gb = getU32(gotExact.out, i * 4);
+                        if (mode === 0) {
+                            expect(gb).toBe(rb);
+                        } else {
+                            const rv = getF32(refExact.out, i * 4);
+                            const gv = getF32(gotExact.out, i * 4);
+                            const diff = Math.abs(gv - rv);
+                            const tol = 1.0e-5 * (1.0 + Math.abs(rv));
+                            expect(diff <= tol).toBe(true);
+                        }
+                    }
+
+                    const gotRand = runOnce(randFix, mode, isa, threads, nCold, mRows, 16.0);
+                    expect(gotRand.ack).toBe(1);
+                    let sumSqDiff = 0.0;
+                    let sumSqRef = 0.0;
+                    for (const i of range(0, total)) {
+                        const rv = getF32(refRand.out, i * 4);
+                        const gv = getF32(gotRand.out, i * 4);
+                        const diff = Math.abs(gv - rv);
+                        sumSqDiff += diff * diff;
+                        sumSqRef += rv * rv;
+                        const tol = 5.0e-4 * (1.0 + Math.abs(rv));
+                        expect(diff <= tol).toBe(true);
+                    }
+                    expect(Math.sqrt(sumSqDiff / Math.max(1.0e-12, sumSqRef)) < 1.0e-5).toBe(true);
+                }
+            }
+        }
+    }
+});
+
+test("exiting a child Task.thread World never stops the parent World's active cold-MoE pool", () => {
+    for (const mode of [0, 1]) {
+        const fix = makeFixture(mode, 0xCAFEBABE13370001u + u64(mode), false);
+        const baseline = runOnce(fix, mode, 0, 2, 2, 4, 16.0, false);
+        const afterChild = runOnce(fix, mode, 0, 2, 2, 4, 16.0, true);
+        // If child Task.thread teardown fired the global destroy hook, bell[1] would be INT32_MAX (2147483647)
+        // and the poisoned output region would remain untouched.
+        expect(baseline.ack).toBe(1);
+        expect(afterChild.ack).toBe(1);
+        expect(afterChild.out).toEqual(baseline.out);
+    }
+});

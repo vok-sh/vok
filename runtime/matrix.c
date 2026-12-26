@@ -256,6 +256,7 @@ typedef struct {
 typedef struct Vok_Mx4Pool Vok_Mx4Pool;
 struct Vok_Mx4Pool {
     Vok_Mx4Pool *next_active;
+    void *owner_world;
     volatile int32_t *bell;
     const Vok_Mx4Layer *layers;
     const Vok_Nv4Layer *nv_layers;
@@ -314,16 +315,30 @@ static void mx4_pool_destroy(Vok_Mx4Pool *p) {
     free(p);
 }
 
-void vok_math_mx4_moe_stop_all(void) {
+void vok_math_mx4_moe_stop_world(struct Vok_WorldServices *world) {
     pthread_mutex_lock(&vok_mx4_active_mu);
-    Vok_Mx4Pool *list = vok_mx4_active_head;
-    vok_mx4_active_head = NULL;
+    Vok_Mx4Pool *list = NULL;
+    Vok_Mx4Pool **pp = &vok_mx4_active_head;
+    while (*pp) {
+        Vok_Mx4Pool *cur = *pp;
+        if (!world || cur->owner_world == (void *)world) {
+            *pp = cur->next_active;
+            cur->next_active = list;
+            list = cur;
+        } else {
+            pp = &cur->next_active;
+        }
+    }
     pthread_mutex_unlock(&vok_mx4_active_mu);
     while (list) {
         Vok_Mx4Pool *next = list->next_active;
         mx4_pool_destroy(list);
         list = next;
     }
+}
+
+void vok_math_mx4_moe_stop_all(void) {
+    vok_math_mx4_moe_stop_world(NULL);
 }
 
 static void mx4_pack_x_row(const float *src, float *dst, int64_t k) {
@@ -1487,6 +1502,7 @@ int64_t vok_math_mx4_moe_start(
     if (!bell_addr || !layers_addr || n_layers <= 0 || e_dim <= 0 || (e_dim % 64) != 0 || ffn <= 0 || (ffn % 64) != 0) return 0;
     Vok_Mx4Pool *p = (Vok_Mx4Pool *)calloc(1, sizeof(Vok_Mx4Pool));
     if (!p) return 0;
+    p->owner_world = ctx ? (void *)ctx->world_services : NULL;
     p->bell = (volatile int32_t *)(uintptr_t)bell_addr;
     /* bell[7] carries the init mode before any GPU ring runs: 0 = MX4 + ReLU^2, 1 = NV4 + SwiGLU. */
     p->mode = (p->bell[7] == 1) ? 1 : 0;
@@ -1510,8 +1526,11 @@ int64_t vok_math_mx4_moe_start(
         p->worker_mid = (float *)malloc((size_t)p->n_threads * 8 * (size_t)ffn * sizeof(float));
     }
 #if defined(__x86_64__)
-    p->has_avx512 = vok_cpu_has(VOK_CPU_AVX512F) ? 1 : 0;
-    p->has_avx2 = (vok_cpu_has(VOK_CPU_AVX2) && vok_cpu_has(VOK_CPU_FMA)) ? 1 : 0;
+    const int isa_req = p->bell[6]; /* 0 = auto, 1 = portable, 2 = AVX2, 3 = AVX-512 */
+    const int cpu_512 = vok_cpu_has(VOK_CPU_AVX512F) ? 1 : 0;
+    const int cpu_2 = (vok_cpu_has(VOK_CPU_AVX2) && vok_cpu_has(VOK_CPU_FMA)) ? 1 : 0;
+    p->has_avx512 = (isa_req == 0 || isa_req == 3) ? cpu_512 : 0;
+    p->has_avx2 = (isa_req == 1) ? 0 : cpu_2;
 #endif
     p->ue8m0[0] = 5.877471754e-39f; /* 2^-127 */
     for (int i = 1; i < 255; i++) {
@@ -1546,7 +1565,7 @@ int64_t vok_math_mx4_moe_start(
     vok_mx4_active_head = p;
     pthread_mutex_unlock(&vok_mx4_active_mu);
     pthread_once(&vok_mx4_atexit_once, mx4_register_atexit);
-    vok_services_on_destroy(vok_math_mx4_moe_stop_all);
+    vok_services_on_destroy(vok_math_mx4_moe_stop_world);
     return (int64_t)(uintptr_t)p;
 }
 
@@ -1565,6 +1584,7 @@ void vok_math_mx4_moe_stop(int32_t *status, Vok_Context *ctx, int64_t handle) {
     if (found) mx4_pool_destroy(found);
 }
 #else
+void vok_math_mx4_moe_stop_world(struct Vok_WorldServices *world) { (void)world; }
 void vok_math_mx4_moe_stop_all(void) {}
 int64_t vok_math_mx4_moe_start(
     int32_t *status, Vok_Context *ctx, int64_t bell_addr, int64_t layers_addr,
