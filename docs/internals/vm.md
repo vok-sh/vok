@@ -223,7 +223,7 @@ holds the programs that start Node's lib (`--node`: modules, event loop, `struct
 the first three modes. The suites share `tests/vm/programs.vok` and one VM build in the machine's store:
 
 - `tests/vm/run.vok`: `--no-jit`, `--jit-eager` and `--exit-stress`, and the checks of the VM's own flags and pipes.
-- `tests/vm/gc-stress/javascript` and `tests/vm/gc-stress/python`: `--exit-stress --gc-stress --rope-stress`.
+- `tests/vm/gc-stress/javascript` (3 parts) and `tests/vm/gc-stress/python` (2 parts): `--exit-stress --gc-stress --rope-stress`.
 - `tests/vm/speed`: the programs of `bench/vm` against the stored counts of slow work (`speed.tsv`; `VM_SPEED=write` stores new ones).
 - `tests/vm/embed`: a Vok program that calls JavaScript, TypeScript and Python.
 
