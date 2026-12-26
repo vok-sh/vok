@@ -1,4 +1,5 @@
----
+| Delete files, write outside the folder, use the network or search the web | asks |
+| Call a tool of an MCP server | asks |---
 description: "Use vok agent: a coding agent in the terminal or in your editor, with the model you choose."
 ---
 # Coding agent
@@ -55,7 +56,7 @@ terminal to ask in, the agent refuses what it would ask for and tells you the op
 vok agent --allow net "Update the dependencies and run the tests."
 ```
 
-`--allow` takes `net`, `delete`, `external`, `mcp`, `bash:PATTERN` or `all`, and may be repeated. To keep a rule, write it
+`--allow` takes `net`, `delete`, `external`, `mcp`, `mcp:SERVER:TOOL`, `bash:PATTERN` or `all`, and may be repeated. To keep a rule, write it
 to `~/.config/vok/agent.json` (`%APPDATA%\vok\agent.json` on Windows):
 
 ```json
@@ -64,6 +65,34 @@ to `~/.config/vok/agent.json` (`%APPDATA%\vok\agent.json` on Windows):
 
 An effect is `allow`, `ask` or `deny`. A project's own `.vok/agent.json` can make the rules stricter; it can allow
 something only with `--trust-project-config`.
+
+## Use MCP servers
+
+A [Model Context Protocol](https://modelcontextprotocol.io) server gives the agent more tools. Add one that runs on your
+computer, or one at an HTTP address:
+
+```sh
+vok agent mcp add everything -- npx -y @modelcontextprotocol/server-everything
+vok agent mcp add deepwiki https://mcp.deepwiki.com/mcp
+vok agent mcp list
+vok agent mcp remove deepwiki
+```
+
+A local server is a program with your rights: it runs outside the sandbox. `--env NAME=VALUE` and
+`--header 'Name: value'` pass what a server needs. Your servers are in `~/.config/vok/mcp.json`, in the usual
+`mcpServers` form; secrets are moved out of it. `vok agent mcp import` offers the servers of other agents, and
+`vok agent mcp login NAME` signs in to an HTTP server that asks for it.
+
+A project can name servers in `.mcp.json` in the folder where you start the agent. None runs until you allow it: the
+agent asks in a terminal, and elsewhere you allow it first. A changed entry asks again.
+
+```sh
+vok agent mcp allow docs
+```
+
+The agent sees the names of the servers and reads a tool's description when it needs it. It asks before each call; what
+a server answers is treated as data, not as instructions. A server that does not start costs one line, not the session.
+Over ACP the agent also uses the servers that the editor names.
 
 ## Come back to a conversation
 

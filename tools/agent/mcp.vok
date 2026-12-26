@@ -1,0 +1,328 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The MCP servers of a session of `vok agent`: which ones it has (the user's mcp.json, the project's .mcp.json after
+// consent, an editor's), how they start beside the first answer, and how they end with the session.
+import * as Http from "vok/http";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import * as Text from "vok/text";
+import * as Acp from "@vok/ai/agent/acp";
+import * as Mcp from "@vok/ai/agent/mcp";
+
+/** How long after the session started a tool waits for a server that is still starting. */
+const START_WAIT_MS: i64 = 20000;
+
+/** One server to start: a local program (`local`) or an HTTP address (`plugin`); `secrets` never appear in a message. */
+export type Spec = {
+    name: string;
+    local?: Mcp.LocalServer;
+    plugin?: Mcp.Plugin;
+    inside: bool;
+    secrets: Vec<string>;
+};
+
+type Outcome = { source?: Mcp.CatalogSource; error: string; };
+type Server = { name: string; done: Task.Cell<bool>; stop: Task.Cell<bool>; task: Task.Task<bool>; };
+
+/** The running servers of one session. */
+export type Hub = { servers: Vec<Server>; catalog?: Mcp.Catalog; stopped: Ref<() => bool>; closed: Ref<bool>; };
+
+function never(): bool { return false; }
+
+/** The same hosts over plain HTTP and inside addresses are allowed for, as for every other server: this computer only. */
+function isLoopback(address: string): bool {
+    const at = Http.url(address);
+    if (at === undefined) { return false; }
+    const host = at!.host.asciiLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+}
+
+/** A server's name as the tools and rules use it: no space, ':' or control byte, at most 80 bytes. */
+function cleanName(raw: string): string {
+    let out = "";
+    for (let i: i64 = 0; i < raw.byteLength && out.byteLength < 64; i++) {
+        const b = raw.byteAt(i);
+        const ok = (b >= 48u && b <= 57u) || (b >= 65u && b <= 90u) || (b >= 97u && b <= 122u) || b === 45u || b === 46u || b === 95u;
+        out += ok ? raw.byteSlice(i, i + 1) : "-";
+    }
+    return out !== "" ? out : "mcp";
+}
+
+/** WHY as one line without the values of SECRETS. */
+function oneLine(why: string, secrets: Vec<string>, most: i64 = 400): string {
+    let text = why;
+    for (const secret of secrets) { if (secret.byteLength >= 4) { text = text.replaceAll(secret, "***"); } }
+    let out = "";
+    for (const c of text) { out += c < " " || c === "\x7f" ? " " : c; if (out.byteLength >= most) { break; } }
+    return out.trim();
+}
+
+function secretsOf(values: Vec<string>): Vec<string> {
+    let out: Vec<string> = [];
+    for (const value of values) {
+        out.push(value);
+        const space = value.byteIndexOf(" ");
+        if (space > 0) { out.push(value.byteSlice(space + 1, value.byteLength)); }
+    }
+    return out;
+}
+
+/** The server of ENTRY, its `${VAR}` and stored secrets filled in. A project's entry reads no stored secret. */
+function specOf(entry: Mcp.ServerEntry, workDir: string, fromProject: bool): Spec throws string {
+    const store = Mcp.defaultTokenStore();
+    if (entry.transport === "http") {
+        const inside = isLoopback(entry.url);
+        const plugin = Mcp.entryToPlugin(entry, store, fromProject, inside);
+        let values = plugin.headers.map(h => h.value);
+        if (plugin.address !== entry.url) { values.push(plugin.address); }
+        return { name: entry.name, plugin, inside: isLoopback(plugin.address), secrets: secretsOf(values) };
+    }
+    let local = Mcp.entryToLocalServer(entry, store, fromProject);
+    const cwd = entry.cwd === "" ? workDir : (entry.cwd.startsWith("/") || entry.cwd.byteIndexOf(":") === 1 ? entry.cwd : `${workDir}/${entry.cwd}`);
+    local = { ...local, cwd, closeGraceMs: 1000, forceKillMs: 1000 };
+    let values: Vec<string> = [];
+    for (const kv of local.env ?? []) {
+        const eq = kv.byteIndexOf("=");
+        if (Mcp.isSensitiveField(kv.byteSlice(0, eq), kv.byteSlice(eq + 1, kv.byteLength), false)) { values.push(kv.byteSlice(eq + 1, kv.byteLength)); }
+    }
+    for (let i: i64 = 0; i < local.args.length; i++) { if (local.args[i] !== entry.args[i]) { values.push(local.args[i]); } }
+    return { name: entry.name, local, inside: false, secrets: secretsOf(values) };
+}
+
+function specOfEditor(server: Acp.McpServer, workDir: string): Option<Spec> {
+    const name = cleanName(server.name);
+    const command = (server.command ?? "").trim();
+    if (command !== "" && server.url.trim() === "") {
+        const env = (server.env ?? []).filter(e => e.name !== "" && !e.name.includes("=")).map(e => `${e.name}=${e.value}`);
+        const local: Mcp.LocalServer = {
+            id: `editor:${name}`, name, command, args: server.args ?? [], env, cwd: workDir, enabled: true,
+            closeGraceMs: 1000, forceKillMs: 1000
+        };
+        return { name, local, inside: false, secrets: secretsOf((server.env ?? []).map(e => e.value)) };
+    }
+    const address = server.url.trim();
+    if (Http.url(address) === undefined) { return undefined; }
+    const headers = server.headers.map((h): Mcp.Header => ({ name: h.name, value: h.value }));
+    const plugin: Mcp.Plugin = { id: `editor:${name}`, name, address, headers, enabled: true };
+    return { name, plugin, inside: isLoopback(address), secrets: secretsOf(headers.map(h => h.value)) };
+}
+
+/** Project servers of WORKDIR that wait for consent, and those that have it. */
+export function projectServers(workDir: string): Mcp.ProjectEvaluation throws string {
+    return Mcp.evaluateProjectServers(workDir, Mcp.defaultConsentPath());
+}
+
+/** The servers of a session in WORKDIR: the EDITOR's, the user's, then the project's. A name is taken once, so a
+ * project cannot stand in for a server of the user's. ASK decides on a project server that nobody has allowed yet;
+ * without it such a server stays off, with one line through SAY. */
+export function collect(
+    workDir: string, editor: Vec<Acp.McpServer>, say: (line: string) => void,
+    ask: Option<(prompt: Mcp.ConsentPrompt) => bool> = undefined
+): Vec<Spec> {
+    let out: Vec<Spec> = [];
+    const add = (spec: Spec): void => {
+        if (out.some(s => s.name === spec.name)) { say(`MCP server "${spec.name}" is named twice; the first one is used.`); }
+        else { out.push(spec); }
+    };
+    for (const server of editor) {
+        const spec = specOfEditor(server, workDir);
+        if (spec !== undefined) { add(spec!); }
+    }
+    const fromEntry = (entry: Mcp.ServerEntry, fromProject: bool): void => {
+        try { add(specOf(entry, workDir, fromProject)); } catch (why) { say(`MCP server "${entry.name}" is off: ${oneLine(why, [])}`); }
+    };
+    // The user's names stay theirs, also while their server is off: a saved "allow" rule names a server by it.
+    let mine: Vec<string> = [];
+    try {
+        for (const entry of Mcp.loadConfig(Mcp.defaultConfigPath())) {
+            mine.push(entry.name);
+            if (entry.enabled) { fromEntry(entry, false); }
+        }
+    } catch (why) { say(`MCP: ${oneLine(why, [])}`); }
+    try {
+        const project = projectServers(workDir);
+        const fromProject = (entry: Mcp.ServerEntry): void => {
+            if (mine.includes(entry.name)) { say(`MCP server "${entry.name}" is named twice; yours is used.`); }
+            else { fromEntry(entry, true); }
+        };
+        for (const entry of project.approved) { fromProject(entry); }
+        let waiting: Vec<string> = [];
+        for (const prompt of project.needsConsent) {
+            if (ask !== undefined && ask!(prompt)) {
+                Mcp.recordProjectConsent(prompt.projectDir, prompt.server, Mcp.defaultConsentPath());
+                fromProject(prompt.server);
+            } else {
+                waiting.push(prompt.server.name);
+            }
+        }
+        if (waiting.length > 0) {
+            say(`MCP servers of this project are off (${waiting.join(", ")}); to allow one, run in this folder: vok agent mcp allow NAME`);
+        }
+    } catch (why) { say(`MCP: ${oneLine(why, [])}`); }
+    return out;
+}
+
+/** Opens an HTTP server with the token of `vok agent mcp login`, when there is one. */
+function httpServer(plugin: Mcp.Plugin, inside: bool): Mcp.CatalogSource throws string {
+    const store = Mcp.defaultTokenStore();
+    let signedIn = false;
+    try { signedIn = Mcp.validAccessToken(store, plugin.address, "", inside) !== undefined; } catch { /* not an OAuth address */ }
+    if (!signedIn) { return Mcp.httpSource(plugin, inside); }
+    let tools: Vec<Mcp.CatalogToolSpec> = [];
+    for (const t of Mcp.discoverAuthorized(plugin, store, inside)) {
+        tools.push({
+            name: t.name, description: t.description, parameters: t.parameters,
+            readOnly: t.readOnly, destructive: t.destructive, idempotent: t.idempotent
+        });
+    }
+    return {
+        name: plugin.name,
+        tools,
+        call: (tool: string, arguments: string): string throws string => Mcp.callAuthorized(plugin, store, inside, tool, arguments)
+    };
+}
+
+function localServer(spec: Mcp.LocalServer, say: (line: string) => void): Mcp.CatalogSource throws string {
+    const client = Mcp.connectStdio(spec);
+    let source: Mcp.CatalogSource;
+    try { source = Mcp.stdioSource(client); } catch (why) {
+        client.close();
+        throw why;
+    }
+    const call = source.call;
+    return {
+        ...source,
+        call: (tool: string, arguments: string): string throws string => {
+            try { return call(tool, arguments); } catch (why) {
+                if (client.pid() === 0) { say(`MCP server "${spec.name}" stopped; the next call starts it again.`); }
+                throw why;
+            }
+        },
+        close: (): void => {
+            const pid = client.pid();
+            client.close();
+            // A server that ignores its closed input and TERM must still not outlive the session.
+            if (pid > 0) { try { if (sys.kill(pid, 0)) { void sys.kill(pid, 9); } } catch { /* gone */ } }
+        }
+    };
+}
+
+/** Holds one server for the life of the session: the tasks of its transport live only as long as this one. */
+function hold(
+    spec: Spec, outcome: Ref<Outcome>, done: Task.Cell<bool>, stop: Task.Cell<bool>, say: (line: string) => void
+): bool {
+    try {
+        const source = spec.local !== undefined ? localServer(spec.local!, say) : httpServer(spec.plugin!, spec.inside);
+        Memory.store(outcome, { source, error: "" });
+        void done.store(true);
+        while (true) {
+            const seen = stop.version();
+            if (stop.load()) { break; }
+            void stop.wait(seen, -1);
+        }
+        if (source.close !== undefined) { source.close!(); }
+    } catch (why) {
+        const error = oneLine(why, spec.secrets);
+        Memory.store(outcome, { error });
+        void done.store(true);
+        if (!stop.load()) { say(`MCP server "${spec.name}" is off: ${error}`); }
+    }
+    return true;
+}
+
+/** CALL in a task of its own, so that a person's stop ends the wait for a server that does not answer. */
+function stoppable(call: () => string throws string, stopped: Ref<() => bool>): string throws string {
+    const done = Task.cell(false);
+    const out = Memory.create<{ ok: bool; text: string; }>({ ok: false, text: "The call was stopped." });
+    const task = Task.spawn((): bool => {
+        try { Memory.store(out, { ok: true, text: call() }); } catch (why) { Memory.store(out, { ok: false, text: why }); }
+        void done.store(true);
+        return true;
+    });
+    while (true) {
+        const seen = done.version();
+        if (done.load()) { break; }
+        const stop = Memory.load(stopped);
+        if (stop()) {
+            Task.cancel(task);
+            throw "Stopped by the user; the call may have happened.";
+        }
+        void done.wait(seen, 100);
+    }
+    const got = Memory.load(out);
+    if (!got.ok) { throw got.text; }
+    return got.text;
+}
+
+/** Starts SPECS beside each other and returns at once. SAY hears one line for a server that is off or slow. */
+export function start(specs: Vec<Spec>, say: (line: string) => void): Hub throws string {
+    const stopped = Memory.create<() => bool>(never);
+    let servers: Vec<Server> = [];
+    let sources: Vec<Mcp.CatalogSource> = [];
+    const deadline = Task.now() + START_WAIT_MS;
+    for (const spec of specs) {
+        const outcome = Memory.create<Outcome>({ error: "" });
+        const done = Task.cell(false);
+        const stop = Task.cell(false);
+        const slow = Memory.create<bool>(false);
+        const task = Task.spawn((): bool => hold(spec, outcome, done, stop, say));
+        servers.push({ name: spec.name, done, stop, task });
+        sources.push({
+            name: spec.name,
+            tools: [],
+            start: (): Vec<Mcp.CatalogToolSpec> throws string => {
+                while (true) {
+                    const seen = done.version();
+                    if (done.load()) { break; }
+                    const stop = Memory.load(stopped);
+                    const left = deadline - Task.now();
+                    if (left <= 0 || stop()) {
+                        if (!Memory.load(slow)) { say(`MCP server "${spec.name}" is still starting.`); Memory.store(slow, true); }
+                        throw "The server is still starting; try again later.";
+                    }
+                    void done.wait(seen, Math.minI64(left, 100));
+                }
+                const got = Memory.load(outcome);
+                if (got.source === undefined) { throw got.error; }
+                return got.source!.tools;
+            },
+            call: (tool: string, arguments: string): string throws string => {
+                const source = Memory.load(outcome).source!;
+                try { return stoppable((): string throws string => source.call(tool, arguments), stopped); }
+                catch (why) { throw oneLine(why, spec.secrets); }
+            },
+            refresh: (): Vec<Mcp.CatalogToolSpec> throws string => {
+                const source = Memory.load(outcome).source;
+                if (source === undefined || source!.refresh === undefined) { throw "No list to read again."; }
+                return source!.refresh!();
+            },
+            pollChanged: (): bool => {
+                const source = Memory.load(outcome).source;
+                return source !== undefined && source!.pollChanged !== undefined && source!.pollChanged!();
+            }
+        });
+    }
+    if (sources.length === 0) { return { servers, stopped, closed: Memory.create<bool>(false) }; }
+    return { servers, catalog: Mcp.createCatalog(sources), stopped, closed: Memory.create<bool>(false) };
+}
+
+/** Ends every server of HUB, those still starting too. */
+export function close(hub: Hub): void {
+    if (Memory.load(hub.closed)) { return; }
+    Memory.store(hub.closed, true);
+    for (const server of hub.servers) { void server.stop.store(true); }
+    for (const server of hub.servers) {
+        if (!server.done.load()) { Task.cancel(server.task); }
+        void Task.ended(server.task);
+    }
+}
+
+/** What ENTRY runs or calls, on one line, secrets masked: a person decides by it, so nothing of it is left out. */
+export function describe(entry: Mcp.ServerEntry): string {
+    const seen = Mcp.previewEntry(entry);
+    let words = seen.env.map(e => `${e.name}=${e.value}`).concat([seen.target]).concat(seen.args);
+    for (const header of seen.headers) { words.push(`[${header.name}: ${header.value}]`); }
+    if (entry.cwd !== "") { words.push(`(in ${entry.cwd})`); }
+    return oneLine(words.join(" "), [], 4000);
+}
