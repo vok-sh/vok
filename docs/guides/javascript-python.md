@@ -5,7 +5,7 @@ description: Run JavaScript and TypeScript programs on the Vok VM, with npm pack
 
 The `vok` command also runs JavaScript, TypeScript and Python programs. They run on one VM (`vm/`): an interpreter and
 a JIT that both languages share. You need no Node.js and no Python install.
-Python is a preview: only simple programs run. See [what does not work yet](#what-does-not-work-yet-in-python).
+Python support is a preview. It is of use on x86-64 Linux and on a Mac with an Intel processor only. Do not use it yet for work that writes important data. See [what does not work yet](#what-does-not-work-yet-in-python).
 
 ## Run a program
 
@@ -163,10 +163,15 @@ You can use many npm packages, and some pip packages, through imported script fi
 
 ### What does not work yet in Python
 
-- These class methods of `datetime`: `datetime.datetime.now()`, `today()`, `strptime()`, `fromisoformat()` and `datetime.date.today()`.
+- Close each file, best by `with`. A `zipfile.ZipFile` that is not closed cannot be opened later, and a file that is written and not closed is empty when
+  the same program reads it back. There is no error.
+- These class methods of `datetime`: `datetime.datetime.now()`, `today()`, `strptime()`, `fromisoformat()` and `datetime.date.today()`. `time.gmtime()` and what calls it end the process, and a `wsgiref` server stops at its start. Do not open a Python server to the outside.
 - Many packages, such as `requests`, `httpx`, `jinja2`, `packaging`, `attr` and `yaml`.
+- Reading a gzip file by line, and `tarfile.open(path)`: use `read()`, and `mode="r:"` for a tar that is not compressed.
 - HTTPS: `urllib.request` with an `https` address and `ssl.create_default_context()`.
-- On macOS: `ssl` does not import.
+- On a Mac with Apple's processor: a program crashes at `open()`, `import os`, `import json` and most other modules. On ARM64 Linux it stops at `json`,
+  `asyncio`, `sqlite3`, `ssl`, `hashlib` or `zlib`. Do not use Python of Vok there yet.
+- On macOS: `ssl` and `ctypes` do not import.
 - On Windows: most of the standard library does not import, for example `json`, `os`, `io`, `socket`, `sqlite3`, `ssl`, `struct`, `threading`,
   `subprocess`, `asyncio`, `argparse`, `pathlib` and `logging`. Do not use Python of Vok on Windows yet.
 

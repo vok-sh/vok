@@ -61,7 +61,8 @@ static const char *in_text(In *i, size_t *n) {
 /* ---- the ops of both directions (vm/pycapi.vok capiServe serves them there, serve() here) */
 enum { OP_GETATTR = 1, OP_SETATTR, OP_CALL, OP_REPR, OP_STR, OP_HASH, OP_TRUE, OP_LEN, OP_ITER, OP_NEXT, OP_GETITEM,
        OP_SETITEM, OP_DELITEM, OP_CONTAINS, OP_COMPARE, OP_ISINSTANCE, OP_ISSUBCLASS, OP_INDEX, OP_INT, OP_FLOAT,
-       OP_BINARY, OP_IMPORT, OP_GET, OP_NEW, OP_CALLMETHOD, OP_INIT, OP_CALLTYPEMETHOD };
+       OP_BINARY, OP_IMPORT, OP_GET, OP_NEW, OP_CALLMETHOD, OP_INIT, OP_CALLTYPEMETHOD,
+       OP_END = 32 };
 /* The binary operators of OP_BINARY, in vm/pycapi.vok's OP_ADD.. order, then divmod. */
 static PyObject *(*const binaries[])(PyObject *, PyObject *) = { PyNumber_Add, PyNumber_Subtract, PyNumber_Multiply,
     PyNumber_TrueDivide, PyNumber_FloorDivide, PyNumber_Remainder, NULL, PyNumber_MatrixMultiply, PyNumber_Lshift,
@@ -145,12 +146,31 @@ static PyObject *ABSENT;   /* 'X': no value (iteration ended, a deletion) */
  * giving it back gives vok's own object back ('r'): pydantic-core's schema gather returns dicts of the schema it
  * was given, which pydantic then edits in place. Each copy is held so its address stays its own. */
 static Table taken; static PyObject **held; static size_t held_count, held_capacity; static uint32_t live;
+/* A bytearray is a copy too; what C writes into it (socket.recv_into) goes back with the next reply. */
+typedef struct { PyObject *copy; uint32_t index; char *before; Py_ssize_t length; } Lent;
+static Lent *lent; static size_t lent_count, lent_capacity;
+static void lend(PyObject *v, uint32_t index) {
+    if (lent_count == lent_capacity) { lent_capacity = lent_capacity ? lent_capacity * 2 : 16; lent = must(realloc(lent, lent_capacity * sizeof *lent)); }
+    Py_ssize_t n = PyByteArray_GET_SIZE(v); char *before = must(malloc(n ? (size_t)n : 1)); memcpy(before, PyByteArray_AS_STRING(v), (size_t)n);
+    lent[lent_count++] = (Lent){ v, index, before, n };
+}
+static void out_written(Out *o) {
+    for (size_t k = 0; k < lent_count; k++) {
+        Lent *l = &lent[k]; Py_ssize_t n = PyByteArray_GET_SIZE(l->copy); const char *now = PyByteArray_AS_STRING(l->copy);
+        if (n == l->length && !memcmp(now, l->before, (size_t)n)) continue;
+        out_u8(o, 'W'); out_u32(o, l->index); out_text(o, now, (size_t)n);
+        l->before = must(realloc(l->before, n ? (size_t)n : 1)); memcpy(l->before, now, (size_t)n); l->length = n;
+    }
+}
 static void take_mark(PyObject *v, uint32_t index) {
+    if (PyByteArray_CheckExact(v)) lend(v, index);
     if (held_count == held_capacity) { held_capacity = held_capacity ? held_capacity * 2 : 64; held = must(realloc(held, held_capacity * sizeof *held)); }
     held[held_count++] = Py_NewRef(v); table_put(&taken, ADDR(v), (int64_t)index + 1);
 }
 static void forget_marks(void) {
     free(taken.slots); taken = (Table){ 0 };
+    for (size_t k = 0; k < lent_count; k++) free(lent[k].before);
+    lent_count = 0;
     size_t n = held_count; held_count = 0;
     for (size_t k = 0; k < n; k++) Py_DECREF(held[k]);
 }
@@ -158,13 +178,23 @@ static void forget_marks(void) {
 /* ---- requests: C asks the vok side, on that side's stack */
 static void put(Out *o, PyObject *v);
 static PyObject *take(In *i);
+/* The bytearrays among a request's arguments (also in its argument tuple), which vok can write into: given in that order. */
+static struct { PyObject *of[8]; int count, open; } given;
 static PyObject *request(int op, int n, PyObject **args, const int64_t *ints, int nints) {
+    given.count = 0; given.open = 1;
     Co *c = co_current; Out *o = &c->out; o->length = 0;
-    out_u8(o, 'R'); out_u8(o, (uint8_t)op); out_u8(o, (uint8_t)n);
+    out_written(o); out_u8(o, 'R'); out_u8(o, (uint8_t)op); out_u8(o, (uint8_t)n);
     for (int k = 0; k < n; k++) put(o, args[k]);
+    given.open = 0; int lent_out = given.count; PyObject *of[8]; memcpy(of, given.of, sizeof of);
     out_u8(o, (uint8_t)nints); for (int k = 0; k < nints; k++) out_i64(o, ints[k]);
     co_yield();
-    In *in = &c->in; uint8_t ok = in_u8(in); PyObject *v = take(in);
+    In *in = &c->in; uint8_t ok = in_u8(in);
+    while (ok == 'W') {
+        uint32_t index = in_u32(in); size_t length; const char *data = in_text(in, &length);
+        if (index < (uint32_t)lent_out && (PyByteArray_GET_SIZE(of[index]) == (Py_ssize_t)length || !PyByteArray_Resize(of[index], (Py_ssize_t)length)))
+            memcpy(PyByteArray_AS_STRING(of[index]), data, length);
+        PyErr_Clear(); ok = in_u8(in);
+    } PyObject *v = take(in);
     if (PyErr_Occurred()) { Py_XDECREF(v); return NULL; }
     if (ok) return v;
     if (PyExceptionInstance_Check(v)) PyErr_SetRaisedException(v);
@@ -460,9 +490,13 @@ static void put(Out *o, PyObject *v) {
     if (t == &PySlice_Type) { PySliceObject *s = (PySliceObject *)v; out_u8(o, 'v'); put(o, s->start); put(o, s->stop); put(o, s->step); return; }
     if (t == &PyComplex_Type) { Py_complex c = PyComplex_AsCComplex(v); out_u8(o, 'x'); out_bytes(o, &c.real, 8); out_bytes(o, &c.imag, 8); return; }
     if (t == &PyUnicode_Type) { put_text(o, 's', v); return; }
+    if (t == &PyMemoryView_Type) {   /* one that is only read (a buffered writer's, for a raw stream) goes as its bytes, a view there too */
+        Py_buffer *b = PyMemoryView_GET_BUFFER(v);
+        if (b->readonly && b->itemsize == 1 && b->ndim == 1 && PyBuffer_IsContiguous(b, 'C')) { out_u8(o, 'm'); out_text(o, b->buf, (size_t)b->len); return; }
+    }
     if (t == &PyBytes_Type) { out_u8(o, 'b'); out_text(o, PyBytes_AS_STRING(v), (size_t)PyBytes_GET_SIZE(v)); return; }
-    if (t == &PyByteArray_Type) { out_u8(o, 'y'); out_text(o, PyByteArray_AS_STRING(v), (size_t)PyByteArray_GET_SIZE(v)); return; }
-    if (taken.used && (t == &PyList_Type || t == &PyDict_Type || t == &PySet_Type)) {
+    if (t == &PyByteArray_Type) { int back = given.open && given.count < 8; if (back) given.of[given.count++] = v; out_u8(o, back ? 'Y' : 'y'); out_text(o, PyByteArray_AS_STRING(v), (size_t)PyByteArray_GET_SIZE(v)); return; }
+    if (taken.used && (t == &PyList_Type || t == &PyDict_Type || t == &PySet_Type || t == &PyByteArray_Type)) {
         int64_t k = table_get(&taken, ADDR(v)); if (k) { out_u8(o, 'r'); out_u32(o, (uint32_t)(k - 1)); return; }
     }
     if (t == &PyTuple_Type) { put_items(o, 't', v); return; }
@@ -570,6 +604,34 @@ static PyObject *take(In *i) {
 }
 
 /* ---- serving vok: the ops on CPython objects */
+/* The program ends: the files it left open are written, as CPython does when it lets go of them, from the outer to the inner: text
+ * files, files of vok classes, buffered files, raw files of vok classes, and buffered files again (what the last ones wrote). An
+ * error of one keeps none of the others. */
+static PyObject *end_files(void) {
+    PyObject *gc = PyImport_ImportModule("gc"), *io = PyImport_ImportModule("_io"), *all = NULL, *kinds[5] = { 0 };
+    static const char *const names[] = { "TextIOWrapper", "_IOBase", "BufferedWriter", "BufferedRandom", "_RawIOBase" };
+    int ok = gc && io;
+    for (int k = 0; ok && k < 5; k++) ok = (kinds[k] = PyObject_GetAttrString(io, names[k])) != NULL;
+    if (ok) all = PyObject_CallMethod(gc, "get_objects", NULL);
+    for (int pass = 0; all && pass < 5; pass++) {
+        for (Py_ssize_t i = 0; i < PyList_GET_SIZE(all); i++) {
+            PyObject *o = PyList_GET_ITEM(all, i); PyTypeObject *t = Py_TYPE(o);
+            if (!PyType_IsSubtype(t, (PyTypeObject *)kinds[1])) continue;
+            int text = PyType_IsSubtype(t, (PyTypeObject *)kinds[0]);
+            int buffered = PyType_IsSubtype(t, (PyTypeObject *)kinds[2]) || PyType_IsSubtype(t, (PyTypeObject *)kinds[3]);
+            int own = !text && !buffered && is_mirror((PyObject *)t);
+            int raw = PyType_IsSubtype(t, (PyTypeObject *)kinds[4]);
+            if (!(text ? pass == 0 : own ? pass == (raw ? 3 : 1) : buffered && (pass == 2 || pass == 4))) continue;
+            Py_INCREF(o);
+            PyObject *closed = PyObject_GetAttrString(o, "closed");
+            if (closed && PyObject_IsTrue(closed) == 0) Py_XDECREF(PyObject_CallMethod(o, own ? "close" : "flush", NULL));
+            Py_XDECREF(closed); PyErr_Clear(); Py_DECREF(o);
+        }
+    }
+    for (int k = 0; k < 5; k++) Py_XDECREF(kinds[k]);
+    Py_XDECREF(all); Py_XDECREF(gc); Py_XDECREF(io); PyErr_Clear();
+    return Py_None;
+}
 static PyObject *serve(int op, PyObject **a, int n, const int64_t *ints) {
     (void)n;
     switch (op) {
@@ -619,6 +681,7 @@ static PyObject *serve(int op, PyObject **a, int n, const int64_t *ints) {
         if (!t->tp_init) return Py_None;
         return t->tp_init(a[0], a[1], k) < 0 ? NULL : Py_None;
     }
+    case OP_END: return end_files();
     case OP_CALLTYPEMETHOD: {   /* the method NAME of the type at ints[0], called with the object first */
         PyObject *f = PyObject_GetAttr((PyObject *)(intptr_t)ints[0], a[1]); if (!f) return NULL;
         Py_ssize_t m = PyTuple_GET_SIZE(a[2]); PyObject *args = PyTuple_New(m + 1);
@@ -741,6 +804,7 @@ static void co_main(void) {
         free(file); free(mode); Py_DECREF(source);
     } else PyErr_SetString(PyExc_SystemError, "bad vok entry");
     Out *o = &c->out; o->length = 0;
+    out_written(o);
     if (r) { out_u8(o, 'D'); put(o, r); Py_DECREF(r); }
     else {
         PyObject *e = PyErr_GetRaisedException();

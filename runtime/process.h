@@ -33,6 +33,10 @@ int vok_pool_run(int (*run)(void *), void *argument);
  * Failure refuses to run unguarded. */
 int vok_process_lifeline(int descriptors[2]);
 int vok_process_guard(int descriptor,int cancellation,int group);
+/* fcntl(2) with its argument, for Vok code. A Vok declaration has no "...", and Apple's AArch64 passes the arguments after
+ * the named ones on the stack: fcntl called as a function of three arguments reads another value there. open(2) with a
+ * mode has c_posix_open (fs.c). */
+int vok_process_fcntl(int descriptor,int command,int argument);
 int32_t vok_process_open(Vok_Process *);
 /* Gives the calling thread a stack for the report of a signal that ends the process (process.c signal_report). */
 void vok_signal_stack(void);

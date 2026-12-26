@@ -125,6 +125,7 @@ __attribute__((constructor(101))) static void old_settings(void) {
     }
     free(old);
 }
+int vok_process_fcntl(int descriptor,int command,int argument) { return fcntl(descriptor,command,argument); }
 enum { PROCESS_GUARD_POLL_MS=1000 };
 
 #ifdef _WIN32

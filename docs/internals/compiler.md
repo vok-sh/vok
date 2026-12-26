@@ -165,7 +165,7 @@ boundary. Each part gets one answer, the same for the three languages.
 
 Node's JavaScript dependencies that its lib requires as `internal/deps/...` (undici for fetch, Request, Response, Headers,
 WebSocket and EventSource; acorn; minimatch) are library code too: fetched with lib/ at the same commit and placed where
-js2c places them (tools/cli/bundle.vok `nodeLibrary`).
+js2c places them (tools/cli/bundle.vok `nodeLibrary`). The global `WebSocket` is there and does not connect yet.
 
 **Why.**
 - *One implementation per capability.* Files, processes, sockets, TLS, HTTP, time, randomness, hashes, ciphers,
