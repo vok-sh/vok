@@ -99,6 +99,12 @@ int32_t vok_task_contained(Vok_Context *, int32_t (*run)(Vok_Context *, void *bo
 /* Task.contained: the fault that the last contained call held, taken once; 0 when it returned. */
 int64_t vok_task_contained_fault(int32_t *status, Vok_Context *);
 int64_t vok_task_join_within(int32_t *status, Vok_Context *, int64_t id, int64_t milliseconds);
+int64_t vok_task_share(int32_t *status, Vok_Context *, int64_t id);
+int64_t vok_task_wait_shared(int32_t *status, Vok_Context *, int64_t id, int64_t awaits);
+int64_t vok_task_wait_shared_within(int32_t *status, Vok_Context *, int64_t id, int64_t milliseconds);
+void vok_task_shared_report(int32_t *status, Vok_Context *, int64_t id, Vok_OwnedSlice *out);
+int64_t vok_task_retire_shared(int32_t *status, Vok_Context *, int64_t id);
+int64_t vok_task_fail(int32_t *status, Vok_Context *, const char *text, int64_t text_length);
 int64_t vok_channel_wait_within(int32_t *status, Vok_Context *, int64_t id, int64_t milliseconds);
 
 /* For runtime adapters (I/O, channels): block the current task until another

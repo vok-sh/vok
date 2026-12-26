@@ -49,6 +49,12 @@ export async function vok_task_join_within(id, milliseconds) {
     const timer = setTimeout(() => { runtime._task_cancel(id); }, Math.max(0, milliseconds));
     try { return await runtime._task_join(id); } finally { clearTimeout(timer); }
 }
+export function vok_task_share(id) { return runtime.taskShare(id); }
+export async function vok_task_wait_shared(id, awaits) { return runtime.taskWaitShared(id, awaits); }
+export async function vok_task_wait_shared_within(id, milliseconds) { return runtime.taskWaitSharedWithin(id, milliseconds); }
+export function vok_task_shared_report(id) { return runtime.taskSharedReport(id); }
+export function vok_task_retire_shared(id) { return runtime.taskRetireShared(id); }
+export function vok_task_fail(text) { throw new runtime.Fault("R004", text); }
 // A cell lives while the program does: nothing frees it early here.
 export function vok_channel_last(id) { return 0; }
 export function vok_cell_version(id) {

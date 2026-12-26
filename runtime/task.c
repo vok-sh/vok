@@ -190,6 +190,8 @@ struct Vok_Task {
     uint8_t rejected;        /* it ended with a rejection, a value for its joiner (vok_task_unheard) */
     uint8_t heard;           /* somebody saw to its rejection (Promise.all, whose other Promise failed first) */
     uint8_t unheard;         /* in scheduler->unheard: it failed and nobody waits for it; UNHEARD_LOST once nobody did; next_waiter links it there */
+    uint8_t shared;          /* owned by a Task.shared Promise: settled into _kept before retirement; unread handed-over ones are bounded by KEPT_ENDED */
+    uint8_t reported;        /* its fault report was already printed by lose(): forget() must not print it again */
     uint8_t replay_woken;  /* a replayed batch woke it (replay.h): its sleep's timer fired */
     uint8_t live_parked, live_noted;  /* its table is held (live_generation) */
     int64_t gathered_by; /* the task whose Promise.all holds it, 0 for none */
@@ -860,12 +862,18 @@ static void lose(Vok_Scheduler *scheduler) {
     while (task) {
         Vok_Task *next = task->next_waiter; task->next_waiter = NULL;
         if (task->state != TASK_DONE) { task->unheard = UNHEARD_LOST; enqueue(task); task = next; continue; }
-        task->unheard = 0; char *report = task->report; task->report = NULL;
-        if (scheduler->serving || scheduler->exits) { fflush(stdout); if (report) fputs(report, stderr); if (!task->unjoined) fprintf(stderr, "vok: nothing awaited the async call that failed, of %s\n", site_of(task)); fflush(stderr); }
+        task->unheard = 0; char *report = task->report; if (!task->shared) task->report = NULL;
+        if (scheduler->serving || scheduler->exits) {
+            fflush(stdout); if (report) fputs(report, stderr);
+            if (!task->unjoined) fprintf(stderr, "vok: nothing awaited the async call that failed, of %s\n", site_of(task));
+            fflush(stderr);
+        }
         if (scheduler->exits && !scheduler->serving) { printf("runtime R%03d\n", task->fault); fflush(NULL); _Exit(1); }
-        if (scheduler->serving || scheduler->lost) free(report);
-        else { scheduler->lost = report ? report : strdup(""); vok_task_wake(&scheduler->root); }
-        if (task->unjoined) retire(scheduler, task); else if (task->handed) keep_ended(scheduler, task);
+        if (scheduler->serving || scheduler->lost) { if (!task->shared) free(report); }
+        else { scheduler->lost = report ? (task->shared ? strdup(report) : report) : strdup(""); vok_task_wake(&scheduler->root); }
+        if (task->shared) task->reported = 1;
+        if (task->unjoined && !task->shared) retire(scheduler, task);
+        else if (task->handed) keep_ended(scheduler, task);
         task = next;
     }
 }
@@ -1125,8 +1133,9 @@ int64_t vok_task_gathered(int32_t *status, Vok_Context *context) {
 }
 /* Promise.all of a .ts file failed: the task ID goes on, nobody takes its result, and its failure is seen to. Below 0: a later await may take it. */
 int64_t vok_task_leave(int32_t *status, Vok_Context *context, int64_t id) {
-    (void)status; Vok_Scheduler *scheduler = of(context); const int kept = id < 0; Vok_Task *task = scheduler ? lookup(scheduler, kept ? -id : id) : NULL;
+    (void)status; Vok_Scheduler *scheduler = of(context); const int kept_id = id < 0; Vok_Task *task = scheduler ? lookup(scheduler, kept_id ? -id : id) : NULL;
     if (!task) return 0;
+    const int kept = kept_id || task->shared;
     task->heard = 1; if (!kept) task->unjoined = 1; if (task->unheard) hear(scheduler, task);
     else if (task->state == TASK_DONE && !kept) { free(task->report); task->report = NULL; retire(scheduler, task); }
     return 0;
@@ -1210,7 +1219,10 @@ static void forget(Vok_Scheduler *scheduler, Vok_Task *child) {
     vok_heap_release_hold(&child->closure_hold); vok_heap_release_hold(&child->result_hold);
     /* A fault nobody joined is printed, as a thread's is (thread_at_end): freed unread, it vanished, and a fault in a
      * background task was found only by counters. A join moves the report away first. */
-    if (child->report) { fflush(stdout); fputs(child->report, stderr); fflush(stderr); free(child->report); child->report = NULL; }
+    if (child->report) {
+        if (!child->reported) { fflush(stdout); fputs(child->report, stderr); fflush(stderr); }
+        free(child->report); child->report = NULL;
+    }
     if (child->box) vok_buffer_free(scheduler->context, child->box);
     release_slot(scheduler, child);
     /* A record retired right after it finished can still be the zombie whose
@@ -1258,7 +1270,8 @@ static void free_retired(Vok_Scheduler *scheduler) {
 /* Structured end of a task: cancel and await every unfinished child. */
 enum { KEPT_ENDED = 4096 };
 /* TASK of the program ended, and its parent has too. A later await may still take its result (a Promise that a cache holds), so the last
- * KEPT_ENDED of them stay; before that it leaves. */
+ * KEPT_ENDED of them stay; before that it leaves (an already-settled shared Promise holds its outcome in _kept; an unread one evicted past
+ * KEPT_ENDED faults R014 if read later, keeping abandoned program Promises bounded). */
 static void keep_ended(Vok_Scheduler *scheduler, Vok_Task *task) {
     if (!scheduler->kept) scheduler->kept = calloc(KEPT_ENDED, sizeof(*scheduler->kept));
     if (!scheduler->kept) return;
@@ -1487,7 +1500,7 @@ int32_t vok_task_join(Vok_Context *context, int64_t id, int64_t *fault) {
         task = lookup(scheduler, id);
     }
     if (awaits && !task) return 0;
-    if (!task || task == scheduler->current) return refuse("Task.join: the task is not there (a join took it already), or it is the task that joins");
+    if (!task || task == scheduler->current || task->shared) return refuse("Task.join: the task is not there (a join took it already), is shared, or is the task that joins");
     if (task->unheard && task->state == TASK_DONE) unheard_leave(scheduler, task);
     int32_t status = await_done(scheduler, task, 1);
     /* An await that is cancelled takes nothing: nobody will, unless another one waits. */
@@ -1644,7 +1657,7 @@ int32_t vok_task_sleep(Vok_Context *context, int64_t milliseconds) {
 int64_t vok_task_join_within(int32_t *status, Vok_Context *context, int64_t id, int64_t milliseconds) {
     Vok_Scheduler *scheduler = of(context);
     Vok_Task *task = scheduler ? lookup(scheduler, id) : NULL;
-    if (!task || task == scheduler->current) { *status = refuse("Task.join: the task is not there (a join took it already), or it is the task that joins"); return 0; }
+    if (!task || task == scheduler->current || task->shared) { *status = refuse("Task.join: the task is not there (a join took it already), is shared, or is the task that joins"); return 0; }
     if (task->state != TASK_DONE) {
         Vok_Task *self = scheduler->current;
         Sleeper sleep = {self, 0}; Vok_IOOp *timer = NULL;
@@ -1669,6 +1682,114 @@ int64_t vok_task_join_within(int32_t *status, Vok_Context *context, int64_t id, 
     int64_t fault = 0; int32_t error = vok_task_join(context, id, &fault);
     if (error) *status = error;
     return fault;
+}
+static int64_t finish_shared_wait(Vok_Scheduler *scheduler, Vok_Context *context, Vok_Task *task) {
+    if (task->unheard && task->state == TASK_DONE) unheard_leave(scheduler, task);
+    if (task->fault == VOK_FAULT_MEMORY && scheduler->heap) {
+        uint64_t reclaimed = 0; (void)vok_heap_collect_if_used(scheduler->heap, context, &reclaimed);
+    }
+    return task->fault;
+}
+/* Attach a Task.shared Promise cell to task ID: refuses if missing, already shared, taken, or unjoined. */
+int64_t vok_task_share(int32_t *status, Vok_Context *context, int64_t id) {
+    Vok_Scheduler *scheduler = of(context);
+    Vok_Task *task = scheduler ? lookup(scheduler, id) : NULL;
+    if (!task || task->shared || task->taken || task->unjoined) {
+        *status = refuse("Task.shared: the promise is not there or is already shared");
+        return 0;
+    }
+    task->shared = 1;
+    return 0;
+}
+/* Wait for a shared Promise's task without retiring it or touching scheduler->joined.
+ * Returns -1 if another waiter already retired it, 0 on normal completion, or the fault code (> 0).
+ * ID 0 with AWAITS != 0 performs only the JS await microtask turn for an already-cached shared Promise. */
+int64_t vok_task_wait_shared(int32_t *status, Vok_Context *context, int64_t id, int64_t awaits) {
+    Vok_Scheduler *scheduler = of(context);
+    if (!scheduler) { *status = refuse(NO_TASKS); return 0; }
+    free_retired(scheduler);
+    if (id == 0) {
+        if (awaits && (scheduler->ready || vok_replay_mode != VOK_REPLAY_OFF || vok_services_io_pending(scheduler->services, 1))) {
+            int32_t cut = vok_task_yield(context); if (cut) *status = cut;
+        }
+        return 0;
+    }
+    Vok_Task *task = lookup(scheduler, id);
+    if (awaits && (!task || task->state == TASK_DONE)
+        && (scheduler->ready || vok_replay_mode != VOK_REPLAY_OFF || vok_services_io_pending(scheduler->services, 1))) {
+        int32_t cut = vok_task_yield(context); if (cut) { *status = cut; return 0; }
+        task = lookup(scheduler, id);
+    }
+    if (!task) return -1;
+    if (task == scheduler->current) { *status = refuse("Task.join: cannot join the running task"); return 0; }
+    if (task->state != TASK_DONE) {
+        int32_t wait_status = await_done(scheduler, task, 1);
+        if (wait_status) { if (awaits) task->heard = 1; *status = wait_status; return 0; }
+        if (task->slot < 0) return -1;
+    }
+    return finish_shared_wait(scheduler, context, task);
+}
+/* Wait for a shared Promise's task with a deadline, cancelling it if MILLISECONDS pass first, without retiring it. */
+int64_t vok_task_wait_shared_within(int32_t *status, Vok_Context *context, int64_t id, int64_t milliseconds) {
+    Vok_Scheduler *scheduler = of(context);
+    if (!scheduler) { *status = refuse(NO_TASKS); return 0; }
+    free_retired(scheduler);
+    Vok_Task *task = lookup(scheduler, id);
+    if (!task) return -1;
+    if (task == scheduler->current) { *status = refuse("Task.join: cannot join the running task"); return 0; }
+    if (task->state != TASK_DONE) {
+        Vok_Task *self = scheduler->current;
+        Sleeper sleep = {self, 0}; Vok_IOOp *timer = NULL;
+        if (vok_services_timer(scheduler->world, milliseconds > 0 ? (uint64_t)milliseconds : 0, slept, &sleep, &timer)) {
+            *status = refuse(NO_TIMER); return 0;
+        }
+        int32_t fault = 0; int done = 0;
+        while (!done && !sleep.fired && !fault) {
+            self->next_waiter = task->waiters; task->waiters = self;
+            if (task->unheard == 1) { unheard_leave(scheduler, task); enqueue_first(task); }
+            if (vok_profile_on) { vok_profile_reason = PROFILE_FOR_JOIN; vok_profile_resource = (int64_t)profile_of(task); }
+            task->joiners++; atomic_fetch_add_explicit(&scheduler->joining, 1, memory_order_relaxed);
+            fault = park_task(scheduler, 1);
+            done = task->state == TASK_DONE;
+            if (!done) unwait(task, self);
+            atomic_fetch_sub_explicit(&scheduler->joining, 1, memory_order_relaxed); task->joiners--;
+        }
+        if (!sleep.fired) { vok_io_cancel(timer); while (!sleep.fired) park_task(scheduler, 0); }
+        else if (!done) {
+            Vok_Task *live = lookup(scheduler, id);
+            if (live && live->state != TASK_DONE) { int64_t accepted = 0; (void)vok_task_cancel(context, id, &accepted); }
+        }
+        if (fault) { *status = fault; return 0; }
+        task = lookup(scheduler, id);
+        if (!task) return -1;
+        if (task->state != TASK_DONE) {
+            int32_t wait_status = await_done(scheduler, task, 1);
+            if (wait_status) { *status = wait_status; return 0; }
+            if (task->slot < 0) return -1;
+        }
+    }
+    return finish_shared_wait(scheduler, context, task);
+}
+/* Retire a finished shared task after its outcome has been published into _kept (idempotent). */
+int64_t vok_task_retire_shared(int32_t *status, Vok_Context *context, int64_t id) {
+    (void)status; Vok_Scheduler *scheduler = of(context);
+    if (!scheduler) return 0;
+    Vok_Task *task = lookup(scheduler, id);
+    if (task && task->shared && task->state == TASK_DONE) {
+        if (task->unheard) unheard_leave(scheduler, task);
+        free(task->report); task->report = NULL;
+        retire(scheduler, task);
+    }
+    free_retired(scheduler);
+    return 0;
+}
+/* Propagate a joined task's Fault as an R004 runtime fault carrying TEXT (never caught as a typed E rejection). */
+int64_t vok_task_fail(int32_t *status, Vok_Context *context, const char *text, int64_t text_length) {
+    (void)context;
+    if (!vok_span_ok((uintptr_t)text, text_length)) { *status = refuse(BAD_SPAN); return 0; }
+    vok_fault_reason(VOK_FAULT_ASSERTION, (int64_t)(intptr_t)text, text_length);
+    *status = VOK_FAULT_ASSERTION;
+    return 0;
 }
 /* Task.shield and its dispose: DELTA (1 or -1) on the running task's shield; the level after. A cancel that came while
  * it was above 0 takes effect at the task's next wait. */
@@ -2752,6 +2873,17 @@ void vok_task_fault_report(int32_t *status, Vok_Context *context, Vok_OwnedSlice
     if (length && !data) { free(text); *status = VOK_FAULT_MEMORY; return; }
     if (length) memcpy(data, text, length);
     free(text);
+    *out = (Vok_OwnedSlice){(uint64_t)(uintptr_t)data, (int64_t)length};
+}
+/* Non-destructive copy of a shared task's fault report so R011 during allocation leaves task->report intact. */
+void vok_task_shared_report(int32_t *status, Vok_Context *context, int64_t id, Vok_OwnedSlice *out) {
+    out->address = 0; out->length = 0;
+    Vok_Scheduler *scheduler = of(context);
+    Vok_Task *task = scheduler ? lookup(scheduler, id) : NULL;
+    if (!task || !task->report) return;
+    size_t length = strlen(task->report); void *data = length ? vok_buffer_allocate(context, length) : NULL;
+    if (length && !data) { *status = VOK_FAULT_MEMORY; return; }
+    if (length) memcpy(data, task->report, length);
     *out = (Vok_OwnedSlice){(uint64_t)(uintptr_t)data, (int64_t)length};
 }
 static pthread_once_t task_fork_once = PTHREAD_ONCE_INIT;

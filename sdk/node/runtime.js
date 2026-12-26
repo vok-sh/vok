@@ -810,7 +810,7 @@ const taskScope = new AsyncLocalStorage();
 function taskRecord(id, parent) {
     return {
         id, parent, value: undefined, fault: 0, error: undefined, controller: new AbortController(), children: new Set(), waiters: [],
-        started: false, finished: false, program: false, handed: false, rejected: false, heard: false, unheard: undefined, dropped: false,
+        started: false, finished: false, program: false, handed: false, rejected: false, heard: false, unheard: undefined, dropped: false, shared: false,
         gatheredBy: undefined, gathering: 0, gatheredFirst: 0, held: undefined,
     };
 }
@@ -861,7 +861,7 @@ function lose() {
         if (!task.finished) { wake(1); continue; }
         console.error(String(task.error?.stack ?? task.error));
         if (!serving) { process.exit(1); }
-        if (task.dropped) tasks.delete(task.id); else if (task.handed) keepEnded(task);
+        if (task.dropped && !task.shared) tasks.delete(task.id); else if (task.handed) keepEnded(task);
     }
 }
 /** One suspension owns and removes both its wakeup and cancellation registration. The task goes on in its next turn. */
@@ -933,7 +933,7 @@ function begin(task, work) {
         for (const wake of task.waiters.splice(0)) wake();
         if (task.gatheredBy !== undefined) react(task);
         if (task.fault !== 0 && task.fault !== 12 && !taken) { task.unheard = () => {}; unheardTasks.push(task); }
-        else if (task.dropped) tasks.delete(task.id);
+        else if (task.dropped && !task.shared) tasks.delete(task.id);
         else if (task.handed && !taken) keepEnded(task);
         leave(task);
     });
@@ -997,8 +997,9 @@ export async function taskGathered() {
 // Below 0: a later await may take the task -GIVEN.
 export async function taskLeave(given) {
     const id = Math.abs(given), task = tasks.get(id); if (task === undefined) return 0;
-    task.heard = true; if (given > 0) task.dropped = true;
-    if (task.unheard !== undefined) await hear(task); else if (task.finished && given > 0) tasks.delete(id);
+    const kept = given < 0 || task.shared;
+    task.heard = true; if (!kept) task.dropped = true;
+    if (task.unheard !== undefined) await hear(task); else if (task.finished && !kept) tasks.delete(id);
     return 0;
 }
 export async function taskIdle(last) {
@@ -1017,6 +1018,7 @@ export async function _task_join(given) {
     const id = Math.abs(given); let task = tasks.get(id);
     if (given < 0 && (task === undefined || task.finished) && ready.length > 0) { await nextTurn(); task = tasks.get(id); }
     if (task === undefined) { if (given < 0) return 0; fault("R014", "used after it ended or closed"); }
+    if (task.shared) fault("R014", "used after it ended or closed");
     if (!task.finished) {
         try {
             await suspension((wake) => {
@@ -1034,7 +1036,63 @@ export async function _task_join(given) {
     return task.fault;
 }
 export async function _task_take(id) {
-    const task = tasks.get(id); tasks.delete(id); task.parent?.children.delete(task); return task.value;
+    const task = tasks.get(id);
+    if (task === undefined) fault("R014", "used after it ended or closed");
+    if (!task.shared) { tasks.delete(id); task.parent?.children.delete(task); }
+    return task.value;
+}
+export function taskShare(id) {
+    const task = tasks.get(id);
+    if (task === undefined || task.shared || task.dropped) fault("R014", "used after it ended or closed");
+    task.shared = true; return 0;
+}
+export async function taskWaitShared(id, awaits) {
+    if (id === 0) { if (awaits !== 0 && ready.length > 0) await nextTurn(); return 0; }
+    let task = tasks.get(id);
+    if (awaits !== 0 && (task === undefined || task.finished) && ready.length > 0) { await nextTurn(); task = tasks.get(id); }
+    if (task === undefined) return -1;
+    if (task === currentTask()) fault("R014", "cannot join the running task");
+    if (!task.finished) {
+        try {
+            await suspension((wake) => {
+                task.waiters.push(wake);
+                if (task.unheard !== undefined) {
+                    const go = task.unheard; task.unheard = undefined; unheardTasks = unheardTasks.filter((one) => one !== task); go(0);
+                }
+                return () => { const at = task.waiters.indexOf(wake); if (at >= 0) task.waiters.splice(at, 1); };
+            });
+        } catch (e) { if (awaits !== 0) { task.heard = true; } throw e; }
+    }
+    task = tasks.get(id);
+    if (task === undefined) return -1;
+    if (task.unheard !== undefined) { task.unheard = undefined; unheardTasks = unheardTasks.filter((one) => one !== task); }
+    return task.fault;
+}
+export async function taskWaitSharedWithin(id, milliseconds) {
+    const task = tasks.get(id);
+    if (task === undefined) return -1;
+    if (task === currentTask()) fault("R014", "cannot join the running task");
+    if (task.finished) {
+        if (task.unheard !== undefined) { task.unheard = undefined; unheardTasks = unheardTasks.filter((one) => one !== task); }
+        return task.fault;
+    }
+    const timer = setTimeout(() => {
+        const live = tasks.get(id);
+        if (live !== undefined && !live.finished) _task_cancel(id);
+    }, Math.max(0, milliseconds));
+    try { return await taskWaitShared(id, 0); } finally { clearTimeout(timer); }
+}
+export function taskSharedReport(id) {
+    const task = tasks.get(id);
+    if (task === undefined || task.fault === 0 || task.fault === 12) return "";
+    return String(task.error?.stack ?? task.error ?? "");
+}
+export function taskRetireShared(id) {
+    const task = tasks.get(id);
+    if (task === undefined || !task.shared || !task.finished) return 0;
+    if (task.unheard !== undefined) { task.unheard = undefined; unheardTasks = unheardTasks.filter((one) => one !== task); }
+    tasks.delete(id); task.parent?.children.delete(task);
+    return 0;
 }
 export async function _task_cancel(id) {
     const task = tasks.get(id);
