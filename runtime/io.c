@@ -1881,9 +1881,17 @@ static int executable(const char *program,const char *cwd,char **env) {
     char path[PATH_MAX];
     return vok_program_path(program,cwd,env,path,sizeof path)!=0;
 }
-/* This executable's path in SELF, which a child runs first (process.c exec_child); 0 when there is none to run. */
+/* This executable's path in SELF, which a child runs first (process.c exec_child); 0 when there is none to run.
+ * On Linux, if the binary was replaced or unlinked while running, /proc/self/exe still executes the live inode. */
 static int self_executable(char self[PATH_MAX]) {
-    return vok_executable_path(self, PATH_MAX) && access(self, X_OK) == 0;
+    if (vok_executable_path(self, PATH_MAX) && access(self, X_OK) == 0) return 1;
+#if defined(__linux__)
+    if (access("/proc/self/exe", X_OK) == 0) {
+        memcpy(self, "/proc/self/exe", sizeof "/proc/self/exe");
+        return 1;
+    }
+#endif
+    return 0;
 }
 #endif
 /* Whether ENV (none: this process's) asks for a confined child (VOK_CONFINE_READ or VOK_CONFINE_WRITE,
