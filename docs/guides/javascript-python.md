@@ -5,7 +5,7 @@ description: Run JavaScript and TypeScript programs on the Vok VM, with npm pack
 
 The `vok` command also runs JavaScript, TypeScript and Python programs. They run on one VM (`vm/`): an interpreter and
 a JIT that both languages share. You need no Node.js and no Python install.
-Python is a preview: it is of use on x86-64 Linux and on a Mac with an Intel processor only, and for simple programs. See [what does not work yet](#what-does-not-work-yet-in-python).
+Python support is a preview. It is of use on x86-64 Linux and on a Mac with an Intel processor only. Do not use it yet for work that writes important data. See [what does not work yet](#what-does-not-work-yet-in-python).
 
 ## Run a program
 
