@@ -69,10 +69,12 @@ Pass `-w` or `--worktree[=NAME]` to run a task or conversation inside an isolate
 without touching your current checkout: if the agent makes changes or commits, the worktree and branch are kept and
 printed on exit; if nothing changed, the empty worktree is cleaned up automatically.
 
-Pass `--goal` (with optional `--max-goal-turns N`, default 8) or run `/goal [on|off|status|TASK]` for autonomous goal
-mode: the agent keeps verifying and iterating until it outputs `GOAL_DONE` (or `GOAL_BLOCKED: reason`) or reaches the
-turn cap. Pass `--loop INTERVAL` (with optional `--loop-count N`, e.g. `30s`, `5m`) or run
-`/loop INTERVAL [Nx] PROMPT` to re-run a check on a recurring interval until the count finishes or you press Ctrl-C.
+Pass `--goal` (with optional `--goal-check CMD`, `--max-goal-turns N`, `--max-time DURATION`, and `--max-tokens N`)
+or run `/goal [on|off|status|TASK]` for autonomous goal mode: the agent keeps working and re-running `--goal-check`
+inside the sandbox after each turn (feeding failures back) until the check passes, `GOAL_DONE` or
+`GOAL_BLOCKED: reason` is reported, or a turn/time/token limit is reached. Pass `--loop INTERVAL` (with optional
+`--loop-count N`, e.g. `30s`, `5m`) or run `/loop INTERVAL [Nx] PROMPT` to re-run a check on a recurring interval until
+the count finishes or you press Ctrl-C.
 
 The agent reads `AGENTS.md` and `CLAUDE.md` from your folder up to the root of its Git repository. Write there what it
 must know about your project. It also loads skills (`SKILL.md` in `.vok/skills`, `.agents/skills`, `.claude/skills`, or
