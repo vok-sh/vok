@@ -93,9 +93,9 @@ fails when the code reads a variable that the table does not have.
 | `VOK_SLOTS_CONFIG` | File of build hosts and their slot counts, one line each; by default ~/.config/vok/slots. | build, test |
 | `VOK_ANSWER_SEC` | Seconds that a command asks again when no build host answers; by default 60. | build, test |
 | `VOK_BUDGET_KB` | KiB of memory that all our work on this machine may promise (`bin/vok slot`); by default its memory less what its owner keeps. |  |
-| `VOK_JOB_CLASS` | Memory class of a local slot job (`link` or `small`); by default bootstrap, live-generation and builds without --fast are link, others small. | build, test |
+| `VOK_JOB_CLASS` | Memory class of a local slot job (`link` or `small`); by default bootstrap, live-generation and builds without --fast are link (10 GiB), tests and --fast builds small (3 GiB estimate, 8 GiB cgroup limit). | build, test |
 | `VOK_LINK_PEAK_KB` | KiB of memory that one release link needs; by default 10485760. | build, test |
-| `VOK_SMALL_PEAK_KB` | KiB of memory that one small build or test job needs; by default 3145728. | build, test |
+| `VOK_SMALL_PEAK_KB` | KiB of memory estimated for admitting one small build or test job; by default 3145728. | build, test |
 | `VOK_SLOTS_DIR` | Folder that holds the slot lock files of this machine; by default /tmp/vok-slots. | build, test |
 | `VOK_SLOT_CLASS` | Set to queue to give a process the queue's own local slot, so it does not wait behind team builds. | build, test |
 | `VOK_WORKTREES` | Directory of paired workspace worktrees (ROOT/NAME/vok). Unset: none. | build, test |
