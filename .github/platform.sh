@@ -11,4 +11,7 @@ bin/vok test examples/start/main.test.vok; echo "platform: a test runs ok"
 # A release program finds its TLS entries by name on a Mac: only a linked one shows that they are there.
 bin/vok build --release tests/sdk/tls/tls.vok -o "$work/tls"; echo "platform: a release build ok"
 (cd tests/sdk/tls && "$work/tls") | cmp - tests/sdk/tls/tls.expected; echo "platform: TLS ok"
-echo "platform: all 5 steps ok on $(uname -s) $(uname -m)"
+if [ "$(uname -s)" = Linux ]; then
+  test "$(bin/vok run tests/vm/platform/bridge.py)" = "bridge ok"; echo "platform: CPython's C modules ok"
+fi
+echo "platform: all steps ok on $(uname -s) $(uname -m)"
