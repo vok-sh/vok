@@ -107,6 +107,8 @@ in parallel), `wait` and `plan`. Each call names a `workspace`, a folder of its 
 `--jobs` (10) bounds the open workspaces, `--memory` (8192 MB), `--processes` (512) and `--disk` (2048 MB a file and
 `/tmp`) bound each one. The total size of a workspace is not bounded.
 
+The first `vok` command of a new `DIR` builds the compiler in `DIR/.cache` and takes some minutes.
+
 Treat what comes out of a workspace as untrusted: do not run its programs or scripts outside the sandbox.
 
 ## Come back to a conversation
