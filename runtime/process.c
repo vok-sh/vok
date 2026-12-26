@@ -66,6 +66,7 @@ int vok_live_try_enter(int argc, char **argv, int *status_out) {
 #include <pthread.h>
 #ifdef _WIN32
 #include "win32.h"
+#include <aclapi.h>
 #include <direct.h>
 #else
 #include <poll.h>
@@ -1439,6 +1440,20 @@ static void bundle_mkdir_p(const char *dir) {
     mkdir(tmp, 0700);
 #endif
 }
+static int bundle_fseek(FILE *f, int64_t off, int whence) {
+#ifdef _WIN32
+    return _fseeki64(f, off, whence);
+#else
+    return fseeko(f, (off_t)off, whence);
+#endif
+}
+static int64_t bundle_ftell(FILE *f) {
+#ifdef _WIN32
+    return (int64_t)_ftelli64(f);
+#else
+    return (int64_t)ftello(f);
+#endif
+}
 static int bundle_valid_name(const char *name, uint32_t len) {
     if (len == 0 || len > 240) return 0;
     for (uint32_t i = 0; i < len; i++) {
@@ -1448,7 +1463,87 @@ static int bundle_valid_name(const char *name, uint32_t len) {
     }
     return 1;
 }
-#ifndef _WIN32
+#ifdef _WIN32
+static int bundle_win_owned(const char *path) {
+    HANDLE tok = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return 0;
+    DWORD uNeed = 0, oNeed = 0;
+    (void)GetTokenInformation(tok, TokenUser, NULL, 0, &uNeed);
+    (void)GetTokenInformation(tok, TokenOwner, NULL, 0, &oNeed);
+    TOKEN_USER *tu = uNeed > 0 ? (TOKEN_USER *)malloc(uNeed) : NULL;
+    TOKEN_OWNER *to = oNeed > 0 ? (TOKEN_OWNER *)malloc(oNeed) : NULL;
+    int hasUser = tu && GetTokenInformation(tok, TokenUser, tu, uNeed, &uNeed);
+    int hasOwner = to && GetTokenInformation(tok, TokenOwner, to, oNeed, &oNeed);
+    int ok = 0;
+    if (hasUser || hasOwner) {
+        PSID owner = NULL;
+        PSECURITY_DESCRIPTOR sd = NULL;
+        if (GetNamedSecurityInfoA(path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, NULL, NULL, NULL, &sd) == ERROR_SUCCESS) {
+            if (owner && ((hasUser && EqualSid(owner, tu->User.Sid)) || (hasOwner && EqualSid(owner, to->Owner)))) ok = 1;
+            if (sd) LocalFree(sd);
+        }
+    }
+    free(tu);
+    free(to);
+    CloseHandle(tok);
+    return ok;
+}
+static int bundle_safe_dir(const char *path) {
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) return 0;
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return 0;
+    return bundle_win_owned(path);
+}
+static int bundle_read_ready(const char *ready, char *main_name, size_t room) {
+    DWORD attrs = GetFileAttributesA(ready);
+    if (attrs == INVALID_FILE_ATTRIBUTES) return 0;
+    if ((attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) return 0;
+    if (!bundle_win_owned(ready)) return 0;
+    FILE *rf = fopen(ready, "rb");
+    if (!rf) return 0;
+    int ok = 0;
+    if (fgets(main_name, (int)room, rf)) {
+        main_name[strcspn(main_name, "\r\n")] = '\0';
+        size_t n = strlen(main_name);
+        if (n <= UINT32_MAX && bundle_valid_name(main_name, (uint32_t)n)) ok = 1;
+        else main_name[0] = '\0';
+    }
+    fclose(rf);
+    return ok;
+}
+static void bundle_drop(const char *stage) {
+    int why = errno;
+    char pat[EXECUTABLE_BYTES + 128];
+    snprintf(pat, sizeof pat, "%s\\*", stage);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+            char item[EXECUTABLE_BYTES + 360];
+            snprintf(item, sizeof item, "%s\\%s", stage, fd.cFileName);
+            (void)DeleteFileA(item);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    (void)RemoveDirectoryA(stage);
+    errno = why;
+}
+static void bundle_user_tag(char *out, size_t room) {
+    const char *raw = getenv("USERNAME");
+    size_t w = 0;
+    if (raw) {
+        for (size_t i = 0; raw[i] && w + 1 < room && w < 32; i++) {
+            unsigned char c = (unsigned char)raw[i];
+            if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '_') {
+                out[w++] = (char)c;
+            }
+        }
+    }
+    if (w == 0) { snprintf(out, room, "u0"); return; }
+    out[w] = '\0';
+}
+#else
 static int bundle_safe_dir(const char *path) {
     struct stat st;
     if (lstat(path, &st) != 0) return 0;
@@ -1474,13 +1569,26 @@ static int bundle_read_ready(const char *ready, char *main_name, size_t room) {
     fclose(rf);
     return ok;
 }
+/* Removes the flat folder STAGE of a write that failed: a full disk gets its space back. errno stays. */
+static void bundle_drop(const char *stage) {
+    int why = errno;
+    DIR *dir = opendir(stage);
+    if (dir) {
+        for (struct dirent *entry; (entry = readdir(dir));) (void)unlinkat(dirfd(dir), entry->d_name, 0);
+        closedir(dir);
+    }
+    rmdir(stage);
+    errno = why;
+}
 #endif
-/* The files of a --single-binary executable: COUNT of them from OFFSET of FILE, the first one its generation. */
-typedef struct { FILE *file; uint64_t offset, count, hash; } Bundle;
+/* The files of a --single-binary executable: COUNT of them from OFFSET..END of FILE, the first one its generation. */
+typedef struct { FILE *file; uint64_t offset, end, count, hash; } Bundle;
 /* Writes the files of BUNDLE into STAGE, and .ready with the first one's name, which goes to MAIN_NAME. */
 static int bundle_write(const Bundle *bundle, const char *stage, char *main_name) {
     FILE *f = bundle->file;
-    if (fseek(f, (long)bundle->offset, SEEK_SET) != 0) return 0;
+    if (bundle->offset > bundle->end || bundle->offset > (uint64_t)INT64_MAX) return 0;
+    if (bundle_fseek(f, (int64_t)bundle->offset, SEEK_SET) != 0) return 0;
+    uint64_t pos = bundle->offset;
     unsigned char buf[65536];
     for (uint64_t i = 0; i <= bundle->count; i++) {
         /* The last file is .ready: with it, all the others are whole. */
@@ -1489,19 +1597,27 @@ static int bundle_write(const Bundle *bundle, const char *stage, char *main_name
         uint64_t left = 0;
         if (ready) snprintf(name, sizeof name, ".ready");
         else {
+            if (bundle->end - pos < 12) return 0;
             unsigned char hdr[12];
             if (fread(hdr, 1, 12, f) != 12) return 0;
             uint32_t nlen = read_u32_le(hdr);
             left = read_u64_le(hdr + 4);
-            if (nlen >= sizeof name || fread(name, 1, nlen, f) != nlen) return 0;
+            pos += 12;
+            if (nlen >= sizeof name || bundle->end - pos < nlen) return 0;
+            if (fread(name, 1, nlen, f) != nlen) return 0;
+            pos += nlen;
+            if (bundle->end - pos < left) return 0;
             name[nlen] = '\0';
             if (!bundle_valid_name(name, nlen)) return 0;
             if (i == 0) memcpy(main_name, name, nlen + 1);
+            pos += left;
         }
         char path[EXECUTABLE_BYTES + 360];
         snprintf(path, sizeof path, "%s/%s", stage, name);
 #ifdef _WIN32
-        FILE *out = fopen(path, "wb");
+        int fd = _open(path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+        FILE *out = fd >= 0 ? _fdopen(fd, "wb") : NULL;
+        if (!out && fd >= 0) _close(fd);
 #else
         int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, ready ? 0600 : 0700);
         FILE *out = fd >= 0 ? fdopen(fd, "wb") : NULL;
@@ -1519,19 +1635,6 @@ static int bundle_write(const Bundle *bundle, const char *stage, char *main_name
     }
     return 1;
 }
-#ifndef _WIN32
-/* Removes the flat folder STAGE of a write that failed: a full disk gets its space back. errno stays. */
-static void bundle_drop(const char *stage) {
-    int why = errno;
-    DIR *dir = opendir(stage);
-    if (dir) {
-        for (struct dirent *entry; (entry = readdir(dir));) (void)unlinkat(dirfd(dir), entry->d_name, 0);
-        closedir(dir);
-    }
-    rmdir(stage);
-    errno = why;
-}
-#endif
 /* The generation of BUNDLE in BASE, written there once per hash; 0 when BASE cannot hold it. */
 static int bundle_in(const Bundle *bundle, const char *base, char *generation, size_t room) {
     char dir[EXECUTABLE_BYTES + 64];
@@ -1540,35 +1643,23 @@ static int bundle_in(const Bundle *bundle, const char *base, char *generation, s
     snprintf(ready, sizeof ready, "%s/.ready", dir);
     char main_name[256];
     main_name[0] = '\0';
-#ifdef _WIN32
-    FILE *rf = fopen(ready, "rb");
-    if (rf) {
-        if (fgets(main_name, sizeof main_name, rf)) {
-            main_name[strcspn(main_name, "\r\n")] = '\0';
-            if (!bundle_valid_name(main_name, (uint32_t)strlen(main_name))) main_name[0] = '\0';
-        }
-        fclose(rf);
-    }
-#else
     if (bundle_safe_dir(base) && bundle_safe_dir(dir)) (void)bundle_read_ready(ready, main_name, sizeof main_name);
-#endif
     if (!main_name[0]) {
         bundle_mkdir_p(base);
+        if (!bundle_safe_dir(base)) return 0;
         char stage[EXECUTABLE_BYTES + 96];
 #ifdef _WIN32
-        snprintf(stage, sizeof stage, "%s.tmp.%lu", dir, (unsigned long)GetCurrentProcessId());
-        bundle_mkdir_p(stage);
-        if (!bundle_write(bundle, stage, main_name)) return 0;
-        if (rename(stage, dir) != 0) {
-            /* Another process may have extracted the same immutable hash concurrently. */
-            FILE *check = fopen(ready, "rb");
-            if (!check) return 0;
-            fclose(check);
+        int created = 0;
+        unsigned long long tick = (unsigned long long)GetTickCount64();
+        for (unsigned attempt = 0; attempt < 16 && !created; attempt++) {
+            snprintf(stage, sizeof stage, "%s.tmp.%lu.%llu.%u", dir, (unsigned long)GetCurrentProcessId(), tick, attempt);
+            if (_mkdir(stage) == 0) created = 1;
         }
+        if (!created) return 0;
 #else
-        if (!bundle_safe_dir(base)) return 0;
         snprintf(stage, sizeof stage, "%s.tmp.XXXXXX", dir);
         if (!mkdtemp(stage)) return 0;
+#endif
         if (!bundle_write(bundle, stage, main_name)) { bundle_drop(stage); return 0; }
         if (rename(stage, dir) != 0) {
             /* Another process may have extracted the same immutable hash concurrently. */
@@ -1578,7 +1669,6 @@ static int bundle_in(const Bundle *bundle, const char *base, char *generation, s
             if (!bundle_safe_dir(dir) || !bundle_read_ready(ready, check_name, sizeof check_name)
                 || strcmp(check_name, main_name) != 0) return 0;
         }
-#endif
     }
     int wrote = snprintf(generation, room, "%s/%s", dir, main_name);
     return wrote > 0 && (size_t)wrote < room;
@@ -1591,19 +1681,24 @@ static int vok_live_bundle(const char *exe_path, char *generation, size_t room) 
     FILE *f = fopen(exe_path, "rb");
     if (!f) return 0;
     unsigned char footer[32];
-    long total = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : 0;
-    if (total < 32 || fseek(f, total - 32, SEEK_SET) != 0 || fread(footer, 1, 32, f) != 32
+    int64_t total = bundle_fseek(f, 0, SEEK_END) == 0 ? bundle_ftell(f) : 0;
+    if (total < 32 || bundle_fseek(f, total - 32, SEEK_SET) != 0 || fread(footer, 1, 32, f) != 32
         || memcmp(footer + 24, "GIZBNDL1", 8) != 0) { fclose(f); return 0; }
-    Bundle bundle = { f, read_u64_le(footer), read_u64_le(footer + 8), read_u64_le(footer + 16) };
+    Bundle bundle = { f, read_u64_le(footer), (uint64_t)(total - 32), read_u64_le(footer + 8), read_u64_le(footer + 16) };
     char base[3][EXECUTABLE_BYTES];
     int bases = 0;
 #ifdef _WIN32
     const char *local = getenv("LOCALAPPDATA");
+    const char *profile = getenv("USERPROFILE");
     const char *tmp = getenv("TEMP");
     if (!tmp || !tmp[0]) tmp = getenv("TMP");
     if (local && local[0]) snprintf(base[bases++], EXECUTABLE_BYTES, "%s/vok/bundle", local);
-    if (tmp && tmp[0]) snprintf(base[bases++], EXECUTABLE_BYTES, "%s/vok/bundle", tmp);
-    snprintf(base[bases++], EXECUTABLE_BYTES, "./.vok-bundle");
+    if (profile && profile[0]) snprintf(base[bases++], EXECUTABLE_BYTES, "%s/AppData/Local/vok/bundle", profile);
+    if (tmp && tmp[0]) {
+        char tag[40];
+        bundle_user_tag(tag, sizeof tag);
+        snprintf(base[bases++], EXECUTABLE_BYTES, "%s/vok-bundle-%s", tmp, tag);
+    }
 #else
     const char *xdg = getenv("XDG_CACHE_HOME");
     const char *home = getenv("HOME");
@@ -1613,14 +1708,20 @@ static int vok_live_bundle(const char *exe_path, char *generation, size_t room) 
     snprintf(base[bases++], EXECUTABLE_BYTES, "%s/vok-bundle-%lu", temporary && temporary[0] ? temporary : "/tmp", (unsigned long)geteuid());
 #endif
     int found = 0;
-    if (bundle.count > 0 && bundle.count <= 256 && bundle.offset < (uint64_t)(total - 32)) {
+    if (bundle.count > 0 && bundle.count <= 256 && bundle.offset < bundle.end) {
         for (int i = 0; i < bases && !found; i++) { errno = 0; found = bundle_in(&bundle, base[i], generation, room); }
     }
     int why = errno;
     fclose(f);
     if (!found) {
-        fprintf(stderr, "%s: cannot unpack its own files into %s%s%s: set XDG_CACHE_HOME to a folder that it can write\n",
-            exe_path, base[bases - 1], why ? ": " : "", why ? strerror(why) : "");
+        const char *where = bases > 0 ? base[bases - 1] : "(no cache folder)";
+#ifdef _WIN32
+        const char *hint = "LOCALAPPDATA";
+#else
+        const char *hint = "XDG_CACHE_HOME";
+#endif
+        fprintf(stderr, "%s: cannot unpack its own files into %s%s%s: set %s to a folder that it can write\n",
+            exe_path, where, why ? ": " : "", why ? strerror(why) : "", hint);
         exit(1);
     }
 #ifdef _WIN32
