@@ -34,6 +34,25 @@ static void *must(void *p) { if (!p) exhausted(); return p; }
 #include "coroutine.h"
 static SwitchFn switch_to; static PrepareFn stack_prepare;
 
+#ifdef VOKPYTHON_OWN_OPENSSL
+/* ---- the system's certificate authorities, for the OpenSSL that a Linux release links into this library: OpenSSL's own
+ * answer is the folder of its build, which no system has. These take the place of its x509_def.c, all of its functions, so
+ * the link takes that object from no archive. SSL_CERT_FILE and SSL_CERT_DIR come first, as in every OpenSSL. The files are
+ * those of runtime/tls.vok ensureInit, in its order: Debian, Fedora, openSUSE, OpenELEC, RHEL and Alpine. */
+#include <unistd.h>
+const char *X509_get_default_cert_file(void) {
+    static const char *const files[] = { "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem",
+        "/etc/pki/tls/cacert.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem" };
+    for (size_t i = 0; i < sizeof files / sizeof *files; i++) if (access(files[i], R_OK) == 0) return files[i];
+    return "/etc/ssl/cert.pem";
+}
+const char *X509_get_default_cert_dir(void) { return "/etc/ssl/certs"; }
+const char *X509_get_default_cert_area(void) { return "/etc/ssl"; }
+const char *X509_get_default_private_dir(void) { return "/etc/ssl/private"; }
+const char *X509_get_default_cert_file_env(void) { return "SSL_CERT_FILE"; }
+const char *X509_get_default_cert_dir_env(void) { return "SSL_CERT_DIR"; }
+#endif
+
 /* ---- messages: a growing buffer out, a cursor in */
 typedef struct { uint8_t *data; size_t length, capacity; } Out;
 typedef struct { const uint8_t *data; size_t length, at; } In;
