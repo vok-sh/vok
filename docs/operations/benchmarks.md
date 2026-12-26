@@ -106,6 +106,7 @@ VokDB 0.6.1 (`vok db` as installed, linking the 473 general loops of `tools/db/w
 | Suite | VokDB / DuckDB |
 | --- | ---: |
 | ClickBench, 10M rows, 43 queries | {{bench.db-clickbench.10m-geomean.vokdb}} |
+| TPC-H SF10, 22 queries | {{bench.db-tpch.sf10-geomean.vokdb}} |
 
 Each value of 2026-12-26 is the median of 5 rounds; the engines take turns to go first, and first runs (`first`) are kept in a separate table from hot runs.
 
@@ -119,7 +120,10 @@ TPC-H and ClickBench share that comparison in `bench/db/answer.vok`. A local res
 :::bench{suite="db/clickbench"}
 :::
 
-TPC-H, SSB and 10M-row OLAP are being re-measured with VokDB 0.6.1 and DuckDB 2.0.1.
+:::bench{suite="db/tpch"}
+:::
+
+SSB and 10M-row OLAP are being re-measured with VokDB 0.6.1 and DuckDB 2.0.1.
 
 ### VokDB: typed records in a program
 
