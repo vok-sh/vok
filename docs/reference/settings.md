@@ -106,7 +106,7 @@ fails when the code reads a variable that the table does not have.
 | Variable | Effect | Read by |
 | --- | --- | --- |
 | `VOK_REASONING_EFFORT` | The reasoning effort of a request that names none, instead of the model's own default. | serve |
-| `VOK_COLD_MOE_THREADS` | CPU threads that compute the experts of a mixture-of-experts model that lie in host memory; 0 computes them on the GPU. Unset, only a CPU with AVX-512 takes part. | serve |
+| `VOK_COLD_MOE_THREADS` | CPU threads that compute the experts of a mixture-of-experts model that lie in host memory; 0 or unset computes them on the GPU. | serve |
 | `VOK_DRAFT_TREE` | 0 turns off the draft of several continuations at once in speculative decoding. | serve |
 | `VOK_ALLOW_LOCAL_PATHS` | 1 lets a request to a server that listens beyond this computer name a model by a local path. A server on the loopback address always takes one. | serve |
 | `VOK_KV_SPILL_GB` | Most host RAM, in GiB, for KV cache entries that leave the GPU. | serve |
