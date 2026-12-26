@@ -71,6 +71,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_BROWSER` | Chromium that browser tests drive; unset, it is the newest headless shell in ~/.cache/ms-playwright. | test |
 | `VOK_CI` | Folder of the CI runner, where results and locks are kept; unset, it is ~/.cache/vok-ci. | ci |
 | `VOK_LIVE_TESTS` | Set to 1 to run the test files of each live edit in --fast mode, which otherwise skips them. | live |
+| `VOK_PG_BIN` | Folder of PostgreSQL server binaries (initdb, pg_ctl, postgres) used by database tests; unset, the newest /usr/lib/postgresql/VERSION/bin is used. | test |
 | `VOK_STACK` | Path of a second checkout whose tests and ci rules run with this toolchain; by default, none. | test, ci, structure |
 | `VOK_TEST_DATA_DIR` | The data folder of the programs under test; by default, each run gets a new one that is removed at its end. | test |
 | `VOK_TESTDATA_PUBLIC` | Public base URL of the test data that tests/data.lock names; by default the vok-testdata repository on GitHub. | data, test |
