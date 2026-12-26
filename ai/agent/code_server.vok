@@ -6,8 +6,10 @@
 // bubblewrap sandbox that holds only that folder, the root's cache and the read-only toolchain, without network. The
 // kernel, not a path check, keeps a tool in its folder: a symlink, `..`, /proc or a socket reaches nothing else.
 import * as Json from "vok/json";
+import * as Memory from "vok/memory";
 import * as Task from "vok/task";
-import {spawnOptions} from "vok/system";
+import * as Text from "vok/text";
+import {CREATE, READ, Stream, WRITE, spawnOptions} from "vok/system";
 import * as Agent from "../agent.vok";
 import * as CodeTools from "./code_tools.vok";
 import * as Jobs from "./jobs.vok";
@@ -24,7 +26,21 @@ export type Options = {
     processes?: i64;
     fileMb?: i64;
     tmpMb?: i64;
+    /** Maximum disk space one workspace (folder + private build cache) may hold, in MB. */
+    workspaceDiskMb?: i64;
+    /** Maximum disk space all workspaces under `root` may hold together, in MB. */
+    totalDiskMb?: i64;
+    /** Folder holding the PC's build slot lock files (default `$VOK_SLOTS_DIR` or `/tmp/vok-slots`). */
+    slotsDir?: string;
+    /** Local build slot count to queue against (default from `~/.config/vok/slots`, else `$VOK_LOCAL_SLOTS`, else 2). */
+    buildSlots?: i64;
     idleSeconds?: i64;
+};
+
+/** A running sandbox host that hands out owner-scoped tool lists (`toolsFor`) for multi-token HTTP servers. */
+export type Host = {
+    toolsFor: (owner: string) => Vec<Agent.Tool>;
+    close: () => void;
 };
 
 /** A tool call ends by the command's own time limit; this only ends a worker that hangs. */
@@ -33,6 +49,10 @@ const CALL_MS: i64 = 3700000;
 const WORKER: string = "/run/vok-worker";
 /** The most of a job text handed over by `open`. */
 const MOST_JOB: i64 = 16384;
+/** Maximum filesystem entries walked per disk-usage scan (guards against directory bombs). */
+const MAX_DISK_ENTRIES: i64 = 500000;
+/** Polling interval for the host-side disk watchdog and build-slot waiter. */
+const WATCH_MS: i64 = 150;
 
 /** Who the server is to a client. */
 export function server(name: string = "vok-code", version: string = "1"): Mcp.Server {
@@ -64,16 +84,24 @@ type Config = {
     processes: i64;
     fileMb: i64;
     tmpMb: i64;
+    workspaceDiskMb: i64;
+    workspaceDiskBytes: i64;
+    totalDiskMb: i64;
+    totalDiskBytes: i64;
+    slotsDir: string;
+    buildSlots: i64;
+    slotThreads: i64;
     idleMs: i64;
     cgroup: bool;
     runtimeDir: string;
 };
 
-type Open = { name: string; client: Mcp.StdioClient; busy: i64; used: i64; };
-type Answer = { client?: Mcp.StdioClient; error: string; };
+type Open = { name: string; client: Mcp.StdioClient; busy: i64; used: i64; slot?: Stream; };
+type Answer = { client?: Mcp.StdioClient; hasSlot: bool; error: string; };
 type Request =
-    | { kind: "take"; name: string; reply: Task.Channel<Answer>; }
-    | { kind: "give"; name: string; broken: bool; };
+    | { kind: "take"; name: string; owner: string; reply: Task.Channel<Answer>; }
+    | { kind: "give"; name: string; broken: bool; slot: Option<Stream>; keepSlot: bool; }
+    | { kind: "close"; };
 
 /** A workspace name: a letter or digit, then letters, digits, `.`, `_`, `-`, 64 bytes at most. */
 export function workspaceName(name: string): bool {
@@ -91,12 +119,151 @@ function inPlace(path: string): void throws string {
     if (sys.realPath(path).valueOr("") !== path) { throw `${path} is a link or cannot be read; remove it.`; }
 }
 
-/** Makes the folder of workspace NAME with its own repository, whose config and hooks the sandbox cannot change: a
- * hook written there would run on this computer at the next git command outside the sandbox. */
+/** Recursively sums regular file sizes under DIR without following symlinks (bounded against directory bombs). */
+function folderBytes(dir: string): i64 {
+    if (!sys.exists(dir)) { return 0; }
+    let stack: Vec<string> = [dir];
+    let total: i64 = 0;
+    let seen: i64 = 0;
+    while (stack.length > 0 && seen < MAX_DISK_ENTRIES) {
+        const cur = stack.pop()!;
+        for (const entry of sys.readDir(cur).valueOr([])) {
+            seen += 1;
+            if (seen >= MAX_DISK_ENTRIES) { break; }
+            const path = `${cur}/${entry.name}`;
+            try {
+                const st = sys.stat(path, false);
+                const fmt = st.mode & 61440;
+                if (fmt === 32768) { total += st.size; }
+                else if (fmt === 16384) { stack.push(path); }
+            } catch { /* vanished mid-scan */ }
+        }
+    }
+    return total;
+}
+
+/** Disk bytes held by workspace NAME: its working folder plus its private build cache. */
+function workspaceBytes(root: string, name: string): i64 {
+    return folderBytes(`${root}/${name}`) + folderBytes(`${root}/.ws-cache/${name}`);
+}
+
+/** Total disk bytes held by all workspaces and their private caches under ROOT. */
+function totalWorkspacesBytes(root: string): i64 {
+    let total = folderBytes(`${root}/.ws-cache`);
+    for (const entry of sys.readDir(root).valueOr([])) {
+        if (workspaceName(entry.name)) { total += folderBytes(`${root}/${entry.name}`); }
+    }
+    return total;
+}
+
+function formatMb(bytes: i64): string {
+    const tenths = (bytes * 10) / 1048576;
+    return `${tenths / 10}.${tenths % 10} MB`;
+}
+
+/** Checks per-workspace and total disk limits (adding EXTRA bytes for a pending write). Returns "" when within budget. */
+function checkDiskLimits(config: Config, name: string, extraBytes: i64 = 0): string {
+    const ws = workspaceBytes(config.root, name) + extraBytes;
+    if (ws > config.workspaceDiskBytes) {
+        return `workspace "${name}" reached its disk limit (${formatMb(ws)} / ${config.workspaceDiskMb} MB); delete files before writing or running commands.`;
+    }
+    const all = totalWorkspacesBytes(config.root) + extraBytes;
+    if (all > config.totalDiskBytes) {
+        return `all workspaces reached the total disk limit (${formatMb(all)} / ${config.totalDiskMb} MB); delete files or free a workspace.`;
+    }
+    return "";
+}
+
+/** Ensures workspace NAME belongs to OWNER (persisted outside the sandbox in `${root}/.owners/${name}`, mode 0600). */
+function claimOwner(root: string, name: string, owner: string): string {
+    if (owner === "") { return ""; }
+    const ownersDir = `${root}/.owners`;
+    try { sys.makeDirectories(ownersDir); } catch (e) { return `cannot prepare ownership store: ${e.message()}`; }
+    try { inPlace(ownersDir); } catch (why) { return why; }
+    const file = `${ownersDir}/${name}`;
+    if (sys.exists(file)) {
+        try { inPlace(file); } catch (why) { return why; }
+        const existing = sys.readText(file).valueOr("").trim();
+        if (existing !== owner) {
+            return `workspace "${name}" belongs to another token.`;
+        }
+        return "";
+    }
+    try {
+        using d = sys.directory(ownersDir);
+        void d.replaceSecret(name, utf8(`${owner}\n`));
+        return "";
+    } catch (e) {
+        return `cannot record workspace owner: ${e.message()}`;
+    }
+}
+
+/** Reads the local build slot count: explicit `VOK_LOCAL_SLOTS` / `VOK_SLOTS`, else `~/.config/vok/slots`, else 2. */
+function readLocalSlotCount(): i64 {
+    const envLocal = Text.parseI64(sys.environment("VOK_LOCAL_SLOTS") ?? "").valueOr(0);
+    if (envLocal >= 1) { return envLocal; }
+    const envSlots = Text.parseI64(sys.environment("VOK_SLOTS") ?? "").valueOr(0);
+    if (envSlots >= 1) { return envSlots; }
+    const home = sys.homeDirectory().valueOr("");
+    const xdg = sys.environment("XDG_CONFIG_HOME") ?? "";
+    const explicitCfg = (sys.environment("VOK_SLOTS_CONFIG") ?? "").trim();
+    const cfgPath = explicitCfg !== "" ? explicitCfg
+        : (xdg !== "" ? `${xdg}/vok/slots` : (home !== "" ? `${home}/.config/vok/slots` : ""));
+    if (cfgPath !== "" && sys.exists(cfgPath)) {
+        const text = sys.readText(cfgPath).valueOr("");
+        for (const rawLine of text.split("\n")) {
+            const line = rawLine.trim();
+            if (line === "" || line.startsWith("#")) { continue; }
+            const parts = line.split(" ").filter(p => p !== "");
+            if (parts.length >= 2 && parts[0] === "local") {
+                const n = Text.parseI64(parts[1]).valueOr(0);
+                if (n >= 1) { return n; }
+            }
+        }
+    }
+    return 2;
+}
+
+/** Acquires one host build slot (`slot-0..count-1` in SLOTSDIR, matching `bin/vok` local build slots). */
+function acquireBuildSlot(slotsDir: string, count: i64): Option<Stream> {
+    if (slotsDir === "" || count < 1) { return undefined; }
+    try { sys.makeDirectories(slotsDir, false); } catch { return undefined; }
+    while (true) {
+        let openedDir = false;
+        try {
+            using dir = sys.directory(slotsDir);
+            openedDir = true;
+            for (const i of range(0, count)) {
+                let lockOpt: Option<Stream> = undefined;
+                try { lockOpt = dir.open(`slot-${i}`, READ | WRITE | CREATE); } catch { return undefined; }
+                const lock = lockOpt!;
+                let taken = false;
+                try { taken = lock.lock(); } catch { lock.dispose(); return undefined; }
+                if (taken) { return lock; }
+                lock.dispose();
+            }
+        } catch {
+            if (!openedDir) { return undefined; }
+        }
+        Task.sleep(WATCH_MS);
+    }
+}
+
+/** Makes the folder of workspace NAME with its own repository and private cache (never shared writable across
+ * workspaces); its git config and hooks cannot be changed from inside the sandbox. */
 function prepareFolder(config: Config, name: string): string throws string {
     const folder = `${config.root}/${name}`;
     try { sys.makeDirectories(folder); } catch (e) { throw `cannot make ${name}: ${e.message()}`; }
     inPlace(folder);
+    const wsCacheRoot = `${config.root}/.ws-cache`;
+    const wsCache = `${wsCacheRoot}/${name}`;
+    try {
+        sys.makeDirectories(`${wsCache}/vok/runtime`);
+        sys.makeDirectories(`${wsCache}/build`);
+    } catch (e) { throw `cannot make cache for ${name}: ${e.message()}`; }
+    for (const part of [wsCacheRoot, wsCache, `${wsCache}/vok`, `${wsCache}/vok/runtime`, `${wsCache}/build`]) {
+        inPlace(part);
+    }
     const git = `${folder}/.git`;
     if (!sys.exists(git)) {
         let options = spawnOptions();
@@ -122,8 +289,8 @@ function prepareFolder(config: Config, name: string): string throws string {
     return folder;
 }
 
-/** The command that starts the worker of the workspace in FOLDER: its limits, then its sandbox. */
-function command(config: Config, folder: string): Vec<string> {
+/** The command that starts the worker of workspace NAME in FOLDER: its limits, then its sandbox. */
+function command(config: Config, name: string, folder: string): Vec<string> {
     let words: Vec<string> = [];
     if (config.cgroup) {
         words = ["/usr/bin/systemd-run", "--user", "--scope", "-q", "--collect", "-p", `MemoryMax=${config.memoryMb}M`,
@@ -134,7 +301,8 @@ function command(config: Config, folder: string): Vec<string> {
     if (!config.cgroup) {
         words = words.concat([`--data=${config.memoryMb * 1048576}`, `--nproc=${config.processes}`]);
     }
-    const cache = `${config.root}/.cache`;
+    const seedRuntime = `${config.root}/.cache/vok/runtime`;
+    const wsCache = `${config.root}/.ws-cache/${name}`;
     const tmp = `${config.tmpMb * 1048576}`;
     words = words.concat(["--", "/usr/bin/bwrap", "--unshare-all",
         "--die-with-parent", "--new-session", "--clearenv",
@@ -151,13 +319,19 @@ function command(config: Config, folder: string): Vec<string> {
         paths.push(`${read}/bin`);
     }
     const git = `${folder}/.git`;
-    words = words.concat(["--bind", cache, cache, "--bind", folder, folder, "--bind", git, git]);
+    // Private writable cache per workspace; host-seeded runtime archive mounted read-only so workspaces cannot poison each other.
+    words = words.concat([
+        "--bind", wsCache, wsCache,
+        "--ro-bind", seedRuntime, `${wsCache}/vok/runtime`,
+        "--bind", folder, folder, "--bind", git, git
+    ]);
     for (const part of ["hooks", "config", "commondir"]) {
         words = words.concat(["--ro-bind", `${git}/${part}`, `${git}/${part}`]);
     }
     const environment: Vec<Vec<string>> = [
         ["PATH", paths.concat(["/usr/bin", "/bin"]).join(":")], ["HOME", "/tmp/home"], ["TMPDIR", "/tmp"],
-        ["LANG", "C.UTF-8"], ["TERM", "dumb"], ["VOK_CACHE", `${cache}/vok`], ["VOK_BUILD", `${cache}/build`],
+        ["LANG", "C.UTF-8"], ["TERM", "dumb"], ["VOK_CACHE", `${wsCache}/vok`], ["VOK_BUILD", `${wsCache}/build`],
+        ["VOK_SLOT", "sandbox"], ["VOK_THREADS", `${config.slotThreads}`],
         ["GIT_AUTHOR_NAME", "agent"], ["GIT_AUTHOR_EMAIL", "agent@localhost"],
         ["GIT_COMMITTER_NAME", "agent"], ["GIT_COMMITTER_EMAIL", "agent@localhost"]
     ];
@@ -166,7 +340,7 @@ function command(config: Config, folder: string): Vec<string> {
 }
 
 function connect(config: Config, name: string): Mcp.StdioClient throws string {
-    const words = command(config, prepareFolder(config, name));
+    const words = command(config, name, prepareFolder(config, name));
     const spec: Mcp.LocalServer = {
         id: name, name, command: words[0], args: words.slice(1), inheritEnv: false,
         env: config.runtimeDir !== "" ? [`XDG_RUNTIME_DIR=${config.runtimeDir}`] : [],
@@ -175,28 +349,58 @@ function connect(config: Config, name: string): Mcp.StdioClient throws string {
     return Mcp.connectStdio(spec);
 }
 
-/** The one owner of the workers: at most `jobs` are open; the longest idle one makes room. */
+function closeOpen(one: Open): void {
+    one.client.close();
+    if (one.slot !== undefined) { one.slot!.dispose(); }
+}
+
+/** The one owner of the workers: at most `jobs` are open; the longest idle one makes room; enforces per-token
+ * workspace ownership and tracks held host build slots. */
 function keep(config: Config, requests: Task.Channel<Request>): void {
     let open: Vec<Open> = [];
     while (true) {
         const got = Task.receive(requests);
-        if (got === undefined) { break; }
+        if (got === undefined || got.kind === "close") { break; }
         const request = got;
         if (request.kind === "give") {
             {
                 const name = request.name;
+                let matched = false;
                 for (let i: i64 = 0; i < open.length; i++) {
                     if (open[i].name !== name) { continue; }
+                    matched = true;
                     open[i].busy -= 1;
                     open[i].used = Task.now();
-                    if (request.broken) { open[i].client.close(); open.splice(i, 1); }
+                    if (request.broken) {
+                        if (request.slot !== undefined) { request.slot!.dispose(); }
+                        closeOpen(open[i]);
+                        open.splice(i, 1);
+                    } else if (request.keepSlot) {
+                        if (request.slot !== undefined) {
+                            if (open[i].slot !== undefined) { request.slot!.dispose(); }
+                            else { open[i].slot = request.slot; }
+                        }
+                    } else {
+                        if (request.slot !== undefined) { request.slot!.dispose(); }
+                        if (open[i].busy === 0 && open[i].slot !== undefined) {
+                            open[i].slot!.dispose();
+                            open[i].slot = undefined;
+                        }
+                    }
                     break;
                 }
+                if (!matched && request.slot !== undefined) { request.slot!.dispose(); }
             }
-        } else {
+        } else if (request.kind === "take") {
             {
                 const name = request.name;
+                const owner = request.owner;
                 const reply = request.reply;
+                const ownerErr = claimOwner(config.root, name, owner);
+                if (ownerErr !== "") {
+                    void Task.send(reply, { hasSlot: false, error: ownerErr });
+                    continue;
+                }
                 let found: i64 = -1;
                 for (let i: i64 = 0; i < open.length; i++) { if (open[i].name === name) { found = i; } }
                 if (found < 0 && open.length >= config.jobs) {
@@ -207,11 +411,11 @@ function keep(config: Config, requests: Task.Channel<Request>): void {
                     }
                     if (idle < 0) {
                         void Task.send(
-                            reply, { error: `${config.jobs} workspaces are busy; try again in a few minutes.` }
+                            reply, { hasSlot: false, error: `${config.jobs} workspaces are busy; try again in a few minutes.` }
                         );
                         continue;
                     }
-                    open[idle].client.close();
+                    closeOpen(open[idle]);
                     open.splice(idle, 1);
                 }
                 if (found < 0) {
@@ -219,38 +423,122 @@ function keep(config: Config, requests: Task.Channel<Request>): void {
                         open.push({ name, client: connect(config, name), busy: 0, used: Task.now() });
                         found = open.length - 1;
                     } catch (why) {
-                        void Task.send(reply, { error: `cannot open the workspace: ${why}` });
+                        void Task.send(reply, { hasSlot: false, error: `cannot open the workspace: ${why}` });
                         continue;
                     }
                 }
                 open[found].busy += 1;
-                void Task.send(reply, { client: open[found].client, error: "" });
+                void Task.send(reply, { client: open[found].client, hasSlot: open[found].slot !== undefined, error: "" });
             }
         }
     }
-    for (const one of open) { one.client.close(); }
+    for (const one of open) { closeOpen(one); }
 }
 
-/** Sends one call to the worker of its workspace. */
-function forward(requests: Task.Channel<Request>, tool: string, arguments: string): string throws string {
+function isDeleteOnlyChange(input: Json.Json): bool {
+    const files = input.field("files").list();
+    const thenCmds = input.field("then").list();
+    if (files.length === 0 || thenCmds.length > 0) { return false; }
+    for (const f of files) {
+        if (f.field("op").text().trim() !== "delete") { return false; }
+    }
+    return true;
+}
+
+function pendingChangeBytes(input: Json.Json): i64 {
+    let bytes: i64 = 0;
+    for (const f of input.field("files").list()) {
+        bytes += f.field("content").text().byteLength;
+        for (const e of f.field("edits").list()) {
+            const added = e.field("newText").text().byteLength - e.field("oldText").text().byteLength;
+            if (added > 0) { bytes += added; }
+        }
+    }
+    return bytes;
+}
+
+/** Sends one call to the worker of its workspace, enforcing ownership, per-workspace & total disk limits, and host build slots. */
+function forward(
+    config: Config, requests: Task.Channel<Request>, owner: string, tool: string, arguments: string
+): string throws string {
     const input = Json.parse(arguments).valueOr({ kind: "null" });
     const name = input.field("workspace").text();
     if (!workspaceName(name)) {
         throw "workspace: a name of letters, digits, '.', '_' or '-', at most 64, starting with a letter or digit.";
     }
+    const isWriteCall = tool === "run" || (tool === "change" && !isDeleteOnlyChange(input));
+    const needsSlot = tool === "run" || (tool === "change" && input.field("then").list().length > 0);
+    if (isWriteCall) {
+        const extra = tool === "change" ? pendingChangeBytes(input) : 0;
+        const diskErr = checkDiskLimits(config, name, extra);
+        if (diskErr !== "") { throw diskErr; }
+    }
     const reply = Task.channel<Answer>(1);
-    if (!Task.send(requests, { kind: "take", name, reply })) { throw "the server is closing."; }
-    const answer = Task.receive(reply) ?? { error: "the server is closing." };
+    if (!Task.send(requests, { kind: "take", name, owner, reply })) { throw "the server is closing."; }
+    const answer = Task.receive(reply) ?? { hasSlot: false, error: "the server is closing." };
     if (answer.client === undefined) { throw answer.error; }
+    let acquiredSlot: Option<Stream> = undefined;
+    if (needsSlot && !answer.hasSlot) {
+        acquiredSlot = acquireBuildSlot(config.slotsDir, config.buildSlots);
+    }
     let broken = false;
+    let keepSlot = answer.hasSlot;
+    const stopWatch = Task.cell(false);
+    const exceeded = Memory.create<string>("");
+    const client = answer.client!;
+    let watchTask: Option<Task.Task<bool>> = undefined;
+    if (isWriteCall) {
+        watchTask = Task.spawn((): bool => {
+            while (!stopWatch.load()) {
+                const seen = stopWatch.version();
+                if (stopWatch.load()) { break; }
+                void stopWatch.wait(seen, WATCH_MS);
+                if (stopWatch.load()) { break; }
+                const err = checkDiskLimits(config, name, 0);
+                if (err !== "") {
+                    Memory.store(exceeded, err);
+                    client.close();
+                    return true;
+                }
+            }
+            return false;
+        });
+    }
     try {
-        return answer.client!.callTool(tool, arguments);
+        const out = client.callTool(tool, arguments);
+        if (watchTask !== undefined) {
+            void stopWatch.store(true);
+            void Task.join(watchTask!);
+            watchTask = undefined;
+        }
+        const hit = Memory.load(exceeded);
+        if (hit !== "") { broken = true; throw hit; }
+        const postErr = isWriteCall ? checkDiskLimits(config, name, 0) : "";
+        if (postErr !== "") { broken = true; throw postErr; }
+        if (needsSlot || tool === "wait") {
+            keepSlot = out.includes("still running");
+        }
+        return out;
     } catch (why) {
+        if (watchTask !== undefined) {
+            void stopWatch.store(true);
+            void Task.join(watchTask!);
+            watchTask = undefined;
+        }
+        const hit = Memory.load(exceeded);
+        if (hit !== "") {
+            broken = true;
+            throw hit;
+        }
         // A worker that was killed (memory limit) or hangs is closed; the next call starts a new one.
         broken = why.startsWith(`${name}:`);
         throw why;
     } finally {
-        void Task.send(requests, { kind: "give", name, broken });
+        if (watchTask !== undefined) {
+            void stopWatch.store(true);
+            void Task.join(watchTask!);
+        }
+        void Task.send(requests, { kind: "give", name, broken, slot: acquiredSlot, keepSlot });
     }
 }
 
@@ -292,7 +580,9 @@ function configure(options: Options): Config throws string {
         throw "the sandbox of the coding tools needs Linux.";
     }
     try {
-        sys.makeDirectories(`${options.root}/.cache`);
+        sys.makeDirectories(`${options.root}/.cache/vok/runtime`);
+        sys.makeDirectories(`${options.root}/.ws-cache`);
+        sys.makeDirectories(`${options.root}/.owners`);
     } catch (e) {
         throw `cannot make ${options.root}: ${e.message()}`;
     }
@@ -313,13 +603,33 @@ function configure(options: Options): Config throws string {
     if (reads.length > 0) { seedCache(root); }
     const program = sys.executable().mapErr(e => `cannot find this program: ${e.message()}`);
     const runtimeDir = sys.environment("XDG_RUNTIME_DIR") ?? "";
+    const rawFileMb = Math.maxI64(1, options.fileMb ?? 2048);
+    const workspaceDiskMb = options.workspaceDiskMb !== undefined
+        ? Math.maxI64(1, options.workspaceDiskMb!)
+        : Math.maxI64(rawFileMb * 2, 2048);
+    const fileMb = Math.minI64(rawFileMb, workspaceDiskMb);
+    const totalDiskMb = options.totalDiskMb !== undefined
+        ? Math.maxI64(workspaceDiskMb, options.totalDiskMb!)
+        : Math.maxI64(workspaceDiskMb * 4, 10240);
+    const slotsDir = (options.slotsDir ?? "").trim() !== ""
+        ? options.slotsDir!.trim()
+        : (sys.environment("VOK_SLOTS_DIR") ?? "/tmp/vok-slots");
+    const buildSlots = Math.maxI64(1, options.buildSlots ?? readLocalSlotCount());
+    const slotThreads = Math.maxI64(1, Task.cores() / buildSlots);
     return {
         root, reads, worker: options.worker, program,
         jobs: Math.maxI64(1, options.jobs ?? 10),
         memoryMb: Math.maxI64(256, options.memoryMb ?? 8192),
         processes: Math.maxI64(16, options.processes ?? 512),
-        fileMb: Math.maxI64(1, options.fileMb ?? 2048),
+        fileMb,
         tmpMb: Math.maxI64(16, options.tmpMb ?? 2048),
+        workspaceDiskMb,
+        workspaceDiskBytes: workspaceDiskMb * 1048576,
+        totalDiskMb,
+        totalDiskBytes: totalDiskMb * 1048576,
+        slotsDir,
+        buildSlots,
+        slotThreads,
         idleMs: Math.maxI64(0, options.idleSeconds ?? 600) * 1000,
         cgroup: canUseCgroup(runtimeDir),
         runtimeDir
@@ -336,21 +646,34 @@ function jobText(root: string, name: string): string {
     return "";
 }
 
-/** The tools an outside agent gets: each runs in the sandboxed worker of its `workspace`. Call it from the task that
- * serves: the workers end with that task. Fails when this computer cannot make the sandbox. */
-export function tools(options: Options): Vec<Agent.Tool> throws string {
+/** Opens the sandboxed worker host. Call `host.toolsFor(owner)` per authenticated token so workspaces belong strictly
+ * to the token that opened them; call `host.close()` on shutdown. */
+export function openHost(options: Options): Host throws string {
     const config = configure(options);
     const requests = Task.channel<Request>(64);
     Task.spawn(() => { keep(config, requests); });
-    let out: Vec<Agent.Tool> = [];
-    for (const spec of CodeTools.SPECS) {
-        const name = spec.name;
-        out.push(CodeTools.toolOf(spec, true, (arguments): string throws string => {
-            const said = forward(requests, name, arguments);
-            if (name !== "open") { return said; }
-            const workspace = Json.parse(arguments).valueOr({ kind: "null" }).field("workspace").text();
-            return `${jobText(config.root, workspace)}${said}`;
-        }));
-    }
-    return out;
+    return {
+        toolsFor: (owner: string): Vec<Agent.Tool> => {
+            let out: Vec<Agent.Tool> = [];
+            for (const spec of CodeTools.SPECS) {
+                const name = spec.name;
+                out.push(CodeTools.toolOf(spec, true, (arguments): string throws string => {
+                    const said = forward(config, requests, owner, name, arguments);
+                    if (name !== "open") { return said; }
+                    const workspace = Json.parse(arguments).valueOr({ kind: "null" }).field("workspace").text();
+                    return `${jobText(config.root, workspace)}${said}`;
+                }));
+            }
+            return out;
+        },
+        close: (): void => {
+            void Task.trySend(requests, { kind: "close" });
+        }
+    };
+}
+
+/** The tools an outside agent gets: each runs in the sandboxed worker of its `workspace`. Call it from the task that
+ * serves: the workers end with that task. Fails when this computer cannot make the sandbox. */
+export function tools(options: Options): Vec<Agent.Tool> throws string {
+    return openHost(options).toolsFor("local");
 }
