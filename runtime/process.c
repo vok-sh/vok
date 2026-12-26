@@ -902,6 +902,7 @@ static void close_except(int keep_fd) {
     long most = sysconf(_SC_OPEN_MAX); if (most < 0 || most > 65536) most = 65536;
     for (int fd = 0; fd < most; fd++) if (fd != keep_fd) close(fd);
 }
+#define WATCH_GRACE_TICKS 100 /* of 100 ms */
 static pthread_mutex_t watch_lock = PTHREAD_MUTEX_INITIALIZER;
 static int watch_fd = -1;
 static pid_t watch_pid = -1;
@@ -920,6 +921,8 @@ static void watch_stop(void) {
 }
 static void watch_loop(int rfd) {
     close_except(rfd);
+    /* A signal to the whole group (a closed terminal sends HUP) must not end the watch with its parent. */
+    signal(SIGHUP, SIG_IGN); signal(SIGINT, SIG_IGN); signal(SIGQUIT, SIG_IGN); signal(SIGTERM, SIG_IGN);
     pid_t *pids = NULL; size_t len = 0, cap = 0;
     for (;;) {
         int64_t msg = 0; size_t got = 0;
@@ -944,9 +947,20 @@ static void watch_loop(int rfd) {
         }
     }
 parent_gone:
-    for (size_t i = 0; i < len; i++) if (pids[i] > 0) kill(pids[i], SIGTERM);
-    free(pids);
     close(rfd);
+    size_t left = 0;
+    for (size_t i = 0; i < len; i++) if (pids[i] > 0 && kill(pids[i], SIGTERM) == 0) pids[left++] = pids[i];
+    /* A child that ignores TERM is killed after a grace; the parent, when it exits by itself, does not wait for it. */
+    if (left > 0 && fork() == 0) {
+        for (int tick = 0; tick < WATCH_GRACE_TICKS && left > 0; tick++) {
+            struct timespec pause = {0, 100000000}; nanosleep(&pause, NULL);
+            size_t alive = 0;
+            for (size_t i = 0; i < left; i++) if (kill(pids[i], 0) == 0) pids[alive++] = pids[i];
+            left = alive;
+        }
+        for (size_t i = 0; i < left; i++) kill(pids[i], SIGKILL);
+    }
+    free(pids);
     _exit(0);
 }
 static void watch_send(int64_t msg) {

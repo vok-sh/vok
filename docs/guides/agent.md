@@ -81,10 +81,12 @@ vok agent mcp remove deepwiki
 A local server is a program with your rights: it runs outside the sandbox. `--env NAME=VALUE` and
 `--header 'Name: value'` pass what a server needs. Your servers are in `~/.config/vok/mcp.json`, in the usual
 `mcpServers` form; secrets are moved out of it. `vok agent mcp import` offers the servers of other agents, and
-`vok agent mcp login NAME` signs in to an HTTP server that asks for it.
+`vok agent mcp login NAME` signs in to an HTTP server that asks for it. The token is used for your entry only, never for a
+project's or an editor's, and `remove` deletes it.
 
 A project can name servers in `.mcp.json` in the folder where you start the agent. None runs until you allow it: the
-agent asks in a terminal, and elsewhere you allow it first. A changed entry asks again.
+agent asks in a terminal, and elsewhere you allow it first. It shows the entry as the file has it. A changed entry asks
+again, and a rule you saved for one of its tools holds for that entry only.
 
 ```sh
 vok agent mcp allow docs
