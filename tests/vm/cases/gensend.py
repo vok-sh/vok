@@ -189,3 +189,13 @@ for it in [iter([]), iter(()), iter({}), iter({}.values()), iter({}.items()), it
     except TypeError as e:
         print("iter-err:", e)
 
+print(
+    type(iter([])).__name__,
+    type(iter({})).__name__,
+    type(iter(())).__name__,
+    type(iter("a")).__name__,
+    type(iter({1})).__name__,
+    type(iter(range(2))).__name__,
+)
+
+

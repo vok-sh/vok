@@ -85,3 +85,21 @@ try:
         pass
 except TypeError:
     print("no-eg-star")
+
+# Bare raise inside except* merges matched part back into the original group.
+try:
+    try:
+        raise ExceptionGroup("g", [ValueError("1"), TypeError("2")])
+    except* ValueError:
+        raise
+except ExceptionGroup as e:
+    print("bare-raise-group:", e.message, [type(x).__name__ for x in e.exceptions], isinstance(e, Exception))
+
+try:
+    try:
+        raise ValueError("bare")
+    except* ValueError:
+        raise
+except ExceptionGroup as e:
+    print("bare-raise-single:", e.message, [type(x).__name__ for x in e.exceptions])
+
