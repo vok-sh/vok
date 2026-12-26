@@ -237,6 +237,9 @@ turn. Use it before a profile to see where a value is copied or a module name is
 
 ```sh
 vok check --costs main.vok
+```
+
+```text
 main.vok:12  copy 2 drop 3 state 1 alloc 0  const t = find(name);
 ```
 
@@ -246,6 +249,9 @@ mistake of the compiler, not of FILE: report a defect with the IR file that its 
 
 ```sh
 vok check --owners main.vok
+```
+
+```text
 main.vok: 412 functions, 0 defects
 ```
 
@@ -255,6 +261,9 @@ handling: a call that the edit moved out of a `try` block is a new line.
 
 ```sh
 vok check --faults main.vok
+```
+
+```text
 main.vok:9: step(n)
 ```
 
@@ -264,6 +273,9 @@ is a value, write `x !== undefined`. `vok check --truth --json FILE...` writes t
 
 ```sh
 vok check --truth main.vok
+```
+
+```text
 main.vok:4: options.limit (i64 | undefined)
 ```
 

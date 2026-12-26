@@ -89,14 +89,14 @@ or `libNAME.a`. If the library is in a non-standard directory, provide its pkg-c
 On Linux a C file compiles on the Vok C library: its headers come first, and the machine's headers (such as
 `zlib.h`) after them.
 
-```c
+```c title="zip.h"
 #pragma comment(lib, "zlib")
 #include "zlib.h"
 ```
 
 With that file saved as `zip.h`, the program calls zlib:
 
-```typescript
+```typescript vok run title="zip.vok"
 import {crc32, zlibVersion} from "./zip.h";
 
 console.log(crc32(0u, b"hello", 5u), zlibVersion());

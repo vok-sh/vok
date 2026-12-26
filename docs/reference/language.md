@@ -757,7 +757,7 @@ function describe(n: i64): string {
   `f().valueOr(x)`, `f().maybe()`), or write `f()!` where a failure is a defect of the program: it is then a fault (R004).
   An arrow with no written result type throws what its body throws. In `main`, in a script's statements and in a test, a
   failure that nothing takes is that fault without the `!`. In a `.ts` file it is a warning.
-  ```ts
+  ```typescript vok
   function port(text: string): i64 throws string {
       const n = parseInt(text); if (n === undefined) { throw `no port: ${text}`; }
       return n;

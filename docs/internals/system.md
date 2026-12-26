@@ -854,7 +854,7 @@ callbacks and authority. This section says how they work.
 A program calls JavaScript, TypeScript and Python in its own process through the library
 `vokvm` (`vm/main.vok`). The VM runs them ([VM](vm.md)). No other process starts.
 
-```typescript
+```typescript vok
 import * as Vm from "@vok/vm";
 import {Value} from "@vok/vm";
 
