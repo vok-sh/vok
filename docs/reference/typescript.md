@@ -97,7 +97,7 @@ records) are an error: use a union with `kind`. `typeof x` is only compared with
 `catch (error)` holds is an `Error` for a failure of the platform (`JSON.parse`, `new URL`), and `TypeError`, `RangeError`
 and `SyntaxError` are an `Error` with that `name`, which `error instanceof SyntaxError` asks.
 
-A **tuple** `[A, B]` (up to six items, labels allowed) is `Tuple2<A, B>` of vok/core. `[a, b]` makes one where it is
+A **tuple** `[A, B]` (up to six items, labels allowed, trailing optional items `[string, number?]` allowed; `.length` on a tuple with optional items is refused at compile time because omitted items and `undefined` share one representation) is `Tuple2<A, B>` of vok/core. `[a, b]` makes one where it is
 expected, and where nothing is expected its items have different types (`new Map([["a", 1]])`); integers beside a
 fraction (`[3, 1.5]`) are a `number[]`. `t[0]` reads an item.
 `const [a, , c] = t;` binds items of a tuple or a Vec. Destructuring patterns nest (`const [[a = 8]] = xs`, `function f({a = 1, b: {c = 2} = {}} = {})`), work in assignment statements (`[a = 8, b] = xs`, `({a} = o)`), and keep default values in array callback parameters (`t.map(([n, c = 5]) => ...)` and `forEach`) when the element's absent value is known.
