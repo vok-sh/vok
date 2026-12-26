@@ -47,7 +47,9 @@ and `/steer`. While it works, type a message to steer it, or `/stop` (Ctrl-C) to
 commands run read-only until `/plan off`. Pass `--plain` (or `NO_COLOR=1`) for screen-reader output without ANSI escape
 sequences, and `--doctor` to check the model endpoint, sandbox, config, context, and session store.
 
-`vok agent --undo` takes back the file changes of the last turn. It does not take back what a command did elsewhere.
+`vok agent --undo` takes back the file changes of the last turn. `vok agent --rewind N[:both|files|talk]` (or `/rewind`
+in a conversation) rewinds to before turn `N` across workspace files, conversation history, or both, while refusing to
+overwrite files you edited after the turn. It does not take back what a command did outside the workspace.
 
 The agent reads `AGENTS.md` and `CLAUDE.md` from your folder up to the root of its Git repository. Write there what it
 must know about your project.
