@@ -6,6 +6,9 @@ description: "Use vok agent: a coding agent in the terminal or in your editor, w
 `vok agent` works on the code of a folder with a model that you choose. It reads, searches and changes files, runs
 commands, keeps a plan for longer work, and searches the web. It is a preview: its options can still change.
 
+This guide describes the version after 0.6.2. In 0.6.2 the agent has fewer options: `vok agent --help` lists those of your
+version.
+
 ## Choose a model
 
 The agent needs a model that can call tools, behind an OpenAI-compatible address. Set it once:
@@ -23,7 +26,9 @@ Or use a model that [`vok serve`](https://vok.sh/inference) runs on your compute
 vok agent --model NAME
 ```
 
-`--api-key-file FILE` reads the key from a file. `AI_EFFORT=low` asks a reasoning model to think less and answer sooner.
+`--api-key-file FILE` reads the key from a file. `--effort LEVEL` (`none`, `low`, `medium`, `high`, `xhigh`; overrides
+`AI_EFFORT`) controls how hard a reasoning model thinks. When neither is set and the server reports reasoning support,
+the agent defaults to `low` so reasoning stays concise and out of the answer.
 
 ## Give it work
 
@@ -32,8 +37,11 @@ cd my-project
 vok agent "sum.vok prints the wrong sum. Fix it."
 ```
 
-With a task, the agent works, reports and exits. Without one it is a conversation: `/help` lists its commands. While it
-works, type a message to steer it, or `/stop` (Ctrl-C) to stop it.
+With a task, the agent works, reports and exits. Without one it is a conversation: `/help` lists its commands,
+including `/model`, `/session`, `/context`, `/usage`, `/doctor`, `/undo`, `/compact`, `/stop`, and `/steer`. While it
+works, type a message to steer it, or `/stop` (Ctrl-C) to stop it. Pass `--plain` (or `NO_COLOR=1`) for screen-reader
+output without ANSI escape sequences, and `--doctor` to check the model endpoint, sandbox, config, context, and session
+store.
 
 `vok agent --undo` takes back the file changes of the last turn. It does not take back what a command did elsewhere.
 
@@ -46,24 +54,79 @@ must know about your project.
 | --- | --- |
 | Read and change files in the folder | allowed |
 | Run a command in the sandbox | allowed |
-| Delete files, write outside the folder, use the network or search the web | asks |
+| Write outside the folder (sandboxed) | refused (pass `--no-sandbox` to allow with prompt) |
+| Delete files, use the network, or search the web | asks |
+| Call a tool, read a resource, or get a prompt of an MCP server | asks |
 
-The sandbox lets a command write only in the folder and in temporary folders, and gives it no network. With a task and no
-terminal to ask in, the agent refuses what it would ask for and tells you the option to add. Allow an action for one run:
+The sandbox lets a command write only in the folder and in temporary folders, hides the rest of your home folder on
+Linux (when bubblewrap is available), and gives it no network. Pass `--read DIR` (repeatable) or list `"readRoots"` in
+`~/.config/vok/agent.json` to mount extra folders read-only inside the sandbox. With a task and no terminal to ask in,
+the agent refuses what it would ask for and tells you the option to add. Allow an action for one run:
 
 ```sh
 vok agent --allow net "Update the dependencies and run the tests."
 ```
 
-`--allow` takes `net`, `delete`, `external`, `mcp`, `bash:PATTERN` or `all`, and may be repeated. To keep a rule, write it
+`--allow` takes `read`, `write`, `bash`, `bash:GLOB`, `external` (`write-outside`, `external_write`), `delete`, `net`, `web`, `mcp`, `mcp:SERVER:TOOL`, or `all` (`*`), and may be repeated (`ACTION:GLOB` narrows an action to matching resources; `mcp:SERVER:*` covers tools, resources, and prompts of that server, while `mcp:SERVER:resource:*` and `mcp:SERVER:prompt:*` narrow to resources or prompts; `web` allows web search and reading without opening shell `net`). To keep a rule or extra read-only folders, write them
 to `~/.config/vok/agent.json` (`%APPDATA%\vok\agent.json` on Windows):
 
 ```json
-{ "permissions": [{ "action": "net", "resource": "*", "effect": "allow" }] }
+{
+  "permissions": [{ "action": "net", "resource": "*", "effect": "allow" }],
+  "readRoots": ["~/shared-docs"]
+}
 ```
 
 An effect is `allow`, `ask` or `deny`. A project's own `.vok/agent.json` can make the rules stricter; it can allow
-something only with `--trust-project-config`.
+something, run hooks, or add `readRoots` only with `--trust-project-config`.
+
+## Use MCP servers
+
+A [Model Context Protocol](https://modelcontextprotocol.io) server gives the agent more tools. Add one that runs on your
+computer, or one at an HTTP address:
+
+```sh
+vok agent mcp add everything -- npx -y @modelcontextprotocol/server-everything
+vok agent mcp add deepwiki https://mcp.deepwiki.com/mcp
+vok agent mcp list
+vok agent mcp remove deepwiki
+```
+
+A local server is a program with your rights: it runs outside the sandbox. `--env NAME=VALUE` and
+`--header 'Name: value'` pass what a server needs. Your servers are in `~/.config/vok/mcp.json`, in the usual
+`mcpServers` form; secrets are moved out of it. `vok agent mcp import` offers the servers of other agents, and
+`vok agent mcp login NAME` signs in to an HTTP server that asks for it. The token is used for your entry only, never for a
+project's or an editor's, and `remove` deletes it.
+
+A project can name servers in `.mcp.json` in the folder where you start the agent. None runs until you allow it: the
+agent asks in a terminal, and elsewhere you allow it first. It shows the entry as the file has it. A changed entry asks
+again, and a rule you saved for one of its tools holds for that entry only.
+
+```sh
+vok agent mcp allow docs
+```
+
+The agent sees the names of the servers and reads a tool's description when it needs it. It also lists and reads MCP
+resources, gets MCP prompts, and relays server questions (elicitation) to you when running interactively. It asks before
+each call; what a server answers is treated as data, not as instructions. A server that does not start costs one line,
+not the session. Over ACP the agent also uses the servers that the editor names.
+
+## Lend your computer's coding tools to another agent
+
+`vok agent mcp serve --root DIR` is an MCP server over stdio with six tools, made for few steps (Linux, needs
+bubblewrap): `open` (the job, the project's `AGENTS.md`, how to check and test, git status, a map), `look` (searches
+and file ranges at once), `change` (edits in many files, all or none, then check and test commands), `run` (commands
+in parallel), `wait` and `plan`. Each call names a `workspace`, a folder of its own below `DIR`; a file
+`DIR/WORKSPACE.md` or `DIR/JOB.md` is its job text. The tools run in a sandbox that holds only that folder,
+`DIR/.cache` and the folders of `--read` (a toolchain), with no network, an empty home and a fixed environment.
+`--jobs` (10) bounds the open workspaces, `--memory` (8192 MB), `--processes` (512), `--disk` (2048 MB a file and
+`/tmp`), `--workspace-disk` (4096 MB a workspace) and `--total-disk` (16384 MB in all) bound each one. Each workspace
+gets its own build cache (shared seed archives are read-only), belongs to the token that opened it, and queues on the
+host's build slots.
+
+The first `vok` command of a new `DIR` builds the compiler in `DIR/.cache` and takes some minutes.
+
+Treat what comes out of a workspace as untrusted: do not run its programs or scripts outside the sandbox.
 
 ## Come back to a conversation
 
