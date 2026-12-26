@@ -66,6 +66,11 @@ Pass `-w` or `--worktree[=NAME]` to run a task or conversation inside an isolate
 without touching your current checkout: if the agent makes changes or commits, the worktree and branch are kept and
 printed on exit; if nothing changed, the empty worktree is cleaned up automatically.
 
+Pass `--goal` (with optional `--max-goal-turns N`, default 8) or run `/goal [on|off|status|TASK]` for autonomous goal
+mode: the agent keeps verifying and iterating until it outputs `GOAL_DONE` (or `GOAL_BLOCKED: reason`) or reaches the
+turn cap. Pass `--loop INTERVAL` (with optional `--loop-count N`, e.g. `30s`, `5m`) or run
+`/loop INTERVAL [Nx] PROMPT` to re-run a check on a recurring interval until the count finishes or you press Ctrl-C.
+
 The agent reads `AGENTS.md` and `CLAUDE.md` from your folder up to the root of its Git repository. Write there what it
 must know about your project. For persistent cross-session notes, use `/memory` (`show`, `add NOTE`, `user NOTE`,
 `forget [--user] TEXT`, `clear [project|user|all]`, `path`): project notes live in `<repo>/.vok/memory.md` and user
