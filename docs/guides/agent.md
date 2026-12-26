@@ -49,7 +49,7 @@ context (bounded to 1 MiB); pass `-` to read the task itself from stdin. Mention
 Without a task it is a conversation: prefix a line with `!` (for example `!git status`) to run a shell command directly
 in the workspace without calling the model (its bounded output is attached to your next turn, and plan mode keeps it
 OS-confined read-only); `/help` lists commands including `/diff`, `/review`, `/btw`, `/plan`, `/goal`, `/loop`, `/watches`, `/unwatch`,
-`/memory`, `/effort`, `/clear`, `/new`, `/model`, `/session`, `/context`, `/usage`, `/doctor`, `/undo`, `/rewind`,
+`/memory`, `/effort`, `/clear`, `/new`, `/model`, `/session`, `/mcp`, `/context`, `/usage`, `/doctor`, `/undo`, `/rewind`,
 `/compact`, `/stop`, and `/steer`. Use `/diff [BASE|--staged|--stat]` to inspect current workspace, staged, or branch changes safely formatted
 for your terminal, and `/review [BASE|--staged] [-- FOCUS]` to run a focused, OS-enforced read-only code review of
 uncommitted or branch changes (edits and mutating commands are refused during the review, and your previous mode is
@@ -59,7 +59,7 @@ question that does not alter conversation history, or `/stop` (Ctrl-C) to stop i
 commands run read-only until `/plan off`. Use `/effort [none|low|medium|high|xhigh|auto]` to adjust reasoning effort
 mid-session, and `/clear` or `/new [TITLE]` to start a fresh conversation while keeping earlier sessions saved. Pass
 `--plain` (or `NO_COLOR=1`) for screen-reader output without ANSI escape sequences, and `--doctor` to check the model
-endpoint, sandbox, config, context, and session store.
+endpoint, sandbox, config, MCP servers, context, and session store.
 
 `vok agent --undo` takes back the file changes of the last turn. `vok agent --rewind N[:both|files|talk]` (or `/rewind`
 in a conversation) rewinds to before turn `N` across workspace files, conversation history, or both, while refusing to
@@ -161,7 +161,8 @@ vok agent mcp allow docs
 The agent sees the names of the servers and reads a tool's description when it needs it. It also lists and reads MCP
 resources, gets MCP prompts, and relays server questions (elicitation) to you when running interactively. It asks before
 each call; what a server answers is treated as data, not as instructions. A server that does not start costs one line,
-not the session. Over ACP the agent also uses the servers that the editor names.
+not the session. Use `/mcp` in a conversation (or `/doctor` / `--doctor`) to see live MCP server status, tool counts,
+and pending project consent. Over ACP the agent also uses the servers that the editor names.
 
 ## Lend your computer's coding tools to another agent
 
