@@ -44,9 +44,10 @@ context (bounded to 1 MiB); pass `-` to read the task itself from stdin. Mention
 `@path` (or `@path:10-25` / `@"path with spaces"`) in a task or conversation to attach bounded contents directly.
 Without a task it is a conversation: prefix a line with `!` (for example `!git status`) to run a shell command directly
 in the workspace without calling the model (its bounded output is attached to your next turn, and plan mode keeps it
-OS-confined read-only); `/help` lists commands including `/plan`, `/memory`, `/effort`, `/clear`, `/new`, `/model`,
-`/session`, `/context`, `/usage`, `/doctor`, `/undo`, `/rewind`, `/compact`, `/stop`, and `/steer`. While it works,
-type a message to steer it, or `/stop` (Ctrl-C) to stop it. Pass `--plan` (or run `/plan [on|off|status|TASK]` in a
+OS-confined read-only); `/help` lists commands including `/btw`, `/plan`, `/memory`, `/effort`, `/clear`, `/new`,
+`/model`, `/session`, `/context`, `/usage`, `/doctor`, `/undo`, `/rewind`, `/compact`, `/stop`, and `/steer`. While it
+works, type a message to steer it, `/btw QUESTION` for an ephemeral read-only side question that does not alter
+conversation history, or `/stop` (Ctrl-C) to stop it. Pass `--plan` (or run `/plan [on|off|status|TASK]` in a
 conversation) for OS-enforced read-only plan mode: file edits are refused and shell commands run read-only until
 `/plan off`. Use `/effort [none|low|medium|high|xhigh|auto]` to adjust reasoning effort mid-session, and `/clear` or
 `/new [TITLE]` to start a fresh conversation while keeping earlier sessions saved. Pass `--plain` (or `NO_COLOR=1`) for
