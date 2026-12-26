@@ -20,6 +20,8 @@ import * as Mcp from "./mcp.vok";
 export type Options = {
     root: string;
     worker: Vec<string>;
+    /** Optional explicit worker executable path (library-only; defaults to `sys.executable()`). */
+    program?: string;
     reads?: Vec<string>;
     jobs?: i64;
     memoryMb?: i64;
@@ -43,8 +45,16 @@ export type Host = {
     close: () => void;
 };
 
-/** A tool call ends by the command's own time limit; this only ends a worker that hangs. */
-const CALL_MS: i64 = 3700000;
+/** Hard per-call RPC ceiling: every tool call (`open`, `look`, `change`, `run`, `wait`) must finish within 8 s so
+ * 10-12 s MCP clients never hang or drop; any wedged worker is killed by cgroup and recycled cleanly. */
+const CALL_MS: i64 = 8000;
+/** Maximum time `acquireBuildSlot` waits before asking the caller to retry (1.8 s + 6 s ANSWER_S <= 7.8 s < 8 s). */
+const SLOT_WAIT_MS: i64 = 1800;
+/** Shared toolchain/SDK build-cache subdirectories of `~/.cache/vok` exposed read-only via kernel Copy-on-Write
+ * overlayfs (strictly excludes host private state such as `kv` and project-derived caches such as `libraries`/`units`). */
+const OVERLAY_CACHE_SUBDIRS: Vec<string> = [
+    "compilers", "prebuilt", "bare", "clang", "tools"
+];
 /** Where the sandbox shows the worker program. */
 const WORKER: string = "/run/vok-worker";
 /** The most of a job text handed over by `open`. */
@@ -94,14 +104,47 @@ type Config = {
     idleMs: i64;
     cgroup: bool;
     cgroupSlice: string;
+    overlayCache: bool;
+    overlayUserXattr: bool;
+    hostCacheDir: string;
+    hostClang: string;
+    hostUid: i64;
+    hostGid: i64;
     runtimeDir: string;
 };
 
-type Open = { name: string; client: Mcp.StdioClient; cgroupProcs: string; wtCommonDir: string; busy: i64; used: i64; slot?: Stream; slotUntil: i64; };
-type Answer = { client?: Mcp.StdioClient; cgroupProcs: string; wtCommonDir: string; hasSlot: bool; error: string; };
+type Open = {
+    name: string;
+    gen: i64;
+    client: Mcp.StdioClient;
+    cgroupProcs: string;
+    reader?: Mcp.StdioClient;
+    readerCgroupProcs: string;
+    readerBusy: i64;
+    readerBroken: bool;
+    wtCommonDir: string;
+    busy: i64;
+    writeBusy: i64;
+    runBusy: i64;
+    changeBusy: i64;
+    watchAt: i64;
+    used: i64;
+    slot?: Stream;
+    slotUntil: i64;
+};
+type Answer = {
+    gen: i64;
+    client?: Mcp.StdioClient;
+    cgroupProcs: string;
+    wtCommonDir: string;
+    hasSlot: bool;
+    usingReader: bool;
+    cancelled: bool;
+    error: string;
+};
 type Request =
-    | { kind: "take"; name: string; owner: string; reply: Task.Channel<Answer>; }
-    | { kind: "give"; name: string; broken: bool; slot: Option<Stream>; keepSlot: bool; releaseBgSlot: bool; slotUntil: i64; }
+    | { kind: "take"; name: string; owner: string; readOnlyCall: bool; forceCancel: bool; needsWatch: bool; isRun: bool; isChange: bool; reply: Task.Channel<Answer>; }
+    | { kind: "give"; name: string; gen: i64; usingReader: bool; needsWatch: bool; isRun: bool; isChange: bool; broken: bool; slot: Option<Stream>; keepSlot: bool; releaseBgSlot: bool; slotUntil: i64; }
     | { kind: "sweep"; }
     | { kind: "close"; };
 
@@ -122,15 +165,20 @@ function inPlace(path: string): void throws string {
 }
 
 type DiskScan = { bytes: i64; error: string; };
+type CachedWsSize = { bytes: i64; at: i64; };
+const WS_SIZE_CACHE = Memory.create<Map<string, CachedWsSize>>(new Map<string, CachedWsSize>());
+const SIBLING_SIZE_TTL_MS: i64 = 10000;
 
 /** Recursively sums regular file sizes under DIR without following symlinks.
- * FAILS CLOSED if any directory or entry is unreadable (e.g. `chmod 000/111/444` hiding files) or if entry count exceeds MAX_DISK_ENTRIES. */
-function folderBytes(dir: string): DiskScan {
+ * FAILS CLOSED if any directory or entry is unreadable (e.g. `chmod 000/111/444` hiding files) or if entry count exceeds MAX_DISK_ENTRIES.
+ * When STOP is provided and becomes true, aborts promptly so `Task.join(watchTask)` never stalls on large repos. */
+function folderBytes(dir: string, stop: Option<Task.Cell<bool>> = undefined): DiskScan {
     if (!sys.exists(dir)) { return { bytes: 0, error: "" }; }
     let stack: Vec<string> = [dir];
     let total: i64 = 0;
     let seen: i64 = 0;
     while (stack.length > 0) {
+        if (stop !== undefined && stop!.load()) { return { bytes: 0, error: "" }; }
         const cur = stack.pop()!;
         let entriesOpt: Option<Vec<DirEntry>> = undefined;
         let readErr = "";
@@ -143,6 +191,7 @@ function folderBytes(dir: string): DiskScan {
         }
         for (const entry of entriesOpt!) {
             seen += 1;
+            if (stop !== undefined && (seen % 128) === 0 && stop!.load()) { return { bytes: 0, error: "" }; }
             if (seen > MAX_DISK_ENTRIES) {
                 return { bytes: -1, error: `workspace exceeds ${MAX_DISK_ENTRIES} entries (disk scan limit reached)` };
             }
@@ -194,8 +243,9 @@ function descendantPidsOf(rootPid: i64): Vec<i64> {
     return out;
 }
 
-/** Reads the exact PIDs running inside a workspace's cgroup (or descendant tree fallback when cgroups are disabled). */
-function pidsOfWorkspace(cgroupProcs: string): Vec<i64> {
+/** Reads the exact PIDs running inside a workspace's cgroup, or strictly that workspace worker's descendant PID tree
+ * when cgroups are unavailable (never walking sibling workspaces' processes). */
+function pidsOfWorkspace(cgroupProcs: string, rootPid: i64 = 0): Vec<i64> {
     if (cgroupProcs !== "") {
         if (!sys.exists(cgroupProcs)) { return []; }
         let out: Vec<i64> = [];
@@ -205,7 +255,21 @@ function pidsOfWorkspace(cgroupProcs: string): Vec<i64> {
         }
         return out;
     }
-    return descendantPidsOf(sys.processId());
+    if (rootPid <= 0) { return []; }
+    let out: Vec<i64> = [rootPid];
+    for (const p of descendantPidsOf(rootPid)) { out.push(p); }
+    return out;
+}
+
+/** Returns true when PID is a zombie (`Z`) or already dead/exiting (`X`/`x`) — Linux returns EACCES on `/proc/<pid>/fd`
+ * for zombie processes even though `do_exit()` has already closed all file descriptors and unmapped all VMAs. */
+function isZombieOrDead(pid: i64): bool {
+    const stat = sys.readText(`/proc/${pid}/stat`).valueOr("");
+    if (stat === "") { return true; }
+    const rp = stat.lastIndexOf(")");
+    if (rp < 0 || rp + 2 >= stat.byteLength) { return false; }
+    const state = stat.byteSlice(rp + 2, rp + 3);
+    return state === "Z" || state === "X" || state === "x";
 }
 
 type WorktreeInfo = {
@@ -213,6 +277,13 @@ type WorktreeInfo = {
     commonDir: string;
     wtBase: string;
     hasInfo: bool;
+};
+
+type OverlayMount = {
+    lower: string;
+    upper: string;
+    work: string;
+    target: string;
 };
 
 type Prepared = {
@@ -228,6 +299,7 @@ type Prepared = {
     privCommonLogs: string;
     privPackedRefs: string;
     privateObjects: string;
+    overlays: Vec<OverlayMount>;
 };
 
 function isRealDir(path: string): bool {
@@ -283,7 +355,7 @@ function ensureNoSymlinkFile(dir: string, name: string, data: bytes, overwrite: 
     }
     if (exists && !isFile) { throw `${path} is a link or non-regular file; remove it.`; }
     if (!exists || overwrite) {
-        try { sys.replaceFile(path, data); } catch (e) { throw `cannot write ${path}: ${e.message()}`; }
+        try { sys.replaceFile(path, data, false); } catch (e) { throw `cannot write ${path}: ${e.message()}`; }
     }
     inPlace(path);
     return path;
@@ -429,9 +501,11 @@ function scanProcDisk(root: string, wsName: string, pids: Vec<i64>, wtCommonDir:
     const rootSlash = `${root}/`;
     const wsPrefix = wsName !== "" ? `${root}/${wsName}/` : rootSlash;
     const cachePrefix = wsName !== "" ? `${root}/.ws-cache/${wsName}/` : `${root}/.ws-cache/`;
+    const ovWorkPrefix = wsName !== "" ? `${root}/.ws-git/${wsName}/ov-work/` : `${root}/.ws-git/`;
     const wtPrefix = wtCommonDir !== "" ? `${wtCommonDir}/` : "";
     const matchesTarget = (p: string): bool =>
-        p.startsWith(wsPrefix) || p.startsWith(cachePrefix) || (wtPrefix !== "" && p.startsWith(wtPrefix));
+        p.startsWith(wsPrefix) || p.startsWith(cachePrefix) || p.startsWith(ovWorkPrefix)
+        || (wtPrefix !== "" && p.startsWith(wtPrefix));
     // Linux returns ENOENT (-2) or ESRCH (-3, "no such process") when a short-lived process exits mid-scan.
     const gone = (code: i64): bool => code === NOT_FOUND || code === -3;
     let total: i64 = 0;
@@ -441,10 +515,20 @@ function scanProcDisk(root: string, wsName: string, pids: Vec<i64>, wtCommonDir:
         try {
             fdsOpt = sys.readDir(fdDir);
         } catch (e) {
-            if (!gone(e.code)) {
-                return { bytes: -1, error: `sandbox process hid /proc/fd (${e.message()})` };
+            if (gone(e.code) || isZombieOrDead(pid)) { continue; }
+            // Linux returns EACCES briefly during `do_exit()` (between `exit_mm()` and `state=Z`) and during
+            // setuid helper exec: re-check once after 15 ms so exiting tasks never false-positive while live
+            // `prctl(PR_SET_DUMPABLE, 0)` processes still fail closed.
+            Task.sleep(15);
+            if (isZombieOrDead(pid)) { continue; }
+            try {
+                fdsOpt = sys.readDir(fdDir);
+            } catch (e2) {
+                if (!gone(e2.code) && !isZombieOrDead(pid)) {
+                    return { bytes: -1, error: `sandbox process hid /proc/fd (${e2.message()})` };
+                }
+                continue;
             }
-            continue;
         }
         for (const fd of fdsOpt!) {
             const fdPath = `${fdDir}/${fd.name}`;
@@ -459,14 +543,22 @@ function scanProcDisk(root: string, wsName: string, pids: Vec<i64>, wtCommonDir:
         try {
             mapsText = sys.readText(`/proc/${pid}/maps`);
         } catch (e) {
-            if (!gone(e.code)) {
-                return { bytes: -1, error: `sandbox process hid /proc/maps (${e.message()})` };
+            if (gone(e.code) || isZombieOrDead(pid)) { continue; }
+            Task.sleep(15);
+            if (isZombieOrDead(pid)) { continue; }
+            try {
+                mapsText = sys.readText(`/proc/${pid}/maps`);
+            } catch (e2) {
+                if (!gone(e2.code) && !isZombieOrDead(pid)) {
+                    return { bytes: -1, error: `sandbox process hid /proc/maps (${e2.message()})` };
+                }
+                continue;
             }
-            continue;
         }
         for (const line of mapsText.split("\n")) {
             if (!line.endsWith(" (deleted)")) { continue; }
-            if (line.includes(wsPrefix) || line.includes(cachePrefix) || (wtPrefix !== "" && line.includes(wtPrefix))) {
+            if (line.includes(wsPrefix) || line.includes(cachePrefix) || line.includes(ovWorkPrefix)
+                || (wtPrefix !== "" && line.includes(wtPrefix))) {
                 return { bytes: -1, error: "unlinked mapped file in workspace (disk accounting blocked)" };
             }
         }
@@ -474,19 +566,33 @@ function scanProcDisk(root: string, wsName: string, pids: Vec<i64>, wtCommonDir:
     return { bytes: total, error: "" };
 }
 
-/** Disk bytes held by workspace NAME: its working folder plus its private build/git cache. */
-function workspaceBytes(root: string, name: string): DiskScan {
-    const a = folderBytes(`${root}/${name}`);
-    if (a.error !== "") { return a; }
-    const b = folderBytes(`${root}/.ws-cache/${name}`);
-    if (b.error !== "") { return b; }
-    return { bytes: a.bytes + b.bytes, error: "" };
+/** Disk bytes held by workspace NAME: its working folder plus its private build/git cache and overlay workdir. */
+function workspaceBytes(root: string, name: string, stop: Option<Task.Cell<bool>> = undefined): DiskScan {
+    const a = folderBytes(`${root}/${name}`, stop);
+    if (a.error !== "" || (stop !== undefined && stop!.load())) { return a; }
+    const b = folderBytes(`${root}/.ws-cache/${name}`, stop);
+    if (b.error !== "" || (stop !== undefined && stop!.load())) { return b; }
+    const c = folderBytes(`${root}/.ws-git/${name}/ov-work`, stop);
+    if (c.error !== "" || (stop !== undefined && stop!.load())) { return c; }
+    const bytes = a.bytes + b.bytes + c.bytes;
+    const key = `${root}\u0000${name}`;
+    const now = Task.now();
+    Memory.update(WS_SIZE_CACHE, (m: mut Map<string, CachedWsSize>): bool => {
+        if (m.size() > 256) { m = new Map<string, CachedWsSize>(); }
+        m.set(key, { bytes, at: now });
+        return true;
+    });
+    return { bytes, error: "" };
 }
 
 /** Total disk bytes held by all workspaces and their private caches under ROOT.
- * Another workspace with unreadable permissions is charged `workspaceCapBytes` instead of propagating an error
- * globally, so one malicious token (`chmod 000`) cannot DoS other tokens' workspaces. */
-function totalWorkspacesBytes(root: string, workspaceCapBytes: i64, target: string): DiskScan {
+ * Reuses TARGETSCAN for the active target workspace and short-TTL cached sizes for idle siblings so multi-repo roots
+ * never stall every RPC walking tens of thousands of unchanged sibling files. Another workspace with unreadable
+ * permissions is charged `workspaceCapBytes` so one malicious token cannot DoS others. */
+function totalWorkspacesBytes(
+    root: string, workspaceCapBytes: i64, target: string,
+    targetScan: Option<DiskScan> = undefined, stop: Option<Task.Cell<bool>> = undefined
+): DiskScan {
     let names: Vec<string> = [];
     for (const entry of sys.readDir(root).valueOr([])) {
         if (!workspaceName(entry.name)) { continue; }
@@ -501,9 +607,25 @@ function totalWorkspacesBytes(root: string, workspaceCapBytes: i64, target: stri
         if (!workspaceName(entry.name) || names.includes(entry.name)) { continue; }
         names.push(entry.name);
     }
+    const now = Task.now();
+    const cacheSnap = Memory.load(WS_SIZE_CACHE);
+    const ttlMs = target !== "" ? SIBLING_SIZE_TTL_MS : 2000;
     let total: i64 = 0;
     for (const wsName of names) {
-        const wsScan = workspaceBytes(root, wsName);
+        if (stop !== undefined && stop!.load()) { return { bytes: 0, error: "" }; }
+        if (wsName === target && targetScan !== undefined) {
+            total += targetScan!.bytes;
+            continue;
+        }
+        if (wsName !== target) {
+            const cached = cacheSnap.get(`${root}\u0000${wsName}`);
+            if (cached !== undefined && (now - cached!.at) < ttlMs) {
+                total += cached!.bytes;
+                continue;
+            }
+        }
+        const wsScan = workspaceBytes(root, wsName, stop);
+        if (stop !== undefined && stop!.load()) { return { bytes: 0, error: "" }; }
         if (wsScan.error !== "") {
             if (wsName === target) { return wsScan; }
             total += workspaceCapBytes;
@@ -522,13 +644,16 @@ function formatMb(bytes: i64): string {
 /** Checks per-workspace and total disk limits (including unlinked open FDs, non-dumpable/unlinked-mmap checks, and
  * EXTRA pending write bytes). Returns "" when within budget. */
 function checkDiskLimits(
-    config: Config, name: string, extraBytes: i64 = 0, cgroupProcs: string = "", wtCommonDir: string = ""
+    config: Config, name: string, extraBytes: i64 = 0, cgroupProcs: string = "", wtCommonDir: string = "",
+    rootPid: i64 = 0, stop: Option<Task.Cell<bool>> = undefined
 ): string {
-    const procScan = scanProcDisk(config.root, name, pidsOfWorkspace(cgroupProcs), wtCommonDir);
+    if (stop !== undefined && stop!.load()) { return ""; }
+    const procScan = scanProcDisk(config.root, name, pidsOfWorkspace(cgroupProcs, rootPid), wtCommonDir);
     if (procScan.error !== "") {
         return `workspace "${name}" disk limit check failed: ${procScan.error}; close unlinked files or retry.`;
     }
-    const wsScan = workspaceBytes(config.root, name);
+    const wsScan = workspaceBytes(config.root, name, stop);
+    if (stop !== undefined && stop!.load()) { return ""; }
     if (wsScan.error !== "") {
         return `workspace "${name}" disk limit check failed: ${wsScan.error}; restore permissions or delete files.`;
     }
@@ -536,7 +661,8 @@ function checkDiskLimits(
     if (ws > config.workspaceDiskBytes) {
         return `workspace "${name}" reached its disk limit (${formatMb(ws)} / ${config.workspaceDiskMb} MB); delete files before writing or running commands.`;
     }
-    const allScan = totalWorkspacesBytes(config.root, config.workspaceDiskBytes, name);
+    const allScan = totalWorkspacesBytes(config.root, config.workspaceDiskBytes, name, wsScan, stop);
+    if (stop !== undefined && stop!.load()) { return ""; }
     if (allScan.error !== "") {
         return `total disk limit check failed: ${allScan.error}; delete files or free a workspace.`;
     }
@@ -608,7 +734,7 @@ function readLocalSlotCount(): i64 {
 
 /** Whether a host benchmark lock (`/tmp/vok-bench-host.{want,lock}`) is currently held exclusively.
  * Uses `flock -s -n` (matching `bin/vok` host_open): normal builds hold shared locks and pass; an exclusive benchmark blocks. */
-function benchLockHeld(slotsDir: string): bool {
+function benchLockHeld(slotsDir: string, timeoutMs: i64 = 1000): bool {
     if (slotsDir !== "/tmp/vok-slots") { return false; }
     let args: Vec<string> = [];
     for (const path of ["/tmp/vok-bench-host.want", "/tmp/vok-bench-host.lock"]) {
@@ -621,38 +747,55 @@ function benchLockHeld(slotsDir: string): bool {
     opts.inheritEnvironment = false;
     opts.environment = ["PATH=/usr/bin:/bin"];
     try {
-        const res = sys.runBounded(args[0], args.slice(1), opts, undefined, { milliseconds: 2000, outputBytes: 256 }).output.ran();
+        const res = sys.runBounded(args[0], args.slice(1), opts, undefined, { milliseconds: Math.maxI64(100, timeoutMs), outputBytes: 256 }).output.ran();
         return res.code !== 0;
     } catch { return false; }
 }
 
 /** Acquires one host build slot (`slot-0..count-1` in SLOTSDIR, matching `bin/vok` local build slots).
- * Fails closed on `count === 0` or OS locking errors instead of silently bypassing the host queue. */
-function acquireBuildSlot(slotsDir: string, count: i64): Stream throws string {
+ * Fails closed on `count === 0` or OS locking errors, and bounds wait time strictly to DEADLINE so 10-12 s MCP clients
+ * receive a clear retryable answer instead of timing out. */
+function acquireBuildSlot(slotsDir: string, count: i64, deadline: i64): Stream throws string {
     if (count < 1) { throw "no local build slots are configured on this host (local 0 build)."; }
     if (slotsDir === "") { throw "build slots folder is not configured."; }
     try { sys.makeDirectories(slotsDir, false); } catch (e) { throw `cannot prepare build slots in ${slotsDir}: ${e.message()}`; }
     while (true) {
-        if (benchLockHeld(slotsDir)) { Task.sleep(WATCH_MS); continue; }
-        using dir = sys.directory(slotsDir).mapErr(e => `cannot open build slots ${slotsDir}: ${e.message()}`);
-        for (const i of range(0, count)) {
-            const lock = dir.open(`slot-${i}`, READ | WRITE | CREATE).mapErr(e => `cannot open slot-${i}: ${e.message()}`);
-            let taken = false;
-            try { taken = lock.lock(); } catch (e) {
+        const leftMs = deadline - Task.now();
+        if (!benchLockHeld(slotsDir, Math.minI64(500, Math.maxI64(100, leftMs)))) {
+            using dir = sys.directory(slotsDir).mapErr(e => `cannot open build slots ${slotsDir}: ${e.message()}`);
+            for (const i of range(0, count)) {
+                const lock = dir.open(`slot-${i}`, READ | WRITE | CREATE).mapErr(e => `cannot open slot-${i}: ${e.message()}`);
+                let taken = false;
+                try { taken = lock.lock(); } catch (e) {
+                    lock.dispose();
+                    throw `cannot lock slot-${i}: ${e.message()}`;
+                }
+                if (taken) { return lock; }
                 lock.dispose();
-                throw `cannot lock slot-${i}: ${e.message()}`;
             }
-            if (taken) { return lock; }
-            lock.dispose();
         }
-        Task.sleep(WATCH_MS);
+        const rem = deadline - Task.now();
+        if (rem <= 0) {
+            throw "all build slots are busy; retry in a few seconds.";
+        }
+        Task.sleep(Math.minI64(WATCH_MS, rem));
     }
+}
+
+/** Returns true when PATH contains no overlayfs mount-option separator/escape or control characters. */
+function isSafeOverlayPath(path: string): bool {
+    if (path === "") { return false; }
+    for (let i: i64 = 0; i < path.byteLength; i++) {
+        const b = path.byteAt(i);
+        if (b < 32u || b === 127u || b === 44u || b === 58u || b === 92u) { return false; }
+    }
+    return true;
 }
 
 /** Makes the folder of workspace NAME with its own repository (or stages a completely private copy of a git worktree's
  * mutable gitdir/refs/objects inside wsCache so host `<main>/.git` is NEVER modified) and private cache; git config and
  * hooks cannot be changed from inside the sandbox, and every path component is verified symlink-free before creation. */
-function prepareFolder(config: Config, name: string): Prepared throws string {
+function prepareFolder(config: Config, name: string, useOverlay: bool): Prepared throws string {
     const folder = ensureNoSymlinkDir(config.root, [name]);
     const wsCache = ensureNoSymlinkDir(config.root, [".ws-cache", name]);
     void ensureNoSymlinkDir(wsCache, ["vok", "runtime"]);
@@ -660,6 +803,29 @@ function prepareFolder(config: Config, name: string): Prepared throws string {
     const gitMetaBase = ensureNoSymlinkDir(config.root, [".ws-git"]);
     const emptyMask = ensureNoSymlinkDir(gitMetaBase, ["_empty"]);
     const emptyFileMask = ensureNoSymlinkFile(gitMetaBase, "_empty-file", b"", true);
+    let overlays: Vec<OverlayMount> = [];
+    const safeOverlayPaths = isSafeOverlayPath(config.root) && isSafeOverlayPath(config.hostCacheDir);
+    if (useOverlay && safeOverlayPaths && config.overlayCache && config.hostCacheDir !== "" && isRealDir(config.hostCacheDir)) {
+        const vokUpper = ensureNoSymlinkDir(wsCache, ["vok-upper"]);
+        const ovWork = ensureNoSymlinkDir(gitMetaBase, [name, "ov-work"]);
+        for (const sub of OVERLAY_CACHE_SUBDIRS) {
+            const lower = `${config.hostCacheDir}/${sub}`;
+            if (!isRealDir(lower)) { continue; }
+            const target = ensureNoSymlinkDir(wsCache, ["vok", sub]);
+            const upper = ensureNoSymlinkDir(vokUpper, [sub]);
+            const work = ensureNoSymlinkDir(ovWork, [sub]);
+            overlays.push({ lower, upper, work, target });
+        }
+        // CoW overlay the seeded runtime cache (`libuv-*.tar.gz` & `libuv-*.a`) when `--read` toolchains are present
+        // so `bin/vok` can `touch` LRU stamps without touching the shared read-only seed or poisoning sibling workspaces.
+        const seedRuntime = `${config.root}/.cache/vok/runtime`;
+        if (config.reads.length > 0 && isRealDir(seedRuntime)) {
+            const target = ensureNoSymlinkDir(wsCache, ["vok", "runtime"]);
+            const upper = ensureNoSymlinkDir(vokUpper, ["runtime"]);
+            const work = ensureNoSymlinkDir(ovWork, ["runtime"]);
+            overlays.push({ lower: seedRuntime, upper, work, target });
+        }
+    }
     const git = `${folder}/.git`;
     if (sys.exists(git) && isRealFile(git)) {
         const wt = resolveWorktree(config.root, folder);
@@ -704,7 +870,9 @@ function prepareFolder(config: Config, name: string): Prepared throws string {
         // Host-private read-only mask, minimal safe config, and immutable gitdir metadata (NEVER mounted writable).
         const metaDir = ensureNoSymlinkDir(config.root, [".ws-git", name]);
         const maskDir = `${metaDir}/mask`;
-        try { if (sys.exists(maskDir)) { sys.removeTree(maskDir); } } catch { /* rebuilt cleanly below */ }
+        if (useOverlay) {
+            try { if (sys.exists(maskDir)) { sys.removeTree(maskDir); } } catch { /* rebuilt cleanly below */ }
+        }
         void ensureNoSymlinkDir(metaDir, ["mask", "objects"]);
         void ensureNoSymlinkDir(metaDir, ["mask", "refs"]);
         void ensureNoSymlinkDir(metaDir, ["mask", "logs"]);
@@ -720,7 +888,7 @@ function prepareFolder(config: Config, name: string): Prepared throws string {
         void ensureNoSymlinkDir(metaDir, ["empty-hooks"]);
         return {
             folder, worktree: wt, emptyMask, emptyFileMask, maskDir, safeConfig, metaDir,
-            privGitDir, privRefs, privCommonLogs, privPackedRefs, privateObjects
+            privGitDir, privRefs, privCommonLogs, privPackedRefs, privateObjects, overlays
         };
     }
     if (!sys.exists(git)) {
@@ -743,55 +911,127 @@ function prepareFolder(config: Config, name: string): Prepared throws string {
     void ensureNoSymlinkFile(git, "commondir", utf8(".\n"), false);
     return {
         folder, emptyMask, emptyFileMask, maskDir: "", safeConfig: "", metaDir: "",
-        privGitDir: "", privRefs: "", privCommonLogs: "", privPackedRefs: "", privateObjects: ""
+        privGitDir: "", privRefs: "", privCommonLogs: "", privPackedRefs: "", privateObjects: "", overlays
     };
+}
+
+const BWRAP_PLAIN: Vec<string> = ["--", "/usr/bin/bwrap", "--unshare-all", "--cap-drop", "ALL"];
+
+function overlayBwrapPrefix(script: string, uid: i64, gid: i64): Vec<string> {
+    return [
+        "/usr/bin/unshare", "-Umr", "/bin/sh", "-c", script, "--",
+        "/usr/bin/bwrap", "--unshare-all", "--cap-drop", "ALL", "--uid", `${uid}`, "--gid", `${gid}`
+    ];
+}
+
+function finishWorkerCommand(
+    words: mut Vec<string>, environment: Vec<Vec<string>>, folder: string, worker: Vec<string>
+): Vec<string> {
+    for (const pair of environment) {
+        words.push("--setenv");
+        words.push(pair[0]);
+        words.push(pair[1]);
+    }
+    return words.concat(["--chdir", folder, "--", WORKER]).concat(worker);
+}
+
+/** Shared systemd scope + `env -i` + `prlimit` prefix for both main workers and read-only companion readers. */
+function limitPrefix(config: Config, unit: string, memoryMb: i64, processes: i64): Vec<string> {
+    let words: Vec<string> = [];
+    if (config.cgroup) {
+        words = ["/usr/bin/systemd-run", "--user", "--scope", "-q", "--collect", "--slice=app.slice", `--unit=${unit}`,
+            "-p", `MemoryMax=${memoryMb}M`, "-p", "MemorySwapMax=0", "-p", `TasksMax=${processes}`, "--"];
+    }
+    words = words.concat(["/usr/bin/env", "-i", "/usr/bin/prlimit", "--core=0", `--fsize=${config.fileMb * 1048576}`]);
+    if (!config.cgroup) {
+        words = words.concat([`--data=${memoryMb * 1048576}`, `--nproc=${processes}`]);
+    }
+    return words;
+}
+
+/** Shared read-only bwrap rootfs, `/etc`, worker binary, and `--read` mounts (with `.git` masked). */
+function appendBaseBwrap(
+    config: Config, words: mut Vec<string>, tmpSize: string, emptyMask: string, emptyFileMask: string
+): Vec<string> {
+    const base = [
+        "--die-with-parent", "--new-session", "--clearenv",
+        "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin",
+        "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+        "--proc", "/proc", "--dev", "/dev", "--size", tmpSize, "--tmpfs", "/tmp", "--dir", "/tmp/home",
+        "--size", "67108864", "--tmpfs", "/run"
+    ];
+    for (const w of base) { words.push(w); }
+    for (const file of ["alternatives", "ld.so.cache", "ld.so.conf", "ld.so.conf.d", "passwd", "group", "localtime"]) {
+        words.push("--ro-bind-try");
+        words.push(`/etc/${file}`);
+        words.push(`/etc/${file}`);
+    }
+    words.push("--ro-bind");
+    words.push(config.program);
+    words.push(WORKER);
+    let paths: Vec<string> = [];
+    for (const read of config.reads) {
+        words.push("--ro-bind");
+        words.push(read);
+        words.push(read);
+        // Mask any `.git` directory inside a `--read` mount for ALL workspaces so no workspace reads host git metadata.
+        if (isRealDir(`${read}/.git`)) {
+            words.push("--ro-bind");
+            words.push(emptyMask);
+            words.push(`${read}/.git`);
+        } else if (isRealFile(`${read}/.git`)) {
+            words.push("--ro-bind");
+            words.push(emptyFileMask);
+            words.push(`${read}/.git`);
+        }
+        paths.push(`${read}/bin`);
+    }
+    return paths;
 }
 
 /** The command that starts the worker of workspace NAME in PREPARED: its limits, then its sandbox. */
 function command(config: Config, name: string, prepared: Prepared, unit: string): Vec<string> {
     const folder = prepared.folder;
-    let words: Vec<string> = [];
-    if (config.cgroup) {
-        words = ["/usr/bin/systemd-run", "--user", "--scope", "-q", "--collect", "--slice=app.slice", `--unit=${unit}`,
-            "-p", `MemoryMax=${config.memoryMb}M`, "-p", "MemorySwapMax=0", "-p", `TasksMax=${config.processes}`, "--"];
-    }
-    // env -i: the sandbox's first process is bwrap itself, and every command in it can read its environment.
-    words = words.concat(["/usr/bin/env", "-i", "/usr/bin/prlimit", "--core=0", `--fsize=${config.fileMb * 1048576}`]);
-    if (!config.cgroup) {
-        words = words.concat([`--data=${config.memoryMb * 1048576}`, `--nproc=${config.processes}`]);
-    }
+    let words = limitPrefix(config, unit, config.memoryMb, config.processes);
     const seedRuntime = `${config.root}/.cache/vok/runtime`;
     const wsCache = `${config.root}/.ws-cache/${name}`;
     const tmp = `${config.tmpMb * 1048576}`;
-    words = words.concat(["--", "/usr/bin/bwrap", "--unshare-all",
-        "--die-with-parent", "--new-session", "--clearenv",
-        "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin",
-        "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
-        "--proc", "/proc", "--dev", "/dev", "--size", tmp, "--tmpfs", "/tmp", "--dir", "/tmp/home",
-        "--size", "67108864", "--tmpfs", "/run"]);
-    for (const file of ["alternatives", "ld.so.cache", "ld.so.conf", "ld.so.conf.d", "passwd", "group", "localtime"]) {
-        words = words.concat(["--ro-bind-try", `/etc/${file}`, `/etc/${file}`]);
-    }
-    words = words.concat(["--ro-bind", config.program, WORKER]);
-    let paths: Vec<string> = [];
-    for (const read of config.reads) {
-        words = words.concat(["--ro-bind", read, read]);
-        // Mask any `.git` directory inside a `--read` mount for ALL workspaces (worktree or not) so no workspace can
-        // read host `.git/config`, sibling worktrees, or host-private git metadata.
-        if (isRealDir(`${read}/.git`)) {
-            words = words.concat(["--ro-bind", prepared.emptyMask, `${read}/.git`]);
-        } else if (isRealFile(`${read}/.git`)) {
-            words = words.concat(["--ro-bind", prepared.emptyFileMask, `${read}/.git`]);
+    if (prepared.overlays.length > 0) {
+        let mountCmds: Vec<string> = [];
+        for (const ov of prepared.overlays) {
+            const ovOpts = config.overlayUserXattr
+                ? `lowerdir=${ov.lower},upperdir=${ov.upper},workdir=${ov.work},userxattr`
+                : `lowerdir=${ov.lower},upperdir=${ov.upper},workdir=${ov.work}`;
+            const workDir = Text.quoteShell(`${ov.work}/work`);
+            const indexDir = Text.quoteShell(`${ov.work}/index`);
+            mountCmds.push(
+                `/usr/bin/mount -t overlay overlay -o ${Text.quoteShell(ovOpts)} ${Text.quoteShell(ov.target)}`
+                + ` && /usr/bin/chmod 700 ${workDir}`
+                + ` && (test ! -d ${indexDir} || /usr/bin/chmod 700 ${indexDir})`
+            );
         }
-        paths.push(`${read}/bin`);
+        const script = `${mountCmds.join(" && ")} && exec "$@"`;
+        words.push("--");
+        words = words.concat(overlayBwrapPrefix(script, config.hostUid, config.hostGid));
+    } else {
+        words = words.concat(BWRAP_PLAIN);
     }
+    const paths = appendBaseBwrap(config, words, tmp, prepared.emptyMask, prepared.emptyFileMask);
     const git = `${folder}/.git`;
-    // Private writable cache per workspace; host-seeded runtime archive mounted read-only so workspaces cannot poison each other.
-    words = words.concat([
-        "--bind", wsCache, wsCache,
-        "--ro-bind", seedRuntime, `${wsCache}/vok/runtime`,
-        "--bind", folder, folder
-    ]);
+    // Private writable cache per workspace; host-seeded runtime archive mounted read-only when runtime is not CoW-overlaid.
+    let hasRuntimeOverlay = false;
+    for (const ov of prepared.overlays) {
+        if (ov.target === `${wsCache}/vok/runtime`) { hasRuntimeOverlay = true; }
+    }
+    words = words.concat(["--bind", wsCache, wsCache]);
+    if (!hasRuntimeOverlay) {
+        words = words.concat(["--ro-bind", seedRuntime, `${wsCache}/vok/runtime`]);
+    }
+    words = words.concat(["--bind", folder, folder]);
+    if (prepared.overlays.length > 0) {
+        // Hide the raw overlay upperdir inside the sandbox so writes go strictly through the mounted overlay.
+        words = words.concat(["--ro-bind", prepared.emptyMask, `${wsCache}/vok-upper`]);
+    }
     let environment: Vec<Vec<string>> = [
         ["PATH", paths.concat(["/usr/bin", "/bin"]).join(":")], ["HOME", "/tmp/home"], ["TMPDIR", "/tmp"],
         ["LANG", "C.UTF-8"], ["TERM", "dumb"], ["VOK_CACHE", `${wsCache}/vok`], ["VOK_BUILD", `${wsCache}/build`],
@@ -800,6 +1040,9 @@ function command(config: Config, name: string, prepared: Prepared, unit: string)
         ["GIT_AUTHOR_NAME", "agent"], ["GIT_AUTHOR_EMAIL", "agent@localhost"],
         ["GIT_COMMITTER_NAME", "agent"], ["GIT_COMMITTER_EMAIL", "agent@localhost"]
     ];
+    if (config.hostClang !== "") {
+        environment.push(["VOK_CLANG", config.hostClang]);
+    }
     if (prepared.worktree !== undefined) {
         const wt = prepared.worktree!;
         // Completely mask host `<main>/.git` read-only (zero writes to host repo, hides sibling worktrees/config/logs),
@@ -833,19 +1076,34 @@ function command(config: Config, name: string, prepared: Prepared, unit: string)
             words = words.concat(["--ro-bind", `${git}/${part}`, `${git}/${part}`]);
         }
     }
-    for (const pair of environment) { words = words.concat(["--setenv", pair[0], pair[1]]); }
-    return words.concat(["--chdir", folder, "--", WORKER]).concat(config.worker);
+    return finishWorkerCommand(words, environment, folder, config.worker);
+}
+
+/** Strictly read-only companion sandbox command for answering `look`/`open` while the main worker is busy:
+ * NEVER touches `prepareFolder`, `wsCache`, `git-wt/*`, or overlays (eliminating live-worker TOCTOU races). */
+function readerCommand(config: Config, folder: string, unit: string): Vec<string> {
+    let words = limitPrefix(config, unit, Math.minI64(config.memoryMb, 512), Math.minI64(config.processes, 64));
+    words = words.concat(BWRAP_PLAIN);
+    const paths = appendBaseBwrap(
+        config, words, "67108864", `${config.root}/.ws-git/_empty`, `${config.root}/.ws-git/_empty-file`
+    );
+    words = words.concat(["--ro-bind", folder, folder]);
+    const environment: Vec<Vec<string>> = [
+        ["PATH", paths.concat(["/usr/bin", "/bin"]).join(":")], ["HOME", "/tmp/home"], ["TMPDIR", "/tmp"],
+        ["LANG", "C.UTF-8"], ["TERM", "dumb"], ["VOK_SLOT", "sandbox"], ["GIT_CONFIG_NOSYSTEM", "1"]
+    ];
+    return finishWorkerCommand(words, environment, folder, config.worker);
 }
 
 const UNIT_SEQ = Memory.create<i64>(0);
 
-function connect(config: Config, name: string): { client: Mcp.StdioClient; cgroupProcs: string; wtCommonDir: string; } throws string {
+function connect(config: Config, name: string, useOverlay: bool): { client: Mcp.StdioClient; cgroupProcs: string; wtCommonDir: string; } throws string {
     const seq = Memory.update(UNIT_SEQ, (n: mut i64): i64 => { n += 1; return n; });
     const unit = `vok-code-${sys.processId()}-${seq}`;
-    const prepared = prepareFolder(config, name);
+    const prepared = prepareFolder(config, name, useOverlay);
     const words = command(config, name, prepared, unit);
     const spec: Mcp.LocalServer = {
-        id: name, name, command: words[0], args: words.slice(1), inheritEnv: false,
+        id: name, name, command: words[0], args: words.slice(1), inheritEnv: false, rememberEra: false,
         env: config.runtimeDir !== "" ? [`XDG_RUNTIME_DIR=${config.runtimeDir}`] : [],
         enabled: true, timeoutMs: CALL_MS, maxRestarts: 0
     };
@@ -856,140 +1114,327 @@ function connect(config: Config, name: string): { client: Mcp.StdioClient; cgrou
     return { client: Mcp.connectStdio(spec), cgroupProcs, wtCommonDir };
 }
 
-function closeOpen(one: Open): void {
+function connectWithFallback(config: Config, name: string): { client: Mcp.StdioClient; cgroupProcs: string; wtCommonDir: string; } throws string {
+    try {
+        return connect(config, name, true);
+    } catch (ovWhy) {
+        if (!config.overlayCache || ovWhy.includes("timed out")) { throw ovWhy; }
+        relaxOverlayWorkdirs(config.root, name);
+        return connect(config, name, false);
+    }
+}
+
+function connectReader(config: Config, name: string): { client: Mcp.StdioClient; cgroupProcs: string; } throws string {
+    const folder = `${config.root}/${name}`;
+    if (!isRealDir(folder)) { throw `${folder} is not a real directory.`; }
+    const seq = Memory.update(UNIT_SEQ, (n: mut i64): i64 => { n += 1; return n; });
+    const unit = `vok-code-ro-${sys.processId()}-${seq}`;
+    const words = readerCommand(config, folder, unit);
+    const spec: Mcp.LocalServer = {
+        id: `${name}-ro`, name: `${name}-ro`, command: words[0], args: words.slice(1), inheritEnv: false, rememberEra: false,
+        env: config.runtimeDir !== "" ? [`XDG_RUNTIME_DIR=${config.runtimeDir}`] : [],
+        enabled: true, timeoutMs: CALL_MS, maxRestarts: 0
+    };
+    const cgroupProcs = config.cgroup && config.cgroupSlice !== ""
+        ? `${config.cgroupSlice}/${unit}.scope/cgroup.procs`
+        : "";
+    return { client: Mcp.connectStdio(spec), cgroupProcs };
+}
+
+/** Atomically kills every process in a workspace's cgroup (including `setsid` / double-forked sessions) via
+ * `cgroup.kill` + `SIGKILL` fallback across `cgroup.procs` (or recursive descendant `SIGKILL` when cgroups are
+ * unavailable), then waits briefly for `cgroup.procs` to drain so overlayfs mounts release cleanly. */
+function killWorker(cgroupProcs: string, rootPid: i64): void {
+    if (cgroupProcs !== "") {
+        const slash = cgroupProcs.lastIndexOf("/");
+        if (slash > 0) {
+            const cgDir = cgroupProcs.byteSlice(0, slash);
+            const cgKill = `${cgDir}/cgroup.kill`;
+            if (sys.exists(cgKill)) {
+                try {
+                    using d = sys.directory(cgDir);
+                    using f = d.open("cgroup.kill", WRITE);
+                    void f.write(utf8("1\n"));
+                } catch { /* fallback to per-pid SIGKILL below */ }
+            }
+        }
+        for (const pid of pidsOfWorkspace(cgroupProcs, rootPid)) {
+            try { void sys.kill(pid, 9); } catch { /* already gone */ }
+        }
+    }
+    if (rootPid > 0) {
+        for (const pid of descendantPidsOf(rootPid)) {
+            try { void sys.kill(pid, 9); } catch { /* already gone */ }
+        }
+        try { void sys.kill(rootPid, 9); } catch { /* already gone */ }
+    }
+    // Wait briefly for kernel process/mount-namespace teardown so immediate restarts never hit overlayfs EBUSY.
+    const drainDeadline = Task.now() + 250;
+    while (Task.now() < drainDeadline) {
+        const cgLeft = cgroupProcs !== "" ? pidsOfWorkspace(cgroupProcs, 0) : [];
+        const pidAlive = rootPid > 0 && !isZombieOrDead(rootPid);
+        if (cgLeft.length === 0 && !pidAlive) { break; }
+        for (const pid of cgLeft) { try { void sys.kill(pid, 9); } catch { /* already gone */ } }
+        if (pidAlive) { try { void sys.kill(rootPid, 9); } catch { /* already gone */ } }
+        Task.sleep(10);
+    }
+}
+
+/** Restores mode 0700 on kernel-created `0000` overlayfs `work/` and `index/` subdirs so host cleanup succeeds. */
+function relaxOverlayWorkdirs(root: string, name: string): void {
+    const ovBase = `${root}/.ws-git/${name}/ov-work`;
+    if (!isRealDir(ovBase)) { return; }
+    for (const sub of sys.readDir(ovBase).valueOr([])) {
+        for (const leaf of ["work", "index"]) {
+            const p = `${ovBase}/${sub.name}/${leaf}`;
+            try { if (sys.exists(p)) { void sys.changeMode(p, 448); } } catch { /* ignore */ }
+        }
+    }
+}
+
+function closeOpen(root: string, one: Open): void {
+    // Kill the workers FIRST so `setsid`/stuck children exit immediately and `client.close()` never waits for grace timeout.
+    killWorker(one.cgroupProcs, one.client.pid());
     one.client.close();
+    if (one.reader !== undefined) {
+        killWorker(one.readerCgroupProcs, one.reader!.pid());
+        one.reader!.close();
+    }
     if (one.slot !== undefined) { one.slot!.dispose(); }
+    relaxOverlayWorkdirs(root, one.name);
+}
+
+function pidsOfOpen(ws: Open): Vec<i64> {
+    const mainPids = pidsOfWorkspace(ws.cgroupProcs, ws.client.pid());
+    return ws.reader !== undefined
+        ? mainPids.concat(pidsOfWorkspace(ws.readerCgroupProcs, ws.reader!.pid()))
+        : mainPids;
+}
+
+function sweepOpen(config: Config, open: mut Vec<Open>): void {
+    if (open.length === 0) { return; }
+    const now = Task.now();
+    let totalProcBytes: i64 = 0;
+    let i: i64 = 0;
+    while (i < open.length) {
+        const ws = open[i];
+        const wsPids = pidsOfOpen(ws);
+        const slotExpired = ws.slot !== undefined && (ws.slotUntil <= 0 || now >= ws.slotUntil);
+        // Only defer per-workspace `wsOver` while a FRESH `watchTask` (`ws.writeBusy > 0` within last 10 s)
+        // is actively enforcing disk limits every 150 ms; stale grants (e.g. cancelled tasks) never suppress sweep.
+        const freshWatch = ws.writeBusy > 0 && (now - ws.watchAt) < 10000;
+        const procScan = scanProcDisk(config.root, ws.name, wsPids, ws.wtCommonDir);
+        if (freshWatch && !slotExpired) {
+            if (procScan.bytes > 0) { totalProcBytes += procScan.bytes; }
+            i += 1;
+            continue;
+        }
+        const wsScan = workspaceBytes(config.root, ws.name);
+        const wsOver = procScan.error !== "" || wsScan.error !== ""
+            || (wsScan.bytes + procScan.bytes) > config.workspaceDiskBytes;
+        if (wsOver || slotExpired) {
+            closeOpen(config.root, ws);
+            open.splice(i, 1);
+            continue;
+        }
+        totalProcBytes += procScan.bytes;
+        i += 1;
+    }
+    if (open.length === 0) { return; }
+    const allScan = totalWorkspacesBytes(config.root, config.workspaceDiskBytes, "");
+    if (allScan.bytes + totalProcBytes <= config.totalDiskBytes) { return; }
+    let j: i64 = 0;
+    while (j < open.length) {
+        const ws = open[j];
+        const procScan = scanProcDisk(config.root, ws.name, pidsOfOpen(ws), ws.wtCommonDir);
+        const wsScan = workspaceBytes(config.root, ws.name);
+        const used = wsScan.bytes + (procScan.bytes > 0 ? procScan.bytes : 0);
+        if (used > 0 || procScan.error !== "") {
+            closeOpen(config.root, ws);
+            open.splice(j, 1);
+            continue;
+        }
+        j += 1;
+    }
+}
+
+function giveOpen(
+    config: Config, open: mut Vec<Open>, name: string, gen: i64, usingReader: bool, needsWatch: bool,
+    isRun: bool, isChange: bool, broken: bool, slot: Option<Stream>, keepSlot: bool, releaseBgSlot: bool, slotUntil: i64
+): void {
+    let matched = false;
+    for (let i: i64 = 0; i < open.length; i++) {
+        if (open[i].name !== name || open[i].gen !== gen) { continue; }
+        matched = true;
+        open[i].used = Task.now();
+        if (usingReader) {
+            if (open[i].readerBusy > 0) { open[i].readerBusy -= 1; }
+            if (broken) { open[i].readerBroken = true; }
+            if (open[i].readerBroken && open[i].readerBusy === 0 && open[i].reader !== undefined) {
+                killWorker(open[i].readerCgroupProcs, open[i].reader!.pid());
+                open[i].reader!.close();
+                open[i].reader = undefined;
+                open[i].readerCgroupProcs = "";
+                open[i].readerBroken = false;
+            }
+            if (slot !== undefined) { slot!.dispose(); }
+            break;
+        }
+        if (open[i].busy > 0) { open[i].busy -= 1; }
+        if (needsWatch && open[i].writeBusy > 0) { open[i].writeBusy -= 1; }
+        if (isRun && open[i].runBusy > 0) { open[i].runBusy -= 1; }
+        if (isChange && open[i].changeBusy > 0) { open[i].changeBusy -= 1; }
+        if (broken) {
+            if (slot !== undefined) { slot!.dispose(); }
+            closeOpen(config.root, open[i]);
+            open.splice(i, 1);
+        } else if (keepSlot) {
+            const until = slotUntil > 0 ? slotUntil : Task.now() + 60000;
+            if (slot !== undefined) {
+                if (open[i].slot !== undefined) { slot!.dispose(); }
+                else { open[i].slot = slot; }
+            }
+            if (until > open[i].slotUntil) { open[i].slotUntil = until; }
+        } else {
+            if (slot !== undefined) { slot!.dispose(); }
+            if (releaseBgSlot && open[i].runBusy === 0 && open[i].slot !== undefined) {
+                open[i].slot!.dispose();
+                open[i].slot = undefined;
+                open[i].slotUntil = 0;
+            }
+        }
+        break;
+    }
+    if (!matched && slot !== undefined) { slot!.dispose(); }
+}
+
+function emptyAnswer(error: string, cancelled: bool = false): Answer {
+    return { gen: 0, cgroupProcs: "", wtCommonDir: "", hasSlot: false, usingReader: false, cancelled, error };
+}
+
+function takeOpen(
+    config: Config, open: mut Vec<Open>, nextGen: mut i64, name: string, owner: string, readOnlyCall: bool,
+    forceCancel: bool, needsWatch: bool, isRun: bool, isChange: bool, reply: Task.Channel<Answer>
+): void {
+    const ownerErr = claimOwner(config.root, name, owner);
+    if (ownerErr !== "") { void Task.send(reply, emptyAnswer(ownerErr)); return; }
+    let found: i64 = -1;
+    for (let i: i64 = 0; i < open.length; i++) { if (open[i].name === name) { found = i; } }
+    // Host-side fast cancel for full `wait(cancel: true)` (ids empty) only when `run`/`wait` is actively
+    // blocked (`runBusy > 0`) and no `change` is writing files (`changeBusy === 0`).
+    if (forceCancel && found >= 0 && open[found].runBusy > 0 && open[found].changeBusy === 0) {
+        closeOpen(config.root, open[found]);
+        open.splice(found, 1);
+        void Task.send(reply, emptyAnswer("", true));
+        return;
+    }
+    // Answer read-only calls (`look`, `open`) immediately via a strictly read-only companion worker while
+    // the main worker is busy (never calls `prepareFolder` or mounts writable `wsCache` paths).
+    if (readOnlyCall && found >= 0 && open[found].busy > 0) {
+        if (open[found].readerBroken && open[found].readerBusy === 0 && open[found].reader !== undefined) {
+            killWorker(open[found].readerCgroupProcs, open[found].reader!.pid());
+            open[found].reader!.close();
+            open[found].reader = undefined;
+            open[found].readerCgroupProcs = "";
+            open[found].readerBroken = false;
+        }
+        if (open[found].reader === undefined || open[found].readerBroken) {
+            if (open[found].readerBroken) { void Task.send(reply, emptyAnswer("reader is resetting; retry.")); return; }
+            try {
+                const r = connectReader(config, name);
+                open[found].reader = r.client;
+                open[found].readerCgroupProcs = r.cgroupProcs;
+                open[found].readerBroken = false;
+            } catch (why) {
+                void Task.send(reply, emptyAnswer(`cannot open reader for workspace: ${why}`));
+                return;
+            }
+        }
+        open[found].used = Task.now();
+        open[found].readerBusy += 1;
+        void Task.send(reply, {
+            gen: open[found].gen, client: open[found].reader, cgroupProcs: open[found].readerCgroupProcs,
+            wtCommonDir: open[found].wtCommonDir, hasSlot: false, usingReader: true, cancelled: false, error: ""
+        });
+        return;
+    }
+    if (found < 0 && open.length >= config.jobs) {
+        let idle: i64 = -1;
+        for (let i: i64 = 0; i < open.length; i++) {
+            if (open[i].busy > 0 || open[i].readerBusy > 0 || Task.now() - open[i].used < config.idleMs) { continue; }
+            if (idle < 0 || open[i].used < open[idle].used) { idle = i; }
+        }
+        if (idle < 0) {
+            void Task.send(reply, emptyAnswer(`${config.jobs} workspaces are busy; try again in a few minutes.`));
+            return;
+        }
+        closeOpen(config.root, open[idle]);
+        open.splice(idle, 1);
+    }
+    if (found < 0) {
+        try {
+            const started = connectWithFallback(config, name);
+            nextGen += 1;
+            open.push({
+                name, gen: nextGen, client: started.client, cgroupProcs: started.cgroupProcs,
+                readerCgroupProcs: "", readerBusy: 0, readerBroken: false, wtCommonDir: started.wtCommonDir,
+                busy: 0, writeBusy: 0, runBusy: 0, changeBusy: 0, watchAt: 0, used: Task.now(), slotUntil: 0
+            });
+            found = open.length - 1;
+        } catch (why) {
+            relaxOverlayWorkdirs(config.root, name);
+            void Task.send(reply, emptyAnswer(`cannot open the workspace: ${why}`));
+            return;
+        }
+    }
+    open[found].busy += 1;
+    if (needsWatch) { open[found].writeBusy += 1; open[found].watchAt = Task.now(); }
+    if (isRun) { open[found].runBusy += 1; }
+    if (isChange) { open[found].changeBusy += 1; }
+    void Task.send(reply, {
+        gen: open[found].gen, client: open[found].client, cgroupProcs: open[found].cgroupProcs,
+        wtCommonDir: open[found].wtCommonDir, hasSlot: open[found].slot !== undefined,
+        usingReader: false, cancelled: false, error: ""
+    });
 }
 
 /** The one owner of the workers: at most `jobs` are open; the longest idle one makes room; enforces per-token
  * workspace ownership, continuously sweeps over-limit/abandoned workers, and tracks bounded host build slots. */
-function keep(config: Config, requests: Task.Channel<Request>): void {
+function keep(config: Config, requests: Task.Channel<Request>, sweepPending: Ref<bool>): void {
     let open: Vec<Open> = [];
+    let nextGen: i64 = 0;
     while (true) {
         const got = Task.receive(requests);
         if (got === undefined || got.kind === "close") { break; }
         const request = got;
         if (request.kind === "sweep") {
-            if (open.length === 0) { continue; }
-            const now = Task.now();
-            let totalProcBytes: i64 = 0;
-            let i: i64 = 0;
-            while (i < open.length) {
-                const ws = open[i];
-                const procScan = scanProcDisk(config.root, ws.name, pidsOfWorkspace(ws.cgroupProcs), ws.wtCommonDir);
-                const wsScan = workspaceBytes(config.root, ws.name);
-                const wsOver = procScan.error !== "" || wsScan.error !== ""
-                    || (wsScan.bytes + procScan.bytes) > config.workspaceDiskBytes;
-                const slotExpired = ws.slot !== undefined && (ws.slotUntil <= 0 || now >= ws.slotUntil);
-                if (wsOver || slotExpired) {
-                    closeOpen(ws);
-                    open.splice(i, 1);
-                    continue;
-                }
-                totalProcBytes += procScan.bytes;
-                i += 1;
-            }
-            if (open.length > 0) {
-                const allScan = totalWorkspacesBytes(config.root, config.workspaceDiskBytes, "");
-                if (allScan.bytes + totalProcBytes > config.totalDiskBytes) {
-                    let j: i64 = 0;
-                    while (j < open.length) {
-                        const ws = open[j];
-                        const procScan = scanProcDisk(config.root, ws.name, pidsOfWorkspace(ws.cgroupProcs), ws.wtCommonDir);
-                        const wsScan = workspaceBytes(config.root, ws.name);
-                        const used = wsScan.bytes + (procScan.bytes > 0 ? procScan.bytes : 0);
-                        if (used > 0 || procScan.error !== "") {
-                            closeOpen(ws);
-                            open.splice(j, 1);
-                            continue;
-                        }
-                        j += 1;
-                    }
-                }
-            }
+            Memory.store(sweepPending, false);
+            sweepOpen(config, open);
         } else if (request.kind === "give") {
-            {
-                const name = request.name;
-                let matched = false;
-                for (let i: i64 = 0; i < open.length; i++) {
-                    if (open[i].name !== name) { continue; }
-                    matched = true;
-                    open[i].busy -= 1;
-                    open[i].used = Task.now();
-                    if (request.broken) {
-                        if (request.slot !== undefined) { request.slot!.dispose(); }
-                        closeOpen(open[i]);
-                        open.splice(i, 1);
-                    } else if (request.keepSlot) {
-                        const until = request.slotUntil > 0
-                            ? request.slotUntil
-                            : Task.now() + Math.maxI64(config.idleMs, 60000);
-                        if (request.slot !== undefined) {
-                            if (open[i].slot !== undefined) { request.slot!.dispose(); }
-                            else { open[i].slot = request.slot; }
-                        }
-                        if (until > open[i].slotUntil) { open[i].slotUntil = until; }
-                    } else {
-                        if (request.slot !== undefined) { request.slot!.dispose(); }
-                        if (request.releaseBgSlot && open[i].busy === 0 && open[i].slot !== undefined) {
-                            open[i].slot!.dispose();
-                            open[i].slot = undefined;
-                            open[i].slotUntil = 0;
-                        }
-                    }
-                    break;
-                }
-                if (!matched && request.slot !== undefined) { request.slot!.dispose(); }
-            }
+            giveOpen(
+                config, open, request.name, request.gen, request.usingReader, request.needsWatch,
+                request.isRun, request.isChange, request.broken, request.slot, request.keepSlot,
+                request.releaseBgSlot, request.slotUntil
+            );
         } else if (request.kind === "take") {
-            {
-                const name = request.name;
-                const owner = request.owner;
-                const reply = request.reply;
-                const ownerErr = claimOwner(config.root, name, owner);
-                if (ownerErr !== "") {
-                    void Task.send(reply, { cgroupProcs: "", wtCommonDir: "", hasSlot: false, error: ownerErr });
-                    continue;
-                }
-                let found: i64 = -1;
-                for (let i: i64 = 0; i < open.length; i++) { if (open[i].name === name) { found = i; } }
-                if (found < 0 && open.length >= config.jobs) {
-                    let idle: i64 = -1;
-                    for (let i: i64 = 0; i < open.length; i++) {
-                        if (open[i].busy > 0 || Task.now() - open[i].used < config.idleMs) { continue; }
-                        if (idle < 0 || open[i].used < open[idle].used) { idle = i; }
-                    }
-                    if (idle < 0) {
-                        void Task.send(
-                            reply, { cgroupProcs: "", wtCommonDir: "", hasSlot: false, error: `${config.jobs} workspaces are busy; try again in a few minutes.` }
-                        );
-                        continue;
-                    }
-                    closeOpen(open[idle]);
-                    open.splice(idle, 1);
-                }
-                if (found < 0) {
-                    try {
-                        const started = connect(config, name);
-                        open.push({
-                            name, client: started.client, cgroupProcs: started.cgroupProcs, wtCommonDir: started.wtCommonDir,
-                            busy: 0, used: Task.now(), slotUntil: 0
-                        });
-                        found = open.length - 1;
-                    } catch (why) {
-                        void Task.send(reply, { cgroupProcs: "", wtCommonDir: "", hasSlot: false, error: `cannot open the workspace: ${why}` });
-                        continue;
-                    }
-                }
-                open[found].busy += 1;
-                void Task.send(reply, {
-                    client: open[found].client, cgroupProcs: open[found].cgroupProcs, wtCommonDir: open[found].wtCommonDir,
-                    hasSlot: open[found].slot !== undefined, error: ""
-                });
-            }
+            takeOpen(
+                config, open, nextGen, request.name, request.owner, request.readOnlyCall,
+                request.forceCancel, request.needsWatch, request.isRun, request.isChange, request.reply
+            );
         }
     }
-    for (const one of open) { closeOpen(one); }
+    Task.close(requests);
+    // Drain any requests that arrived right before close so no caller hangs waiting for a reply.
+    while (true) {
+        const stray = Task.tryReceive(requests);
+        if (stray === undefined) { break; }
+        if (stray!.kind === "take") {
+            void Task.send(stray!.reply, emptyAnswer("the server is closing."));
+        } else if (stray!.kind === "give" && stray!.slot !== undefined) {
+            stray!.slot!.dispose();
+        }
+    }
+    for (const one of open) { closeOpen(config.root, one); }
 }
 
 function isDeleteOnlyChange(input: Json.Json): bool {
@@ -1024,12 +1469,27 @@ function forward(
     if (!workspaceName(name)) {
         throw "workspace: a name of letters, digits, '.', '_' or '-', at most 64, starting with a letter or digit.";
     }
+    const callStart = Task.now();
     const isWriteCall = tool === "run" || (tool === "change" && !isDeleteOnlyChange(input));
-    // Every `change` runs post-edit checkers (`vok check` / project hooks) under VOK_SLOT=sandbox, so both `run` and `change` queue.
-    const needsSlot = tool === "run" || (tool === "change" && !isDeleteOnlyChange(input));
+    const isRun = tool === "run" || tool === "wait";
+    const isChange = tool === "change";
+    // Enforce live 150 ms disk watching on `run`, non-delete `change`, AND `wait` so background writers cannot bypass
+    // disk limits while `wait` holds `busy > 0`.
+    const needsWatch = isWriteCall || tool === "wait";
+    // Every `change` runs post-edit checks under VOK_SLOT=sandbox, so both `run` and `change` queue on build slots.
+    const needsSlot = isWriteCall;
+    const readOnlyCall = tool === "look" || tool === "open";
+    const forceCancel = tool === "wait"
+        && input.field("cancel").booleanOr(false)
+        && input.field("ids").list().length === 0;
     const reply = Task.channel<Answer>(1);
-    if (!Task.send(requests, { kind: "take", name, owner, reply })) { throw "the server is closing."; }
-    const answer = Task.receive(reply) ?? { cgroupProcs: "", wtCommonDir: "", hasSlot: false, error: "the server is closing." };
+    if (!Task.send(requests, { kind: "take", name, owner, readOnlyCall, forceCancel, needsWatch, isRun, isChange, reply })) {
+        throw "the server is closing.";
+    }
+    const answer = Task.receive(reply) ?? {
+        gen: 0, cgroupProcs: "", wtCommonDir: "", hasSlot: false, usingReader: false, cancelled: false, error: "the server is closing."
+    };
+    if (answer.cancelled) { return `Cancelled running jobs in workspace "${name}".`; }
     if (answer.client === undefined) { throw answer.error; }
     let acquiredSlot: Option<Stream> = undefined;
     let transferSlot: Option<Stream> = undefined;
@@ -1040,31 +1500,40 @@ function forward(
     const stopWatch = Task.cell(false);
     const exceeded = Memory.create<string>("");
     const client = answer.client!;
+    const gen = answer.gen;
     const cgroupProcs = answer.cgroupProcs;
     const wtCommonDir = answer.wtCommonDir;
+    const usingReader = answer.usingReader;
     let watchTask: Option<Task.Task<bool>> = undefined;
     try {
-        if (isWriteCall) {
+        if (needsWatch) {
             const extra = tool === "change" ? pendingChangeBytes(input) : 0;
-            const diskErr = checkDiskLimits(config, name, extra, cgroupProcs, wtCommonDir);
+            const diskErr = checkDiskLimits(config, name, extra, cgroupProcs, wtCommonDir, client.pid());
             if (diskErr !== "") { throw diskErr; }
         }
         if (needsSlot && !answer.hasSlot) {
-            acquiredSlot = acquireBuildSlot(config.slotsDir, config.buildSlots);
+            const slotDeadline = Math.minI64(Task.now() + SLOT_WAIT_MS, callStart + Math.maxI64(500, CALL_MS - 6200));
+            acquiredSlot = acquireBuildSlot(config.slotsDir, config.buildSlots, slotDeadline);
         }
-        if (isWriteCall) {
+        if (needsWatch) {
             watchTask = Task.spawn((): bool => {
+                let pauseMs = WATCH_MS;
                 while (!stopWatch.load()) {
                     const seen = stopWatch.version();
                     if (stopWatch.load()) { break; }
-                    void stopWatch.wait(seen, WATCH_MS);
+                    void stopWatch.wait(seen, pauseMs);
                     if (stopWatch.load()) { break; }
-                    const err = checkDiskLimits(config, name, 0, cgroupProcs, wtCommonDir);
+                    const wt0 = Task.now();
+                    const err = checkDiskLimits(config, name, 0, cgroupProcs, wtCommonDir, client.pid(), stopWatch);
+                    if (stopWatch.load()) { break; }
                     if (err !== "") {
                         Memory.store(exceeded, err);
+                        killWorker(cgroupProcs, client.pid());
                         client.close();
                         return true;
                     }
+                    const scanMs = Task.now() - wt0;
+                    pauseMs = Math.maxI64(WATCH_MS, Math.minI64(1000, scanMs * 2));
                 }
                 return false;
             });
@@ -1079,19 +1548,18 @@ function forward(
         }
         const hit = Memory.load(exceeded);
         if (hit !== "") { broken = true; throw hit; }
-        const postErr = isWriteCall ? checkDiskLimits(config, name, 0, cgroupProcs, wtCommonDir) : "";
+        const postErr = needsWatch ? checkDiskLimits(config, name, 0, cgroupProcs, wtCommonDir, client.pid()) : "";
         if (postErr !== "") { broken = true; throw postErr; }
         if (needsSlot || tool === "wait") {
+            // `code_tools.vok:report()` always appends `[done in N ms]` when all jobs finish, so untrusted command
+            // stdout can never end the response with `"; it answers when they end."`.
             const hasBgMarker = out.endsWith("; it answers when they end.");
-            // A new background slot hold requires a genuine >=40 s run (blocking <1 s stdout spoofing).
-            // An existing background hold stays held whenever the worker still reports active jobs (even on fast
-            // `wait(seconds=1)` or quick `run`/`change` calls), and is released only once all jobs finish/cancel.
             const keepExisting = answer.hasSlot && hasBgMarker;
-            const startNewBg = !answer.hasSlot && elapsed >= 40000 && hasBgMarker;
+            const startNewBg = !answer.hasSlot && elapsed >= 4500 && hasBgMarker;
             keepSlot = keepExisting || startNewBg;
             releaseBgSlot = !keepSlot;
             if (startNewBg) {
-                slotUntil = Task.now() + Math.maxI64(config.idleMs, 60000);
+                slotUntil = Task.now() + 60000;
                 transferSlot = acquiredSlot;
                 acquiredSlot = undefined;
             }
@@ -1108,8 +1576,15 @@ function forward(
             broken = true;
             throw hit;
         }
+        if (needsWatch) {
+            const diskErr = checkDiskLimits(config, name, 0, cgroupProcs, wtCommonDir, client.pid());
+            if (diskErr !== "") {
+                broken = true;
+                throw diskErr;
+            }
+        }
         // A worker that was killed (memory limit) or hangs is closed; the next call starts a new one.
-        broken = why.startsWith(`${name}:`);
+        broken = why.startsWith(`${name}:`) || why.startsWith(`${name}-ro:`);
         throw why;
     } finally {
         if (watchTask !== undefined) {
@@ -1122,11 +1597,87 @@ function forward(
             acquiredSlot = undefined;
         }
         const sent = Task.send(requests, {
-            kind: "give", name, broken, slot: transferSlot, keepSlot, releaseBgSlot, slotUntil
+            kind: "give", name, gen, usingReader, needsWatch, isRun, isChange, broken, slot: transferSlot, keepSlot, releaseBgSlot, slotUntil
         });
         if (!sent && transferSlot !== undefined) {
             transferSlot!.dispose();
         }
+    }
+}
+
+/** Reads real UID and GID of the current process from `/proc/self/status` (defaults to 1000, 1000). */
+function readSelfIds(): { uid: i64; gid: i64; } {
+    let uid: i64 = 1000;
+    let gid: i64 = 1000;
+    for (const raw of sys.readText("/proc/self/status").valueOr("").split("\n")) {
+        const line = raw.trim();
+        if (line.startsWith("Uid:")) {
+            const parts = line.withoutPrefix("Uid:").trim().split("\t").filter(p => p !== "");
+            if (parts.length > 0) { uid = Text.parseI64(parts[0]).valueOr(1000); }
+        } else if (line.startsWith("Gid:")) {
+            const parts = line.withoutPrefix("Gid:").trim().split("\t").filter(p => p !== "");
+            if (parts.length > 0) { gid = Text.parseI64(parts[0]).valueOr(1000); }
+        }
+    }
+    return { uid, gid };
+}
+
+/** Probes unprivileged kernel overlayfs (`unshare -Umr` + `mount -t overlay` + `bwrap --cap-drop ALL`) directly on
+ * the target filesystem (`wsGitDir`), testing read, copy-up write, new file creation, and whiteout deletion, with
+ * `userxattr` preferred and safe shell quoting on all paths. */
+function probeOverlayCache(wsGitDir: string, uid: i64, gid: i64): { ok: bool; userXattr: bool; } {
+    if (!isRealDir(wsGitDir) || !isSafeOverlayPath(wsGitDir)) { return { ok: false, userXattr: false }; }
+    const seq = Memory.update(UNIT_SEQ, (n: mut i64): i64 => { n += 1; return n; });
+    const tmp = `${wsGitDir}/_ov-probe-${sys.processId()}-${seq}`;
+    try {
+        sys.makeDirectories(`${tmp}/l`);
+        sys.makeDirectories(`${tmp}/u`);
+        sys.makeDirectories(`${tmp}/w`);
+        sys.makeDirectories(`${tmp}/m`);
+        sys.replaceFile(`${tmp}/l/seed`, utf8("base\n"), false);
+        sys.replaceFile(`${tmp}/l/del`, utf8("bye\n"), false);
+        for (const tryUserXattr of [true, false]) {
+            try { sys.removeTree(`${tmp}/u`); } catch { /* ignore */ }
+            try { void sys.changeMode(`${tmp}/w/work`, 448); } catch { /* ignore */ }
+            try { void sys.changeMode(`${tmp}/w/index`, 448); } catch { /* ignore */ }
+            try { sys.removeTree(`${tmp}/w`); } catch { /* ignore */ }
+            sys.makeDirectories(`${tmp}/u`);
+            sys.makeDirectories(`${tmp}/w`);
+            const ovOpts = tryUserXattr
+                ? `lowerdir=${tmp}/l,upperdir=${tmp}/u,workdir=${tmp}/w,userxattr`
+                : `lowerdir=${tmp}/l,upperdir=${tmp}/u,workdir=${tmp}/w`;
+            const workDir = Text.quoteShell(`${tmp}/w/work`);
+            const indexDir = Text.quoteShell(`${tmp}/w/index`);
+            const script = `/usr/bin/mount -t overlay overlay -o ${Text.quoteShell(ovOpts)} ${Text.quoteShell(`${tmp}/m`)}`
+                + ` && /usr/bin/chmod 700 ${workDir}`
+                + ` && (test ! -d ${indexDir} || /usr/bin/chmod 700 ${indexDir})`
+                + ` && exec "$@"`;
+            const checkCmd = `cat ${Text.quoteShell(`${tmp}/m/seed`)} >/dev/null`
+                + ` && echo up > ${Text.quoteShell(`${tmp}/m/seed`)}`
+                + ` && echo nw > ${Text.quoteShell(`${tmp}/m/new`)}`
+                + ` && rm ${Text.quoteShell(`${tmp}/m/del`)}`;
+            let opts = spawnOptions();
+            opts.inheritEnvironment = false;
+            opts.environment = ["PATH=/usr/bin:/bin"];
+            const probeCmd = overlayBwrapPrefix(script, uid, gid).concat([
+                "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--dev", "/dev",
+                "--bind", `${tmp}/m`, `${tmp}/m`, "--", "/bin/sh", "-c", checkCmd
+            ]);
+            const ran = sys.runBounded(
+                probeCmd[0], probeCmd.slice(1), opts, undefined, { milliseconds: 15000, outputBytes: 1024 }
+            ).output.ran();
+            if (ran.code === 0 && sys.readText(`${tmp}/l/seed`).valueOr("") === "base\n" && sys.exists(`${tmp}/l/del`)) {
+                return { ok: true, userXattr: tryUserXattr };
+            }
+        }
+        return { ok: false, userXattr: false };
+    } catch {
+        return { ok: false, userXattr: false };
+    } finally {
+        try { void sys.changeMode(`${tmp}/w/work`, 448); } catch { /* may not exist */ }
+        try { void sys.changeMode(`${tmp}/w/index`, 448); } catch { /* may not exist */ }
+        try { sys.removeTree(tmp); } catch { /* best-effort temp cleanup */ }
     }
 }
 
@@ -1141,7 +1692,7 @@ function probeCgroupSlice(runtimeDir: string): string {
             "--user", "--scope", "-q", "--collect", "--slice=app.slice", "-p", "MemoryMax=64M", "--",
             "/usr/bin/cat", "/proc/self/cgroup"
         ],
-            options, undefined, { milliseconds: 5000, outputBytes: 4096 }).output.ran();
+            options, undefined, { milliseconds: 15000, outputBytes: 4096 }).output.ran();
         if (ran.code !== 0) { return ""; }
         for (const raw of ran.out.split("\n")) {
             const line = raw.trim();
@@ -1155,24 +1706,57 @@ function probeCgroupSlice(runtimeDir: string): string {
     } catch { return ""; }
 }
 
-/** Gives the root's cache the source archive that the Vok toolchain would download: the sandbox has no network.
- * bin/vok checks the archive against its pin before it uses it. */
-function seedCache(root: string): void {
-    const own = sys.environment("VOK_CACHE") ?? `${sys.homeDirectory().valueOr("")}/.cache/vok`;
+/** Gives the root's cache the runtime archive and prebuilt libuv static libraries that the Vok toolchain uses: the
+ * sandbox has no network. `bin/vok` checks the archive against its pin before it uses it. */
+function seedCache(root: string, hostCacheDir: string): void {
+    if (hostCacheDir === "" || !isRealDir(hostCacheDir)) { return; }
     const into = `${root}/.cache/vok/runtime`;
-    for (const entry of sys.readDir(`${own}/runtime`).valueOr([])) {
-        if (
-            !entry.name.startsWith("libuv-") || !entry.name.endsWith(".tar.gz") || sys.exists(`${into}/${entry.name}`)
-        ) {
+    for (const entry of sys.readDir(`${hostCacheDir}/runtime`).valueOr([])) {
+        const wanted = entry.name.startsWith("libuv-")
+            && (entry.name.endsWith(".tar.gz") || entry.name.endsWith(".a"));
+        const src = `${hostCacheDir}/runtime/${entry.name}`;
+        if (!wanted || !isRealFile(src) || sys.exists(`${into}/${entry.name}`)) {
             continue;
         }
         try {
             sys.makeDirectories(into);
-            sys.replaceFile(`${into}/${entry.name}`, sys.readBounded(`${own}/runtime/${entry.name}`, 16777216));
+            sys.replaceFile(`${into}/${entry.name}`, sys.readBounded(src, 16777216), false);
         } catch {
             // Without the archive, the first `vok` command of a workspace says what is missing.
         }
     }
+}
+
+/** Validates that a host cache directory is outside `/`, `$HOME` (and its ancestors), and does not overlap ROOT. */
+function validateHostCacheDir(raw: string, root: string, home: string): string {
+    if (raw === "" || raw === "none") { return ""; }
+    const real = sys.realPath(raw).valueOr("");
+    if (real === "" || !isRealDir(real) || !isSafeOverlayPath(real)) { return ""; }
+    if (real === "/" || (home !== "" && (real === home || home.startsWith(`${real}/`)))) { return ""; }
+    if (real === root || root.startsWith(`${real}/`) || real.startsWith(`${root}/`)) { return ""; }
+    return real;
+}
+
+/** Returns true when PATH overlaps any implicit host mount exposed inside sandboxes (`/usr`, `/etc`, `/bin`, ...). */
+function overlapsSystemMount(path: string): bool {
+    for (const sysRoot of ["/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/dev", "/run", "/sys"]) {
+        if (path === sysRoot || path.startsWith(`${sysRoot}/`) || sysRoot.startsWith(`${path}/`)) { return true; }
+    }
+    return false;
+}
+
+/** Validates optional host `VOK_CLANG`: only forwards it into the sandbox when it resolves inside `/usr/` or one of
+ * `reads` (so a toolchain mounted via `--read /path/to/llvm` matches the host's compiler cache keys). */
+function resolveHostClang(reads: Vec<string>): string {
+    const raw = (sys.environment("VOK_CLANG") ?? "").trim();
+    if (raw === "" || !raw.startsWith("/")) { return ""; }
+    const real = sys.realPath(raw).valueOr("");
+    if (real === "" || !isRealFile(real)) { return ""; }
+    if (real.startsWith("/usr/")) { return raw; }
+    for (const r of reads) {
+        if (real.startsWith(`${r}/`) && raw.startsWith(`${r}/`)) { return raw; }
+    }
+    return "";
 }
 
 function configure(options: Options): Config throws string {
@@ -1182,26 +1766,36 @@ function configure(options: Options): Config throws string {
     try {
         sys.makeDirectories(`${options.root}/.cache/vok/runtime`);
         sys.makeDirectories(`${options.root}/.ws-cache`);
+        sys.makeDirectories(`${options.root}/.ws-git/_empty`);
         sys.makeDirectories(`${options.root}/.owners`);
     } catch (e) {
         throw `cannot make ${options.root}: ${e.message()}`;
     }
     const root = sys.realPath(options.root).mapErr(e => `${options.root}: ${e.message()}`);
-    const home = sys.homeDirectory().valueOr("");
-    if (root === "/" || root === home || home.startsWith(`${root}/`)) {
-        throw `${root} holds your home folder; give a folder of its own.`;
+    void ensureNoSymlinkFile(`${root}/.ws-git`, "_empty-file", b"", true);
+    const home = sys.realPath(sys.homeDirectory().valueOr("")).valueOr("");
+    if (root === "/" || (home !== "" && (root === home || home.startsWith(`${root}/`))) || overlapsSystemMount(root)) {
+        throw `${root} holds your home or system folder; give a folder of its own.`;
     }
     let reads: Vec<string> = [];
     for (const read of options.reads ?? []) {
         const real = sys.realPath(read).mapErr(e => `${read}: ${e.message()}`);
-        if (real === "/" || real === home || home.startsWith(`${real}/`) || root === real || root.startsWith(`${real}/`)
-            || real.startsWith(`${root}/`)) {
+        if (real === "/" || (home !== "" && (real === home || home.startsWith(`${real}/`))) || root === real
+            || root.startsWith(`${real}/`) || real.startsWith(`${root}/`)) {
                 throw `${real} cannot be a read folder: it holds your home folder or overlaps the root.`;
             }
         reads.push(real);
     }
-    if (reads.length > 0) { seedCache(root); }
-    const program = sys.executable().mapErr(e => `cannot find this program: ${e.message()}`);
+    const explicitCodeCache = (sys.environment("VOK_CODE_CACHE") ?? "").trim();
+    const rawHostCache = explicitCodeCache !== ""
+        ? explicitCodeCache
+        : (reads.length > 0 ? (sys.environment("VOK_CACHE") ?? (home !== "" ? `${home}/.cache/vok` : "")).trim() : "");
+    const hostCacheDir = validateHostCacheDir(rawHostCache, root, home);
+    const hostClang = resolveHostClang(reads);
+    if (reads.length > 0 && hostCacheDir !== "") { seedCache(root, hostCacheDir); }
+    const program = (options.program ?? "").trim() !== ""
+        ? sys.realPath(options.program!).mapErr(e => `cannot find worker program: ${e.message()}`)
+        : sys.executable().mapErr(e => `cannot find this program: ${e.message()}`);
     const runtimeDir = sys.environment("XDG_RUNTIME_DIR") ?? "";
     const rawFileMb = Math.maxI64(1, options.fileMb ?? 2048);
     const workspaceDiskMb = options.workspaceDiskMb !== undefined
@@ -1217,6 +1811,10 @@ function configure(options: Options): Config throws string {
     const buildSlots = options.buildSlots !== undefined ? Math.maxI64(0, options.buildSlots!) : readLocalSlotCount();
     const slotThreads = Math.maxI64(1, Task.cores() / Math.maxI64(1, buildSlots));
     const cgroupSlice = probeCgroupSlice(runtimeDir);
+    const ids = readSelfIds();
+    const ovProbe = hostCacheDir !== "" && isSafeOverlayPath(root)
+        ? probeOverlayCache(`${root}/.ws-git`, ids.uid, ids.gid)
+        : { ok: false, userXattr: false };
     return {
         root, reads, worker: options.worker, program,
         jobs: Math.maxI64(1, options.jobs ?? 10),
@@ -1234,6 +1832,12 @@ function configure(options: Options): Config throws string {
         idleMs: Math.maxI64(0, options.idleSeconds ?? 600) * 1000,
         cgroup: cgroupSlice !== "",
         cgroupSlice,
+        overlayCache: ovProbe.ok,
+        overlayUserXattr: ovProbe.userXattr,
+        hostCacheDir,
+        hostClang,
+        hostUid: ids.uid,
+        hostGid: ids.gid,
         runtimeDir
     };
 }
@@ -1248,22 +1852,46 @@ function jobText(root: string, name: string): string {
     return "";
 }
 
+function acquireHostLock(root: string): Stream throws string {
+    using ownersDir = sys.directory(`${root}/.owners`).mapErr(e => `cannot open owners dir: ${e.message()}`);
+    const lock = ownersDir.open(".host.lock", READ | WRITE | CREATE).mapErr(e => `cannot open host lock: ${e.message()}`);
+    let locked = false;
+    try { locked = lock.lock(); } catch (e) { lock.dispose(); throw `cannot lock ${root}: ${e.message()}`; }
+    if (!locked) {
+        lock.dispose();
+        throw `${root} is already open by another code server host.`;
+    }
+    return lock;
+}
+
 /** Opens the sandboxed worker host. Call `host.toolsFor(owner)` per authenticated token so workspaces belong strictly
  * to the token that opened them; call `host.close()` on shutdown. */
 export function openHost(options: Options): Host throws string {
     const config = configure(options);
+    // Enforce single-host exclusive ownership of canonical `config.root` so two hosts cannot race owner claims or mounts.
+    const hostLock = acquireHostLock(config.root);
     const requests = Task.channel<Request>(64);
     const closed = Task.cell(false);
-    Task.spawn(() => { keep(config, requests); });
+    const closedOnce = Memory.create<bool>(false);
+    const sweepPending = Memory.create<bool>(false);
+    const keepTask = Task.spawn((): bool => { keep(config, requests, sweepPending); return true; });
     // Continuous host-side monitor: enforces disk limits even for detached/background processes after RPC return,
     // and reaps abandoned background slot leases so a disconnected client can never deadlock a host build slot.
+    // Coalesces via `sweepPending` so slow scans under heavy CPU load can never queue up behind `keep()`.
     const sweeper = Task.spawn((): bool => {
         while (!closed.load()) {
             const seen = closed.version();
             if (closed.load()) { break; }
-            void closed.wait(seen, 500);
+            void closed.wait(seen, 1000);
             if (closed.load()) { break; }
-            void Task.trySend(requests, { kind: "sweep" });
+            const shouldSend = Memory.update(sweepPending, (p: mut bool): bool => {
+                if (p) { return false; }
+                p = true;
+                return true;
+            });
+            if (shouldSend && !Task.trySend(requests, { kind: "sweep" })) {
+                Memory.store(sweepPending, false);
+            }
         }
         return true;
     });
@@ -1282,9 +1910,17 @@ export function openHost(options: Options): Host throws string {
             return out;
         },
         close: (): void => {
+            const first = Memory.update(closedOnce, (c: mut bool): bool => {
+                if (c) { return false; }
+                c = true;
+                return true;
+            });
+            if (!first) { return; }
             void closed.store(true);
-            void Task.trySend(requests, { kind: "close" });
             void Task.join(sweeper);
+            void Task.send(requests, { kind: "close" });
+            void Task.join(keepTask);
+            hostLock.dispose();
         }
     };
 }
