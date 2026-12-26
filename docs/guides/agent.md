@@ -37,9 +37,13 @@ cd my-project
 vok agent "sum.vok prints the wrong sum. Fix it."
 git diff | vok agent "Review this diff for bugs."
 echo "Summarize README.md" | vok agent -
+vok agent -i screenshot.png "What is broken in this layout?"
+vok agent --output-schema schema.json "List open TODOs"
 ```
 
-With a task, the agent works, reports and exits. When stdin is piped alongside a task, the piped input is attached as
+With a task, the agent works, reports and exits. Pass `-i`/`--image FILE` (repeatable; PNG, JPEG, GIF, or WebP) or
+`--file FILE` to attach images or documents directly, and `--output-schema FILE|JSON` (alias `--json-schema`) to require
+validated structured JSON output matching a JSON Schema. When stdin is piped alongside a task, the piped input is attached as
 context (bounded to 1 MiB); pass `-` to read the task itself from stdin. Mention workspace files or directories with
 `@path` (or `@path:10-25` / `@"path with spaces"`) in a task or conversation to attach bounded contents directly.
 Without a task it is a conversation: prefix a line with `!` (for example `!git status`) to run a shell command directly
