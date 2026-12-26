@@ -27,7 +27,7 @@ Each lab is a complete walkthrough that you can run.
 
 | Your task | Guides |
 | --- | --- |
-| Write and develop native programs | [Language](guides/language.md), [command line](guides/command-line.md), [build CLIs](guides/cli.md), [editors](guides/editors.md), [debugging](guides/debugging.md), [packages](guides/packages.md) |
+| Write and develop native programs | [Language](guides/language.md), [command line](guides/command-line.md), [build CLIs](guides/cli.md), [editors](guides/editors.md), [coding agent](guides/agent.md), [debugging](guides/debugging.md), [packages](guides/packages.md) |
 | Build a web application | [VokApp](guides/app.md), [routing](guides/app-routing.md), [forms](guides/app-forms.md), [live views](guides/app-live.md), [access](guides/app-access.md), [deploy](guides/app-deploy.md), [design screens](guides/design.md), [content & blog CMS](guides/content.md), [social & community](guides/social.md), [accounts and sign-in](guides/auth.md), [admission](guides/admission.md) |
 | Build desktop windows and terminal UIs | [Desktop and TUI](guides/desktop-and-tui.md) |
 | Use built-in formats, 3D & protocols | [Formats and protocols](guides/formats-and-protocols.md) |
