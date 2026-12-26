@@ -47,6 +47,7 @@ The table below is generated and verified by `bin/vok structure --doc` from `str
 | `Hex` | `sdk/core/text.vok` | Lowercase hexadecimal of bytes, and its strict decoder | `hexEncode`, `hexDecode` |
 | `Aggregate names` | `model/sql/aggnames.vok` | Which SQL function names are aggregates: the parser, the binder and the catalog checks read them here | `isAggregate`, `isAggregateCall` |
 | `Integer parsing` | `sdk/core/text.vok` | Strict decimal and radix integer parsing: each text is ok, invalid or overflow, never a guess | `parseI64`, `parseRadix` |
+| `Nearest-rank quantile` | `sdk/core/stats.vok` | Nearest-rank percentile of sorted integer timings (p50, p95, p99) | `nearestRank`, `percentileI64` |
 | `Date and time format` | `sdk/core/time.vok` | A time as text in a format string, and the reverse: formatTime and parseTime of the one time module | `formatTime`, `parseTime` |
 | `HTTP date` | `sdk/net/http.vok` | The HTTP date of RFC 9110 (IMF-fixdate, RFC 850 and asctime): one writer and one parser | `httpDate`, `parseHttpDate` |
 | `Expression SQL` | `model/sql/render.vok` | A syntax tree printed as SQL text of a dialect, with the values bound as parameters | `mutation`, `bound`, `boundMutation`, `expressionText`, `boundCondition` |
