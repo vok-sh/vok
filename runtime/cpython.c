@@ -80,7 +80,8 @@ static const char *in_text(In *i, size_t *n) {
 /* ---- the ops of both directions (vm/pycapi.vok capiServe serves them there, serve() here) */
 enum { OP_GETATTR = 1, OP_SETATTR, OP_CALL, OP_REPR, OP_STR, OP_HASH, OP_TRUE, OP_LEN, OP_ITER, OP_NEXT, OP_GETITEM,
        OP_SETITEM, OP_DELITEM, OP_CONTAINS, OP_COMPARE, OP_ISINSTANCE, OP_ISSUBCLASS, OP_INDEX, OP_INT, OP_FLOAT,
-       OP_BINARY, OP_IMPORT, OP_GET, OP_NEW, OP_CALLMETHOD, OP_INIT, OP_CALLTYPEMETHOD };
+       OP_BINARY, OP_IMPORT, OP_GET, OP_NEW, OP_CALLMETHOD, OP_INIT, OP_CALLTYPEMETHOD,
+       OP_END = 32 };
 /* The binary operators of OP_BINARY, in vm/pycapi.vok's OP_ADD.. order, then divmod. */
 static PyObject *(*const binaries[])(PyObject *, PyObject *) = { PyNumber_Add, PyNumber_Subtract, PyNumber_Multiply,
     PyNumber_TrueDivide, PyNumber_FloorDivide, PyNumber_Remainder, NULL, PyNumber_MatrixMultiply, PyNumber_Lshift,
@@ -618,6 +619,34 @@ static PyObject *take(In *i) {
 }
 
 /* ---- serving vok: the ops on CPython objects */
+/* The program ends: the files it left open are written, as CPython does when it lets go of them, from the outer to the inner: text
+ * files, files of vok classes, buffered files, raw files of vok classes, and buffered files again (what the last ones wrote). An
+ * error of one keeps none of the others. */
+static PyObject *end_files(void) {
+    PyObject *gc = PyImport_ImportModule("gc"), *io = PyImport_ImportModule("_io"), *all = NULL, *kinds[5] = { 0 };
+    static const char *const names[] = { "TextIOWrapper", "_IOBase", "BufferedWriter", "BufferedRandom", "_RawIOBase" };
+    int ok = gc && io;
+    for (int k = 0; ok && k < 5; k++) ok = (kinds[k] = PyObject_GetAttrString(io, names[k])) != NULL;
+    if (ok) all = PyObject_CallMethod(gc, "get_objects", NULL);
+    for (int pass = 0; all && pass < 5; pass++) {
+        for (Py_ssize_t i = 0; i < PyList_GET_SIZE(all); i++) {
+            PyObject *o = PyList_GET_ITEM(all, i); PyTypeObject *t = Py_TYPE(o);
+            if (!PyType_IsSubtype(t, (PyTypeObject *)kinds[1])) continue;
+            int text = PyType_IsSubtype(t, (PyTypeObject *)kinds[0]);
+            int buffered = PyType_IsSubtype(t, (PyTypeObject *)kinds[2]) || PyType_IsSubtype(t, (PyTypeObject *)kinds[3]);
+            int own = !text && !buffered && is_mirror((PyObject *)t);
+            int raw = PyType_IsSubtype(t, (PyTypeObject *)kinds[4]);
+            if (!(text ? pass == 0 : own ? pass == (raw ? 3 : 1) : buffered && (pass == 2 || pass == 4))) continue;
+            Py_INCREF(o);
+            PyObject *closed = PyObject_GetAttrString(o, "closed");
+            if (closed && PyObject_IsTrue(closed) == 0) Py_XDECREF(PyObject_CallMethod(o, own ? "close" : "flush", NULL));
+            Py_XDECREF(closed); PyErr_Clear(); Py_DECREF(o);
+        }
+    }
+    for (int k = 0; k < 5; k++) Py_XDECREF(kinds[k]);
+    Py_XDECREF(all); Py_XDECREF(gc); Py_XDECREF(io); PyErr_Clear();
+    return Py_None;
+}
 static PyObject *serve(int op, PyObject **a, int n, const int64_t *ints) {
     (void)n;
     switch (op) {
@@ -667,6 +696,7 @@ static PyObject *serve(int op, PyObject **a, int n, const int64_t *ints) {
         if (!t->tp_init) return Py_None;
         return t->tp_init(a[0], a[1], k) < 0 ? NULL : Py_None;
     }
+    case OP_END: return end_files();
     case OP_CALLTYPEMETHOD: {   /* the method NAME of the type at ints[0], called with the object first */
         PyObject *f = PyObject_GetAttr((PyObject *)(intptr_t)ints[0], a[1]); if (!f) return NULL;
         Py_ssize_t m = PyTuple_GET_SIZE(a[2]); PyObject *args = PyTuple_New(m + 1);
