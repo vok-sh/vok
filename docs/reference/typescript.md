@@ -100,7 +100,7 @@ and `SyntaxError` are an `Error` with that `name`, which `error instanceof Synta
 A **tuple** `[A, B]` (up to six items, labels allowed) is `Tuple2<A, B>` of vok/core. `[a, b]` makes one where it is
 expected, and where nothing is expected its items have different types (`new Map([["a", 1]])`); integers beside a
 fraction (`[3, 1.5]`) are a `number[]`. `t[0]` reads an item.
-`const [a, , c] = t;` binds items of a tuple or a Vec. Destructuring patterns nest (`const [[a = 8]] = xs`, `function f({a = 1, b: {c = 2} = {}} = {})`) and work in assignment statements (`[a = 8, b] = xs`, `({a} = o)`).
+`const [a, , c] = t;` binds items of a tuple or a Vec. Destructuring patterns nest (`const [[a = 8]] = xs`, `function f({a = 1, b: {c = 2} = {}} = {})`), work in assignment statements (`[a = 8, b] = xs`, `({a} = o)`), and keep default values in array callback parameters (`t.map(([n, c = 5]) => ...)` and `forEach`) when the element's absent value is known.
 
 **`async` and `await`**: as in TypeScript, a call of an async function gives its `Promise<T>` at once, and its body runs
 as a task of its own (vok/task `Promise`). The body is suspended where it waits (`await`, `sleep`, I/O), so calls
