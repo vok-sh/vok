@@ -6,8 +6,10 @@
 // of one each, which is what lets a small model finish a long job. The console runs the code with code/runner.js on the
 // VM (vm/, no JIT), isolated from the machine (no file outside its folder, no network, no new machine code) and under
 // memory, CPU and time limits. Each tool call comes back over the runner's pipes and runs here under the one Policy (the caller's).
-import {Dir, Child, CapturedOutput, spawnOptions} from "vok/system";
+import {Dir, Child, CapturedOutput, NOT_SUPPORTED, spawnOptions} from "vok/system";
 import {Json, parse, stringify} from "vok/json";
+import * as Memory from "vok/memory";
+import * as Path from "vok/path";
 import * as Task from "vok/task";
 import * as Text from "vok/text";
 import {digest} from "vok/security";
@@ -28,8 +30,9 @@ const MOST_VALUE: i64 = 12000;
 const MOST_LOG: i64 = 4000;
 
 /** Where code runs: the host's CLI and the toolchain environment it builds with (apps.vok Fleet), the package's
- * sources (the VM entry package) and a folder of the host's own to keep the built runner in. */
-export type Engine = { cli: string; toolchain: Vec<string>; vm: string; home: string; };
+ * sources (the VM entry package), a folder of the host's own to keep the built runner in, and optional local-only
+ * fallback when the host lacks delegated cgroup v2 limits (still enforces `isolated: true`, `VOK_MEMORY_LIMIT`, and timeout). */
+export type Engine = { cli: string; toolchain: Vec<string>; vm: string; home: string; allowNoCgroupLimits?: bool; };
 /** How a run ended: its value as JSON, or why it failed; what it printed; how many tool calls it made. */
 export type Ran = { ok: bool; value: string; log: string; calls: i64; };
 /** A tool the code called, by name with its input as JSON text: whether it succeeded and what it said. */
@@ -156,18 +159,28 @@ function within(e: Engine, dir: Dir, program: string, text: string, call: Call):
     try { dir.writeFile("body.js", utf8(text)); } catch { return { ok: false, value: "Cannot write the code.", log: "", calls: 0 }; }
     try { dir.writeFile("runner.js", utf8(seededRunner)); } catch { return { ok: false, value: "Cannot place the code runner.", log: "", calls: 0 }; }
     const defaults = spawnOptions();
-    const options = { ...defaults, stdin: {
+    const baseOptions = { ...defaults, stdin: {
         kind: "pipe"
     }, stdout: { kind: "pipe" }, stderr: { kind: "pipe" }, cwd: folder!, isolated: true,
-        inheritEnvironment: false, limits: { memory: MEMORY, cpu: CPU_MILLI_CORES, processes: PROCESSES },
+        inheritEnvironment: false,
         environment: [
             `VOK_MEMORY_LIMIT=${MEMORY / 4 * 3}`,
             "VOK_THREADS=1",
             "VOK_WORKERS=1"
     ] };
+    const options = { ...baseOptions, limits: { memory: MEMORY, cpu: CPU_MILLI_CORES, processes: PROCESSES } };
     let started: Option<Child> = undefined;
-    try { started = sys.spawn(program, ["--no-jit", "runner.js"], options); } catch (error) {
-        return { ok: false, value: `The code runner did not start: ${error.reason()}`, log: "", calls: 0 };
+    try {
+        started = sys.spawn(program, ["--no-jit", "runner.js"], options);
+    } catch (error) {
+        const cgroupUnavailable = error.code === -95 || error.code === -1 || error.code === -13 || error.code === NOT_SUPPORTED;
+        if (e.allowNoCgroupLimits === true && cgroupUnavailable) {
+            try { started = sys.spawn(program, ["--no-jit", "runner.js"], baseOptions); } catch (fallbackErr) {
+                return { ok: false, value: `The code runner did not start: ${fallbackErr.reason()}`, log: "", calls: 0 };
+            }
+        } else {
+            return { ok: false, value: `The code runner did not start: ${error.reason()}`, log: "", calls: 0 };
+        }
     }
     const child = started!;
     // The deadline ends the task, and with it the child (a closed Child is killed and reaped).
@@ -287,4 +300,76 @@ function clipped(log: string): string { return Text.clip(log, MOST_LOG); }
 function newlineFrom(data: bytes, from: i64): i64 {
     for (let i: i64 = from; i < data.length; i++) { if (data[i] === 10u) { return i; } }
     return -1;
+}
+
+const MAX_CHECKPOINT_BYTES: i64 = 4_194_304;
+
+function loadCheckpointMap(path: string): Map<string, string> {
+    let entries: Map<string, string> = {};
+    if (path === "" || !sys.exists(path)) { return entries; }
+    try {
+        const raw = sys.readBounded(path, MAX_CHECKPOINT_BYTES);
+        if (raw.length === 0 || !raw.isUtf8(0, raw.length)) { return entries; }
+        const parsed = parse(string(raw));
+        if (parsed.kind !== "object") { return entries; }
+        for (let i: i64 = 0; i < parsed.keys.length; i++) {
+            if (parsed.values[i].kind === "string") {
+                entries[parsed.keys[i]] = parsed.values[i].text();
+            }
+        }
+    } catch { /* ignore unreadable/corrupt checkpoint and start clean */ }
+    return entries;
+}
+
+function saveCheckpointMap(path: string, entries: Map<string, string>): void {
+    if (path === "") { return; }
+    let keys: Vec<string> = [];
+    let values: Vec<Json> = [];
+    for (const k of entries.keys()) {
+        const v = entries.get(k);
+        if (v !== undefined) {
+            keys.push(k);
+            values.push(Json.string(v!));
+        }
+    }
+    const parent = Path.dirname(path);
+    if (parent !== "" && parent !== ".") {
+        try { sys.makeDirectories(parent); } catch { return; }
+    }
+    try {
+        sys.replaceFile(path, utf8(`${stringify({ kind: "object", keys, values })}\n`), true);
+    } catch { /* best-effort checkpoint write */ }
+}
+
+/** Wraps a `Code.Call` handler so successful step answers persist in CHECKPOINTFILE and a resumed run replays completed
+ * steps without re-executing them, while failed steps are never cached and retry on the next run. */
+export function resumable(checkpointFile: string, inner: Call): Call {
+    const cache = Memory.create<Map<string, string>>(loadCheckpointMap(checkpointFile));
+    const seen = Memory.create<Map<string, i64>>({});
+    return (name: string, input: string): Answer => {
+        const base = `${name}\u0000${input}`;
+        let occ: i64 = 0;
+        Memory.update(seen, (counts: mut Map<string, i64>): bool => {
+            const prev = counts.get(base) ?? 0;
+            occ = prev;
+            counts[base] = prev + 1;
+            return true;
+        });
+        const key = digest(utf8(`${name}\u0000${occ}\u0000${input}`));
+        const hit = Memory.load(cache).get(key);
+        if (hit !== undefined) {
+            return { ok: true, text: hit! };
+        }
+        const ans = inner(name, input);
+        if (ans.ok) {
+            let snapshot: Map<string, string> = {};
+            Memory.update(cache, (m: mut Map<string, string>): bool => {
+                m[key] = ans.text;
+                snapshot = m;
+                return true;
+            });
+            saveCheckpointMap(checkpointFile, snapshot);
+        }
+        return ans;
+    };
 }
