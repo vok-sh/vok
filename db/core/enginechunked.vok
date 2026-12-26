@@ -6,7 +6,7 @@ import {IoError, osError, WRITE, CREATE, TRUNCATE, IO_FAILURE} from "vok/system"
 import {sort} from "vok/collections";
 import * as Memory from "vok/memory";
 import {writeU32LE, writeU64LE} from "vok/text";
-import {Value, Schema, schemaWireSize, encodeTuple} from "@vok/model/value";
+import {Value, Schema, schemaWireSize, encodeTuple, keyValue} from "@vok/model/value";
 import {Reader, reader, checksumAppend, ReadResources} from "@vok/storage/codec";
 import {RecoveryCursor, CommitRange, GROUP_HEADER_BYTES, GROUP_CHUNK_BYTES, stagedHead, ChunkFile} from "./log.vok";
 import {Sha256} from "vok/crypto";
@@ -197,6 +197,7 @@ export function Engine.beginChunkedWithContext(
         firstRun: self.nextSegment.load(),
         hashes: keyHashes(),
         deferred: false,
+        superseded: [],
         syncing: [],
         adopting: [],
         building: []
@@ -791,7 +792,10 @@ function Engine.attachBuilt(self: mut Engine, group: mut ChunkedTx): bool throws
     let tables = group.tables; const none: Vec<Table>= []; group.tables = none;
     if (tables[at].delta.rows > 0) { tables[at].flush(false); }
     tables[at].attachRun(built.run.segment, built.run.low, built.run.high, group.writer.sequence, true);
-    if (b.olds.length > 0) { tables[at].supersede(built.run.segment, b.olds, b.images, group.writer.sequence); }
+    if (b.olds.length > 0) {
+        tables[at].supersede(built.run.segment, b.olds, b.images, group.writer.sequence);
+        group.superseded.push(b.id);
+    }
     group.tables = tables;
     group.changed += b.rows;
     return self.evictChunked(group);
@@ -818,7 +822,7 @@ function Engine.finishStaged(self: mut Engine, load: mut StagedLoad): bool throw
     s.columns = [];
     s.cold = [self.homeOf(s.id, s.zones.length)];
     s.text = s.cold[0].adopt(s.text);
-    load.runs.push(s); load.low.push(built.run.low); load.high.push(built.run.high);
+    load.runs.push(s); load.low.push(built.run.low); load.high.push(built.run.high); load.supersedes.push(false);
     return true;
 }
 function Engine.chunkRecord(
@@ -1096,12 +1100,53 @@ export function Engine.failChunkedWithContext(
     if (self.failed === "") { return self.abortChunkedWithContext(group, storage); }
     return self.releaseStoppedChunkedWithContext(group, storage);
 }
+/** Writes one batch of staged delete operations to a spill file in self.dir and returns its name. */
+export function Engine.spillOps(self: Engine, ops: Ops): string throws DbError {
+    const name = spillName(self.cold[0].meter.clock.fetchAdd(1) + 1);
+    const file = self.dir.open(name, WRITE | CREATE | TRUNCATE).mapErr(ioFault);
+    let head = b""; writeU32LE(head, u64(ops.length));
+    let at: i64 = 0; let failure: IoError | undefined = undefined;
+    try {
+        file.writeExact(at, head); at += head.length;
+        for (const part of ops.encoded.data) {
+            if (part.length > 0) { file.writeExact(at, part); at += part.length; }
+        }
+    } catch (error) { failure = error; }
+    const closed = file.dispose();
+    if (failure !== undefined) { try { self.dir.remove(name); } catch {} throw ioFault(failure); }
+    if (!closed) { try { self.dir.remove(name); } catch {} throw ioFault(osError(IO_FAILURE)); }
+    return name;
+}
+/** Reads one batch of staged delete operations back from spill file NAME. */
+export function Engine.readSpilledOps(self: Engine, name: string): Ops throws DbError {
+    const size = self.dir.fileSize(name).mapErr(ioFault);
+    const data = self.dir.readRange(name, 0, size, size).mapErr(ioFault);
+    let r = reader(data);
+    const count = i64(r.word32());
+    if (r.bad || count < 0) { throw dbError({ kind: "corrupt" }, `corrupt staged delete spill ${name}`); }
+    let ops = operationBatch();
+    for (const _i of range(0, count)) {
+        const op = readOp(r);
+        if (r.bad) { throw dbError({ kind: "corrupt" }, `corrupt staged delete spill ${name}`); }
+        ops.push(op);
+    }
+    if (!r.done()) { throw dbError({ kind: "corrupt" }, `trailing bytes in staged delete spill ${name}`); }
+    return ops;
+}
+/** Removes staged spill files NAMES, ignoring files already gone. */
+export function Engine.dropSpillFiles(self: Engine, names: Vec<string>): void {
+    for (const name of names) {
+        try { self.dir.remove(name); } catch (error) {
+            if (error.code !== -2) { console.log(`vokdb: failed to remove staged spill ${name}: ${error.message()}`); }
+        }
+    }
+}
 /** Ends staging group GROUP (deferred: it wrote no WAL) and gives its runs as a load. Their segment ids stay taken and
  * their files stay; the group's other files (an evicted flush of the table's delta) go. */
 export function Engine.stagedOfChunked(
     self: mut Engine, group: mut ChunkedTx, storage: mut StorageContext
 ): StagedLoad throws DbError {
-    // A run that supersedes rows (an upsert) attaches to the group, which ends them; the others build on with the load.
+    // A run that supersedes rows (an upsert or UPDATE) attaches to the group; others build on with the load.
     for (const b of group.building) { if (b.olds.length > 0) { self.attachBuilds(group); break; } }
     const at = group.at(); const t = group.tables[at];
     let load: StagedLoad = {
@@ -1109,6 +1154,8 @@ export function Engine.stagedOfChunked(
         runs: [],
         low: [],
         high: [],
+        supersedes: [],
+        deletes: [],
         hashes: group.hashes,
         rows: 0,
         lastWrite: 0,
@@ -1129,7 +1176,9 @@ export function Engine.stagedOfChunked(
             s.cold = [self.homeOf(s.id, s.zones.length)];
             s.text = s.cold[0].adopt(s.text);
         }
-        load.runs.push(s); load.low.push(run.low); load.high.push(run.high); load.rows += s.rows; kept.push(s.id);
+        load.runs.push(s); load.low.push(run.low); load.high.push(run.high);
+        load.supersedes.push(group.superseded.includes(run.id));
+        load.rows += s.rows; kept.push(s.id);
     }
     let others: Vec<i64>= [];
     for (const id of group.files) { if (!kept.includes(id)) { others.push(id); } }
@@ -1142,25 +1191,57 @@ export function Engine.stagedOfChunked(
     self.abortChunkedWithContext(group, storage);
     return load;
 }
-/** Each run of LOAD into GROUP: its file becomes its WAL chunk at the seal (Engine.adoptRuns), not read or written
- * again, and it joins the table at the group's sequence. */
-function Engine.appendStaged(self: mut Engine, group: mut ChunkedTx, load: StagedLoad): bool throws DbError {
+/** Each run and delete chunk of LOAD into GROUP: its run files become WAL chunks at the seal (Engine.adoptRuns),
+ * superseding prior versions where marked, and its spilled delete chunks stage directly into GROUP. */
+function Engine.appendStaged(
+    self: mut Engine, group: mut ChunkedTx, load: StagedLoad, storage: mut StorageContext
+): bool throws DbError {
     const at = group.at(); const sequence = group.writer.sequence;
     for (const run of load.runs) { if (run.id < group.firstRun) { group.firstRun = run.id; } }
     self.requireChunkedSource(group);
     for (const run of load.adopting) { group.adopting.push(run); }
     for (const k of range(0, load.runs.length)) {
         let s = load.runs[k];
+        const sup = k < load.supersedes.length && load.supersedes[k];
         group.files.push(s.id); s.begin = []; s.maxBegin = sequence;
         let tables = group.tables; const none: Vec<Table>= []; group.tables = none;
         if (tables[at].delta.rows > 0) {
             tables[at].flush(false);
         }
+        let olds: Vec<i64> = [];
+        if (sup) {
+            const schema = tables[at].schema;
+            let keyCols: Vec<Column> = [];
+            for (const kc of schema.keys) { keyCols.push(s.column(kc)); }
+            let keys: Vec<Value> = [];
+            for (const r of range(0, s.rows)) {
+                let vs: Vec<Value> = [];
+                for (const j of range(0, schema.keys.length)) {
+                    vs.push(keyCols[j].value(r, schema.columns[schema.keys[j]].ty));
+                }
+                keys.push(keyValue(vs));
+            }
+            const located = tables[at].locateSorted(keys);
+            for (const r of range(0, located.length)) {
+                let loc = located[r];
+                if (loc >= 0) { loc = tables[at].seenAt(loc, sequence - 1); }
+                if (loc < 0) {
+                    group.tables = tables;
+                    throw dbError({ kind: "conflict" }, "a row of a bulk rewrite is gone");
+                }
+                olds.push(loc);
+            }
+        }
         tables[at].attachRun(s, load.low[k], load.high[k], sequence, true);
+        if (olds.length > 0) { tables[at].supersede(s, olds, [], sequence); }
         group.tables = tables;
         group.changed += s.rows;
     }
     group.hashes.addAll(load.hashes);
+    for (const name of load.deletes) {
+        const ops = self.readSpilledOps(name);
+        self.stageChunkedWithContext(group, ops, storage);
+    }
     return true;
 }
 /** Commits LOADS, one for each table, and WRITES, the rows the transaction put into other tables (one Ops for each), as
@@ -1194,6 +1275,7 @@ export function Engine.commitStagedWithContext(
     for (const w of writes) {
         const matched = w.at(0);
         if (matched.kind === "put") { extra.push(matched.table); }
+        else if (matched.kind === "delete") { extra.push(matched.table); }
     }
     const fresh = self.beginWrite();
     let begun: ChunkedTx | undefined = undefined;
@@ -1210,7 +1292,13 @@ export function Engine.commitStagedWithContext(
                 group.tx.checks.push({ kind: "scan", table });
                 break;
             }
-            case "delete": { break; } case "drop": { break; } case "schema": { break; } case "object": { break; }
+            case "delete": {
+                const table = matched.table;
+                group.table = table;
+                group.tx.checks.push({ kind: "scan", table });
+                break;
+            }
+            case "drop": { break; } case "schema": { break; } case "object": { break; }
         }
         try {
             self.stageWrites(group, w, storage);
@@ -1234,7 +1322,7 @@ export function Engine.commitStagedWithContext(
             group.tx.checks.push({ kind: "scan", table: loads[j].table });
         }
         try {
-            self.appendStaged(group, loads[j]);
+            self.appendStaged(group, loads[j], storage);
         } catch (error) {
             try { self.failStaged(group, loads, j, storage); } catch (e) { throw withCleanup(error, e.message); }
             throw error;
@@ -1243,8 +1331,10 @@ export function Engine.commitStagedWithContext(
     duplicate = group.table;
     try {
         const sequence = self.commitChunkedWithContext(group, storage);
+        for (const l of loads) { self.dropSpillFiles(l.deletes); }
         return sequence;
     } catch (error) {
+        for (const l of loads) { self.dropSpillFiles(l.deletes); }
         try { self.failChunkedWithContext(group, storage); } catch (e) { throw withCleanup(error, e.message); }
         throw error;
     }
@@ -1277,6 +1367,7 @@ function Engine.failStaged(
             if (!group.files.includes(s.id)) { self.retire(s.id); }
         }
     }
+    for (const l of loads) { self.dropSpillFiles(l.deletes); }
     return self.failChunkedWithContext(group, storage);
 }
 /** Lets LOAD go: its files are retired with the next checkpoint's, after their syncs end. */
@@ -1290,6 +1381,7 @@ export function Engine.dropStaged(self: mut Engine, load: StagedLoad): void {
         console.log(`vokdb: staged run sync failed during drop: ${error.message()}`);
     }
     for (const s of load.runs) { self.retire(s.id); }
+    self.dropSpillFiles(load.deletes);
     self.dropHashes(load.hashes);
 }
 /** Ends the builds of LOADS (Engine.finishStaged) and waits for the syncs of their run files (StagedLoad.syncing), the
