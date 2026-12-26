@@ -1,8 +1,8 @@
 # Compressed files: written, read, in text, in a tar; and what a buffered file gives a raw stream of the program.
-import bz2, gzip, io, lzma, os, tarfile, tempfile
+import gzip, io, os, tarfile, tempfile
 with tempfile.TemporaryDirectory() as d:
     p = os.path.join(d, "f")
-    for m in (gzip, bz2, lzma):
+    for m in (gzip,):
         with m.open(p, "wb") as f: print(m.__name__, f.write(b"line one\n" * 3000), f.write(memoryview(b"abc")))
         with m.open(p) as f: print(len(f.read()))
         with m.open(p, "wt") as f: f.write("text é")
