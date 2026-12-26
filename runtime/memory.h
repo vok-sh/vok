@@ -141,6 +141,11 @@ int64_t vok_clock_ns(void);
 uint64_t vok_buffer_take(int64_t *context, uint64_t bytes, int32_t zeroed);
 /* vok_buffer_take of a block of TOTAL bytes, a multiple of 16 from 32 to 1024: a size known where the code was compiled. */
 uint64_t vok_buffer_take_small(int64_t *context, uint64_t total);
+/* Compact 8-byte-header owned box allocation (count word only, no capacity word) for align<=8 NODE_BOX_TYPE payloads. */
+uint64_t vok_box_take(int64_t *context, uint64_t bytes, int32_t zeroed);
+/* vok_box_take of a block of TOTAL bytes, a multiple of 16 from 16 to 1024: a size known where the code was compiled. */
+uint64_t vok_box_take_small(int64_t *context, uint64_t total);
+void vok_box_free(int64_t *context, uint64_t address, int64_t bytes);
 /* vok_buffer_take of BYTES, more than 0, with the bytes at FROM in it. */
 uint64_t vok_buffer_piece(int64_t *context, const void *from, uint64_t bytes);
 /* Bit 62 of the capacity word marks a buffer whose bytes are all ASCII (compiler/ownership.vok vok_rc_ascii). Only
