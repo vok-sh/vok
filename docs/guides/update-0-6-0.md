@@ -249,6 +249,7 @@ These calls gave another result without an error:
 - **Many changes before an ordered read in VokDB.** A read in the order of an index works after several hundred thousand changed rows in the same transaction. It was refused.
 - **SVG paths.** `@vok/browser` draws a picture whose path has a number right after `Z`: the path ends there. Before, the program did not go on.
 - **Small zstd frames.** Data that is made of many small zstd frames is read without delay.
+- **`vok live` on a Mac with Apple's processor.** It waited for ever at its first build, and the program did not start. It now starts, and takes each change.
 - **One save, one build.** `vok live` could build twice for one save of a file, and then ran the program without its optimization for longer.
 - **The clean-up of the build cache.** On Linux it keeps the files of a program that still runs.
 - **`parseFloat` of a long whole number.** In JavaScript that `vok` runs without compiling it, `parseFloat("745148748159408")` gave a negative number. It affected whole numbers from 140737488355328 to 15 digits.
