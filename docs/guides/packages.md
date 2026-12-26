@@ -21,7 +21,7 @@ A Vok installation puts one executable on your `PATH`: `vok` (`~/.vok/bin/vok`).
 ### Manage components
 
 The first `vok run`, `vok test` or `vok live` can install the compiler and native tools automatically.
-On Linux x64, allow about 100 MiB of downloads and ~370 MiB of disk space. Python programs
+On Linux x64 (v0.6.1), allow about 114 MiB of downloads and ~370 MiB of disk space (run `vok component list` for your version and platform). Python programs
 also need the Python component. The CLI shows download and installed sizes before installation.
 
 Use `VOK_OFFLINE=1` to refuse downloads. For other components, approve the prompt or install them
@@ -29,7 +29,7 @@ ahead of time with `vok component add --yes`. Use `VOK_YES=1` for an unattended 
 
 ```sh
 vok component list                       # installed components and downloads visible for this platform
-vok component add llm                    # install @vok/llm and its lean runtime libraries (@vok/hw, @vok/ai-core)
+vok component add llm                    # install @vok/llm and its runtime libraries (@vok/hw, @vok/ai-core, @vok/ai-agent)
 vok component add --profile dev --yes    # compiler and development tools
 vok component add --full --yes           # all public components and their dependencies
 vok component info llm                   # inspect installed version, target, blob SHA-256, and signature
@@ -42,7 +42,7 @@ vok component gc --all-old               # also remove inactive profiles, includ
 | Profile | Included components |
 | --- | --- |
 | `minimal` | `core` (`bin/vok` + package/component manager) |
-| `ai` | `core`, `hw`, `ai-core`, `llm` (zero `fs`, `model`, `sdk-media`, multimodal, or agent deps) |
+| `ai` | `core`, `hw`, `ai-core`, `ai-agent`, `llm` (zero `fs`, `model`, `sdk-media`, or multimodal deps) |
 | `dev` | `core`, `compiler`, `native`, `ide` |
 | `full` | The public profiles, additional public tools and their dependencies |
 
@@ -203,7 +203,7 @@ local directory path for offline testing.
 Every package install enforces cryptographic integrity with zero post-install scripts:
 
 1. **Tier 1 — Official `@vok/*` packages**: write-protected to the official release pipeline only. Official installers
-   pin the Ed25519 root public key ([SECURITY.md](https://github.com/vok-sh/vok/blob/main/SECURITY.md#release-signing-key)), and clients refuse any unsigned or untrusted `@vok/*` artifact.
+   pin the Ed25519 root public key ([SECURITY.md](https://github.com/vok-sh/vok/blob/main/SECURITY.md#release-signing-keys)), and clients refuse any unsigned or untrusted `@vok/*` artifact.
 2. **Tier 2 — Public third-party packages (`@scope/name`)**:
    - Scope ownership is enforced (`@scope` must match the authenticated organization).
    - Public third-party packages are restricted to auditable `source` or sandboxed `wasm` payloads (raw unverified native binaries are rejected from public visibility).

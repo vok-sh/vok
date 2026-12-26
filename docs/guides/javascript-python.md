@@ -121,9 +121,9 @@ sum: 3, PI: 3.141592653589793
 
 - **In-process calls.** Calls execute within the VM heap without pipe serialization. The first call loads the module.
 - **Automatic type mapping.** TypeScript type annotations (`number`, `string`, `boolean`, `number[]`) and Python type hints (`float`, `int`, `str`, `bool`, `list[float]`) are mapped to Vok types (`f64`, `string`, `bool`, `Vec<f64>`, etc.).
-- **Dynamic values.** Untyped JavaScript parameters and returns use `Value` from `vokvm`.
+- **Dynamic values.** Untyped JavaScript parameters and returns use `Value` from `@vok/vm`.
 - **Top-level constants.** Exported constants (`export const PI = ...`, `FACTOR: int = 10`) are imported with their static values.
-- **Low-level Realm API.** For dynamic module reflection, npm packages (`semver`), or Node builtins (`node:path`), `Vm.javascript(ambient())` and `Vm.python(ambient())` from `vokvm` remain available for raw reflective manipulation.
+- **Low-level Realm API.** For dynamic module reflection, npm packages (`semver`), or Node builtins (`node:path`), `Vm.javascript()` and `Vm.python()` from `@vok/vm` remain available for raw reflective manipulation.
 
 ### Using npm and pip packages
 

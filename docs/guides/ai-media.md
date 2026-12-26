@@ -14,12 +14,12 @@ Vok runs over 25 native multimodal model families in-process on your GPU (CUDA, 
 | Category | Command | Registered `--model` names | Output |
 | --- | --- | --- | --- |
 | **Image generation & editing** | `vok ai image` | `h3-image`, `flux3-klein`, `z-image-turbo`, `krea2-turbo`, `ming-image-0.2-design` | `.webp`, `.png`, `.jpg` |
-| **Video with sound** | `vok ai video` | `h3` (and LTX video models) | `.mp4` |
-| **Upscale & cutout** | `vok ai upscale` · `vok ai cutout` | `vosr2`, `cutout` | `.png` / `.mp4` |
+| **Video with sound** | `vok ai video` | `ltx2-5-distilled` (default, auto-download), `h3` (local converted folder) | `.mp4` |
+| **Upscale & cutout** | `vok ai upscale` · `vok ai cutout` | `vosr2`, `cutout` | `.png` |
 | **3D objects & scenes** | `vok ai object` · `vok ai scene` | `pixal3d`, `resplat`, `idol`, `mira-scene` | `.glb` (mesh / rigged), `.ply` (3D Gaussians) |
 | **Speech & voice cloning** | `vok ai speak` · `vok ai face` | `omnivoice`, `zonos3-mini`, `audio2face` | `.wav` |
 | **Speech-to-text** | `vok ai transcribe` | `nemotron-asr` | text |
-| **Audio / music & OCR** | `vok ai` workers / libraries | `acestep`, `stableaudio3`, `paddleocr-vl-1.6` | `.wav`, structured text |
+| **Audio / music & OCR** | `vok ai` workers / libraries | `acestep`, `stable-audio-3-medium`, `paddleocr-vl-1.6` | `.wav`, structured text |
 
 Run `vok help ai <subcommand>` at any time to see the exact flags for your installed version.
 
@@ -32,7 +32,7 @@ vok ai image "minimalist architectural concrete pavilion" --model flux3-klein --
 vok ai image "cyberpunk street market at dusk" --model z-image-turbo --steps 8 --seed 42 --count 2 --out market.png
 
 # Edit an existing image, apply LoRAs, or run Krea 2 inpaint/outpaint workflows
-vok ai image "turn the sky into golden hour" --model krea2-turbo --ref fox.png --out fox-sunset.png
+vok ai image "turn the sky into golden hour" --model krea2-turbo --workflow edit --ref fox.png --out fox-sunset.png
 vok ai image "add a wooden cabin" --model krea2-turbo --workflow inpaint --ref fox.png --mask mask.png --out cabin.png
 vok ai image "extend the forest" --model krea2-turbo --workflow outpaint --ref fox.png --outpaint "0 0 25 25" --ratio 16:9 --out wide.png
 vok ai image "studio portrait" --model flux3-klein --lora ./style.safetensors:0.8 --negative "blurry" --nag 1.2 --out portrait.png
@@ -42,11 +42,11 @@ vok ai image "studio portrait" --model flux3-klein --lora ./style.safetensors:0.
 | --- | --- |
 | `--model NAME` | Model ID (`h3-image`, `flux3-klein`, `z-image-turbo`, `krea2-turbo`, `ming-image-0.2-design`). Defaults to the machine's default image model. |
 | `--out FILE` | Output file path (`image.webp` by default; supports `.png`, `.jpg`, `.webp`). |
-| `--size WxH` | Dimensions in pixels, multiples of 16 (`1024x1024` by default). |
+| `--size WxH` | Dimensions in pixels, multiples of 16 (`1024x1024` by default; `h3-image` requires multiples of 32). |
 | `--steps N` | Number of denoising steps (model default if omitted). |
 | `--seed N` | Random seed for reproducible outputs. |
 | `--count N` | Number of images to generate (`1` by default; writes `image-1.webp`, `image-2.webp`, …). |
-| `--ref PICTURE` | Reference image for editing/conditioning (repeatable up to 4 times). |
+| `--ref PICTURE` | Reference image for editing/conditioning (repeatable: up to 16 for `h3-image`, up to 4 for `flux3-klein` and `ming-image-0.2-design`, up to 2 for `krea2-turbo` with `--workflow`; `z-image-turbo` is text-to-image only). |
 | `--lora PATH[:STRENGTH]` | Stack one or more PEFT or `.safetensors` LoRAs (default strength `1.0`). |
 | `--workflow KIND` | Krea 2 workflow: `edit`, `character-sheet`, `inpaint` (with `--mask`), or `outpaint` (with `--outpaint "T B L R"` and `--ratio W:H`). |
 | `--negative TEXT` · `--nag SCALE` | Negative guidance prompt and scale (`1.0`–`1.5`). |
@@ -56,17 +56,20 @@ vok ai image "studio portrait" --model flux3-klein --lora ./style.safetensors:0.
 ## Video generation (`vok ai video`)
 
 ```sh
-vok ai video "a red fox running through deep snow at sunrise" --model h3 --size 1280x720 --frames 121 --out fox.mp4
-vok ai video "ocean waves crashing on basalt cliffs" --model h3 --steps 20 --seed 7 --out waves.mp4
+# Default video model (LTX-2.5 Distilled, auto-downloads)
+vok ai video "a red fox running through deep snow at sunrise" --model ltx2-5-distilled --frames 97 --out fox.mp4
+
+# MiniMax H3 from a local converted folder
+vok ai video "ocean waves crashing on basalt cliffs" --model h3=/path/to/h3 --size 1280x704 --frames 124 --steps 6 --seed 7 --out waves.mp4
 ```
 
 | Flag | Description |
 | --- | --- |
-| `--model NAME` | Video model (`h3`, or `NAME=DIR` to load weights from a local directory). |
+| `--model NAME` | Video model (`ltx2-5-distilled` downloads automatically; `h3` uses a local converted folder via `h3=/path/to/h3`). |
 | `--out FILE` | Output MP4 path (`video.mp4` by default). |
 | `--size WxH` | Video resolution in multiples of 32 (model default if omitted). |
-| `--frames N` | Number of frames to generate. |
-| `--steps N` · `--seed N` | Denoising steps and random seed. |
+| `--frames N` | Number of frames to generate (for `ltx2-5-distilled`, `8k + 1` up to `481`, default `97`; for `h3`, `5 + 17k`, default `124`). |
+| `--steps N` · `--seed N` | Denoising steps (for non-distilled models; `ltx2-5-distilled` steps are fixed) and random seed. |
 | `--encoder HOST:PORT` | Connect to a shared text encoder process. |
 
 ## Upscaling and background cutout (`vok ai upscale`, `vok ai cutout`)
@@ -115,4 +118,4 @@ vok ai transcribe meeting.m4a --model nemotron-asr --language en
 | `--describe TEXT` | Describe the target voice in words when `--voice` is omitted. |
 | `--face MODEL` | Pair speech output with a facial animation model (`audio2face`). |
 | `--language CODE` | Language code (`en`, `ko`, `ja`, `zh`; auto-detected when omitted). |
-| `--device SPEC` · `--cpu` | Target compute device (`auto`, `cpu`, `npu`, `gpu:0`, `gpu:all`). |
+| `--device SPEC` · `--cpu` | Target compute device for `transcribe` (`auto`, `cpu`, `npu`, `gpu:0`, `gpu:all`). |

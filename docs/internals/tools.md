@@ -140,7 +140,7 @@ can be regenerated after a crash. User data retains durable publication by defau
 | C compiler and linker | the system `clang` | `libexec/llvm` (`clang`, `ld.lld` and a few LLVM tools, inside `@vok/native`) |
 | Runtime and SDK archives | built from `runtime/` and `sdk/` | `lib/vok/TARGET` (sysroot and runtime in `@vok/native`, the WebAssembly library in `@vok/wasm`) |
 | Reference and editor | generated from the sources | `share/vok` (`reference.json`, VS Code extension in `@vok/ide`) |
-| Integrity | git | Ed25519-signed profiles and release manifests (pinned public key in [SECURITY.md](https://github.com/vok-sh/vok/blob/main/SECURITY.md#release-signing-key) and embedded in the official installer), plus append-only SHA-256 `sum.log` ([Packages and components](../guides/packages.md)) |
+| Integrity | git | Ed25519-signed profiles and release manifests (pinned public keys in [SECURITY.md](https://github.com/vok-sh/vok/blob/main/SECURITY.md#release-signing-keys) and embedded in the official installer), plus append-only SHA-256 `sum.log` ([Packages and components](../guides/packages.md)) |
 
 `bin/vok` stores what it builds in `$VOK_CACHE` (default `~/.cache/vok`), which every checkout on the machine
 shares:
@@ -149,8 +149,7 @@ shares:
 - `tools/NAME-KEY`: the command line and the developer tools.
 - Units and test passes, keyed by their content.
 
-A developer gets a release from the [install channels](https://github.com/vok-sh/vok/blob/main/tools/distribution/channels/README.md) (the install
-script, Homebrew, OCI images, a GitHub Action). They all run the same installer.
+A developer gets a release from the [install script](https://github.com/vok-sh/vok/blob/main/tools/distribution/channels/README.md) (`/install` and `/install.ps1`; Homebrew, OCI images, and GitHub Action templates are generated from the same catalog and not published yet). Every channel runs the same installer.
 
 `vok upgrade` installs the newest release of the catalog (`https://vok.sh/api/releases`). The installer checks
 the release signature and the SHA-256 of each file. Then it moves the active version. It keeps the
