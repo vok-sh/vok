@@ -109,7 +109,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_COLD_MOE_THREADS` | CPU threads that compute the experts of a mixture-of-experts model that lie in host memory; 0 computes them on the GPU. Unset, only a CPU with AVX-512 takes part. | serve |
 | `VOK_DRAFT_TREE` | 0 turns off the draft of several continuations at once in speculative decoding. | serve |
 | `VOK_ALLOW_LOCAL_PATHS` | 1 lets a request to a server that listens beyond this computer name a model by a local path. A server on the loopback address always takes one. | serve |
-| `VOK_KV_SPILL_GB` | Maximum host RAM / disk spill budget in GiB for KV cache entries. | serve |
+| `VOK_KV_SPILL_GB` | Most host RAM, in GiB, for KV cache entries that leave the GPU. | serve |
 | `VOK_CLUSTER_NEXT` | Next peer address (`host:port`) in a multi-node pipeline-parallel inference ring. | serve |
 | `VOK_TIER_DISK` | Directory path for tiered weight and KV cache disk offloading. | serve |
 | `VOK_PROGRESS` | Set to plain to show work in progress (a build, a download, a conversion) as one line when it begins, one each 10 s while it advances, and one when it ends; unset, a terminal shows it as one line that redraws, and a log gets the lines. |  |
