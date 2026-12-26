@@ -271,6 +271,11 @@ struct Vok_Scheduler {
     int64_t idle_low, idle_at;
     /* New stacks are cut from runs of neighbours (stack_cut): arena is the next one, arena_left how many are left. */
     char *arena; size_t arena_size; int64_t arena_left, arena_run;
+#ifdef VOK_ASAN
+    /* The OS thread's stack bounds, captured on the first switch off root so switching back never passes (NULL, 0). */
+    const void *root_stack; size_t root_stack_size;
+    Vok_Task *switched_from;
+#endif
 };
 
 /* The scheduler a new stack finds in vok_task_entry. */
@@ -301,8 +306,10 @@ static void module_step(Vok_Context *context, int64_t step) {
     Vok_Task *task = vok_task_current(context);
     if (task) task->module_making += step;
 }
+static pthread_once_t module_hook_once = PTHREAD_ONCE_INIT;
+static void module_hook_init(void) { vok_module_hook = module_step; }
 Vok_Scheduler *vok_scheduler_create(Vok_Services *services, Vok_WorldServices *world) {
-    vok_module_hook = module_step;
+    pthread_once(&module_hook_once, module_hook_init);
     Vok_Scheduler *scheduler = calloc(1, sizeof(*scheduler));
     if (!scheduler) return NULL;
     scheduler->services = services; scheduler->world = world;
@@ -423,6 +430,17 @@ static void set_fuel(Vok_Context *context, int64_t ticks) {
     else if (atomic_load_explicit(grants, memory_order_relaxed) & VOK_GRANT_FUEL)
         atomic_fetch_and_explicit(grants, ~((int64_t)VOK_GRANT_FUEL), memory_order_relaxed);
 }
+#ifdef VOK_ASAN
+static void asan_finish_switch(Vok_Scheduler *scheduler, void *fake_stack) {
+    const void *old_bottom = NULL;
+    size_t old_size = 0;
+    __sanitizer_finish_switch_fiber(fake_stack, &old_bottom, &old_size);
+    if (scheduler->switched_from == &scheduler->root && !scheduler->root_stack) {
+        scheduler->root_stack = old_bottom;
+        scheduler->root_stack_size = old_size;
+    }
+}
+#endif
 /* Leave the current task for `next`; returns when the current task resumes. */
 static void switch_to(Vok_Scheduler *scheduler, Vok_Task *next) {
     Vok_Task *previous = scheduler->current;
@@ -452,12 +470,16 @@ static void switch_to(Vok_Scheduler *scheduler, Vok_Task *next) {
     if (scheduler->heap) vok_heap_resume_roots(scheduler->heap, &next->roots);
 #ifdef VOK_ASAN
     void **fake = previous->state == TASK_DONE ? NULL : &previous->fake_stack;
-    __sanitizer_start_switch_fiber(fake, next->stack ? next->stack : NULL, next->stack ? next->stack_size : 0);
+    const void *next_bottom = next->stack ? next->stack : scheduler->root_stack;
+    size_t next_size = next->stack ? next->stack_size : scheduler->root_stack_size;
+    scheduler->switched_from = previous;
+    __sanitizer_start_switch_fiber(fake, next_bottom, next_size);
 #endif
     starting = scheduler;
     vok_switch(&previous->sp, next->sp);
 #ifdef VOK_ASAN
-    __sanitizer_finish_switch_fiber(previous->fake_stack, NULL, NULL);
+    asan_finish_switch(scheduler, previous->fake_stack);
+    previous->fake_stack = NULL;
 #endif
     reap(scheduler);
 }
@@ -1349,7 +1371,7 @@ void vok_task_entry(void) {
     /* Entered by the first switch to a new task. */
     Vok_Scheduler *scheduler = starting;
 #ifdef VOK_ASAN
-    __sanitizer_finish_switch_fiber(NULL, NULL, NULL);
+    asan_finish_switch(scheduler, NULL);
 #endif
     reap(scheduler);
     Vok_Task *self = scheduler->current;
