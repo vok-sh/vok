@@ -881,6 +881,30 @@ HMODULE vok_win32_runtime(void) {
     }
     return runtime;
 }
+/* The libraries that the file MODULE.libraries names, one path on a line, opened before MODULE: its imports then name
+ * loaded modules, wherever their folders are. One that does not open is left to the load of MODULE, which tells it. */
+static void open_libraries(const wchar_t *module) {
+    /* Static, under the lock: the stack of a task does not hold them. */
+    static char text[65536]; static wchar_t wide[WIDE_PATH + 16]; static SRWLOCK lock = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&lock);
+    _snwprintf(wide, WIDE_PATH + 16, L"%ls.libraries", module);
+    HANDLE file = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD got = 0;
+    if (file != INVALID_HANDLE_VALUE && ReadFile(file, text, sizeof text - 1, &got, NULL)) {
+        text[got] = 0;
+        for (char *line = text; *line;) {
+            char *end = strchr(line, '\n'); if (end) *end = 0;
+            if (*line && MultiByteToWideChar(CP_UTF8, 0, line, -1, wide, WIDE_PATH)) {
+                for (wchar_t *at = wide; *at; at++) if (*at == L'/') *at = L'\\';
+                LoadLibraryExW(wide, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+            }
+            if (!end) break;
+            line = end + 1;
+        }
+    }
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    ReleaseSRWLockExclusive(&lock);
+}
 /* PATH loaded, and its imports from the runtime bound: each name in vok_unit_import_names to its slot, the
  * pointer that the DLL's dllimport references load. A missing name fails the load as an undefined symbol does on ELF;
  * a unit of another toolchain names a vok_toolchain_KEY this runtime does not export. */
@@ -895,6 +919,7 @@ void *vok_win32_dlopen(const char *path, int flags) {
         if (*at == L'/') *at = L'\\';
         if (*at == L'\\') has_dir = 1;
     }
+    if (has_dir) open_libraries(wide);
     HMODULE library = LoadLibraryExW(wide, NULL, has_dir ? LOAD_WITH_ALTERED_SEARCH_PATH : 0);
     if (!library) { snprintf(dl_error, sizeof dl_error, "%s: Windows error %lu", path, GetLastError()); return NULL; }
     const int64_t *count = (const int64_t *)(void *)GetProcAddress(library, "vok_unit_import_count");
