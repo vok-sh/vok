@@ -5,6 +5,7 @@
 // Defaults: read freely, edit in workspace, and run sandboxed shell commands without prompting;
 // ask before writing outside the workspace, network commands, deletes, unsandboxed shell commands,
 // or non-read-only MCP tools. One ordered rule model (last match wins) controlled by config and `--allow`.
+import {CaptureBudget, TIMED_OUT, spawnOptions} from "vok/system";
 import * as Path from "vok/path";
 import * as Json from "vok/json";
 
@@ -24,6 +25,8 @@ export type Policy = {
     sandboxed: bool;
     rules: Vec<Rule>;
     sessionAllows: Vec<Rule>;
+    /** Monotonic untrusted project restrictions (`allow -> ask -> deny` only; can never downgrade `deny` to `ask`). */
+    restrictions?: Vec<Rule>;
 };
 
 /** One classified check required before executing a tool call. */
@@ -363,7 +366,21 @@ function looksLikeNetwork(cmd: string): bool {
 /** Classifies a tool call into the permission checks required before running it (fails closed on malformed JSON). */
 export function classifyCall(workDir: string, toolName: string, arguments: string, readOnly: bool = false): Vec<Check> {
     if (readOnly || toolName === "read" || toolName === "load_skill" || toolName === "load_tools") {
-        return [{ action: "read", resource: toolName, reason: `read via ${toolName}` }];
+        let resource = toolName;
+        if (arguments.trim() !== "") {
+            try {
+                const parsed = Json.parse(arguments);
+                if (parsed.isObject()) {
+                    const path = parsed.field("path").text().trim();
+                    const file = parsed.field("file").text().trim();
+                    const name = parsed.field("name").text().trim();
+                    if (path !== "") { resource = path; }
+                    else if (file !== "") { resource = file; }
+                    else if (name !== "") { resource = name; }
+                }
+            } catch { /* fall back to toolName for read-only calls */ }
+        }
+        return [{ action: "read", resource, reason: `read ${resource}` }];
     }
     let parsed: Json.Json = Json.Json.null();
     try {
@@ -419,11 +436,22 @@ function ruleMatches(r: Rule, action: string, resource: string): bool {
     return globMatch(r.resource, resource);
 }
 
-/** Evaluates one (ACTION, RESOURCE) check against POLICY (last matching rule wins; defaults to "ask"). */
+function effectRank(e: Effect): i64 {
+    if (e === "allow") { return 0; }
+    if (e === "ask") { return 1; }
+    return 2;
+}
+
+/** Evaluates one (ACTION, RESOURCE) check against POLICY (rules, then monotonic project restrictions, then explicit session/CLI grants). */
 export function evaluate(policy: Policy, action: string, resource: string, reason: string = ""): Decision {
     let effect: Effect = "ask";
     for (const r of policy.rules) {
         if (ruleMatches(r, action, resource)) { effect = r.effect; }
+    }
+    for (const r of policy.restrictions ?? []) {
+        if (ruleMatches(r, action, resource) && effectRank(r.effect) > effectRank(effect)) {
+            effect = r.effect;
+        }
     }
     for (const r of policy.sessionAllows) {
         if (ruleMatches(r, action, resource)) { effect = r.effect; }
@@ -443,4 +471,180 @@ export function decideCall(policy: Policy, toolName: string, arguments: string, 
         last = d;
     }
     return askDecision !== undefined ? askDecision! : last;
+}
+
+// ---- Persistent permissions config & PreToolUse / PostToolUse / Stop hooks ----------------------------------------
+
+/** Lifecycle event at which a user hook runs. */
+export type HookEvent = "PreToolUse" | "PostToolUse" | "Stop";
+
+/** One user-configured hook command executed before/after a tool call or at the end of a turn. */
+export type Hook = {
+    event: HookEvent;
+    /** Tool name glob (or pipe-separated globs like `edit|write`, or `*` for all). */
+    matcher: string;
+    /** Shell command executed with JSON event payload on stdin. Exit 2 on PreToolUse blocks the call. */
+    command: string;
+    /** Timeout in milliseconds (default 10000, max 60000). */
+    timeoutMs?: i64;
+};
+
+/** Persistent agent configuration loaded from `~/.config/vok/agent.json` (and optional `.vok/agent.json`). */
+export type Config = {
+    permissions: Vec<Rule>;
+    /** Untrusted project restrictions (`ask`/`deny` only; applied monotonically so they can never relax user `deny`). */
+    projectRestrictions?: Vec<Rule>;
+    hooks: Vec<Hook>;
+};
+
+/** Outcome of executing matching hooks for one lifecycle event. */
+export type HookOutcome = { blocked: bool; reason: string; output: string; };
+
+const MAX_CONFIG_BYTES: i64 = 262144;
+const DEFAULT_HOOK_TIMEOUT_MS: i64 = 10000;
+const MAX_HOOK_TIMEOUT_MS: i64 = 60000;
+const MAX_HOOK_OUTPUT_BYTES: i64 = 65536;
+
+/** Platform-native path of the user's persistent `agent.json` config ("" when no home/config dir is available; never `/tmp` or `.`). */
+export function configPath(overridePath: string = ""): string {
+    if (overridePath.trim() !== "") { return Path.normalize(overridePath.trim()); }
+    const envPath = (sys.environment("VOK_AGENT_CONFIG") ?? "").trim();
+    if (envPath !== "") { return Path.normalize(envPath); }
+    if (isWindows()) {
+        const base = (sys.environment("APPDATA") ?? sys.environment("USERPROFILE") ?? "").trim().replaceAll("\\", "/");
+        return base !== "" ? `${base}/vok/agent.json` : "";
+    }
+    const xdg = (sys.environment("XDG_CONFIG_HOME") ?? "").trim();
+    if (xdg !== "") { return `${xdg}/vok/agent.json`; }
+    const home = sys.homeDirectory().valueOr((sys.environment("HOME") ?? "").trim());
+    return home !== "" ? `${home}/.config/vok/agent.json` : "";
+}
+
+function readConfigFileStrict(path: string): Config throws string {
+    if (path === "" || !sys.exists(path)) { return { permissions: [], hooks: [] }; }
+    let raw = b"";
+    try { raw = sys.readBounded(path, MAX_CONFIG_BYTES); } catch (e) {
+        throw `Cannot read config ${path}: ${e.message()}`;
+    }
+    if (!raw.isUtf8(0, raw.length)) { throw `Config ${path} is not valid UTF-8.`; }
+    let parsed: Json.Json;
+    try { parsed = Json.parse(string(raw)); } catch (e) { throw `Malformed JSON in config ${path}: ${e.message}`; }
+    if (!parsed.isObject()) { throw `Config ${path} must be a JSON object.`; }
+    let perms: Vec<Rule> = [];
+    for (const item of parsed.field("permissions").list()) {
+        const action = item.field("action").text().trim();
+        const resource = item.field("resource").text().trim();
+        const effRaw = item.field("effect").text().trim();
+        if (action === "" || (effRaw !== "allow" && effRaw !== "ask" && effRaw !== "deny")) { continue; }
+        const effect: Effect = effRaw === "allow" ? "allow" : effRaw === "deny" ? "deny" : "ask";
+        perms.push({ action, resource: resource === "" ? "*" : resource, effect });
+    }
+    let hooks: Vec<Hook> = [];
+    for (const item of parsed.field("hooks").list()) {
+        const evRaw = item.field("event").text().trim();
+        const cmd = item.field("command").text().trim();
+        if (cmd === "" || (evRaw !== "PreToolUse" && evRaw !== "PostToolUse" && evRaw !== "Stop")) { continue; }
+        const event: HookEvent = evRaw === "PreToolUse" ? "PreToolUse" : evRaw === "PostToolUse" ? "PostToolUse" : "Stop";
+        const matcher = item.field("matcher").text().trim();
+        const timeout = item.field("timeoutMs").integerOr(DEFAULT_HOOK_TIMEOUT_MS);
+        hooks.push({ event, matcher: matcher === "" ? "*" : matcher, command: cmd, timeoutMs: timeout });
+    }
+    return { permissions: perms, hooks };
+}
+
+function readConfigFile(path: string): Config {
+    try { return readConfigFileStrict(path); } catch { return { permissions: [], hooks: [] }; }
+}
+
+/** Loads user persistent permissions + hooks and overlays project `.vok/agent.json`.
+ * For safety against untrusted repositories, project config may only add monotonic `ask`/`deny` restrictions
+ * unless TRUST_PROJECT is explicitly true (never silently granting `allow`, downgrading `deny`, or running repo hooks). */
+export function loadConfig(workDir: string, userConfigOverride: string = "", trustProject: bool = false): Config {
+    const userCfg = readConfigFile(configPath(userConfigOverride));
+    let permissions = userCfg.permissions.slice(0, userCfg.permissions.length);
+    let projectRestrictions: Vec<Rule> = [];
+    let hooks = userCfg.hooks.slice(0, userCfg.hooks.length);
+    if (workDir.trim() !== "") {
+        const projPath = `${Path.normalize(workDir.replaceAll("\\", "/")).withoutSuffix("/")}/.vok/agent.json`;
+        if (isInsideWorkspace(workDir, projPath)) {
+            const projCfg = readConfigFile(projPath);
+            for (const r of projCfg.permissions) {
+                if (trustProject) { permissions.push(r); }
+                else if (r.effect !== "allow") { projectRestrictions.push(r); }
+            }
+            if (trustProject) {
+                for (const h of projCfg.hooks) { hooks.push(h); }
+            }
+        }
+    }
+    return { permissions, projectRestrictions, hooks };
+}
+
+/** Persists a permission rule into the user's `agent.json` config file (refusing to overwrite a malformed existing config). */
+export function saveRule(userConfigPath: string, rule: Rule): void throws string {
+    const path = configPath(userConfigPath);
+    if (path === "") { throw "Cannot determine user config path (HOME/XDG_CONFIG_HOME not set)."; }
+    const cfg = readConfigFileStrict(path);
+    let nextPerms: Vec<Rule> = [];
+    for (const r of cfg.permissions) {
+        if (r.action === rule.action && r.resource === rule.resource) { continue; }
+        nextPerms.push(r);
+    }
+    nextPerms.push(rule);
+    const updated: Config = { permissions: nextPerms, hooks: cfg.hooks };
+    const parent = Path.dirname(path);
+    if (parent !== "") {
+        try { sys.makeDirectories(parent); } catch (e) { throw `Cannot create config directory ${parent}: ${e.message()}`; }
+    }
+    try { sys.replaceFile(path, utf8(`${Json.encode<Config>(updated)}\n`), true); } catch (e) {
+        throw `Cannot save config ${path}: ${e.message()}`;
+    }
+}
+
+function hookMatches(matcher: string, toolName: string): bool {
+    const clean = matcher.trim();
+    if (clean === "" || clean === "*") { return true; }
+    for (const part of clean.split("|")) {
+        const p = part.trim();
+        if (p !== "" && globMatch(p, toolName)) { return true; }
+    }
+    return false;
+}
+
+/** Runs all hooks matching (EVENT, TOOLNAME) with PAYLOADJSON on stdin.
+ * For `PreToolUse`, exit status 2 blocks execution and returns stderr (or stdout) as `reason`. */
+export function runHooks(
+    hooks: Vec<Hook>, event: HookEvent, toolName: string, payloadJson: string, workDir: string
+): HookOutcome {
+    let outputs: Vec<string> = [];
+    for (const h of hooks) {
+        if (h.event !== event || !hookMatches(h.matcher, toolName)) { continue; }
+        const rawTimeout = h.timeoutMs ?? DEFAULT_HOOK_TIMEOUT_MS;
+        const limitMs = Math.minI64(Math.maxI64(rawTimeout, 1000), MAX_HOOK_TIMEOUT_MS);
+        const budget: CaptureBudget = { milliseconds: limitMs, outputBytes: MAX_HOOK_OUTPUT_BYTES };
+        let opts = spawnOptions();
+        opts.cwd = workDir;
+        let code: i64 = 0;
+        let outText = "";
+        let errText = "";
+        try {
+            const got = isWindows()
+                ? sys.runBounded("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", h.command], opts, utf8(payloadJson), budget)
+                : sys.runBounded("/bin/sh", ["-c", h.command], opts, utf8(payloadJson), budget);
+            const ran = got.output.ran();
+            code = ran.code;
+            outText = ran.out.trim();
+            errText = ran.err.trim();
+        } catch (e) {
+            code = e.code === TIMED_OUT ? 124 : 127;
+            errText = e.code === TIMED_OUT ? "hook timed out" : e.message();
+        }
+        if (event === "PreToolUse" && code === 2) {
+            const reason = errText !== "" ? errText : (outText !== "" ? outText : "Blocked by PreToolUse hook.");
+            return { blocked: true, reason, output: outputs.join("\n") };
+        }
+        if (outText !== "") { outputs.push(outText); }
+        else if (errText !== "" && code !== 0) { outputs.push(`[hook exit ${code}] ${errText}`); }
+    }
+    return { blocked: false, reason: "", output: outputs.join("\n") };
 }
