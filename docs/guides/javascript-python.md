@@ -5,7 +5,7 @@ description: Run JavaScript and TypeScript programs on the Vok VM, with npm pack
 
 The `vok` command also runs JavaScript, TypeScript and Python programs. They run on one VM (`vm/`): an interpreter and
 a JIT that both languages share. You need no Node.js and no Python install.
-Python is a preview: only simple programs run. See [what does not work yet](#what-does-not-work-yet-in-python).
+Python is a preview: it is of use on x86-64 Linux and on a Mac with an Intel processor only, and for simple programs. See [what does not work yet](#what-does-not-work-yet-in-python).
 
 ## Run a program
 
@@ -166,7 +166,9 @@ You can use many npm packages, and some pip packages, through imported script fi
 - These class methods of `datetime`: `datetime.datetime.now()`, `today()`, `strptime()`, `fromisoformat()` and `datetime.date.today()`.
 - Many packages, such as `requests`, `httpx`, `jinja2`, `packaging`, `attr` and `yaml`.
 - HTTPS: `urllib.request` with an `https` address and `ssl.create_default_context()`.
-- On macOS: `ssl` does not import.
+- On ARM64 Linux and on a Mac with Apple's processor: a program stops at `json`, `asyncio`, `sqlite3`, `ssl`, `hashlib` or `zlib`. Do not use Python
+  of Vok there yet.
+- On macOS: `ssl` and `ctypes` do not import.
 - On Windows: most of the standard library does not import, for example `json`, `os`, `io`, `socket`, `sqlite3`, `ssl`, `struct`, `threading`,
   `subprocess`, `asyncio`, `argparse`, `pathlib` and `logging`. Do not use Python of Vok on Windows yet.
 
