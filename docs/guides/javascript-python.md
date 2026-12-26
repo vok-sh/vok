@@ -166,6 +166,7 @@ You can use many npm packages, and some pip packages, through imported script fi
 - Close each file, best by `with`. A `zipfile.ZipFile` that is not closed cannot be opened later, and a file that is written and not closed is empty when
   the same program reads it back. There is no error.
 - Threads: `threading.Thread(...).start()`, a `ThreadPoolExecutor` and a server in a thread stop with `RuntimeError: the VM runs one thread`. Use `asyncio`.
+- `ctypes` does not import in an installed Vok.
 - On macOS, on ARM64 Linux and on Windows, parts of the standard library do not import. On Windows these are most of the C modules. Try your program there first.
 
 ## Conformance
