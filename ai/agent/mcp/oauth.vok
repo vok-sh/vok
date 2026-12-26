@@ -1,0 +1,1440 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/agent/mcp/oauth: OAuth 2.1 client authorization for MCP Streamable HTTP servers
+// (MCP 2026-07-28): RFC 9728 Protected Resource Metadata, RFC 8414 / OIDC Discovery,
+// Client ID Metadata Documents + RFC 7591 DCR (application_type: "native", issuer-bound),
+// PKCE S256, RFC 8707 resource indicators, RFC 9207 iss callback validation, step-up scopes,
+// and OS keystore + atomic 0600 (SECRET_MODE) token/secret storage.
+import * as Crypto from "vok/crypto";
+import * as Http from "vok/http";
+import * as Json from "vok/json";
+import {Json as JsonValue} from "vok/json";
+import * as Path from "vok/path";
+import * as Signin from "vok/signin";
+import {spawnOptions} from "vok/system";
+import * as Task from "vok/task";
+import * as Text from "vok/text";
+import * as TLS from "vok/tls";
+
+const MOST_META_BYTES: i64 = 262144;
+const MOST_LIFE_SEC: i64 = 315360000;
+const REFRESH_SKEW_MS: i64 = 60000;
+const KEYSTORE_SERVICE = "vok-mcp";
+const KEYSTORE_TIMEOUT_MS: i64 = 5000;
+const KEYSTORE_B64_PREFIX = "vok-b64:";
+
+/** Parsed HTTP `WWW-Authenticate: Bearer ...` challenge parameters (RFC 6750 / RFC 9728). */
+export type BearerChallenge = {
+    present: bool;
+    resourceMetadata: string;
+    scope: string;
+    error: string;
+    errorDescription: string;
+};
+
+/** Discovered RFC 9728 Protected Resource Metadata for an MCP server. */
+export type ProtectedResourceMeta = {
+    resource: string;
+    authorizationServers: Vec<string>;
+    scopesSupported: Vec<string>;
+};
+
+/** Validated RFC 8414 / OIDC Discovery Authorization Server Metadata. */
+export type AuthServerMeta = {
+    issuer: string;
+    authorizationEndpoint: string;
+    tokenEndpoint: string;
+    registrationEndpoint: string;
+    revocationEndpoint: string;
+    scopesSupported: Vec<string>;
+    clientIdMetadataDocumentSupported: bool;
+    issParameterSupported: bool;
+};
+
+/** Issuer-bound OAuth client registration record (never reused across different issuers). */
+export type ClientRegistration = {
+    issuer: string;
+    clientId: string;
+    clientSecret: string;
+    redirectUri: string;
+};
+
+/** Stored OAuth token record bound to a canonical MCP server resource URI and authorization server issuer. */
+export type StoredToken = {
+    resource: string;
+    issuer: string;
+    tokenEndpoint: string;
+    clientId: string;
+    clientSecret: string;
+    accessToken: string;
+    refreshToken: string;
+    scope: string;
+    expiresAt: i64;
+};
+
+/** Per-authorization-request state held between `startAuthFlow` and `validateCallback`/`exchangeCode`. */
+export type PendingAuth = {
+    resource: string;
+    issuer: string;
+    issParameterSupported: bool;
+    tokenEndpoint: string;
+    clientId: string;
+    clientSecret: string;
+    redirectUri: string;
+    verifier: string;
+    state: string;
+    scope: string;
+    authorizationUrl: string;
+};
+
+/** Configuration for OAuth 2.1 sign-in against an MCP server. */
+export type OAuthOptions = {
+    /** Optional pre-registered OAuth client_id (MUST be paired with `issuer` for issuer binding). */
+    clientId?: string;
+    /** Optional pre-registered OAuth client_secret. */
+    clientSecret?: string;
+    /** Expected authorization server issuer binding (required when `clientId` is supplied). */
+    issuer?: string;
+    /** Optional HTTPS Client ID Metadata Document URL (preferred when AS advertises CIMD support). */
+    clientMetadataUrl?: string;
+    /** Human-readable client name sent during DCR (default "vok"). */
+    clientName?: string;
+    /** Optional WWW-Authenticate challenge received on an initial HTTP 401/403 response. */
+    challenge?: BearerChallenge;
+    /** Previously granted scopes preserved across step-up authorization (RFC 6750). */
+    previousScopes?: Vec<string>;
+    /** Allow loopback HTTP endpoints (for local testing); production (`false`) enforces HTTPS on all AS/RS URLs. */
+    inside?: bool;
+    /** Wait timeout for loopback browser callback in milliseconds (default 300000). */
+    timeoutMs?: i64;
+    /** Optional callback invoked with the authorization URL (useful for UI display or automated tests). */
+    onAuthUrl?: (url: string) => void;
+    /** Whether to launch the OS browser automatically during loopback sign-in (default true). */
+    openBrowser?: bool;
+};
+
+/** Storage configuration for OAuth tokens, issuer-bound client credentials, and imported MCP secrets. */
+export type TokenStore = {
+    /** Atomic 0600 (SECRET_MODE) JSON file path used directly or as fallback when OS keystore is unavailable. */
+    filePath: string;
+    /** Whether to prefer the OS keystore (`secret-tool` / macOS Keychain) before falling back to the 0600 file. */
+    useOsKeystore: bool;
+    /** Optional service namespace for OS keystore entries (default "vok-mcp"). */
+    service: string;
+};
+
+/** Default TokenStore under `$XDG_CONFIG_HOME/vok/mcp-tokens.json` (or `~/.config/vok/mcp-tokens.json`)
+ * with OS keystore preference and atomic 0600 fallback. */
+export function defaultTokenStore(useOsKeystore: bool = true): TokenStore {
+    const xdg = (sys.environment("XDG_CONFIG_HOME") ?? "").trim();
+    const base = xdg !== "" ? xdg.replaceAll("\\", "/").withoutSuffix("/")
+        : `${sys.homeDirectory().valueOr("").replaceAll("\\", "/").withoutSuffix("/")}/.config`;
+    return {
+        filePath: `${base}/vok/mcp-tokens.json`,
+        useOsKeystore,
+        service: KEYSTORE_SERVICE
+    };
+}
+
+/** Creates a file-backed 0600 TokenStore at PATH (deterministic, ideal for isolated tests or headless hosts). */
+export function fileTokenStore(filePath: string): TokenStore {
+    return { filePath, useOsKeystore: false, service: KEYSTORE_SERVICE };
+}
+
+// ---- Canonical URI & communication security ----------------------------------------------------------------------
+
+function hasControlBytes(s: string): bool {
+    for (let i: i64 = 0; i < s.byteLength; i++) {
+        const b = s.byteAt(i);
+        if (b < 32u || b === 127u) { return true; }
+    }
+    return false;
+}
+
+function cleanErrorDetail(raw: string, maxBytes: i64 = 300): string {
+    let parts: Vec<string> = [];
+    let total: i64 = 0;
+    let start: i64 = 0;
+    const n = raw.byteLength;
+    for (let i: i64 = 0; i < n; i++) {
+        const b = raw.byteAt(i);
+        if (b < 32u || b === 127u) {
+            if (i > start) {
+                const chunk = raw.byteSlice(start, i);
+                parts.push(chunk);
+                total += chunk.byteLength;
+            }
+            start = i + 1;
+            if (total >= maxBytes) { break; }
+        }
+    }
+    if (start < n && total < maxBytes) { parts.push(raw.byteSlice(start, n)); }
+    const joined = parts.join(" ").trim();
+    return Text.clip(joined, maxBytes);
+}
+
+function isLoopbackHost(host: string): bool {
+    const h = host.asciiLowerCase();
+    return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+}
+
+/** Validates that URL is HTTPS (or loopback HTTP ONLY when `inside` is true) with no control characters. */
+function requireSecureOAuthUrl(url: string, label: string, inside: bool): Http.Url throws string {
+    if (url === "" || hasControlBytes(url)) {
+        throw `Invalid OAuth ${label} URL.`;
+    }
+    const parsed = Http.url(url);
+    if (parsed === undefined) { throw `Invalid OAuth ${label} URL: ${cleanErrorDetail(url, 160)}`; }
+    if (!parsed!.secure && !(inside && isLoopbackHost(parsed!.host))) {
+        throw `OAuth ${label} must use https:// (got http://).`;
+    }
+    return parsed!;
+}
+
+/** Computes the RFC 8707 canonical server URI for URL (lowercase scheme/host, no fragment, no redundant trailing slash).
+ * Production (`allowLoopbackHttp = false`) enforces https://. */
+export function canonicalResourceUri(url: string, allowLoopbackHttp: bool = false): string throws string {
+    const trimmed = url.trim();
+    if (trimmed === "" || hasControlBytes(trimmed) || trimmed.includes("#")) {
+        throw `Invalid MCP resource URI (missing scheme or contains fragment): ${cleanErrorDetail(trimmed, 160)}`;
+    }
+    const parsed = Http.url(trimmed);
+    if (parsed === undefined) { throw `Invalid MCP resource URI: ${cleanErrorDetail(trimmed, 160)}`; }
+    if (!parsed!.secure && !(allowLoopbackHttp && isLoopbackHost(parsed!.host))) {
+        throw `MCP resource URI must use https:// (got http://): ${cleanErrorDetail(trimmed, 160)}`;
+    }
+    const scheme = parsed!.secure ? "https://" : "http://";
+    const authority = parsed!.origin().authority().asciiLowerCase();
+    let target = parsed!.target;
+    const qIdx = target.byteIndexOf("?");
+    let path = qIdx >= 0 ? target.byteSlice(0, qIdx) : target;
+    const query = qIdx >= 0 ? target.byteSlice(qIdx, target.byteLength) : "";
+    while (path.endsWith("/")) { path = path.byteSlice(0, path.byteLength - 1); }
+    return `${scheme}${authority}${path}${query}`;
+}
+
+function fetchOAuth(
+    method: string, url: string, headers: Vec<Http.Header>, body: bytes, inside: bool, label: string,
+    secretHeaders: Vec<string> = []
+): Http.Response throws string {
+    const parsed = requireSecureOAuthUrl(url, label, inside);
+    let opened: Option<TLS.Opened> = undefined;
+    try {
+        opened = TLS.openPublic(
+            parsed, { method, path: parsed.target, headers, body }, 0, inside, secretHeaders
+        );
+    } catch (why) {
+        throw `OAuth ${label} request failed: ${cleanErrorDetail(why, 240)}`;
+    }
+    let incoming = opened!.incoming;
+    try {
+        const received = incoming.restUpTo(MOST_META_BYTES).mapErr(e => `OAuth ${label} response cut off: ${e.message}`);
+        return { status: incoming.status, headers: incoming.headers, body: received };
+    } finally {
+        incoming.dispose();
+    }
+}
+
+// ---- WWW-Authenticate Bearer parser (RFC 6750 / RFC 9728) --------------------------------------------------------
+
+function skipSpaces(s: string, pos: i64): i64 {
+    let i = pos;
+    while (i < s.byteLength) {
+        const b = s.byteAt(i);
+        if (b !== 32u && b !== 9u) { break; }
+        i += 1;
+    }
+    return i;
+}
+
+function isTokenChar(b: u8): bool {
+    return (b >= 48u && b <= 57u) || (b >= 65u && b <= 90u) || (b >= 97u && b <= 122u)
+        || b === 33u || b === 35u || b === 36u || b === 37u || b === 38u || b === 39u || b === 42u
+        || b === 43u || b === 45u || b === 46u || b === 94u || b === 95u || b === 96u || b === 124u || b === 126u;
+}
+
+/** Parses one HTTP `WWW-Authenticate` header (handling multiple challenges, quoted-string escapes including
+ * multi-byte UTF-8 without splitting codepoints) and extracts Bearer `resource_metadata`, `scope`, `error`, `error_description`. */
+export function parseWwwAuthenticate(header: string): BearerChallenge {
+    let out: BearerChallenge = { present: false, resourceMetadata: "", scope: "", error: "", errorDescription: "" };
+    const n = header.byteLength;
+    let i = skipSpaces(header, 0);
+    while (i < n) {
+        const schemeStart = i;
+        while (i < n && isTokenChar(header.byteAt(i))) { i += 1; }
+        if (i === schemeStart) {
+            i += 1;
+            while (i < n && (header.byteAt(i) & 192u) === 128u) { i += 1; }
+            continue;
+        }
+        const scheme = header.byteSlice(schemeStart, i).asciiLowerCase();
+        i = skipSpaces(header, i);
+        const isBearer = scheme === "bearer";
+        if (isBearer) { out.present = true; }
+        while (i < n) {
+            i = skipSpaces(header, i);
+            if (i >= n) { break; }
+            if (header.byteAt(i) === 44u) { i += 1; continue; }
+            const kStart = i;
+            while (i < n && isTokenChar(header.byteAt(i))) { i += 1; }
+            const kEnd = i;
+            if (kEnd === kStart) {
+                i += 1;
+                while (i < n && (header.byteAt(i) & 192u) === 128u) { i += 1; }
+                continue;
+            }
+            const afterKey = skipSpaces(header, i);
+            if (afterKey >= n || header.byteAt(afterKey) !== 61u) {
+                if (afterKey < n && header.byteAt(afterKey) === 44u) {
+                    i = afterKey + 1;
+                    continue;
+                }
+                i = kStart;
+                break;
+            }
+            const key = header.byteSlice(kStart, kEnd).asciiLowerCase();
+            i = skipSpaces(header, afterKey + 1);
+            let val = "";
+            if (i < n && header.byteAt(i) === 34u) {
+                i += 1;
+                let parts: Vec<string> = [];
+                let runStart = i;
+                while (i < n) {
+                    const b = header.byteAt(i);
+                    if (b === 92u && i + 1 < n) {
+                        // Drop the ASCII '\' while preserving the entire next UTF-8 scalar (1..4 bytes).
+                        if (i > runStart) { parts.push(header.byteSlice(runStart, i)); }
+                        const charStart = i + 1;
+                        let charEnd = charStart + 1;
+                        while (charEnd < n && (header.byteAt(charEnd) & 192u) === 128u) { charEnd += 1; }
+                        parts.push(header.byteSlice(charStart, charEnd));
+                        i = charEnd;
+                        runStart = i;
+                        continue;
+                    }
+                    if (b === 34u) {
+                        if (i > runStart) { parts.push(header.byteSlice(runStart, i)); }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                    while (i < n && (header.byteAt(i) & 192u) === 128u) { i += 1; }
+                }
+                val = parts.join("");
+            } else {
+                const vStart = i;
+                while (i < n && header.byteAt(i) !== 44u && header.byteAt(i) !== 32u && header.byteAt(i) !== 9u) {
+                    i += 1;
+                    while (i < n && (header.byteAt(i) & 192u) === 128u) { i += 1; }
+                }
+                val = header.byteSlice(vStart, i);
+            }
+            if (isBearer) {
+                if (key === "resource_metadata" && out.resourceMetadata === "") { out.resourceMetadata = val; }
+                else if (key === "scope" && out.scope === "") { out.scope = val; }
+                else if (key === "error" && out.error === "") { out.error = val; }
+                else if (key === "error_description" && out.errorDescription === "") { out.errorDescription = val; }
+            }
+            i = skipSpaces(header, i);
+            if (i < n && header.byteAt(i) === 44u) { i += 1; }
+        }
+    }
+    return out;
+}
+
+/** Parses all `WWW-Authenticate` header lines on an HTTP response, merging Bearer parameters across repeated headers. */
+export function parseWwwAuthenticateHeaders(headers: Vec<Http.Header>): BearerChallenge {
+    let merged: BearerChallenge = { present: false, resourceMetadata: "", scope: "", error: "", errorDescription: "" };
+    for (const h of headers) {
+        if (h.name.asciiLowerCase() !== "www-authenticate") { continue; }
+        const parsed = parseWwwAuthenticate(h.value);
+        if (!parsed.present) { continue; }
+        merged.present = true;
+        if (merged.resourceMetadata === "" && parsed.resourceMetadata !== "") { merged.resourceMetadata = parsed.resourceMetadata; }
+        if (merged.scope === "" && parsed.scope !== "") { merged.scope = parsed.scope; }
+        if (merged.error === "" && parsed.error !== "") { merged.error = parsed.error; }
+        if (merged.errorDescription === "" && parsed.errorDescription !== "") { merged.errorDescription = parsed.errorDescription; }
+    }
+    return merged;
+}
+
+// ---- RFC 9728 Protected Resource Metadata Discovery --------------------------------------------------------------
+
+function parseStringList(v: JsonValue): Vec<string> {
+    let out: Vec<string> = [];
+    for (const item of v.list()) {
+        if (item.kind === "string") {
+            const s = item.text().trim();
+            if (s !== "" && !out.includes(s)) { out.push(s); }
+        }
+    }
+    return out;
+}
+
+function tryFetchProtectedResource(
+    metaUrl: string, canonicalServer: string, inside: bool
+): Option<ProtectedResourceMeta> throws string {
+    const resp = fetchOAuth(
+        "GET", metaUrl, [{ name: "accept", value: "application/json" }], b"", inside, "protected resource metadata"
+    );
+    if (resp.status === 404) { return undefined; }
+    if (resp.status < 200 || resp.status >= 300) {
+        throw `Protected resource metadata HTTP ${resp.status} at ${metaUrl}.`;
+    }
+    const parsed = Json.parseBytes(resp.body).maybe();
+    if (parsed === undefined || !parsed!.isObject()) {
+        throw `Protected resource metadata at ${metaUrl} is not a JSON object.`;
+    }
+    const doc = parsed!;
+    // RFC 9728 Section 3.3: `resource` is required and MUST identify this exact MCP server.
+    const rawResource = doc.field("resource").kind === "string" ? doc.field("resource").text().trim() : "";
+    if (rawResource === "") {
+        throw `Protected resource metadata at ${metaUrl} omitted required "resource" field.`;
+    }
+    const metaCanon = canonicalResourceUri(rawResource, inside);
+    if (metaCanon !== canonicalServer) {
+        throw `Protected resource metadata resource "${metaCanon}" does not match server "${canonicalServer}".`;
+    }
+    const servers = parseStringList(doc.field("authorization_servers"));
+    if (servers.length === 0) {
+        throw `Protected resource metadata at ${metaUrl} lists no authorization_servers.`;
+    }
+    for (const s of servers) { void requireSecureOAuthUrl(s, "authorization server", inside); }
+    return {
+        resource: metaCanon,
+        authorizationServers: servers,
+        scopesSupported: parseStringList(doc.field("scopes_supported"))
+    };
+}
+
+/** Discovers RFC 9728 Protected Resource Metadata for SERVERURL, preferring `WWW-Authenticate` `resource_metadata`
+ * and falling back to path-scoped then root `/.well-known/oauth-protected-resource`. */
+export function discoverProtectedResource(
+    serverUrl: string, challenge: Option<BearerChallenge> = undefined, inside: bool = false
+): ProtectedResourceMeta throws string {
+    const canonical = canonicalResourceUri(serverUrl, inside);
+    if (challenge !== undefined && challenge!.resourceMetadata !== "") {
+        const found = tryFetchProtectedResource(challenge!.resourceMetadata, canonical, inside);
+        if (found !== undefined) { return found!; }
+        throw `Protected resource metadata not found at advertised URL: ${cleanErrorDetail(challenge!.resourceMetadata, 160)}`;
+    }
+    const u = requireSecureOAuthUrl(canonical, "MCP server", inside);
+    const origin = `${u.secure ? "https://" : "http://"}${u.origin().authority().asciiLowerCase()}`;
+    const qIdx = u.target.byteIndexOf("?");
+    const path = (qIdx >= 0 ? u.target.byteSlice(0, qIdx) : u.target).withoutSuffix("/");
+    let candidates: Vec<string> = [];
+    if (path !== "" && path !== "/") {
+        candidates.push(`${origin}/.well-known/oauth-protected-resource${path}`);
+    }
+    candidates.push(`${origin}/.well-known/oauth-protected-resource`);
+    for (const url of candidates) {
+        const found = tryFetchProtectedResource(url, canonical, inside);
+        if (found !== undefined) { return found!; }
+    }
+    throw `Could not discover OAuth Protected Resource Metadata for ${canonical}.`;
+}
+
+// ---- RFC 8414 & OIDC Discovery 1.0 Authorization Server Metadata ------------------------------------------------
+
+function authServerDiscoveryUrls(issuer: string, inside: bool): Vec<string> throws string {
+    const u = requireSecureOAuthUrl(issuer, "issuer", inside);
+    if (issuer.includes("#") || issuer.includes("?")) {
+        throw `OAuth issuer URL must not contain query or fragment: ${cleanErrorDetail(issuer, 160)}`;
+    }
+    const origin = `${u.secure ? "https://" : "http://"}${u.origin().authority()}`;
+    const path = u.target === "/" ? "" : u.target.withoutSuffix("/");
+    if (path !== "") {
+        return [
+            `${origin}/.well-known/oauth-authorization-server${path}`,
+            `${origin}/.well-known/openid-configuration${path}`,
+            `${origin}${path}/.well-known/openid-configuration`
+        ];
+    }
+    return [
+        `${origin}/.well-known/oauth-authorization-server`,
+        `${origin}/.well-known/openid-configuration`
+    ];
+}
+
+/** Discovers and validates Authorization Server metadata per MCP 2026-07-28 (RFC 8414 + OIDC Discovery).
+ * Enforces exact `issuer` equality (no normalization), HTTPS endpoints (when `!inside`), and mandatory PKCE `S256` support. */
+export function discoverAuthServer(issuer: string, inside: bool = false): AuthServerMeta throws string {
+    const urls = authServerDiscoveryUrls(issuer, inside);
+    let lastErr = `Could not discover authorization server metadata for ${issuer}.`;
+    for (const url of urls) {
+        let resp: Http.Response;
+        try {
+            resp = fetchOAuth("GET", url, [{ name: "accept", value: "application/json" }], b"", inside, "AS metadata");
+        } catch (why) {
+            lastErr = why;
+            continue;
+        }
+        if (resp.status === 404) { continue; }
+        if (resp.status < 200 || resp.status >= 300) {
+            lastErr = `Authorization server metadata HTTP ${resp.status} at ${url}.`;
+            continue;
+        }
+        const parsed = Json.parseBytes(resp.body).maybe();
+        if (parsed === undefined || !parsed!.isObject()) {
+            throw `Authorization server metadata at ${url} is not a JSON object.`;
+        }
+        const doc = parsed!;
+        // RFC 8414 Section 3.3 / OIDC Section 4.3: exact string identity required (no normalization).
+        const docIssuer = doc.field("issuer").text();
+        if (docIssuer !== issuer) {
+            throw `Authorization server metadata issuer mismatch: expected "${issuer}", got "${cleanErrorDetail(docIssuer, 160)}".`;
+        }
+        const authEndpoint = doc.field("authorization_endpoint").text().trim();
+        const tokenEndpoint = doc.field("token_endpoint").text().trim();
+        if (authEndpoint === "" || tokenEndpoint === "") {
+            throw `Authorization server metadata at ${url} omitted authorization_endpoint or token_endpoint.`;
+        }
+        void requireSecureOAuthUrl(authEndpoint, "authorization_endpoint", inside);
+        void requireSecureOAuthUrl(tokenEndpoint, "token_endpoint", inside);
+        const regEndpoint = doc.field("registration_endpoint").text().trim();
+        if (regEndpoint !== "") { void requireSecureOAuthUrl(regEndpoint, "registration_endpoint", inside); }
+        const revEndpoint = doc.field("revocation_endpoint").text().trim();
+        if (revEndpoint !== "") { void requireSecureOAuthUrl(revEndpoint, "revocation_endpoint", inside); }
+        // MCP 2026-07-28 security requirement: refuse to proceed unless PKCE S256 is explicitly advertised.
+        const pkceMethods = parseStringList(doc.field("code_challenge_methods_supported"));
+        if (!pkceMethods.includes("S256")) {
+            throw `Authorization server ${issuer} does not advertise PKCE S256 in code_challenge_methods_supported.`;
+        }
+        return {
+            issuer: docIssuer,
+            authorizationEndpoint: authEndpoint,
+            tokenEndpoint,
+            registrationEndpoint: regEndpoint,
+            revocationEndpoint: revEndpoint,
+            scopesSupported: parseStringList(doc.field("scopes_supported")),
+            clientIdMetadataDocumentSupported: doc.field("client_id_metadata_document_supported").booleanOr(false),
+            issParameterSupported: doc.field("authorization_response_iss_parameter_supported").booleanOr(false)
+        };
+    }
+    throw lastErr;
+}
+
+// ---- OS Keystore + Atomic 0600 (SECRET_MODE) Token & Secret Storage ---------------------------------------------
+
+function osName(): string {
+    try {
+        const s = sys.osInfo().sysname;
+        if (s === "Darwin") { return "macos"; }
+        if (s.asciiLowerCase().includes("windows")) { return "windows"; }
+    } catch { /* fallback to linux when osInfo is unavailable */ }
+    return "linux";
+}
+
+function validKeystoreIdent(s: string): bool {
+    if (s === "" || s.byteLength > 128 || s.startsWith("-")) { return false; }
+    for (let i: i64 = 0; i < s.byteLength; i++) {
+        const b = s.byteAt(i);
+        const ok = (b >= 48u && b <= 57u) || (b >= 65u && b <= 90u) || (b >= 97u && b <= 122u)
+            || b === 45u || b === 46u || b === 58u || b === 95u;
+        if (!ok) { return false; }
+    }
+    return true;
+}
+
+function runKeystoreCmd(program: string, args: Vec<string>, stdinBytes: bytes): Option<string> {
+    const bin = sys.findProgram(program);
+    if (bin === "") { return undefined; }
+    try {
+        const child = sys.spawn(bin, args, {
+            ...spawnOptions(),
+            stdin: { kind: "pipe" },
+            stdout: { kind: "pipe" },
+            stderr: { kind: "ignore" }
+        });
+        try {
+            // Bound stdin write + stdout read + wait under one shared deadline; child.dispose() SIGKILLs on timeout.
+            return Task.within(KEYSTORE_TIMEOUT_MS, (): Option<string> => {
+                const stIn = child.stdin();
+                if (stIn !== undefined) {
+                    try {
+                        if (stdinBytes.length > 0) { void stIn!.write(stdinBytes); }
+                    } catch {
+                        stIn!.dispose();
+                        return undefined;
+                    }
+                    stIn!.dispose();
+                }
+                let acc = b"";
+                const stOut = child.stdout();
+                if (stOut !== undefined) {
+                    try {
+                        while (acc.length < MOST_META_BYTES) {
+                            const chunk = stOut!.read(16384).valueOr(b"");
+                            if (chunk.length === 0) { break; }
+                            acc = acc.concat(chunk);
+                        }
+                    } finally {
+                        stOut!.dispose();
+                    }
+                }
+                let code: i64 = -1;
+                try {
+                    const ex = child.wait();
+                    code = ex.kind === "code" ? ex.code : -1;
+                } catch { code = -1; }
+                if (code !== 0 || !acc.isUtf8(0, acc.length)) { return undefined; }
+                return string(acc);
+            }).valueOr(undefined);
+        } finally {
+            child.dispose();
+        }
+    } catch {
+        return undefined;
+    }
+}
+
+function stripSingleTrailingNewline(s: string): string {
+    if (s.endsWith("\r\n")) { return s.byteSlice(0, s.byteLength - 2); }
+    if (s.endsWith("\n")) { return s.byteSlice(0, s.byteLength - 1); }
+    return s;
+}
+
+function encodeKeystoreValue(secret: string): string {
+    // Pure base64 ASCII envelope: eliminates line-framing, quote, backslash, NUL, and non-printable hazards.
+    return `${KEYSTORE_B64_PREFIX}${Text.base64Encode(utf8(secret))}`;
+}
+
+function decodeKeystoreValue(raw: string): Option<string> {
+    const clean = stripSingleTrailingNewline(raw);
+    if (clean.startsWith(KEYSTORE_B64_PREFIX)) {
+        const b64 = clean.byteSlice(KEYSTORE_B64_PREFIX.byteLength, clean.byteLength);
+        const dec = Text.base64Decode(b64);
+        if (dec === undefined || !dec!.isUtf8(0, dec!.length)) { return undefined; }
+        return string(dec!);
+    }
+    return clean;
+}
+
+function osKeystoreLoad(service: string, account: string): Option<string> {
+    if (!validKeystoreIdent(service) || !validKeystoreIdent(account)) { return undefined; }
+    const os = osName();
+    if (os === "linux") {
+        if ((sys.environment("DBUS_SESSION_BUS_ADDRESS") ?? "") === "") { return undefined; }
+        const got = runKeystoreCmd("secret-tool", ["lookup", "--", "service", service, "account", account], b"");
+        return got !== undefined ? decodeKeystoreValue(got!) : undefined;
+    }
+    if (os === "macos") {
+        const got = runKeystoreCmd("security", ["find-generic-password", "-s", service, "-a", account, "-w"], b"");
+        return got !== undefined ? decodeKeystoreValue(got!) : undefined;
+    }
+    return undefined;
+}
+
+function osKeystoreSave(service: string, account: string, secret: string): bool {
+    if (!validKeystoreIdent(service) || !validKeystoreIdent(account)) { return false; }
+    const encoded = encodeKeystoreValue(secret);
+    const os = osName();
+    if (os === "linux") {
+        if ((sys.environment("DBUS_SESSION_BUS_ADDRESS") ?? "") === "") { return false; }
+        const res = runKeystoreCmd(
+            "secret-tool",
+            ["store", "--label", `${service}:${account}`, "--", "service", service, "account", account],
+            utf8(encoded)
+        );
+        return res !== undefined;
+    }
+    if (os === "macos") {
+        // Service, account, and base64-encoded payload contain strictly safe single-line ASCII characters.
+        const cmd = `add-generic-password -U -s "${service}" -a "${account}" -w "${encoded}"\n`;
+        const res = runKeystoreCmd("security", ["-i"], utf8(cmd));
+        return res !== undefined;
+    }
+    return false;
+}
+
+function osKeystoreDelete(service: string, account: string): void {
+    if (!validKeystoreIdent(service) || !validKeystoreIdent(account)) { return; }
+    const os = osName();
+    if (os === "linux" && (sys.environment("DBUS_SESSION_BUS_ADDRESS") ?? "") !== "") {
+        void runKeystoreCmd("secret-tool", ["clear", "--", "service", service, "account", account], b"");
+    } else if (os === "macos") {
+        void runKeystoreCmd("security", ["delete-generic-password", "-s", service, "-a", account], b"");
+    }
+}
+
+function lockStoreFile(filePath: string): void throws string {
+    const folder = Path.dirname(filePath);
+    if (folder !== "" && !sys.exists(folder)) {
+        try { sys.makeDirectories(folder); } catch (e) { throw `Cannot create token directory: ${e.message()}`; }
+        try { sys.changeMode(folder, 448); } catch {}
+    }
+    const lock = `${filePath}.lock`;
+    for (let attempt: i64 = 0; attempt < 60; attempt += 1) {
+        try { sys.makeDir(lock, 448); return; } catch (e) {
+            if (!sys.exists(lock)) { throw `Cannot lock MCP token store: ${e.message()}`; }
+        }
+        let stale = false;
+        try { stale = sys.time() - sys.info(lock).modified > 10000; } catch { continue; }
+        if (stale) {
+            try { sys.removeDir(lock); } catch {}
+            continue;
+        }
+        Task.sleep(attempt < 4 ? 50 * (attempt + 1) : 200);
+    }
+    throw `MCP token store is locked: ${lock}`;
+}
+
+function unlockStoreFile(filePath: string): void {
+    try { sys.removeDir(`${filePath}.lock`); } catch {}
+}
+
+type StoreDoc = {
+    tokens: Vec<StoredToken>;
+    clients: Vec<ClientRegistration>;
+    secretsKeys: Vec<string>;
+    secretsValues: Vec<string>;
+};
+
+function emptyStoreDoc(): StoreDoc {
+    return { tokens: [], clients: [], secretsKeys: [], secretsValues: [] };
+}
+
+function decodeStoreDocStrict(raw: string): Option<StoreDoc> {
+    const j = Json.parse(raw).maybe();
+    if (j === undefined || !j!.isObject()) { return undefined; }
+    let doc = emptyStoreDoc();
+    for (const item of j!.field("tokens").list()) {
+        const resource = item.field("resource").text();
+        const issuer = item.field("issuer").text();
+        if (resource === "" || issuer === "") { continue; }
+        doc.tokens.push({
+            resource,
+            issuer,
+            tokenEndpoint: item.field("tokenEndpoint").text(),
+            clientId: item.field("clientId").text(),
+            clientSecret: item.field("clientSecret").text(),
+            accessToken: item.field("accessToken").text(),
+            refreshToken: item.field("refreshToken").text(),
+            scope: item.field("scope").text(),
+            expiresAt: item.field("expiresAt").integerOr(0)
+        });
+    }
+    for (const item of j!.field("clients").list()) {
+        const issuer = item.field("issuer").text();
+        const clientId = item.field("clientId").text();
+        if (issuer === "" || clientId === "") { continue; }
+        doc.clients.push({
+            issuer,
+            clientId,
+            clientSecret: item.field("clientSecret").text(),
+            redirectUri: item.field("redirectUri").text()
+        });
+    }
+    const sec = j!.field("secrets");
+    if (sec.isObject()) {
+        switch (sec.kind) {
+            case "object": {
+                for (let i: i64 = 0; i < sec.keys.length; i++) {
+                    if (sec.values[i].kind === "string") {
+                        doc.secretsKeys.push(sec.keys[i]);
+                        doc.secretsValues.push(sec.values[i].text());
+                    }
+                }
+                break;
+            }
+            case "null": { break; } case "boolean": { break; } case "number": { break; } case "string": { break; } case "array": { break; }
+        }
+    }
+    return doc;
+}
+
+function encodeStoreDoc(doc: StoreDoc): string {
+    let tokItems: Vec<JsonValue> = [];
+    for (const t of doc.tokens) {
+        tokItems.push({
+            kind: "object",
+            keys: ["resource", "issuer", "tokenEndpoint", "clientId", "clientSecret", "accessToken", "refreshToken", "scope", "expiresAt"],
+            values: [
+                { kind: "string", value: t.resource },
+                { kind: "string", value: t.issuer },
+                { kind: "string", value: t.tokenEndpoint },
+                { kind: "string", value: t.clientId },
+                { kind: "string", value: t.clientSecret },
+                { kind: "string", value: t.accessToken },
+                { kind: "string", value: t.refreshToken },
+                { kind: "string", value: t.scope },
+                Json.ofInteger(t.expiresAt)
+            ]
+        });
+    }
+    let cliItems: Vec<JsonValue> = [];
+    for (const c of doc.clients) {
+        cliItems.push({
+            kind: "object",
+            keys: ["issuer", "clientId", "clientSecret", "redirectUri"],
+            values: [
+                { kind: "string", value: c.issuer },
+                { kind: "string", value: c.clientId },
+                { kind: "string", value: c.clientSecret },
+                { kind: "string", value: c.redirectUri }
+            ]
+        });
+    }
+    let secVals: Vec<JsonValue> = [];
+    for (const v of doc.secretsValues) { secVals.push({ kind: "string", value: v }); }
+    const root: JsonValue = {
+        kind: "object",
+        keys: ["tokens", "clients", "secrets"],
+        values: [
+            { kind: "array", items: tokItems },
+            { kind: "array", items: cliItems },
+            { kind: "object", keys: doc.secretsKeys, values: secVals }
+        ]
+    };
+    return `${Json.stringifyIndented(root, 2)}\n`;
+}
+
+function readStoreFileStrict(store: TokenStore): StoreDoc throws string {
+    if (!sys.exists(store.filePath)) { return emptyStoreDoc(); }
+    let raw = b"";
+    try {
+        raw = sys.readBounded(store.filePath, MOST_META_BYTES * 4);
+    } catch (e) {
+        throw `Could not read MCP token store ${store.filePath}: ${e.message()}`;
+    }
+    if (!raw.isUtf8(0, raw.length)) {
+        throw `MCP token store ${store.filePath} is not valid UTF-8; refusing to overwrite.`;
+    }
+    const text = string(raw).trim();
+    if (text === "") { return emptyStoreDoc(); }
+    const decoded = decodeStoreDocStrict(text);
+    if (decoded === undefined) {
+        throw `MCP token store ${store.filePath} is malformed JSON; refusing to overwrite.`;
+    }
+    return decoded!;
+}
+
+function readStoreFileBestEffort(store: TokenStore): StoreDoc {
+    try { return readStoreFileStrict(store); } catch { return emptyStoreDoc(); }
+}
+
+function writeStoreFile(store: TokenStore, doc: StoreDoc): void throws string {
+    const folder = Path.dirname(store.filePath);
+    if (folder !== "" && !sys.exists(folder)) {
+        try { sys.makeDirectories(folder); } catch (e) { throw `Cannot create token directory: ${e.message()}`; }
+        try { sys.changeMode(folder, 448); } catch {}
+    }
+    try {
+        // Atomic owner-only (0600 / SECRET_MODE) file write before any secret byte hits disk.
+        void sys.replaceSecret(store.filePath, utf8(encodeStoreDoc(doc)));
+    } catch (e) {
+        throw `Cannot save MCP token store: ${e.message()}`;
+    }
+}
+
+function keystoreAccountFor(kind: string, key: string): string {
+    return `${kind}:${Text.base64UrlEncode(Crypto.sha256(utf8(key)))}`;
+}
+
+/** Loads the stored OAuth token for canonical MCP server RESOURCE (optionally filtered by ISSUER). */
+export function loadToken(
+    store: TokenStore, resource: string, issuer: string = ""
+): Option<StoredToken> {
+    if (store.useOsKeystore) {
+        const acct = issuer !== ""
+            ? keystoreAccountFor("tok", `${resource}\u0000${issuer}`)
+            : keystoreAccountFor("tokr", resource);
+        const raw = osKeystoreLoad(store.service, acct);
+        if (raw !== undefined) {
+            const d = decodeStoreDocStrict(raw!);
+            if (d !== undefined && d!.tokens.length > 0) {
+                const t = d!.tokens[0];
+                if (t.resource === resource && (issuer === "" || t.issuer === issuer)) { return t; }
+            }
+        }
+    }
+    const doc = readStoreFileBestEffort(store);
+    for (const t of doc.tokens) {
+        if (t.resource === resource && (issuer === "" || t.issuer === issuer)) { return t; }
+    }
+    return undefined;
+}
+
+/** Saves an OAuth token bound to `(token.resource, token.issuer)` in OS keystore or atomic 0600 file,
+ * keeping keystore and file fallback consistent without split-brain stale tokens. */
+export function saveToken(store: TokenStore, token: StoredToken): void throws string {
+    const pairAcct = keystoreAccountFor("tok", `${token.resource}\u0000${token.issuer}`);
+    const resAcct = keystoreAccountFor("tokr", token.resource);
+    if (store.useOsKeystore) {
+        const single: StoreDoc = { tokens: [token], clients: [], secretsKeys: [], secretsValues: [] };
+        const payload = encodeStoreDoc(single);
+        if (osKeystoreSave(store.service, pairAcct, payload) && osKeystoreSave(store.service, resAcct, payload)) {
+            // Remove any older file-fallback copy for this (resource, issuer) so no stale token lingers.
+            if (sys.exists(store.filePath)) {
+                using _shield = Task.shield();
+                lockStoreFile(store.filePath);
+                try {
+                    let doc = readStoreFileStrict(store);
+                    const filtered = doc.tokens.filter(t => !(t.resource === token.resource && t.issuer === token.issuer));
+                    if (filtered.length !== doc.tokens.length) {
+                        doc.tokens = filtered;
+                        writeStoreFile(store, doc);
+                    }
+                } finally {
+                    unlockStoreFile(store.filePath);
+                }
+            }
+            return;
+        }
+        // Keystore save failed: clear any stale keystore copies so they cannot shadow the 0600 file fallback.
+        osKeystoreDelete(store.service, pairAcct);
+        osKeystoreDelete(store.service, resAcct);
+    }
+    using _shield = Task.shield();
+    lockStoreFile(store.filePath);
+    try {
+        let doc = readStoreFileStrict(store);
+        let next: Vec<StoredToken> = [];
+        for (const t of doc.tokens) {
+            if (!(t.resource === token.resource && t.issuer === token.issuer)) { next.push(t); }
+        }
+        next.push(token);
+        doc.tokens = next;
+        writeStoreFile(store, doc);
+    } finally {
+        unlockStoreFile(store.filePath);
+    }
+}
+
+/** Removes stored OAuth token(s) for canonical MCP server RESOURCE (and optional ISSUER) from both keystore and file. */
+export function deleteToken(store: TokenStore, resource: string, issuer: string = ""): void throws string {
+    if (store.useOsKeystore) {
+        const resAcct = keystoreAccountFor("tokr", resource);
+        const latestRaw = osKeystoreLoad(store.service, resAcct);
+        let latestIssuer = "";
+        if (latestRaw !== undefined) {
+            const d = decodeStoreDocStrict(latestRaw!);
+            if (d !== undefined && d!.tokens.length > 0) { latestIssuer = d!.tokens[0].issuer; }
+        }
+        if (issuer !== "") {
+            osKeystoreDelete(store.service, keystoreAccountFor("tok", `${resource}\u0000${issuer}`));
+            if (latestIssuer === issuer) { osKeystoreDelete(store.service, resAcct); }
+        } else {
+            if (latestIssuer !== "") {
+                osKeystoreDelete(store.service, keystoreAccountFor("tok", `${resource}\u0000${latestIssuer}`));
+            }
+            osKeystoreDelete(store.service, resAcct);
+        }
+    }
+    if (!sys.exists(store.filePath)) { return; }
+    using _shield = Task.shield();
+    lockStoreFile(store.filePath);
+    try {
+        let doc = readStoreFileStrict(store);
+        doc.tokens = doc.tokens.filter(t => !(t.resource === resource && (issuer === "" || t.issuer === issuer)));
+        writeStoreFile(store, doc);
+    } finally {
+        unlockStoreFile(store.filePath);
+    }
+}
+
+/** Loads a cached Dynamic Client Registration strictly bound to ISSUER (never reused across issuers). */
+export function loadClientRegistration(store: TokenStore, issuer: string): Option<ClientRegistration> {
+    if (store.useOsKeystore) {
+        const raw = osKeystoreLoad(store.service, keystoreAccountFor("cli", issuer));
+        if (raw !== undefined) {
+            const d = decodeStoreDocStrict(raw!);
+            if (d !== undefined && d!.clients.length > 0 && d!.clients[0].issuer === issuer) { return d!.clients[0]; }
+        }
+    }
+    const doc = readStoreFileBestEffort(store);
+    for (const c of doc.clients) {
+        if (c.issuer === issuer) { return c; }
+    }
+    return undefined;
+}
+
+/** Persists a Dynamic Client Registration keyed by its issuing authorization server (`reg.issuer`). */
+export function saveClientRegistration(store: TokenStore, reg: ClientRegistration): void throws string {
+    const acct = keystoreAccountFor("cli", reg.issuer);
+    if (store.useOsKeystore) {
+        const single: StoreDoc = { tokens: [], clients: [reg], secretsKeys: [], secretsValues: [] };
+        if (osKeystoreSave(store.service, acct, encodeStoreDoc(single))) {
+            if (sys.exists(store.filePath)) {
+                using _shield = Task.shield();
+                lockStoreFile(store.filePath);
+                try {
+                    let doc = readStoreFileStrict(store);
+                    const filtered = doc.clients.filter(c => c.issuer !== reg.issuer);
+                    if (filtered.length !== doc.clients.length) {
+                        doc.clients = filtered;
+                        writeStoreFile(store, doc);
+                    }
+                } finally {
+                    unlockStoreFile(store.filePath);
+                }
+            }
+            return;
+        }
+        osKeystoreDelete(store.service, acct);
+    }
+    using _shield = Task.shield();
+    lockStoreFile(store.filePath);
+    try {
+        let doc = readStoreFileStrict(store);
+        doc.clients = doc.clients.filter(c => c.issuer !== reg.issuer);
+        doc.clients.push(reg);
+        writeStoreFile(store, doc);
+    } finally {
+        unlockStoreFile(store.filePath);
+    }
+}
+
+/** Saves an arbitrary MCP credential/secret under NAME in OS keystore or atomic 0600 file (never plaintext config). */
+export function saveSecret(store: TokenStore, name: string, value: string): void throws string {
+    if (name.trim() === "") { throw "Secret name must not be empty."; }
+    const acct = keystoreAccountFor("sec", name);
+    if (store.useOsKeystore) {
+        if (osKeystoreSave(store.service, acct, value)) {
+            if (sys.exists(store.filePath)) {
+                using _shield = Task.shield();
+                lockStoreFile(store.filePath);
+                try {
+                    let doc = readStoreFileStrict(store);
+                    const idx = doc.secretsKeys.indexOf(name);
+                    if (idx >= 0) {
+                        let nk: Vec<string> = [];
+                        let nv: Vec<string> = [];
+                        for (let i: i64 = 0; i < doc.secretsKeys.length; i++) {
+                            if (i !== idx) { nk.push(doc.secretsKeys[i]); nv.push(doc.secretsValues[i]); }
+                        }
+                        doc.secretsKeys = nk;
+                        doc.secretsValues = nv;
+                        writeStoreFile(store, doc);
+                    }
+                } finally {
+                    unlockStoreFile(store.filePath);
+                }
+            }
+            return;
+        }
+        osKeystoreDelete(store.service, acct);
+    }
+    using _shield = Task.shield();
+    lockStoreFile(store.filePath);
+    try {
+        let doc = readStoreFileStrict(store);
+        const idx = doc.secretsKeys.indexOf(name);
+        if (idx >= 0) {
+            doc.secretsValues[idx] = value;
+        } else {
+            doc.secretsKeys.push(name);
+            doc.secretsValues.push(value);
+        }
+        writeStoreFile(store, doc);
+    } finally {
+        unlockStoreFile(store.filePath);
+    }
+}
+
+/** Loads a previously saved MCP secret by NAME from OS keystore or atomic 0600 store. */
+export function loadSecret(store: TokenStore, name: string): Option<string> {
+    if (store.useOsKeystore) {
+        const got = osKeystoreLoad(store.service, keystoreAccountFor("sec", name));
+        if (got !== undefined) { return got; }
+    }
+    const doc = readStoreFileBestEffort(store);
+    const idx = doc.secretsKeys.indexOf(name);
+    return idx >= 0 ? doc.secretsValues[idx] : undefined;
+}
+
+/** Deletes a saved MCP secret by NAME from OS keystore and 0600 store. */
+export function deleteSecret(store: TokenStore, name: string): void throws string {
+    if (store.useOsKeystore) { osKeystoreDelete(store.service, keystoreAccountFor("sec", name)); }
+    if (!sys.exists(store.filePath)) { return; }
+    using _shield = Task.shield();
+    lockStoreFile(store.filePath);
+    try {
+        let doc = readStoreFileStrict(store);
+        let nextKeys: Vec<string> = [];
+        let nextVals: Vec<string> = [];
+        for (let i: i64 = 0; i < doc.secretsKeys.length; i++) {
+            if (doc.secretsKeys[i] !== name) {
+                nextKeys.push(doc.secretsKeys[i]);
+                nextVals.push(doc.secretsValues[i]);
+            }
+        }
+        doc.secretsKeys = nextKeys;
+        doc.secretsValues = nextVals;
+        writeStoreFile(store, doc);
+    } finally {
+        unlockStoreFile(store.filePath);
+    }
+}
+
+// ---- Client Registration (Pre-registered > CIMD > DCR native, issuer-bound) -------------------------------------
+
+function validCimdUrl(url: string): bool {
+    if (url.includes("#") || hasControlBytes(url)) { return false; }
+    const parsed = Http.url(url);
+    if (parsed === undefined || !parsed!.secure) { return false; }
+    const qIdx = parsed!.target.byteIndexOf("?");
+    const path = qIdx >= 0 ? parsed!.target.byteSlice(0, qIdx) : parsed!.target;
+    return path !== "" && path !== "/";
+}
+
+/** Resolves OAuth client credentials for ASMETA following MCP 2026-07-28 priority:
+ * 1) Pre-registered (enforcing mandatory issuer binding), 2) Client ID Metadata Document,
+ * 3) Issuer-bound DCR (`application_type: "native"`). */
+export function resolveClient(
+    asMeta: AuthServerMeta, redirectUri: string, opts: OAuthOptions, store: TokenStore
+): ClientRegistration throws string {
+    const inside = opts.inside ?? false;
+    const preId = (opts.clientId ?? "").trim();
+    if (preId !== "") {
+        const boundIssuer = (opts.issuer ?? "").trim();
+        if (boundIssuer === "") {
+            throw `Pre-registered OAuth clientId requires an explicit issuer binding (expected "${asMeta.issuer}").`;
+        }
+        if (boundIssuer !== asMeta.issuer) {
+            throw `Pre-registered OAuth client is bound to issuer "${boundIssuer}", not "${asMeta.issuer}".`;
+        }
+        return { issuer: asMeta.issuer, clientId: preId, clientSecret: opts.clientSecret ?? "", redirectUri };
+    }
+    const cimd = (opts.clientMetadataUrl ?? "").trim();
+    if (cimd !== "" && asMeta.clientIdMetadataDocumentSupported) {
+        if (!validCimdUrl(cimd)) {
+            throw `Invalid Client ID Metadata Document URL (must be https:// with a path and no fragment): ${cleanErrorDetail(cimd, 160)}`;
+        }
+        return { issuer: asMeta.issuer, clientId: cimd, clientSecret: "", redirectUri };
+    }
+    const cached = loadClientRegistration(store, asMeta.issuer);
+    if (cached !== undefined && cached!.issuer === asMeta.issuer && cached!.redirectUri === redirectUri) {
+        return cached!;
+    }
+    if (asMeta.registrationEndpoint === "") {
+        throw `Authorization server ${asMeta.issuer} does not support dynamic client registration; configure a pre-registered clientId (with issuer) or Client ID Metadata Document.`;
+    }
+    const clientName = (opts.clientName ?? "").trim() !== "" ? opts.clientName!.trim() : "vok";
+    const regBody: JsonValue = {
+        kind: "object",
+        keys: ["client_name", "application_type", "redirect_uris", "grant_types", "response_types", "token_endpoint_auth_method"],
+        values: [
+            { kind: "string", value: clientName },
+            { kind: "string", value: "native" },
+            { kind: "array", items: [{ kind: "string", value: redirectUri }] },
+            { kind: "array", items: [{ kind: "string", value: "authorization_code" }, { kind: "string", value: "refresh_token" }] },
+            { kind: "array", items: [{ kind: "string", value: "code" }] },
+            { kind: "string", value: "none" }
+        ]
+    };
+    const resp = fetchOAuth(
+        "POST",
+        asMeta.registrationEndpoint,
+        [{ name: "content-type", value: "application/json" }, { name: "accept", value: "application/json" }],
+        utf8(Json.stringify(regBody)),
+        inside,
+        "client registration"
+    );
+    const j = Json.parseBytes(resp.body).maybe();
+    if (resp.status < 200 || resp.status >= 300 || j === undefined || !j!.isObject()) {
+        const why = j !== undefined ? cleanErrorDetail(j!.field("error_description").text(), 240) : "";
+        throw why !== "" ? `OAuth client registration failed: ${why}` : `OAuth client registration failed: HTTP ${resp.status}.`;
+    }
+    const cid = j!.field("client_id").text().trim();
+    if (cid === "") { throw "OAuth client registration returned no client_id."; }
+    const reg: ClientRegistration = {
+        issuer: asMeta.issuer,
+        clientId: cid,
+        clientSecret: j!.field("client_secret").text(),
+        redirectUri
+    };
+    saveClientRegistration(store, reg);
+    return reg;
+}
+
+// ---- Scope selection, PKCE S256, RFC 8707 resource, RFC 9207 iss validation, token exchange/refresh -------------
+
+function splitScopes(raw: string): Vec<string> {
+    let out: Vec<string> = [];
+    for (const part of raw.replaceAll("\t", " ").split(" ")) {
+        const s = part.trim();
+        if (s !== "" && !out.includes(s)) { out.push(s); }
+    }
+    return out;
+}
+
+/** Selects OAuth scopes following MCP 2026-07-28 priority:
+ * 1) `WWW-Authenticate` `scope` (unioned with `previousScopes` on step-up), 2) PRM `scopes_supported`, else omitted;
+ * adds `offline_access` when advertised by the authorization server for refresh tokens. */
+export function selectScopes(
+    challengeScope: string, prmScopes: Vec<string>, asScopes: Vec<string>, previousScopes: Vec<string> = []
+): string {
+    let chosen: Vec<string> = [];
+    for (const s of previousScopes) {
+        const t = s.trim();
+        if (t !== "" && !chosen.includes(t)) { chosen.push(t); }
+    }
+    const challenged = splitScopes(challengeScope);
+    if (challenged.length > 0) {
+        for (const s of challenged) { if (!chosen.includes(s)) { chosen.push(s); } }
+    } else if (chosen.length === 0) {
+        for (const s of prmScopes) {
+            const t = s.trim();
+            if (t !== "" && !chosen.includes(t)) { chosen.push(t); }
+        }
+    }
+    if (asScopes.includes("offline_access") && !chosen.includes("offline_access")) {
+        chosen.push("offline_access");
+    }
+    return chosen.join(" ");
+}
+
+/** Starts an OAuth 2.1 PKCE S256 authorization flow, recording the validated `issuer` for RFC 9207 validation. */
+export function startAuthFlow(
+    serverUrl: string, asMeta: AuthServerMeta, client: ClientRegistration, scope: string, inside: bool = false
+): PendingAuth throws string {
+    const resource = canonicalResourceUri(serverUrl, inside);
+    const verifier = Text.base64UrlEncode(Crypto.randomBytes(48));
+    const challenge = Text.base64UrlEncode(Crypto.sha256(utf8(verifier)));
+    const state = Text.base64UrlEncode(Crypto.randomBytes(24));
+    let names = [
+        "response_type", "client_id", "redirect_uri", "code_challenge", "code_challenge_method", "state", "resource"
+    ];
+    let values = ["code", client.clientId, client.redirectUri, challenge, "S256", state, resource];
+    if (scope.trim() !== "") { names.push("scope"); values.push(scope.trim()); }
+    const sep = asMeta.authorizationEndpoint.includes("?") ? "&" : "?";
+    const authorizationUrl = `${asMeta.authorizationEndpoint}${sep}${Http.Params(names, values).text()}`;
+    return {
+        resource,
+        issuer: asMeta.issuer,
+        issParameterSupported: asMeta.issParameterSupported,
+        tokenEndpoint: asMeta.tokenEndpoint,
+        clientId: client.clientId,
+        clientSecret: client.clientSecret,
+        redirectUri: client.redirectUri,
+        verifier,
+        state,
+        scope: scope.trim(),
+        authorizationUrl
+    };
+}
+
+function queryHasParam(q: Http.Params, name: string): bool {
+    return q.names.includes(name);
+}
+
+/** Validates an OAuth 2.1 authorization callback per RFC 9207 Section 2.4 and OAuth 2.1 state/duplicate checks.
+ * Returns the authorization `code`. Rejects duplicate params and `iss` mismatches without exposing error details. */
+export function validateCallback(pending: PendingAuth, query: Http.Params): string throws string {
+    for (const p of ["iss", "state", "code", "error", "error_description", "error_uri"]) {
+        if (query.all(p).length > 1) {
+            throw `OAuth authorization callback rejected: duplicate "${p}" parameter.`;
+        }
+    }
+    const hasIss = queryHasParam(query, "iss");
+    const gotIss = query.get("iss");
+    // RFC 9207 Section 2.4: exact simple string comparison (no normalization!), enforced even on error responses.
+    if (pending.issParameterSupported) {
+        if (!hasIss || gotIss !== pending.issuer) {
+            throw "OAuth authorization callback rejected: missing or mismatched issuer (RFC 9207).";
+        }
+    } else if (hasIss && gotIss !== pending.issuer) {
+        throw "OAuth authorization callback rejected: mismatched issuer (RFC 9207).";
+    }
+    if (!queryHasParam(query, "state") || query.get("state") !== pending.state) {
+        throw "OAuth authorization callback rejected: invalid or missing state.";
+    }
+    const err = cleanErrorDetail(query.get("error"), 80);
+    if (err !== "") {
+        const desc = cleanErrorDetail(query.get("error_description"), 240);
+        throw desc !== "" ? `OAuth authorization denied (${err}): ${desc}` : `OAuth authorization denied: ${err}`;
+    }
+    const code = query.get("code").trim();
+    if (code === "") { throw "OAuth authorization callback did not include an authorization code."; }
+    return code;
+}
+
+function parseTokenReply(
+    resp: Http.Response, resource: string, issuer: string, tokenEndpoint: string,
+    clientId: string, clientSecret: string, fallbackRefresh: string, fallbackScope: string
+): StoredToken throws string {
+    const j = Json.parseBytes(resp.body).maybe();
+    if (resp.status < 200 || resp.status >= 300 || j === undefined || !j!.isObject()) {
+        const code = j !== undefined ? cleanErrorDetail(j!.field("error").text(), 80) : "";
+        const desc = j !== undefined ? cleanErrorDetail(j!.field("error_description").text(), 240) : "";
+        const detail = desc !== "" ? desc : (code !== "" ? code : `HTTP ${resp.status}`);
+        throw `OAuth token request failed: ${detail}`;
+    }
+    const accessToken = j!.field("access_token").text().trim();
+    if (accessToken === "") { throw "OAuth token response omitted access_token."; }
+    const tokenType = j!.field("token_type").text().trim().asciiLowerCase();
+    if (tokenType !== "bearer") {
+        throw `Unsupported OAuth token_type "${cleanErrorDetail(tokenType, 40)}" (expected Bearer).`;
+    }
+    const newRefresh = j!.field("refresh_token").text().trim();
+    const scope = j!.field("scope").text().trim();
+    const rawLife = j!.field("expires_in").integerOr(3600);
+    const life = rawLife <= 0 ? 300 : Math.minI64(rawLife, MOST_LIFE_SEC);
+    return {
+        resource,
+        issuer,
+        tokenEndpoint,
+        clientId,
+        clientSecret,
+        accessToken,
+        refreshToken: newRefresh !== "" ? newRefresh : fallbackRefresh,
+        scope: scope !== "" ? scope : fallbackScope,
+        expiresAt: sys.time() + life * 1000
+    };
+}
+
+/** Exchanges an authorization CODE for access/refresh tokens using PKCE `code_verifier` and RFC 8707 `resource`. */
+export function exchangeCode(pending: PendingAuth, code: string, inside: bool = false): StoredToken throws string {
+    let names = ["grant_type", "code", "redirect_uri", "client_id", "code_verifier", "resource"];
+    let values = ["authorization_code", code, pending.redirectUri, pending.clientId, pending.verifier, pending.resource];
+    if (pending.clientSecret !== "") { names.push("client_secret"); values.push(pending.clientSecret); }
+    const resp = fetchOAuth(
+        "POST",
+        pending.tokenEndpoint,
+        [
+            { name: "content-type", value: "application/x-www-form-urlencoded" },
+            { name: "accept", value: "application/json" }
+        ],
+        utf8(Http.Params(names, values).text()),
+        inside,
+        "token exchange"
+    );
+    return parseTokenReply(
+        resp, pending.resource, pending.issuer, pending.tokenEndpoint,
+        pending.clientId, pending.clientSecret, "", pending.scope
+    );
+}
+
+/** Refreshes an expired StoredToken using `refresh_token` and RFC 8707 `resource`, rotating the refresh token if returned. */
+export function refreshStoredToken(token: StoredToken, inside: bool = false): StoredToken throws string {
+    if (token.refreshToken === "") {
+        throw `OAuth token for ${token.resource} expired and has no refresh_token; sign in again.`;
+    }
+    if (token.tokenEndpoint === "") {
+        throw `OAuth token for ${token.resource} has no tokenEndpoint; sign in again.`;
+    }
+    let names = ["grant_type", "refresh_token", "client_id", "resource"];
+    let values = ["refresh_token", token.refreshToken, token.clientId, token.resource];
+    if (token.clientSecret !== "") { names.push("client_secret"); values.push(token.clientSecret); }
+    const resp = fetchOAuth(
+        "POST",
+        token.tokenEndpoint,
+        [
+            { name: "content-type", value: "application/x-www-form-urlencoded" },
+            { name: "accept", value: "application/json" }
+        ],
+        utf8(Http.Params(names, values).text()),
+        inside,
+        "token refresh"
+    );
+    return parseTokenReply(
+        resp, token.resource, token.issuer, token.tokenEndpoint,
+        token.clientId, token.clientSecret, token.refreshToken, token.scope
+    );
+}
+
+function tokenNeedsRefresh(tok: StoredToken, rejectedToken: string): bool {
+    return tok.accessToken === ""
+        || (rejectedToken !== "" && tok.accessToken === rejectedToken)
+        || tok.expiresAt <= sys.time() + REFRESH_SKEW_MS;
+}
+
+/** Returns a valid access token for SERVERURL from STORE, serializing refreshes across tasks and processes
+ * via a per-resource lock file so concurrent 401s never race OAuth 2.1 refresh-token rotation.
+ * Returns undefined when no token is stored. */
+export function validAccessToken(
+    store: TokenStore, serverUrl: string, rejectedToken: string = "", inside: bool = false
+): Option<StoredToken> throws string {
+    const resource = canonicalResourceUri(serverUrl, inside);
+    const existing = loadToken(store, resource);
+    if (existing === undefined) { return undefined; }
+    if (!tokenNeedsRefresh(existing!, rejectedToken)) { return existing; }
+    const lockBase = `${store.filePath}.refresh-${Text.base64UrlEncode(Crypto.sha256(utf8(resource))).byteSlice(0, 16)}`;
+    using _shield = Task.shield();
+    lockStoreFile(lockBase);
+    try {
+        // Re-check after acquiring lock: another task or process may have already rotated the token.
+        const latest = loadToken(store, resource);
+        if (latest === undefined) { return undefined; }
+        if (!tokenNeedsRefresh(latest!, rejectedToken)) { return latest; }
+        if (latest!.refreshToken === "") { return undefined; }
+        const refreshed = refreshStoredToken(latest!, inside);
+        saveToken(store, refreshed);
+        return refreshed;
+    } finally {
+        unlockStoreFile(lockBase);
+    }
+}
+
+const CALLBACK_OK_HTML = "<h1>Signed in</h1><p>MCP authorization complete. You may close this tab.</p>";
+const CALLBACK_ERR_HTML = "<h1>Authorization failed</h1><p>Return to Vok for details.</p>";
+
+/** Executes the full MCP 2026-07-28 OAuth 2.1 browser sign-in flow over a loopback callback listener:
+ * RFC 9728 PRM discovery -> RFC 8414/OIDC AS discovery -> issuer-bound client registration -> PKCE S256 + RFC 8707
+ * authorization -> RFC 9207 `iss` + `state` callback validation -> code exchange -> keystore/0600 save. */
+export function signIn(serverUrl: string, store: TokenStore, opts: OAuthOptions = {}): StoredToken throws string {
+    const inside = opts.inside ?? false;
+    const prm = discoverProtectedResource(serverUrl, opts.challenge, inside);
+    let chosenIssuer = prm.authorizationServers[0];
+    const requestedIssuer = (opts.issuer ?? "").trim();
+    if (requestedIssuer !== "") {
+        if (!prm.authorizationServers.includes(requestedIssuer)) {
+            throw `Configured issuer "${requestedIssuer}" is not listed in Protected Resource Metadata.`;
+        }
+        chosenIssuer = requestedIssuer;
+    }
+    const asMeta = discoverAuthServer(chosenIssuer, inside);
+
+    const listener = sys.listen("127.0.0.1", 0).maybe();
+    if (listener === undefined) { throw "Could not bind loopback listener for OAuth callback."; }
+    try {
+        const redirectUri = `http://127.0.0.1:${listener!.port()}/callback`;
+        const client = resolveClient(asMeta, redirectUri, opts, store);
+        const challengeScope = opts.challenge !== undefined ? opts.challenge!.scope : "";
+        const scope = selectScopes(challengeScope, prm.scopesSupported, asMeta.scopesSupported, opts.previousScopes ?? []);
+        const pending = startAuthFlow(serverUrl, asMeta, client, scope, inside);
+
+        const got = Task.channel<Vec<string>>(1);
+        const done = Task.atomic(0);
+        const served = (req: Http.Request): Http.Response => {
+            const qIdx = req.path.byteIndexOf("?");
+            const pathOnly = qIdx >= 0 ? req.path.byteSlice(0, qIdx) : req.path;
+            if (req.method !== "GET" || pathOnly !== "/callback") {
+                return Http.text(404, "Not found.");
+            }
+            const q = Http.queryOf(req);
+            // Ignore unauthenticated/stale-tab hits without our secret state so drive-by requests cannot abort sign-in.
+            if (q.all("state").length !== 1 || q.get("state") !== pending.state) {
+                return Http.text(400, "Expired or invalid OAuth state.");
+            }
+            try {
+                const code = validateCallback(pending, q);
+                if (done.compareExchange(0, 1)) { void Task.trySend(got, [code, ""]); }
+                return Http.html(200, utf8(CALLBACK_OK_HTML));
+            } catch (why) {
+                if (done.compareExchange(0, 1)) { void Task.trySend(got, ["", why]); }
+                return Http.html(400, utf8(CALLBACK_ERR_HTML));
+            }
+        };
+        const serverTask = Task.spawn((): i64 => { try { Http.serve(listener!, served); } catch {} return 0; });
+        try {
+            if (opts.onAuthUrl !== undefined) { opts.onAuthUrl!(pending.authorizationUrl); }
+            if (opts.openBrowser ?? true) { Signin.openBrowser(pending.authorizationUrl); }
+            const waitMs = (opts.timeoutMs ?? 0) > 0 ? opts.timeoutMs! : 300000;
+            const answer = Task.within(waitMs, (): Option<Vec<string>> => Task.receive(got)).valueOr(undefined);
+            if (answer !== undefined) { Task.sleep(30); }
+            if (answer === undefined) { throw `OAuth sign-in for ${pending.resource} timed out.`; }
+            if (answer![1] !== "") { throw answer![1]; }
+            const token = exchangeCode(pending, answer![0], inside);
+            saveToken(store, token);
+            return token;
+        } finally {
+            Task.cancel(serverTask);
+            try { Task.join(serverTask); } catch {}
+        }
+    } finally {
+        listener!.dispose();
+    }
+}
