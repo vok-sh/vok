@@ -6,6 +6,9 @@ description: "Use vok agent: a coding agent in the terminal or in your editor, w
 `vok agent` works on the code of a folder with a model that you choose. It reads, searches and changes files, runs
 commands, keeps a plan for longer work, and searches the web. It is a preview: its options can still change.
 
+This guide describes the version after 0.6.2. In 0.6.2 the agent has fewer options: `vok agent --help` lists those of your
+version.
+
 ## Choose a model
 
 The agent needs a model that can call tools, behind an OpenAI-compatible address. Set it once:
