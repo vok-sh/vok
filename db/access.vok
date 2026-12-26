@@ -108,6 +108,7 @@ export type Command =
         expected: i64;
     }
     | {kind: "read"; session: Token; definition: Definition;}
+    | {kind: "fetch"; session: Token; definition: Definition; rows: i64; bytes: i64; out: Task.Cell<Vec<Reply>>;}
     | {kind: "page"; session: Token; reader: Token; rows: i64; bytes: i64;}
     | {kind: "write"; session: Token; statements: Vec<Statement>; params: Vec<Value>;}
     | {kind: "apply"; session: Token; statements: Vec<Statement>; params: Vec<Value>; basis: Position;}
@@ -256,6 +257,7 @@ export type Desk = {
     watches: Vec<Watch>;
     next: i64;
     plans: Map<string, Cached>;
+    standing: Option<Conn>;
 };
 /** An actor serving calls directly from its crossing channel (`desk.endpoint._calls`), with no relay task or socketpair.
  * `running` holds only requests taken from `_calls` that have not yet been answered or handed to `dataReplies`, so `abort`
@@ -306,7 +308,8 @@ export function mailbox(): Actor throws DbError {
         [],
         [],
         1,
-        new Map<string, Cached>()
+        new Map<string, Cached>(),
+        undefined
     ), running: Memory.create<Vec<Request>>([]), stream: undefined, ended: false };
 }
 /** An embedded database: the data actor in this process, on the database in
@@ -635,12 +638,11 @@ export function native(connection: Connection, identity: string, lane: Option<La
                 const here = own.fetch(d, rows, bytes);
                 if (here !== undefined) { return here; }
             }
-            return
-                {
-                    opened: connection.endpoint.call({ kind: "read", session: connection.token, definition: d }),
-                    first: []
-                }
-            ;
+            const out = Task.cell<Vec<Reply>>([]);
+            const opened = connection.endpoint.call({
+                kind: "fetch", session: connection.token, definition: d, rows, bytes, out
+            });
+            return { opened, first: out.load() };
         },
         (reader, rows, bytes) => {
             const own = lane;
@@ -752,7 +754,7 @@ export function lane(connection: Connection): Lane {
     }
     // Its tokens are proved by a key of its own, so none of them names a reader of the actor (Lane.holds).
     const key = hmacSha256(connection.token._proof, utf8("lane"));
-    const desk = Desk(deskConfig(authority), connection.endpoint, key, sessions, [], [], 1, new Map<string, Cached>());
+    const desk = Desk(deskConfig(authority), connection.endpoint, key, sessions, [], [], 1, new Map<string, Cached>(), undefined);
     const answers = noAnswers(0);
     const state: LaneState = {
         desk, engine: detached(), at: 0, pin: -1, reads: undefined, off: sessions.length === 0, answers, point: undefined,
@@ -868,7 +870,7 @@ function Lane.fetchHere(self: Lane, definition: Definition, rows: i64, bytes: i6
             let failure: Option<DbError> = undefined;
             let point: Option<Opening> = undefined;
             try {
-                point = pointOpening(state, storage, reads.policy, token, definition, given);
+                point = pointOpening(state, storage, reads.policy, token, definition, given, rows, bytes);
             } catch (error) {
                 failure = error;
             }
@@ -936,28 +938,43 @@ function pointOpening(
     policy: ResourcePolicy,
     session: Token,
     definition: Definition,
-    given: Definition
+    given: Definition,
+    rows: i64,
+    bytes: i64
 ): Option<Opening> throws DbError {
-    if (given.sql === "" || definition.meaning.length > 0 || state.desk.sessions.length !== 1) { return undefined; }
+    if (
+        given.sql === ""
+            || definition.meaning.length > 0
+            || state.desk.sessions.length !== 1
+            || rows < 1
+            || bytes < 1
+    ) {
+        return undefined;
+    }
     let prepared = beginRead(state.desk, state.engine, storage, session, definition, given, undefined, state.point);
     let conn = prepared.conn;
-    let rows: Option<Rows> = undefined;
+    let answer: Option<Rows> = undefined;
     let failure: Option<DbError> = undefined;
     const position = boundary(state.engine.history, conn.tx.snapshot);
     try {
-        rows = conn.pointRows(
+        answer = conn.fastRows(
             state.engine, prepared.given.tree, prepared.given.values, storage, policy, executionBudget(policy)
         );
     } catch (error) { failure = error; }
     prepared.conn = conn;
     state.point = endRead(state.desk, state.engine, prepared);
     if (failure !== undefined) { throw failure; }
-    if (rows === undefined) { return undefined; }
-    const found = rows;
+    if (answer === undefined) { return undefined; }
+    const found = answer;
     if (definition.outputs.length > 0) { Typed.checkColumns(definition.outputs, found.columns, found.types); }
+    const takeRows = rows > state.desk.config.budget.outputRows ? state.desk.config.budget.outputRows : rows;
+    const takeBytes = bytes > PAGE_MOST_BYTES ? PAGE_MOST_BYTES : bytes;
     let first: Vec<Reply> = [];
     if (found.rows.length > 0) {
-        first.push(Reply.batch(batchOfValues(found.rows, found.columns.length, found.types), position));
+        if (found.rows.length > takeRows) { return undefined; }
+        const batch = batchOfValues(found.rows, found.columns.length, found.types);
+        if (chargedBatch(batch) > takeBytes) { return undefined; }
+        first.push(Reply.batch(batch, position));
     }
     first.push(Reply.done(position));
     return { opened: Reply.opened(token(state.desk), found.columns, found.types, position), first };
@@ -1605,6 +1622,95 @@ function read(
 ): Reply throws DbError {
     return readPrinted(actor, e, storage, policy, session, definition, printedDefinition(definition), transaction);
 }
+/** Single-roundtrip read on the actor: runs cached point/search fast shapes directly on Desk.standing with no stored
+ * cursor, else opens a retained reader and pre-polls its first page (+ done & retire when it fits in one page). */
+function fetchRead(
+    actor: mut Desk,
+    e: mut Engine,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    session: Token,
+    definition: Definition,
+    rows: i64,
+    bytes: i64,
+    out: Task.Cell<Vec<Reply>>
+): Reply throws DbError {
+    const given = printedDefinition(definition);
+    if (given.sql !== "" && definition.meaning.length === 0 && rows >= 1 && bytes >= 1) {
+        const auth = principal(actor, e, session);
+        checkedDefinition(definition);
+        requireCertificate(e, auth, definition, storage);
+        idleSession(actor, session);
+        let held = actor.standing;
+        if (held !== undefined && (held.role !== auth.role || held.broken !== "" || held.failedStored.length > 0)) {
+            let old = held!;
+            try {
+                old.closeStored(e, storage);
+            } catch (error) {
+                actor.standing = old;
+                throw error;
+            }
+            held = undefined;
+            actor.standing = undefined;
+        }
+        let prepared = beginRead(actor, e, storage, session, definition, given, undefined, held);
+        // Keep standing visible on Desk so Actor.endFaulted can abandon tx and close standing leases on a runtime fault.
+        actor.standing = prepared.conn;
+        let conn = prepared.conn;
+        let fast: Option<Rows> = undefined;
+        let failure: Option<DbError> = undefined;
+        const position = boundary(e.history, conn.tx.snapshot);
+        try {
+            fast = conn.fastRows(
+                e, prepared.given.tree, prepared.given.values, storage, policy, executionBudget(policy)
+            );
+        } catch (error) { failure = error; }
+        prepared.conn = conn;
+        actor.standing = endRead(actor, e, prepared);
+        if (failure !== undefined) { throw failure; }
+        if (fast !== undefined) {
+            const found = fast;
+            if (definition.outputs.length > 0) { Typed.checkColumns(definition.outputs, found.columns, found.types); }
+            const takeRows = rows > actor.config.budget.outputRows ? actor.config.budget.outputRows : rows;
+            const takeBytes = bytes > PAGE_MOST_BYTES ? PAGE_MOST_BYTES : bytes;
+            let fits = found.rows.length <= takeRows;
+            let first: Vec<Reply> = [];
+            if (fits && found.rows.length > 0) {
+                const batch = batchOfValues(found.rows, found.columns.length, found.types);
+                if (chargedBatch(batch) > takeBytes) { fits = false; }
+                else { first.push(Reply.batch(batch, position)); }
+            }
+            if (fits) {
+                first.push(Reply.done(position));
+                out.store(first);
+                return Reply.opened(token(actor), found.columns, found.types, position);
+            }
+        }
+    }
+    const opened = readPrinted(actor, e, storage, policy, session, definition, given, undefined);
+    if (opened.kind === "opened" && rows >= 1 && bytes >= 1) {
+        const takeRows = rows > actor.config.budget.outputRows ? actor.config.budget.outputRows : rows;
+        const takeBytes = bytes > PAGE_MOST_BYTES ? PAGE_MOST_BYTES : bytes;
+        const reader = opened.reader;
+        let first: Vec<Reply> = [];
+        let more = true;
+        while (more && first.length < 2) {
+            let polled: Option<Reply> = undefined;
+            let failure: Option<DbError> = undefined;
+            try { polled = page(actor, e, storage, session, reader, takeRows, takeBytes, undefined); } catch (error) {
+                failure = error;
+                try { retire(actor, e, storage, session, reader); } catch {}
+            }
+            if (failure !== undefined) { throw failure; }
+            const reply = polled!;
+            more = reply.kind === "batch";
+            first.push(reply);
+            if (reply.kind === "done") { retire(actor, e, storage, session, reader); }
+        }
+        out.store(first);
+    }
+    return opened;
+}
 /** The statement owner shared by point delivery and retained cursors: admission, canonical plan cache and snapshot.
  * Only delivery differs; endRead returns the cache and the transaction to their owners after either physical path. */
 type ReadStatement = { conn: Conn; given: Definition; sessionIndex: i64; plans: Map<string, Cached>; };
@@ -2081,6 +2187,7 @@ export const PAGE_MOST_BYTES: i64 = 67108864;
 export function Command.pageBytes(self: Command): i64 {
     switch (self.kind) {
         case "page": { const bytes = self.bytes; return bytes; }
+        case "fetch": { const bytes = self.bytes; return bytes; }
         case "transaction": {
             const op = self.operation;
             if (op.kind === "page") { return op.bytes; }
@@ -2405,6 +2512,18 @@ export function Actor.dispatch(
 export function Actor.endFaulted(
     self: mut Actor, e: mut Engine, storage: mut StorageContext, command: Command
 ): void {
+    if (command.kind === "fetch") {
+        if (self.desk.standing !== undefined) {
+            let st = self.desk.standing!;
+            self.desk.standing = undefined;
+            if (self.desk.plans.size() === 0 && st.plans.size() > 0) { self.desk.plans = st.plans; }
+            e.abandon(st.tx);
+            try { st.closeStored(e, storage); } catch (error) {
+                console.log(`vokdb: the end of a faulted standing read: ${error.message}`);
+            }
+        }
+        return;
+    }
     if (command.kind !== "transaction") { return; }
     const named = command.transaction;
     if (named === undefined) { return; }
@@ -2463,6 +2582,14 @@ function Actor.perform(
         }
         case "read": { const session = command.session; const definition = command.definition;
             return read(self.desk, e, storage, policy, session, definition, undefined);
+        }
+        case "fetch": {
+            const session = command.session;
+            const definition = command.definition;
+            const rows = command.rows;
+            const bytes = command.bytes;
+            const out = command.out;
+            return fetchRead(self.desk, e, storage, policy, session, definition, rows, bytes, out);
         }
         case "frontier": { const session = command.session;
             principal(self.desk, e, session);
@@ -2715,6 +2842,11 @@ function Actor.closeReaders(
     }
     self.desk.readers = remaining;
     self.desk.watches = [];
+    if (self.desk.standing !== undefined) {
+        let standing = self.desk.standing!;
+        self.desk.standing = undefined;
+        try { standing.closeStored(e, storage); } catch (error) { if (failure === undefined) { failure = error; } }
+    }
     return failure;
 }
 /** After the actor's task failed (a fault ends it without `close`): closes `_calls` and answers every taken or queued

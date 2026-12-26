@@ -49,6 +49,8 @@ import {
     AGG,
     JOIN,
     INNER,
+    LEFT,
+    SORT,
     RECURSE,
     MATERIAL,
     PRIMARY_INDEX,
@@ -73,7 +75,8 @@ import {
     executionTrace,
     profilePlan,
     chargedBatch,
-    recordOperator
+    recordOperator,
+    orderCompare
 } from "./exec/execenv.vok";
 import {optimize, explainWith, probeKeys, mirrored} from "./exec/optimize.vok";
 import {aclOf, roleOf, rolesOf, optionBool, rolesHeld, mayExecute, runsAs} from "./catalog/acl.vok";
@@ -626,6 +629,76 @@ export function searchTopShape(r: Rel): bool {
     }
     return true;
 }
+/** Whether plan R is a direct count(*) over an optional LIMIT and pure projections of a single MATCH source. */
+function countedSearchShape(r: Rel): bool {
+    let cur = r;
+    while (cur.op === PROJECT && cur.kids.length === 1 && cur.pred.length === 0) {
+        for (const x of cur.exprs) { if (x.op !== CONST && x.op !== COL && x.op !== PARAM) { return false; } }
+        cur = cur.kids[0];
+    }
+    if (cur.op !== AGG || cur.kids.length !== 1 || cur.exprs.length > 0 || cur.pred.length > 0 || cur.aggs.length === 0) {
+        return false;
+    }
+    for (const a of cur.aggs) {
+        if (a.name !== "count" || !a.star || a.distinct || a.filter.length > 0) { return false; }
+    }
+    cur = cur.kids[0];
+    if (cur.op === LIMIT) {
+        if (cur.kids.length !== 1 || cur.pred.length > 0) { return false; }
+        for (const x of cur.limit) { if (!plainSearchExpr(x)) { return false; } }
+        for (const x of cur.offset) { if (!plainSearchExpr(x)) { return false; } }
+        cur = cur.kids[0];
+    }
+    while (cur.op === PROJECT && cur.kids.length === 1 && cur.pred.length === 0) {
+        for (const x of cur.exprs) { if (x.op !== CONST && x.op !== COL && x.op !== PARAM) { return false; } }
+        cur = cur.kids[0];
+    }
+    if ((cur.op !== SCAN && cur.op !== LOOKUP) || cur.kids.length !== 0) { return false; }
+    let foundMatch = false;
+    for (const p of cur.pred) {
+        const m = matchNode(p);
+        if (m !== undefined) {
+            if (foundMatch || m.kids.length < 3) { return false; }
+            foundMatch = true;
+        }
+        if (!plainSearchExpr(p)) { return false; }
+    }
+    if (!foundMatch) { return false; }
+    if (cur.op === LOOKUP) {
+        for (const k of cur.keys) { if (!plainSearchExpr(k)) { return false; } }
+    }
+    return true;
+}
+/** Whether plan R is a LEFT JOIN ON true of a counted MATCH query (left) with a bounded top-K MATCH search (right),
+ * wrapped in optional pure PROJECT/SORT layers (the shape of Elastic _search with track_total_hits). */
+function searchCountJoinShape(r: Rel): bool {
+    let cur = r;
+    while (cur.op === PROJECT || cur.op === SORT) {
+        if (cur.kids.length !== 1 || cur.pred.length > 0) { return false; }
+        if (cur.op === SORT) {
+            if (cur.limit.length > 0 || cur.offset.length > 0) { return false; }
+            const child = cur.kids[0];
+            for (const x of cur.exprs) {
+                if (!plainSearchExpr(x)) { return false; }
+                if (x.op === COL && x.a >= 0 && x.a < child.out.length && child.out[x.a].coll !== "") { return false; }
+                if (x.op !== COL && x.ty.kind === "text") { return false; }
+            }
+        } else {
+            for (const x of cur.exprs) { if (!plainSearchExpr(x)) { return false; } }
+        }
+        cur = cur.kids[0];
+    }
+    if (cur.op !== JOIN || cur.kind !== LEFT || cur.kids.length !== 2) { return false; }
+    if (cur.lkeys.length > 0 || cur.rkeys.length > 0) { return false; }
+    for (const p of cur.pred) {
+        if (p.op !== CONST || truth(p.v) !== 1) { return false; }
+    }
+    return countedSearchShape(cur.kids[0]) && searchTopShape(cur.kids[1]);
+}
+/** Whether plan R runs directly via Conn.searchRead on the standing owner (bounded top-K MATCH or count+top-K join). */
+export function searchFastShape(r: Rel): bool {
+    return searchTopShape(r) || searchCountJoinShape(r);
+}
 /** Work-byte charge of output header against MAXBYTES, throwing ROW_CREDIT on overflow (matches rowsWorkBytes). */
 function searchHeaderBytes(r: Rel, maxBytes: i64): i64 throws DbError {
     if (maxBytes < 0) { return 0; }
@@ -651,18 +724,14 @@ function chargeSearchRow(row: Vec<Value>, remaining: i64): i64 throws DbError {
         throw error;
     }
 }
-/** Direct execution of a bounded top-K MATCH plan inside the statement's fault boundary, charging rows as built. */
-export function Conn.searchRead(
-    self: mut Conn, e: mut Engine, ready: PreparedExecution, maxBytes: i64
-): Rows throws DbError {
-    const p = ready.plan; const ctx = ready.ctx;
-    const header = searchHeaderBytes(p.rel, maxBytes);
+/** Evaluates a bounded top-K MATCH subtree (searchTopShape), charging materialized rows against MAXBYTES. */
+function runSearchTop(env: Env, r: Rel, maxBytes: i64, header: i64): Vec<Vec<Value>> throws DbError {
+    const ctx = env.ctx;
     let layers: Vec<Rel> = [];
-    let cur = p.rel;
+    let cur = r;
     while (cur.op === PROJECT || cur.op === LIMIT) { layers.push(cur); cur = cur.kids[0]; }
-    const need = unaryNeed(p.rel, []);
+    const need = unaryNeed(r, []);
     const counting = need.length > 0 && !need.some(x => x);
-    const env: Env = { engine: e, tx: self.tx, ctx: ctx, works: [], trace: undefined };
     const res = searchRows(env, cur, need, counting, maxBytes >= 0 ? maxBytes - header : -1);
     let rows = res.rows;
     if (counting) {
@@ -705,12 +774,116 @@ export function Conn.searchRead(
         }
         idx -= 1;
     }
+    return rows;
+}
+/** Evaluates a countedSearchShape subtree (1 row of count(*) columns plus optional pure projections). */
+function runSearchCount(env: Env, r: Rel): Vec<Value> throws DbError {
+    let layers: Vec<Rel> = [];
+    let cur = r;
+    while (cur.op === PROJECT) { layers.push(cur); cur = cur.kids[0]; }
+    const n = Physical.countedSearchRows(env, cur)!;
+    let row: Vec<Value> = [];
+    for (const a of cur.aggs) { row.push({ kind: "int", v: n }); }
+    let idx = layers.length - 1;
+    while (idx >= 0) {
+        const layer = layers[idx];
+        let out: Vec<Value> = [];
+        for (const x of layer.exprs) {
+            if (x.op === COL && x.a >= 0 && x.a < row.length) { out.push(row[x.a]); }
+            else { out.push(evalRow(x, row, env.ctx)); }
+        }
+        row = out;
+        idx -= 1;
+    }
+    return row;
+}
+/** Stable in-memory sort of a bounded search result (<= SEARCH_TOP_LIMIT rows) by SORT keys. */
+function sortSearchRows(rows: Vec<Vec<Value>>, layer: Rel, ctx: Ctx): Vec<Vec<Value>> throws DbError {
+    if (rows.length <= 1) { return rows; }
+    const nk = layer.exprs.length;
+    let keys: Vec<Vec<Value>> = [];
+    for (const row of rows) {
+        let ks: Vec<Value> = [];
+        for (const x of layer.exprs) {
+            if (x.op === COL && x.a >= 0 && x.a < row.length) { ks.push(row[x.a]); }
+            else { ks.push(evalRow(x, row, ctx)); }
+        }
+        keys.push(ks);
+    }
+    let order: Vec<i64> = [];
+    for (const i of range(0, rows.length)) { order.push(i); }
+    order = order.toSorted((a, b) => {
+        const ka = keys[a]; const kb = keys[b];
+        for (const k of range(0, nk)) {
+            const c = orderCompare(ka[k], kb[k], layer.desc[k], layer.nullsFirst[k]);
+            if (c !== 0) { return c < 0; }
+        }
+        return a < b;
+    });
+    let out: Vec<Vec<Value>> = [];
+    for (const i of order) { out.push(rows[i]); }
+    return out;
+}
+/** Direct execution of a bounded top-K MATCH plan (or count+top-K join) inside the statement's fault boundary,
+ * charging rows as built. */
+export function Conn.searchRead(
+    self: mut Conn, e: mut Engine, ready: PreparedExecution, maxBytes: i64
+): Rows throws DbError {
+    const p = ready.plan; const ctx = ready.ctx;
+    const header = searchHeaderBytes(p.rel, maxBytes);
+    const env: Env = { engine: e, tx: self.tx, ctx: ctx, works: [], trace: undefined };
+    let rows: Vec<Vec<Value>> = [];
+    if (searchTopShape(p.rel)) {
+        rows = runSearchTop(env, p.rel, maxBytes, header);
+    } else {
+        let layers: Vec<Rel> = [];
+        let cur = p.rel;
+        while (cur.op === PROJECT || cur.op === SORT) { layers.push(cur); cur = cur.kids[0]; }
+        const leftRow = runSearchCount(env, cur.kids[0]);
+        const rightRows = runSearchTop(env, cur.kids[1], maxBytes, header);
+        let used = header;
+        if (rightRows.length === 0) {
+            let joined: Vec<Value> = [];
+            for (const v of leftRow) { joined.push(v); }
+            for (const k of range(0, cur.kids[1].out.length)) { joined.push({ kind: "null" }); }
+            if (maxBytes >= 0) { used += chargeSearchRow(joined, maxBytes - used); }
+            rows.push(joined);
+        } else {
+            for (const rr of rightRows) {
+                let joined: Vec<Value> = [];
+                for (const v of leftRow) { joined.push(v); }
+                for (const v of rr) { joined.push(v); }
+                if (maxBytes >= 0) { used += chargeSearchRow(joined, maxBytes - used); }
+                rows.push(joined);
+            }
+        }
+        let idx = layers.length - 1;
+        while (idx >= 0) {
+            const layer = layers[idx];
+            if (layer.op === SORT) {
+                rows = sortSearchRows(rows, layer, ctx);
+            } else {
+                let next: Vec<Vec<Value>> = []; let pUsed = header;
+                for (const row of rows) {
+                    let out: Vec<Value> = [];
+                    for (const x of layer.exprs) {
+                        if (x.op === COL && x.a >= 0 && x.a < row.length) { out.push(row[x.a]); }
+                        else { out.push(evalRow(x, row, ctx)); }
+                    }
+                    if (maxBytes >= 0) { pUsed += chargeSearchRow(out, maxBytes - pUsed); }
+                    next.push(out);
+                }
+                rows = next;
+            }
+            idx -= 1;
+        }
+    }
     let names: Vec<string> = []; let ts: Vec<Type> = [];
     for (const o of p.rel.out) { names.push(labelOf(o)); ts.push(o.ty); }
     return { columns: names, types: ts, rows: rows, affected: 0, declared: declaredOf(p.rel.out) };
 }
 /** Runs Conn.searchRead inside the statement's fault boundary (isolated) against the backing's output byte credit. */
-function Conn.isolatedSearchRead(
+export function Conn.isolatedSearchRead(
     self: mut Conn, e: mut Engine, ready: PreparedExecution, backing: mut StatementBacking
 ): Rows throws DbError {
     match (backing) {
@@ -1424,7 +1597,7 @@ export function Conn.selectDelivery(
                     && ready.plan.subs.length === 0
                     && ready.plan.calls.length === 0
                     && ready.plan.locks.length === 0
-                    && searchTopShape(ready.plan.rel)
+                    && searchFastShape(ready.plan.rel)
             ) {
                 let out: Option<Rows> = undefined; let failure: DbError | undefined = undefined;
                 try { out = self.isolatedSearchRead(e, ready, backing); } catch (error) { failure = error; }
@@ -1840,7 +2013,7 @@ export function Conn.queryBacking(
             && p.calls.length === 0
             && p.locks.length === 0
             && !p.promotes
-            && searchTopShape(p.rel)
+            && searchFastShape(p.rel)
     ) {
         const ready = self.preparePlanned(e, p, params, backing);
         if (ready === undefined) { return noRows(); }
