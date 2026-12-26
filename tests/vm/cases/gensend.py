@@ -149,3 +149,43 @@ try:
 except StopIteration as e:
     print("dc stop:", e.value)
 
+
+class CloseSub:
+    def __init__(self, log):
+        self.log = log
+    def __iter__(self):
+        return self
+    def __next__(self):
+        return "item"
+    def throw(self, typ, val=None, tb=None):
+        self.log.append("throw")
+        return "from-throw"
+    def close(self):
+        self.log.append("close")
+
+
+def delegate_close(log):
+    try:
+        yield from CloseSub(log)
+    finally:
+        log.append("outer-finally")
+
+
+clog = []
+gc = delegate_close(clog)
+print("gc:", next(gc))
+gc.close()
+print("gc log:", clog)
+
+tlog = []
+gt = delegate_close(tlog)
+print("gt:", next(gt), gt.throw(ValueError("boom")))
+gt.close()
+print("gt log:", tlog)
+
+for it in [iter([]), iter(()), iter({}), iter({}.values()), iter({}.items()), iter(set()), iter(range(1))]:
+    try:
+        it + 1
+    except TypeError as e:
+        print("iter-err:", e)
+

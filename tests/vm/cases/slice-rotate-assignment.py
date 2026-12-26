@@ -25,3 +25,10 @@ try:
 except ValueError:
     print("zero-step")
 
+big = list(range(200000))
+del big[::2]
+print(len(big), big[0], big[-1])
+big2 = list(range(200000))
+del big2[199999:0:-2]
+print(len(big2), big2[0], big2[1], big2[-1])
+

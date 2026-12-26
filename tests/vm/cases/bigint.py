@@ -49,3 +49,9 @@ try:
     pow(2, -1, 4)
 except ValueError as e:
     print("ValueError:", e)
+
+for fn in [lambda: pow(0, -1), lambda: 0 ** -1, lambda: 0.0 ** -1, lambda: pow(0.0, -2)]:
+    try:
+        fn()
+    except ZeroDivisionError as e:
+        print("ZeroDivisionError:", e)
