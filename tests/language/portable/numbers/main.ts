@@ -11,7 +11,8 @@ let h: number = 0x811c9dc5;
 h ^= 99;
 h = Math.imul(h, 0x01000193) >>> 0;
 console.log(h.toString(16));
-// A let divides as a const does, and a power of integers is a number: past 2^53 a sum rounds as a double.
+// A let divides as a const does, a bare shift is 32-bit, and a power of integers is a number: past 2^53 a sum rounds as a double.
 let count: number = 5;
 console.log(count / 2);
+console.log(1 << 40);
 console.log(2 ** 53 + 1);
