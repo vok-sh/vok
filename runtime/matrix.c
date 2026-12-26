@@ -811,10 +811,28 @@ static void nv4_block_avx512(
 }
 
 __attribute__((target("avx2,fma")))
-static inline void fp4_decode16_avx2(uint32_t w0, uint32_t w1, __m128i lut, __m256 *lo8, __m256 *hi8) {
-    const uint32_t m = 0x0F0F0F0Fu;
-    __m128i idx = _mm_set_epi32((int)((w1 >> 4) & m), (int)((w0 >> 4) & m), (int)(w1 & m), (int)(w0 & m));
-    __m128i s8 = _mm_shuffle_epi8(lut, idx);
+static inline void fp4_unpack32_avx2(
+    const uint8_t *raw, __m128i m0f,
+    __m128i *iA0, __m128i *iA1, __m128i *iB0, __m128i *iB1
+) {
+    /* Pure-SIMD nibble unpack of 32 code bytes -> 4x 16-lane index vectors (zero GPR<->XMM crossings). */
+    const __m128i v0 = _mm_loadu_si128((const __m128i *)raw);
+    const __m128i v1 = _mm_loadu_si128((const __m128i *)(raw + 16));
+    const __m128i p01 = _mm_unpacklo_epi32(v0, v1);
+    const __m128i p23 = _mm_unpackhi_epi32(v0, v1);
+    const __m128i p01_lo = _mm_and_si128(p01, m0f);
+    const __m128i p01_hi = _mm_and_si128(_mm_srli_epi16(p01, 4), m0f);
+    const __m128i p23_lo = _mm_and_si128(p23, m0f);
+    const __m128i p23_hi = _mm_and_si128(_mm_srli_epi16(p23, 4), m0f);
+    *iA0 = _mm_unpacklo_epi64(p01_lo, p01_hi);
+    *iA1 = _mm_unpackhi_epi64(p01_lo, p01_hi);
+    *iB0 = _mm_unpacklo_epi64(p23_lo, p23_hi);
+    *iB1 = _mm_unpackhi_epi64(p23_lo, p23_hi);
+}
+
+__attribute__((target("avx2,fma")))
+static inline void fp4_lut16_avx2(__m128i idx, __m128i lut, __m256 *lo8, __m256 *hi8) {
+    const __m128i s8 = _mm_shuffle_epi8(lut, idx);
     *lo8 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s8));
     *hi8 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(s8, 8)));
 }
@@ -836,8 +854,9 @@ static void fp4_block_avx2_1(
     const uint8_t *codes, const uint8_t *scales, const float *lut_half, int is_nv4,
     const float *x0, int64_t k, float out[8][16]
 ) {
-    /* Two 4-group passes (8 YMM accumulators, zero spills) streaming 16 KB block weights from L1 cache. */
+    /* Two 4-group passes (8 YMM accumulators, zero spills) with pure-SIMD nibble unpack. */
     const __m128i lut = _mm_loadu_si128((const __m128i *)VOK_E2M1_X2_I8);
+    const __m128i m0f = _mm_set1_epi8(0x0F);
     const int64_t chunks = k / 64;
     const int64_t s_chunk = is_nv4 ? 64 : 32;
     for (int g0 = 0; g0 < 8; g0 += 4) {
@@ -857,17 +876,18 @@ static void fp4_block_avx2_1(
                 const __m256 xAl = _mm256_loadu_ps(xp + 16 * pair),      xAh = _mm256_loadu_ps(xp + 16 * pair + 8);
                 const __m256 xBl = _mm256_loadu_ps(xp + 32 + 16 * pair), xBh = _mm256_loadu_ps(xp + 32 + 16 * pair + 8);
 #define AVX2_G1(OFF, G, LO, HI) do { \
-                uint32_t w[8]; memcpy(w, cbase + (OFF) + 32 * pair, 32); \
+                __m128i iA0, iA1, iB0, iB1; \
+                fp4_unpack32_avx2(cbase + (OFF) + 32 * pair, m0f, &iA0, &iA1, &iB0, &iB1); \
                 const float sA0 = is_nv4 ? lut_half[sb[4 * (G) + pair]] : lut_half[sb[2 * (G)]]; \
                 const float sB0 = is_nv4 ? lut_half[sb[4 * (G) + 2 + pair]] : lut_half[sb[2 * (G) + 1]]; \
                 const float sA1 = is_nv4 ? lut_half[sb[4 * ((G) + 8) + pair]] : lut_half[sb[2 * ((G) + 8)]]; \
                 const float sB1 = is_nv4 ? lut_half[sb[4 * ((G) + 8) + 2 + pair]] : lut_half[sb[2 * ((G) + 8) + 1]]; \
                 __m256 wl, wh, pA, pB; \
-                fp4_decode16_avx2(w[0], w[4], lut, &wl, &wh); pA = _mm256_fmadd_ps(wl, xAl, _mm256_mul_ps(wh, xAh)); \
-                fp4_decode16_avx2(w[2], w[6], lut, &wl, &wh); pB = _mm256_fmadd_ps(wl, xBl, _mm256_mul_ps(wh, xBh)); \
+                fp4_lut16_avx2(iA0, lut, &wl, &wh); pA = _mm256_fmadd_ps(wl, xAl, _mm256_mul_ps(wh, xAh)); \
+                fp4_lut16_avx2(iB0, lut, &wl, &wh); pB = _mm256_fmadd_ps(wl, xBl, _mm256_mul_ps(wh, xBh)); \
                 (LO) = _mm256_fmadd_ps(pA, _mm256_set1_ps(sA0), _mm256_fmadd_ps(pB, _mm256_set1_ps(sB0), (LO))); \
-                fp4_decode16_avx2(w[1], w[5], lut, &wl, &wh); pA = _mm256_fmadd_ps(wl, xAl, _mm256_mul_ps(wh, xAh)); \
-                fp4_decode16_avx2(w[3], w[7], lut, &wl, &wh); pB = _mm256_fmadd_ps(wl, xBl, _mm256_mul_ps(wh, xBh)); \
+                fp4_lut16_avx2(iA1, lut, &wl, &wh); pA = _mm256_fmadd_ps(wl, xAl, _mm256_mul_ps(wh, xAh)); \
+                fp4_lut16_avx2(iB1, lut, &wl, &wh); pB = _mm256_fmadd_ps(wl, xBl, _mm256_mul_ps(wh, xBh)); \
                 (HI) = _mm256_fmadd_ps(pA, _mm256_set1_ps(sA1), _mm256_fmadd_ps(pB, _mm256_set1_ps(sB1), (HI))); \
             } while (0)
                 AVX2_G1(0,   g0 + 0, l0, h0);
@@ -885,12 +905,69 @@ static void fp4_block_avx2_1(
 }
 
 __attribute__((target("avx2,fma")))
+static void fp4_block_avx2_2(
+    const uint8_t *codes, const uint8_t *scales, const float *lut_half, int is_nv4,
+    const float *x0, const float *x1, int64_t k, float out[8][16]
+) {
+    /* Dedicated 2-row AVX2 kernel (2 groups x 2 rows = 8 YMM accumulators, zero wasted FLOPs). */
+    const __m128i lut = _mm_loadu_si128((const __m128i *)VOK_E2M1_X2_I8);
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const int64_t chunks = k / 64;
+    const int64_t s_chunk = is_nv4 ? 64 : 32;
+    for (int g0 = 0; g0 < 8; g0 += 2) {
+        __m256 l00 = _mm256_setzero_ps(), h00 = _mm256_setzero_ps(), l01 = _mm256_setzero_ps(), h01 = _mm256_setzero_ps();
+        __m256 l10 = _mm256_setzero_ps(), h10 = _mm256_setzero_ps(), l11 = _mm256_setzero_ps(), h11 = _mm256_setzero_ps();
+        for (int64_t c = 0; c < chunks; c++) {
+            const uint8_t *cbase = codes + c * 512 + 64 * g0;
+            const uint8_t *sb = scales + c * s_chunk;
+            const int64_t xk = c * 64;
+            for (int pair = 0; pair < 2; pair++) {
+                const int64_t cA = xk + 16 * pair, cB = xk + 32 + 16 * pair;
+                const __m256 xA0l = _mm256_loadu_ps(x0 + cA), xA0h = _mm256_loadu_ps(x0 + cA + 8);
+                const __m256 xB0l = _mm256_loadu_ps(x0 + cB), xB0h = _mm256_loadu_ps(x0 + cB + 8);
+                const __m256 xA1l = _mm256_loadu_ps(x1 + cA), xA1h = _mm256_loadu_ps(x1 + cA + 8);
+                const __m256 xB1l = _mm256_loadu_ps(x1 + cB), xB1h = _mm256_loadu_ps(x1 + cB + 8);
+#define AVX2_G2(OFF, G, L0, H0, L1, H1) do { \
+                __m128i iA0, iA1, iB0, iB1; \
+                fp4_unpack32_avx2(cbase + (OFF) + 32 * pair, m0f, &iA0, &iA1, &iB0, &iB1); \
+                const __m256 sA0 = _mm256_set1_ps(is_nv4 ? lut_half[sb[4 * (G) + pair]] : lut_half[sb[2 * (G)]]); \
+                const __m256 sB0 = _mm256_set1_ps(is_nv4 ? lut_half[sb[4 * (G) + 2 + pair]] : lut_half[sb[2 * (G) + 1]]); \
+                const __m256 sA1 = _mm256_set1_ps(is_nv4 ? lut_half[sb[4 * ((G) + 8) + pair]] : lut_half[sb[2 * ((G) + 8)]]); \
+                const __m256 sB1 = _mm256_set1_ps(is_nv4 ? lut_half[sb[4 * ((G) + 8) + 2 + pair]] : lut_half[sb[2 * ((G) + 8) + 1]]); \
+                __m256 wl, wh; \
+                fp4_lut16_avx2(iA0, lut, &wl, &wh); wl = _mm256_mul_ps(wl, sA0); wh = _mm256_mul_ps(wh, sA0); \
+                (L0) = _mm256_fmadd_ps(wl, xA0l, _mm256_fmadd_ps(wh, xA0h, (L0))); \
+                (L1) = _mm256_fmadd_ps(wl, xA1l, _mm256_fmadd_ps(wh, xA1h, (L1))); \
+                fp4_lut16_avx2(iB0, lut, &wl, &wh); wl = _mm256_mul_ps(wl, sB0); wh = _mm256_mul_ps(wh, sB0); \
+                (L0) = _mm256_fmadd_ps(wl, xB0l, _mm256_fmadd_ps(wh, xB0h, (L0))); \
+                (L1) = _mm256_fmadd_ps(wl, xB1l, _mm256_fmadd_ps(wh, xB1h, (L1))); \
+                fp4_lut16_avx2(iA1, lut, &wl, &wh); wl = _mm256_mul_ps(wl, sA1); wh = _mm256_mul_ps(wh, sA1); \
+                (H0) = _mm256_fmadd_ps(wl, xA0l, _mm256_fmadd_ps(wh, xA0h, (H0))); \
+                (H1) = _mm256_fmadd_ps(wl, xA1l, _mm256_fmadd_ps(wh, xA1h, (H1))); \
+                fp4_lut16_avx2(iB1, lut, &wl, &wh); wl = _mm256_mul_ps(wl, sB1); wh = _mm256_mul_ps(wh, sB1); \
+                (H0) = _mm256_fmadd_ps(wl, xB0l, _mm256_fmadd_ps(wh, xB0h, (H0))); \
+                (H1) = _mm256_fmadd_ps(wl, xB1l, _mm256_fmadd_ps(wh, xB1h, (H1))); \
+            } while (0)
+                AVX2_G2(0,  g0,     l00, h00, l01, h01);
+                AVX2_G2(64, g0 + 1, l10, h10, l11, h11);
+#undef AVX2_G2
+            }
+        }
+        out[0][g0]     = fp4_hsum_avx2(l00); out[0][g0 + 8] = fp4_hsum_avx2(h00);
+        out[1][g0]     = fp4_hsum_avx2(l01); out[1][g0 + 8] = fp4_hsum_avx2(h01);
+        out[0][g0 + 1] = fp4_hsum_avx2(l10); out[0][g0 + 9] = fp4_hsum_avx2(h10);
+        out[1][g0 + 1] = fp4_hsum_avx2(l11); out[1][g0 + 9] = fp4_hsum_avx2(h11);
+    }
+}
+
+__attribute__((target("avx2,fma")))
 static void fp4_block_avx2_4(
     const uint8_t *codes, const uint8_t *scales, const float *lut_half, int is_nv4,
     const float *x0, const float *x1, const float *x2, const float *x3,
     int64_t k, float out[8][16]
 ) {
     const __m128i lut = _mm_loadu_si128((const __m128i *)VOK_E2M1_X2_I8);
+    const __m128i m0f = _mm_set1_epi8(0x0F);
     const int64_t chunks = k / 64;
     const int64_t s_chunk = is_nv4 ? 64 : 32;
     for (int g = 0; g < 8; g++) {
@@ -903,29 +980,30 @@ static void fp4_block_avx2_4(
             const uint8_t *sb = scales + c * s_chunk;
             const int64_t xk = c * 64;
             for (int pair = 0; pair < 2; pair++) {
-                uint32_t w[8]; memcpy(w, cb + 32 * pair, 32);
+                __m128i iA0, iA1, iB0, iB1;
+                fp4_unpack32_avx2(cb + 32 * pair, m0f, &iA0, &iA1, &iB0, &iB1);
                 const int64_t cA = xk + 16 * pair, cB = xk + 32 + 16 * pair;
                 const __m256 sA0 = _mm256_set1_ps(is_nv4 ? lut_half[sb[4 * g + pair]] : lut_half[sb[2 * g]]);
                 const __m256 sB0 = _mm256_set1_ps(is_nv4 ? lut_half[sb[4 * g + 2 + pair]] : lut_half[sb[2 * g + 1]]);
                 const __m256 sA1 = _mm256_set1_ps(is_nv4 ? lut_half[sb[4 * (g + 8) + pair]] : lut_half[sb[2 * (g + 8)]]);
                 const __m256 sB1 = _mm256_set1_ps(is_nv4 ? lut_half[sb[4 * (g + 8) + 2 + pair]] : lut_half[sb[2 * (g + 8) + 1]]);
                 __m256 wl, wh;
-                fp4_decode16_avx2(w[0], w[4], lut, &wl, &wh); wl = _mm256_mul_ps(wl, sA0); wh = _mm256_mul_ps(wh, sA0);
+                fp4_lut16_avx2(iA0, lut, &wl, &wh); wl = _mm256_mul_ps(wl, sA0); wh = _mm256_mul_ps(wh, sA0);
                 l0 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x0 + cA), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x0 + cA + 8), l0));
                 l1 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x1 + cA), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x1 + cA + 8), l1));
                 l2 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x2 + cA), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x2 + cA + 8), l2));
                 l3 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x3 + cA), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x3 + cA + 8), l3));
-                fp4_decode16_avx2(w[2], w[6], lut, &wl, &wh); wl = _mm256_mul_ps(wl, sB0); wh = _mm256_mul_ps(wh, sB0);
+                fp4_lut16_avx2(iB0, lut, &wl, &wh); wl = _mm256_mul_ps(wl, sB0); wh = _mm256_mul_ps(wh, sB0);
                 l0 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x0 + cB), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x0 + cB + 8), l0));
                 l1 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x1 + cB), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x1 + cB + 8), l1));
                 l2 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x2 + cB), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x2 + cB + 8), l2));
                 l3 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x3 + cB), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x3 + cB + 8), l3));
-                fp4_decode16_avx2(w[1], w[5], lut, &wl, &wh); wl = _mm256_mul_ps(wl, sA1); wh = _mm256_mul_ps(wh, sA1);
+                fp4_lut16_avx2(iA1, lut, &wl, &wh); wl = _mm256_mul_ps(wl, sA1); wh = _mm256_mul_ps(wh, sA1);
                 h0 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x0 + cA), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x0 + cA + 8), h0));
                 h1 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x1 + cA), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x1 + cA + 8), h1));
                 h2 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x2 + cA), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x2 + cA + 8), h2));
                 h3 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x3 + cA), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x3 + cA + 8), h3));
-                fp4_decode16_avx2(w[3], w[7], lut, &wl, &wh); wl = _mm256_mul_ps(wl, sB1); wh = _mm256_mul_ps(wh, sB1);
+                fp4_lut16_avx2(iB1, lut, &wl, &wh); wl = _mm256_mul_ps(wl, sB1); wh = _mm256_mul_ps(wh, sB1);
                 h0 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x0 + cB), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x0 + cB + 8), h0));
                 h1 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x1 + cB), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x1 + cB + 8), h1));
                 h2 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(x2 + cB), _mm256_fmadd_ps(wh, _mm256_loadu_ps(x2 + cB + 8), h2));
@@ -945,10 +1023,11 @@ static void fp4_block_avx2(
     const float *const *xptrs, int m_rows, int64_t k, float out[8][16]
 ) {
     if (m_rows == 1) { fp4_block_avx2_1(codes, scales, lut_half, is_nv4, xptrs[0], k, out); return; }
+    if (m_rows == 2) { fp4_block_avx2_2(codes, scales, lut_half, is_nv4, xptrs[0], xptrs[1], k, out); return; }
     if (m_rows <= 4) {
         const float *x0 = xptrs[0];
-        const float *x1 = m_rows > 1 ? xptrs[1] : x0;
-        const float *x2 = m_rows > 2 ? xptrs[2] : x0;
+        const float *x1 = xptrs[1];
+        const float *x2 = xptrs[2];
         const float *x3 = m_rows > 3 ? xptrs[3] : x0;
         fp4_block_avx2_4(codes, scales, lut_half, is_nv4, x0, x1, x2, x3, k, out);
         return;
@@ -957,10 +1036,12 @@ static void fp4_block_avx2(
     const int rem = m_rows - 4;
     if (rem == 1) {
         fp4_block_avx2_1(codes, scales, lut_half, is_nv4, xptrs[4], k, (float (*)[16])&out[4][0]);
+    } else if (rem == 2) {
+        fp4_block_avx2_2(codes, scales, lut_half, is_nv4, xptrs[4], xptrs[5], k, (float (*)[16])&out[4][0]);
     } else {
         const float *x4 = xptrs[4];
-        const float *x5 = rem > 1 ? xptrs[5] : x4;
-        const float *x6 = rem > 2 ? xptrs[6] : x4;
+        const float *x5 = xptrs[5];
+        const float *x6 = xptrs[6];
         const float *x7 = rem > 3 ? xptrs[7] : x4;
         fp4_block_avx2_4(codes, scales, lut_half, is_nv4, x4, x5, x6, x7, k, (float (*)[16])&out[4][0]);
     }
@@ -1360,7 +1441,16 @@ static void *mx4_watcher_fn(void *arg) {
             }
             if (p->x_pack && p->x_pack_cap >= need_x) {
                 const float *x_in = (const float *)(p->bell + p->bell[8]);
-                for (int r = 0; r < n_rows; r++) mx4_pack_x_row(x_in + (int64_t)r * p->e_dim, p->x_pack + (int64_t)r * p->e_dim, p->e_dim);
+                const int32_t *cold_tok = (const int32_t *)(p->bell + p->bell[12]);
+                uint32_t used_mask = 0;
+                for (int s = 0; s < total_slots; s++) {
+                    const int tok = cold_tok[s];
+                    if (tok >= 0 && tok < n_rows && tok < 32) used_mask |= (1u << tok);
+                }
+                for (int r = 0; r < n_rows; r++) {
+                    if (r < 32 && !(used_mask & (1u << r))) continue;
+                    mx4_pack_x_row(x_in + (int64_t)r * p->e_dim, p->x_pack + (int64_t)r * p->e_dim, p->e_dim);
+                }
                 p->cur_layer = layer;
                 p->cur_nrows = n_rows;
                 p->cur_ncold = n_cold;
