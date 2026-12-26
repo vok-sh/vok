@@ -102,7 +102,7 @@ const admin = Cli.app("dbctl", "Manage database instances.", {
 ```
 
 - `defaultSub` lets top-level flags such as `dbctl --port 5433` route cleanly to `serve`, while `dbctl -v restore /bak` skips global flags to resolve `restore`.
-- `before` runs before a matched command's `run` handler and can short-circuit execution by returning `Some(exitCode)`.
+- `before` runs before a matched command's `run` handler and can short-circuit execution by returning an exit code (for example, `return 1;` or `Option.some(exitCode)`).
 - Misspelled flags or subcommand names report exit code `2` with `closest` suggestions (`Did you mean ...?`).
 
 ## Structured output and built-in introspectors

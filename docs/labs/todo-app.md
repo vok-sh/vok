@@ -20,9 +20,11 @@ The template makes these files:
 my-todo-app/
 ├── model.ts           # The table and its rules
 ├── pages/
+│   ├── _layout.vhtml  # The page shell
 │   └── index.vhtml    # The page
 ├── app.ts             # The entry point and the HTTP listener
-└── package.json       # The app for Node, Bun and Deno
+├── package.json       # The app for Node, Bun and Deno
+└── .gitignore         # Ignores local data and build files
 ```
 
 ## Declare the model
@@ -121,9 +123,10 @@ process with zero `node_modules`. To run the same files on Node or Bun instead, 
 
 ## An agent uses the table tools
 
-`GET /_tools` lists the five tools of the `Todo` table, each with a JSON Schema of its input. An agent marks a task done
-with `update_todos`, and reads or adds tasks with the other four. The agent calls one with `POST /_a/NAME` and a JSON body,
-such as `{"id":"...","text":"...","done":true}` for `update_todos`. The call runs as the person of the request, through the
+`GET /_tools` lists the five tools of the `Todo` table — `list_todos`, `get_todos`, `add_todos`, `update_todos`, and
+`remove_todos` — each with a JSON Schema of its input. The agent calls one with `POST /_a/NAME` and a JSON body,
+such as `{"text":"Review the Learning page","done":false}` for `add_todos` or
+`{"id":"...","text":"...","done":true}` for `update_todos`. The call runs as the person of the request, through the
 same rules as the page.
 
 ## Next steps

@@ -56,9 +56,10 @@ vok build notes/app.ts -o notes-server
 ```
 
 ```text
-listening on http://127.0.0.1:61100
+listening on http://127.0.0.1:8080
 ```
 
+- Pass `--single-binary` for one standalone file; without it, keep the companion files written beside the executable.
 - The executable runs on any x86-64 Linux server, with no system C library: no build is for the CPU
   of the build computer.
 - The data folder (`data` in the tutorial) is relative to the working directory. Run the executable
@@ -199,7 +200,7 @@ and inline elements (`Hello <b>{name}</b>!`). A catalog `locales/TAG.json` besid
 ```sh
 vok i18n . --add ko      # create locales/ko.json with every message, untranslated
 vok i18n .               # add new messages; --prune removes the ones no file uses
-vok i18n . --check       # in CI: fail when a catalog is incomplete or a translation does not fit
+vok i18n . --check       # in CI: fail when a catalog lacks a message key or a translation does not fit
 ```
 
 - A catalog maps each message, written in Unicode MessageFormat 2 (`Hello {#b}{$name}{/b}!`), to its translation. An
