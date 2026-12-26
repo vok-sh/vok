@@ -18,6 +18,7 @@ Install the tables with `db.install(Admission.shapes())`. The app gives its name
 ```vok
 import * as Http from "vok/http";
 import * as Mail from "vok/mail";
+import {escaped} from "vok/html";
 import {Admission, Auth, Data} from "@vok/app";
 import * as Server from "@vok/app/server";
 
@@ -48,7 +49,13 @@ function main(): void {
         mail: (c, to, link, _purpose) => post(c, Mail.message(to, "Your link", link))
     };
     const guarded = Admission.guard(site, admission, (c: Ctx, l: Auth.Letter): bool => post(c, Mail.message(l.to, `Your code is ${l.code}`, l.link)));
-    const routes = Http.router(Auth.routes(guarded).concat(Admission.routes(admission)))!;
+    // The page behind the sign-in. Who is not signed in goes to the sign-in page.
+    const inside: Http.Route<Server.Handle<Ctx>> = { method: "GET", pattern: "/app", target: { run: (c, request, _params) => {
+        const person = Auth.current(c.db, request, sys.time()).valueOr(undefined);
+        if (!person) { return Http.redirect(303, "/auth/sign-in"); }
+        return Server.page(request, shell, "Club", utf8(`<h1>Hello ${escaped(person.email)}</h1>`), "no-store");
+    } } };
+    const routes = Http.router(Auth.routes(guarded).concat(Admission.routes(admission)).concat([inside]))!;
     void Http.serve(Server.bind(8080)!, (r: Http.Request) => Server.serve(routes, { db }, r))!;
 }
 ```

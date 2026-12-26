@@ -89,6 +89,10 @@ Keep the files that match your template. You need only one manifest.
 | Todo web app — Native Vok (`vok init my-app --template todo`) | `main.vok` | `vok.json` | `vok live main.vok` |
 | Todo web app — TypeScript (`vok init my-app --template todo-ts`) | `app.ts` | `package.json` for TypeScript tooling | `vok live app.ts` |
 
+The two web apps keep their data in SQLite and load the library of your system. macOS and Windows have it. On a new Linux system or in a
+container, install it first: `sudo apt install libsqlite3-0` (Debian, Ubuntu) or `sudo dnf install sqlite-libs` (Fedora). Without it the app
+stops and says what to install.
+
 ## 3. Run it
 
 `main.vok` is:

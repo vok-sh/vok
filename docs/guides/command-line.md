@@ -151,7 +151,7 @@ the process; nothing prints it.
 
 ### Scripts
 
-Use `vok run FILE` for Vok, JavaScript, TypeScript and Python. Use `vok run --node server.ts` for Node.js globals
+Use `vok run FILE` for Vok, JavaScript and TypeScript, and for simple Python programs (preview). Use `vok run --node server.ts` for Node.js globals
 and built-in modules. For scripts, `--no-jit` selects the interpreter and `--dump` prints bytecode. Use `vok run --python -c CODE`
 for inline Python.
 

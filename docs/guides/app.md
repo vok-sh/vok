@@ -93,7 +93,8 @@ Use `pool=N` in the URL to limit connections per process. Budget for every repli
 - [Testing and deployment](app-deploy.md)
 
 Start with `vok init notes --template todo` for native Vok or `vok init notes --template todo-ts`
-for TypeScript. Both start on SQLite (`data/app.db`). The first build
+for TypeScript. Both start on SQLite (`data/app.db`). On a new Linux system install its library first (`sudo apt install libsqlite3-0`).
+The first build
 compiles the libraries once and caches them. For embedded VokDB, use the native project and
 replace the SQLite setup with `DbApp.app(site, tables()).threads(2).listen(8080)` (omitting the optional third data-folder argument defaults to `"data"`)
 from `import * as DbApp from "@vok/db/app";`. Use a VokDB folder as `DATABASE_URL` and
