@@ -1210,7 +1210,7 @@ static void forget(Vok_Scheduler *scheduler, Vok_Task *child) {
     vok_heap_release_hold(&child->closure_hold); vok_heap_release_hold(&child->result_hold);
     /* A fault nobody joined is printed, as a thread's is (thread_at_end): freed unread, it vanished, and a fault in a
      * background task was found only by counters. A join moves the report away first. */
-    if (child->report) { fflush(stdout); fputs(child->report, stderr); free(child->report); }
+    if (child->report) { fflush(stdout); fputs(child->report, stderr); fflush(stderr); free(child->report); child->report = NULL; }
     if (child->box) vok_buffer_free(scheduler->context, child->box);
     release_slot(scheduler, child);
     /* A record retired right after it finished can still be the zombie whose
@@ -1367,7 +1367,15 @@ void vok_task_entry(void) {
     else if (self->handed && !self->unjoined && !taken) keep_ended(scheduler, self);
     atomic_fetch_sub_explicit(&scheduler->alive, 1, memory_order_relaxed);
     scheduler->zombie = self;
-    if (self->unjoined && !self->unheard) { if (self->heard) { free(self->report); self->report = NULL; } retire(scheduler, self); }
+    if (self->unjoined && !self->unheard) {
+        if (self->heard) { free(self->report); self->report = NULL; }
+        else if (self->report) {
+            /* A detached task cannot be joined: report its fault now instead of waiting for forget() at exit or a later spawn. */
+            fflush(stdout); fputs(self->report, stderr); fflush(stderr);
+            free(self->report); self->report = NULL;
+        }
+        retire(scheduler, self);
+    }
     schedule(scheduler);
     abort(); /* a done task is never resumed */
 }
@@ -1939,7 +1947,7 @@ static int32_t await_thread(Vok_Scheduler *scheduler, Thread *thread, int cancel
 /* Drop a result nobody took (one that never ran still owns its closure) and free the record. */
 static void forget_thread(Vok_Context *context, Thread *thread) {
     /* A fault nobody joined is printed here, as main's is. */
-    if (thread->report) { fflush(stdout); fputs(thread->report, stderr); free(thread->report); }
+    if (thread->report) { fflush(stdout); fputs(thread->report, stderr); fflush(stderr); free(thread->report); thread->report = NULL; }
     if (!thread->taken) thread->drop(context, thread->box, thread->ran == 2 ? VOK_TASK_DROP_RESULT : thread->ran == 1 ? VOK_TASK_DROP_EMPTY : VOK_TASK_DROP_CLOSURE);
     for (Thread **link = &threads; *link; link = &(*link)->next) if (*link == thread) { *link = thread->next; break; }
     vok_value_code_release(thread->code_layout);
