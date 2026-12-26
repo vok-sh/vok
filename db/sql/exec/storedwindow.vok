@@ -1,0 +1,285 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The stored executor: a window partition larger than its node's memory. Its rows go to disk pages as they come, sorted by the node's first
+// window, and the values of each window follow them in row order into pages of their own (a running value of a peer group once the group
+// ends). Then both are read again side by side. What the partition's last row decides (percent_rank, ntile) is made in that second reading.
+import {Value, Type} from "@vok/model/value";
+import {DbError, dbError} from "@vok/model/error";
+import {asInt} from "@vok/model/sql/types/types";
+import {Batch, cell} from "@vok/model/sql/batch";
+import {Engine, StorageContext} from "../../core/engine.vok";
+import {Ctx, X, Reg, evalBatch, evalRow, gatherBatch, regAt, sameX, statementValue} from "./vm.vok";
+import {Acc, aggregate, aggregateKernelSupported, step} from "../functions/aggregate.vok";
+import {Win, types} from "./plan.vok";
+import {batchOfValues, chargedBatch, chargedValue, orderCompare} from "./execenv.vok";
+import {nativeWindowSum, rankingValue, windowBound} from "./finite.vok";
+import {oneBatch} from "./hashjoin.vok";
+import * as Physical from "./exec.vok";
+import {StoredQuery, WidePartition, WideWindow} from "./stored.vok";
+
+/** How a window's values are made while the partition's rows come. */
+// From the rows before and after within a fixed distance: ROWS between two offsets, lag and lead.
+const NEAR: i64 = 0;
+// From the partition's start to the row's last peer; to a row OFFSET after it; to the partition's end.
+const TO_PEERS: i64 = 1;
+const TO_OFFSET: i64 = 2;
+const TO_END: i64 = 3;
+// From the row's place alone, in the second reading.
+const RANKED: i64 = 4;
+/** The values of a window that wait for one page, and how many of the partition's rows a chunk of NEAR rows takes. */
+const VALUE_ROWS: i64 = 4096;
+/** The farthest row of a NEAR frame: past it the frame's rows do not fit in memory, and their count stays far from the integer's end. */
+const FAR_ROWS: i64 = 1 << 40;
+
+function refusedWide(what: string): DbError {
+    return dbError({ kind: "limit" }, `a window partition exceeds the state credit, and ${what} is not made on disk`);
+}
+/** Whether window W runs over rows sorted by window FIRST: its partition is FIRST's, and its order a start of FIRST's. */
+export function sortedAs(w: Win, first: Win): bool {
+    if (w.partition.length !== first.partition.length || w.order.length > first.order.length) { return false; }
+    for (const x of w.partition) { if (!first.partition.some(y => sameX(x, y))) { return false; } }
+    for (const y of first.partition) { if (!w.partition.some(x => sameX(x, y))) { return false; } }
+    for (const i of range(0, w.order.length)) {
+        if (!sameX(w.order[i], first.order[i]) || w.desc[i] !== first.desc[i] || w.nullsFirst[i] !== first.nullsFirst[i]) { return false; }
+    }
+    return true;
+}
+function wideWindow(w: Win, first: Win, ctx: Ctx): WideWindow throws DbError {
+    const none: Value = { kind: "null" }; const name = w.agg.name;
+    let out: WideWindow = {
+        win: w, mode: RANKED, offset: 0, before: 0, after: 0, acc: new Acc(), first: none, last: none, nth: none, key: [], given: 0, staged: [], stagedBytes: 0, empty: none,
+        ahead: [], aheadAt: 0, rank: 1, dense: 1, seen: []
+    };
+    if (!sortedAs(w, first)) { throw refusedWide("another order of its rows"); }
+    if (w.agg.filter.length > 0 || w.agg.direct.length > 0 || w.agg.order.length > 0) {
+        throw refusedWide("a filtered or ordered aggregate");
+    }
+    if (rankingValue(name, 0, 0, 0) !== undefined || name === "percent_rank" || name === "ntile") { return out; }
+    if (name === "cume_dist") { out.mode = TO_PEERS; return out; }
+    if (name === "lag" || name === "lead") {
+        let distance: i64 = 1;
+        if (w.agg.args.length > 1) {
+            if (!statementValue(w.agg.args[1])) { throw refusedWide(`${name} by a distance of each row`); }
+            distance = asInt(evalRow(w.agg.args[1], [], ctx));
+        }
+        if (distance < -FAR_ROWS || distance > FAR_ROWS) { throw refusedWide(`${name} by so many rows`); }
+        if (name === "lag") { distance = -distance; }
+        out.mode = NEAR; if (distance < 0) { out.before = -distance; } else { out.after = distance; }
+        return out;
+    }
+    const valued = name === "first_value" || name === "last_value" || name === "nth_value";
+    if (w.groups || w.exclude !== 0) { throw refusedWide("a frame of GROUPS or with EXCLUDE"); }
+    if (name === "nth_value" && !statementValue(w.agg.args[1])) { throw refusedWide("nth_value by a place of each row"); }
+    if (!valued && !aggregateKernelSupported(name, w.agg.star, w.agg.distinct, w.agg.args.length)) { throw refusedWide(name); }
+    if (nativeWindowSum(name, ctx.cx, false)) { throw refusedWide(`SQLite's ${name}`); }
+    if (!w.framed) { out.mode = w.order.length > 0 ? TO_PEERS : TO_END; return out; }
+    if (!w.rows) {
+        if (w.start !== undefined) { throw refusedWide("a RANGE frame that starts after the partition does"); }
+        const last = w.end;
+        if (last === undefined) { out.mode = TO_END; return out; }
+        if (last.direction !== 0) { throw refusedWide("a RANGE frame by a distance"); }
+        out.mode = w.order.length > 0 ? TO_PEERS : TO_END; return out;
+    }
+    const start = windowBound(w.start, true, { kind: "int" }, ctx); const end = windowBound(w.end, true, { kind: "int" }, ctx);
+    if (start !== undefined) {
+        if (end === undefined) { throw refusedWide("a frame that ends with the partition"); }
+        const from = asInt(start); const to = asInt(end);
+        if (from < -FAR_ROWS || from > FAR_ROWS || to < -FAR_ROWS || to > FAR_ROWS) { throw refusedWide("a frame of so many rows"); }
+        out.mode = NEAR; out.before = from < 0 ? -from : 0; if (to < 0 && -to > out.before) { out.before = -to; }
+        out.after = to > 0 ? to : 0; if (from > out.after) { out.after = from; }
+        return out;
+    }
+    if (end === undefined) { out.mode = TO_END; return out; }
+    const offset = asInt(end);
+    if (offset < -FAR_ROWS || offset > FAR_ROWS) { throw refusedWide("a frame of so many rows"); }
+    out.mode = TO_OFFSET; out.offset = offset; if (out.offset < 0) { out.given = -out.offset; } return out;
+}
+/** Row's arguments ARGS taken into the state of W; NUMBER counts the partition's rows from 1. */
+function WideWindow.take(self: mut WideWindow, args: Vec<Value>, number: i64): void throws DbError {
+    const agg = self.win.agg; const name = agg.name;
+    if (name === "cume_dist") { return; }
+    if (name === "first_value" || name === "last_value" || name === "nth_value") {
+        if (number === 1) { self.first = args[0]; }
+        self.last = args[0]; if (name === "nth_value" && !args[1].isNull() && number === asInt(args[1])) { self.nth = args[0]; }
+        return;
+    }
+    const def = aggregate(name, agg.star)!;
+    let values = args; if (values.length === 0) { values = [{ kind: "null" }]; }
+    if (!def.nulls && !agg.star && values[0].isNull()) { return; }
+    step(self.acc, def.step, values);
+}
+/** The value of the frame that the state holds, of COUNT rows. */
+function WideWindow.value(self: WideWindow, count: i64, limit: i64, ctx: Ctx): Value throws DbError {
+    const agg = self.win.agg; const name = agg.name;
+    if (name === "cume_dist") { return { kind: "int", v: count }; }
+    let value: Value = { kind: "null" };
+    if (name === "first_value") { value = self.first; } else if (name === "last_value") { value = self.last; }
+    else if (name === "nth_value") { value = self.nth; }
+    else { value = aggregate(name, agg.star)!.finish(self.acc, [], ctx.cx); }
+    if (chargedValue(value) > limit) { throw refusedWide(`a value of ${name} past the credit`); }
+    return value;
+}
+
+/** The held rows of the window at AT, one partition so far, go to disk, and so do the partition's rows after them. */
+export function StoredQuery.widen(self: mut StoredQuery, at: i64, e: Engine, storage: mut StorageContext, ctx: Ctx): void throws DbError {
+    const wins = self.nodes[at].plan.wins; let windows: Vec<WideWindow> = [];
+    for (const w of wins) {
+        if (w.agg.name === "nth_value" && statementValue(w.agg.args[1])) {
+            const place = evalRow(w.agg.args[1], [], ctx);
+            if (!place.isNull() && asInt(place) < 1) {
+                throw dbError({ kind: "sqlstate", state: "22016" }, "argument of nth_value must be greater than zero");
+            }
+        }
+        windows.push(wideWindow(w, wins[0], ctx));
+    }
+    const held = self.state[at].held; self.state[at].held = []; self.state[at].heldBytes = 0;
+    self.state[at].wide = [{ windows: windows, rows: 0, kept: [], keptFrom: 0, reading: false, at: 0, rest: [] }];
+    for (const b of held) { self.widePiece(at, b, e, storage, ctx); }
+}
+/** Rows B of the wide partition at AT: into the pages of side 0, and through each window. */
+export function StoredQuery.widePiece(self: mut StoredQuery, at: i64, b: Batch, e: Engine, storage: mut StorageContext, ctx: Ctx): void throws DbError {
+    self.spillRows(at, 0, b, false, e, storage);
+    let wide = self.state[at].wide[0]; self.state[at].wide = [];
+    const limit = self.nodes[at].budget.stateBytes / 16; let near: i64 = -1; let after: i64 = 0;
+    for (const i of range(0, wide.windows.length)) {
+        let w = wide.windows[i];
+        if (w.mode === NEAR) { if (w.before > near) { near = w.before; } if (w.after > after) { after = w.after; } continue; }
+        let args: Vec<Reg> = []; for (const x of w.win.agg.args) { args.push(evalBatch(x, b, ctx)); }
+        let keys: Vec<Reg> = []; if (w.mode === TO_PEERS) { for (const x of w.win.order) { keys.push(evalBatch(x, b, ctx)); } }
+        for (const row of range(0, b.n)) {
+            const number = wide.rows + row + 1;
+            if (w.mode === RANKED) { if (number === 1 && args.length > 0) { w.first = regAt(args[0], 0); } break; }
+            if (w.mode === TO_PEERS) {
+                let peer = number > 1;
+                for (const k of range(0, keys.length)) { if (peer && orderCompare(w.key[k], regAt(keys[k], row), false, true) !== 0) { peer = false; } }
+                // The group before this row ended: its rows have the value so far.
+                if (!peer && number > 1) { const v = w.value(number - 1, limit, ctx); while (w.given < number - 1) { self.wideValue(at, i, w, v, e, storage); } }
+                if (!peer) { let key: Vec<Value> = []; for (const k of keys) { key.push(regAt(k, row)); } w.key = key; }
+            }
+            if (w.mode === TO_OFFSET && number === 1) { w.empty = w.value(0, limit, ctx); }
+            let values: Vec<Value> = []; for (const a of args) { values.push(regAt(a, row)); }
+            w.take(values, number);
+            if (w.mode === TO_OFFSET && number - w.offset > w.given) {
+                const v = w.value(number, limit, ctx); self.wideValue(at, i, w, v, e, storage);
+            }
+        }
+        wide.windows[i] = w;
+    }
+    wide.rows += b.n;
+    if (near >= 0) {
+        wide.kept.push(b); let waiting: i64 = 0; let bytes: i64 = 0; for (const k of wide.kept) { waiting += k.n; bytes += chargedBatch(k); }
+        // The rows read twice stay fewer than the rows done.
+        const state = self.nodes[at].budget.stateBytes; const around = 2 * (near + after);
+        if (waiting >= around + VALUE_ROWS || (waiting > around && bytes > state / 4)) { self.wideNear(at, wide, near, after, false, e, storage, ctx); }
+        else if (bytes > state / 2) { throw refusedWide("a frame of so many rows"); }
+    }
+    self.state[at].wide = [wide];
+}
+/** The values of the NEAR windows for the kept rows of WIDE whose frame is whole, all of them at the END; the rows that later ones read stay. */
+function StoredQuery.wideNear(
+    self: mut StoredQuery, at: i64, wide: mut WidePartition, before: i64, after: i64, end: bool, e: Engine, storage: mut StorageContext, ctx: Ctx
+): void throws DbError {
+    const input = types(self.nodes[at].plan.kids[0]); const all = oneBatch({ batches: wide.kept, types: input }, input);
+    if (all.n === 0) { return; }
+    let idx: Vec<i64> = []; for (const row of range(0, all.n)) { idx.push(row); }
+    const until = end ? wide.rows : wide.rows - after;
+    for (const i of range(0, wide.windows.length)) {
+        let w = wide.windows[i]; if (w.mode !== NEAR) { continue; }
+        const values = Physical.sortedWindow(all, idx, w.win, ctx);
+        while (w.given < until) { const v = values[w.given - wide.keptFrom]; self.wideValue(at, i, w, v, e, storage); }
+        wide.windows[i] = w;
+    }
+    if (end) { wide.kept = []; return; }
+    let from = until - before; if (from < wide.keptFrom) { from = wide.keptFrom; }
+    let rows: Vec<u32> = []; for (const row of range(from - wide.keptFrom, all.n)) { rows.push(u64(row)); }
+    wide.kept = [Physical.compactBatch(gatherBatch(all, rows))]; wide.keptFrom = from;
+}
+/** Value V of the next row of window I, into its page. */
+function StoredQuery.wideValue(
+    self: mut StoredQuery, at: i64, i: i64, w: mut WideWindow, v: Value, e: Engine, storage: mut StorageContext
+): void throws DbError {
+    const limit = self.nodes[at].budget.stateBytes / 16;
+    const bytes = chargedValue(v);
+    if (bytes > limit) { throw refusedWide(`a value of ${w.win.agg.name} past the credit`); }
+    const count = self.nodes[at].plan.wins.length;
+    const share = limit / (count > 0 ? count : 1);
+    if (w.staged.length > 0 && w.stagedBytes + bytes > share) { self.wideFlush(at, i, w, e, storage); }
+    w.staged.push(v); w.stagedBytes += bytes; w.given += 1;
+    if (w.staged.length >= VALUE_ROWS || w.stagedBytes >= share) { self.wideFlush(at, i, w, e, storage); }
+}
+function StoredQuery.wideFlush(self: mut StoredQuery, at: i64, i: i64, w: mut WideWindow, e: Engine, storage: mut StorageContext): void throws DbError {
+    if (w.staged.length === 0) { return; }
+    const r = self.nodes[at].plan; let ty: Type = r.out[r.kids[0].out.length + i].ty; if (w.win.agg.name === "cume_dist") { ty = { kind: "int" }; }
+    self.spillRows(at, 1 + i, batchOfValues(w.staged.map((v): Vec<Value> => [v]), 1, [ty]), true, e, storage);
+    w.staged = []; w.stagedBytes = 0;
+}
+/** Every row of the wide partition at AT came: the values still to come are made, and its pages are read from their start. */
+export function StoredQuery.wideEnd(self: mut StoredQuery, at: i64, e: Engine, storage: mut StorageContext, ctx: Ctx): void throws DbError {
+    let wide = self.state[at].wide[0]; self.state[at].wide = []; const limit = self.nodes[at].budget.stateBytes / 16;
+    let before: i64 = 0; let after: i64 = 0; let near = false;
+    for (const w of wide.windows) { if (w.mode === NEAR) { near = true; if (w.before > before) { before = w.before; } if (w.after > after) { after = w.after; } } }
+    self.spillRows(at, 0, undefined, true, e, storage);
+    if (near) { self.wideNear(at, wide, before, after, true, e, storage, ctx); }
+    for (const i of range(0, wide.windows.length)) {
+        let w = wide.windows[i];
+        if (w.mode === TO_END) { w.first = w.value(wide.rows, limit, ctx); }
+        else if (w.mode === TO_PEERS || w.mode === TO_OFFSET) {
+            const v = w.value(wide.rows, limit, ctx); while (w.given < wide.rows) { self.wideValue(at, i, w, v, e, storage); }
+        }
+        self.wideFlush(at, i, w, e, storage); w.acc = new Acc(); wide.windows[i] = w;
+    }
+    wide.kept = []; wide.reading = true; self.state[at].wide = [wide];
+}
+/** The next rows of the wide partition at AT with their windows' values, or none past its last; its pages then go. */
+export function StoredQuery.wideRead(self: mut StoredQuery, at: i64, storage: mut StorageContext, ctx: Ctx): Option<Batch> throws DbError {
+    const polled = self.spillRead(at, 0, 0, 1, storage);
+    if (polled.kind !== "batch") { self.spillReset(at, storage); return undefined; }
+    const b = polled.batch; const r = self.nodes[at].plan; const width = r.kids[0].out.length;
+    let wide = self.state[at].wide[0]; self.state[at].wide = [];
+    let columns: Vec<Vec<Value>> = [];
+    for (const i of range(0, wide.windows.length)) {
+        let w = wide.windows[i]; let column: Vec<Value> = [];
+        if (w.mode === TO_END) { for (const _ of range(0, b.n)) { column.push(w.first); } }
+        else if (w.mode === RANKED) { column = w.ranked(b, wide.at, wide.rows, ctx); }
+        else {
+            while (column.length < b.n) {
+                if (w.mode === TO_OFFSET && wide.at + column.length < -w.offset) { column.push(w.empty); continue; }
+                if (w.aheadAt >= w.ahead.length) {
+                    const read = self.spillRead(at, 1 + i, 0, 1, storage);
+                    if (read.kind !== "batch") { throw dbError({ kind: "invalid" }, "a wide window partition has fewer values than rows"); }
+                    let values: Vec<Value> = []; for (const row of range(0, read.batch.n)) { values.push(cell(read.batch, 0, row)); }
+                    w.ahead = values; w.aheadAt = 0;
+                }
+                const v = w.ahead[w.aheadAt]; w.aheadAt += 1;
+                column.push(w.win.agg.name === "cume_dist" ? Physical.shareOf(asInt(v), wide.rows, ctx) : v);
+            }
+        }
+        wide.windows[i] = w; columns.push(column);
+    }
+    wide.at += b.n; self.state[at].wide = [wide];
+    let rows: Vec<Vec<Value>> = [];
+    for (const row of range(0, b.n)) {
+        let values: Vec<Value> = []; for (const c of range(0, width)) { values.push(cell(b, c, row)); }
+        for (const column of columns) { values.push(column[row]); }
+        rows.push(values);
+    }
+    return batchOfValues(rows, r.out.length, types(r));
+}
+/** The ranks of rows B, which follow the first AT of the partition's N rows. */
+function WideWindow.ranked(self: mut WideWindow, b: Batch, at: i64, n: i64, ctx: Ctx): Vec<Value> throws DbError {
+    const name = self.win.agg.name; let out: Vec<Value> = [];
+    let keys: Vec<Reg> = []; for (const x of self.win.order) { keys.push(evalBatch(x, b, ctx)); }
+    for (const row of range(0, b.n)) {
+        const number = at + row + 1; let peer = number > 1;
+        for (const k of range(0, keys.length)) { if (peer && orderCompare(self.seen[k], regAt(keys[k], row), false, true) !== 0) { peer = false; } }
+        if (!peer) {
+            if (number > 1) { self.rank = number; self.dense += 1; }
+            let key: Vec<Value> = []; for (const k of keys) { key.push(regAt(k, row)); } self.seen = key;
+        }
+        if (name === "percent_rank") { out.push(Physical.shareOf(self.rank - 1, n <= 1 ? 1 : n - 1, ctx)); }
+        else if (name === "ntile") { out.push(Physical.bucketOf(self.first, self.win.agg.args.length > 0, number - 1, n)); }
+        else { out.push(rankingValue(name, number, self.rank, self.dense)!); }
+    }
+    return out;
+}
