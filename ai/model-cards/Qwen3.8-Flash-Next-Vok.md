@@ -124,7 +124,7 @@ Tiered cold prefill on 1× RTX 5090: **804 tok/s** on 2.7K prompts (`3,425 ms` c
 ### Reproduce
 
 ```sh
-vokbench run --url http://127.0.0.1:8000 --suite full --concs 4,8,16,32 --no-thinking
+vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --suite full --concs 4,8,16,32 --no-thinking
 ```
 
 ## Precision, Quality & Limitations

@@ -136,7 +136,7 @@ Times are the median time to the first token. Basalt is faster on throughput; Vo
 ### Reproduce
 
 ```sh
-vokbench run --url http://127.0.0.1:8000
+vok bench run ai/endpoint -- --url http://127.0.0.1:8000
 ```
 
 ## Precision, Quality & Limitations

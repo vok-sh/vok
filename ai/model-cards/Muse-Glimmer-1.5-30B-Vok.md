@@ -115,8 +115,8 @@ Each cell shows **tokens/s / TTFT (ms)**. Prefill rows report fresh input tokens
 - **vLLM:** `0.35.0` with [PR 75696](https://github.com/vllm-project/vllm/pull/75696/commits/9a768a06047ee64ea7c9b8598d4f3c67e3174162), Meta's official NVFP4 target and [NVFP4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant/tree/29586efd3008f8df8f0c6fd573ec283e3cd85e43) (15 speculative tokens), FP8 KV (`559,124` reported positions), `--language-model-only --gpu-memory-utilization 0.94 --no-enable-prefix-caching --max-num-seqs 32 --max-model-len 32768`, direct-answer template suffix `<|start|>assistant to=user<|message|>`. Weights and chat templates differ slightly (182 vs 193 input tokens on `solo-code`), so this compares complete serving stacks.
 
 ```sh
-vokbench run --url http://127.0.0.1:8000 --suite full --concs 4,8,16,32 --no-thinking
-vokbench run --url http://127.0.0.1:8000 --suite swarm --prompt-set polyglot --concs 24 --max-tokens 512 --no-thinking
+vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --suite full --concs 4,8,16,32 --no-thinking
+vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --suite swarm --prompt-set polyglot --concs 24 --max-tokens 512 --no-thinking
 ```
 
 ## Precision, Quality & Limitations

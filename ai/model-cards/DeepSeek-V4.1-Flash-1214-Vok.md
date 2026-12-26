@@ -106,7 +106,7 @@ Distinct coding prompts, 256-token output cap; batch throughput includes prompt 
 - **Settings:** `temperature=0`, thinking disabled, `--context 16384 --kv 8 --no-vision --drafts 0`, measured with `VokBench suite-v1` (smaller batches reused prompts during an upload; a local checksum overlapped part of the 32-request run).
 
 ```sh
-vokbench run --url http://127.0.0.1:8000 --suite full --concs 2,4,8,32 --no-thinking
+vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --suite full --concs 2,4,8,32 --no-thinking
 ```
 
 ## Precision, Quality & Limitations

@@ -105,7 +105,7 @@ Measured directly on **1× NVIDIA RTX 5090 (32 GB, `sm_120`)** with `--slots 8 -
 The table above reflects internal suite runs prior to VokBench; benchmark standard workloads on your own hardware with:
 
 ```sh
-vokbench run --url http://127.0.0.1:8000 --suite full --concs 1,4,8
+vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --suite full --concs 1,4,8
 ```
 
 ## Precision, Quality & Limitations

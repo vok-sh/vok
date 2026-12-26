@@ -109,7 +109,7 @@ Direct empirical measurements on Vok (`temperature=0`). The RTX 4060 Laptop ran 
 The tables above reflect internal `speed` and coding-agent runs prior to VokBench; benchmark standard workloads on your own hardware with:
 
 ```sh
-vokbench run --url http://127.0.0.1:8000 --suite full --concs 1,2,4
+vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --suite full --concs 1,2,4
 ```
 
 ## Precision, Quality & Limitations

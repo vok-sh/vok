@@ -110,7 +110,7 @@ Direct empirical measurements on Vok (`temperature=0`, `reasoning_effort=medium`
 The tables above reflect internal suite runs prior to VokBench; benchmark standard workloads on your own hardware with:
 
 ```sh
-vokbench run --url http://127.0.0.1:8000 --suite full --concs 1,4
+vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --suite full --concs 1,4
 ```
 
 ## Precision, Quality & Limitations

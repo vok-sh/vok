@@ -95,7 +95,7 @@ For hardware sizing only, `Qwen3.5-9B-Vok-Q4` has identical `Qwen3_5ForCondition
 Effective speculative decode speed with native MTP depends on Qwen3.5-9B's own token acceptance rate and cannot be extrapolated from another fine-tune without running it. Benchmark your own hardware directly with:
 
 ```sh
-vokbench run --url http://127.0.0.1:8000 --suite full --concs 1,2,4
+vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --suite full --concs 1,2,4
 ```
 
 ## Precision, Quality & Limitations

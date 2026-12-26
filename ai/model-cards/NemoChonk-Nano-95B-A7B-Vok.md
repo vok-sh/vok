@@ -112,7 +112,7 @@ Self-reported VokBench `suite-v1` full suite on **Vok `0.4.15`** serving this pa
 - **Settings:** `vok serve /path/to/NemoChonk-Nano-95B-A7B-Vok --slots 32 --context 32768 --kv 8`, `VokBench suite-v1` (`--suite full --no-thinking`), `temperature=0`.
 
 ```sh
-vokbench run --url http://127.0.0.1:8000 --suite full --no-thinking
+vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --suite full --no-thinking
 ```
 
 ## Precision, Quality & Limitations
