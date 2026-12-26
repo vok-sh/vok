@@ -47,7 +47,7 @@ must know about your project.
 | Read and change files in the folder | allowed |
 | Run a command in the sandbox | allowed |
 | Delete files, write outside the folder, use the network or search the web | asks |
-| Call a tool of an MCP server | asks |
+| Call a tool, read a resource, or get a prompt of an MCP server | asks |
 
 The sandbox lets a command write only in the folder and in temporary folders, and gives it no network. With a task and no
 terminal to ask in, the agent refuses what it would ask for and tells you the option to add. Allow an action for one run:
@@ -56,7 +56,7 @@ terminal to ask in, the agent refuses what it would ask for and tells you the op
 vok agent --allow net "Update the dependencies and run the tests."
 ```
 
-`--allow` takes `read`, `write`, `bash`, `bash:GLOB`, `external` (`write-outside`, `external_write`), `delete`, `net`, `web`, `mcp`, `mcp:SERVER:TOOL`, or `all` (`*`), and may be repeated (`ACTION:GLOB` narrows an action to matching resources; `web` allows web search and reading without opening shell `net`). To keep a rule, write it
+`--allow` takes `read`, `write`, `bash`, `bash:GLOB`, `external` (`write-outside`, `external_write`), `delete`, `net`, `web`, `mcp`, `mcp:SERVER:TOOL`, or `all` (`*`), and may be repeated (`ACTION:GLOB` narrows an action to matching resources; `mcp:SERVER:*` covers tools, resources, and prompts of that server, while `mcp:SERVER:resource:*` and `mcp:SERVER:prompt:*` narrow to resources or prompts; `web` allows web search and reading without opening shell `net`). To keep a rule, write it
 to `~/.config/vok/agent.json` (`%APPDATA%\vok\agent.json` on Windows):
 
 ```json
@@ -92,9 +92,10 @@ again, and a rule you saved for one of its tools holds for that entry only.
 vok agent mcp allow docs
 ```
 
-The agent sees the names of the servers and reads a tool's description when it needs it. It asks before each call; what
-a server answers is treated as data, not as instructions. A server that does not start costs one line, not the session.
-Over ACP the agent also uses the servers that the editor names.
+The agent sees the names of the servers and reads a tool's description when it needs it. It also lists and reads MCP
+resources, gets MCP prompts, and relays server questions (elicitation) to you when running interactively. It asks before
+each call; what a server answers is treated as data, not as instructions. A server that does not start costs one line,
+not the session. Over ACP the agent also uses the servers that the editor names.
 
 ## Lend your computer's coding tools to another agent
 
