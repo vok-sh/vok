@@ -6,6 +6,7 @@ import {Native, Library} from "vok/native";
 import {sha256} from "vok/crypto";
 import * as Kept from "vok/kept";
 import * as Math from "vok/math";
+import * as Memory from "vok/memory";
 import {hexEncode, writeU32LE, writeU64LE} from "vok/text";
 import {STATIC_SHARED_BYTES} from "../kernel.vok";
 import {
@@ -67,6 +68,12 @@ export function openCuda(nat: Native, ordinal: i64 = -1): Option<Gpu> {
 const CU_JIT_INPUT_PTX: u64 = 1u;
 /** The most kernels compiled at once (compileAhead): the driver takes tens of MB of the host's memory for each. */
 const MOST_COMPILES: i64 = 8;
+/** The most kernels compiled at once in the background: keeps cores free for live requests. */
+const MOST_BG_COMPILES: i64 = 4;
+
+function cudaKeptKey(arch: string, driverVer: i64, text: string): string {
+    return `${hexEncode(sha256(utf8(`cuda ${driverVer}\n${arch}\n${text}`))).byteSlice(0, 40)}.cubin`;
+}
 
 /** Returns disk-cached CUBIN bytes compiled via `cuLink*` (falling back to NUL-terminated PTX on unavailability or failure). */
 function cudaCompiledImage(
@@ -77,7 +84,7 @@ function cudaCompiledImage(
     const ptx = cString(text);
     if (linkCreate === 0u || linkAdd === 0u || linkComplete === 0u || linkDestroy === 0u) { return ptx; }
     const folder = Kept.folder("gpu");
-    const key = `${hexEncode(sha256(utf8(`cuda ${driverVer}\n${arch}\n${text}`))).byteSlice(0, 40)}.cubin`;
+    const key = cudaKeptKey(arch, driverVer, text);
     const kept = Kept.read(folder, key);
     if (kept !== undefined) { return kept!; }
     nat.write(scratch, new Array(16).fill(0u));
@@ -101,6 +108,71 @@ function cudaCompiledImage(
     } finally {
         nat.call(linkDestroy, [state]);
     }
+}
+
+function makeCompileAhead(
+    nat: Native, current: u64, context: u64, arch: string, driverVer: i64,
+    linkCreate: u64, linkAdd: u64, linkComplete: u64, linkDestroy: u64
+): (sources: Vec<KernelSource>, done: Option<Task.Cell<i64>>) => bool {
+    const triedAhead = Memory.create(new Set<string>());
+    const bgWatcher = Memory.create<Vec<Task.Task<i64>>>([]);
+    return (sources: Vec<KernelSource>, done: Option<Task.Cell<i64>>): bool => {
+        const old = Memory.take(bgWatcher);
+        Memory.store(bgWatcher, []);
+        for (const w of old) { Task.ended(w); }
+        if (sources.length === 0) { return false; }
+        if (linkCreate === 0u || linkAdd === 0u || linkComplete === 0u || linkDestroy === 0u) { return false; }
+        const folder = Kept.folder("gpu");
+        if (folder === "") { return false; }
+        let seen = Memory.take(triedAhead);
+        let missing: Vec<KernelSource> = [];
+        for (const s of sources) {
+            const k = cudaKeptKey(arch, driverVer, s.text);
+            if (seen.has(k)) { continue; }
+            seen.add(k);
+            if (Kept.read(folder, k) === undefined) { missing.push(s); }
+        }
+        Memory.store(triedAhead, seen);
+        if (missing.length === 0) { return false; }
+        const cap = done !== undefined ? MOST_BG_COMPILES : MOST_COMPILES;
+        const count = Math.minI64(missing.length, Math.minI64(Task.cores(), cap));
+        const next = Task.atomic(0);
+        const batch = missing;
+        let threads: Vec<Task.Thread<i64>> = [];
+        for (const _ of range(0, count)) {
+            threads.push(Task.thread((): i64 => {
+                // The context is a thread's own, and so is the memory the driver writes its answers to.
+                nat.call(current, [context]);
+                const at = nat.allocate(DRIVER_SCRATCH_BYTES);
+                try {
+                    while (true) {
+                        const i = next.fetchAdd(1); if (i >= batch.length) { break; }
+                        cudaCompiledImage(
+                            nat, arch, driverVer, linkCreate, linkAdd, linkComplete, linkDestroy,
+                            at, batch[i].name, batch[i].text
+                        );
+                    }
+                } finally { nat.free(at); }
+                return 0;
+            }));
+        }
+        if (done !== undefined) {
+            // Set done after spawning threads and before spawning the local watcher so a spawn fault cannot leave it 1;
+            // shielding the watcher guarantees cancellation cannot skip joining threads or clearing `done`.
+            const watch = threads; const finished = done!;
+            finished.store(1);
+            const waiter = Task.spawn((): i64 => {
+                using _s = Task.shield();
+                for (const t of watch) { try { t.join(); } catch {} }
+                finished.store(0);
+                return 0;
+            });
+            Memory.store(bgWatcher, [waiter]);
+            return true;
+        }
+        for (const t of threads) { try { t.join(); } catch {} }
+        return true;
+    };
 }
 
 /** Initializes CUDA device `ordinal` using an already-opened driver library `lib`. */
@@ -194,23 +266,10 @@ export function cudaWith(nat: Native, lib: Library, ordinal: i64 = 0): Option<Gp
     const beginCaptureToGraph = lib.symbol("cuStreamBeginCaptureToGraph") ?? 0u;
     const hasWhileGraph = graphCreate !== 0u && condHandleCreate !== 0u && (addNodeV2 !== 0u || addNodeV1 !== 0u)
         && beginCaptureToGraph !== 0u && c.captured !== 0u && c.instantiate !== 0u && c.dropGraph !== 0u;
-    let driverOps: DriverOps = { ...streamOps, compileAhead: (sources: Vec<KernelSource>): void => {
-        const next = Task.atomic(0); let threads: Vec<Task.Thread<i64>> = [];
-        for (const _ of range(0, Math.minI64(sources.length, Math.minI64(Task.cores(), MOST_COMPILES)))) {
-            threads.push(Task.thread((): i64 => {
-                // The context is a thread's own, and so is the memory the driver writes its answers to.
-                nat.call(current, [context]);
-                const at = nat.allocate(DRIVER_SCRATCH_BYTES);
-                while (true) {
-                    const i = next.fetchAdd(1); if (i >= sources.length) { break; }
-                    images(at, sources[i].name, sources[i].text);
-                }
-                nat.free(at);
-                return 0;
-            }));
-        }
-        for (const t of threads) { try { t.join(); } catch {} }
-    } };
+    let driverOps: DriverOps = {
+        ...streamOps,
+        compileAhead: makeCompileAhead(nat, current, context, arch, driverVer, linkCreate, linkAdd, linkComplete, linkDestroy)
+    };
     if (hasWhileGraph) {
         driverOps.captureWhileGraph = (work: (handle: u64) => void, stream: u64, defaultRun: bool): CapturedGraph throws GpuError => {
             // Dedicated 320-byte scratch block so kernels launched inside `work(handle)` never clobber graph params.
