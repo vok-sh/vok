@@ -40,12 +40,16 @@ echo "Summarize README.md" | vok agent -
 ```
 
 With a task, the agent works, reports and exits. When stdin is piped alongside a task, the piped input is attached as
-context (bounded to 1 MiB); pass `-` to read the task itself from stdin. Without a task it is a conversation: `/help`
-lists its commands, including `/plan`, `/model`, `/session`, `/context`, `/usage`, `/doctor`, `/undo`, `/compact`, `/stop`,
-and `/steer`. While it works, type a message to steer it, or `/stop` (Ctrl-C) to stop it. Pass `--plan` (or run
-`/plan [on|off|status|TASK]` in a conversation) for OS-enforced read-only plan mode: file edits are refused and shell
-commands run read-only until `/plan off`. Pass `--plain` (or `NO_COLOR=1`) for screen-reader output without ANSI escape
-sequences, and `--doctor` to check the model endpoint, sandbox, config, context, and session store.
+context (bounded to 1 MiB); pass `-` to read the task itself from stdin. Mention workspace files or directories with
+`@path` (or `@path:10-25` / `@"path with spaces"`) in a task or conversation to attach bounded contents directly.
+Without a task it is a conversation: prefix a line with `!` (for example `!git status`) to run a shell command directly
+in the workspace without calling the model (its bounded output is attached to your next turn, and plan mode keeps it
+OS-confined read-only); `/help` lists commands including `/plan`, `/model`, `/session`, `/context`, `/usage`, `/doctor`,
+`/undo`, `/rewind`, `/compact`, `/stop`, and `/steer`. While it works, type a message to steer it, or `/stop` (Ctrl-C)
+to stop it. Pass `--plan` (or run `/plan [on|off|status|TASK]` in a conversation) for OS-enforced read-only plan mode:
+file edits are refused and shell commands run read-only until `/plan off`. Pass `--plain` (or `NO_COLOR=1`) for
+screen-reader output without ANSI escape sequences, and `--doctor` to check the model endpoint, sandbox, config,
+context, and session store.
 
 `vok agent --undo` takes back the file changes of the last turn. `vok agent --rewind N[:both|files|talk]` (or `/rewind`
 in a conversation) rewinds to before turn `N` across workspace files, conversation history, or both, while refusing to
