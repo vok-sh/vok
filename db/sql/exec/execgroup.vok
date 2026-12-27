@@ -1,0 +1,1368 @@
+// Typed, zoned, and keyed group-by aggregation kernels.
+import {MOST_WALK, tableSeed} from "vok/collections";
+import {
+    ANY_PASSES, GROUP_KERNELS, GROUP_PASSES, LANE_KERNELS, ORDERED_GROUPS, SHARED_DICTS, SPREAD_ROWS, PRUNED_TOPS, HAVING_CUTS, ZONE_SKIPPED_ROWS
+} from "../../core/metrics.vok";
+import {I64_MAX} from "vok/math";
+import * as Task from "vok/task";
+import {cut} from "@vok/model/decimal";
+import {Value, Type, compareValues} from "@vok/model/value";
+import {Column, Texts, noTexts} from "@vok/model/core/column";
+import {ZONE, roomPressed} from "../../core/segment.vok";
+import {Acc, step, foldIntegers} from "../functions/aggregate.vok";
+import {ownTouched} from "../../core/engine.vok";
+import {DbError, dbError, reasoned, hasReason, HASH_SPILL, UNTYPED_KEY} from "@vok/model/error";
+import {
+    sameX, X, Ctx, regColumn, COL, CONST, PARAM, LT, LE, GT, GE, overdue, timely, lengthColumns
+} from "./vm.vok";
+import {evalBatch} from "./vmbatch.vok";
+import {Batch} from "@vok/model/sql/batch";
+import {Rel, SCAN, LOOKUP, PROJECT, LIMIT, types, out} from "./plan.vok";
+import {Compiled, noKernel, slotRun, usesLanes} from "./compiled.vok";
+import {signed, unsigned} from "vok/text";
+import {Data, Env, PARTS, batchOf, batchOfValues, observe, PART_SHIFT, SUBPARTS, partOfInt} from "./execenv.vok";
+import {querySlice} from "./finite.vok";
+import {
+    AggTop, countPairs, pairSet, PAIR_PARTS, PAIR_SPLIT, untypedKey, TYPED_LOCAL_GROUPS, TYPED_PASSES, TaskGroups, typedGrows, typedCacheBytes, typedDistinct, TypedPiece, spreadArgs, TypedRun, GroupCut, HEAVY_BUCKETS, aggPlans, bucketPairs, finishGroups, mergeGroup, Groups, newGroups, typedGroups, typedPiece, orderedPiece, orderedJoin, spreadRel, mergeParts
+} from "./groups.vok";
+import {SpreadRows} from "./spread.vok";
+import {oneBatch, probe} from "./hashjoin.vok";
+import {AggPlan, Pipe, sharesDicts, keyHashes, textCounts, groupKernelOf, emptyNeed} from "./pipeline.vok";
+import {HASH_OVERFLOW, matchNode, searchRows, windowFrom, windowPipe} from "./scan.vok";
+import {
+    POOL_WAIT_MS, SPREAD_BATCH_ROWS, chunkRange, chunks, kernelOver, likeReady, runMorsel, visibleOf
+} from "./execpipe.vok";
+
+/** R in typed groups, or none when a key's values are not of its planned type (untypedKey): generic groups take it. */
+export function typedOrNone(
+    env: Env, r: Rel, p: Pipe, plans: Vec<AggPlan>, top: Option<AggTop>, counted: i64, least: i64
+): Option<Data> throws DbError {
+    try {
+        const d = typedAggregate(env, r, p, plans, top, counted, least);
+        return d;
+    } catch (error) {
+        if (hasReason(error, UNTYPED_KEY)) { return undefined; }
+        throw error;
+    }
+}
+/** COUNTED: -2 gives the groups; -1 gives each partition's count of its groups, and k >= 0 its count of those whose kept key
+ * k is not NULL (groupCount), as one row. LEAST: the rows a group needs to be kept (havingLeast), 0 for none. */
+function typedAggregate(
+    env: Env, r: Rel, p: Pipe, plans: Vec<AggPlan>, top: Option<AggTop>, counted: i64, least: i64
+): Data throws DbError {
+    // The state comes from the engine's pool before the groups fill it, and a statement waits while the pool is short
+    // (GrantHold.reserve): it wakes at each give back, and at least every POOL_WAIT_MS to see whether it was cancelled.
+    const hold = env.engine.grantHold(); let state: i64 = -1;
+    while (state < 0) {
+        const seen = hold.freed.version();
+        state = hold.reserve(env.ctx.stateBytes);
+        if (state < 0) {
+            if (hold.awaitFreed(seen, env.ctx.stateBytes, POOL_WAIT_MS) < 0) {
+                throw dbError({ kind: "cancelled" }, "canceling statement: its task was cancelled");
+            }
+            overdue(env.ctx.deadline);
+        }
+    }
+    let granted: i64 = 0;
+    try {
+        return typedGranted(env, r, p, plans, top, counted, least, granted);
+    } finally {
+        env.engine.ungrant(granted);
+        hold.unreserve(state);
+    }
+}
+/** The bytes that the tasks of a GROUP BY may hold together out of STATE, before their groups are merged. With TOPPED, a partition's merge
+ * leaves the first groups only, so beside the tasks' groups there are the partitions that the cores merge at once, at half as much again for
+ * their tables; else the merged groups stay, as many bytes at most as the tasks'. Half for each made ClickBench's GROUP BY UserID,
+ * SearchPhrase read 98M of its 100M rows, stop, and read them all twice more. */
+function heldRoom(state: i64, topped: bool): i64 {
+    if (!topped) { return state / 2; }
+    const once = Task.cores() < PARTS ? Task.cores() : PARTS; const most = state / (2 * PARTS + 3 * once) * (2 * PARTS);
+    return most > state / 2 ? most : state / 2;
+}
+/** typedAggregate with GRANTED, the memory it took past the statement's state (Engine.grant), which its caller gives back. */
+function typedGranted(
+    given: Env, r: Rel, p: Pipe, plans: Vec<AggPlan>, top: Option<AggTop>, counted: i64, least: i64, granted: mut i64
+): Data throws DbError {
+    let env = given; let cut: GroupCut = { tally: false, heavy: b"" };
+    // Any KEEP groups answer a LIMIT with no ORDER BY: the first of many passes folds only its share of the estimated
+    // groups (a small table in the cache) and the passes stop once KEEP groups are finished. ClickBench Q17 folded 6M
+    // groups for 10. A first pass short of KEEP groups (an estimate too high) runs again in one pass.
+    let passes: i64 = 1; let any = false; const topped = top !== undefined;
+    // Groups that the plan expects past the state take the memory no credit counts at once: a pass that stopped for it and began again lost
+    // 100 to 200 ms in each GROUP BY of many groups at 100M rows.
+    if (env.ctx.stateBytes > 0 && r.est * f64(typedGroups(r, plans).entry + 24) > f64(heldRoom(env.ctx.stateBytes, topped))) {
+        granted = env.engine.grant(); env.ctx.stateBytes += granted;
+    }
+    const t2 = top;
+    if (t2 !== undefined) {
+        if (t2.agg < 0) {
+            any = true;
+            while (passes < TYPED_PASSES && r.est >= f64(2 * passes) * f64(4 * t2.keep + ANY_GROUPS)) {
+                passes = passes * 2;
+            }
+        }
+    }
+    while (true) {
+        let out: Vec<Batch> = []; let need: i64 = 0; let inputRows: i64 = 0; let short = false;
+        for (const pass of range(0, passes)) {
+            const run = typedPass(env, r, p, plans, top, counted, pass, passes, cut);
+            if (run.need > 0) { need = run.need; break; }
+            if (pass === 0) { inputRows = run.inputRows; }
+            for (const b of run.batches) { out.push(b); }
+            let rows: i64 = 0; for (const b of out) { rows += b.n; }
+            const t3 = top;
+            if (t3 !== undefined) {
+                if (t3.agg < 0 && rows >= t3.keep) {
+                    if (pass === 0 && passes > 1) { env.engine.metrics.add(ANY_PASSES, 1); }
+                    break;
+                }
+            }
+            if (any && passes > 1) { short = true; break; }
+        }
+        if (short) { any = false; passes = 1; continue; }
+        if (need === 0) {
+            if (passes > 1) { env.engine.metrics.add(GROUP_PASSES, passes - 1); }
+            if (env.trace !== undefined) { observe(env, r.kids[0].profile, inputRows, 0, false); }
+            return { batches: out, types: types(r) };
+        }
+        if (passes >= TYPED_PASSES) {
+            throw reasoned({ kind: "limit" }, HASH_SPILL, `${HASH_OVERFLOW}${need} bytes`);
+        }
+        // Past the statement's state the groups take the memory no credit counts first (Engine.grant), as a database takes
+        // its memory limit for one large aggregate: each pass reads the input again and hashes every row's keys. At 100M rows
+        // ClickBench's GROUP BY UserID, SearchPhrase took 7.5 s in passes of 1.9 GB and 2.9 s in 7.7 GB.
+        // The same passes run again with it: a need foreseen from a pass stopped early in a small state overstates the groups.
+        if (granted === 0 && env.ctx.stateBytes > 0) {
+            granted = env.engine.grant();
+            if (granted > 0) { env.ctx.stateBytes += granted; continue; }
+        }
+        // A group kept only past LEAST rows has its rows in a hash bucket of that many at least: one read counts the rows by
+        // bucket, and the passes fold only rows of buckets that reach it. ClickBench Q29's HAVING count(*) > 100000 kept 25 of
+        // millions of groups and read its regular expression over 100M rows in 8 passes.
+        if (least > 0 && cut.heavy.length === 0) {
+            const counts = typedPass(env, r, p, plans, top, counted, 0, 1, { tally: true, heavy: b"" });
+            let heavy: bytes = new Array(HEAVY_BUCKETS).fill(0u);
+            for (const b of range(0, HEAVY_BUCKETS)) { if (counts.tally[b] >= least) { heavy[b] = 1u; } }
+            cut = { tally: false, heavy: heavy }; env.engine.metrics.add(HAVING_CUTS, 1); passes = 1;
+            continue;
+        }
+        // Passes enough that each holds half the state: the tasks' groups, and their merge the other half.
+        let next = passes * 2;
+        while (next < TYPED_PASSES && next * heldRoom(env.ctx.stateBytes, topped) < need) { next = next * 2; }
+        if (next > TYPED_PASSES) { next = TYPED_PASSES; }
+        passes = next;
+    }
+}
+/** Part PART's hashes of keyHashes, empty for rows of no part. */
+function knownOf(hashed: Vec<Vec<Vec<u64>>>, part: i64): Vec<Vec<u64>> {
+    if (part >= 0 && part < hashed.length) { return hashed[part]; }
+    return [];
+}
+/** CTX for the rows of part PART, whose dictionaries' characters COUNTED holds for the columns COLS (pipeline.vok textCounts). */
+function countsCtx(ctx: Ctx, counted: Vec<Vec<Vec<i32>>>, cols: Vec<i64>, part: i64): Ctx {
+    if (part < 0 || part >= counted.length) { return ctx; }
+    let out = ctx; for (const j of range(0, cols.length)) { if (counted[part][j].length > 0) { out.counts.push({ col: cols[j], counts: counted[part][j] }); } }
+    return out;
+}
+/** The one key's hashes of part PART (knownOf). */
+function knownAt(hashed: Vec<Vec<Vec<u64>>>, part: i64): Vec<u64> {
+    const k = knownOf(hashed, part);
+    if (k.length > 0) { return k[0]; }
+    return [];
+}
+/** The groups the first pass of an any-k aggregate folds beside its KEEP (typedAggregate). */
+const ANY_GROUPS: i64 = 65536;
+/** GROUP BY in typed groups: each task folds its morsels into its own groups; each partition then adopts every task's
+ * groups of that partition, merges their states and finishes them. When the groups pass the statement's state, the
+ * input is read again in passes, each folding only the rows whose keys hash to it, so a pass holds a share of the
+ * groups (DuckDB partitions its groups by radix and spills the partitions; this input is stored or resident columns,
+ * which a pass reads again with no write). Only past TYPED_PASSES does the statement plan again. */
+function typedWindowTask(
+    r: Rel,
+    p: Pipe,
+    plans: Vec<AggPlan>,
+    kernel: Compiled,
+    hashed: Vec<Vec<Vec<u64>>>,
+    counted0: Vec<Vec<Vec<i32>>>,
+    countCols: Vec<i64>,
+    pass: i64,
+    passes: i64,
+    cut: GroupCut,
+    windowed: bool,
+    ordered: bool,
+    block: i64,
+    w0: i64,
+    total: i64,
+    k: i64,
+    i: i64,
+    prior: i64,
+    heldMost: i64,
+    cacheBytes: i64,
+    ctx: Ctx
+): Vec<TypedPiece> throws DbError {
+    const n = p.morsels.length;
+    let at = chunkRange(n, k, i); let all = at[1] - at[0];
+    if (!ordered) {
+        at = [i * block, (i + 1) * block];
+        if (at[1] > n) { at[1] = n; }
+        all = 0;
+        let bk = i;
+        while (bk * block < n) {
+            let e = (bk + 1) * block;
+            if (e > n) { e = n; }
+            all += e - bk * block;
+            bk += k;
+        }
+    }
+    const whole = all; let mine = 0;
+    let tg = typedGroups(r, plans);
+    tg.bound(); tg.pass = pass; tg.passes = passes; tg.windowed = windowed; tg.ordered = tg.orderable();
+    tg.heavy = cut.heavy; if (cut.tally) { tg.tally = new Array(HEAVY_BUCKETS).fill(0u); }
+    let inputRows = 0; let done: Vec<TypedPiece> = []; let held = 0; let cap = TYPED_LOCAL_GROUPS;
+    let spread: Vec<Vec<SpreadRows>> = []; let pending: Vec<Batch> = []; let pendingRows = 0; let pendingPart = -1;
+    let limit = heldMost / k; let fixedHeld = 0; let spreadFrom = 0;
+    let from = at[0]; let to = at[1]; let next = i;
+    while (from < to) {
+        let read = from;
+        while (read < to) {
+            const j = read;
+            timely(ctx.deadline);
+            let m = p.morsels[j]; read += 1;
+            while (
+                spread.length > 0 && m.part >= 0 && read < to && p.morsels[read].part === m.part
+                && p.morsels[read].start === m.end && p.morsels[read].end - m.start <= SPREAD_BATCH_ROWS
+            ) { m.end = p.morsels[read].end; read += 1; }
+            mine += read - j;
+            if (kernel.entry !== 0 && m.part >= 0 && spread.length === 0) {
+                const part = p.source.parts[m.part]; const visible = visibleOf(p.source, m);
+                if (visible === undefined) { continue; }
+                const run = kernelOver(kernel, p.source, m, visible);
+                if (run !== undefined) {
+                    const slots = slotRun(kernel, run, kernel.params[m.part]);
+                    let keyCols: Vec<Column> = [];
+                    for (const x of r.exprs) { keyCols.push(part.columns[p.source.cols[x.a]]); }
+                    tg.foldSlots(slots, keyCols); inputRows += slots.rows; continue;
+                }
+            }
+            const b = runMorsel(p, m, ctx); inputRows += b.n;
+            if (b.n > 0 && spread.length > 0) {
+                if (tg.nt > 0 && m.part !== pendingPart && pending.length > 0) {
+                    tg.known = knownOf(hashed, pendingPart);
+                    held += tg.spread(r, oneBatch({ batches: pending, types: b.types }, b.types, true), ctx, spread);
+                    pending = []; pendingRows = 0;
+                }
+                pending.push(b); pendingRows += b.n; pendingPart = m.part;
+                if (2 * pendingRows >= SPREAD_BATCH_ROWS) {
+                    tg.known = knownOf(hashed, pendingPart);
+                    held += tg.spread(r, oneBatch({ batches: pending, types: b.types }, b.types, true), ctx, spread);
+                    pending = []; pendingRows = 0;
+                }
+            } else if (b.n > 0) {
+                tg.known = knownOf(hashed, m.part);
+                tg.fold(r, b, countsCtx(ctx, counted0, countCols, m.part));
+            }
+            if (spread.length === 0 && !tg.ordered && tg.count >= cap) {
+                let share = I64_MAX;
+                if (ctx.stateBytes > 0) { share = ctx.stateBytes / (4 * k) - prior - held; }
+                if (typedGrows(tg.count, tg.probed, inputRows * whole / mine / passes, tg.entry, share, cacheBytes)) {
+                    cap = 2 * cap;
+                } else {
+                    const few = tg.rows < 2 * tg.count;
+                    const merged = typedDistinct(tg.count, tg.probed) * f64(tg.entry);
+                    const piece = typedPiece(tg, 0);
+                    held += piece.tg.bytes() + 24 * piece.tg.count;
+                    done.push(piece);
+                    tg = typedGroups(r, plans);
+                    tg.bound(); tg.pass = pass; tg.passes = passes; tg.windowed = windowed; tg.heavy = cut.heavy;
+                    if (few) {
+                        for (const q of range(0, PARTS)) { spread.push([]); }
+                        fixedHeld = held; spreadFrom = mine;
+                        if (merged < f64(ctx.stateBytes - heldMost)) { limit = (ctx.stateBytes - i64(merged)) / k; }
+                    }
+                }
+            }
+            let foreseen = held; let seenMorsels = w0 + n * mine / whole;
+            if (spread.length > 0 && mine > spreadFrom) {
+                foreseen = fixedHeld + (held - fixedHeld) * (whole - spreadFrom) / (mine - spreadFrom);
+                seenMorsels = w0 + n;
+            }
+            let room = limit; if (tg.ordered) { room = ctx.stateBytes / k; }
+            if (ctx.stateBytes > 0 && prior + foreseen + tg.bytes() > room) {
+                let piece = typedPiece(typedGroups(r, plans), inputRows);
+                piece.need = (prior + foreseen + tg.bytes()) * k * passes * total / seenMorsels;
+                return [piece];
+            }
+        }
+        if (ordered) { break; } next += k; from = next * block; to = from + block; if (to > n) { to = n; }
+    }
+    if (pending.length > 0) {
+        tg.known = knownOf(hashed, pendingPart);
+        held += tg.spread(r, oneBatch({ batches: pending, types: pending[0].types }, pending[0].types, true), ctx, spread);
+    }
+    let last = orderedPiece(tg, inputRows);
+    if (!tg.ordered) { last = typedPiece(tg, inputRows); }
+    last.spread = spread;
+    done.push(last);
+    return done;
+}
+function typedOrderedFinish(
+    env: Env,
+    r: Rel,
+    plans: Vec<AggPlan>,
+    pieces: Vec<TypedPiece>,
+    from2: Vec<i64>,
+    counted: i64,
+    seen: i64
+): TypedRun throws DbError {
+    const ctx = env.ctx;
+    const run = pieces;
+    const done = Task.parallel(run.length, (j: i64): Batch throws DbError => {
+        const tg = run[j].tg; let pick: Vec<i64> | undefined = undefined;
+        if (from2[j] > 0) {
+            let rest: Vec<i64> = [];
+            for (const g of range(from2[j], tg.count)) { rest.push(g); }
+            pick = rest;
+        }
+        if (counted >= -1) {
+            return batchOf([Column.int([tg.counted(counted, from2[j])], b"")], [Type.int()], 1);
+        }
+        if (tg.count === 0) { return batchOf([], [], 0); }
+        return tg.finish(r, plans, ctx, pick);
+    });
+    let batches: Vec<Batch> = []; let made: i64 = 0;
+    for (const b of done) { if (b.n > 0) { batches.push(b); made += b.n; } }
+    env.engine.metrics.add(ORDERED_GROUPS, made);
+    return { batches: batches, inputRows: seen, need: 0, tally: [] };
+}
+function typedMergeSubpart(
+    r: Rel,
+    plans: Vec<AggPlan>,
+    shares: Vec<TypedPiece>,
+    q: i64,
+    s: i64,
+    split: i64,
+    step: i64,
+    coming: i64,
+    cutRows: Vec<Vec<SpreadRows>>,
+    top: Option<AggTop>,
+    counted: i64,
+    ctx: Ctx
+): Option<Batch> throws DbError {
+    const lo = q * SUBPARTS + s * step; const hi = lo + step;
+    let tg = typedGroups(r, plans); const rs = spreadRel(r, tg.keys);
+    tg.presize(coming / split + coming / split / 8);
+    if (split > 1) { tg.foldSpread(rs, cutRows[s], ctx); }
+    let pairsIn: Vec<i64> = new Array(plans.length).fill(0);
+    for (const piece of shares) {
+        for (const a of range(0, plans.length)) { pairsIn[a] += piece.pairs[a][q].length / 2; }
+    }
+    let flats: Vec<Vec<Vec<i64>>> = []; let placed: Vec<Vec<i64>> = [];
+    for (const a of range(0, plans.length)) { flats.push([]); }
+    for (const piece of shares) {
+        for (const j of range(0, tg.scales.length)) {
+            const scale = piece.tg.scales[j];
+            if (scale >= 0) {
+                if (tg.scales[j] === -1) { tg.scales[j] = scale; }
+                else if (tg.scales[j] !== scale) { throw untypedKey(); }
+            }
+        }
+        if (split === 1 && piece.spread.length > 0) { tg.foldSpread(rs, piece.spread[q], ctx); }
+        const targets = tg.adoptRun(piece.tg, piece.order, piece.starts[lo], piece.starts[hi]);
+        tg.reserve();
+        placed.push(targets);
+        for (const a of range(0, plans.length)) {
+            let t = tg.take(a);
+            if (t.distinct) {
+                const flat = piece.pairs[a][q];
+                if (t.kind === 0 && pairsIn[a] >= PAIR_SPLIT) { flats[a].push(flat); tg.aggs[a] = t; continue; }
+                t.set.reserve(pairsIn[a]);
+                let at = 0;
+                while (at < flat.length) { t.set.add(targets[flat[at]], flat[at + 1]); at += 2; }
+            } else if (targets.length > 0) {
+                const from = piece.tg.aggs[a];
+                t.mergeRun(targets, from, piece.order, piece.starts[lo]);
+            }
+            tg.aggs[a] = t;
+        }
+    }
+    for (const a of range(0, plans.length)) {
+        if (flats[a].length === 0) { continue; }
+        let t = tg.take(a);
+        if (tg.count * PAIR_PARTS <= pairsIn[a] + t.set.count) {
+            let allFlats = flats[a]; let allTargets = placed;
+            if (t.set.count > 0) {
+                let id: Vec<i64> = Vec.withCapacity<i64>(tg.count);
+                for (const g of range(0, tg.count)) { id.push(g); }
+                allFlats = allFlats.slice(0); allFlats.push(t.set.pairs());
+                allTargets = allTargets.slice(0); allTargets.push(id);
+                t.set = pairSet();
+            }
+            t.cnt = countPairs(allFlats, allTargets, tg.count);
+        } else {
+            t.set.reserve(t.set.count + pairsIn[a]);
+            for (const j of range(0, placed.length)) {
+                const flat = flats[a][j]; let at = 0;
+                while (at < flat.length) { t.set.add(placed[j][flat[at]], flat[at + 1]); at += 2; }
+            }
+        }
+        tg.aggs[a] = t;
+    }
+    if (counted >= -1) { return batchOf([Column.int([tg.counted(counted, 0)], b"")], [Type.int()], 1); }
+    const picked = top === undefined ? undefined : tg.topGroups(top);
+    const b = tg.finish(r, plans, ctx, picked); if (b.n === 0) { return undefined; }
+    return b;
+}
+function typedPass(
+    env: Env,
+    r: Rel,
+    p0: Pipe,
+    plans: Vec<AggPlan>,
+    top: Option<AggTop>,
+    counted: i64,
+    pass: i64,
+    passes: i64,
+    cut: GroupCut
+): TypedRun throws DbError {
+    let tally: Vec<i64> = []; if (cut.tally) { tally = new Array(HEAVY_BUCKETS).fill(0); }
+    const ctx = env.ctx; const total = p0.morsels.length; const heldMost = heldRoom(ctx.stateBytes, top !== undefined);
+    let pieces: Vec<TypedPiece> = []; let seen: i64 = 0; let need: i64 = 0; let before: i64 = 0;
+    let windowEnd: i64 = 0;
+    while (windowEnd < p0.morsels.length) {
+        const hold = env.engine.grantHold(); const w = windowFrom(p0, windowEnd, hold); windowEnd = w[1];
+        const p = likeReady(windowPipe(p0, w, hold, env), env.ctx); const n = p.morsels.length;
+        if (n === 0) { continue; }
+        let k0 = chunks(n); if (k0 > Task.cores()) { k0 = Task.cores(); }
+        const k = k0; const prior = before / k;
+        // GROUP BY text or 8-bit columns of a scan: the filters, the keys and the aggregates as one compiled loop once its unit is
+        // loaded (compiled.vok groupKernel). A pass of several reads only its own groups, which the kernel does not.
+        let gk = noKernel();
+        if (passes === 1 && !cut.tally && cut.heavy.length === 0) {
+            const c = groupKernelOf(r, p, plans, ctx);
+            if (c !== undefined) { gk = c; if (usesLanes(c)) { env.engine.metrics.add(LANE_KERNELS, 1); } }
+            if (c !== undefined && sharesDicts(p.source, c)) { env.engine.metrics.add(SHARED_DICTS, 1); }
+        }
+        const kernel = gk;
+        // A window short of the scan: its columns go before the next one, so the groups and spread rows own their strings.
+        const windowed = w[0] > 0 || w[1] < total;
+        // Each task reads every k-th block of an eighth of its share, so a stretch of slow morsels is every task's, not one's
+        // (ClickBench's GROUP BY URL waited 100 ms on its last tasks). Groups made in key order keep a range a task (orderedJoin).
+        const shape = typedGroups(r, plans);
+        const ordered = shape.orderable();
+        let b0 = n / (8 * k);
+        if (b0 < 1) { b0 = 1; }
+        const block = b0;
+        // Each part's dictionary hashes of the text keys that are columns of the scan (pipeline.vok keyHashes), set before each batch.
+        let hashCols: Vec<i64> = [];
+        for (const j of range(0, shape.keys.length)) {
+            const x = r.exprs[shape.keys[j]];
+            if (shape.text[j] && x.op === COL) { hashCols.push(x.a); } else { hashCols.push(-1); }
+        }
+        const hashed = keyHashes(p, hashCols);
+        let lengthCols: Vec<i64> = []; for (const x of r.exprs) { lengthColumns(x, ctx, lengthCols); } for (const x of spreadArgs(r)) { lengthColumns(x, ctx, lengthCols); }
+        const counted0 = textCounts(p, lengthCols); const countCols = lengthCols;
+        const cacheBytes = typedCacheBytes();
+        const split = Task.parallel(k, (i: i64): Vec<TypedPiece> throws DbError => {
+            return typedWindowTask(
+                r, p, plans, kernel, hashed, counted0, countCols, pass, passes, cut,
+                windowed, ordered, block, w[0], total, k, i, prior, heldMost, cacheBytes, ctx
+            );
+        });
+        let spreadRows: i64 = 0; let kernelRuns: i64 = 0;
+        for (const s of split) {
+            for (const piece of s) {
+                seen += piece.inputRows;
+                for (const part of piece.spread) {
+                    for (const b of part) { spreadRows += b.n; before += b.bytes(); }
+                }
+                kernelRuns += piece.tg.kernels;
+                if (cut.tally) {
+                    for (const b of range(0, piece.tg.tally.length)) { tally[b] += i64(piece.tg.tally[b]); }
+                }
+                if (piece.need > need) { need = piece.need; }
+                before += piece.tg.bytes();
+                if (!piece.tg.ordered) { before += 24 * piece.tg.count; }
+                pieces.push(piece);
+            }
+        }
+        if (spreadRows > 0) { env.engine.metrics.add(SPREAD_ROWS, spreadRows); }
+        if (kernelRuns > 0) { env.engine.metrics.add(GROUP_KERNELS, kernelRuns); }
+        if (need > 0) { return { batches: [], inputRows: seen, need: need, tally: [] }; }
+    }
+    if (cut.tally) { return { batches: [], inputRows: seen, need: 0, tally: tally }; }
+    // Groups made in key order: the tasks' runs joined end to end, with no partition and no table (orderedJoin).
+    let joint: Vec<i64> | undefined = undefined;
+    if (top === undefined) { joint = orderedJoin(pieces); }
+    const from2 = joint;
+    if (from2 !== undefined) { return typedOrderedFinish(env, r, plans, pieces, from2, counted, seen); }
+    // Else the ordered tasks' groups are partitioned like the others': a copy of them and the merge's tables, which more passes make fit.
+    if (ctx.stateBytes > 0 && 2 * before > ctx.stateBytes) {
+        for (const piece of pieces) {
+            if (piece.tg.ordered) {
+                return { batches: [], inputRows: seen, need: before * passes, tally: [] };
+            }
+        }
+    }
+    for (const j of range(0, pieces.length)) {
+        if (pieces[j].tg.ordered) {
+            const tg = pieces[j].tg;
+            const rows = pieces[j].inputRows;
+            pieces[j] = typedPiece(tg, rows);
+        }
+    }
+    const shares = pieces;
+    let inParts = true; for (const p of plans) { if (p.ints) { inParts = false; } }
+    for (const x of typedGroups(r, plans).text) { if (x) { for (const piece of shares) { if (piece.spread.length > 0) { inParts = false; } } } }
+    const cuts = inParts;
+    const finished = Task.parallel(PARTS, (q: i64): Vec<Batch> throws DbError => {
+        let coming = 0;
+        for (const piece of shares) {
+            coming += piece.starts[(q + 1) * SUBPARTS] - piece.starts[q * SUBPARTS];
+            if (piece.spread.length > 0) { for (const b of piece.spread[q]) { coming += b.n; } }
+        }
+        const split = cuts ? mergeParts(coming) : 1; const step = SUBPARTS / split;
+        // The spread rows of each part of the partition, when it merges more than one.
+        let rowsOf: Vec<Vec<SpreadRows>> = [];
+        if (split > 1) {
+            for (const s of range(0, split)) { rowsOf.push([]); }
+            let tg = typedGroups(r, plans); const rs = spreadRel(r, tg.keys);
+            for (const piece of shares) { if (piece.spread.length > 0) { tg.resplit(rs, piece.spread[q], ctx, split, rowsOf); } }
+        }
+        const cutRows = rowsOf; const coming0 = coming;
+        const merged = Task.parallel(split, (s: i64): Option<Batch> throws DbError => {
+            return typedMergeSubpart(r, plans, shares, q, s, split, step, coming0, cutRows, top, counted, ctx);
+        });
+        let made: Vec<Batch> = []; for (const b of merged) { if (b !== undefined) { made.push(b); } }
+        return made;
+    });
+    let out: Vec<Batch> = [];
+    for (const made of finished) { for (const b of made) { out.push(b); } }
+    return { batches: out, inputRows: seen, need: 0, tally: [] };
+}
+
+/** One key expression's values by hash partition, with their rows: each task's PARTS lists of an integer, and with COUNTED its rows, once
+ * a run (rows in a row with one key: ClickBench's UserID, stored by CounterID and date, repeats so), or of a text's [ref,
+ * rows, hash] once a part, `ref` its dictionary in the task's `dicts` << 32 | its code (keyText). `nulls`: the rows whose key is NULL.
+ * `granted`: the memory grant held past the statement's state (Engine.ungrant it). Rows of one text key sent to the
+ * partitions with their dictionaries merged took half of ClickBench Q12's GROUP BY SearchPhrase. `short`: the runs stopped
+ * past the statement's state or the process's room, with no lists; `need` the bytes their partitions would hold with their
+ * strings copied, and `room` the state they had (keyWidth). */
+type KeyRuns = {
+    lists: Vec<Vec<Vec<i64>>>;
+    dicts: Vec<Vec<Texts>>;
+    text: bool;
+    counted: bool;
+    nulls: i64;
+    granted: i64;
+    short: bool;
+    need: i64;
+    room: i64;
+};
+/** A task's share of KeyRuns. */
+type KeysSent = { lists: Vec<Vec<i64>>; dicts: Vec<Texts>; nulls: i64; };
+/** One task's share of keyRunsGranted: its KeysSent, none when it gives up, or the error it threw. Errors are
+ * raised in task order. */
+type SentPart = { sent: Option<KeysSent>; failed: Option<DbError>; };
+/** The values of integer or text expression X over pipe P0 (KeyRuns) in partitions [LO, HI). Past the statement's state they
+ * take the memory grant typed groups take; short past both or past the process's room, none for another type. */
+function keyRuns(
+    env: Env, x: X, p0: Pipe, counted: bool, lo: i64, hi: i64, pick: KeyPick
+): Option<KeyRuns> throws DbError {
+    let granted: i64 = 0;
+    let kept = false;
+    try {
+        const t = keyRunsGranted(env, x, p0, counted, granted, lo, hi, pick);
+        if (t === undefined || t.short) { return t; }
+        let held = t; held.granted = granted; kept = true; return held;
+    } finally {
+        // The grant is given back on a failure too, unless the caller takes it with the runs.
+        if (!kept) { env.engine.ungrant(granted); }
+    }
+}
+/** Which codes of a piece (a task's batches of a part with one dictionary) keyRuns sends: with TOP > 0 only its TOP most
+ * counted, those counted at least LEAST times, and with ONLY those whose hash is in HASHES (sorted). Integer keys send all. */
+type KeyPick = { top: i64; least: i64; only: bool; hashes: Vec<i64>; };
+function allKeys(): KeyPick { return { top: 0, least: 1, only: false, hashes: [] }; }
+/** The parts of keyPartitions: a body's value for each partition in order, and the rows whose key is NULL. `short`: the
+ * first read, of every partition, did not fit, and SPLIT was false. */
+type KeyParts<T> = { parts: Vec<T>; nulls: i64; short: bool; };
+/** keyRuns of X over P0, and BODY's value for each partition with its pass's runs (keyTable), in passes over a share of
+ * the partitions each when one does not fit: a pass keeps only its own codes' strings (sendCodes), and one that stops short
+ * gives the passes after it a share sized by what it foresaw (keyWidth). In one pass, ClickBench's GROUP BY URL at 2.6 GB
+ * kept every part's URLs and went to typed groups, 32 passes over its 100M URLs (77 s). PICK: the codes each piece sends;
+ * without SPLIT a first read that does not fit stops (KeyParts.short). None for a key keyRuns does not take, or when one
+ * partition does not fit. */
+function keyPartitions<F>(
+    env: Env, x: X, p0: Pipe, counted: bool, pick: KeyPick, split: bool, body: F
+): Option<KeyParts<ReturnType<F>>> throws DbError {
+    let parts: Vec<ReturnType<F>> = []; let nulls = 0; let lo = 0; let width = PARTS; let reads = 0;
+    while (lo < PARTS) {
+        let hi = lo + width; if (hi > PARTS) { hi = PARTS; }
+        reads += 1;
+        const found = keyRuns(env, x, p0, counted, lo, hi, pick);
+        match (found) {
+            Option.none() => { return undefined; }
+            Option.some(runs) => {
+                if (runs.short) {
+                    if (!split) { return Option.some({ parts: [], nulls: 0, short: true }); }
+                    if (hi - lo === 1) { return undefined; }
+                    width = keyWidth(hi - lo, runs.need, runs.room);
+                } else {
+                    const done = runs; const at = lo;
+                    const each = Task.parallel(hi - at, (i: i64): ReturnType<F> => { return body(done, at + i); });
+                    env.engine.ungrant(runs.granted);
+                    for (const v of each) { parts.push(v); }
+                    nulls = runs.nulls; lo = hi;
+                }
+            }
+        }
+    }
+    env.engine.metrics.add(GROUP_PASSES, reads - 1);
+    return Option.some({ parts: parts, nulls: nulls, short: false });
+}
+/** BODY's value for each partition (keyPartitions) over only the groups of text key X that can be among P0's KEEP most counted,
+ * ties with the last included, in three reads that list a few codes a piece (TPUT): a piece's KEEP most counted give lower
+ * bounds whose KEEPth largest is T; a group of T or more is counted T / M times at least in one of the M pieces (each a morsel
+ * at least), so those codes name every candidate; the last read counts the codes whose hash is a candidate's, each exactly.
+ * In passes over all its groups, ClickBench's GROUP BY URL ORDER BY count(*) DESC LIMIT 10 at 2.6 GB read the URLs 17 times
+ * after the queries before it (100 s). */
+function prunedCounts<F>(
+    env: Env, x: X, p0: Pipe, keep: i64, body: F
+): Option<KeyParts<ReturnType<F>>> throws DbError {
+    const firsts = keyPartitions(env, x, p0, true, { top: keep, least: 1, only: false, hashes: [] }, true,
+        (runs: KeyRuns, q: i64): Vec<i64> => {
+            let out: Vec<i64> = [];
+            for (const c of keyTable(runs, q).counts) { if (c > 0) { out.push(c); } }
+            return out;
+    });
+    let bounds: Vec<i64> = [];
+    match (firsts) {
+        Option.none() => { return undefined; }
+        Option.some(kp) => { for (const p of kp.parts) { for (const c of p) { bounds.push(c); } } }
+    }
+    bounds.sort((a, b) => { return a > b; });
+    let least = 1;
+    if (bounds.length >= keep) { least = (bounds[keep - 1] + p0.morsels.length - 1) / p0.morsels.length; }
+    if (least < 1) { least = 1; }
+    const named = keyPartitions(env, x, p0, true, { top: 0, least: least, only: false, hashes: [] }, true,
+        (runs: KeyRuns, q: i64): Vec<i64> => {
+            const t = keyTable(runs, q); let out: Vec<i64> = [];
+            for (const s of range(0, t.counts.length)) { if (t.counts[s] > 0) { out.push(t.hashes[s]); } }
+            return out;
+    });
+    let hashes: Vec<i64> = [];
+    match (named) {
+        Option.none() => { return undefined; }
+        Option.some(kp) => { for (const p of kp.parts) { for (const h of p) { hashes.push(h); } } }
+    }
+    hashes.sort((a, b) => { return a < b; });
+    env.engine.metrics.add(PRUNED_TOPS, 1);
+    return keyPartitions(env, x, p0, true, { top: 0, least: 1, only: true, hashes: hashes }, true, body);
+}
+/** The partitions of each pass after one of WIDTH stopped short foreseeing NEED bytes in ROOM: as many as fit 3 / 4 of
+ * ROOM, half of WIDTH at most, one at least. */
+function keyWidth(width: i64, need: i64, room: i64): i64 {
+    let next = width / 2; let each = need / width; if (each < 1) { each = 1; }
+    const fit = room / 4 * 3 / each; if (fit < next) { next = fit; }
+    if (next < 1) { return 1; }
+    return next;
+}
+/** Whether the batches of pipe P may each give key X a dictionary of its own, not its scanned part's: a column a probe
+ * adds from its build is gathered into one a batch (column.vok gatherPieces), and a projection computes its columns. A
+ * probe keeps the scanned columns' dictionaries (Column.gather). */
+function batchDicts(p: Pipe, x: X): bool {
+    if (x.op !== COL || x.a >= p.source.cols.length) { return true; }
+    for (const st of p.steps) {
+        switch (st.kind) {
+            case "project": { return true; }
+            case "probe": { break; }
+            case "filter": { break; }
+        }
+    }
+    return false;
+}
+function keyRunsGranted(
+    env0: Env, x: X, p0: Pipe, counted: bool, granted: mut i64, lo: i64, hi: i64, pick: KeyPick
+): Option<KeyRuns> throws DbError {
+    // A text key is a column: its batches of a part share the part's dictionary. An expression makes one a batch.
+    let ty = x.ty; if (x.op === COL && x.a < p0.types.length) { ty = p0.types[x.a]; }
+    const text = ty.name() === "TEXT";
+    if ((!text || x.op !== COL) && ty.name() !== "INT") { return undefined; }
+    let env = env0;
+    let lists: Vec<Vec<Vec<i64>>> = [];
+    let dicts: Vec<Vec<Texts>> = [];
+    let held: i64 = 0; let dictBytes: i64 = 0;
+    let nulls: i64 = 0;
+    let hashCols: Vec<i64> = [-1]; if (text && x.op === COL) { hashCols = [x.a]; }
+    let windowEnd: i64 = 0;
+    while (windowEnd < p0.morsels.length) {
+        const hold = env.engine.grantHold(); const w = windowFrom(p0, windowEnd, hold); windowEnd = w[1];
+        const p = likeReady(windowPipe(p0, w, hold, env), env.ctx); const n = p.morsels.length;
+        if (n === 0) { continue; }
+        let k0 = chunks(n);
+        if (k0 > Task.cores()) { k0 = Task.cores(); }
+        const k = k0;
+        const ctx = env.ctx;
+        const hashed = keyHashes(p, hashCols);
+        const ownDicts = batchDicts(p, x);
+        const sentOf = (i: i64): Option<KeysSent> throws DbError => {
+            let out: Vec<Vec<i64>> = []; for (const q of range(0, PARTS)) { out.push([]); }
+            let own: Vec<Texts> = [];
+            let none = 0;
+            let part = -1;
+            let counts: Vec<i64> = [];
+            let dict = noTexts();
+            let last = 0; let run = 0; const at = chunkRange(n, k, i);
+            for (const j of range(at[0], at[1])) {
+                const m = p.morsels[j]; const b = runMorsel(p, m, ctx);
+                if (b.n === 0) { continue; }
+                match (regColumn(evalBatch(x, b, ctx), b.n)) {
+                    Column.int(v, nn) => {
+                        if (text) { return undefined; }
+                        const hasNulls = nn.length > 0;
+                        for (const r of range(0, b.n)) {
+                            if (hasNulls && nn[r] === 1u) { none += 1; continue; }
+                            const key = v[r]; if (run > 0 && key === last) { run += 1; continue; }
+                            if (run > 0) { sendInt(out, last, run, counted, lo, hi); }
+                            last = key; run = 1;
+                        }
+                    }
+                    Column.text(codes, d, sorted, nn) => {
+                        if (!text) { return undefined; }
+                        // A scanned part's batches share its dictionary (ownDicts). A join's output and computed batches (part -1)
+                        // each have their own, and two of one size merged their codes (TPC-H Q21 named a supplier by another's count).
+                        if (ownDicts || m.part < 0 || m.part !== part || d.size() !== counts.length) {
+                            sendCodes(out, own, counts, dict, knownAt(hashed, part), lo, hi, pick);
+                            counts = new Array(d.size()).fill(0);
+                            dict = d;
+                            part = m.part;
+                        }
+                        const hasNulls = nn.length > 0;
+                        for (const r of range(0, b.n)) {
+                            if (hasNulls && nn[r] === 1u) { none += 1; continue; }
+                            counts[i64(codes[r])] += 1;
+                        }
+                    }
+                    Column.float(f, nn) => { return undefined; }
+                    Column.vector(dm, f, nn) => { return undefined; }
+                    Column.decimal(dv, h, s, ss, nn) => { return undefined; }
+                    Column.blob(o, bv, nn) => { return undefined; }
+                    Column.mixed(mv) => { return undefined; }
+                }
+            }
+            if (run > 0) { sendInt(out, last, run, counted, lo, hi); }
+            sendCodes(out, own, counts, dict, knownAt(hashed, part), lo, hi, pick);
+            return Option.some({ lists: out, dicts: own, nulls: none });
+        };
+        const sent = Task.parallel(k, (i: i64): SentPart => {
+            try { return { sent: sentOf(i), failed: undefined }; } catch (e) { return { sent: undefined, failed: e }; }
+        });
+        for (const s of sent) {
+            if (s.failed !== undefined) { throw s.failed!; }
+            const t = s.sent;
+            if (t !== undefined) {
+                for (const q of range(0, PARTS)) { held += t.lists[q].length; }
+                // A pass short of every partition holds its own copy of its codes' strings (sendCodes); one of all
+                // holds the parts' own, which its share of passes would copy.
+                for (const d of t.dicts) { dictBytes += d.bytes(); }
+                nulls += t.nulls;
+                lists.push(t.lists);
+                dicts.push(t.dicts);
+            } else { return undefined; }
+        }
+        // A listed word takes 8 bytes, and its value's table two slots of three words.
+        const whole = lo === 0 && hi === PARTS && !picked(pick);
+        let bytes = 24 * held; if (!whole) { bytes += dictBytes; }
+        let over = env.ctx.stateBytes > 0 && bytes > env.ctx.stateBytes;
+        if (over && granted === 0) {
+            granted = env.engine.grant();
+            env.ctx.stateBytes += granted;
+            over = bytes > env.ctx.stateBytes;
+        }
+        // In one pass the dictionaries are the parts' own and stay until the table is made (keyText), real memory no credit
+        // counts: ClickBench's GROUP BY URL kept every part's URLs past its windows and ended at 2.6 GB with R011. Counted against
+        // the credit, they refused the same query at 10 GiB, where the process holds them (1.5 s, 6.7 s in typed groups).
+        if (over || (text && whole && roomPressed())) {
+            return Option.some({
+                lists: [], dicts: [], text: text, counted: counted, nulls: 0, granted: 0, short: true,
+                need: (24 * held + dictBytes) / w[1] * p0.morsels.length, room: env.ctx.stateBytes
+            });
+        }
+    }
+    return Option.some({
+        lists: lists,
+        dicts: dicts,
+        text: text,
+        counted: counted,
+        nulls: nulls,
+        granted: 0,
+        short: false,
+        need: 0,
+        room: 0
+    });
+}
+/** Adds integer KEY, and with COUNTED its ROWS, to LISTS at its partition when it is in [LO, HI): it is its own hash and ref
+ * (keyTable). */
+function sendInt(lists: mut Vec<Vec<i64>>, key: i64, rows: i64, counted: bool, lo: i64, hi: i64): void {
+    const q = partOfInt(key); if (q < lo || q >= hi) { return; }
+    lists[q].push(key); if (counted) { lists[q].push(rows); }
+}
+/** Whether PICK sends fewer codes than all. */
+function picked(pick: KeyPick): bool { return pick.top > 0 || pick.least > 1 || pick.only; }
+/** Sends each code of COUNTS (rows a code of DICT) met in partitions [LO, HI) that PICK takes as [ref, rows, hash], with DICT
+ * to DICTS. KNOWN: DICT's hashes when kept (keyHashes), else empty. Short of every partition or of every code, DICTS takes a
+ * copy of only the strings sent: the part's whole dictionary would stay past its window for a share of its codes. */
+function sendCodes(
+    lists: mut Vec<Vec<i64>>,
+    dicts: mut Vec<Texts>,
+    counts0: Vec<i64>,
+    dict: Texts,
+    known: Vec<u64>,
+    lo: i64,
+    hi: i64,
+    pick: KeyPick
+): void {
+    if (counts0.length === 0) { return; }
+    let counts = counts0;
+    if (pick.top > 0) {
+        counts = new Array(counts0.length).fill(0);
+        for (const s of firstSlots(counts0, counts0, pick.top, true)) { counts[s] = counts0[s]; }
+    }
+    const kept = known.length === dict.size(); const whole = lo === 0 && hi === PARTS && !picked(pick);
+    const di = dicts.length; let keep: Vec<i64> = [];
+    for (const code of range(0, counts.length)) {
+        if (counts[code] === 0 || counts[code] < pick.least) { continue; }
+        let h = 0u; if (kept) { h = known[code]; } else { h = dict.chars.hashAt(dict.at[code], dict.at[code + 1]); }
+        const q = i64(h >> PART_SHIFT);
+        if (q < lo || q >= hi || (pick.only && !sortedHas(pick.hashes, signed(h, 64)))) { continue; }
+        let ref = code; if (!whole) { ref = keep.length; keep.push(code); }
+        lists[q].push((di << 32) | ref);
+        lists[q].push(counts[code]);
+        lists[q].push(signed(h, 64));
+    }
+    if (whole) { dicts.push(dict); } else { dicts.push(dict.pick(keep)); }
+}
+/** Whether sorted XS holds X. */
+function sortedHas(xs: Vec<i64>, x: i64): bool {
+    let a: i64 = 0; let b = xs.length;
+    while (a < b) { const m = (a + b) / 2; if (xs[m] < x) { a = m + 1; } else { b = m; } }
+    return a < xs.length && xs[a] === x;
+}
+/** The text of REF in a table of KeyRuns: task << 52 | dictionary << 32 | code. */
+function keyText(runs: KeyRuns, ref: i64): string {
+    return runs.dicts[ref >> 52][(ref >> 32) & 1048575].get(ref & 4294967295);
+}
+/** The texts of refs A and B (keyText) against each other in place: below 0, 0 or above 0. Two intervals compare as
+ * intervals (compareValues), any other text by its bytes. */
+function keyOrder(runs: KeyRuns, a: i64, b: i64): i64 {
+    const da = runs.dicts[a >> 52][(a >> 32) & 1048575]; const ka = a & 4294967295;
+    const db = runs.dicts[b >> 52][(b >> 32) & 1048575]; const kb = b & 4294967295;
+    const interval = da.width(ka) > 0 && da.chars[da.at[ka]] === 3u && db.width(kb) > 0 && db.chars[db.at[kb]] === 3u;
+    if (interval) { return compareValues({ kind: "text", v: da.get(ka) }, { kind: "text", v: db.get(kb) }); }
+    return da.compare(ka, db, kb);
+}
+/** The seeded hash of the text of REF (keyText). */
+function keySeeded(runs: KeyRuns, ref: i64, seed: u64): u64 {
+    const d = runs.dicts[ref >> 52][(ref >> 32) & 1048575]; const k = ref & 4294967295;
+    return d.chars.hashSeeded(d.at[k], d.at[k + 1], seed);
+}
+/** The slot where the search of an integer key of HASH begins in a table under MASK with SEED (0: none). */
+function keyPlace(hash: u64, seed: u64, mask: u64): i64 { return i64((seed === 0u ? hash : hash.hashSeeded(seed)) & mask); }
+/** Whether refs A and B (keyText) are the same text, byte for byte. */
+function keySame(runs: KeyRuns, a: i64, b: i64): bool {
+    const da = runs.dicts[a >> 52][(a >> 32) & 1048575]; const db = runs.dicts[b >> 52][(b >> 32) & 1048575];
+    return da.compare(a & 4294967295, db, b & 4294967295) === 0;
+}
+/** Partition Q's values of RUNS in a table: each one's ref (keyText; an integer is its own) and its rows (0: an empty slot;
+ * none when RUNS lists no rows), a text's hash, and the values' number. A slot is three words for a text, two for a counted
+ * integer and a word and a byte for another: a fourth text array took ClickBench Q12 +14%, a used byte with counts Q15
+ * +15%, a counted word Q4 168 ms to 330. */
+type KeyTable = { hashes: Vec<i64>; refs: Vec<i64>; counts: Vec<i64>; distinct: i64; };
+/** With SEED its slots are by seeded hashes: a table that chosen keys crowd (MOST_WALK) is made again with one. HASHED: two
+ * texts of one hash are one value, and the caller looks at the texts of the values it takes (oneText). */
+function keyTable(runs: KeyRuns, q: i64, seed: u64 = 0u, hashed: bool = false): KeyTable {
+    let width: i64 = 1; if (runs.text) { width = 3; } else if (runs.counted) { width = 2; }
+    let total: i64 = 0; for (const l of runs.lists) { total += l[q].length / width; }
+    let size: i64 = 1024; while (size < 2 * total) { size *= 2; }
+    const mask = u64(size - 1); let distinct: i64 = 0;
+    if (!runs.text) {
+        let keys: Vec<i64> = new Array(size).fill(0);
+        if (runs.counted) {
+            let rows: Vec<i64> = new Array(size).fill(0);
+            for (const l of runs.lists) {
+                const list = l[q]; let at: i64 = 0;
+                while (at < list.length) {
+                    const key = list[at]; const home = keyPlace(key.hash(), seed, mask); let s = home;
+                    while (rows[s] > 0 && keys[s] !== key) { s = i64((u64(s) + 1u) & mask); }
+                    if (rows[s] === 0) {
+                        if (seed === 0u && ((s - home) & i64(mask)) > MOST_WALK) { return keyTable(runs, q, tableSeed(key.hash())); }
+                        keys[s] = key; distinct += 1;
+                    }
+                    rows[s] += list[at + 1]; at += 2;
+                }
+            }
+            return { hashes: [], refs: keys, counts: rows, distinct: distinct };
+        }
+        let used: bytes = new Array(size).fill(0u);
+        for (const l of runs.lists) {
+            for (const key of l[q]) {
+                const home = keyPlace(key.hash(), seed, mask); let s = home;
+                while (used[s] === 1u && keys[s] !== key) { s = i64((u64(s) + 1u) & mask); }
+                if (used[s] === 0u) {
+                    if (seed === 0u && ((s - home) & i64(mask)) > MOST_WALK) { return keyTable(runs, q, tableSeed(key.hash())); }
+                    used[s] = 1u; keys[s] = key; distinct += 1;
+                }
+            }
+        }
+        return { hashes: [], refs: keys, counts: [], distinct: distinct };
+    }
+    let hashes: Vec<i64> = new Array(size).fill(0);
+    let refs: Vec<i64> = new Array(size).fill(0);
+    let counts: Vec<i64> = new Array(size).fill(0);
+    for (const t of range(0, runs.lists.length)) {
+        const list = runs.lists[t][q]; let at: i64 = 0;
+        while (at < list.length) {
+            const ref = (t << 52) | list[at]; const h = list[at + 2];
+            const home = i64((seed === 0u ? unsigned(h, 64) : keySeeded(runs, ref, seed)) & mask); let s = home;
+            while (counts[s] > 0) {
+                if (hashes[s] === h && (hashed || keySame(runs, refs[s], ref))) { break; }
+                s = i64((u64(s) + 1u) & mask);
+            }
+            if (counts[s] === 0) {
+                if (seed === 0u && ((s - home) & i64(mask)) > MOST_WALK) { return keyTable(runs, q, tableSeed(unsigned(h, 64)), hashed); }
+                hashes[s] = h; refs[s] = ref; distinct += 1;
+            }
+            counts[s] += list[at + 1]; at += 3;
+        }
+    }
+    return { hashes: hashes, refs: refs, counts: counts, distinct: distinct };
+}
+/** Whether each of SLOTS of T, a table of partition Q of RUNS by hash alone (keyTable HASHED), counts the rows of one text. */
+function oneText(runs: KeyRuns, q: i64, t: KeyTable, slots: Vec<i64>): bool {
+    // Most values are none of SLOTS: a byte for the low 12 bits of a hash says so without the map.
+    let refs = new Map<i64, i64>(); let marked: bytes = new Array(4096).fill(0u);
+    for (const s of slots) { refs.set(t.hashes[s], t.refs[s]); marked[t.hashes[s] & 4095] = 1u; }
+    for (const k of range(0, runs.lists.length)) {
+        const list = runs.lists[k][q]; let at: i64 = 0;
+        while (at < list.length) {
+            const h = list[at + 2];
+            if (marked[h & 4095] === 1u) {
+                const ref = refs.get(h); if (ref !== undefined && !keySame(runs, ref, (k << 52) | list[at])) { return false; }
+            }
+            at += 3;
+        }
+    }
+    return true;
+}
+/** The value of slot S of table T of RUNS. */
+function slotValue(runs: KeyRuns, t: KeyTable, s: i64): Value {
+    if (runs.text) { return { kind: "text", v: keyText(runs, t.refs[s]) }; }
+    return { kind: "int", v: t.refs[s] };
+}
+/** What each aggregate R asks of the groups of G's one key (keyFacts): KEY_GROUPS count(*), KEY_DISTINCT count(key),
+ * KEY_ROWS and KEY_VALUED the sum of a count(*) or count(key) of G, KEY_LEAST and KEY_MOST min(key) and max(key). None
+ * for another aggregate, or when G has more keys or aggregates other than its rows' counts. */
+const KEY_GROUPS: i64 = 0;
+const KEY_DISTINCT: i64 = 1;
+const KEY_ROWS: i64 = 2;
+const KEY_VALUED: i64 = 3;
+const KEY_LEAST: i64 = 4;
+const KEY_MOST: i64 = 5;
+export function keyAsks(r: Rel, g: Rel): Option<Vec<i64>> {
+    if (g.exprs.length !== 1) { return undefined; }
+    for (const a of g.aggs) {
+        if (a.name !== "count" || a.distinct || a.filter.length > 0 || a.order.length > 0) { return undefined; }
+        if (!a.star && (a.args.length !== 1 || !sameX(a.args[0], g.exprs[0]))) { return undefined; }
+    }
+    let asks: Vec<i64> = [];
+    for (const a of r.aggs) {
+        if (a.distinct || a.filter.length > 0 || a.order.length > 0) { return undefined; }
+        if (a.star) { if (a.name !== "count") { return undefined; } asks.push(KEY_GROUPS); continue; }
+        if (a.args.length !== 1 || a.args[0].op !== COL) { return undefined; }
+        const c = a.args[0].a;
+        if (c === 0 && a.name === "count") { asks.push(KEY_DISTINCT); }
+        else if (c === 0 && a.name === "min") { asks.push(KEY_LEAST); }
+        else if (c === 0 && a.name === "max") { asks.push(KEY_MOST); }
+        else if (c >= 1 && c <= g.aggs.length && a.name === "sum") {
+            asks.push(g.aggs[c - 1].star ? KEY_ROWS : KEY_VALUED);
+        }
+        else { return undefined; }
+    }
+    return asks;
+}
+/** A partition's facts of its keys (keyTable): their number, their rows, and the least and greatest. */
+type KeyPart = { distinct: i64; rows: i64; lo: Value; hi: Value; };
+/** The row of R's aggregates ASKS over the groups of AGG node G's one integer or text key: each partition counts its
+ * values in a table (keyRuns), with their rows when asked, and its least and greatest key. A sum over no groups and the
+ * least or greatest of no key is NULL. None when keyRuns takes no such key. */
+export function keyFacts(env: Env, g: Rel, p0: Pipe, asks: Vec<i64>): Option<Vec<Value>> throws DbError {
+    let counted = false; for (const k of asks) { if (k >= KEY_ROWS) { counted = true; } }
+    const ends = counted;
+    const found = keyPartitions(env, g.exprs[0], p0, counted, allKeys(), true, (runs: KeyRuns, q: i64): KeyPart => {
+        const t = keyTable(runs, q); let rows = 0; let least = -1; let most = -1;
+        if (ends) {
+            for (const s of range(0, t.counts.length)) {
+                if (t.counts[s] === 0) { continue; }
+                rows += t.counts[s];
+                if (least < 0) { least = s; most = s; continue; }
+                if (runs.text) {
+                    if (keyOrder(runs, t.refs[s], t.refs[least]) < 0) { least = s; }
+                    if (keyOrder(runs, t.refs[most], t.refs[s]) < 0) { most = s; }
+                } else {
+                    if (t.refs[s] < t.refs[least]) { least = s; }
+                    if (t.refs[s] > t.refs[most]) { most = s; }
+                }
+            }
+        }
+        let lo = Value.null(); if (least >= 0) { lo = slotValue(runs, t, least); }
+        let hi = Value.null(); if (most >= 0) { hi = slotValue(runs, t, most); }
+        return { distinct: t.distinct, rows: rows, lo: lo, hi: hi };
+    });
+    const kp = found;
+    if (kp === undefined) { return undefined; } else {
+        const parts = kp.parts;
+        let distinct: i64 = 0; let rows: i64 = 0; let lo: Value = { kind: "null" }; let hi: Value = { kind: "null" };
+        for (const f of parts) {
+            distinct += f.distinct; rows += f.rows;
+            if (f.lo.kind !== "null" && (lo.kind === "null" || compareValues(f.lo, lo) < 0)) { lo = f.lo; }
+            if (f.hi.kind !== "null" && (hi.kind === "null" || compareValues(f.hi, hi) > 0)) { hi = f.hi; }
+        }
+        // count(*) counts the NULL key's group too; count(key) does not. The NULL key's rows count for count(*) alone.
+        let groups = distinct; if (kp.nulls > 0) { groups += 1; }
+        let row: Vec<Value> = [];
+        for (const k of asks) {
+            if (k === KEY_GROUPS) { row.push({ kind: "int", v: groups }); }
+            else if (k === KEY_DISTINCT) { row.push({ kind: "int", v: distinct }); }
+            else if (groups === 0 && (k === KEY_ROWS || k === KEY_VALUED)) { row.push({ kind: "null" }); }
+            else if (k === KEY_ROWS) { row.push({ kind: "int", v: rows + kp.nulls }); }
+            else if (k === KEY_VALUED) { row.push({ kind: "int", v: rows }); }
+            else if (k === KEY_LEAST) { row.push(lo); }
+            else { row.push(hi); }
+        }
+        return row;
+    }
+}
+/** Whether a group of count A and key AK (AN: the NULL key) comes before one of B, BK and BN in a top of counts: DESC the larger
+ * count first, equal counts by key, the NULL key last. */
+function countFirst(a: i64, ak: i64, an: bool, b: i64, bk: i64, bn: bool, desc: bool): bool {
+    if (a !== b) { if (desc) { return a > b; } return a < b; }
+    if (an !== bn) { return bn; }
+    return ak < bk;
+}
+/** The slots of the first KEEP of COUNTS (0: an empty slot) by countFirst, equal counts by KEYS: a heap whose root is the
+ * slot a better one replaces first. */
+function firstSlots(counts: Vec<i64>, keys: Vec<i64>, keep: i64, desc: bool): Vec<i64> {
+    let heap: Vec<i64> = [];
+    for (const s of range(0, counts.length)) {
+        if (counts[s] === 0) { continue; }
+        if (heap.length < keep) {
+            heap.push(s); let j = heap.length - 1;
+            while (j > 0) {
+                const up = (j - 1) / 2;
+                if (!countFirst(counts[heap[up]], keys[heap[up]], false, counts[heap[j]], keys[heap[j]], false, desc)) {
+                    break;
+                }
+                const t = heap[up];
+                heap[up] = heap[j];
+                heap[j] = t;
+                j = up;
+            }
+            continue;
+        }
+        if (!countFirst(counts[s], keys[s], false, counts[heap[0]], keys[heap[0]], false, desc)) { continue; }
+        heap[0] = s; let j: i64 = 0;
+        while (true) {
+            const l = 2 * j + 1; const rr = l + 1; let m = j;
+            if (
+                l < heap.length
+                    && countFirst(counts[heap[m]], keys[heap[m]], false, counts[heap[l]], keys[heap[l]], false, desc)
+            ) {
+                m = l;
+            }
+            if (
+                rr < heap.length
+                    && countFirst(counts[heap[m]], keys[heap[m]], false, counts[heap[rr]], keys[heap[rr]], false, desc)
+            ) {
+                m = rr;
+            }
+            if (m === j) { break; }
+            const t = heap[m]; heap[m] = heap[j]; heap[j] = t; j = m;
+        }
+    }
+    return heap;
+}
+/** The first KEEP of the groups of COUNTS, KEYS and IS NULL by countFirst, in order. */
+function firstGroups(counts: Vec<i64>, keys: Vec<i64>, isNull: Vec<bool>, keep: i64, desc: bool): Vec<i64> {
+    let order: Vec<i64> = []; for (const i of range(0, counts.length)) { order.push(i); }
+    order.sort((a, b) => { return countFirst(counts[a], keys[a], isNull[a], counts[b], keys[b], isNull[b], desc); });
+    if (order.length > keep) { return order.slice(0, keep); }
+    return order;
+}
+/** A partition's first groups of a top of counts: each one's count, the key equal counts go by, and its value. */
+type Firsts = { counts: Vec<i64>; ties: Vec<i64>; values: Vec<Value>; };
+/** The first TOP.keep groups by count of AGG node G of one integer or text key and count(*) aggregates only
+ * (aggregateTop): each partition sums its values' rows (keyRuns) in a table and keeps its own first, and those of all
+ * partitions are cut to TOP.keep. ClickBench Q15's GROUP BY UserID ORDER BY COUNT(*) DESC LIMIT 10 folded 17.6M groups in
+ * typed groups. Equal counts at the edge go by the integer, or by the text's hash; with TOP.ties every group of the edge's
+ * count comes too, for the sort above to order by its other keys. Keys are split by partition, so a group as good as the
+ * last of all is as good as the last of its own partition: Data Studio's top values (ORDER BY 2 DESC, 1 ASC) folded 6M
+ * phrases in typed groups. None for another aggregate. The most counted texts are counted by their hashes alone, and only the
+ * texts of those taken are compared (oneText): two texts of one hash count as one value, which only adds to its count, so
+ * no other is left out for it, and one that is taken is seen. To compare each text with its value's first was 40% of
+ * ClickBench Q33's GROUP BY URL, two reads far apart for each. */
+export function topCounts(env: Env, g: Rel, p0: Pipe, top: AggTop): Option<Data> throws DbError {
+    if (top.keep <= 0 || g.exprs.length !== 1 || g.pred.length > 0) { return undefined; }
+    for (const a of g.aggs) {
+        if (a.name !== "count" || !a.star || a.distinct || a.filter.length > 0 || a.order.length > 0) {
+            return undefined;
+        }
+    }
+    const keep = top.keep; const desc = top.desc; const tied = top.ties; const x = g.exprs[0];
+    // The most counted groups of a text key: past one read, the groups that can be among them (prunedCounts).
+    let ty = x.ty; if (x.op === COL && x.a < p0.types.length) { ty = p0.types[x.a]; }
+    const prunable = desc && x.op === COL && ty.name() === "TEXT";
+    const slotsOf = (t: KeyTable, text: bool): Vec<i64> => {
+        let slots = firstSlots(t.counts, text ? t.hashes : t.refs, keep, desc);
+        if (tied && slots.length === keep) {
+            // The heap's root is its worst count: every slot as good comes, ties at the edge included.
+            const edge = t.counts[slots[0]]; slots = [];
+            for (const s of range(0, t.counts.length)) {
+                const c = t.counts[s];
+                if (c > 0 && (c === edge || (desc ? c > edge : c < edge))) { slots.push(s); }
+            }
+        }
+        return slots;
+    };
+    const firstsOf = (runs: KeyRuns, q: i64): Firsts => {
+        let t = keyTable(runs, q, 0u, runs.text && desc); let slots = slotsOf(t, runs.text);
+        if (runs.text && desc && !oneText(runs, q, t, slots)) { t = keyTable(runs, q); slots = slotsOf(t, true); }
+        const ties = runs.text ? t.hashes : t.refs; let out: Firsts = { counts: [], ties: [], values: [] };
+        for (const s of slots) {
+            out.counts.push(t.counts[s]);
+            out.ties.push(ties[s]);
+            out.values.push(slotValue(runs, t, s));
+        }
+        return out;
+    };
+    let found = keyPartitions(env, x, p0, true, allKeys(), !prunable, firstsOf);
+    const kp2 = found;
+    if (kp2 !== undefined) { if (kp2.short) { found = prunedCounts(env, x, p0, keep, firstsOf); } }
+    const kp3 = found;
+    if (kp3 === undefined) { return undefined; } else {
+        const firsts = kp3.parts;
+        // Every partition's first, and the NULL key's group.
+        let counts: Vec<i64> = []; let ties: Vec<i64> = []; let values: Vec<Value> = [];
+        for (const f of firsts) {
+            for (const i of range(0, f.counts.length)) {
+                counts.push(f.counts[i]);
+                ties.push(f.ties[i]);
+                values.push(f.values[i]);
+            }
+        }
+        let isNull: Vec<bool> = new Array(counts.length).fill(false);
+        if (kp3.nulls > 0) { counts.push(kp3.nulls); ties.push(0); values.push({ kind: "null" }); isNull.push(true); }
+        const ts = types(g); let rows: Vec<Vec<Value>> = [];
+        let chosen = firstGroups(counts, ties, isNull, keep, desc);
+        if (tied && chosen.length === keep) {
+            // The first KEEP and every group of the last one's count.
+            const edge = counts[chosen[keep - 1]]; chosen = [];
+            for (const i of range(0, counts.length)) {
+                const c = counts[i]; if (c === edge || (desc ? c > edge : c < edge)) { chosen.push(i); }
+            }
+        }
+        for (const i of chosen) {
+            let row = [values[i]]; for (const a of g.aggs) { row.push({ kind: "int", v: counts[i] }); }
+            rows.push(row);
+        }
+        return Option.some({ batches: [batchOfValues(rows, ts.length, ts)], types: ts });
+    }
+}
+/** count(*), and min, max, sum, avg and count of integer columns (min and max of date columns too), over a whole table
+ * with no write of this transaction to it, from its segments' zone maps (db/core/segment.vok zonesOf) when each part
+ * is a whole segment whose rows are all visible: min and max from the blocks' least and greatest values, the others
+ * from each segment's WideSums, folded and finished as a scan folds its rows. ClickBench Q6 scanned EventDate's 100M
+ * rows for 25 ms, where DuckDB answers from its row groups' statistics in 1 ms; Q2, Q3 and Q29 read 250-500 MB of
+ * columns on their first run after a restart. None for any other query. */
+export function zonedAggregates(env: Env, r: Rel): Option<Data> throws DbError {
+    if (r.exprs.length > 0 || r.pred.length > 0 || r.aggs.length === 0) {
+        return undefined;
+    }
+    const scan = r.kids[0];
+    if (scan.op !== SCAN || scan.pred.length > 0 || scan.limit.length > 0 || ownTouched(env.tx, scan.table)) {
+        return undefined;
+    }
+    // A column of the table each aggregate reads (-1: count(*)), and whether it needs the segments' sums.
+    let cols: Vec<i64> = []; let summed: Vec<bool> = [];
+    for (const a of r.aggs) {
+        if (a.distinct || a.filter.length > 0 || a.order.length > 0 || a.direct.length > 0) { return undefined; }
+        if (a.star) {
+            if (a.name !== "count") { return undefined; }
+            cols.push(-1); summed.push(false); continue;
+        }
+        if (a.args.length !== 1 || a.args[0].op !== COL) { return undefined; }
+        const ty = scan.out[a.args[0].a].ty;
+        if (a.name === "min" || a.name === "max") {
+            if (ty.kind !== "int" && ty.kind !== "temporal") { return undefined; }
+            summed.push(false);
+        } else if (a.name === "sum" || a.name === "avg" || a.name === "count") {
+            if (ty.kind !== "int") { return undefined; }
+            summed.push(true);
+        } else { return undefined; }
+        cols.push(scan.cols[a.args[0].a]);
+    }
+    if (env.engine.tableIn(env.tx, scan.table) === undefined) { return undefined; }
+    const t = env.engine.tableIn(env.tx, scan.table)!;
+    let lo = new Array(cols.length).fill(I64_MAX);
+    let hi = new Array(cols.length).fill(-I64_MAX - 1);
+    let any = new Array(cols.length).fill(false);
+    let accs: Vec<Acc> = []; for (const k of range(0, cols.length)) { accs.push(new Acc()); }
+    let rows: i64 = 0;
+    for (const p of t.parts()) {
+        if (p.rows === 0) { continue; }
+        rows += p.rows;
+        if (!p.visible(env.tx.snapshot).all) { return undefined; }
+        if (p.segment === undefined) { return undefined; }
+        const seg = p.segment!;
+        if (p.first !== 0 || p.rows !== seg.rows) { return undefined; }
+        const blocks = (seg.rows + ZONE - 1) / ZONE;
+        for (const k of range(0, cols.length)) {
+            const c = cols[k]; if (c < 0) { continue; }
+            if (c >= seg.width() || seg.zones[c].lo.length !== blocks) { return undefined; }
+            const z = seg.zones[c];
+            if (summed[k]) {
+                if (z.sums.length !== 1) { return undefined; }
+                let acc = accs[k];
+                if (r.aggs[k].name === "count") { acc.count += z.sums[0].count; } else { foldIntegers(acc, z.sums[0]); }
+                accs[k] = acc;
+                continue;
+            }
+            // A block of NULLs only has lo > hi.
+            for (const b of range(0, blocks)) {
+                if (z.lo[b] <= z.hi[b]) {
+                    any[k] = true;
+                    if (z.lo[b] < lo[k]) { lo[k] = z.lo[b]; }
+                    if (z.hi[b] > hi[k]) { hi[k] = z.hi[b]; }
+                }
+            }
+        }
+    }
+    const ts = types(r);
+    let row: Vec<Value> = [];
+    let plans: Vec<AggPlan> = [];
+    for (const k of range(0, cols.length)) {
+        if (cols[k] < 0) { row.push({ kind: "int", v: rows }); continue; }
+        if (summed[k]) {
+            if (plans.length === 0) {
+                let input: Vec<Type> = [];
+                for (const o of scan.out) { input.push(o.ty); }
+                plans = aggPlans(r, input);
+            }
+            row.push(plans[k].def.finish(accs[k], [], env.ctx.cx));
+            continue;
+        }
+        let v = hi[k]; if (r.aggs[k].name === "min") { v = lo[k]; }
+        if (!any[k]) { row.push({ kind: "null" }); continue; }
+        const one: Column = { kind: "int", values: [v], nulls: b"" };
+        row.push(one.value(0, scan.out[r.aggs[k].args[0].a].ty));
+    }
+    env.engine.metrics.add(ZONE_SKIPPED_ROWS, rows);
+    return { batches: [batchOfValues([row], ts.length, ts)], types: ts };
+}
+/** The rows a group of AGG node G needs for conditions PRED above it to keep it: the largest bound of a count(*) compared
+ * with a constant (count(*) > 100000 needs 100,001); 0 for none. */
+export function havingLeast(g: Rel, pred: Vec<X>): i64 {
+    let least: i64 = 0;
+    for (const x of pred) {
+        if (x.kids.length !== 2) { continue; }
+        let c = x.kids[0]; let k = x.kids[1]; let op = x.op;
+        if (c.op === CONST && k.op === COL) {
+            c = x.kids[1];
+            k = x.kids[0];
+            if (op === LT) { op = GT; } else if (op === LE) { op = GE; } else { op = -1; }
+        }
+        if (c.op !== COL || k.op !== CONST || (op !== GT && op !== GE)) { continue; }
+        const a = c.a - g.exprs.length; if (a < 0 || a >= g.aggs.length) { continue; }
+        const agg = g.aggs[a];
+        if (agg.name !== "count" || !agg.star || agg.distinct || agg.filter.length > 0) { continue; }
+        const value = k.v;
+        if (value.kind === "int") {
+            const v = value.v;
+            let at = v;
+            if (op === GT) { at = v + 1; }
+            if (at > least) { least = at; }
+        }
+    }
+    return least;
+}
+/** Direct count(*) over an optional LIMIT and pure projections of a MATCH source, avoiding dummy batch materialization. */
+export function countedSearchRows(env: Env, r: Rel): Option<i64> throws DbError {
+    if (r.exprs.length > 0 || r.pred.length > 0 || r.aggs.length === 0) { return undefined; }
+    for (const a of r.aggs) {
+        if (a.name !== "count" || !a.star || a.distinct || a.filter.length > 0) { return undefined; }
+    }
+    let cur = r.kids[0];
+    let lim: Option<Rel> = undefined;
+    if (cur.op === LIMIT && cur.kids.length === 1) {
+        lim = cur;
+        cur = cur.kids[0];
+    }
+    while (cur.op === PROJECT && cur.kids.length === 1 && cur.pred.length === 0) {
+        for (const x of cur.exprs) {
+            if (x.op !== CONST && x.op !== COL && x.op !== PARAM) { return undefined; }
+        }
+        cur = cur.kids[0];
+    }
+    if ((cur.op !== SCAN && cur.op !== LOOKUP) || cur.kids.length !== 0) { return undefined; }
+    if (!cur.pred.some(p => matchNode(p) !== undefined)) { return undefined; }
+    let skip: i64 = 0; let left: i64 = -1;
+    if (lim !== undefined) {
+        const slice = querySlice(lim!, env.ctx, false);
+        skip = slice.skip;
+        left = slice.left;
+    }
+    const res = searchRows(env, cur, emptyNeed(cur.out.length), true);
+    let n = res.count - skip;
+    if (n < 0) { n = 0; }
+    if (left >= 0 && n > left) { n = left; }
+    return n;
+}
+export function partitionTaskGroups(gs: Groups, steps: Vec<AggPlan>, inputRows: i64): TaskGroups {
+    const total = gs.count();
+    let part: Vec<i64> = new Array(total).fill(0);
+    let starts: Vec<i64> = new Array(PARTS + 1).fill(0);
+    for (const g of range(0, total)) { const q = gs.partOf(g); part[g] = q; starts[q + 1] += 1; }
+    for (const q of range(0, PARTS)) { starts[q + 1] += starts[q]; }
+    let next: Vec<i64> = new Array(PARTS).fill(0);
+    for (const q of range(0, PARTS)) { next[q] = starts[q]; }
+    let order: Vec<i64> = new Array(total).fill(0);
+    let index: Vec<i64> = new Array(total).fill(0);
+    for (const g of range(0, total)) {
+        index[g] = next[part[g]] - starts[part[g]];
+        order[next[part[g]]] = g;
+        next[part[g]] += 1;
+    }
+    return {
+        gs: gs, order: order, starts: starts, inputRows: inputRows,
+        pairs: bucketPairs(gs, steps, part, index, PARTS)
+    };
+}
+export function mergeAggregatePart(
+    shares: Vec<TaskGroups>, q: i64, r: Rel, steps: Vec<AggPlan>, ints: bool, ctx: Ctx
+): Batch throws DbError {
+    const nk = r.exprs.length;
+    let gs = newGroups(nk, steps, ints);
+    for (const piece of shares) {
+        let targets: Vec<i64> = [];
+        for (const j of range(piece.starts[q], piece.starts[q + 1])) {
+            targets.push(mergeGroup(gs, piece.gs, piece.order[j], steps));
+        }
+        for (const a of range(0, steps.length)) {
+            if (!steps[a].ints) { continue; }
+            const flat = piece.pairs[a][q];
+            let at = 0;
+            while (at < flat.length) { gs.sets[a].add(targets[flat[at]], flat[at + 1]); at += 2; }
+        }
+    }
+    if (nk === 0 && gs.count() === 0) { gs.add(0, b"", false, []); }
+    return finishGroups(gs, r, steps, ctx);
+}

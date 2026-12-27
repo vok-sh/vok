@@ -1,0 +1,336 @@
+// File wave readers and remote scan request planners.
+import {I64_MAX} from "vok/math";
+import * as Task from "vok/task";
+import {Value, Type, ColumnDef} from "@vok/model/value";
+import {Column, emptyColumn} from "@vok/model/core/column";
+import {DbError, dbError} from "@vok/model/error";
+import {asInt, asText, castTo} from "@vok/model/sql/types/types";
+import {Ctx, RemoteTerm, RemoteSource, unitOfType, temporalAs, EQ, LT, LE, GT, GE, NE, overdue} from "./vm.vok";
+import {Batch, cell, batchRange} from "@vok/model/sql/batch";
+import {Rel, FILES, types, out} from "./plan.vok";
+import {
+    FileTable, Unit, Range, PARQUET, REMOTE, emptyFiles, PageColumn, openFiles, textOptions, unitMayMatch, unitBytes, pageColumns, decodePages, takeRows, textPart, decodeText
+} from "../source.vok";
+import {Dir} from "vok/system";
+import {unsigned} from "vok/text";
+import {Env, batchOfValues, chargedBatch, storedTypes} from "./execenv.vok";
+import {Pipe, alsoRead} from "./pipeline.vok";
+import {batchesPipe, zoneTerms} from "./scan.vok";
+import {kidNeed} from "./execpipe.vok";
+
+/** Fails when the files of file source R no longer have the columns it was planned with. */
+function filesInputSchema(r: Rel, t: FileTable): bool throws DbError {
+    if (
+        r.op !== FILES || r.kind !== t.format || r.keys.length < 4 + t.types.length || t.types.length !== r.out.length
+    ) {
+        throw dbError({ kind: "unsupported" }, `${r.table} changed its columns since the statement was planned`);
+    }
+    for (const i of range(0, t.types.length)) {
+        const matched = r.keys[4 + i].v;
+        const sameName = matched.kind === "text" && t.names[i] === matched.v;
+        if (!sameName || !t.types[i].same(r.out[i].ty)) {
+            throw dbError({ kind: "unsupported" }, `${r.table} changed its columns since the statement was planned`);
+        }
+    }
+    return true;
+}
+/** A file source read a wave at a time: filesPipe takes every wave, a stored input one a poll (StoredQuery.stepPhysical).
+ * It holds the units whose statistics may match its conditions, the columns it reads, the next unit (and in a text unit
+ * the byte its next window starts at), and the decoded batches of its wave, the first given from row ROW. */
+export type FileWaves = {
+    files: Option<Dir>;
+    table: FileTable;
+    units: Vec<Unit>;
+    read: Vec<bool>;
+    at: i64;
+    offset: i64;
+    held: Vec<Batch>;
+    row: i64;
+    /** The charged bytes a row of the first decoded unit. */
+    each: i64;
+    /** The Parquet row group being read, its chunks decoded a page at a time, and the rows of it given. */
+    open: Vec<PageColumn>;
+    given: i64;
+    /** The charged bytes a row of the last wave, which sizes the next one. */
+    rowBytes: i64;
+};
+/** The rows a batch of a foreign table's source holds. */
+const REMOTE_WAVE: i64 = 4096;
+/** The rows of foreign table source R for a consumer that reads NEED ([]: all): those the session took for the
+ * statement (Ctx.remote), each cell as its column's type. Every condition of R is applied to them again. */
+function remoteRows(ctx: Ctx, r: Rel, need: Vec<bool>): Vec<Vec<Value>> throws DbError {
+    const id = r.keys.length >= 7 ? asInt(r.keys[6].v) : -1;
+    for (const answer of ctx.remote) {
+        if (answer.id !== id) { continue; }
+        const read = alsoRead(need, r.pred);
+        let held = answer.read.length === 0;
+        if (!held && read.length > 0) {
+            held = true;
+            for (const i of range(0, read.length)) { if (read[i] && !answer.read[i]) { held = false; } }
+        }
+        if (!held) { break; }
+        let typed: Vec<Vec<Value>> = [];
+        for (const row of answer.rows) {
+            let cells: Vec<Value> = [];
+            for (const i of range(0, row.length)) {
+                let cell = row[i];
+                // The server's cells are text: each is read as its column's declared type, as a literal is.
+                if (cell.kind === "text" && r.out[i].ty.kind !== "text" && r.out[i].declared !== "") {
+                    cell = castTo(cell, r.out[i].declared, ctx.dialect);
+                }
+                cells.push(cell);
+            }
+            typed.push(cells);
+        }
+        return typed;
+    }
+    throw dbError(
+        { kind: "sqlstate", state: "0A000" },
+        `foreign table "${r.table}" is not supported in this place of a statement: its rows were not taken before the plan ran`
+    );
+}
+/** A request for the rows of a foreign table's source: its number in the statement and what to ask. */
+export type RemoteRequest = { id: i64; source: RemoteSource; };
+/** The requests of the foreign tables of plan R, whose consumer reads NEED ([]: all), added to OUT: the columns read
+ * and the conditions `column op constant` go to the server. */
+export function remoteRequests(r: Rel, need: Vec<bool>, ctx: Ctx, out: mut Vec<RemoteRequest>): void throws DbError {
+    if (r.op === FILES) {
+        if (r.kind !== REMOTE || r.keys.length < 7) { return; }
+        let columns: Vec<ColumnDef> = [];
+        for (const o of r.out) {
+            columns.push({ name: o.name, ty: o.ty, nullable: true, declared: o.declared, default: "", fill: { kind: "null" } });
+        }
+        // A whole query for the server (keys 7 and after: its text, then its parameters): every column, no condition here.
+        if (r.keys.length > 7) {
+            let params: Vec<Value> = [];
+            for (const i of range(8, r.keys.length)) { params.push(r.keys[i].v); }
+            out.push({
+                id: asInt(r.keys[6].v),
+                source: {
+                    options: asText(r.keys[4].v), name: "", columns: columns, read: [], terms: [], sql: asText(r.keys[7].v),
+                    params: params
+                }
+            });
+            return;
+        }
+        let terms: Vec<RemoteTerm> = [];
+        for (const term of zoneTerms(r, ctx)) { terms.push({ col: term.col, op: term.op, v: term.v }); }
+        out.push({
+            id: asInt(r.keys[6].v),
+            source: {
+                options: asText(r.keys[4].v), name: asText(r.keys[5].v), columns: columns, read: alsoRead(need, r.pred),
+                terms: terms, sql: "", params: []
+            }
+        });
+        return;
+    }
+    for (const i of range(0, r.kids.length)) { remoteRequests(r.kids[i], kidNeed(r, need, i), ctx, out); }
+}
+/** The cursor of file source R, which reads the columns `need` marks (empty: all) and those of its conditions. The files
+ * are opened again, so a statement prepared before they changed fails when their columns did rather than reading them
+ * wrongly. */
+export function openFileWaves(source: Option<Dir>, ctx: Ctx, r: Rel, need: Vec<bool>): FileWaves throws DbError {
+    if (r.kind === REMOTE) {
+        const rows = remoteRows(ctx, r, need);
+        let types: Vec<Type> = []; for (const o of r.out) { types.push(o.ty); }
+        let waves: Vec<Batch> = []; let from: i64 = 0;
+        while (from < rows.length) {
+            let to = from + REMOTE_WAVE; if (to > rows.length) { to = rows.length; }
+            waves.push(batchOfValues(rows.slice(from, to), r.out.length, types));
+            from = to;
+        }
+        return {
+            files: undefined, table: emptyFiles(), units: [], read: [], at: 0, offset: 0, held: waves, row: 0, each: 1,
+            open: [], given: 0, rowBytes: 0
+        };
+    }
+    let dir: Dir | undefined = undefined;
+    const d = source;
+    if (d !== undefined) { dir = d; } else {
+        throw dbError(
+            { kind: "permission" }, "no files directory: start the server with --files DIR to read files"
+        );
+    }
+    const files = dir!;
+    let opts = textOptions();
+    opts.delimiter = unsigned(asInt(r.keys[0].v), 64);
+    opts.header = asInt(r.keys[1].v);
+    opts.quote = unsigned(asInt(r.keys[2].v), 64);
+    const t = openFiles(files, r.table, r.kind, opts);
+    filesInputSchema(r, t);
+    let read = alsoRead(need, r.pred);
+    if (read.length > 0) {
+        let any = false;
+        for (const x of read) { if (x) { any = true; } }
+        if (!any) { read = []; for (const i of range(0, r.out.length)) { read.push(false); } }
+    }
+    // A condition `column op constant` on an integer, time or float column bounds its values.
+    let ranges: Vec<Range> = [];
+    for (const term of zoneTerms(r, ctx)) {
+        if (term.op === NE) { continue; }
+        const col = term.col; const op = term.op; const v = term.v;
+        let g: Range = {
+            col: col,
+            ilo: -I64_MAX - 1,
+            ihi: I64_MAX,
+            flo: -1.0 / 0.0,
+            fhi: 1.0 / 0.0,
+            floats: false
+        };
+        const unit = unitOfType(r.out[col].ty);
+        let isFloat = false;
+        const ty = r.out[col].ty;
+        if (ty.kind === "float") { isFloat = true; }
+        let isInt = unit >= 0;
+        const cell = r.out[col].ty;
+        if (cell.kind === "int") { isInt = true; }
+        if (isInt) {
+            let n: i64 = 0; let ok = false;
+            if (unit >= 0) {
+                const s = temporalAs(v, unit);
+                if (s !== undefined) { ok = true; n = s; }
+            }
+            else {
+                const i = v.integer();
+                if (i !== undefined) { ok = true; n = i; }
+            }
+            if (!ok) { continue; }
+            if (op === EQ || op === GE || op === GT) {
+                g.ilo = n;
+                if (op === GT) { if (n === I64_MAX) { continue; } g.ilo = n + 1; }
+            }
+            if (op === EQ || op === LE || op === LT) {
+                g.ihi = n;
+                if (op === LT) { if (n === -I64_MAX - 1) { continue; } g.ihi = n - 1; }
+            }
+            ranges.push(g);
+        } else if (isFloat) {
+            // NaN sorts above every number and is in no statistics: > and >= rule nothing out.
+            if (op === GT || op === GE) { continue; }
+            let f = 0.0; let ok = false;
+            if (v.kind === "int") {
+                ok = true;
+                f = f64(v.v);
+            } else if (v.kind === "float") {
+                const h = v.v;
+                ok = h === h;
+                f = h;
+            }
+            if (!ok) { continue; }
+            g.floats = true; g.fhi = f; if (op === EQ) { g.flo = f; }
+            ranges.push(g);
+        }
+    }
+    let units: Vec<Unit> = [];
+    for (const u of t.units) { if (unitMayMatch(t, u, ranges)) { units.push(u); } }
+    return {
+        files: files,
+        table: t,
+        units: units,
+        read: read,
+        at: 0,
+        offset: 0,
+        held: [],
+        row: 0,
+        each: 1,
+        open: [],
+        given: 0,
+        rowBytes: 0
+    };
+}
+/** The next batch of SELF, at most ROWS rows and BYTES charged bytes (one row at least), or none past its last unit. A
+ * wave decodes about WAVE bytes of rows: of Parquet, the rest of the open row group as far as it fits (a page of each
+ * column at least), then whole row groups while they fit (two a core at most), each column chunk on a core of its own;
+ * of a text file, a window of WAVE bytes (textPart). What is held at once is one wave decoded and the open row group's
+ * encoded bytes: decoded whole, a row group of the 100M-row ClickBench file failed a load at a 4 GiB limit (R011). */
+export function FileWaves.next(self: mut FileWaves, rows: i64, bytes: i64, wave: i64): Option<Batch> throws DbError {
+    while (self.held.length === 0) {
+        if (self.at >= self.units.length) { return undefined; }
+        self.decodeWave(wave);
+    }
+    const b = self.held[0];
+    let end = b.n;
+    if (rows < end - self.row) { end = self.row + rows; }
+    if (bytes < I64_MAX) {
+        if (self.row === 0) { self.each = chargedBatch(b) / b.n + 1; }
+        if (end - self.row > bytes / self.each) { end = self.row + bytes / self.each; }
+    }
+    if (end <= self.row) { end = self.row + 1; }
+    let part = b;
+    if (self.row > 0 || end < b.n) { part = batchRange(b, self.row, end); part.base = 0; }
+    // A slice of rows longer than the unit's average is halved until it fits.
+    while (bytes < I64_MAX && part.n > 1 && chargedBatch(part) > bytes) {
+        end = self.row + part.n / 2;
+        part = batchRange(b, self.row, end);
+        part.base = 0;
+    }
+    self.row = end;
+    if (end === b.n) { self.held = self.held.slice(1, self.held.length); self.row = 0; }
+    return part;
+}
+function FileWaves.decodeWave(self: mut FileWaves, wave: i64): bool throws DbError {
+    const t = self.table; const cores = Task.cores(); const read = self.read;
+    if (t.format !== PARQUET) {
+        const u = self.units[self.at];
+        const part = textPart(self.files!, t, u, self.offset, wave);
+        const x = decodeText(t, u, part.data, read, cores, self.offset === 0);
+        self.offset = part.next;
+        if (part.last) { self.at += 1; self.offset = 0; }
+        if (x.n > 0) { self.held.push({cols: x.cols, types: storedTypes(x.cols, t.types), n: x.n, base: 0, ids: []}); }
+        return true;
+    }
+    const u0 = self.units[self.at];
+    if (u0.rows === 0) { self.at += 1; return true; }
+    if (self.open.length === 0) { self.open = pageColumns(self.files!, t, u0, read); self.given = 0; }
+    // The rows WAVE holds at the bytes a row of the last wave (at first, four times the row group's encoded bytes a row).
+    if (self.rowBytes === 0) { self.rowBytes = 4 * unitBytes(t, u0, read) / u0.rows + 1; }
+    let rows = wave / self.rowBytes; if (rows < 1) { rows = 1; }
+    // The wave: the rest of the open row group, as many rows of it as fit, then whole row groups while they fit.
+    let units: Vec<Unit> = [u0]; let parts: Vec<Vec<PageColumn>> = [self.open]; let targets: Vec<i64> = [];
+    let first = u0.rows - self.given; if (first > rows) { first = rows; }
+    targets.push(first);
+    let next = self.at + 1; let total = first;
+    if (self.given + first === u0.rows) {
+        while (next < self.units.length && units.length < 2 * cores && total + self.units[next].rows <= rows) {
+            const u = self.units[next]; next += 1;
+            if (u.rows === 0) { continue; }
+            units.push(u); parts.push(pageColumns(self.files!, t, u, read)); targets.push(u.rows); total += u.rows;
+        }
+    }
+    const width = t.types.length; const us = units; const ps = parts; const ts = targets;
+    const decoded = Task.parallel(us.length * width, (k: i64): PageColumn throws DbError => {
+        const i = k / width; const c = k % width;
+        if (read.length > 0 && !read[c]) { return ps[i][c]; }
+        return decodePages(t, us[i], c, ps[i][c], ts[i]);
+    });
+    for (const i of range(0, us.length)) {
+        let cols: Vec<Column> = []; let kept: Vec<PageColumn> = [];
+        for (const c of range(0, width)) {
+            let p = decoded[i * width + c];
+            if (read.length > 0 && !read[c]) { cols.push(emptyColumn(t.types[c])); }
+            else { cols.push(takeRows(p, ts[i], t.types[c])); }
+            kept.push(p);
+        }
+        if (i === 0) { self.open = kept; }
+        const b: Batch = {cols: cols, types: storedTypes(cols, t.types), n: ts[i], base: 0, ids: []};
+        self.rowBytes = chargedBatch(b) / b.n + 1;
+        self.held.push(b);
+    }
+    self.given += first;
+    if (self.given === u0.rows) { self.open = []; self.given = 0; self.at = next; }
+    return true;
+}
+/** A file source's pipeline (plan.vok FILES): every wave of its cursor, then its conditions applied as a filter. */
+export function filesPipe(env: Env, r: Rel, need: Vec<bool>): Pipe throws DbError {
+    let cursor = openFileWaves(env.engine.files, env.ctx, r, need);
+    let batches: Vec<Batch> = [];
+    while (true) {
+        const b = cursor.next(I64_MAX, I64_MAX, I64_MAX);
+        if (b === undefined) { break; }
+        batches.push(b);
+        overdue(env.ctx.deadline);
+    }
+    let p = batchesPipe(batches, types(r));
+    if (r.pred.length > 0) { p.steps.push({ kind: "filter", pred: r.pred, keep: need }); }
+    return p;
+}

@@ -1,0 +1,523 @@
+// Window function evaluation (ranking, framing, segment trees, and partitions).
+import {I64_MAX} from "vok/math";
+import {decNeg, decCompareSum, decOfInt} from "@vok/model/decimal";
+import {Value, Type, compareValues} from "@vok/model/value";
+import {
+    Acc, Aggregate, step, mergeAcc, aggregate, stepWindowSum, inverseWindowSum, finishWindowSum
+} from "../functions/aggregate.vok";
+import {DbError, dbError} from "@vok/model/error";
+import {pgOrder} from "../../core/table.vok";
+import {
+    sqlCompare, asInt, asFloat, asText, decimalOf, arith, isInterval, intervalParts, castTo, decArith
+} from "@vok/model/sql/types/types";
+import {Ctx, Reg, regAt, regType} from "./vm.vok";
+import {evalBatch} from "./vmbatch.vok";
+import {Batch, cell} from "@vok/model/sql/batch";
+import {Rel, Win, types, out} from "./plan.vok";
+import {batchOfValues, orderCompare} from "./execenv.vok";
+import {nativeWindowSum, rankingValue, windowBound} from "./finitewindow.vok";
+import {PG_SORT_ROWS} from "./sorting.vok";
+
+/** The rows of B, a nonempty input of window R, each with the value of every window of R. Rows come out in the first
+ * window's partition and order, as PostgreSQL's sort below its window gives them. A stored window gives it one partition
+ * of its first window at a time (stored.vok StoredQuery.partitionStep). */
+export function windowBatch(b: Batch, r: Rel, ctx: Ctx): Batch throws DbError {
+    let results: Vec<Vec<Value>> = [];
+    let order: Vec<i64> = [];
+    for (const w of r.wins) {
+        const column = windowColumn(b, w, ctx);
+        if (order.length === 0) { order = column.order; }
+        results.push(column.values);
+    }
+    let sorted: Vec<Vec<Value>> = [];
+    for (const i of order) {
+        let vs: Vec<Value> = [];
+        for (const c of range(0, b.cols.length)) { vs.push(cell(b, c, i)); }
+        for (const res of results) { vs.push(res[i]); }
+        sorted.push(vs);
+    }
+    return batchOfValues(sorted, r.out.length, types(r));
+}
+/** One window function's value for every row of `b`, and the rows in its partition and order. */
+type WindowColumn = { values: Vec<Value>; order: Vec<i64>; };
+function windowColumn(b: Batch, w: Win, ctx: Ctx): WindowColumn throws DbError {
+    const n = b.n;
+    let part: Vec<Reg> = []; for (const x of w.partition) { part.push(evalBatch(x, b, ctx)); }
+    let ord: Vec<Reg> = []; for (const x of w.order) { ord.push(evalBatch(x, b, ctx)); }
+    let keyType: Type = { kind: "int" }; if (ord.length > 0) { keyType = regType(ord[0]); }
+    const startBound = windowBound(w.start, w.rows || w.groups, keyType, ctx);
+    const endBound = windowBound(w.end, w.rows || w.groups, keyType, ctx);
+    let args: Vec<Reg> = []; for (const x of w.agg.args) { args.push(evalBatch(x, b, ctx)); }
+    let idx: Vec<i64> = [];
+    for (const i of range(0, n)) { idx.push(i); }
+    const pk = part; const ok = ord;
+    const desc = w.desc; const nf = w.nullsFirst;
+    // PostgreSQL sorts the partition keys ascending, NULLs last, with its quicksort (pgOrder): rows that tie come out as
+    // its WindowAgg reads them.
+    const pg = ctx.dialect.name === "postgres";
+    const order = (a: i64, c: i64): i64 => {
+        for (const k of range(0, pk.length)) {
+            const x = orderCompare(regAt(pk[k], a), regAt(pk[k], c), false, !pg);
+            if (x !== 0) { return x; }
+        }
+        for (const k of range(0, ok.length)) {
+            const x = orderCompare(regAt(ok[k], a), regAt(ok[k], c), desc[k], nf[k]);
+            if (x !== 0) { return x; }
+        }
+        return 0;
+    };
+    if (pg && n < PG_SORT_ROWS) { idx = pgOrder(n, order); }
+    else { idx.sort((a, c) => { const x = order(a, c); if (x !== 0) { return x < 0; } return a < c; }); }
+    let out: Vec<Value> = [];
+    for (const i of range(0, n)) { out.push({ kind: "null" }); }
+    let start: i64 = 0;
+    while (start < n) {
+        let end = start + 1;
+        while (end < n && samePartition(part, idx[start], idx[end])) { end += 1; }
+        windowPartition(idx.slice(start, end), w, startBound, endBound, args, ord, out, ctx);
+        start = end;
+    }
+    return { values: out, order: idx };
+}
+/** The value of window W for each row of B, one partition whose rows come in window order in IDX. */
+export function sortedWindow(b: Batch, idx: Vec<i64>, w: Win, ctx: Ctx): Vec<Value> throws DbError {
+    let ord: Vec<Reg> = []; for (const x of w.order) { ord.push(evalBatch(x, b, ctx)); }
+    let keyType: Type = { kind: "int" }; if (ord.length > 0) { keyType = regType(ord[0]); }
+    const start = windowBound(w.start, w.rows || w.groups, keyType, ctx);
+    const end = windowBound(w.end, w.rows || w.groups, keyType, ctx);
+    let args: Vec<Reg> = []; for (const x of w.agg.args) { args.push(evalBatch(x, b, ctx)); }
+    let out: Vec<Value> = new Array(b.n).fill({ kind: "null" });
+    windowPartition(idx, w, start, end, args, ord, out, ctx);
+    return out;
+}
+export function samePartition(part: Vec<Reg>, a: i64, b: i64): bool {
+    for (const p of part) { if (orderCompare(regAt(p, a), regAt(p, b), false, true) !== 0) { return false; } }
+    return true;
+}
+function samePeer(ord: Vec<Reg>, a: i64, b: i64): bool {
+    for (const p of ord) { if (orderCompare(regAt(p, a), regAt(p, b), false, true) !== 0) { return false; } }
+    return true;
+}
+function numericValue(v: Value): bool {
+    return v.kind === "int" || v.kind === "float" || v.kind === "decimal";
+}
+/** In window order, compare a key with base plus the signed distance; never fit exact bounds. */
+function rangeCompare(v: Value, base: Value, offset: Value, descending: bool, nullsFirst: bool, ctx: Ctx): i64 {
+    // A date or time key against base plus an interval.
+    if (
+        !v.isNull() && !base.isNull() && v.kind === "temporal" && offset.kind === "text" && isInterval(asText(offset))
+    ) {
+        let op = "+"; if (descending) { op = "-"; }
+        try {
+            const bound = arith(op, base, offset, ctx.dialect); const c = compareValues(v, bound);
+            if (descending) { return 0 - c; }
+            return c;
+        } catch {
+            const p = intervalParts(asText(offset));
+            if (p[0] < 0 || p[1] < 0 || p[2] < 0) { return 1; }
+            return -1;
+        }
+    }
+    if (v.isNull() || base.isNull() || !numericValue(v) || !numericValue(base)) {
+        return orderCompare(v, base, descending, nullsFirst);
+    }
+    if (ctx.dialect.affinity) {
+        // SQLite applies PRECEDING arithmetic to the candidate; moving it changes REAL rounding.
+        let c: i64 = 0;
+        if (sqlCompare(offset, { kind: "int", v: 0 }) < 0) {
+            let op = "-"; if (descending) { op = "+"; }
+            c = compareValues(arith(op, v, offset, ctx.dialect)!, base);
+        } else {
+            let op = "+"; if (descending) { op = "-"; }
+            c = compareValues(v, arith(op, base, offset, ctx.dialect)!);
+        }
+        if (descending) { return -c; } return c;
+    }
+    if (base.kind === "int" && offset.kind === "int") {
+        const b = asInt(base); let off = asInt(offset); if (descending) { off = -off; }
+        if (!((off > 0 && b > I64_MAX - off) || (off < 0 && b < -I64_MAX - 1 - off))) {
+            // A REAL candidate must not round an integer boundary above 2^53.
+            const c = compareValues(v, { kind: "int", v: b + off }); if (descending) { return -c; } return c;
+        }
+    }
+    let compared: i64 = 0;
+    if (v.kind === "float" || base.kind === "float" || offset.kind === "float") {
+        const x = asFloat(v); const b = asFloat(base); let off = asFloat(offset); if (descending) { off = -off; }
+        if (x !== x || b !== b) { compared = compareValues(v, base); }
+        else {
+            const threshold = b + off;
+            // Opposite infinities give a boundary containing every finite/infinite key, as PostgreSQL does.
+            if (threshold !== threshold) { compared = 0; }
+            else { compared = compareValues(v, { kind: "float", v: threshold }); }
+        }
+    } else {
+        let off = decimalOf(offset)!; if (descending) { off = decNeg(off)!; }
+        compared = decCompareSum(decimalOf(v)!, decimalOf(base)!, off);
+    }
+    if (descending) { return -compared; } return compared;
+}
+/** First key on/after the distance boundary, or strictly after for an inclusive frame end. */
+function rangeAt(
+    idx: Vec<i64>,
+    peers: Vec<i64>,
+    current: i64,
+    ord: Vec<Reg>,
+    desc: Vec<bool>,
+    nf: Vec<bool>,
+    offset: Value,
+    upper: bool,
+    ctx: Ctx
+): i64 {
+    const zero = sqlCompare(offset, { kind: "int", v: 0 }) === 0;
+    let lo: i64 = 0; let hi = peers.length;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2; const row = peers[mid]; let c: i64 = 0;
+        if (!zero && ord.length === 1) {
+            c = rangeCompare(regAt(ord[0], idx[row]), regAt(ord[0], idx[current]), offset, desc[0], nf[0], ctx);
+        }
+        else {
+            for (const k of range(0, ord.length)) {
+                c = orderCompare(regAt(ord[k], idx[row]), regAt(ord[k], idx[current]), desc[k], nf[k]);
+                if (c !== 0) { break; }
+            }
+        }
+        if (c < 0 || (upper && c === 0)) { lo = mid + 1; } else { hi = mid; }
+    }
+    if (lo === peers.length) { return idx.length; } return peers[lo];
+}
+/** a / b, the value of PERCENT_RANK and CUME_DIST: a NUMBER in Oracle. */
+export function shareOf(a: i64, b: i64, ctx: Ctx): Value throws DbError {
+    if (ctx.dialect.dateIsTimestamp) { return decArith("/", decOfInt(a), decOfInt(b), ctx.dialect); }
+    return { kind: "float", v: f64(a) / f64(b) };
+}
+/** NTILE(BUCKETS) of row I (from 0) of N; ARGUED: it has its argument. NTILE(NULL) is NULL. */
+export function bucketOf(buckets: Value, argued: bool, i: i64, n: i64): Value throws DbError {
+    if (argued && buckets.isNull()) { return { kind: "null" }; }
+    const count = argued ? asInt(buckets) : 1;
+    if (count <= 0) { throw dbError({ kind: "sqlstate", state: "22014" }, "argument of ntile must be greater than zero"); }
+    // The first EXTRA buckets hold one row more.
+    const size = n / count; const extra = n % count; const larger = extra * (size + 1);
+    return { kind: "int", v: i < larger ? i / (size + 1) + 1 : extra + (i - larger) / size + 1 };
+}
+/** The rows `idx` (one partition, in window order). */
+function windowRanking(
+    idx: Vec<i64>, name: string, args: Vec<Reg>, ord: Vec<Reg>, out: mut Vec<Value>, ctx: Ctx
+): bool throws DbError {
+    const n = idx.length;
+    if (name === "row_number") {
+        for (const i of range(0, n)) { out[idx[i]] = rankingValue(name, i + 1, 1, 1)!; }
+        return true;
+    }
+    if (name === "rank" || name === "dense_rank" || name === "percent_rank" || name === "cume_dist") {
+        let rank: i64 = 1; let dense: i64 = 1;
+        for (const i of range(0, n)) {
+            if (i > 0 && !samePeer(ord, idx[i - 1], idx[i])) { rank = i + 1; dense += 1; }
+            if (name === "rank" || name === "dense_rank") { out[idx[i]] = rankingValue(name, i + 1, rank, dense)!; }
+            else if (name === "percent_rank") { out[idx[i]] = shareOf(rank - 1, n <= 1 ? 1 : n - 1, ctx); }
+        }
+        if (name === "cume_dist") {
+            let i: i64 = 0;
+            while (i < n) {
+                let j = i + 1;
+                while (j < n && samePeer(ord, idx[i], idx[j])) { j += 1; }
+                for (const k of range(i, j)) { out[idx[k]] = shareOf(j, n, ctx); }
+                i = j;
+            }
+        }
+        return true;
+    }
+    if (name === "ntile") {
+        let buckets: Value = { kind: "int", v: 1 }; if (args.length > 0) { buckets = regAt(args[0], idx[0]); }
+        for (const i of range(0, n)) { out[idx[i]] = bucketOf(buckets, args.length > 0, i, n); }
+        return true;
+    }
+    if (name === "lag" || name === "lead") {
+        let off: i64 = 1; if (args.length > 1) { off = asInt(regAt(args[1], idx[0])); }
+        const own = regType(args[0]); const widens = own.kind === "decimal" || own.kind === "float";
+        for (const i of range(0, n)) {
+            let j = i - off; if (name === "lead") { j = i + off; }
+            if (j >= 0 && j < n) { out[idx[i]] = regAt(args[0], idx[j]); }
+            else if (args.length > 2) {
+                const fill = regAt(args[2], idx[i]);
+                out[idx[i]] = widens && !fill.isNull() ? castTo(fill, own.name(), ctx.dialect) : fill;
+            } else { out[idx[i]] = { kind: "null" }; }
+        }
+        return true;
+    }
+    return false;
+}
+function windowFrameValue(
+    idx: Vec<i64>, name: string, args: Vec<Reg>, lo: i64, hi: i64, i: i64,
+    gs: Vec<i64>, ge: Vec<i64>, exclude: i64, out: mut Vec<Value>
+): void throws DbError {
+    if (name !== "first_value" && name !== "last_value" && name !== "nth_value") { return; }
+    if (exclude !== 0) {
+        const kept = keptRows(lo, hi, i, gs, ge, exclude);
+        if (name === "first_value" && kept.length > 0) { out[idx[i]] = regAt(args[0], idx[kept[0]]); }
+        if (name === "last_value" && kept.length > 0) { out[idx[i]] = regAt(args[0], idx[kept[kept.length - 1]]); }
+        if (name === "nth_value") {
+            const k = asInt(regAt(args[1], idx[i]));
+            if (k < 1 && !regAt(args[1], idx[i]).isNull()) {
+                throw dbError({ kind: "sqlstate", state: "22016" }, "argument of nth_value must be greater than zero");
+            }
+            if (k >= 1 && k <= kept.length) { out[idx[i]] = regAt(args[0], idx[kept[k - 1]]); }
+        }
+        return;
+    }
+    if (name === "first_value") { if (lo < hi) { out[idx[i]] = regAt(args[0], idx[lo]); } return; }
+    if (name === "last_value") { if (lo < hi) { out[idx[i]] = regAt(args[0], idx[hi - 1]); } return; }
+    const k = asInt(regAt(args[1], idx[i]));
+    if (k < 1 && !regAt(args[1], idx[i]).isNull()) {
+        throw dbError({ kind: "sqlstate", state: "22016" }, "argument of nth_value must be greater than zero");
+    }
+    if (k >= 1 && k <= hi - lo) { out[idx[i]] = regAt(args[0], idx[lo + k - 1]); }
+}
+function windowSegmentTree(
+    idx: Vec<i64>, los: Vec<i64>, his: Vec<i64>, leaves: Vec<Acc>, def: Aggregate, out: mut Vec<Value>, ctx: Ctx
+): void throws DbError {
+    const n = idx.length;
+    let size: i64 = 1; while (size < n) { size = size * 2; }
+    let tree: Vec<Acc> = [];
+    for (const k of range(0, 2 * size)) { tree.push(new Acc()); }
+    for (const j of range(0, n)) { tree[size + j] = leaves[j]; }
+    let k = size - 1;
+    while (k >= 1) { let t = tree[2 * k]; mergeAcc(t, tree[2 * k + 1], def.step); tree[k] = t; k -= 1; }
+    for (const i of range(0, n)) {
+        let left = new Acc(); let right = new Acc();
+        let l = los[i] + size; let h = his[i] + size;
+        while (l < h) {
+            if ((l & 1) === 1) { mergeAcc(left, tree[l], def.step); l += 1; }
+            if ((h & 1) === 1) { h -= 1; let t = tree[h]; mergeAcc(t, right, def.step); right = t; }
+            l = l / 2; h = h / 2;
+        }
+        mergeAcc(left, right, def.step);
+        out[idx[i]] = def.finish(left, [], ctx.cx);
+    }
+}
+function windowPartition(
+    idx: Vec<i64>,
+    w: Win,
+    startBound: Option<Value>,
+    endBound: Option<Value>,
+    args: Vec<Reg>,
+    ord: Vec<Reg>,
+    out: mut Vec<Value>,
+    ctx: Ctx
+): bool throws DbError {
+    const name = w.agg.name;
+    const n = idx.length;
+    if (windowRanking(idx, name, args, ord, out, ctx)) { return true; }
+    // Aggregates and first/last/nth_value over the frame: by default (with ORDER BY) the rows up
+    // to the current row's last peer; without ORDER BY the whole partition.
+    if (aggregate(name, w.agg.star) === undefined) {
+        if (name !== "first_value" && name !== "last_value" && name !== "nth_value") {
+            throw dbError({ kind: "invalid" }, `no such window function: ${name}`);
+        }
+    }
+    let los: Vec<i64> = []; let his: Vec<i64> = [];
+    let peers: Vec<i64> = [];
+    if (w.framed && !w.rows && (startBound !== undefined || endBound !== undefined)) {
+        for (const i of range(0, n)) { if (i === 0 || !samePeer(ord, idx[i - 1], idx[i])) { peers.push(i); } }
+    }
+    // Each row's peer group [gs, ge) and its number gi: GROUPS frames count groups; EXCLUDE GROUP and TIES leave them out.
+    let gs: Vec<i64> = []; let ge: Vec<i64> = []; let gi: Vec<i64> = [];
+    if (w.groups || w.exclude !== 0) {
+        let s: i64 = 0; let g: i64 = 0;
+        while (s < n) {
+            let e = s + 1;
+            while (e < n && samePeer(ord, idx[s], idx[e])) { e += 1; }
+            for (const k of range(s, e)) { gs.push(s); ge.push(e); gi.push(g); }
+            g += 1;
+            s = e;
+        }
+    }
+    let fromStart = true;
+    for (const i of range(0, n)) {
+        let lo: i64 = 0; let hi = n;
+        if (w.framed) {
+            // RANGE peers share one frame, even when equal INT/REAL keys use different storage.
+            if (!w.rows && i > 0 && samePeer(ord, idx[i - 1], idx[i])) { lo = los[i - 1]; hi = his[i - 1]; }
+            else {
+                const off2 = startBound;
+                if (off2 !== undefined) {
+                    if (w.rows) { lo = frameAt(i, asInt(off2), n); }
+                    else if (w.groups) { lo = groupStartAt(peers, gi[i] + asInt(off2), n); }
+                    else { lo = rangeAt(idx, peers, i, ord, w.desc, w.nullsFirst, off2, false, ctx); }
+                }
+                const off3 = endBound;
+                if (off3 !== undefined) {
+                    if (w.rows) { hi = frameAt(i + 1, asInt(off3), n); }
+                    else if (w.groups) { hi = groupEndAt(peers, gi[i] + asInt(off3), n); }
+                    else { hi = rangeAt(idx, peers, i, ord, w.desc, w.nullsFirst, off3, true, ctx); }
+                }
+            }
+        } else if (ord.length > 0) {
+            // The end of a group of peers is found once: looked for from each of its rows, 300,000 rows of four keys took over 50 s.
+            if (i > 0 && samePeer(ord, idx[i - 1], idx[i])) { hi = his[i - 1]; }
+            else { hi = i + 1; while (hi < n && samePeer(ord, idx[i], idx[hi])) { hi += 1; } }
+        }
+        if (lo < 0) { lo = 0; }
+        if (hi > n) { hi = n; }
+        los.push(lo); his.push(hi);
+        if (lo !== 0) { fromStart = false; }
+        windowFrameValue(idx, name, args, lo, hi, i, gs, ge, w.exclude, out);
+    }
+    if (name === "first_value" || name === "last_value" || name === "nth_value") { return true; }
+    const def = aggregate(name, w.agg.star)!;
+    if (!w.groups && w.exclude === 0 && nativeWindowSum(name, ctx.cx, false)) {
+        let decimals = false;
+        for (const j of idx) { if (regAt(args[0], j).kind === "decimal") { decimals = true; break; } }
+        // DECIMAL is VokDB's exact extension; SQLite storage-value inverse semantics apply to
+        // its native numeric types, without changing other dialects or decimal aggregation.
+        if (nativeWindowSum(name, ctx.cx, decimals)) {
+            return windowSum(idx, w, startBound, endBound, args[0], los, his, out);
+        }
+    }
+    // Each row's state alone (a skipped NULL leaves it empty).
+    let leaves: Vec<Acc> = [];
+    for (const j of range(0, n)) {
+        let acc = new Acc();
+        let a: Vec<Value> = [];
+        for (const x of args) { a.push(regAt(x, idx[j])); }
+        if (a.length === 0) { a.push({ kind: "null" }); }
+        if (def.nulls || w.agg.star || !a[0].isNull()) { step(acc, def.step, a); }
+        leaves.push(acc);
+    }
+    // Frames from the partition's start grow: one state takes each row once (a running total is
+    // O(n), not O(n²)). Other frames slide: a segment tree of merged states answers each in
+    // O(log n) merges, in row order (string_agg keeps it). Collecting aggregates (lists, median)
+    // hold their rows and fold the frame; bit masks merge without retaining their inputs.
+    // An excluded row or group splits the frame: each row folds the rows it keeps.
+    if (w.exclude !== 0) {
+        for (const i of range(0, n)) {
+            let acc = new Acc();
+            for (const j of keptRows(los[i], his[i], i, gs, ge, w.exclude)) { mergeAcc(acc, leaves[j], def.step); }
+            out[idx[i]] = def.finish(acc, [], ctx.cx);
+        }
+        return true;
+    }
+    if (fromStart) {
+        let acc = new Acc(); let at: i64 = 0;
+        for (const i of range(0, n)) {
+            while (at < his[i]) { mergeAcc(acc, leaves[at], def.step); at += 1; }
+            out[idx[i]] = def.finish(acc, [], ctx.cx);
+        }
+        return true;
+    }
+    // Sign bounds contain every frame's intermediate integer sum. Outside them SUM must fold
+    // in order: a subtree can hide an overflow, or overflow before an earlier value cancels it.
+    const serialSum = name === "sum" && !integerFramesSafe(leaves);
+    if (def.step === 4 || serialSum) {
+        for (const i of range(0, n)) {
+            let acc = new Acc();
+            for (const j of range(los[i], his[i])) {
+                if (serialSum) {
+                    const v = regAt(args[0], idx[j]);
+                    if (!v.isNull()) { step(acc, def.step, [v]); }
+                } else { mergeAcc(acc, leaves[j], def.step); }
+            }
+            out[idx[i]] = def.finish(acc, [], ctx.cx);
+        }
+        return true;
+    }
+    windowSegmentTree(idx, los, his, leaves, def, out, ctx);
+    return true;
+}
+
+/** SQLite's SUM/AVG/TOTAL share one reversible state. Keep its step/inverse order: ROWS
+ * removes after the previous output; RANGE following/preceding-only frames add first. */
+function windowSum(
+    idx: Vec<i64>,
+    w: Win,
+    startBound: Option<Value>,
+    endBound: Option<Value>,
+    arg: Reg,
+    los: Vec<i64>,
+    his: Vec<i64>,
+    out: mut Vec<Value>
+): bool throws DbError {
+    let acc = new Acc(); let at: i64 = 0; let removed: i64 = 0;
+    let startDirection: i64 = 0; let endDirection: i64 = 0;
+    const b2 = w.start;
+    if (b2 !== undefined) { startDirection = b2.direction; }
+    const b3 = w.end;
+    if (b3 !== undefined) { endDirection = b3.direction; }
+    // Reversed same-kind ROWS bounds never step input, including values that would overflow.
+    if (w.rows && startBound !== undefined && endBound !== undefined && asInt(startBound) > asInt(endBound)) {
+        for (const row of idx) {
+            try { const v = finishWindowSum(acc, w.agg.name); out[row] = v; } catch (e) { throw e; }
+        }
+        return true;
+    }
+    const before = !w.rows && (startDirection > 0 || endDirection < 0);
+    for (const i of range(0, idx.length)) {
+        if (!before) {
+            while (removed < los[i] && removed < at) { inverseWindowSum(acc, regAt(arg, idx[removed])); removed += 1; }
+        }
+        while (at < his[i]) {
+            stepWindowSum(acc, regAt(arg, idx[at])); at += 1;
+            // A finite ROWS FOLLOWING frame consumes the prefix before its first output,
+            // interleaving removals with additions rather than folding only the selected rows.
+            if (i === 0 && w.rows && startDirection > 0 && endBound !== undefined) {
+                const width = asInt(endBound) - asInt(startBound!);
+                while (removed < los[0] && removed < at - width) {
+                    inverseWindowSum(acc, regAt(arg, idx[removed]));
+                    removed += 1;
+                }
+            }
+        }
+        if (before || i === 0) {
+            while (removed < los[i] && removed < at) { inverseWindowSum(acc, regAt(arg, idx[removed])); removed += 1; }
+        }
+        try { const v = finishWindowSum(acc, w.agg.name); out[idx[i]] = v; } catch (e) { throw e; }
+    }
+    return true;
+}
+
+/** If all positive and all negative integer arguments fit, any ordered subset fits too. */
+function integerFramesSafe(leaves: Vec<Acc>): bool {
+    let positive: i64 = 0; let negative: i64 = 0;
+    for (const a of leaves) {
+        const x = a.isum;
+        if (x > 0) {
+            if (positive > I64_MAX - x) { return false; }
+            positive += x;
+        } else if (x < 0) {
+            if (negative < -I64_MAX - 1 - x) { return false; }
+            negative += x;
+        }
+    }
+    return true;
+}
+
+/** The first row of peer group `g` (0 before the first, n after the last). */
+function groupStartAt(peers: Vec<i64>, g: i64, n: i64): i64 {
+    if (g < 0) { return 0; }
+    if (g >= peers.length) { return n; }
+    return peers[g];
+}
+/** The row after peer group `g`. */
+function groupEndAt(peers: Vec<i64>, g: i64, n: i64): i64 {
+    if (g < 0) { return 0; }
+    if (g + 1 >= peers.length) { return n; }
+    return peers[g + 1];
+}
+/** The rows of [lo, hi) that EXCLUDE keeps for row `i`: mode 1 drops i, 2 its peer group, 3 its peers but i. */
+function keptRows(lo: i64, hi: i64, i: i64, gs: Vec<i64>, ge: Vec<i64>, mode: i64): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const j of range(lo, hi)) {
+        const peer = j >= gs[i] && j < ge[i];
+        if (mode === 1 && j === i) { continue; }
+        if (mode === 2 && peer) { continue; }
+        if (mode === 3 && peer && j !== i) { continue; }
+        out.push(j);
+    }
+    return out;
+}
+/** Clamp before adding: a valid i64 frame offset can exceed the whole partition. */
+function frameAt(i: i64, off: i64, n: i64): i64 {
+    if (off < -i) { return 0; }
+    if (off >= n - i) { return n; }
+    return i + off;
+}
+

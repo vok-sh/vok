@@ -1,0 +1,378 @@
+// Low-level morsel, filter, kernel, and pipe execution helpers.
+import * as Task from "vok/task";
+import {narrow, cut} from "@vok/model/decimal";
+import {bitsRows, rankedRows} from "@vok/model/core/kernels";
+import {filterBits} from "./pred.vok";
+import {Column, emptyColumn} from "@vok/model/core/column";
+import {ZONE} from "../../core/segment.vok";
+import {DbError} from "@vok/model/error";
+import {Part} from "../../core/table.vok";
+import {X, Ctx, selected, timely, LIKE} from "./vm.vok";
+import {Batch} from "@vok/model/sql/batch";
+import {Rel, FILTER, PROJECT, JOIN, AGG, INNER, types, rel, out} from "./plan.vok";
+import {Compiled, runKernel, strideOf, lanesAt, dictsAt} from "./compiled.vok";
+import {Columns} from "vok/functions";
+import {batchOf, storedTypes} from "./execenv.vok";
+import {Built, addBuilt, probe} from "./hashjoin.vok";
+import {
+    Morsel, Pipe, Source, aggregateNeed, joinNeed, alsoRead, emptyNeed, gatherKept, markColumns, markRead, runStep, testedJoins, withLikeWords, partCtx
+} from "./pipeline.vok";
+import {rowsBetween, sourceBatch} from "./scan.vok";
+
+/** The columns kid AT of R reads for a consumer of R that reads NEED ([] = all), as pipeNeeding passes them down. */
+export function kidNeed(r: Rel, need: Vec<bool>, at: i64): Vec<bool> {
+    if (r.op === FILTER) { return alsoRead(need, r.pred); }
+    if (r.op === PROJECT) {
+        let next = emptyNeed(r.kids[0].out.length);
+        for (const i of range(0, r.exprs.length)) { if (need.length === 0 || need[i]) { markRead(r.exprs[i], next); } }
+        return next;
+    }
+    if (r.op === AGG) { return aggregateNeed(r); }
+    if (r.op === JOIN) { return joinNeed(r, need, at); }
+    return [];
+}
+/** Morsel `m` through every step. A part's first filter reads its own columns alone, and the other columns are cut to
+ * the rows it keeps (filterFirst): a scan of ClickBench's 105 columns copied each of a morsel's rows before a LIKE kept a
+ * few of them (Q23: a fifth of its time in memmove). */
+export function runMorsel(p: Pipe, m: Morsel, ctx: Ctx): Batch throws DbError {
+    timely(ctx.deadline);
+    let first: i64 = 0; let filtered: Batch | undefined = undefined;
+    if (m.part >= 0 && p.source.own.size() === 0 && p.steps.length > 0) {
+        const cut2 = chainFirst(p, m);
+        if (cut2 !== undefined) { filtered = cut2.batch; first = cut2.first; }
+        if (filtered === undefined) {
+            const cut3 = joinFirst(p, m, ctx);
+            if (cut3 !== undefined) { filtered = cut3.batch; first = cut3.first; }
+        }
+        if (filtered === undefined) {
+            const matched = p.steps[0];
+            switch (matched.kind) {
+                case "filter": {
+                    const pred = matched.pred; const need = matched.keep;
+                    filtered = filterFirst(p.source, m, pred, need, partCtx(p.source, m, ctx));
+                    if (filtered !== undefined) { first = 1; } break;
+                }
+                case "project": { break; }
+                case "probe": { break; }
+            }
+        }
+    }
+    let b = emptyBatch();
+    const x = filtered;
+    if (x !== undefined) { b = x; } else { b = sourceBatch(p.source, m); }
+    for (const k of range(first, p.steps.length)) {
+        if (b.n === 0) { break; }
+        // The first step reads the part's own columns, whose LIKE words partCtx gives.
+        b = runStep(p, p.steps[k], b, k === 0 ? partCtx(p.source, m, ctx) : ctx);
+    }
+    return b;
+}
+function emptyBatch(): Batch { return { cols: [], types: [], n: 0, base: 0, ids: [] }; }
+/** A morsel cut by joinFirst, and the first step still to run on it. */
+type JoinCut = { batch: Batch; first: i64; };
+/** Part morsel `m` run through the leading filters and joins of its pipeline by the chain kernel (compiled.vok chainKernel),
+ * once its unit is loaded: the rows it keeps read whole, and the build rows of its inner joins beside them, then the first
+ * step still to run. None while the unit compiles, or when a column is not of the kind it reads or a run failed. */
+function chainFirst(p: Pipe, m: Morsel): Option<JoinCut> throws DbError {
+    const s = p.source;
+    if (s.chain.length === 0) { return undefined; }
+    const c = s.chain[0];
+    const part = s.parts[m.part]; const visible = visibleOf(s, m);
+    if (visible === undefined) { return undefined; }
+    const k = kernelOver(c, s, m, visible);
+    if (k !== undefined) {
+        const w = k.words; const stride = strideOf(c); const n = w.length / stride;
+        let at: Vec<u32> = []; let rights: Vec<Vec<u32>> = [];
+        for (const j of range(1, stride)) { rights.push([]); }
+        for (const q of range(0, n)) {
+            at.push(u64(w[q * stride]));
+            for (const j of range(1, stride)) { rights[j - 1].push(u64(w[q * stride + j])); }
+        }
+        const kept = gatherKept(s, part, at, []);
+        if (stride === 1) { return { batch: kept, first: c.covers }; }
+        let cols = kept.cols; let ts = kept.types; let next: i64 = 0;
+        for (const look of c.looks) {
+            if (look.kind === INNER) { addBuilt(cols, ts, look.table, rights[next]); next += 1; }
+        }
+        return { batch: batchOf(cols, ts, n), first: c.covers };
+    } else { return undefined; }
+}
+/** Whether ranked build T is 100% dense over [klo, khi] and covers every zone block of morsel M on column COL of PART,
+ * with no NULLs: every row in M matches T, so joinFirst can skip testing T. */
+function denseCovered(t: Built, part: Part, col: i64, m: Morsel, hasNulls: bool): bool {
+    if (!t.ranked || hasNulls || t.ranks.length === 0) { return false; }
+    const distinct = t.ranks[t.ranks.length - 1] + i64(t.bits[t.bits.length - 1].countOnes());
+    if (distinct !== t.khi - t.klo + 1) { return false; }
+    const seg = part.segment;
+    if (seg === undefined || col >= seg.width() || seg.zones[col].lo.length === 0) { return false; }
+    const z = seg.zones[col];
+    for (const b of range(m.start / ZONE, (m.end - 1) / ZONE + 1)) {
+        if (b >= z.lo.length || z.lo[b] < t.klo || z.hi[b] > t.khi) { return false; }
+    }
+    return true;
+}
+/** Filters surviving row indices ROWS against ranked build bitmap BITS over [KLO, KHI]; returns undefined when more than
+ * 896 of the first 1,024 rows pass (leaving the test to Step.probe). */
+function filterRankedRows(
+    rows: Vec<u32>, v: Vec<i64>, nulls: bytes, bits: Vec<u64>, klo: i64, khi: i64
+): Option<Vec<u32>> {
+    const n = rows.length; const head = n < 1024 ? n : 1024; const hasNulls = nulls.length > 0;
+    let kept: Vec<u32> = [];
+    if (!hasNulls) {
+        for (const x of range(0, head)) {
+            const i = i64(rows[x]); const x0 = v[i];
+            if (x0 < klo || x0 > khi) { continue; }
+            const at = x0 - klo;
+            if (((bits[at >> 6] >> u64(at & 63)) & 1u) !== 0u) { kept.push(rows[x]); }
+        }
+        if (n > 1024 && kept.length > 896) { return undefined; }
+        for (const x of range(head, n)) {
+            const i = i64(rows[x]); const x0 = v[i];
+            if (x0 < klo || x0 > khi) { continue; }
+            const at = x0 - klo;
+            if (((bits[at >> 6] >> u64(at & 63)) & 1u) !== 0u) { kept.push(rows[x]); }
+        }
+        return kept;
+    }
+    for (const x of range(0, head)) {
+        const i = i64(rows[x]); if (nulls[i] === 1u) { continue; }
+        const x0 = v[i]; if (x0 < klo || x0 > khi) { continue; }
+        const at = x0 - klo;
+        if (((bits[at >> 6] >> u64(at & 63)) & 1u) !== 0u) { kept.push(rows[x]); }
+    }
+    if (n > 1024 && kept.length > 896) { return undefined; }
+    for (const x of range(head, n)) {
+        const i = i64(rows[x]); if (nulls[i] === 1u) { continue; }
+        const x0 = v[i]; if (x0 < klo || x0 > khi) { continue; }
+        const at = x0 - klo;
+        if (((bits[at >> 6] >> u64(at & 63)) & 1u) !== 0u) { kept.push(rows[x]); }
+    }
+    return kept;
+}
+/** Part morsel `m` cut first by the joins that follow its scan (StarRocks' runtime filters): each inner or semi join on
+ * one integer column of the scan tests that column of every visible row against its build (Built.holds), then the scan's
+ * filter (step 0) reads its columns for the rows left, and only the rows that pass are read whole. A SSB lineorder probe
+ * read all of a morsel's columns for a part or supplier join that kept a fifth of them or less. A test that keeps most
+ * of a morsel's first 1,024 rows is left to its probe. The probes run after as before. None when no join tests. */
+function joinFirst(p: Pipe, m: Morsel, ctx: Ctx): Option<JoinCut> throws DbError {
+    const s = p.source; let k: i64 = 0; let pred: Vec<X> = []; let need: Vec<bool> = [];
+    const matched = p.steps[0];
+    switch (matched.kind) {
+        case "filter": { const xs = matched.pred; const wanted = matched.keep; pred = xs; need = wanted; k = 1; break; }
+        case "project": { return undefined; }
+        case "probe": { break; }
+    }
+    const tests = testedJoins(p);
+    if (tests.length === 0) { return undefined; }
+    const cols = tests.map((t) => s.cols[p.tables[t].rel.lkeys[0].a]);
+    const part = s.parts[m.part]; const vis = s.vis[m.part];
+    // Every row of a morsel all visible is its position: no list of them is made for the first test.
+    let every = vis.all; let rows: Vec<u32> = []; if (!every) { rows = rowsBetween(vis.rows, m.start, m.end); }
+    let cut = false;
+    for (const j of range(0, tests.length)) {
+        if (!every && rows.length === 0) { break; }
+        const t = p.tables[tests[j]];
+        if (t.keyed === 0) { rows = []; every = false; cut = true; break; }
+        const column = part.columns[cols[j]];
+        if (column.kind !== "int") { continue; }
+        const v = column.values; const nulls = column.nulls;
+        const hasNulls = nulls.length > 0;
+        if (denseCovered(t, part, cols[j], m, hasNulls)) { continue; }
+        let kept: Vec<u32> = []; let most = false;
+        let n = every ? m.end - m.start : rows.length;
+        if (t.ranked && every) {
+            const top = t.khi - t.klo;
+            rankedRows(kept, v, nulls, m.start, n < 1024 ? n : 1024, t.bits, t.klo, top);
+            if (n > 1024 && kept.length > 896) { most = true; }
+            else if (n > 1024) { rankedRows(kept, v, nulls, m.start + 1024, n - 1024, t.bits, t.klo, top); }
+        } else if (t.ranked) {
+            const filtered = filterRankedRows(rows, v, nulls, t.bits, t.klo, t.khi);
+            if (filtered === undefined) { most = true; } else { kept = filtered; }
+        } else {
+            // A key equal to the row before's has its answer: a column stored in key order (lineitem's l_orderkey) meets
+            // each key several times in a row, and each test was a random read of the table.
+            let last: i64 = 0; let lastHit = false; let lastSet = false;
+            for (const x of range(0, n)) {
+                if (x === 1024 && kept.length > 896) { most = true; break; }
+                const i = every ? m.start + x : i64(rows[x]);
+                if (hasNulls && nulls[i] === 1u) { continue; }
+                const x0 = v[i];
+                if (!lastSet || x0 !== last) { last = x0; lastSet = true; lastHit = t.holds(x0); }
+                if (lastHit) { kept.push(u64(i)); }
+            }
+        }
+        if (!most) { rows = kept; every = false; cut = true; }
+    }
+    if (!cut) { return undefined; }
+    if (k > 0 && pred.length > 0 && rows.length > 0) {
+        // Run the compiled filter kernel directly over the surviving rows when loaded (in-place, using narrow lanes).
+        if (s.kernel.length > 0 && s.kernel[0].entry !== 0) {
+            const ran = kernelOver(s.kernel[0], s, m, rows);
+            if (ran !== undefined) { return { batch: gatherKept(s, part, ran.selected, need), first: 1 }; }
+        }
+        // The scan's filter over the rows left: its columns for them, then the rows it keeps read whole.
+        let reads: Vec<bool> = new Array(s.cols.length).fill(false); for (const x of pred) { markColumns(x, reads); }
+        let fcols: Vec<Column> = [];
+        for (const c of range(0, s.cols.length)) {
+            if (s.cols[c] < 0 || !reads[c]) {
+                fcols.push(emptyColumn(s.hint[c]));
+            } else {
+                fcols.push(part.columns[s.cols[c]].gather(rows));
+            }
+        }
+        const first = part.loc(0); const ids = rows.map((r) => first + i64(r));
+        const read: Batch = { cols: fcols, types: storedTypes(fcols, s.hint), n: rows.length, base: 0, ids: ids };
+        const bits2 = filterBits(pred, read, ctx);
+        if (bits2 !== undefined) {
+            let at: Vec<u32> = [];
+            for (const x of bitsRows(bits2)) { at.push(rows[i64(x)]); }
+            return { batch: gatherKept(s, part, at, need), first: 1 };
+        }
+        return { batch: gatherKept(s, part, rows, []), first: 0 };
+    }
+    return { batch: gatherKept(s, part, rows, need), first: k > 0 && pred.length > 0 ? 1 : 0 };
+}
+/** Part morsel `m` filtered by `pred` as sourceBatch and the filter step give it, reading the filter's columns for every
+ * row and the columns `need` marks ([] = all) for the rows kept only. None when the filter reads most of the columns, or
+ * when it does not evaluate as bits (the filter step then runs). */
+function filterFirst(s: Source, m: Morsel, pred: Vec<X>, need: Vec<bool>, ctx: Ctx): Option<Batch> throws DbError {
+    const part = s.parts[m.part]; const vis = s.vis[m.part];
+    const k2 = sourceKernel(s, m);
+    if (k2 !== undefined) { return Option.some(gatherKept(s, part, k2.selected, need)); }
+    let reads: Vec<bool> = new Array(s.cols.length).fill(false); for (const x of pred) { markColumns(x, reads); }
+    let narrow: i64 = 0;
+    let wide: i64 = 0;
+    for (const c of range(0, s.cols.length)) {
+        if (s.cols[c] >= 0) { if (reads[c]) { narrow += 1; } else { wide += 1; } }
+    }
+    if (wide < 4 || wide < narrow) { return Option.none(); }
+    let rows: Vec<u32> = [];
+    if (vis.all) {
+        rows = new Array(m.end - m.start).fill(0u);
+        for (const r of range(m.start, m.end)) { rows[r - m.start] = u64(r); }
+    } else {
+        rows = rowsBetween(vis.rows, m.start, m.end);
+    }
+    let cols: Vec<Column> = [];
+    for (const c of range(0, s.cols.length)) {
+        if (s.cols[c] < 0 || !reads[c]) {
+            cols.push(emptyColumn(s.hint[c]));
+        } else if (vis.all) {
+            cols.push(part.columns[s.cols[c]].range(m.start, m.end));
+        } else {
+            cols.push(part.columns[s.cols[c]].gather(rows));
+        }
+    }
+    let ids: Vec<i64> = [];
+    let base: i64 = 0;
+    if (vis.all) { base = part.loc(m.start); } else { for (const r of rows) { ids.push(part.loc(i64(r))); } }
+    const read: Batch = { cols: cols, types: storedTypes(cols, s.hint), n: rows.length, base: base, ids: ids };
+    const t = filterBits(pred, read, ctx);
+    if (t === undefined) { return Option.none(); } else {
+        let at: Vec<u32> = []; for (const k of bitsRows(t)) { at.push(rows[i64(k)]); }
+        return Option.some(gatherKept(s, part, at, need));
+    }
+}
+/** The rows part morsel `m` has after the filters of a count(*), counted by compiled `kernel` (its first word is the rows kept); none
+ * while the unit compiles, for a morsel that is no part's, or when the run did not go: countMorsel then counts them. */
+export function kernelCount(kernel: Compiled, s: Source, m: Morsel): Option<i64> {
+    if (kernel.entry === 0 || m.part < 0) { return undefined; }
+    const visible = visibleOf(s, m); if (visible === undefined) { return 0; }
+    const run = kernelOver(kernel, s, m, visible);
+    if (run !== undefined) { return run.words[0]; } else { return undefined; }
+}
+/** The rows of part morsel `m` that its source's compiled filter keeps, read in place from the part's columns; none when the
+ * source has no loaded filter, no row of `m` is visible (a kernel reads no rows as all rows), or the run failed. */
+export function sourceKernel(s: Source, m: Morsel): Option<Columns> {
+    if (m.part < 0 || s.kernel.length === 0 || s.kernel[0].entry === 0) { return undefined; }
+    const visible = visibleOf(s, m); if (visible === undefined) { return undefined; }
+    return kernelOver(s.kernel[0], s, m, visible);
+}
+/** The visible rows of part morsel M of S (none listed: all of them), or none when no row is visible: a kernel reads no rows
+ * as all rows, so such a morsel must not run. */
+export function visibleOf(s: Source, m: Morsel): Option<Vec<u32>> {
+    const vis = s.vis[m.part]; if (vis.all) { let all: Vec<u32> = []; return all; }
+    const visible = rowsBetween(vis.rows, m.start, m.end);
+    if (visible.length === 0) { return undefined; }
+    return visible;
+}
+/** Compiled KERNEL over part morsel M of S, its rows VISIBLE (visibleOf); none when the run did not go, or when the kernel
+ * has no params for M's part (pipeline.vok loaded binds them): a scan that reads its parts late keeps its filter unbound
+ * until a window loads it, and a unit linked into the program is loaded at its first query. */
+export function kernelOver(kernel: Compiled, s: Source, m: Morsel, visible: Vec<u32>): Option<Columns> {
+    if (m.part >= kernel.params.length) { return undefined; }
+    return runKernel(
+        kernel,
+        s.parts[m.part].columns,
+        lanesAt(kernel, m.part),
+        dictsAt(kernel, m.part),
+        s.cols,
+        kernel.params[m.part],
+        visible,
+        m.start,
+        m.end
+    );
+}
+/** Whether pipeline P is one filter that its source's compiled filter runs: a count of it is the rows the filter keeps
+ * (countMorsel; pg_stat_vokdb.filter_counts). */
+export function filterCounted(p: Pipe): bool {
+    if (
+        p.steps.length !== 1
+            || p.source.own.size() > 0
+            || p.source.kernel.length === 0
+            || p.source.kernel[0].entry === 0
+    ) {
+        return false;
+    }
+    const matched = p.steps[0];
+    switch (matched.kind) {
+        case "filter": { return true; }
+        case "project": { break; }
+        case "probe": { break; }
+    }
+    return false;
+}
+/** The tasks for N morsels: one for each MORSELS_PER_TASK, so a task's own table and its merge pay for themselves (DuckDB
+ * gives a task 122,880 rows), and at most four for each core, so a slow stretch of morsels is shared. The pool runs a
+ * section whose calls are short on its caller (runtime/parallel.c). */
+export function chunks(n: i64): i64 {
+    let c = n / MORSELS_PER_TASK;
+    if (c < 1) { c = 1; }
+    if (c > Task.cores() * 4) { c = Task.cores() * 4; }
+    return c;
+}
+const MORSELS_PER_TASK: i64 = 4;
+export function chunkRange(n: i64, k: i64, i: i64): Vec<i64> { return [n * i / k, n * (i + 1) / k]; }
+export const POOL_WAIT_MS: i64 = 250;
+/** The most rows of a part a task reads as one to send them to the partitions (TypedGroups.spread); batches of fewer than half of it
+ * join first. */
+export const SPREAD_BATCH_ROWS: i64 = 65536;
+/** P with the LIKE words of its scan's filter (withLikeWords), unless the conditions before its first LIKE leave few rows, found on
+ * SAMPLED morsels: the strings of those rows are then read one by one. The words match a part's whole dictionary, most of ClickBench Q23
+ * (a top 10 by time of the URLs with a word) once the top's bound on the time went first (zoneCut). */
+export function likeReady(p: Pipe, ctx: Ctx): Pipe throws DbError {
+    if (p.steps.length === 0 || p.source.kernel.length === 0 || p.morsels.length <= SAMPLED) { return withLikeWords(p); }
+    let first = p.steps[0];
+    switch (first.kind) {
+        case "filter": {
+            let before = 0; while (before < first.pred.length && !holdsLike(first.pred[before])) { before += 1; }
+            if (before === 0 || before === first.pred.length) { return withLikeWords(p); }
+            let sample = p; sample.steps = [{ kind: "filter", pred: first.pred.slice(0, before), keep: new Array(p.source.cols.length).fill(false) }];
+            let read: i64 = 0; let left: i64 = 0;
+            for (const k of range(0, SAMPLED)) {
+                const m = p.morsels[k * p.morsels.length / SAMPLED]; read += m.end - m.start; left += runMorsel(sample, m, ctx).n;
+            }
+            return FEW_LEFT * left < read ? p : withLikeWords(p);
+        }
+        case "project": { break; } case "probe": { break; }
+    }
+    return withLikeWords(p);
+}
+const SAMPLED: i64 = 4;
+/** One row left of so many: a string read at a random place costs about as much as the search of this many short ones in order. */
+const FEW_LEFT: i64 = 16;
+function holdsLike(x: X): bool {
+    if (x.op === LIKE) { return true; }
+    for (const k of x.kids) { if (holdsLike(k)) { return true; } }
+    return false;
+}
