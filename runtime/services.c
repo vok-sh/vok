@@ -36,9 +36,9 @@ struct Vok_WorldServices {
 };
 /* Generated code links its root frame onto ctx->world_services->heap->roots itself (compiler/managed.vok
  * enterManaged), at these offsets. */
-VOK_ABI_ASSERT(offsetof(Vok_Context,world_services)==40,"generated root push: context World offset");
+VOK_ABI_ASSERT(offsetof(Vok_Context,world_services)==VOK_ABI_CONTEXT_WORLD_SERVICES,"generated root push: context World offset");
 VOK_ABI_ASSERT(offsetof(Vok_WorldServices,services)==0,"quickHeap: World services offset");
-VOK_ABI_ASSERT(offsetof(Vok_WorldServices,heap)==24,"generated root push: World heap offset");
+VOK_ABI_ASSERT(offsetof(Vok_WorldServices,heap)==VOK_ABI_WORLD_HEAP,"generated root push: World heap offset");
 VOK_ABI_ASSERT(sizeof(Vok_WorldServices)>=32,"generated ref read: World size");
 VOK_ABI_ASSERT(_Alignof(Vok_Context)>=8&&_Alignof(Vok_WorldServices)>=8,"generated ref read: context and World alignment");
 VOK_ABI_ASSERT(offsetof(Vok_Services,calls)==40,"quickHeap: services calls offset");

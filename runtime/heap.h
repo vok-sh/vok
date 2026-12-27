@@ -51,10 +51,10 @@ typedef struct Vok_HeapRoots {
     uint32_t value_count;
     const void *activation; /* optional exact service context; heap push sets NULL */
 } Vok_HeapRoots;
-VOK_ABI_ASSERT(sizeof(Vok_HeapRoots)==40,"precise root frame ABI mismatch");
+VOK_ABI_ASSERT(sizeof(Vok_HeapRoots)==VOK_ABI_HEAP_ROOTS_SIZE,"precise root frame ABI mismatch");
 /* compiler/managed.vok writes and reads a frame at these offsets (enterManaged, leaveManaged). */
-VOK_ABI_ASSERT(offsetof(Vok_HeapRoots,previous)==8&&offsetof(Vok_HeapRoots,values)==16&&
-                   offsetof(Vok_HeapRoots,value_count)==24&&offsetof(Vok_HeapRoots,activation)==32,
+VOK_ABI_ASSERT(offsetof(Vok_HeapRoots,previous)==VOK_ABI_HEAP_ROOTS_PREVIOUS&&offsetof(Vok_HeapRoots,values)==VOK_ABI_HEAP_ROOTS_VALUES&&
+                   offsetof(Vok_HeapRoots,value_count)==VOK_ABI_HEAP_ROOTS_VALUE_COUNT&&offsetof(Vok_HeapRoots,activation)==VOK_ABI_HEAP_ROOTS_ACTIVATION,
                    "generated root frame offsets");
 /* The root chain of a suspended task. Park moves the heap's current chain into
  * the stack and leaves the heap with none; resume moves it back. The collector

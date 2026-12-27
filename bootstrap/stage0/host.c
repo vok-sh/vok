@@ -114,21 +114,41 @@ typedef struct {
 
 static uint8_t *g_sdk_table_raw = NULL;
 static int64_t g_sdk_table_raw_len = 0;
+static uint8_t *g_sdk_abi_raw = NULL;
+static int64_t g_sdk_abi_raw_len = 0;
 static SdkTableRow *g_sdk_table = NULL;
 static int64_t g_sdk_table_count = 0;
+static int64_t g_sdk_table_cap = 0;
 static const char *g_sdk_prefix = NULL;
 static int64_t g_sdk_prefix_len = 0;
 static Buf g_sdk_ns_buf = {0};
+
+static void add_table_row(const uint8_t *kd, int64_t kl, const uint8_t *vd, int64_t vl) {
+    if (g_sdk_table_count == g_sdk_table_cap) {
+        g_sdk_table_cap = g_sdk_table_cap ? g_sdk_table_cap * 2 : 64;
+        g_sdk_table = (SdkTableRow *)vok_xrealloc(g_sdk_table, (size_t)g_sdk_table_cap * sizeof(SdkTableRow));
+    }
+    char *k = (char *)vok_xmalloc((size_t)kl + 1);
+    char *v = (char *)vok_xmalloc((size_t)vl + 1);
+    memcpy(k, kd, (size_t)kl); k[kl] = '\0';
+    memcpy(v, vd, (size_t)vl); v[vl] = '\0';
+    g_sdk_table[g_sdk_table_count].key = k;
+    g_sdk_table[g_sdk_table_count].key_len = kl;
+    g_sdk_table[g_sdk_table_count].val = v;
+    g_sdk_table[g_sdk_table_count].val_len = vl;
+    if (!g_sdk_prefix && kl == 6 && memcmp(k, "prefix", 6) == 0) {
+        g_sdk_prefix = v;
+        g_sdk_prefix_len = vl;
+    }
+    g_sdk_table_count++;
+}
 
 static void parse_sdk_table(const uint8_t *data, int64_t len) {
     free(g_sdk_table_raw);
     g_sdk_table_raw = (uint8_t *)vok_xmalloc((size_t)(len > 0 ? len : 1));
     if (len > 0) memcpy(g_sdk_table_raw, data, (size_t)len);
     g_sdk_table_raw_len = len;
-    g_sdk_table_count = 0;
-    g_sdk_prefix = NULL;
-    g_sdk_prefix_len = 0;
-    int64_t cap = 0, pos = 0;
+    int64_t pos = 0;
     while (pos < len) {
         int64_t end = pos;
         while (end < len && data[end] != '\n') end++;
@@ -137,25 +157,39 @@ static void parse_sdk_table(const uint8_t *data, int64_t len) {
         if (lend > pos && data[pos] != '#') {
             int64_t eq = pos;
             while (eq < lend && data[eq] != '=') eq++;
-            if (eq > pos && eq < lend) {
-                if (g_sdk_table_count == cap) {
-                    cap = cap ? cap * 2 : 64;
-                    g_sdk_table = (SdkTableRow *)vok_xrealloc(g_sdk_table, (size_t)cap * sizeof(SdkTableRow));
-                }
-                int64_t kl = eq - pos, vl = lend - eq - 1;
-                char *k = (char *)vok_xmalloc((size_t)kl + 1);
-                char *v = (char *)vok_xmalloc((size_t)vl + 1);
-                memcpy(k, data + pos, (size_t)kl); k[kl] = '\0';
-                memcpy(v, data + eq + 1, (size_t)vl); v[vl] = '\0';
-                g_sdk_table[g_sdk_table_count].key = k;
-                g_sdk_table[g_sdk_table_count].key_len = kl;
-                g_sdk_table[g_sdk_table_count].val = v;
-                g_sdk_table[g_sdk_table_count].val_len = vl;
-                if (!g_sdk_prefix && kl == 6 && memcmp(k, "prefix", 6) == 0) {
-                    g_sdk_prefix = v;
-                    g_sdk_prefix_len = vl;
-                }
-                g_sdk_table_count++;
+            if (eq > pos && eq < lend) add_table_row(data + pos, eq - pos, data + eq + 1, lend - eq - 1);
+        }
+        pos = end + 1;
+    }
+}
+
+static bool is_blank(uint8_t c) { return c == ' ' || c == '\t'; }
+
+static void parse_sdk_abi(const uint8_t *data, int64_t len) {
+    free(g_sdk_abi_raw);
+    g_sdk_abi_raw = (uint8_t *)vok_xmalloc((size_t)(len > 0 ? len : 1));
+    if (len > 0) memcpy(g_sdk_abi_raw, data, (size_t)len);
+    g_sdk_abi_raw_len = len;
+    int64_t pos = 0;
+    while (pos < len) {
+        int64_t end = pos;
+        while (end < len && data[end] != '\n') end++;
+        int64_t lend = end;
+        if (lend > pos && data[lend - 1] == '\r') lend--;
+        int64_t cur = pos;
+        while (cur < lend && is_blank(data[cur])) cur++;
+        if (lend - cur > 8 && memcmp(data + cur, "#define", 7) == 0 && is_blank(data[cur + 7])) {
+            cur += 8;
+            while (cur < lend && is_blank(data[cur])) cur++;
+            if (lend - cur > 8 && memcmp(data + cur, "VOK_ABI_", 8) == 0) {
+                int64_t ns = cur;
+                int64_t sp = cur + 8;
+                while (sp < lend && !is_blank(data[sp])) sp++;
+                int64_t val = sp;
+                while (val < lend && is_blank(data[val])) val++;
+                int64_t vend = val;
+                while (vend < lend && !is_blank(data[vend]) && data[vend] != '/') vend++;
+                if (sp > ns + 8 && vend > val) add_table_row(data + ns, sp - ns, data + val, vend - val);
             }
         }
         pos = end + 1;
@@ -218,6 +252,10 @@ vok_bytes vok_sdk_table(void) {
 }
 
 vok_bytes vok_sdk_entry(vok_bytes key) {
+    if (key.len == 4 && memcmp(key.data, "@abi", 4) == 0) {
+        if (!g_sdk_abi_raw || g_sdk_abi_raw_len <= 0) return vb_empty();
+        return vb_copy_raw(g_sdk_abi_raw, g_sdk_abi_raw_len);
+    }
     for (int64_t i = 0; i < g_sdk_table_count; i++) {
         if (g_sdk_table[i].key_len == key.len && memcmp(g_sdk_table[i].key, key.data, (size_t)key.len) == 0) {
             return vb_lit(g_sdk_table[i].val, g_sdk_table[i].val_len);
@@ -427,6 +465,21 @@ static void load_sdk_manifest(const char *path) {
         free(td);
     }
     free(tp);
+    char *ap = join_dup(dir, "../runtime/abi.h", 16);
+    FILE *af = fopen(ap, "rb");
+    if (af) {
+        fclose(af);
+        int64_t asz = 0;
+        uint8_t *ad = read_file(ap, &asz);
+        buf_put(&g_sdk_bundle, "@abi\n", 5);
+        buf_num(&g_sdk_bundle, asz);
+        buf_byte(&g_sdk_bundle, '\n');
+        buf_put(&g_sdk_bundle, ad, asz);
+        buf_byte(&g_sdk_bundle, '\n');
+        parse_sdk_abi(ad, asz);
+        free(ad);
+    }
+    free(ap);
     build_sdk_namespaces();
     free(dir);
     free(raw);
@@ -435,6 +488,9 @@ static void load_sdk_manifest(const char *path) {
 static int64_t read_dec(const uint8_t *p, int64_t end, int64_t *pos);
 
 static void load_sdk_bundle(const char *path) {
+    g_sdk_table_count = 0;
+    g_sdk_prefix = NULL;
+    g_sdk_prefix_len = 0;
     int64_t len = 0;
     uint8_t *raw = read_file(path, &len);
     buf_put(&g_sdk_bundle, raw, len);
@@ -451,6 +507,8 @@ static void load_sdk_bundle(const char *path) {
         if (sz < 0 || pos + sz > len) vok_trap("sdk bundle: bad module length");
         if (nl == 6 && memcmp(p + ns, "@table", 6) == 0) {
             parse_sdk_table(p + pos, sz);
+        } else if (nl == 4 && memcmp(p + ns, "@abi", 4) == 0) {
+            parse_sdk_abi(p + pos, sz);
         } else {
             if (g_sdk_count == cap) {
                 cap = cap ? cap * 2 : 64;

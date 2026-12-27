@@ -3,6 +3,7 @@
 
 #ifndef VOK_NATIVE_RUNTIME_V1_H
 #define VOK_NATIVE_RUNTIME_V1_H
+#include "abi.h"
 #include "memory.h"
 #include <stdint.h>
 #include <stdbool.h>
@@ -45,7 +46,12 @@ struct Vok_WorldServices;
  * first; a task's frames are dropped when it ends (runtime/task.c). */
 enum { VOK_TRACE = 16 };
 enum { VOK_TRACE_ARGUMENTS = 6, VOK_TRACE_TEXT_BYTES = 32 };
-enum { VOK_GRANT_CONSOLE = 1, VOK_GRANT_TIMEOUT = 2, VOK_GRANT_NO_ALLOC = 4, VOK_GRANT_FUEL = 8 };
+enum {
+    VOK_GRANT_CONSOLE = VOK_ABI_GRANT_CONSOLE,
+    VOK_GRANT_TIMEOUT = VOK_ABI_GRANT_TIMEOUT,
+    VOK_GRANT_NO_ALLOC = VOK_ABI_GRANT_NO_ALLOC,
+    VOK_GRANT_FUEL = VOK_ABI_GRANT_FUEL
+};
 /* Fault codes are part of the generated/native call ABI. Native adapters
  * report the same codes as generated checks; they do not own another map. */
 enum {
@@ -88,13 +94,15 @@ typedef struct {
 } Vok_Context;
 
 VOK_ABI_ASSERT(sizeof(void *) == 8, "Vok native ABI requires 64-bit pointers");
-VOK_ABI_ASSERT(sizeof(Vok_BufferHeader) == 16, "buffer ABI mismatch");
-VOK_ABI_ASSERT(offsetof(Vok_Context, memory_remaining) == 32, "context ABI mismatch");
-VOK_ABI_ASSERT(offsetof(Vok_Context, world_services) == 40, "context ABI mismatch");
+VOK_ABI_ASSERT(sizeof(Vok_BufferHeader) == VOK_ABI_BUFFER_HEADER, "buffer ABI mismatch");
+VOK_ABI_ASSERT(offsetof(Vok_Context, stack_floor) == VOK_ABI_CONTEXT_STACK_FLOOR_WORD * 8, "context ABI mismatch");
+VOK_ABI_ASSERT(offsetof(Vok_Context, memory_remaining) == VOK_ABI_CONTEXT_MEMORY_REMAINING_WORD * 8, "context ABI mismatch");
+VOK_ABI_ASSERT(offsetof(Vok_Context, world_services) == VOK_ABI_CONTEXT_WORLD_SERVICES, "context ABI mismatch");
 VOK_ABI_ASSERT(offsetof(Vok_Context, traced) == 48, "context ABI mismatch");
 VOK_ABI_ASSERT(offsetof(Vok_Context, arguments) == 41 * 8, "context ABI mismatch");
+VOK_ABI_ASSERT(offsetof(Vok_Context, argument_bits) == VOK_ABI_CONTEXT_ARGUMENT_BITS_WORD * 8, "context ABI mismatch");
 VOK_ABI_ASSERT(offsetof(Vok_Context, argument_text) == 48 * 8, "context ABI mismatch");
-VOK_ABI_ASSERT(offsetof(Vok_Context, fuel_remaining) == 72 * 8, "context ABI mismatch");
+VOK_ABI_ASSERT(offsetof(Vok_Context, fuel_remaining) == VOK_ABI_CONTEXT_FUEL_REMAINING_WORD * 8, "context ABI mismatch");
 VOK_ABI_ASSERT(sizeof(Vok_Context) == 73 * 8, "context ABI mismatch");
 
 /* Borrowed immutable publication of the executing activation. The scheduler
