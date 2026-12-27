@@ -1,0 +1,2263 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// tools/cli/similar.vok: Fast exact word-vector similarity index over production `.vok` functions.
+// One index in `$VOK_CACHE/similar/`, one `nearest` scan, three callers:
+//   1. BEFORE: `vok doc --like "what I need"` (5 nearest signatures + first doc line, never the body).
+//   2. AT EACH SAVE: `vok check`, `vok live`, and agent edit/write tools (at most 3 lines for new
+//      functions >= 5 lines above threshold, importable only, once per pair per tree, never a failure).
+//   3. DAILY: new/changed committed pairs since a ref, far apart in the directory tree first, skipping `structure/apart`.
+import * as Path from "vok/path";
+import {Ran, Stdio, spawnOptions} from "vok/system";
+import {sha256} from "vok/crypto";
+import {hexEncode, asciiAlpha, asciiDigit, asciiWord, lines, parseF64, parseI64} from "vok/text";
+import {Json, ofInteger, stringify} from "vok/json";
+import {Env, absolute, entries, makeFolders, skippedEntry} from "./files.vok";
+import {stackRoot} from "./settings.vok";
+import {Pkg, parsePackages, packageOf, matchesAnyGlob, packageImportIssue} from "./repository.vok";
+
+/** Number of hashed word-vector buckets (fits in u16; 16384 avoids 1024-bucket IDF/dot collisions). */
+export const SIMILAR_DIMS: i64 = 16384;
+/** Default cosine similarity threshold for save-time hints (calibrated on 200-landing replay: 20/32 = 62.5% useful at >= 0.72; 22/40 = 55.0% across top 40). */
+export const SIMILAR_THRESHOLD: f64 = 0.72;
+/** Minimum function length in source lines for save-time hints. */
+export const SIMILAR_MIN_LINES: i64 = 5;
+/** Minimum line separation for same-file save/daily hints so adjacent get/set companion helpers stay quiet. */
+export const SIMILAR_SAME_FILE_GAP: i64 = 50;
+/** Maximum hint lines printed per save/check invocation. */
+export const SIMILAR_MAX_HINTS: i64 = 3;
+/** Default number of results for `vok doc --like`. */
+export const SIMILAR_DEFAULT_LIKE: i64 = 5;
+
+const CACHE_MAGIC = "VKSIM08\n";
+const FN_REC_BYTES: i64 = 40;
+const FN_FLAG_EXPORTED: i64 = 1;
+const COLD_INLINE_MAX_FILES: i64 = 200;
+const FNV_OFFSET: u64 = 14695981039346656037u;
+const FNV_PRIME: u64 = 1099511628211u;
+
+/** One indexed production file and its stat + content fingerprint for incremental refresh. */
+export type IndexedFile = {
+    repo: i64;
+    path: string;
+    size: i64;
+    mtimeSec: i64;
+    mtimeNsec: i64;
+    ino: i64;
+    hash: string;
+};
+
+/** One indexed function with metadata and slice into the packed sparse vector blob. */
+export type IndexedFn = {
+    fileIdx: i64;
+    repo: i64;
+    line: i64;
+    lineCount: i64;
+    exported: bool;
+    name: string;
+    signature: string;
+    doc: string;
+    vecStart: i64;
+    vecLen: i64;
+};
+
+/** In-memory similarity index backed by `$VOK_CACHE/similar/<key>.bin`.
+ * Function headers, string pool, and sparse quantized vectors stay packed in `rawData`
+ * so `openIndex` allocates zero per-function records or strings on cache load. */
+export type SimilarIndex = {
+    root: string;
+    paired: string;
+    repoNames: Vec<string>;
+    cachePath: string;
+    files: Vec<IndexedFile>;
+    fnCount: i64;
+    idfFnCount: i64;
+    rawData: bytes;
+    fnTableOff: i64;
+    strPoolOff: i64;
+    vecBlobOff: i64;
+    df: Vec<i64>;
+    idf: Vec<f64>;
+    repoPackages: Vec<Vec<Pkg>>;
+    apart: Set<string>;
+    apartScoped: Set<string>;
+    apartUnscoped: Set<string>;
+};
+
+/** One nearest-neighbour match returned by `nearest`. */
+export type SimilarMatch = {
+    file: string;
+    fileIdx: i64;
+    repo: i64;
+    repoName: string;
+    line: i64;
+    name: string;
+    signature: string;
+    doc: string;
+    exported: bool;
+    score: f64;
+    importable: bool;
+};
+
+/** Extracted function from a single `.vok` source file before IDF weighting. */
+export type ParsedFn = {
+    line: i64;
+    lineCount: i64;
+    exported: bool;
+    name: string;
+    signature: string;
+    doc: string;
+    /** Sparse raw term-frequency pairs (bucket -> raw TF weight). */
+    buckets: Vec<i64>;
+    weights: Vec<f64>;
+};
+
+/** One save-time hint line and its pair key for per-tree deduplication. */
+export type SaveHint = {
+    sourceRepo: string;
+    sourceFile: string;
+    sourceLine: i64;
+    sourceName: string;
+    targetRepo: string;
+    targetFile: string;
+    targetLine: i64;
+    targetName: string;
+    score: f64;
+    importable: bool;
+    pairKey: string;
+};
+
+// ---- tokenization & feature hashing -----------------------------------------
+
+function fnv64(text: string): u64 {
+    let h = FNV_OFFSET;
+    for (const i of range(0, text.byteLength)) {
+        h = (h ^ u64(text.byteAt(i))).wrappingMul(FNV_PRIME);
+    }
+    return h;
+}
+
+function bucketOf(term: string): i64 {
+    return i64(fnv64(term) & u64(SIMILAR_DIMS - 1));
+}
+
+function isStopWord(w: string): bool {
+    if (w.byteLength < 2) { return true; }
+    return w === "const" || w === "let" || w === "var" || w === "return" || w === "if" || w === "else"
+        || w === "for" || w === "while" || w === "do" || w === "switch" || w === "case" || w === "default"
+        || w === "break" || w === "continue" || w === "function" || w === "export" || w === "import"
+        || w === "from" || w === "type" || w === "interface" || w === "enum" || w === "true" || w === "false"
+        || w === "null" || w === "undefined" || w === "void" || w === "string" || w === "bool" || w === "bytes"
+        || w === "i64" || w === "i32" || w === "i16" || w === "i8" || w === "u64" || w === "u32" || w === "u16"
+        || w === "u8" || w === "f64" || w === "f32" || w === "any" || w === "mut" || w === "try" || w === "catch"
+        || w === "throw" || w === "throws" || w === "finally" || w === "new" || w === "of" || w === "in"
+        || w === "as" || w === "using" || w === "async" || w === "await" || w === "this" || w === "super"
+        || w === "option" || w === "vec" || w === "map" || w === "set" || w === "range" || w === "length"
+        || w === "self" || w === "the" || w === "and" || w === "with" || w === "that"
+        || w === "into" || w === "not" || w === "are" || w === "has" || w === "its"
+        || w === "out" || w === "res" || w === "val" || w === "tmp" || w === "idx" || w === "pos"
+        || w === "end" || w === "len" || w === "num" || w === "str" || w === "err" || w === "msg"
+        || w === "push" || w === "get" || w === "to" || w === "is" || w === "on"
+        || w === "at" || w === "by" || w === "or" || w === "an" || w === "no" || w === "be";
+}
+
+function isControlCallee(w: string): bool {
+    return w === "if" || w === "for" || w === "while" || w === "switch" || w === "catch" || w === "return"
+        || w === "typeof" || w === "sizeof" || w === "void" || w === "function" || w === "range"
+        || w === "string" || w === "i64" || w === "u64" || w === "u32" || w === "u8" || w === "f64"
+        || w === "f32" || w === "bool" || w === "utf8";
+}
+
+/** Splits an identifier or prose snippet into lowercase ASCII words and non-ASCII UTF-8 word runs
+ * (camelCase, PascalCase, snake_case, kebab-case, numeric tokens, and Unicode/Korean prose). */
+export function splitWords(text: string): Vec<string> {
+    let out: Vec<string> = [];
+    const n = text.byteLength;
+    let i: i64 = 0;
+    while (i < n) {
+        while (i < n) {
+            const b = text.byteAt(i);
+            if (asciiAlpha(b) || asciiDigit(b) || b >= 128u) { break; }
+            i += 1;
+        }
+        if (i >= n) { break; }
+        const start = i;
+        const c = text.byteAt(i);
+        if (c >= 128u) {
+            while (i < n && text.byteAt(i) >= 128u) { i += 1; }
+            if (i - start >= 2) { out.push(text.byteSlice(start, i)); }
+            continue;
+        }
+        if (asciiDigit(c)) {
+            while (i < n && asciiDigit(text.byteAt(i))) { i += 1; }
+            if (i - start >= 2) { out.push(text.byteSlice(start, i)); }
+            continue;
+        }
+        const firstUpper = c >= 65u && c <= 90u;
+        i += 1;
+        if (firstUpper && i < n && text.byteAt(i) >= 65u && text.byteAt(i) <= 90u) {
+            // Acronym run: HTTPServer -> HTTP + Server.
+            while (i < n && text.byteAt(i) >= 65u && text.byteAt(i) <= 90u) {
+                if (i + 1 < n && text.byteAt(i + 1) >= 97u && text.byteAt(i + 1) <= 122u) { break; }
+                i += 1;
+            }
+        } else {
+            while (i < n && text.byteAt(i) >= 97u && text.byteAt(i) <= 122u) { i += 1; }
+        }
+        const word = text.byteSlice(start, i).asciiLowerCase();
+        if (!isStopWord(word)) { out.push(word); }
+    }
+    return out;
+}
+
+function addTerm(counts: mut Map<i64, f64>, term: string, weight: f64): void {
+    const b = bucketOf(term);
+    counts.set(b, (counts.get(b) ?? 0.0) + weight);
+}
+
+function addSplitWords(counts: mut Map<i64, f64>, text: string, weight: f64): void {
+    for (const w of splitWords(text)) {
+        addTerm(counts, w, weight);
+    }
+}
+
+/** Whether NAME is an interface-implementation or entrypoint shape skipped by save-time hints. */
+export function isBoilerplateName(name: string): bool {
+    const dot = name.byteLastIndexOf(".");
+    const short = dot >= 0 ? name.byteSlice(dot + 1, name.byteLength) : name;
+    return short === "main" || short === "family" || short === "callWith"
+        || short === "toString" || short === "dispose" || short === "equals"
+        || short === "hashCode" || short === "clone" || short === "compare";
+}
+
+// ---- fast single-pass .vok function extractor -------------------------------
+
+function cleanDocLine(raw: string): string {
+    let s = raw.trim();
+    if (s.startsWith("/**")) { s = s.byteSlice(3, s.byteLength).trim(); }
+    else if (s.startsWith("/*")) { s = s.byteSlice(2, s.byteLength).trim(); }
+    else if (s.startsWith("//")) { s = s.byteSlice(2, s.byteLength).trim(); }
+    if (s.endsWith("*/")) { s = s.byteSlice(0, s.byteLength - 2).trim(); }
+    if (s.startsWith("*")) { s = s.byteSlice(1, s.byteLength).trim(); }
+    return s;
+}
+
+function collapseSpaces(raw: bytes, start: i64, end: i64): string {
+    let out = b"";
+    let prevSpace = true;
+    let i = start;
+    while (i < end) {
+        const c = raw[i];
+        if (c === 32u || c === 9u || c === 10u || c === 13u) {
+            if (!prevSpace) { out.push(32u); prevSpace = true; }
+        } else {
+            out.push(c);
+            prevSpace = false;
+        }
+        i += 1;
+    }
+    let text = out.length > 0 ? string(out).trim() : "";
+    if (text.byteLength > 180) { text = `${text.byteSlice(0, 177)}...`; }
+    return text;
+}
+
+/** Skips a quoted string literal starting at POS (quote char at POS), updating LINE. Returns index after closing quote. */
+function skipString(src: bytes, pos: i64, end: i64, lineOut: mut Vec<i64>): i64 {
+    const q = src[pos];
+    let i = pos + 1;
+    let escaped = false;
+    while (i < end) {
+        const c = src[i];
+        if (c === 10u) { lineOut[0] += 1; }
+        if (escaped) {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if (c === 92u) {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if (q === 96u && c === 36u && i + 1 < end && src[i + 1] === 123u) {
+            // Template interpolation `${ ... }`
+            i += 2;
+            let tplDepth: i64 = 1;
+            while (i < end && tplDepth > 0) {
+                const tc = src[i];
+                if (tc === 10u) { lineOut[0] += 1; i += 1; }
+                else if (tc === 34u || tc === 39u || tc === 96u) { i = skipString(src, i, end, lineOut); }
+                else if (tc === 47u && i + 1 < end && src[i + 1] === 47u) {
+                    while (i < end && src[i] !== 10u) { i += 1; }
+                } else if (tc === 47u && i + 1 < end && src[i + 1] === 42u) {
+                    i += 2;
+                    while (i + 1 < end && !(src[i] === 42u && src[i + 1] === 47u)) {
+                        if (src[i] === 10u) { lineOut[0] += 1; }
+                        i += 1;
+                    }
+                    i += 2;
+                } else if (tc === 123u) { tplDepth += 1; i += 1; }
+                else if (tc === 125u) { tplDepth -= 1; i += 1; }
+                else { i += 1; }
+            }
+            continue;
+        }
+        if (c === q) { return i + 1; }
+        i += 1;
+    }
+    return end;
+}
+
+/** Extracts word and callee features from a function's name, signature, doc comment, and body slice.
+ * Uses unified sublinear TF (`1 + ln(tf)`) across name, doc, signature, and body so repeated doc/comment
+ * words or renamed identifiers never drown out shared implementation structure. */
+function buildRawFeatures(
+    name: string, sig: string, docFull: string, src: bytes, bodyStart: i64, bodyEnd: i64
+): ParsedFn {
+    let counts = new Map<i64, f64>();
+    let termTf = new Map<string, f64>();
+    let callees = new Map<string, i64>();
+    const addTf = (w: string, weight: f64): void => {
+        termTf.set(w, (termTf.get(w) ?? 0.0) + weight);
+    };
+    // 1. Function name split into words (balanced boost so `vok doc --like` and same-name functions match
+    // without letting a shared generic verb like `sanitize` drown out shared implementation structure)
+    addSplitWords(counts, name, 1.6);
+    // 2. Doc comment words
+    if (docFull !== "") {
+        for (const w of splitWords(docFull)) { addTf(w, 1.8); }
+    }
+    // 3. Signature parameter and return type words (skip leading `function name`)
+    const sigParen = sig.byteIndexOf("(");
+    const sigParams = sigParen >= 0 ? sig.byteSlice(sigParen, sig.byteLength) : sig;
+    for (const w of splitWords(sigParams)) { addTf(w, 1.0); }
+
+    // 4. Single-pass scan of function body for identifiers, numeric constants, short string-literal terms, and callees
+    let lineTmp: Vec<i64> = [0];
+    let i = bodyStart;
+    while (i < bodyEnd) {
+        const c = src[i];
+        if (c === 34u || c === 39u || c === 96u) {
+            const strStart = i + 1;
+            const strEnd = skipString(src, i, bodyEnd, lineTmp);
+            // Keep protocol/path/env constants from short space-free string literals (e.g. "/proc", "end_turn",
+            // "XDG_CONFIG_HOME", "localhost", "mb"), while skipping English error sentences.
+            if (strEnd > strStart + 1 && strEnd - strStart <= 48) {
+                let hasSpace = false;
+                for (const p of range(strStart, strEnd - 1)) {
+                    const sc = src[p];
+                    if (sc === 32u || sc === 10u || sc === 9u) { hasSpace = true; break; }
+                }
+                if (!hasSpace) {
+                    const rawLit = string(src.slice(strStart, strEnd - 1));
+                    for (const w of splitWords(rawLit)) { addTf(w, 1.0); }
+                }
+            }
+            i = strEnd;
+            continue;
+        }
+        if (c === 47u && i + 1 < bodyEnd && src[i + 1] === 47u) {
+            const cStart = i + 2;
+            while (i < bodyEnd && src[i] !== 10u) { i += 1; }
+            for (const w of splitWords(string(src.slice(cStart, i)))) { addTf(w, 0.7); }
+            continue;
+        }
+        if (c === 47u && i + 1 < bodyEnd && src[i + 1] === 42u) {
+            i += 2;
+            const cStart = i;
+            while (i + 1 < bodyEnd && !(src[i] === 42u && src[i + 1] === 47u)) { i += 1; }
+            for (const w of splitWords(string(src.slice(cStart, i)))) { addTf(w, 0.7); }
+            i += 2;
+            continue;
+        }
+        if (asciiDigit(c)) {
+            const numStart = i;
+            if (c === 48u && i + 1 < bodyEnd && (src[i + 1] === 120u || src[i + 1] === 88u)) {
+                i += 2;
+                while (i < bodyEnd && asciiWord(src[i])) { i += 1; }
+                const rawHex = string(src.slice(numStart, i)).asciiLowerCase();
+                if (rawHex.byteLength >= 4) { addTf(`num:${rawHex}`, 1.0); }
+            } else {
+                i += 1;
+                while (i < bodyEnd && (asciiDigit(src[i]) || src[i] === 95u)) { i += 1; }
+                if (i - numStart >= 2) { addTf(`num:${string(src.slice(numStart, i))}`, 1.0); }
+                while (i < bodyEnd && asciiWord(src[i])) { i += 1; }
+            }
+            continue;
+        }
+        if (asciiAlpha(c) || c === 95u) {
+            const idStart = i;
+            i += 1;
+            while (i < bodyEnd && asciiWord(src[i])) { i += 1; }
+            const ident = string(src.slice(idStart, i));
+            // Peek ahead skipping spaces for `(` to detect a callee.
+            let p = i;
+            while (p < bodyEnd && (src[p] === 32u || src[p] === 9u)) { p += 1; }
+            const isCall = p < bodyEnd && src[p] === 40u;
+            if (isCall && !isControlCallee(ident)) {
+                callees.set(ident, (callees.get(ident) ?? 0) + 1);
+            }
+            for (const w of splitWords(ident)) { addTf(w, 1.0); }
+            continue;
+        }
+        i += 1;
+    }
+
+    for (const key of callees.keys()) {
+        const cnt = callees.get(key) ?? 1;
+        const tf = 1.0 + Math.log(f64(cnt));
+        const capped = tf > 2.5 ? 2.5 : tf;
+        addTerm(counts, `call:${key.asciiLowerCase()}`, 0.5 * capped);
+    }
+    for (const w of termTf.keys()) {
+        const raw = termTf.get(w) ?? 1.0;
+        const tf = raw <= 1.0 ? raw : 1.0 + Math.log(raw);
+        const capped = tf > 3.0 ? 3.0 : tf;
+        addTerm(counts, w, capped);
+    }
+
+    let buckets: Vec<i64> = [];
+    let weights: Vec<f64> = [];
+    for (const b of counts.keys().toSorted((a, b) => a < b)) {
+        const w = counts.get(b) ?? 0.0;
+        if (w > 0.0) {
+            buckets.push(b);
+            weights.push(w);
+        }
+    }
+    return { line: 0, lineCount: 0, exported: false, name, signature: sig, doc: "", buckets, weights };
+}
+
+function isHeaderBracePredecessor(prev: string): bool {
+    return prev === ":" || prev === "|" || prev === "&" || prev === ","
+        || prev === "<" || prev === "=" || prev === "=>" || prev === "throws" || prev === "effects";
+}
+
+function scanSignatureBodyStart(src: bytes, startPos: i64, fnName: string, lineRef: mut Vec<i64>): { bodyStart: i64; nextPos: i64; } {
+    const n = src.length;
+    let i = startPos;
+    let parens: i64 = 0;
+    let angles: i64 = 0;
+    let inner: i64 = 0;
+    let prevTok = fnName;
+    while (i < n) {
+        const sc = src[i];
+        if (sc === 10u) { lineRef[0] += 1; i += 1; continue; }
+        if (sc === 32u || sc === 9u || sc === 13u) { i += 1; continue; }
+        if (sc === 34u || sc === 39u || sc === 96u) {
+            i = skipString(src, i, n, lineRef);
+            prevTok = "str";
+            continue;
+        }
+        if (sc === 47u && i + 1 < n && src[i + 1] === 47u) {
+            while (i < n && src[i] !== 10u) { i += 1; }
+            continue;
+        }
+        if (sc === 47u && i + 1 < n && src[i + 1] === 42u) {
+            i += 2;
+            while (i + 1 < n && !(src[i] === 42u && src[i + 1] === 47u)) {
+                if (src[i] === 10u) { lineRef[0] += 1; }
+                i += 1;
+            }
+            if (i + 1 < n) { i += 2; }
+            continue;
+        }
+        if (sc === 61u && i + 1 < n && src[i + 1] === 62u) {
+            prevTok = "=>";
+            i += 2;
+            continue;
+        }
+        if (sc === 40u || sc === 91u) { parens += 1; prevTok = "("; i += 1; }
+        else if (sc === 41u || sc === 93u) { if (parens > 0) { parens -= 1; } prevTok = ")"; i += 1; }
+        else if (parens === 0 && sc === 60u) { angles += 1; prevTok = "<"; i += 1; }
+        else if (parens === 0 && angles > 0 && sc === 62u) { angles -= 1; prevTok = ">"; i += 1; }
+        else if (parens === 0 && angles === 0 && inner === 0 && sc === 59u) { return { bodyStart: -1, nextPos: i + 1 }; }
+        else if (sc === 123u) {
+            if (parens === 0 && angles === 0 && inner === 0 && !isHeaderBracePredecessor(prevTok)) {
+                return { bodyStart: i, nextPos: i + 1 };
+            }
+            inner += 1;
+            prevTok = "{";
+            i += 1;
+        } else if (sc === 125u) {
+            if (inner > 0) { inner -= 1; }
+            prevTok = "}";
+            i += 1;
+        } else if (asciiAlpha(sc) || sc === 95u) {
+            const tStart = i;
+            i += 1;
+            while (i < n && asciiWord(src[i])) { i += 1; }
+            prevTok = string(src.slice(tStart, i));
+        } else {
+            prevTok = string(src.slice(i, i + 1));
+            i += 1;
+        }
+    }
+    return { bodyStart: -1, nextPos: i };
+}
+
+function scanBlockEnd(src: bytes, bodyStart: i64, lineRef: mut Vec<i64>): i64 {
+    const n = src.length;
+    let bDepth: i64 = 1;
+    let i = bodyStart + 1;
+    while (i < n && bDepth > 0) {
+        const bc = src[i];
+        if (bc === 10u) { lineRef[0] += 1; i += 1; }
+        else if (bc === 34u || bc === 39u || bc === 96u) {
+            i = skipString(src, i, n, lineRef);
+        } else if (bc === 47u && i + 1 < n && src[i + 1] === 47u) {
+            while (i < n && src[i] !== 10u) { i += 1; }
+        } else if (bc === 47u && i + 1 < n && src[i + 1] === 42u) {
+            i += 2;
+            while (i + 1 < n && !(src[i] === 42u && src[i + 1] === 47u)) {
+                if (src[i] === 10u) { lineRef[0] += 1; }
+                i += 1;
+            }
+            if (i + 1 < n) { i += 2; }
+        } else if (bc === 123u) { bDepth += 1; i += 1; }
+        else if (bc === 125u) { bDepth -= 1; i += 1; }
+        else { i += 1; }
+    }
+    return i;
+}
+
+/** Extracts all top-level functions (and `Type.method` declarations) from a `.vok` source buffer. */
+export function extractFunctions(src: bytes): Vec<ParsedFn> {
+    let out: Vec<ParsedFn> = [];
+    const n = src.length;
+    let i: i64 = 0;
+    let line: i64 = 1;
+    let depth: i64 = 0;
+    let docLines: Vec<string> = [];
+    let docEndLine: i64 = -10;
+    let sawExport = false;
+    let lineTmp: Vec<i64> = [1];
+
+    while (i < n) {
+        const c = src[i];
+        if (c === 10u) { line += 1; i += 1; continue; }
+        if (c === 32u || c === 9u || c === 13u) { i += 1; continue; }
+        if (c === 34u || c === 39u || c === 96u) {
+            lineTmp[0] = line;
+            i = skipString(src, i, n, lineTmp);
+            line = lineTmp[0];
+            sawExport = false;
+            continue;
+        }
+        if (c === 47u && i + 1 < n && src[i + 1] === 47u) {
+            const cStart = i;
+            while (i < n && src[i] !== 10u) { i += 1; }
+            if (depth === 0) {
+                if (line > docEndLine + 1) { docLines = []; }
+                const cleaned = cleanDocLine(string(src.slice(cStart, i)));
+                if (cleaned !== "" && !cleaned.startsWith("SPDX-") && !cleaned.startsWith("----")) {
+                    docLines.push(cleaned);
+                }
+                docEndLine = line;
+            }
+            continue;
+        }
+        if (c === 47u && i + 1 < n && src[i + 1] === 42u) {
+            const startLine = line;
+            i += 2;
+            const cStart = i;
+            while (i + 1 < n && !(src[i] === 42u && src[i + 1] === 47u)) {
+                if (src[i] === 10u) { line += 1; }
+                i += 1;
+            }
+            const cEnd = i;
+            if (i + 1 < n) { i += 2; }
+            if (depth === 0) {
+                if (startLine > docEndLine + 1) { docLines = []; }
+                for (const rawL of lines(string(src.slice(cStart, cEnd)))) {
+                    const cleaned = cleanDocLine(rawL);
+                    if (cleaned !== "") { docLines.push(cleaned); }
+                }
+                docEndLine = line;
+            }
+            continue;
+        }
+        if (c === 123u) { depth += 1; sawExport = false; i += 1; continue; }
+        if (c === 125u) { if (depth > 0) { depth -= 1; } sawExport = false; i += 1; continue; }
+
+        if (depth === 0 && (asciiAlpha(c) || c === 95u)) {
+            const kwStart = i;
+            i += 1;
+            while (i < n && asciiWord(src[i])) { i += 1; }
+            const word = string(src.slice(kwStart, i));
+            if (word === "export") { sawExport = true; continue; }
+            if (word === "async" || word === "unsafe") { continue; }
+            if (word === "function") {
+                const isExported = sawExport;
+                sawExport = false;
+                const fnLine = line;
+                const sigStart = kwStart;
+                while (i < n && (src[i] === 32u || src[i] === 9u || src[i] === 10u || src[i] === 13u)) {
+                    if (src[i] === 10u) { line += 1; }
+                    i += 1;
+                }
+                if (i >= n || !(asciiAlpha(src[i]) || src[i] === 95u)) { docLines = []; continue; }
+                const nameStart = i;
+                while (i < n && asciiWord(src[i])) { i += 1; }
+                if (i + 1 < n && src[i] === 46u && (asciiAlpha(src[i + 1]) || src[i + 1] === 95u)) {
+                    i += 1;
+                    while (i < n && asciiWord(src[i])) { i += 1; }
+                }
+                const fnName = string(src.slice(nameStart, i));
+                lineTmp[0] = line;
+                const header = scanSignatureBodyStart(src, i, fnName, lineTmp);
+                line = lineTmp[0];
+                i = header.nextPos;
+                if (header.bodyStart < 0) { docLines = []; continue; }
+                const sig = collapseSpaces(src, sigStart, header.bodyStart);
+                lineTmp[0] = line;
+                i = scanBlockEnd(src, header.bodyStart, lineTmp);
+                line = lineTmp[0];
+                const bodyEnd = i > header.bodyStart ? i - 1 : header.bodyStart;
+                const useDoc = fnLine <= docEndLine + 2 ? docLines : [];
+                const docFirst = useDoc.length > 0 ? useDoc[0] : "";
+                let parsed = buildRawFeatures(fnName, sig, useDoc.join(" "), src, header.bodyStart + 1, bodyEnd);
+                parsed.line = fnLine;
+                parsed.lineCount = line - fnLine + 1;
+                parsed.exported = isExported;
+                parsed.doc = docFirst.byteLength > 140 ? `${docFirst.byteSlice(0, 137)}...` : docFirst;
+                out.push(parsed);
+                docLines = [];
+                continue;
+            }
+            sawExport = false;
+            docLines = [];
+            continue;
+        }
+        if (depth === 0) { sawExport = false; }
+        i += 1;
+    }
+    return out;
+}
+
+// ---- vector quantization & IDF ----------------------------------------------
+
+function computeIdf(df: Vec<i64>, idfFnCount: i64): Vec<f64> {
+    let idf: Vec<f64> = [];
+    const num = f64(idfFnCount + 1);
+    for (const b of range(0, SIMILAR_DIMS)) {
+        const d = b < df.length ? df[b] : 0;
+        const clamped = d > idfFnCount ? idfFnCount : d < 0 ? 0 : d;
+        idf.push(Math.log(num / f64(clamped + 1)) + 1.0);
+    }
+    return idf;
+}
+
+function quantizeInto(buckets: Vec<i64>, weights: Vec<f64>, idf: Vec<f64>, blob: mut bytes): i64 {
+    let vals: Vec<f64> = [];
+    let normSq: f64 = 0.0;
+    for (const k of range(0, buckets.length)) {
+        const w = weights[k] * idf[buckets[k]];
+        vals.push(w);
+        normSq += w * w;
+    }
+    if (normSq <= 0.0) { return 0; }
+    const invNorm = 255.0 / Math.sqrt(normSq);
+    let written: i64 = 0;
+    for (const k of range(0, buckets.length)) {
+        let q = i64(vals[k] * invNorm + 0.5);
+        if (q <= 0) { continue; }
+        if (q > 255) { q = 255; }
+        const b = buckets[k];
+        blob.push(u64(b & 255));
+        blob.push(u64((b >> 8) & 255));
+        blob.push(u64(q));
+        written += 1;
+    }
+    return written;
+}
+
+/** Converts a ParsedFn into a dense L2-normalized SIMILAR_DIMS-dim query vector using INDEX's IDF. */
+export function vectorForParsed(fn: ParsedFn, idf: Vec<f64>): Vec<f64> {
+    let q: Vec<f64> = [];
+    for (const _ of range(0, SIMILAR_DIMS)) { q.push(0.0); }
+    let normSq: f64 = 0.0;
+    for (const k of range(0, fn.buckets.length)) {
+        const b = fn.buckets[k];
+        const w = fn.weights[k] * idf[b];
+        q[b] = w;
+        normSq += w * w;
+    }
+    if (normSq > 0.0) {
+        const inv = 1.0 / Math.sqrt(normSq);
+        for (const k of range(0, fn.buckets.length)) {
+            const b = fn.buckets[k];
+            q[b] = q[b] * inv;
+        }
+    }
+    return q;
+}
+
+/** Converts a free-text query (e.g. `vok doc --like "what I need"`) into a normalized SIMILAR_DIMS-dim query vector. */
+export function vectorForQuery(query: string, idf: Vec<f64>): Vec<f64> {
+    let counts = new Map<i64, f64>();
+    for (const rawWord of query.split(" ")) {
+        const w = rawWord.trim();
+        if (w === "") { continue; }
+        const low = w.asciiLowerCase();
+        if (!isStopWord(low) && (asciiAlpha(low.byteAt(0)) || low.byteAt(0) >= 128u)) {
+            addTerm(counts, low, 1.5);
+            addTerm(counts, `call:${low}`, 0.8);
+        }
+        addSplitWords(counts, w, 2.0);
+    }
+    let q: Vec<f64> = [];
+    for (const _ of range(0, SIMILAR_DIMS)) { q.push(0.0); }
+    let normSq: f64 = 0.0;
+    for (const b of counts.keys()) {
+        const w = (counts.get(b) ?? 0.0) * idf[b];
+        q[b] = w;
+        normSq += w * w;
+    }
+    if (normSq > 0.0) {
+        const inv = 1.0 / Math.sqrt(normSq);
+        for (const b of counts.keys()) { q[b] = q[b] * inv; }
+    }
+    return q;
+}
+
+// ---- binary cache read/write ------------------------------------------------
+
+function pushU16(out: mut bytes, v: i64): void {
+    const c = v < 0 ? 0 : v > 65535 ? 65535 : v;
+    out.push(u64(c & 255));
+    out.push(u64((c >> 8) & 255));
+}
+
+function pushU32(out: mut bytes, v: i64): void {
+    const c = v < 0 ? 0 : v;
+    out.push(u64(c & 255));
+    out.push(u64((c >> 8) & 255));
+    out.push(u64((c >> 16) & 255));
+    out.push(u64((c >> 24) & 255));
+}
+
+function pushI64(out: mut bytes, v: i64): void {
+    const u = u64(v);
+    for (const shift of range(0, 8)) {
+        out.push((u >> u64(shift * 8)) & 255u);
+    }
+}
+
+function pushStr16(out: mut bytes, s: string): void {
+    const raw = utf8(s);
+    const len = raw.length > 65535 ? 65535 : raw.length;
+    pushU16(out, len);
+    for (const k of range(0, len)) { out.push(raw[k]); }
+}
+
+function readU16(data: bytes, pos: mut Vec<i64>): i64 {
+    const p = pos[0];
+    if (p + 2 > data.length) { return -1; }
+    pos[0] = p + 2;
+    return i64(data[p]) | (i64(data[p + 1]) << 8);
+}
+
+function readU32(data: bytes, pos: mut Vec<i64>): i64 {
+    const p = pos[0];
+    if (p + 4 > data.length) { return -1; }
+    pos[0] = p + 4;
+    return i64(data[p]) | (i64(data[p + 1]) << 8) | (i64(data[p + 2]) << 16) | (i64(data[p + 3]) << 24);
+}
+
+function readI64Opt(data: bytes, pos: mut Vec<i64>): Option<i64> {
+    const p = pos[0];
+    if (p + 8 > data.length) { return undefined; }
+    pos[0] = p + 8;
+    let u: u64 = 0u;
+    for (const shift of range(0, 8)) {
+        u = u | (u64(data[p + shift]) << u64(shift * 8));
+    }
+    return i64(u);
+}
+
+function readStr16(data: bytes, pos: mut Vec<i64>): Option<string> {
+    const len = readU16(data, pos);
+    if (len < 0 || pos[0] + len > data.length) { return undefined; }
+    const s = string(data.slice(pos[0], pos[0] + len));
+    pos[0] += len;
+    return s;
+}
+
+function u16At(data: bytes, off: i64): i64 {
+    return i64(data[off]) | (i64(data[off + 1]) << 8);
+}
+
+function u32At(data: bytes, off: i64): i64 {
+    return i64(data[off]) | (i64(data[off + 1]) << 8) | (i64(data[off + 2]) << 16) | (i64(data[off + 3]) << 24);
+}
+
+function strAt(data: bytes, poolOff: i64, off: i64, len: i64): string {
+    if (len <= 0) { return ""; }
+    return string(data.slice(poolOff + off, poolOff + off + len));
+}
+
+function appendPoolStr(pool: mut bytes, s: string): { off: i64; len: i64; } {
+    const off = pool.length;
+    const raw = utf8(s);
+    const len = raw.length > 65535 ? 65535 : raw.length;
+    for (const k of range(0, len)) { pool.push(raw[k]); }
+    return { off, len };
+}
+
+function packCacheBuffer(
+    files: Vec<IndexedFile>, fns: Vec<IndexedFn>, idfFnCount: i64, df: Vec<i64>, vecBlob: bytes
+): { data: bytes; fnTableOff: i64; strPoolOff: i64; vecBlobOff: i64; } {
+    let fnTable = b"";
+    let strPool = b"";
+    for (const fn of fns) {
+        const nSpan = appendPoolStr(strPool, fn.name);
+        const sSpan = appendPoolStr(strPool, fn.signature);
+        const dSpan = appendPoolStr(strPool, fn.doc);
+        pushU32(fnTable, fn.fileIdx);
+        pushU32(fnTable, fn.line);
+        pushU32(fnTable, fn.lineCount);
+        pushU32(fnTable, fn.vecStart);
+        pushU32(fnTable, nSpan.off);
+        pushU32(fnTable, sSpan.off);
+        pushU32(fnTable, dSpan.off);
+        pushU16(fnTable, fn.vecLen);
+        pushU16(fnTable, nSpan.len);
+        pushU16(fnTable, sSpan.len);
+        pushU16(fnTable, dSpan.len);
+        pushU16(fnTable, fn.exported ? FN_FLAG_EXPORTED : 0);
+        pushU16(fnTable, 0);
+    }
+
+    let out = utf8(CACHE_MAGIC);
+    pushU32(out, files.length);
+    pushU32(out, fns.length);
+    pushU32(out, idfFnCount);
+    pushU32(out, vecBlob.length / 3);
+    pushU32(out, strPool.length);
+    for (const b of range(0, SIMILAR_DIMS)) {
+        pushU32(out, b < df.length ? df[b] : 0);
+    }
+    for (const f of files) {
+        out.push(u64(f.repo & 255));
+        pushI64(out, f.size);
+        pushI64(out, f.mtimeSec);
+        pushI64(out, f.mtimeNsec);
+        pushI64(out, f.ino);
+        pushStr16(out, f.path);
+        pushStr16(out, f.hash);
+    }
+    const fnTableOff = out.length;
+    out = out + fnTable;
+    const strPoolOff = out.length;
+    out = out + strPool;
+    const vecBlobOff = out.length;
+    out = out + vecBlob;
+    return { data: out, fnTableOff, strPoolOff, vecBlobOff };
+}
+
+function writeCacheBytes(cachePath: string, data: bytes): void {
+    makeFolders(Path.dirname(cachePath));
+    void(sys.replaceFile(cachePath, data, false).maybe());
+}
+
+type LoadedCache = {
+    files: Vec<IndexedFile>; fnCount: i64; idfFnCount: i64; df: Vec<i64>;
+    rawData: bytes; fnTableOff: i64; strPoolOff: i64; vecBlobOff: i64;
+};
+
+function decodeFnAt(loaded: LoadedCache, idx: i64): IndexedFn {
+    const off = loaded.fnTableOff + idx * FN_REC_BYTES;
+    const d = loaded.rawData;
+    const fileIdx = u32At(d, off);
+    const line = u32At(d, off + 4);
+    const lineCount = u32At(d, off + 8);
+    const vecStart = u32At(d, off + 12);
+    const nameOff = u32At(d, off + 16);
+    const sigOff = u32At(d, off + 20);
+    const docOff = u32At(d, off + 24);
+    const vecLen = u16At(d, off + 28);
+    const nameLen = u16At(d, off + 30);
+    const sigLen = u16At(d, off + 32);
+    const docLen = u16At(d, off + 34);
+    const flags = u16At(d, off + 36);
+    return {
+        fileIdx,
+        repo: loaded.files[fileIdx].repo,
+        line,
+        lineCount,
+        exported: (flags & FN_FLAG_EXPORTED) !== 0,
+        name: strAt(d, loaded.strPoolOff, nameOff, nameLen),
+        signature: strAt(d, loaded.strPoolOff, sigOff, sigLen),
+        doc: strAt(d, loaded.strPoolOff, docOff, docLen),
+        vecStart,
+        vecLen
+    };
+}
+
+/** Loads and strictly bounds-validates a binary cache file; returns undefined on any corruption or truncation. */
+function loadCache(path: string): Option<LoadedCache> {
+    if (!sys.exists(path)) { return undefined; }
+    const maybeData = sys.readFile(path).maybe();
+    if (maybeData === undefined) { return undefined; }
+    const data = maybeData!;
+    if (data.length < 28) { return undefined; }
+    if (string(data.slice(0, 8)) !== CACHE_MAGIC) { return undefined; }
+    let pos: Vec<i64> = [8];
+    const fileCount = readU32(data, pos);
+    const fnCount = readU32(data, pos);
+    const idfFnCount = readU32(data, pos);
+    const vecEntries = readU32(data, pos);
+    const strPoolLen = readU32(data, pos);
+    if (fileCount < 0 || fnCount < 0 || idfFnCount < 0 || vecEntries < 0 || strPoolLen < 0) { return undefined; }
+    if (pos[0] + SIMILAR_DIMS * 4 > data.length) { return undefined; }
+    let df: Vec<i64> = [];
+    for (const _ of range(0, SIMILAR_DIMS)) {
+        const d = readU32(data, pos);
+        if (d < 0 || d > idfFnCount) { return undefined; }
+        df.push(d);
+    }
+    let files: Vec<IndexedFile> = [];
+    for (const _ of range(0, fileCount)) {
+        if (pos[0] + 33 > data.length) { return undefined; }
+        const repo = i64(data[pos[0]]);
+        pos[0] += 1;
+        if (repo !== 0 && repo !== 1) { return undefined; }
+        const sizeOpt = readI64Opt(data, pos);
+        const mtimeSecOpt = readI64Opt(data, pos);
+        const mtimeNsecOpt = readI64Opt(data, pos);
+        const inoOpt = readI64Opt(data, pos);
+        const fpath = readStr16(data, pos);
+        const fhash = readStr16(data, pos);
+        if (
+            sizeOpt === undefined || mtimeSecOpt === undefined || mtimeNsecOpt === undefined
+                || inoOpt === undefined || fpath === undefined || fhash === undefined
+        ) {
+            return undefined;
+        }
+        files.push({
+            repo, path: fpath!, size: sizeOpt!, mtimeSec: mtimeSecOpt!, mtimeNsec: mtimeNsecOpt!,
+            ino: inoOpt!, hash: fhash!
+        });
+    }
+    const fnTableOff = pos[0];
+    const strPoolOff = fnTableOff + fnCount * FN_REC_BYTES;
+    const vecBlobOff = strPoolOff + strPoolLen;
+    const totalNeeded = vecBlobOff + vecEntries * 3;
+    if (strPoolOff < fnTableOff || vecBlobOff < strPoolOff || totalNeeded !== data.length) { return undefined; }
+
+    // Validate every function record's file index, string-pool slices, and vector slice bounds.
+    for (const idx of range(0, fnCount)) {
+        const off = fnTableOff + idx * FN_REC_BYTES;
+        const fileIdx = u32At(data, off);
+        const vecStart = u32At(data, off + 12);
+        const nameOff = u32At(data, off + 16);
+        const sigOff = u32At(data, off + 20);
+        const docOff = u32At(data, off + 24);
+        const vecLen = u16At(data, off + 28);
+        const nameLen = u16At(data, off + 30);
+        const sigLen = u16At(data, off + 32);
+        const docLen = u16At(data, off + 34);
+        if (fileIdx < 0 || fileIdx >= fileCount) { return undefined; }
+        if (vecStart < 0 || vecLen < 0 || vecStart + vecLen > vecEntries) { return undefined; }
+        if (nameOff < 0 || nameOff + nameLen > strPoolLen) { return undefined; }
+        if (sigOff < 0 || sigOff + sigLen > strPoolLen) { return undefined; }
+        if (docOff < 0 || docOff + docLen > strPoolLen) { return undefined; }
+    }
+    // Validate every sparse vector bucket index so `nearest` can never index past SIMILAR_DIMS.
+    let vp = vecBlobOff;
+    const vEnd = vecBlobOff + vecEntries * 3;
+    while (vp < vEnd) {
+        const dim = i64(data[vp]) | (i64(data[vp + 1]) << 8);
+        if (dim < 0 || dim >= SIMILAR_DIMS) { return undefined; }
+        vp += 3;
+    }
+    return { files, fnCount, idfFnCount, rawData: data, fnTableOff, strPoolOff, vecBlobOff, df };
+}
+
+/** Whether PATH holds a valid, strictly bounds-checked similarity cache file (used by tests). */
+export function validateCacheFile(path: string): bool {
+    return loadCache(path) !== undefined;
+}
+
+// ---- workspace discovery, packages, and structure/apart ---------------------
+
+function isExcludedFolder(name: string): bool {
+    if (skippedEntry(name)) { return true; }
+    return name === "tests" || name === "test" || name === "bench" || name === "examples"
+        || name === "data" || name === "node_modules" || name === "dist" || name === "build"
+        || name === "ext" || name === "vendor" || name === "third_party";
+}
+
+function isProductionFile(packages: Vec<Pkg>, relPath: string): bool {
+    if (!relPath.endsWith(".vok") || relPath.endsWith(".test.vok")) { return false; }
+    if (packages.length > 0) {
+        const at = packageOf(packages, relPath);
+        return at >= 0 && !packages[at].any;
+    }
+    const parts = relPath.split("/");
+    for (const i of range(0, parts.length - 1)) {
+        if (isExcludedFolder(parts[i])) { return false; }
+    }
+    return true;
+}
+
+type DiscoveredFile = {
+    repo: i64; path: string; absPath: string; size: i64; mtimeSec: i64; mtimeNsec: i64; ino: i64;
+};
+
+function walkProductionFiles(
+    root: string, repo: i64, packages: Vec<Pkg>, out: mut Vec<DiscoveredFile>, cap: i64 = 0
+): void {
+    let stack: Vec<string> = [""];
+    while (stack.length > 0) {
+        if (cap > 0 && out.length >= cap) { return; }
+        const relDir = stack.pop()!;
+        const fullDir = relDir === "" ? root : `${root}/${relDir}`;
+        for (const name of entries(fullDir)) {
+            if (cap > 0 && out.length >= cap) { return; }
+            if (name === "" || name.startsWith(".")) { continue; }
+            const rel = relDir === "" ? name : `${relDir}/${name}`;
+            const abs = `${root}/${rel}`;
+            const info = sys.stat(abs, false).maybe();
+            if (info === undefined) { continue; }
+            const modeType = info!.mode & 61440;
+            if (modeType === 16384) {
+                if (!isExcludedFolder(name)) {
+                    if (packages.length > 0 && relDir === "") {
+                        const at = packageOf(packages, `${rel}/`);
+                        if (at >= 0 && packages[at].any) { continue; }
+                    }
+                    stack.push(rel);
+                }
+            } else if (modeType === 32768 && isProductionFile(packages, rel)) {
+                out.push({
+                    repo,
+                    path: rel,
+                    absPath: abs,
+                    size: info!.size,
+                    mtimeSec: info!.mtimeSec,
+                    mtimeNsec: info!.mtimeNsec,
+                    ino: info!.ino
+                });
+            }
+        }
+    }
+}
+
+/** Loads `structure/packages` separately per repository so paired manifests never overwrite or discard collisions. */
+function loadRepoPackages(root: string, paired: string): Vec<Vec<Pkg>> {
+    let mainPkgs: Vec<Pkg> = [];
+    const mainFile = `${root}/structure/packages`;
+    if (sys.exists(mainFile)) {
+        mainPkgs = parsePackages(sys.readText(mainFile).valueOr(""));
+    }
+    if (paired === "" || paired === root) { return [mainPkgs]; }
+    let pairedPkgs: Vec<Pkg> = [];
+    const pairedFile = `${paired}/structure/packages`;
+    if (sys.exists(pairedFile)) {
+        for (const p of parsePackages(sys.readText(pairedFile).valueOr(""))) {
+            pairedPkgs.push({ ...p, held: true });
+        }
+    }
+    return [mainPkgs, pairedPkgs];
+}
+
+function repoNamesFor(root: string, paired: string): Vec<string> {
+    const r0 = Path.basename(root);
+    if (paired === "" || paired === root) { return [r0]; }
+    const r1 = Path.basename(paired);
+    return [r0, r1 === r0 ? `${r1}-paired` : r1];
+}
+
+/** Symmetric canonical key for a function pair `(fileA:nameA, fileB:nameB)`. */
+export function canonicalPairKey(fileA: string, nameA: string, fileB: string, nameB: string): string {
+    const a = `${fileA}:${nameA}`;
+    const b = `${fileB}:${nameB}`;
+    return a <= b ? `${a}\t${b}` : `${b}\t${a}`;
+}
+
+/** Symmetric repository-scoped key for a function pair `(repoA:fileA:nameA, repoB:fileB:nameB)`. */
+export function scopedPairKey(
+    repoA: i64, fileA: string, nameA: string, repoB: i64, fileB: string, nameB: string
+): string {
+    const a = `${repoA}:${fileA}:${nameA}`;
+    const b = `${repoB}:${fileB}:${nameB}`;
+    return a <= b ? `${a}\t${b}` : `${b}\t${a}`;
+}
+
+function parseApartEndpoint(raw: string, repoNames: Vec<string>): { repo: i64; path: string; name: string; } {
+    const lastColon = raw.byteLastIndexOf(":");
+    if (lastColon <= 0 || lastColon + 1 >= raw.byteLength) { return { repo: -1, path: "", name: "" }; }
+    const left = raw.byteSlice(0, lastColon).trim();
+    const name = raw.byteSlice(lastColon + 1, raw.byteLength).trim();
+    const firstColon = left.byteIndexOf(":");
+    if (firstColon > 0) {
+        const tag = left.byteSlice(0, firstColon).trim();
+        const rel = left.byteSlice(firstColon + 1, left.byteLength).trim();
+        for (const ri of range(0, repoNames.length)) {
+            if (repoNames[ri] === tag || string(ri) === tag) {
+                return { repo: ri, path: rel, name };
+            }
+        }
+    }
+    return { repo: -1, path: left, name };
+}
+
+function resolveApartRepo(epRepo: i64, path: string, ownerRepo: i64, root: string, paired: string): i64 {
+    if (epRepo >= 0) { return epRepo; }
+    const in0 = root !== "" && sys.exists(`${root}/${path}`);
+    const in1 = paired !== "" && paired !== root && sys.exists(`${paired}/${path}`);
+    if (in0 && !in1) { return 0; }
+    if (in1 && !in0) { return 1; }
+    if (in0 && in1) { return ownerRepo; }
+    return -1;
+}
+
+/** Parses a `structure/apart` file into a Set of symmetric pair keys.
+ * Line format: `[repo:]pathA:nameA ~ [repo:]pathB:nameB [# reason]` (or tab-separated). */
+export function parseApart(text: string): Set<string> {
+    let out = new Set<string>();
+    for (const raw of lines(text)) {
+        const hash = raw.byteIndexOf("#");
+        const clean = (hash >= 0 ? raw.byteSlice(0, hash) : raw).trim();
+        if (clean === "") { continue; }
+        const tilde = clean.byteIndexOf("~");
+        let left = "";
+        let right = "";
+        if (tilde >= 0) {
+            left = clean.byteSlice(0, tilde).trim();
+            right = clean.byteSlice(tilde + 1, clean.byteLength).trim();
+        } else {
+            const tab = clean.byteIndexOf("\t");
+            if (tab < 0) { continue; }
+            left = clean.byteSlice(0, tab).trim();
+            right = clean.byteSlice(tab + 1, clean.byteLength).trim();
+        }
+        if (left === "" || right === "") { continue; }
+        const key = left <= right ? `${left}\t${right}` : `${right}\t${left}`;
+        out.add(key);
+    }
+    return out;
+}
+
+function loadApart(
+    root: string, paired: string, repoNames: Vec<string>
+): { canonical: Set<string>; scoped: Set<string>; unscoped: Set<string>; } {
+    let canonical = new Set<string>();
+    let scoped = new Set<string>();
+    let unscoped = new Set<string>();
+    const bases: Vec<{ repo: i64; dir: string; }> = paired !== "" && paired !== root
+        ? [{ repo: 0, dir: root }, { repo: 1, dir: paired }]
+        : [{ repo: 0, dir: root }];
+    for (const base of bases) {
+        const p = `${base.dir}/structure/apart`;
+        if (!sys.exists(p)) { continue; }
+        for (const raw of lines(sys.readText(p).valueOr(""))) {
+            const hash = raw.byteIndexOf("#");
+            const clean = (hash >= 0 ? raw.byteSlice(0, hash) : raw).trim();
+            if (clean === "") { continue; }
+            const tilde = clean.byteIndexOf("~");
+            let leftRaw = "";
+            let rightRaw = "";
+            if (tilde >= 0) {
+                leftRaw = clean.byteSlice(0, tilde).trim();
+                rightRaw = clean.byteSlice(tilde + 1, clean.byteLength).trim();
+            } else {
+                const tab = clean.byteIndexOf("\t");
+                if (tab < 0) { continue; }
+                leftRaw = clean.byteSlice(0, tab).trim();
+                rightRaw = clean.byteSlice(tab + 1, clean.byteLength).trim();
+            }
+            const epA = parseApartEndpoint(leftRaw, repoNames);
+            const epB = parseApartEndpoint(rightRaw, repoNames);
+            if (epA.path === "" || epB.path === "") { continue; }
+            const cKey = canonicalPairKey(epA.path, epA.name, epB.path, epB.name);
+            canonical.add(cKey);
+            const rA = resolveApartRepo(epA.repo, epA.path, base.repo, root, paired);
+            const rB = resolveApartRepo(epB.repo, epB.path, base.repo, root, paired);
+            if (rA >= 0 || rB >= 0) {
+                scoped.add(scopedPairKey(rA, epA.path, epA.name, rB, epB.path, epB.name));
+            } else {
+                unscoped.add(cKey);
+            }
+        }
+    }
+    return { canonical, scoped, unscoped };
+}
+
+function isApartPair(
+    index: SimilarIndex, repoA: i64, fileA: string, nameA: string, repoB: i64, fileB: string, nameB: string
+): bool {
+    if (index.apartScoped.has(scopedPairKey(repoA, fileA, nameA, repoB, fileB, nameB))) { return true; }
+    if (index.apartScoped.has(scopedPairKey(-1, fileA, nameA, repoB, fileB, nameB))) { return true; }
+    if (index.apartScoped.has(scopedPairKey(repoA, fileA, nameA, -1, fileB, nameB))) { return true; }
+    return index.apartUnscoped.has(canonicalPairKey(fileA, nameA, fileB, nameB));
+}
+
+/** Whether a file at FROMFILE (in FROMREPO) may import TARGETFILE (in TARGETREPO) under REPOPACKAGES,
+ * delegating package/public/mirror/layer rules to `repository.vok`'s authoritative `packageImportIssue`.
+ * Enforces repository isolation (repo 0 never imports repo 1) and declaration export visibility across files. */
+export function mayImport(
+    repoPackages: Vec<Vec<Pkg>>,
+    fromFile: string,
+    fromRepo: i64,
+    targetFile: string,
+    targetRepo: i64,
+    targetExported: bool = true,
+    requireExported: bool = true
+): bool {
+    // Primary repository never imports paired repository, even without `--from`.
+    if (fromRepo === 0 && targetRepo === 1) { return false; }
+    const fromPkgs = fromRepo >= 0 && fromRepo < repoPackages.length ? repoPackages[fromRepo] : [];
+    const toPkgs = targetRepo >= 0 && targetRepo < repoPackages.length ? repoPackages[targetRepo] : [];
+
+    if (fromFile === "") {
+        if (fromRepo === targetRepo) { return true; }
+        // Paired caller querying primary repo without `--from`: only exported symbols in public modules are importable.
+        if (requireExported && !targetExported) { return false; }
+        if (toPkgs.length === 0) { return true; }
+        const b = packageOf(toPkgs, targetFile);
+        if (b < 0) { return false; }
+        const named = targetFile.endsWith(".vhtml.script") ? targetFile.slice(0, targetFile.length - 7) : targetFile;
+        return matchesAnyGlob(toPkgs[b].public, named);
+    }
+    // Same file: any sibling function is directly callable.
+    if (fromRepo === targetRepo && fromFile === targetFile) { return true; }
+    // Different file: symbol must be exported to be imported (unless caller explicitly asks for merge eligibility).
+    if (requireExported && !targetExported) { return false; }
+    if (fromPkgs.length === 0 && toPkgs.length === 0) { return fromRepo === targetRepo; }
+    return packageImportIssue(fromPkgs, toPkgs, fromFile, targetFile, fromRepo === targetRepo, true) === "";
+}
+
+function canonicalPath(p: string): string {
+    const abs = absolute(p);
+    return Path.normalize(sys.realPath(abs).valueOr(abs));
+}
+
+/** Resolves the project root (and optional paired root) for a query or checked file. */
+export function resolveRoots(env: Env, targetPath: string): { root: string; paired: string; } {
+    const normEnvRoot = canonicalPath(env.root);
+    const rawStack = env.stack !== "" ? env.stack : stackRoot(normEnvRoot);
+    const normStack = rawStack !== "" ? canonicalPath(rawStack) : "";
+    const probe = targetPath !== "" ? canonicalPath(targetPath) : canonicalPath(sys.currentDirectory().valueOr("."));
+    // Inside the toolchain's own repository or its paired tree.
+    if (
+        env.distribution === undefined
+            && (
+                probe === normEnvRoot || probe.startsWith(`${normEnvRoot}/`)
+                    || (normStack !== "" && (probe === normStack || probe.startsWith(`${normStack}/`)))
+            )
+    ) {
+        const paired = normStack !== "" && normStack !== normEnvRoot ? normStack : "";
+        return { root: normEnvRoot, paired };
+    }
+    // Otherwise walk up from probe looking for a repository/project marker.
+    let cur = probe;
+    const probeInfo = sys.info(cur).maybe();
+    if (probeInfo === undefined || probeInfo!.kind === "file") { cur = Path.dirname(cur); }
+    let best = cur;
+    for (const _ of range(0, 12)) {
+        if (
+            sys.exists(`${cur}/structure/packages`)
+                || sys.exists(`${cur}/vok.json`)
+                || sys.exists(`${cur}/package.json`)
+                || sys.exists(`${cur}/.git`)
+        ) {
+            best = cur;
+            break;
+        }
+        const parent = Path.dirname(cur);
+        if (parent === "" || parent === cur) { break; }
+        cur = parent;
+    }
+    const bestParent = Path.dirname(best);
+    // If `--root` targets a sibling checkout outside `env.root` (e.g. a worktree or nightly export),
+    // pair it with its adjacent sibling repo when both sit under the same parent directory.
+    const siblingVok = `${bestParent}/vok`;
+    if (
+        Path.basename(best) !== "vok"
+            && sys.exists(`${best}/structure/packages`)
+            && sys.exists(`${siblingVok}/.git`)
+            && sys.exists(`${siblingVok}/structure/packages`)
+    ) {
+        return { root: canonicalPath(siblingVok), paired: best };
+    }
+    const rawBestPaired = stackRoot(best);
+    if (rawBestPaired !== "") {
+        const normBestPaired = canonicalPath(rawBestPaired);
+        if (normBestPaired !== best && Path.dirname(normBestPaired) === bestParent && sys.exists(`${normBestPaired}/.git`)) {
+            return { root: best, paired: normBestPaired };
+        }
+    }
+    return { root: best, paired: "" };
+}
+
+function cachePathFor(env: Env, root: string, paired: string): string {
+    const key = hexEncode(sha256(utf8(`${root}\n${paired}`))).byteSlice(0, 16);
+    return `${env.cache}/similar/${key}.bin`;
+}
+
+// ---- index building & incremental refresh -----------------------------------
+
+function emptyIndex(
+    root: string, paired: string, repoNames: Vec<string>, cachePath: string,
+    repoPackages: Vec<Vec<Pkg>>, apart: { canonical: Set<string>; scoped: Set<string>; unscoped: Set<string>; }
+): SimilarIndex {
+    let df: Vec<i64> = [];
+    for (const _ of range(0, SIMILAR_DIMS)) { df.push(0); }
+    return {
+        root, paired, repoNames, cachePath, files: [], fnCount: 0, idfFnCount: 0,
+        rawData: b"", fnTableOff: 0, strPoolOff: 0, vecBlobOff: 0,
+        df, idf: computeIdf(df, 0), repoPackages,
+        apart: apart.canonical, apartScoped: apart.scoped, apartUnscoped: apart.unscoped
+    };
+}
+
+function finalizePackedIndex(
+    root: string, paired: string, repoNames: Vec<string>, cachePath: string,
+    files: Vec<IndexedFile>, fns: Vec<IndexedFn>, idfFnCount: i64,
+    df: Vec<i64>, idf: Vec<f64>, vecBlob: bytes,
+    repoPackages: Vec<Vec<Pkg>>, apart: { canonical: Set<string>; scoped: Set<string>; unscoped: Set<string>; }
+): SimilarIndex {
+    const packed = packCacheBuffer(files, fns, idfFnCount, df, vecBlob);
+    writeCacheBytes(cachePath, packed.data);
+    return {
+        root, paired, repoNames, cachePath, files, fnCount: fns.length, idfFnCount,
+        rawData: packed.data, fnTableOff: packed.fnTableOff,
+        strPoolOff: packed.strPoolOff, vecBlobOff: packed.vecBlobOff,
+        df, idf, repoPackages,
+        apart: apart.canonical, apartScoped: apart.scoped, apartUnscoped: apart.unscoped
+    };
+}
+
+function indexFromLoaded(
+    root: string, paired: string, repoNames: Vec<string>, cachePath: string, loaded: LoadedCache,
+    repoPackages: Vec<Vec<Pkg>>, apart: { canonical: Set<string>; scoped: Set<string>; unscoped: Set<string>; }
+): SimilarIndex {
+    return {
+        root, paired, repoNames, cachePath,
+        files: loaded.files, fnCount: loaded.fnCount, idfFnCount: loaded.idfFnCount,
+        rawData: loaded.rawData,
+        fnTableOff: loaded.fnTableOff,
+        strPoolOff: loaded.strPoolOff,
+        vecBlobOff: loaded.vecBlobOff,
+        df: loaded.df, idf: computeIdf(loaded.df, loaded.idfFnCount),
+        repoPackages,
+        apart: apart.canonical, apartScoped: apart.scoped, apartUnscoped: apart.unscoped
+    };
+}
+
+function readDiscoveredFile(
+    d: DiscoveredFile, dirtyBytes: Map<i64, { raw: bytes; hash: string; }>, di: i64
+): Option<{ raw: bytes; hash: string; }> {
+    const cachedRead = dirtyBytes.get(di);
+    if (cachedRead !== undefined) { return cachedRead; }
+    const rawOpt = sys.readFile(d.absPath).maybe();
+    if (rawOpt === undefined) { return undefined; }
+    const raw = rawOpt!;
+    return { raw, hash: hexEncode(sha256(raw)).byteSlice(0, 16) };
+}
+
+/** Loads or incrementally builds the similarity index for ROOT (and optional PAIRED tree).
+ * When FASTLOAD is true:
+ * - If a valid cache exists on disk, returns it directly (zero tree walk, zero disk write).
+ * - If no cache exists yet and the project is small (<= 200 files), builds inline in milliseconds;
+ *   on larger repositories skips the multi-second cold build so save-time checks stay <= +50 ms. */
+export function openIndex(env: Env, root: string, paired: string, fastLoad: bool = false): SimilarIndex {
+    const normRoot = canonicalPath(root);
+    const normPaired = paired !== "" ? canonicalPath(paired) : "";
+    const repoNames = repoNamesFor(normRoot, normPaired);
+    const cachePath = cachePathFor(env, normRoot, normPaired);
+    const repoPackages = loadRepoPackages(normRoot, normPaired);
+    const apart = loadApart(normRoot, normPaired, repoNames);
+
+    const loaded = loadCache(cachePath);
+    if (fastLoad && loaded !== undefined) {
+        return indexFromLoaded(normRoot, normPaired, repoNames, cachePath, loaded!, repoPackages, apart);
+    }
+
+    // Discover current production files across root (and paired tree if present).
+    const cap = fastLoad && loaded === undefined ? COLD_INLINE_MAX_FILES + 1 : 0;
+    let discovered: Vec<DiscoveredFile> = [];
+    walkProductionFiles(normRoot, 0, repoPackages[0], discovered, cap);
+    if (normPaired !== "" && normPaired !== normRoot && (cap === 0 || discovered.length < cap)) {
+        const pairedPkgs = repoPackages.length > 1 ? repoPackages[1] : [];
+        walkProductionFiles(normPaired, 1, pairedPkgs, discovered, cap);
+    }
+    if (fastLoad && loaded === undefined && discovered.length > COLD_INLINE_MAX_FILES) {
+        return emptyIndex(normRoot, normPaired, repoNames, cachePath, repoPackages, apart);
+    }
+    discovered.sort((a, b) => a.repo !== b.repo ? a.repo < b.repo : a.path < b.path);
+
+    // Map old cached files for incremental reuse.
+    let oldFileByKey = new Map<string, i64>();
+    if (loaded !== undefined) {
+        for (const fi of range(0, loaded!.files.length)) {
+            const f = loaded!.files[fi];
+            oldFileByKey.set(`${f.repo}:${f.path}`, fi);
+        }
+    }
+
+    // Classify each discovered file: stat-unchanged, hash-unchanged (same content after touch/checkout), or dirty.
+    let statDirtyCount: i64 = 0;
+    let contentDirtyCount: i64 = 0;
+    let reuseOldIdx: Vec<i64> = [];
+    let dirtyBytes = new Map<i64, { raw: bytes; hash: string; }>();
+    for (const di of range(0, discovered.length)) {
+        const d = discovered[di];
+        const oldIdx = oldFileByKey.get(`${d.repo}:${d.path}`);
+        if (
+            oldIdx !== undefined && loaded !== undefined
+                && loaded!.files[oldIdx!].size === d.size
+                && loaded!.files[oldIdx!].mtimeSec === d.mtimeSec
+                && loaded!.files[oldIdx!].mtimeNsec === d.mtimeNsec
+                && loaded!.files[oldIdx!].ino === d.ino
+        ) {
+            reuseOldIdx.push(oldIdx!);
+            continue;
+        }
+        statDirtyCount += 1;
+        if (oldIdx !== undefined && loaded !== undefined) {
+            const rawOpt = sys.readFile(d.absPath).maybe();
+            if (rawOpt !== undefined) {
+                const raw = rawOpt!;
+                const hash = hexEncode(sha256(raw)).byteSlice(0, 16);
+                if (hash === loaded!.files[oldIdx!].hash) {
+                    reuseOldIdx.push(oldIdx!);
+                    continue;
+                }
+                dirtyBytes.set(di, { raw, hash });
+            }
+        }
+        reuseOldIdx.push(-1);
+        contentDirtyCount += 1;
+    }
+
+    // If no file's content changed and file count matches cache, return immediately with zero SSD writes.
+    if (loaded !== undefined && contentDirtyCount === 0 && discovered.length === loaded!.files.length) {
+        return indexFromLoaded(normRoot, normPaired, repoNames, cachePath, loaded!, repoPackages, apart);
+    }
+
+    // Incremental fast path when a cache exists and < 15% of files changed: preserve cached DF & idfFnCount
+    // so stored vectors and query IDF stay 100% mathematically identical.
+    const fullRebuild = loaded === undefined || loaded!.fnCount === 0 || loaded!.idfFnCount === 0
+        || contentDirtyCount * 7 > discovered.length;
+
+    if (!fullRebuild && loaded !== undefined) {
+        const old = loaded!;
+        let oldFnsByFile = new Map<i64, Vec<i64>>();
+        for (const idx of range(0, old.fnCount)) {
+            const fi = u32At(old.rawData, old.fnTableOff + idx * FN_REC_BYTES);
+            if (!oldFnsByFile.has(fi)) { oldFnsByFile.set(fi, [idx]); }
+            else { oldFnsByFile.push(fi, idx); }
+        }
+        const idf = computeIdf(old.df, old.idfFnCount);
+        let newFiles: Vec<IndexedFile> = [];
+        let newFns: Vec<IndexedFn> = [];
+        let newBlob = b"";
+
+        for (const di of range(0, discovered.length)) {
+            const d = discovered[di];
+            const oldIdx = reuseOldIdx[di];
+            const fileIdx = newFiles.length;
+            if (oldIdx >= 0) {
+                const prev = old.files[oldIdx];
+                newFiles.push({
+                    repo: d.repo, path: d.path, size: d.size,
+                    mtimeSec: d.mtimeSec, mtimeNsec: d.mtimeNsec, ino: d.ino, hash: prev.hash
+                });
+                const fnIdxs = oldFnsByFile.get(oldIdx) ?? [];
+                for (const idx of fnIdxs) {
+                    const fn = decodeFnAt(old, idx);
+                    const vecStart = newBlob.length / 3;
+                    const byteStart = old.vecBlobOff + fn.vecStart * 3;
+                    const byteEnd = byteStart + fn.vecLen * 3;
+                    for (const p of range(byteStart, byteEnd)) { newBlob.push(old.rawData[p]); }
+                    newFns.push({ ...fn, fileIdx, vecStart });
+                }
+            } else {
+                const loadedFile = readDiscoveredFile(d, dirtyBytes, di);
+                if (loadedFile === undefined) { continue; }
+                const { raw, hash } = loadedFile!;
+                newFiles.push({
+                    repo: d.repo, path: d.path, size: d.size,
+                    mtimeSec: d.mtimeSec, mtimeNsec: d.mtimeNsec, ino: d.ino, hash
+                });
+                for (const parsed of extractFunctions(raw)) {
+                    const vecStart = newBlob.length / 3;
+                    const vecLen = quantizeInto(parsed.buckets, parsed.weights, idf, newBlob);
+                    newFns.push({
+                        fileIdx, repo: d.repo, line: parsed.line, lineCount: parsed.lineCount,
+                        exported: parsed.exported, name: parsed.name, signature: parsed.signature,
+                        doc: parsed.doc, vecStart, vecLen
+                    });
+                }
+            }
+        }
+        // Only keep the incremental IDF if fnCount has not drifted far from idfFnCount; else fall through to full rebuild.
+        const drift = newFns.length >= old.idfFnCount
+            ? newFns.length - old.idfFnCount
+            : old.idfFnCount - newFns.length;
+        if (drift * 7 <= old.idfFnCount) {
+            return finalizePackedIndex(
+                normRoot, normPaired, repoNames, cachePath, newFiles, newFns,
+                old.idfFnCount, old.df, idf, newBlob, repoPackages, apart
+            );
+        }
+    }
+
+    // Full build: extract all functions, compute exact global DF & IDF, quantize all vectors.
+    let files: Vec<IndexedFile> = [];
+    let allParsed: Vec<{ fileIdx: i64; repo: i64; fn: ParsedFn; }> = [];
+    let df: Vec<i64> = [];
+    for (const _ of range(0, SIMILAR_DIMS)) { df.push(0); }
+
+    for (const di of range(0, discovered.length)) {
+        const d = discovered[di];
+        const loadedFile = readDiscoveredFile(d, dirtyBytes, di);
+        if (loadedFile === undefined) { continue; }
+        const { raw, hash } = loadedFile!;
+        const fileIdx = files.length;
+        files.push({
+            repo: d.repo, path: d.path, size: d.size,
+            mtimeSec: d.mtimeSec, mtimeNsec: d.mtimeNsec, ino: d.ino, hash
+        });
+        for (const parsed of extractFunctions(raw)) {
+            for (const b of parsed.buckets) { df[b] += 1; }
+            allParsed.push({ fileIdx, repo: d.repo, fn: parsed });
+        }
+    }
+
+    const totalFns = allParsed.length;
+    const idf = computeIdf(df, totalFns);
+    let fns: Vec<IndexedFn> = [];
+    let vecBlob = b"";
+    for (const item of allParsed) {
+        const vecStart = vecBlob.length / 3;
+        const vecLen = quantizeInto(item.fn.buckets, item.fn.weights, idf, vecBlob);
+        fns.push({
+            fileIdx: item.fileIdx, repo: item.repo, line: item.fn.line, lineCount: item.fn.lineCount,
+            exported: item.fn.exported, name: item.fn.name, signature: item.fn.signature,
+            doc: item.fn.doc, vecStart, vecLen
+        });
+    }
+
+    void(statDirtyCount);
+    return finalizePackedIndex(
+        normRoot, normPaired, repoNames, cachePath, files, fns, totalFns, df, idf, vecBlob, repoPackages, apart
+    );
+}
+
+// ---- the one `nearest` scan -------------------------------------------------
+
+/** Exact cosine similarity scan over all functions in INDEX against QUERYVEC (length SIMILAR_DIMS).
+ * Filters `structure/apart` and `excludedPairs` BEFORE top-K truncation so suppressed top matches never hide lower hits. */
+export function nearest(
+    index: SimilarIndex,
+    queryVec: Vec<f64>,
+    limit: i64,
+    excludeFile: string,
+    excludeName: string,
+    fromFile: string,
+    fromRepo: i64,
+    minScore: f64,
+    onlyImportable: bool,
+    skipBoilerplate: bool = false,
+    queryName: string = "",
+    excludedPairs: Option<Set<string>> = undefined,
+    excludeRepo: i64 = -1,
+    requireExported: bool = true,
+    excludeLine: i64 = 0,
+    sameFileMinGap: i64 = 0
+): Vec<SimilarMatch> {
+    if (limit <= 0 || index.fnCount === 0) { return []; }
+    // Scale query once by 1/255 so the inner loop is pure multiply-add without division.
+    let qScaled: Vec<f64> = [];
+    let hasSignal = false;
+    for (const b of range(0, SIMILAR_DIMS)) {
+        const v = b < queryVec.length ? queryVec[b] : 0.0;
+        if (v !== 0.0) { hasSignal = true; }
+        qScaled.push(v / 255.0);
+    }
+    if (!hasSignal) { return []; }
+
+    const data = index.rawData;
+    const fnTableOff = index.fnTableOff;
+    const strPoolOff = index.strPoolOff;
+    const vecBlobOff = index.vecBlobOff;
+    const files = index.files;
+    const fileCount = files.length;
+    const qName = queryName !== "" ? queryName : excludeName;
+    let topScores: Vec<f64> = [];
+    let topIndices: Vec<i64> = [];
+    let topImportable: Vec<bool> = [];
+    let floor = minScore;
+    const blockPaired = fromRepo === 0 && onlyImportable;
+
+    for (const idx of range(0, index.fnCount)) {
+        const recOff = fnTableOff + idx * FN_REC_BYTES;
+        const vecLen = u16At(data, recOff + 28);
+        if (vecLen === 0) { continue; }
+        const fileIdx = u32At(data, recOff);
+        if (fileIdx < 0 || fileIdx >= fileCount) { continue; }
+        const fRec = files[fileIdx];
+        if (blockPaired && fRec.repo === 1) { continue; }
+        const filePath = fRec.path;
+        const sameExcludeFile = excludeFile !== "" && filePath === excludeFile && (excludeRepo < 0 || fRec.repo === excludeRepo);
+        if (sameExcludeFile && excludeName === "") { continue; }
+        if (sameExcludeFile && sameFileMinGap > 0 && excludeLine > 0) {
+            const candLine = u32At(data, recOff + 4);
+            const gap = candLine >= excludeLine ? candLine - excludeLine : excludeLine - candLine;
+            if (gap < sameFileMinGap) { continue; }
+        }
+
+        let dot: f64 = 0.0;
+        let p = vecBlobOff + u32At(data, recOff + 12) * 3;
+        const end = p + vecLen * 3;
+        while (p < end) {
+            const dim = i64(data[p]) | (i64(data[p + 1]) << 8);
+            if (dim >= SIMILAR_DIMS) { dot = -1.0; break; }
+            const w = f64(data[p + 2]);
+            dot += qScaled[dim] * w;
+            p += 3;
+        }
+        if (dot < floor) { continue; }
+
+        // Decode function name and visibility only for the rare candidates that beat the current top-K floor.
+        const fnName = strAt(data, strPoolOff, u32At(data, recOff + 16), u16At(data, recOff + 30));
+        if (sameExcludeFile && fnName === excludeName) { continue; }
+        if (skipBoilerplate && isBoilerplateName(fnName)) { continue; }
+        if (fromFile !== "" && qName !== "") {
+            if (isApartPair(index, fromRepo, fromFile, qName, fRec.repo, filePath, fnName)) { continue; }
+            if (excludedPairs !== undefined && excludedPairs!.has(scopedPairKey(fromRepo, fromFile, qName, fRec.repo, filePath, fnName))) {
+                continue;
+            }
+        }
+        const exported = (u16At(data, recOff + 36) & FN_FLAG_EXPORTED) !== 0;
+        const imp = mayImport(index.repoPackages, fromFile, fromRepo, filePath, fRec.repo, exported, requireExported);
+        if (onlyImportable && !imp) { continue; }
+
+        // Insert into small sorted top-K buffer (K <= ~10).
+        let pos = topScores.length;
+        while (pos > 0 && dot > topScores[pos - 1]) { pos -= 1; }
+        if (pos < limit) {
+            topScores.push(0.0);
+            topIndices.push(0);
+            topImportable.push(false);
+            let k = topScores.length - 1;
+            while (k > pos) {
+                topScores[k] = topScores[k - 1];
+                topIndices[k] = topIndices[k - 1];
+                topImportable[k] = topImportable[k - 1];
+                k -= 1;
+            }
+            topScores[pos] = dot;
+            topIndices[pos] = idx;
+            topImportable[pos] = imp;
+            if (topScores.length > limit) {
+                topScores.pop();
+                topIndices.pop();
+                topImportable.pop();
+            }
+            if (topScores.length === limit && topScores[limit - 1] > floor) {
+                floor = topScores[limit - 1];
+            }
+        }
+    }
+
+    let out: Vec<SimilarMatch> = [];
+    for (const k of range(0, topIndices.length)) {
+        const recOff = fnTableOff + topIndices[k] * FN_REC_BYTES;
+        const fileIdx = u32At(data, recOff);
+        const fRec = files[fileIdx];
+        const rName = fRec.repo >= 0 && fRec.repo < index.repoNames.length ? index.repoNames[fRec.repo] : "";
+        out.push({
+            file: fRec.path,
+            fileIdx,
+            repo: fRec.repo,
+            repoName: rName,
+            line: u32At(data, recOff + 4),
+            name: strAt(data, strPoolOff, u32At(data, recOff + 16), u16At(data, recOff + 30)),
+            signature: strAt(data, strPoolOff, u32At(data, recOff + 20), u16At(data, recOff + 32)),
+            doc: strAt(data, strPoolOff, u32At(data, recOff + 24), u16At(data, recOff + 34)),
+            exported: (u16At(data, recOff + 36) & FN_FLAG_EXPORTED) !== 0,
+            score: topScores[k],
+            importable: topImportable[k]
+        });
+    }
+    return out;
+}
+
+// ---- BEFORE caller: `vok doc --like "what I need"` --------------------------
+
+/** Formats nearest-function results for `vok doc --like` (path:line, signature, first doc line; never body). */
+export function formatLikeMatches(matches: Vec<SimilarMatch>, showImportableTag: bool): string {
+    if (matches.length === 0) { return "no similar functions found\n"; }
+    let out = "";
+    for (const m of matches) {
+        const tag = showImportableTag && !m.importable ? " [not importable]" : "";
+        out += `${m.file}:${m.line}  ${m.signature}${tag}\n`;
+        if (m.doc !== "") { out += `  ${m.doc}\n`; }
+    }
+    return out;
+}
+
+/** Converts nearest-function matches to JSON for `vok doc --like --json`. */
+export function likeMatchesJson(matches: Vec<SimilarMatch>): Json {
+    let rows: Vec<Json> = [];
+    for (const m of matches) {
+        rows.push(Json.object(
+            ["repo", "file", "line", "name", "signature", "doc", "exported", "score", "importable"],
+            [
+                Json.string(m.repoName),
+                Json.string(m.file),
+                ofInteger(m.line),
+                Json.string(m.name),
+                Json.string(m.signature),
+                Json.string(m.doc),
+                Json.boolean(m.exported),
+                Json.number(m.score),
+                Json.boolean(m.importable)
+            ]
+        ));
+    }
+    return Json.array(rows);
+}
+
+/** Runs `vok doc --like QUERY [--from FILE] [--limit N]`. */
+export function findLike(
+    env: Env, query: string, fromFile: string = "", limit: i64 = SIMILAR_DEFAULT_LIKE
+): Vec<SimilarMatch> {
+    const roots = resolveRoots(env, fromFile);
+    const index = openIndex(env, roots.root, roots.paired, false);
+    const qv = vectorForQuery(query, index.idf);
+    let relFrom = "";
+    let fromRepo: i64 = 0;
+    if (fromFile !== "") {
+        const loc = relativeLocation(roots.root, roots.paired, fromFile);
+        relFrom = loc.rel;
+        fromRepo = loc.repo;
+    } else if (roots.paired !== "") {
+        const cwd = canonicalPath(sys.currentDirectory().valueOr("."));
+        const normPaired = canonicalPath(roots.paired);
+        if (cwd === normPaired || cwd.startsWith(`${normPaired}/`)) { fromRepo = 1; }
+    }
+    return nearest(index, qv, limit, "", "", relFrom, fromRepo, 0.05, false, false);
+}
+
+// ---- AT EACH SAVE caller: `vok check`, `vok live`, agent edit/write ---------
+
+function relativeLocation(root: string, paired: string, filePath: string): { rel: string; repo: i64; repoRoot: string; } {
+    const norm = canonicalPath(filePath);
+    const normPaired = paired !== "" ? canonicalPath(paired) : "";
+    const pPrefix = normPaired !== "" ? `${normPaired}/` : "";
+    if (pPrefix !== "" && norm.startsWith(pPrefix)) {
+        return { rel: norm.byteSlice(pPrefix.byteLength, norm.byteLength), repo: 1, repoRoot: normPaired };
+    }
+    const normRoot = canonicalPath(root);
+    const rPrefix = `${normRoot}/`;
+    if (norm.startsWith(rPrefix)) {
+        return { rel: norm.byteSlice(rPrefix.byteLength, norm.byteLength), repo: 0, repoRoot: normRoot };
+    }
+    return { rel: filePath, repo: 0, repoRoot: normRoot };
+}
+
+/** Resolves the git base ref (`origin/main`, else `HEAD`, else `""`) once per repository root. */
+function resolveGitBaseRef(repoRoot: string, cache: mut Map<string, string>): string {
+    const cached = cache.get(repoRoot);
+    if (cached !== undefined) { return cached!; }
+    let ref = "";
+    if (sys.exists(`${repoRoot}/.git`)) {
+        let opts = spawnOptions();
+        opts.stdin = Stdio.ignore();
+        const om = sys.ranBounded(
+            "git", ["-C", repoRoot, "rev-parse", "--verify", "-q", "origin/main^{commit}"],
+            opts, undefined, { milliseconds: 300, outputBytes: 256 }
+        );
+        if (om.code === 0) { ref = "origin/main"; }
+        else {
+            const hd = sys.ranBounded(
+                "git", ["-C", repoRoot, "rev-parse", "--verify", "-q", "HEAD^{commit}"],
+                opts, undefined, { milliseconds: 300, outputBytes: 256 }
+            );
+            if (hd.code === 0) { ref = "HEAD"; }
+        }
+    }
+    cache.set(repoRoot, ref);
+    return ref;
+}
+
+type BaseNamesResult = {
+    /** `"ok"` = parsed base names (possibly empty for genuinely new file); `"nogit"` = not a git repo; `"error"` = git failed. */
+    status: string;
+    names: Set<string>;
+};
+
+function baseFunctionNames(repoRoot: string, relPath: string, refCache: mut Map<string, string>): BaseNamesResult {
+    if (!sys.exists(`${repoRoot}/.git`)) { return { status: "nogit", names: new Set<string>() }; }
+    const baseRef = resolveGitBaseRef(repoRoot, refCache);
+    if (baseRef === "") { return { status: "error", names: new Set<string>() }; }
+    let opts = spawnOptions();
+    opts.stdin = Stdio.ignore();
+    const ran: Ran = sys.ranBounded(
+        "git", ["-C", repoRoot, "show", `${baseRef}:${relPath}`],
+        opts, undefined, { milliseconds: 500, outputBytes: 4000000 }
+    );
+    if (ran.code !== 0) {
+        if (
+            ran.err.includes("exists on disk, but not in")
+                || ran.err.includes("does not exist in")
+                || ran.err.includes("Path '")
+        ) {
+            return { status: "ok", names: new Set<string>() };
+        }
+        return { status: "error", names: new Set<string>() };
+    }
+    let names = new Set<string>();
+    for (const fn of extractFunctions(utf8(ran.out))) { names.add(fn.name); }
+    return { status: "ok", names };
+}
+
+function shownPathFor(env: Env, root: string): string {
+    const key = hexEncode(sha256(utf8(canonicalPath(root)))).byteSlice(0, 16);
+    return `${env.cache}/similar/shown-${key}.txt`;
+}
+
+function loadShownPairs(path: string): Set<string> {
+    let out = new Set<string>();
+    if (!sys.exists(path)) { return out; }
+    for (const l of lines(sys.readText(path).valueOr(""))) {
+        const s = l.trim();
+        if (s !== "") { out.add(s); }
+    }
+    return out;
+}
+
+/** Appends newly emitted pair keys atomically (`O_APPEND`) so concurrent check/edit processes never clobber each other. */
+function appendShownPairs(path: string, newlyShown: Vec<string>): void {
+    if (newlyShown.length === 0) { return; }
+    makeFolders(Path.dirname(path));
+    void(sys.appendFile(path, utf8(`${newlyShown.join("\n")}\n`)).maybe());
+}
+
+function cosineDense(a: Vec<f64>, b: Vec<f64>): f64 {
+    let dot: f64 = 0.0;
+    for (const i of range(0, SIMILAR_DIMS)) { dot += a[i] * b[i]; }
+    return dot;
+}
+
+/** Verifies a warm-cached candidate target still exists on disk and (if modified since cache) still matches.
+ * Returns updated line number and score, or undefined if the target was deleted, renamed, or no longer matches. */
+function verifyLiveTarget(
+    index: SimilarIndex,
+    hit: SimilarMatch,
+    queryVec: Vec<f64>,
+    fromFile: string,
+    fromRepo: i64,
+    threshold: f64
+): Option<{ line: i64; score: f64; }> {
+    const baseDir = hit.repo === 1 && index.paired !== "" ? index.paired : index.root;
+    const absTarget = `${baseDir}/${hit.file}`;
+    const st = sys.stat(absTarget, false).maybe();
+    if (st === undefined) { return undefined; }
+    const fRec = hit.fileIdx >= 0 && hit.fileIdx < index.files.length ? index.files[hit.fileIdx] : undefined;
+    if (
+        fRec !== undefined
+            && fRec!.size === st!.size
+            && fRec!.mtimeSec === st!.mtimeSec
+            && fRec!.mtimeNsec === st!.mtimeNsec
+            && fRec!.ino === st!.ino
+    ) {
+        return { line: hit.line, score: hit.score };
+    }
+    // Target file changed since the cache was built: re-parse just this 1 file (< 0.5 ms).
+    const rawOpt = sys.readFile(absTarget).maybe();
+    if (rawOpt === undefined) { return undefined; }
+    for (const fn of extractFunctions(rawOpt!)) {
+        if (fn.name !== hit.name) { continue; }
+        if (!mayImport(index.repoPackages, fromFile, fromRepo, hit.file, hit.repo, fn.exported, true)) {
+            return undefined;
+        }
+        const liveScore = cosineDense(queryVec, vectorForParsed(fn, index.idf));
+        if (liveScore < threshold) { return undefined; }
+        return { line: fn.line, score: liveScore };
+    }
+    return undefined;
+}
+
+/** Formats one save-time hint line: `similar: a.vok:12 isWordByte ~ sdk/core/text.vok:90 asciiWord 0.84`. */
+export function formatSaveHint(h: SaveHint): string {
+    const scoreText = h.score.toFixed(2);
+    const suffix = h.importable ? "" : " (not importable)";
+    return `similar: ${h.sourceFile}:${h.sourceLine} ${h.sourceName} ~ ${h.targetFile}:${h.targetLine} ${h.targetName} ${scoreText}${suffix}`;
+}
+
+/** Computes up to MAXHINTS save-time similarity hints for newly added functions (>= 5 lines) in FILES.
+ * Strictly non-blocking: every I/O and cache read is bounds-checked and uses `.maybe()`/`.valueOr()`. */
+export function saveHintsForFiles(
+    env: Env,
+    files: Vec<string>,
+    threshold: f64 = SIMILAR_THRESHOLD,
+    maxHints: i64 = SIMILAR_MAX_HINTS,
+    dedupePerTree: bool = true,
+    requireNewAgainstGit: bool = true
+): Vec<SaveHint> {
+    return saveHintsForFilesInner(env, files, threshold, maxHints, dedupePerTree, requireNewAgainstGit);
+}
+
+function saveHintsForFilesInner(
+    env: Env,
+    files: Vec<string>,
+    threshold: f64,
+    maxHints: i64,
+    dedupePerTree: bool,
+    requireNewAgainstGit: bool
+): Vec<SaveHint> {
+    let vokFiles: Vec<string> = [];
+    for (const f of files) {
+        if (f.endsWith(".vok") && !f.endsWith(".test.vok") && sys.exists(f)) { vokFiles.push(f); }
+    }
+    if (vokFiles.length === 0) { return []; }
+
+    const roots = resolveRoots(env, vokFiles[0]);
+    const repoPackages = loadRepoPackages(roots.root, roots.paired);
+    let refCache = new Map<string, string>();
+
+    // Extract candidate new functions (>= 5 lines, non-boilerplate) BEFORE loading the full index,
+    // so edits that only touch existing functions add ~5 ms instead of loading the entire cache.
+    let pending: Vec<{ rel: string; repo: i64; fn: ParsedFn; }> = [];
+    for (const f of vokFiles) {
+        const loc = relativeLocation(roots.root, roots.paired, f);
+        const pkgs = loc.repo < repoPackages.length ? repoPackages[loc.repo] : [];
+        if (!isProductionFile(pkgs, loc.rel)) { continue; }
+        const rawOpt = sys.readFile(absolute(f)).maybe();
+        if (rawOpt === undefined) { continue; }
+        const parsed = extractFunctions(rawOpt!);
+        if (parsed.length === 0) { continue; }
+        let baseNames: Option<Set<string>> = undefined;
+        if (requireNewAgainstGit) {
+            const baseRes = baseFunctionNames(loc.repoRoot, loc.rel, refCache);
+            if (baseRes.status === "error") { continue; }
+            if (baseRes.status === "ok") { baseNames = baseRes.names; }
+        }
+        for (const fn of parsed) {
+            if (fn.lineCount < SIMILAR_MIN_LINES) { continue; }
+            if (isBoilerplateName(fn.name)) { continue; }
+            if (baseNames !== undefined && baseNames!.has(fn.name)) { continue; }
+            pending.push({ rel: loc.rel, repo: loc.repo, fn });
+        }
+    }
+    if (pending.length === 0) { return []; }
+
+    const index = openIndex(env, roots.root, roots.paired, true);
+    if (index.fnCount === 0) { return []; }
+
+    const shownFile = shownPathFor(env, roots.root);
+    const shown = dedupePerTree ? loadShownPairs(shownFile) : new Set<string>();
+    const excluded: Option<Set<string>> = dedupePerTree ? Option.some(shown) : undefined;
+    let candidates: Vec<SaveHint> = [];
+
+    for (const p of pending) {
+        const qv = vectorForParsed(p.fn, index.idf);
+        // Exclude this function itself and adjacent (< 50 line) same-file companion helpers, while catching
+        // off-screen same-file duplicates and cross-file duplicates. Filter `structure/apart` and `shown` before top-K.
+        const hits = nearest(
+            index, qv, 5, p.rel, p.fn.name, p.rel, p.repo, threshold, true, true, p.fn.name,
+            excluded, p.repo, true, p.fn.line, SIMILAR_SAME_FILE_GAP
+        );
+        for (const hit of hits) {
+            const live = verifyLiveTarget(index, hit, qv, p.rel, p.repo, threshold);
+            if (live === undefined) { continue; }
+            const pairKey = scopedPairKey(p.repo, p.rel, p.fn.name, hit.repo, hit.file, hit.name);
+            const srcRepoName = p.repo >= 0 && p.repo < index.repoNames.length ? index.repoNames[p.repo] : "";
+            candidates.push({
+                sourceRepo: srcRepoName,
+                sourceFile: p.rel,
+                sourceLine: p.fn.line,
+                sourceName: p.fn.name,
+                targetRepo: hit.repoName,
+                targetFile: hit.file,
+                targetLine: live!.line,
+                targetName: hit.name,
+                score: live!.score,
+                importable: hit.importable,
+                pairKey
+            });
+            break;
+        }
+    }
+
+    candidates.sort((a, b) => a.score > b.score);
+    let out: Vec<SaveHint> = [];
+    let newlyShown: Vec<string> = [];
+    let emitted = new Set<string>();
+    for (const c of candidates) {
+        if (out.length >= maxHints) { break; }
+        if (emitted.has(c.pairKey)) { continue; }
+        emitted.add(c.pairKey);
+        out.push(c);
+        newlyShown.push(c.pairKey);
+    }
+    if (dedupePerTree && newlyShown.length > 0) {
+        appendShownPairs(shownFile, newlyShown);
+    }
+    return out;
+}
+
+// ---- DAILY caller: new/changed committed pairs since a ref/date, far apart first
+
+/** Shared leading directory depth between two paths (smaller = farther apart in the tree). */
+export function sharedDirDepth(a: string, b: string): i64 {
+    const pa = a.split("/");
+    const pb = b.split("/");
+    const limit = pa.length < pb.length ? pa.length - 1 : pb.length - 1;
+    let shared: i64 = 0;
+    for (const i of range(0, limit)) {
+        if (pa[i] !== pb[i]) { break; }
+        shared += 1;
+    }
+    return shared;
+}
+
+/** One daily candidate pair for the judge queue. */
+export type DailyPair = {
+    sourceRepoName: string;
+    sourceFile: string;
+    sourceLine: i64;
+    sourceName: string;
+    sourceRepo: i64;
+    targetRepoName: string;
+    targetFile: string;
+    targetLine: i64;
+    targetName: string;
+    targetRepo: i64;
+    score: f64;
+    importable: bool;
+    sharedDepth: i64;
+    pairKey: string;
+};
+
+function fnFingerprint(fn: ParsedFn): string {
+    let parts: Vec<string> = [fn.signature];
+    for (const i of range(0, fn.buckets.length)) {
+        parts.push(`${fn.buckets[i]}:${i64(fn.weights[i] * 100.0)}`);
+    }
+    return parts.join(",");
+}
+
+/** Finds new or changed committed similar function pairs introduced since SINCE_REF (or `--since` date
+ * like `"24 hours ago"`) in ROOT (and optional PAIRED tree), ordered far apart in the directory tree first,
+ * then by score. Reads committed `HEAD` rather than the working tree. */
+export function dailyPairsSince(
+    env: Env, root: string, paired: string, sinceArg: string, threshold: f64 = SIMILAR_THRESHOLD, limit: i64 = 30
+): Vec<DailyPair> {
+    const index = openIndex(env, root, paired, false);
+    if (index.fnCount === 0) { return []; }
+
+    let out: Vec<DailyPair> = [];
+    let seenPairs = new Set<string>();
+    const repos: Vec<{ repo: i64; dir: string; }> = paired !== "" && paired !== root
+        ? [{ repo: 0, dir: root }, { repo: 1, dir: paired }]
+        : [{ repo: 0, dir: root }];
+
+    // Pre-check whether SINCEARG is a commit ref in at least one repo so a single-repo SHA is not passed to `--since=`.
+    let refMatched = new Map<i64, bool>();
+    let anyRepoIsRef = false;
+    if (!sinceArg.startsWith("-")) {
+        let probeOpts = spawnOptions();
+        probeOpts.stdin = Stdio.ignore();
+        for (const entry of repos) {
+            if (!sys.exists(`${entry.dir}/.git`)) { continue; }
+            const refCheck = sys.ranBounded(
+                "git", ["-C", entry.dir, "rev-parse", "--verify", "-q", `${sinceArg}^{commit}`],
+                probeOpts, undefined, { milliseconds: 1000, outputBytes: 256 }
+            );
+            const ok = refCheck.code === 0;
+            refMatched.set(entry.repo, ok);
+            if (ok) { anyRepoIsRef = true; }
+        }
+    }
+
+    for (const entry of repos) {
+        if (!sys.exists(`${entry.dir}/.git`)) { continue; }
+        let opts = spawnOptions();
+        opts.stdin = Stdio.ignore();
+        const isRef = refMatched.get(entry.repo) ?? false;
+        if (anyRepoIsRef && !isRef) { continue; }
+        const logArgs = isRef
+            ? ["-C", entry.dir, "diff", "--name-only", `${sinceArg}..HEAD`, "--", "*.vok"]
+            : ["-C", entry.dir, "log", `--since=${sinceArg}`, "--name-only", "--pretty=format:", "--", "*.vok"];
+        const ran = sys.ranBounded("git", logArgs, opts, undefined, { milliseconds: 5000, outputBytes: 4000000 });
+        if (ran.code !== 0) { continue; }
+
+        let baseRef = sinceArg;
+        if (!isRef) {
+            const rev = sys.ranBounded(
+                "git", ["-C", entry.dir, "rev-list", "-n", "1", `--before=${sinceArg}`, "HEAD"],
+                opts, undefined, { milliseconds: 2000, outputBytes: 256 }
+            );
+            baseRef = rev.code === 0 ? rev.out.trim() : "";
+        }
+
+        const pkgs = entry.repo < index.repoPackages.length ? index.repoPackages[entry.repo] : [];
+        let touched = new Set<string>();
+        for (const l of lines(ran.out)) {
+            const p = l.trim();
+            if (p !== "" && isProductionFile(pkgs, p)) { touched.add(p); }
+        }
+
+        const srcRepoName = entry.repo < index.repoNames.length ? index.repoNames[entry.repo] : "";
+        for (const rel of touched) {
+            // Read committed HEAD rather than the dirty working tree.
+            const headShow = sys.ranBounded(
+                "git", ["-C", entry.dir, "show", `HEAD:${rel}`],
+                opts, undefined, { milliseconds: 2000, outputBytes: 4000000 }
+            );
+            if (headShow.code !== 0) { continue; }
+            const raw = utf8(headShow.out);
+            let baseFingerprints = new Map<string, string>();
+            if (baseRef !== "") {
+                const prev = sys.ranBounded(
+                    "git", ["-C", entry.dir, "show", `${baseRef}:${rel}`],
+                    opts, undefined, { milliseconds: 2000, outputBytes: 4000000 }
+                );
+                if (prev.code === 0) {
+                    for (const bf of extractFunctions(utf8(prev.out))) {
+                        baseFingerprints.set(bf.name, fnFingerprint(bf));
+                    }
+                }
+            }
+            for (const fn of extractFunctions(raw)) {
+                if (fn.lineCount < SIMILAR_MIN_LINES || isBoilerplateName(fn.name)) { continue; }
+                const prevFp = baseFingerprints.get(fn.name);
+                if (prevFp !== undefined && prevFp! === fnFingerprint(fn)) { continue; }
+                const qv = vectorForParsed(fn, index.idf);
+                // Daily dedupe surfaces far-apart cross-package and cross-repo duplicates for the judge queue
+                // (including sibling packages and unexported helpers) while skipping `structure/apart` and boilerplate.
+                const hits = nearest(
+                    index, qv, 10, rel, fn.name, rel, entry.repo, threshold, false, true, fn.name,
+                    Option.some(seenPairs), entry.repo, false, fn.line, SIMILAR_SAME_FILE_GAP
+                );
+                if (hits.length === 0) { continue; }
+                // Pick the farthest-apart qualifying hit first, breaking ties by highest similarity score.
+                let chosen = hits[0];
+                let chosenDepth = entry.repo !== chosen.repo ? -1 : sharedDirDepth(rel, chosen.file);
+                for (const hIdx of range(1, hits.length)) {
+                    const cand = hits[hIdx];
+                    const candDepth = entry.repo !== cand.repo ? -1 : sharedDirDepth(rel, cand.file);
+                    if (candDepth < chosenDepth || (candDepth === chosenDepth && cand.score > chosen.score)) {
+                        chosen = cand;
+                        chosenDepth = candDepth;
+                    }
+                }
+                const pairKey = scopedPairKey(entry.repo, rel, fn.name, chosen.repo, chosen.file, chosen.name);
+                if (seenPairs.has(pairKey)) { continue; }
+                seenPairs.add(pairKey);
+                out.push({
+                    sourceRepoName: srcRepoName,
+                    sourceFile: rel,
+                    sourceLine: fn.line,
+                    sourceName: fn.name,
+                    sourceRepo: entry.repo,
+                    targetRepoName: chosen.repoName,
+                    targetFile: chosen.file,
+                    targetLine: chosen.line,
+                    targetName: chosen.name,
+                    targetRepo: chosen.repo,
+                    score: chosen.score,
+                    importable: chosen.importable,
+                    sharedDepth: chosenDepth,
+                    pairKey
+                });
+            }
+        }
+    }
+
+    // Far apart in the tree first (smaller sharedDepth), then highest similarity score.
+    out.sort((a, b) => a.sharedDepth !== b.sharedDepth ? a.sharedDepth < b.sharedDepth : a.score > b.score);
+    if (out.length > limit) { return out.slice(0, limit); }
+    return out;
+}
+
+// ---- internal CLI entry: `vok _similar` -------------------------------------
+
+/** Internal CLI helper for agent edit/write tools and daily scripts:
+ *   `vok _similar [--root DIR] [--no-dedupe] [--all] FILE...`
+ *   `vok _similar --since REF_OR_DATE [--threshold F] [--limit N] [--json]` */
+export function similarInternalCommand(env: Env, given: Vec<string>): i64 {
+    let rootOverride = "";
+    let since = "";
+    let threshold = SIMILAR_THRESHOLD;
+    let limit = SIMILAR_MAX_HINTS;
+    let limitGiven = false;
+    let dedupe = true;
+    let requireNew = true;
+    let json = false;
+    let files: Vec<string> = [];
+
+    let i: i64 = 0;
+    while (i < given.length) {
+        const a = given[i];
+        if (a === "--root" && i + 1 < given.length) { rootOverride = given[i + 1]; i += 2; }
+        else if (a === "--since" && i + 1 < given.length) { since = given[i + 1]; i += 2; }
+        else if (a === "--threshold" && i + 1 < given.length) {
+            const v = parseF64(given[i + 1]) ?? 0.0;
+            if (v > 0.0 && v <= 1.0) { threshold = v; }
+            i += 2;
+        } else if (a === "--limit" && i + 1 < given.length) {
+            const parsed = parseI64(given[i + 1]);
+            if (parsed.kind === "ok" && parsed.value > 0) { limit = parsed.value; limitGiven = true; }
+            i += 2;
+        } else if (a === "--no-dedupe") { dedupe = false; i += 1; }
+        else if (a === "--all") { requireNew = false; i += 1; }
+        else if (a === "--json") { json = true; i += 1; }
+        else { files.push(a); i += 1; }
+    }
+
+    if (since !== "") {
+        const roots = resolveRoots(env, rootOverride);
+        const dailyLimit = limitGiven ? limit : 30;
+        const pairs = dailyPairsSince(env, roots.root, roots.paired, since, threshold, dailyLimit);
+        if (json) {
+            let rows: Vec<Json> = [];
+            for (const p of pairs) {
+                rows.push(Json.object(
+                    [
+                        "sourceRepo", "sourceFile", "sourceLine", "sourceName",
+                        "targetRepo", "targetFile", "targetLine", "targetName", "score", "sharedDepth"
+                    ],
+                    [
+                        Json.string(p.sourceRepoName),
+                        Json.string(p.sourceFile),
+                        ofInteger(p.sourceLine),
+                        Json.string(p.sourceName),
+                        Json.string(p.targetRepoName),
+                        Json.string(p.targetFile),
+                        ofInteger(p.targetLine),
+                        Json.string(p.targetName),
+                        Json.number(p.score),
+                        ofInteger(p.sharedDepth)
+                    ]
+                ));
+            }
+            console.log(stringify(Json.array(rows)));
+        } else {
+            for (const p of pairs) {
+                console.log(
+                    `similar: ${p.sourceFile}:${p.sourceLine} ${p.sourceName} ~ ${p.targetFile}:${p.targetLine} ${p.targetName} ${p.score.toFixed(2)}`
+                );
+            }
+        }
+        return 0;
+    }
+
+    if (files.length === 0) { return 0; }
+    let targetFiles: Vec<string> = [];
+    for (const f of files) {
+        targetFiles.push(rootOverride !== "" && !Path.isAbsolute(f) ? `${rootOverride}/${f}` : f);
+    }
+    const hints = saveHintsForFiles(env, targetFiles, threshold, limit, dedupe, requireNew);
+    for (const h of hints) { console.log(formatSaveHint(h)); }
+    return 0;
+}

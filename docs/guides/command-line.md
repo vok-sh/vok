@@ -45,6 +45,10 @@ Local AI and inference (@vok/llm):
   report.
 - `source <(vok completion bash)` loads the bash completion.
 - `vok doc NAME` prints the docs of a module, a declaration or a command, for example `vok doc Json.get`.
+- `vok doc --like "what I need"` lists the 5 nearest functions in the project by name, signature, and first doc line
+  (never the body), so you can find an existing helper before writing a new one. Pass `--from FILE` to mark functions
+  that `FILE` may not import under `structure/packages`, `--limit N` (1–50) to change the count, or `--json` for
+  structured output.
 - `vok doc --llm` prints the language guide in `llms.txt`. `vok doc --compact` prints the app guide.
   `vok doc Pages.People --json` returns the matching declaration.
   Use `vok doc --json` without a name for the full reference.
@@ -278,6 +282,11 @@ vok check --truth main.vok
 ```text
 main.vok:4: options.limit (i64 | undefined)
 ```
+
+When you check or live-reload modified `.vok` files, `vok check` and `vok live` print up to three non-blocking
+`similar:` hint lines on stderr if a newly added function of five or more lines closely matches an existing importable
+function (at most once per pair per checkout; never changes the exit status). To suppress a pair that intentionally
+stays apart, record `pathA:nameA ~ pathB:nameB # reason` in `structure/apart`.
 
 ## Test a program
 

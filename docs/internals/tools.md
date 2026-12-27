@@ -196,6 +196,7 @@ parse sources.
 | Command | Result |
 | --- | --- |
 | `vok doc NAME` | The docs of a module (`vok/json`), a declaration (`Json.get`) or a command (`check`), as text. |
+| `vok doc --like TEXT [--from FILE] [--limit N]` | Nearest functions in the project by word-vector similarity (`tools/cli/similar.vok`, cached in `$VOK_CACHE/similar/`), printing path:line, signature, and first doc line. |
 | `vok doc --json` | The whole reference. |
 | `vok doc --json --package FILE` | The reference of one package (`package.json`) or file, not of the SDK. |
 | `vok doc --check` | Diagnostics `PATH:LINE: KIND: MESSAGE` for each problem, and exit status 1 if there is one. |
