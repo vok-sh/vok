@@ -1,0 +1,179 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Giz Inc.
+# SPDX-License-Identifier: Apache-2.0
+# ci-cache.sh: manages CI build and test-pass caches so the shared toolchain cache stays bounded to the current
+# revision and test passes are cached as a single archive instead of hundreds of thousands of loose files.
+#   ci-cache.sh restore-passes ARCHIVE CACHE_DIR
+#   ci-cache.sh pack-passes BEGAN CACHE_DIR OUT_ARCHIVE
+#   ci-cache.sh merge-passes PREV_ARCHIVE PARTS_DIR OUT_ARCHIVE [MAX_AGE_MINUTES]
+#   ci-cache.sh prune-build BEGAN CACHE_DIR
+set -eu
+
+is_fresh() {
+    find "$1" -newer "$2" -print 2>/dev/null | grep -q .
+}
+
+restore_passes() {
+    archive=$1 cache=$2
+    mkdir -p "$cache/outcomes"
+    [ -s "$archive" ] || return 0
+    if ! tar --zstd -xf "$archive" -C "$cache/outcomes"; then
+        echo "ci-cache: ignoring unreadable passes archive $archive" >&2
+        rm -rf "$cache/outcomes"
+        mkdir -p "$cache/outcomes"
+    fi
+}
+
+pack_passes() {
+    began=$1 cache=$2 out=$3
+    [ -e "$began" ] || { rm -f "$out"; return 0; }
+    mkdir -p "$cache/outcomes"
+    list=$(mktemp)
+    trap 'rm -f "$list"' EXIT
+    (cd "$cache/outcomes" && find . -type f ! -name '*.why' ! -name '.*' -newer "$began" -print0 > "$list")
+    if [ -s "$list" ]; then
+        mkdir -p "$(dirname "$out")"
+        (cd "$cache/outcomes" && tar --zstd --null -T "$list" -cf "$out.tmp")
+        mv "$out.tmp" "$out"
+    else
+        rm -f "$out"
+    fi
+    rm -f "$list"
+    trap - EXIT
+}
+
+merge_passes() {
+    prev=$1 parts_dir=$2 out=$3 max_age=${4:-2880}
+    stage=$(mktemp -d)
+    list=$(mktemp)
+    trap 'rm -rf "$stage" "$list" "$out.tmp"' EXIT
+    if [ -s "$prev" ]; then
+        if ! tar --zstd -xf "$prev" -C "$stage"; then
+            echo "ci-cache: ignoring unreadable previous passes archive $prev" >&2
+            rm -rf "$stage"
+            stage=$(mktemp -d)
+        fi
+    fi
+    find "$stage" -type f \( -mmin "+$max_age" -o -name '*.why' -o -name '.*' \) -delete
+    find "$stage" -mindepth 1 -type d -empty -delete
+    if [ -d "$parts_dir" ]; then
+        for part in "$parts_dir"/*.tar.zst; do
+            [ -s "$part" ] || continue
+            tar --zstd -xf "$part" -C "$stage" || echo "ci-cache: skipping unreadable part $part" >&2
+        done
+    fi
+    (cd "$stage" && find . -type f -print0 > "$list")
+    if [ -s "$list" ]; then
+        mkdir -p "$(dirname "$out")"
+        (cd "$stage" && tar --zstd --null -T "$list" -cf "$out.tmp")
+        mv "$out.tmp" "$out"
+        count=$(find "$stage" -type f | wc -l | tr -d ' ')
+        size=$(du -sh "$out" | cut -f1)
+        echo "passes: $count files, $size"
+    else
+        rm -f "$out"
+        echo "passes: 0 files"
+    fi
+    rm -rf "$stage" "$list"
+    trap - EXIT
+}
+
+prune_entry_folder() {
+    folder=$1 began=$2
+    [ -d "$folder" ] || return 0
+    for entry in "$folder"/* "$folder"/.*; do
+        base=${entry##*/}
+        case "$base" in ('.'|'..'|'*'|'.*') continue ;; esac
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        case "$base" in
+            (.*) rm -rf "$entry"; continue ;;
+        esac
+        if ! is_fresh "$entry" "$began"; then
+            rm -rf "$entry"
+        fi
+    done
+}
+
+prune_build() {
+    began=$1 cache=$2
+    [ -e "$began" ] && [ -d "$cache" ] || return 0
+    # Drop pass outcomes (stored in their own passes-v2 archive) and ephemeral/local state.
+    for folder in outcomes work live locks tests linked durations red sock edit-locks shared; do
+        rm -rf "$cache/$folder"
+    done
+    for stale in "$cache"/sdk-digests-* "$cache"/.artifacts-* "$cache"/.prune*; do
+        [ -e "$stale" ] || [ -L "$stale" ] || continue
+        rm -rf "$stale"
+    done
+    # Keep only the current live host binary in runs/; drop per-test executables.
+    if [ -d "$cache/runs" ]; then
+        for entry in "$cache/runs"/* "$cache/runs"/.*; do
+            base=${entry##*/}
+            case "$base" in ('.'|'..'|'*'|'.*') continue ;; esac
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
+            case "$base" in
+                (host-*)
+                    if is_fresh "$entry" "$began"; then continue; fi ;;
+            esac
+            rm -rf "$entry"
+        done
+    fi
+    # Keep only entries created or touched during this build.
+    for folder in compilers tools prebuilt libraries bare debug c components scripts doc-libraries rules lsp profile vm-entry profile-bin doc-ref release-python; do
+        prune_entry_folder "$cache/$folder" "$began"
+    done
+    # Keep only individual compiled units/objects created or touched during this build.
+    for folder in units functions clang thinlto imports structure notices packed kept costly vhtml fmt eval linux-exports node vscode text; do
+        [ -d "$cache/$folder" ] || continue
+        find "$cache/$folder" -type f ! -newer "$began" -delete
+        find "$cache/$folder" -mindepth 1 -type d -empty -delete
+    done
+    # Keep shared testdata objects (not touched on hit) and drop temporary fetch/check stamps.
+    if [ -d "$cache/testdata" ]; then
+        for temp in "$cache/testdata"/checked-* "$cache/testdata"/fetch.* "$cache/testdata"/archive.*; do
+            [ -e "$temp" ] || [ -L "$temp" ] || continue
+            rm -rf "$temp"
+        done
+    fi
+    # Keep libuv source/archive in runtime/, dropping temporary build dirs and partial files.
+    if [ -d "$cache/runtime" ]; then
+        for temp in "$cache/runtime"/libuv-build.* "$cache/runtime"/*.a.[0-9]* "$cache/runtime"/*.tar.gz.[0-9]*; do
+            [ -e "$temp" ] || [ -L "$temp" ] || continue
+            rm -rf "$temp"
+        done
+    fi
+    # Keep recent CPython builds (small, ~32 MB, not every job touches them) bounded to 7 days.
+    if [ -d "$cache/python" ]; then
+        for entry in "$cache/python"/* "$cache/python"/.*; do
+            base=${entry##*/}
+            case "$base" in ('.'|'..'|'*'|'.*') continue ;; esac
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
+            case "$base" in
+                (.*) rm -rf "$entry"; continue ;;
+            esac
+            if ! find "$entry" -mtime -7 -print 2>/dev/null | grep -q .; then
+                rm -rf "$entry"
+            fi
+        done
+    fi
+    echo "build cache after prune: $(du -sh "$cache" 2>/dev/null | cut -f1)"
+}
+
+cmd=${1:-}
+case "$cmd" in
+    (restore-passes)
+        [ $# -eq 3 ] || { echo "usage: ci-cache.sh restore-passes ARCHIVE CACHE_DIR" >&2; exit 2; }
+        restore_passes "$2" "$3" ;;
+    (pack-passes)
+        [ $# -eq 4 ] || { echo "usage: ci-cache.sh pack-passes BEGAN CACHE_DIR OUT_ARCHIVE" >&2; exit 2; }
+        pack_passes "$2" "$3" "$4" ;;
+    (merge-passes)
+        [ $# -eq 4 ] || [ $# -eq 5 ] || { echo "usage: ci-cache.sh merge-passes PREV_ARCHIVE PARTS_DIR OUT_ARCHIVE [MAX_AGE_MINUTES]" >&2; exit 2; }
+        merge_passes "$2" "$3" "$4" "${5:-2880}" ;;
+    (prune-build)
+        [ $# -eq 3 ] || { echo "usage: ci-cache.sh prune-build BEGAN CACHE_DIR" >&2; exit 2; }
+        prune_build "$2" "$3" ;;
+    (*)
+        echo "usage: ci-cache.sh restore-passes|pack-passes|merge-passes|prune-build ..." >&2
+        exit 2 ;;
+esac
