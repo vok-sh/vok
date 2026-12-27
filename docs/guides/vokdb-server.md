@@ -113,7 +113,7 @@ replies. Thus a stop of the process at any time loses no confirmed commit.
 | `--dir DIR` | The database folder. The default is `$XDG_DATA_HOME/vokdb`, else `~/.local/share/vokdb`. |
 | `--port N` | The TCP port. The default is 5432. |
 | `--bind ADDRESS` | The listen address. The default is 127.0.0.1. |
-| `--password SECRET` | The superuser password. `VOKDB_PASSWORD` is the same, and keeps the password out of the process list. Without a password, the server serves only this host: on another `--bind` address it does not start, unless `--trust-all yes` (every client is accepted; the server prints a warning). |
+| `--password SECRET` | The superuser password. `VOKDB_PASSWORD` is the same, and keeps the password out of the process list. Without a password, the server serves only this host: on another `--bind` address it does not start, unless `--trust-all on` (every client is accepted; the server prints a warning). |
 | `--archive DIR` | Copy the log to DIR, for [restore to a point in time](#back-up-and-restore-to-a-point-in-time). |
 | `--archive-every SECONDS` | How often the server copies the log to the archive. The default is 60. |
 | `--backups DIR` | The folder of `BACKUP TO 'name'`: the backup goes to DIR/name. Without it, `BACKUP TO` is refused. |
@@ -131,14 +131,14 @@ replies. Thus a stop of the process at any time loses no confirmed commit.
 | `--quota 10G` | Restrict database file bytes. A write that adds data past it fails with SQLSTATE 53100; reads and deletes continue. |
 | `--synchronous-commit off` | Answer a commit before syncing the log; a host crash can lose acknowledged writes. Leave on for durable OLTP. |
 | `--socket DIR`, `--bind none` | Use a Unix-domain socket without TCP exposure. |
-| `--tls-require yes` | Reject connections that do not use TLS. |
+| `--tls-require on` | Reject connections that do not use TLS (requires `--tls-cert` and `--tls-key`). |
 | `--kv-port N` | Redis-compatible commands, keys in DIR/kv, read in SQL through the view `vokdb_kv`. `vok db kv` runs it alone. |
 | `--kafka-port N` | Table-backed Kafka-compatible interface. |
 | `--http-port N` | HTTP on loopback: health, readiness and metrics under `/-/` ([monitor](#monitor-the-server)), OTLP/HTTP for telemetry under `/v1/`, and the Elasticsearch document and search API ([data guide](https://vok.sh/docs/platform/data#search-with-the-elasticsearch-api)). |
 | `--files DIR` | Gate SQL access to local CSV/Parquet files. |
 | `--primary HOST:PORT` | Follow a primary in read-only standby mode. |
 
-Authenticate and firewall each enabled protocol listener. Do not expose `--trust-all yes`
+Authenticate and firewall each enabled protocol listener. Do not expose `--trust-all on`
 on a network: it bypasses password authentication.
 
 ## Users, passwords and TLS
@@ -231,7 +231,7 @@ SSL connection (protocol: TLSv1.3
 ```
 
 - `sslmode=verify-full` makes psql check the certificate and the host name.
-- By default the server also accepts connections without TLS. `--tls-require yes` rejects
+- By default the server also accepts connections without TLS. `--tls-require on` rejects
   unencrypted clients. [`vok/sql/postgres` supports TLS](data-access.md#other-databases).
   The shell examples here use `psql` for easy protocol inspection.
 
