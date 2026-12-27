@@ -12,6 +12,7 @@ import {kvHead, kvLoad, kvStore, loadI64} from "../../kv.vok";
 import {KvFormat, PAGE, kvLayout, kvName} from "../../kvformat.vok";
 import {Arch, shapeKey} from "../../shape.vok";
 import {partFloats} from "../../state.vok";
+import {emitBallotTieScatter} from "../qwen4/indexer.vok";
 
 /** The workgroups that share a row's keys in a step of at most SPLIT_ROWS rows: one alone read 512 keys in 0.24 ms, on
  * one multiprocessor of 170. Fixed, so a recorded step serves any length and a row's result is the same in each. */
@@ -91,6 +92,18 @@ export function launchLayerNormBias(
     g.launch(kn, rows, 256, [y, x, w, b])!;
 }
 
+/** Computes paged KV target `(lane, row, page, head)` for one row-per-warp SDSA store kernel. */
+function sdsaPagedTarget(
+    k: mut Kernel, a: Arch, maxPages: i64, desc: i64, table: i64, layer: i64
+): { lane: i64; row: i64; page: i64; head: i64; } {
+    const row = k.gid(); const lane = k.tid();
+    const slot = loadI64(k, desc, k.mul(row, k.long(2)));
+    const pos = loadI64(k, desc, k.add(k.mul(row, k.long(2)), k.long(1)));
+    k.when(k.ge(pos, k.long(0)));
+    const page = loadI64(k, table, k.add(k.mul(slot, k.long(maxPages)), k.udiv(pos, k.long(PAGE))));
+    const head = kvHead(k, a, layer, k.long(0), k.urem(pos, k.long(PAGE)));
+    return { lane, row, page, head };
+}
 /** Paged NOPE KV store for Mistral 5 SDSA (`16Q / 1KV`, `hd = 256`): writes K and V from `qkv` output `p` into Vok's
  * shared paged `W_POOL` via `W_TABLE`, reusing `kvStore` so prefix cache & KV formats work automatically. */
 export function sdsaStoreKvKernel(a: Arch, maxPages: i64, layers: i64, f: KvFormat): Kernel {
@@ -104,22 +117,17 @@ export function sdsaStoreKvKernel(a: Arch, maxPages: i64, layers: i64, f: KvForm
     const desc = k.buffer("desc", K.E_F32);
     const table = k.buffer("table", K.E_F32);
     const layer = k.scalar("layer");
-    const row = k.gid(); const lane = k.tid();
-    const slot = loadI64(k, desc, k.mul(row, k.long(2)));
-    const pos = loadI64(k, desc, k.add(k.mul(row, k.long(2)), k.long(1)));
-    k.when(k.ge(pos, k.long(0)));
-    const page = loadI64(k, table, k.add(k.mul(slot, k.long(maxPages)), k.udiv(pos, k.long(PAGE))));
-    const head = kvHead(k, a, layer, k.long(0), k.urem(pos, k.long(PAGE)));
-    const kBase = k.add(k.mul(row, k.long(qkvW)), k.long(a.heads * hd));
+    const tgt = sdsaPagedTarget(k, a, maxPages, desc, table, layer);
+    const kBase = k.add(k.mul(tgt.row, k.long(qkvW)), k.long(a.heads * hd));
     const vBase = k.add(kBase, k.long(hd));
     let kv: Vec<i64> = []; let vv: Vec<i64> = [];
     for (const j of range(0, dpl)) {
-        const d = k.add(k.mul(lane, k.long(dpl)), k.long(j));
+        const d = k.add(k.mul(tgt.lane, k.long(dpl)), k.long(j));
         kv.push(k.load(p, k.add(kBase, d)));
         vv.push(k.load(p, k.add(vBase, d)));
     }
-    kvStore(k, a, kl.keys, keys, steps, page, head, lane, kv);
-    kvStore(k, a, kl.values, vals, steps, page, head, lane, vv);
+    kvStore(k, a, kl.keys, keys, steps, tgt.page, tgt.head, tgt.lane, kv);
+    kvStore(k, a, kl.values, vals, steps, tgt.page, tgt.head, tgt.lane, vv);
     k.end();
     return k;
 }
@@ -138,12 +146,8 @@ export function sdsaStoreIdxKeyKernel(ixArch: Arch, maxPages: i64, layers: i64, 
     const desc = k.buffer("desc", K.E_F32);
     const table = k.buffer("table", K.E_F32);
     const layer = k.scalar("layer");
-    const row = k.gid(); const lane = k.tid();
-    const slot = loadI64(k, desc, k.mul(row, k.long(2)));
-    const pos = loadI64(k, desc, k.add(k.mul(row, k.long(2)), k.long(1)));
-    k.when(k.ge(pos, k.long(0)));
-    const page = loadI64(k, table, k.add(k.mul(slot, k.long(maxPages)), k.udiv(pos, k.long(PAGE))));
-    const head = kvHead(k, ixArch, layer, k.long(0), k.urem(pos, k.long(PAGE)));
+    const tgt = sdsaPagedTarget(k, ixArch, maxPages, desc, table, layer);
+    const row = tgt.row; const lane = tgt.lane; const page = tgt.page; const head = tgt.head;
     const base = k.mul(row, k.long(kwStride));
     let raw: Vec<i64> = []; let s1 = k.float(0.0);
     for (const j of range(0, dpl)) {
@@ -294,34 +298,7 @@ export function sdsaPickKernel(topK: i64): Kernel {
     const uKey = k.xor(sKey, signBit);
     const isAb = k.both(inside, k.gt(sKey, sLevelHi));
     const isTi = k.both(inside, k.eq(k.and(uKey, mask24), level));
-    const abM = k.voteBallot(isAb); const tiM = k.voteBallot(isTi);
-    k.when(k.eq(lane, k.long(0)));
-    k.sstore(wcnt, warp, k.popc(abM));
-    k.sstore(wcnt, k.add(warp, k.long(8)), k.popc(tiM));
-    k.end();
-    k.barrier();
-    let abBefore = k.int(0); let tiBefore = k.int(0); let abTile = k.int(0); let tiTile = k.int(0);
-    for (const w of range(0, 8)) {
-        const wa = k.sload(wcnt, k.long(w)); const wt = k.sload(wcnt, k.long(8 + w));
-        const earlier = k.lt(k.long(w), warp);
-        abBefore = k.add(abBefore, k.select(earlier, wa, k.int(0)));
-        tiBefore = k.add(tiBefore, k.select(earlier, wt, k.int(0)));
-        abTile = k.add(abTile, wa); tiTile = k.add(tiTile, wt);
-    }
-    const ta = k.add(abBefore, k.popc(k.and(abM, laneMask)));
-    const tt = k.add(tiBefore, k.popc(k.and(tiM, laneMask)));
-    const prevTies = k.get(tieSeen);
-    const takenPrev = k.min(prevTies, quota);
-    const myTieRank = k.add(prevTies, tt);
-    const take = k.or(isAb, k.both(isTi, k.lt(myTieRank, quota)));
-    k.when(take);
-    const dst = k.to(K.I64, k.add(k.get(outPos), k.add(ta, k.sub(k.min(myTieRank, quota), takenPrev))));
-    k.store(picked, k.add(pBase, dst), k.to(K.F32, idx));
-    k.end();
-    const nextTies = k.add(prevTies, tiTile);
-    k.set(outPos, k.add(k.get(outPos), k.add(abTile, k.sub(k.min(nextTies, quota), takenPrev))));
-    k.set(tieSeen, nextTies);
-    k.barrier();
+    emitBallotTieScatter(k, picked, wcnt, pBase, warp, lane, laneMask, isAb, isTi, k.to(K.F32, idx), quota, outPos, tieSeen);
     k.next();
     k.end();
     return k;
