@@ -10,24 +10,251 @@ import * as Context from "@vok/ai/agent/context";
 import * as Jobs from "@vok/ai/agent/jobs";
 import * as Mcp from "@vok/ai/agent/mcp";
 import * as Memory from "vok/memory";
+import * as Path from "vok/path";
+import * as Text from "vok/text";
+import {Dir, FileInfo, NOT_FOUND} from "vok/system";
 import * as Policy from "@vok/ai/agent/policy";
 import * as Sandbox from "@vok/ai/agent/sandbox";
 import * as McpHub from "./mcp.vok";
 
+const CACHE_DIR_PREFIX = "vok-agent-cache-";
+const CACHE_OWNER_FILE = ".owner";
+const CACHE_DATA_DIR = "data";
+const CACHE_ROOT_PARTS: Vec<string> = [".local", "state", "vok", "agent-caches"];
+const OWNER_RWX_MODE: i64 = 448;
+
 /** One turn-scoped plan update listener attached to a session's `Kit`. */
 export type PlanSink = { id: i64; onChange: (snapshot: Coding.PlanSnapshot) => void; };
 
-/** What lives as long as a session: its background jobs, its checklist and its MCP servers. Close it when the
- * session ends. */
+/** Active isolated Linux bwrap cache lease owned by a `Kit`. */
+export type CacheLease = { dir: string; token: string; };
+
+type SessionCache = {
+    realHome: string;
+    wrapperName: string;
+    dataPath: string;
+    token: string;
+};
+
+/** What lives as long as a kit (one `vok agent` process or one ACP live session): its background jobs,
+ * its checklist, its MCP servers, and its lazily-allocated Linux bwrap cache directory. Close it when done. */
 export type Kit = {
     jobs: Jobs.Table;
     plan: Coding.PlanState;
     planSink: Ref<Option<PlanSink>>;
     planSeq: Ref<i64>;
     mcp: McpHub.Hub;
+    cache: Ref<Option<SessionCache>>;
+    cacheClosed: Ref<bool>;
 };
 
 function silent(line: string): void {}
+
+type RootOpen = { dir: Option<Dir>; missing: bool; };
+
+function openCacheRootDir(realHome: string, create: bool): RootOpen {
+    if (realHome === "") { return { dir: undefined, missing: true }; }
+    let base: Dir;
+    try { base = sys.directory(realHome); } catch (e) { return { dir: undefined, missing: e.code === NOT_FOUND }; }
+    if (create) {
+        try { void base.makeDirectoriesUnsynced(CACHE_ROOT_PARTS.join("/")); } catch (e) {
+            base.dispose();
+            return { dir: undefined, missing: e.code === NOT_FOUND };
+        }
+    }
+    let cur = base;
+    for (const part of CACHE_ROOT_PARTS) {
+        let next: Dir;
+        try { next = cur.sub(part); } catch (e) {
+            cur.dispose();
+            return { dir: undefined, missing: e.code === NOT_FOUND };
+        }
+        cur.dispose();
+        cur = next;
+    }
+    if (create) {
+        try { void cur.setMode("", OWNER_RWX_MODE); } catch {}
+    }
+    return { dir: cur, missing: false };
+}
+
+/** Single-component recursive removal: works at arbitrary directory depths (>4096 bytes), restores 0700 on owned
+ * directories only, never follows symlinks, and returns true iff NAME is confirmed removed or already absent. */
+function removeSubtree(parent: Dir, name: string): bool {
+    let info: FileInfo;
+    try { info = parent.info(name); } catch (e) { return e.code === NOT_FOUND; }
+    if (info.kind !== "directory") {
+        try { void parent.remove(name); return true; } catch (e) { return e.code === NOT_FOUND; }
+    }
+    try { void parent.setMode(name, OWNER_RWX_MODE); } catch {}
+    let sub: Dir;
+    try { sub = parent.sub(name); } catch (e) { return e.code === NOT_FOUND; }
+    let allOk = true;
+    try {
+        const cursor = sub.entries("");
+        try {
+            while (true) {
+                const names = cursor.read(64);
+                if (names.length === 0) { break; }
+                for (const child of names) {
+                    if (!removeSubtree(sub, child)) { allOk = false; }
+                }
+            }
+        } finally {
+            cursor.dispose();
+        }
+    } catch {
+        allOk = false;
+    } finally {
+        sub.dispose();
+    }
+    if (!allOk) { return false; }
+    try { void parent.remove(name); return true; } catch (e) { return e.code === NOT_FOUND; }
+}
+
+/** Verifies ownership via no-symlink Dir traversal and `.owner` token equality BEFORE changing any mode or deleting
+ * anything, uses `wDir.setMode("", ...)` (fchmod on the verified fd), deletes `.owner` last, and restores `.owner`
+ * through the still-open `wDir` fd if removing the empty wrapper from `cacheRoot` fails (e.g. `0500` cacheRoot).
+ * Returns true iff the owned wrapper is confirmed gone (or replaced by a non-matching directory we must not touch). */
+function cleanupSessionCache(lease: SessionCache): bool {
+    if (!lease.wrapperName.startsWith(CACHE_DIR_PREFIX) || lease.wrapperName.includes("/")) { return true; }
+    const opened = openCacheRootDir(lease.realHome, false);
+    if (opened.dir === undefined) { return opened.missing; }
+    using rootDir = opened.dir!;
+    let wInfo: FileInfo;
+    try { wInfo = rootDir.info(lease.wrapperName); } catch (e) { return e.code === NOT_FOUND; }
+    if (wInfo.kind !== "directory") { return true; }
+    // Open wrapper WITHOUT modifying its mode first so a foreign replacement directory is never chmodded.
+    let wDir: Dir;
+    try { wDir = rootDir.sub(lease.wrapperName); } catch (e) { return e.code === NOT_FOUND; }
+    try {
+        let ownerInfo: FileInfo;
+        try { ownerInfo = wDir.info(CACHE_OWNER_FILE); } catch (e) {
+            return e.code === NOT_FOUND;
+        }
+        if (ownerInfo.kind !== "file") { return true; }
+        let raw = b"";
+        try { raw = wDir.readBounded(CACHE_OWNER_FILE, 256); } catch (e) {
+            return e.code === NOT_FOUND;
+        }
+        if (!raw.isUtf8(0, raw.length) || string(raw) !== lease.token) { return true; }
+        // Ownership of wDir is verified: fchmod the open fd directly (never re-resolving wrapperName).
+        try { void wDir.setMode("", OWNER_RWX_MODE); } catch {}
+        let allChildrenRemoved = true;
+        try {
+            const cursor = wDir.entries("");
+            try {
+                while (true) {
+                    const names = cursor.read(64);
+                    if (names.length === 0) { break; }
+                    for (const child of names) {
+                        if (child === CACHE_OWNER_FILE) { continue; }
+                        if (!removeSubtree(wDir, child)) { allChildrenRemoved = false; }
+                    }
+                }
+            } finally {
+                cursor.dispose();
+            }
+        } catch {
+            allChildrenRemoved = false;
+        }
+        if (!allChildrenRemoved) { return false; }
+        // Verify rootDir itself is owner-writable BEFORE removing `.owner` so a read-only cacheRoot (e.g. 0500)
+        // never deletes `.owner` before failing to unlink the empty wrapper.
+        try {
+            if ((rootDir.info("").mode & 128) === 0) { return false; }
+        } catch (e) {
+            return e.code === NOT_FOUND;
+        }
+        // Remove `.owner` last, then unlink the empty wrapper while keeping `wDir` open so we can restore `.owner`
+        // if unlinking from `rootDir` still fails for any other reason (e.g. ENOSPC/EROFS).
+        try { void wDir.remove(CACHE_OWNER_FILE); } catch (e) {
+            if (e.code !== NOT_FOUND) { return false; }
+        }
+        try {
+            void rootDir.remove(lease.wrapperName);
+            return true;
+        } catch (e) {
+            if (e.code === NOT_FOUND) { return true; }
+            try { void wDir.replaceSecret(CACHE_OWNER_FILE, utf8(lease.token)); } catch {}
+            return false;
+        }
+    } finally {
+        wDir.dispose();
+    }
+}
+
+/** Returns the active Linux bwrap cache data directory owned by KIT, or "" if none has been allocated. */
+export function cacheDir(kit: Kit): string {
+    const cur = Memory.load(kit.cache);
+    return cur !== undefined ? cur!.dataPath : "";
+}
+
+/** Lazily allocates and returns KIT's isolated Linux bwrap cache lease under `Sandbox.sessionCacheRoot(homeDir)`;
+ * returns empty lease for `--no-sandbox`, Landlock fallback, macOS, Windows, or closed kits. */
+export function ensureCache(kit: Kit, workDir: string, noSandbox: bool, homeOverride: string = ""): CacheLease {
+    if (noSandbox || Sandbox.osName() !== "Linux" || Memory.load(kit.cacheClosed)) { return { dir: "", token: "" }; }
+    const existing = Memory.load(kit.cache);
+    if (existing !== undefined) { return { dir: existing!.dataPath, token: existing!.token }; }
+    if (!Sandbox.hasBubblewrap()) { return { dir: "", token: "" }; }
+    const homeDir = homeOverride !== "" ? homeOverride : Sandbox.defaultPolicy(workDir).homeDir;
+    const cacheRoot = Sandbox.sessionCacheRoot(homeDir);
+    if (cacheRoot === "") { return { dir: "", token: "" }; }
+    const realHome = sys.realPath(homeDir).valueOr("").withoutSuffix("/");
+    if (realHome === "") { return { dir: "", token: "" }; }
+    const openedRoot = openCacheRootDir(realHome, true);
+    if (openedRoot.dir === undefined) { return { dir: "", token: "" }; }
+    using rootDir = openedRoot.dir!;
+    let wrapperPath = "";
+    try { wrapperPath = sys.makeTempDir(`${cacheRoot}/${CACHE_DIR_PREFIX}`); } catch { return { dir: "", token: "" }; }
+    const wrapperName = Path.basename(wrapperPath);
+    const token = `${Text.radix(sys.entropy(), 16)}-${Text.radix(sys.entropy(), 16)}`;
+    let lease: SessionCache = {
+        realHome,
+        wrapperName,
+        dataPath: `${wrapperPath}/${CACHE_DATA_DIR}`,
+        token
+    };
+    try {
+        using wDir = rootDir.sub(wrapperName);
+        void wDir.replaceSecret(CACHE_OWNER_FILE, utf8(token));
+        void wDir.makeDir(CACHE_DATA_DIR);
+        void wDir.setMode(CACHE_DATA_DIR, OWNER_RWX_MODE);
+    } catch {
+        void removeSubtree(rootDir, wrapperName);
+        return { dir: "", token: "" };
+    }
+    const safe = Sandbox.canonicalizeCacheDir(workDir, homeDir, lease.dataPath, token);
+    if (safe === "") {
+        void cleanupSessionCache(lease);
+        return { dir: "", token: "" };
+    }
+    lease = { ...lease, dataPath: safe };
+    let chosen: Option<SessionCache> = undefined;
+    let dropCreated = false;
+    Memory.update(kit.cache, (cur: mut Option<SessionCache>): bool => {
+        if (Memory.load(kit.cacheClosed)) {
+            dropCreated = true;
+            return false;
+        }
+        if (cur !== undefined) {
+            chosen = cur;
+            dropCreated = true;
+            return false;
+        }
+        cur = lease;
+        chosen = lease;
+        return true;
+    });
+    if (dropCreated) { void cleanupSessionCache(lease); }
+    if (chosen !== undefined) { return { dir: chosen!.dataPath, token: chosen!.token }; }
+    return { dir: "", token: "" };
+}
+
+/** Lazily allocates and returns KIT's isolated Linux bwrap cache directory path, or "". */
+export function ensureCacheDir(kit: Kit, workDir: string, noSandbox: bool): string {
+    return ensureCache(kit, workDir, noSandbox).dir;
+}
 
 /** Opens the jobs and the checklist of a session that works in WORKDIR, and starts SERVERS beside it; SAY hears one
  * line for a server that is off or slow. ELICITENABLED controls whether servers are advertised elicitation support. */
@@ -46,7 +273,9 @@ export function open(
         plan,
         planSink,
         planSeq: Memory.create<i64>(0),
-        mcp: McpHub.start(servers, say, elicitEnabled)
+        mcp: McpHub.start(servers, say, elicitEnabled),
+        cache: Memory.create<Option<SessionCache>>(undefined),
+        cacheClosed: Memory.create<bool>(false)
     };
 }
 
@@ -67,11 +296,21 @@ export function clearPlanSink(kit: Kit, token: i64): void {
     });
 }
 
-/** Stops every job and every MCP server of KIT. */
+/** Stops every job and every MCP server of KIT, and removes its isolated session cache directory.
+ * Retains the cache record if removal fails transiently so a follow-up `close(kit)` can finish cleanup. */
 export function close(kit: Kit): void {
+    Memory.store(kit.cacheClosed, true);
     Memory.store(kit.planSink, undefined);
     kit.jobs.closeAll();
     McpHub.close(kit.mcp);
+    const lease = Memory.load(kit.cache);
+    if (lease !== undefined && cleanupSessionCache(lease!)) {
+        Memory.update(kit.cache, (cur: mut Option<SessionCache>): bool => {
+            if (cur === undefined || cur!.token !== lease!.token) { return false; }
+            cur = undefined;
+            return true;
+        });
+    }
 }
 
 /** The lines of the instructions that name the MCP servers of KIT, or "". */
@@ -100,11 +339,16 @@ export function tools(
     network: (command: string) => bool, mayRead: (path: string) => bool,
     readRoots: Vec<string> = [], ask?: Coding.AskHandler, isPlanOnly?: () => bool
 ): Vec<Agent.Tool> throws string {
+    const lease = ensureCache(kit, workDir, noSandbox);
     let offlinePol = Sandbox.defaultPolicy(workDir, false, noSandbox);
     offlinePol.readRoots = readRoots;
+    offlinePol.cacheDir = lease.dir;
+    offlinePol.cacheToken = lease.token;
     offlinePol = Sandbox.withPathToolchains(offlinePol);
     let onlinePol = Sandbox.defaultPolicy(workDir, true, noSandbox);
     onlinePol.readRoots = readRoots;
+    onlinePol.cacheDir = lease.dir;
+    onlinePol.cacheToken = lease.token;
     onlinePol = Sandbox.withPathToolchains(onlinePol);
     const offline = Sandbox.preparer(offlinePol);
     const online = Sandbox.preparer(onlinePol);
