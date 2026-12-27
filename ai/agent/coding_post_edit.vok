@@ -1,0 +1,753 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Post-edit project formatters and new-only diagnostic diffing for @vok/ai/agent/coding.
+import {Confinement, IoError, TIMED_OUT, osName, spawnOptions} from "vok/system";
+import {Json as JsonValue} from "vok/json";
+import * as Json from "vok/json";
+import * as Task from "vok/task";
+import * as Text from "vok/text";
+import * as Jobs from "./jobs.vok";
+import * as Policy from "./policy.vok";
+
+const DEFAULT_POST_EDIT_TIMEOUT_S: i64 = 10;
+const MAX_POST_EDIT_TIMEOUT_S: i64 = 60;
+const MAX_POST_EDIT_OUTPUT_BYTES: i64 = 262144;
+const MAX_NEW_DIAG_LINES: i64 = 50;
+
+export const LINUX_SYSTEM_READS: Vec<string> = [
+    "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/dev", "/proc", "/sys", "/run", "/opt"
+];
+
+/** One project-configured formatter or diagnostic checker command targeting changed files. */
+export type ProjectHook = {
+    name: string;
+    /** Lowercase file extensions including dot (e.g. [".vok", ".ts"]); empty matches all files. */
+    extensions: Vec<string>;
+    /** Command argv; any "{file}" entry is replaced with the changed file path (otherwise path is appended). */
+    command: Vec<string>;
+};
+
+/** Post-edit formatter and diagnostic options. Only runs tools configured by the project itself, only on changed
+ * files, inside OS confinement and under Policy, with a 10 s default timeout (reporting timeouts, never "no errors"). */
+export type PostEditOptions = {
+    /** OS confinement for post-edit subprocesses (pass Sandbox.confinement(policy)); defaults to workspace confinement
+     * excluding $HOME reads on Linux and confining writes to root across Linux, macOS, and Windows. */
+    confined?: Confinement;
+    /** Explicit opt-in to run without OS confinement (default false). */
+    allowUnconfined?: bool;
+    /** Permission policy evaluated via Policy.decideCall before running any formatter/checker. */
+    policy?: Policy.Policy;
+    /** Optional approval callback invoked once per hook when policy returns "ask" (return true to allow). */
+    approve?: (decision: Policy.Decision) => bool;
+    /** Explicit opt-in to trust project-defined hooks (vok.json or workspace-local binaries) when policy allows them. */
+    trustProjectHooks?: bool;
+    /** Explicit project-configured formatters. */
+    formatters?: Vec<ProjectHook>;
+    /** Explicit project-configured diagnostic checkers. */
+    checkers?: Vec<ProjectHook>;
+    /** Time limit in seconds per formatter/checker run (default 10 s, max 60 s). */
+    timeoutSeconds?: i64;
+    /** Optional total wall-clock budget in ms across all checkers in one edit/patch (0 = per-hook timeout only). */
+    totalBudgetMs?: i64;
+    /** Auto-detect formatters/checkers configured by project config files (default true). */
+    detectProjectConfig?: bool;
+    /** Optional cleanup callback invoked in a finally block after each hook process ends (e.g. reap sandbox stragglers). */
+    onFinish?: () => void;
+};
+
+/** Workspace path and hook context passed from coding.vok into post-edit hooks. */
+export type PostEditContext = {
+    root: string;
+    postEdit: Option<PostEditOptions>;
+    canonicalKey: (absPath: string) => string;
+    relativePosixPath: (root: string, absPath: string) => string;
+    joinOsPath: (base: string, rel: string) => string;
+    isAbsolutePath: (p: string) => bool;
+};
+
+// --- Post-edit project formatters and new-only diagnostics ---
+
+type ResolvedHook = {
+    hook: ProjectHook;
+    fromRepoConfig: bool;
+};
+
+type DiagEntry = {
+    key: string;
+    status: string; // "ok" | "timed_out" | "skipped_policy" | "failed_spawn" | "tool_error" | "output_truncated"
+    reason: string;
+    counts: Map<string, i64>;
+};
+
+export type DiagSnapshot = { entries: Vec<DiagEntry>; };
+
+export function emptyDiagSnapshot(): DiagSnapshot {
+    return { entries: [] };
+}
+
+type PostEditHooks = {
+    formatters: Vec<ResolvedHook>;
+    checkers: Vec<ResolvedHook>;
+};
+
+/** Resolves ONLY formatters and checkers configured by the project itself (explicit PostEditOptions + detected
+ * project config files in ctx.root). Never guesses or runs unconfigured global formatters. */
+function resolveProjectHooks(ctx: PostEditContext): PostEditHooks {
+    if (ctx.postEdit === undefined) { return { formatters: [], checkers: [] }; }
+    const cfg = ctx.postEdit!;
+    let formatters: Vec<ResolvedHook> = [];
+    let checkers: Vec<ResolvedHook> = [];
+    for (const h of (cfg.formatters ?? [])) { formatters.push({ hook: sanitizeHook(h), fromRepoConfig: false }); }
+    for (const h of (cfg.checkers ?? [])) { checkers.push({ hook: sanitizeHook(h), fromRepoConfig: false }); }
+    if (cfg.detectProjectConfig !== false) {
+        const detected = detectConfiguredProjectTools(ctx);
+        for (const h of detected.formatters) {
+            if (!formatters.some(x => x.hook.name === h.hook.name)) { formatters.push(h); }
+        }
+        for (const h of detected.checkers) {
+            if (!checkers.some(x => x.hook.name === h.hook.name)) { checkers.push(h); }
+        }
+    }
+    return { formatters, checkers };
+}
+
+function sanitizeHook(h: ProjectHook): ProjectHook {
+    let exts: Vec<string> = [];
+    for (const raw of h.extensions) {
+        const trimmed = raw.trim().asciiLowerCase();
+        if (trimmed === "") { continue; }
+        exts.push(trimmed.startsWith(".") ? trimmed : `.${trimmed}`);
+    }
+    return { name: sanitizeLabel(h.name, 48), extensions: exts, command: h.command };
+}
+
+function detectConfiguredProjectTools(ctx: PostEditContext): PostEditHooks {
+    const root = ctx.root;
+    let formatters: Vec<ResolvedHook> = [];
+    let checkers: Vec<ResolvedHook> = [];
+
+    // 1. Project-defined vok.json -> "agent": { "format": [...], "check": [...] } (marked untrusted repo config).
+    const vokJsonPath = ctx.joinOsPath(ctx.root, "vok.json");
+    if (sys.exists(vokJsonPath)) {
+        const raw = sys.readBounded(vokJsonPath, 262144).valueOr(b"");
+        if (raw.length > 0 && raw.isUtf8(0, raw.length)) {
+            const doc = Json.parse(string(raw)).valueOr({ kind: "null" });
+            const agentNode = doc.field("agent");
+            for (const h of parseHookArray(agentNode.field("format"))) {
+                formatters.push({ hook: h, fromRepoConfig: true });
+            }
+            for (const h of parseHookArray(agentNode.field("check"))) {
+                checkers.push({ hook: h, fromRepoConfig: true });
+            }
+        }
+    }
+
+    // 2. Standard project configuration files (only when the project itself has that config file AND the binary is installed).
+    if (anyExists(ctx, [
+        ".prettierrc", ".prettierrc.json", ".prettierrc.yml", ".prettierrc.yaml",
+        ".prettierrc.js", ".prettierrc.cjs", ".prettierrc.mjs", "prettier.config.js", "prettier.config.mjs"
+    ]) || packageJsonHasKey(ctx, "prettier")) {
+        const bin = preferLocalBin(ctx, "prettier");
+        if (hookBinaryAvailable(bin)) {
+            formatters.push({
+                hook: {
+                    name: "prettier",
+                    extensions: [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".json", ".css", ".md", ".html"],
+                    command: [bin, "--write", "{file}"]
+                },
+                fromRepoConfig: bin !== "prettier"
+            });
+        }
+    }
+    if (anyExists(ctx, ["biome.json", "biome.jsonc"])) {
+        const bin = preferLocalBin(ctx, "biome");
+        if (hookBinaryAvailable(bin)) {
+            const exts = [".js", ".jsx", ".ts", ".tsx", ".json", ".css"];
+            const local = bin !== "biome";
+            formatters.push(
+                {
+                    hook: { name: "biome", extensions: exts, command: [bin, "format", "--write", "{file}"] },
+                    fromRepoConfig: local
+                }
+            );
+            checkers.push(
+                { hook: { name: "biome", extensions: exts, command: [bin, "check", "{file}"] }, fromRepoConfig: local }
+            );
+        }
+    }
+    if (
+        (anyExists(ctx, ["ruff.toml", ".ruff.toml"]) || fileContains(ctx.joinOsPath(ctx.root, "pyproject.toml"), "[tool.ruff"))
+        && hookBinaryAvailable("ruff")
+    ) {
+        formatters.push(
+            {
+                hook: { name: "ruff", extensions: [".py"], command: ["ruff", "format", "{file}"] },
+                fromRepoConfig: false
+            }
+        );
+        checkers.push(
+            {
+                hook: {
+                    name: "ruff",
+                    extensions: [".py"],
+                    command: ["ruff", "check", "--output-format", "concise", "{file}"]
+                },
+                fromRepoConfig: false
+            }
+        );
+    }
+    if (anyExists(ctx, ["rustfmt.toml", ".rustfmt.toml"]) && hookBinaryAvailable("rustfmt")) {
+        formatters.push(
+            { hook: { name: "rustfmt", extensions: [".rs"], command: ["rustfmt", "{file}"] }, fromRepoConfig: false }
+        );
+    }
+    if (sys.exists(ctx.joinOsPath(ctx.root, "go.mod")) && hookBinaryAvailable("gofmt")) {
+        formatters.push(
+            { hook: { name: "gofmt", extensions: [".go"], command: ["gofmt", "-w", "{file}"] }, fromRepoConfig: false }
+        );
+    }
+    return { formatters, checkers };
+}
+
+function parseHookArray(node: JsonValue): Vec<ProjectHook> {
+    let out: Vec<ProjectHook> = [];
+    for (const item of node.list()) {
+        const name = sanitizeLabel(item.field("name").text(), 48);
+        let command: Vec<string> = [];
+        let badArg = false;
+        for (const c of item.field("command").list()) {
+            const s = c.text();
+            if (containsNulByte(s)) { badArg = true; break; }
+            if (command.length === 0 && s.trim() === "") { badArg = true; break; }
+            if (s !== "") { command.push(s); }
+        }
+        if (badArg || name === "" || command.length === 0) { continue; }
+        // Reject parent-traversal executables like "../../bin/sh" from repo vok.json.
+        if (hasParentTraversal(command[0])) { continue; }
+        let extensions: Vec<string> = [];
+        for (const e of item.field("extensions").list()) {
+            const s = e.text().trim().asciiLowerCase();
+            if (s !== "") { extensions.push(s.startsWith(".") ? s : `.${s}`); }
+        }
+        out.push({ name, extensions, command });
+    }
+    return out;
+}
+
+function containsNulByte(s: string): bool {
+    for (const i of range(0, s.byteLength)) {
+        if (s.byteAt(i) === 0u) { return true; }
+    }
+    return false;
+}
+
+function hasParentTraversal(prog: string): bool {
+    const norm = prog.split("\\").join("/");
+    for (const seg of norm.split("/")) {
+        if (seg === "..") { return true; }
+    }
+    return false;
+}
+
+export function sanitizeLabel(text: string, maxChars: i64): string {
+    const raw = utf8(text.trim());
+    let cleaned = b"";
+    let prevSpace = false;
+    for (const i of range(0, raw.length)) {
+        const b = raw[i];
+        // Strip control chars, newlines, and closing brackets so untrusted hook names/reasons stay single-line.
+        if (b < 32u || b === 127u || b === 93u) {
+            if (!prevSpace && cleaned.length > 0) { cleaned.push(32u); prevSpace = true; }
+        } else {
+            cleaned.push(b);
+            prevSpace = b === 32u;
+        }
+    }
+    return Text.clip(cleaned.length === 0 ? "" : string(cleaned).trim(), maxChars);
+}
+
+function anyExists(ctx: PostEditContext, names: Vec<string>): bool {
+    for (const n of names) {
+        if (sys.exists(ctx.joinOsPath(ctx.root, n))) { return true; }
+    }
+    return false;
+}
+
+function packageJsonHasKey(ctx: PostEditContext, key: string): bool {
+    const p = ctx.joinOsPath(ctx.root, "package.json");
+    if (!sys.exists(p)) { return false; }
+    try {
+        const raw = sys.readBounded(p, 262144);
+        if (!raw.isUtf8(0, raw.length)) { return false; }
+        const doc = Json.parse(string(raw)).valueOr({ kind: "null" });
+        return doc.field(key).kind !== "null";
+    } catch { return false; }
+}
+
+function fileContains(path: string, needle: string): bool {
+    if (!sys.exists(path)) { return false; }
+    try {
+        const raw = sys.readBounded(path, 262144);
+        return raw.isUtf8(0, raw.length) && string(raw).includes(needle);
+    } catch { return false; }
+}
+
+function preferLocalBin(ctx: PostEditContext, name: string): string {
+    const binName = osName() === "Windows_NT" ? `${name}.cmd` : name;
+    const local = ctx.joinOsPath(ctx.joinOsPath(ctx.joinOsPath(ctx.root, "node_modules"), ".bin"), binName);
+    return sys.exists(local) ? local : name;
+}
+
+function hookBinaryAvailable(bin: string): bool {
+    if (bin.includes("/") || bin.includes("\\")) { return sys.exists(bin); }
+    return sys.findProgram(bin) !== "";
+}
+
+function hookMatchesFile(hook: ProjectHook, absPath: string): bool {
+    if (hook.extensions.length === 0) { return true; }
+    const lower = absPath.asciiLowerCase();
+    for (const ext of hook.extensions) {
+        const norm = ext.asciiLowerCase();
+        const dotted = norm.startsWith(".") ? norm : `.${norm}`;
+        if (lower.endsWith(dotted)) { return true; }
+    }
+    return false;
+}
+
+function buildHookArgv(hook: ProjectHook, filePath: string): Vec<string> {
+    let out: Vec<string> = [];
+    let replaced = false;
+    for (const part of hook.command) {
+        if (part === "{file}") {
+            out.push(filePath);
+            replaced = true;
+        } else {
+            out.push(part);
+        }
+    }
+    if (!replaced) { out.push(filePath); }
+    return out;
+}
+
+/** Checks whether PROG refers to an executable inside the project folder (never misclassifying bare PATH binaries on POSIX). */
+function isWorkspaceBinary(ctx: PostEditContext, prog: string): bool {
+    const root = ctx.root;
+    const hasSep = prog.includes("/") || prog.includes("\\");
+    if (hasSep) {
+        const resolved = ctx.isAbsolutePath(prog) ? prog : ctx.joinOsPath(ctx.root, prog);
+        return Policy.isInsideWorkspace(root, resolved);
+    }
+    // On Windows, CreateProcess searches CWD before PATH, so a same-named binary in root shadows PATH.
+    if (osName() === "Windows_NT") {
+        for (const suffix of ["", ".exe", ".cmd", ".bat", ".com"]) {
+            if (sys.exists(ctx.joinOsPath(ctx.root, `${prog}${suffix}`))) { return true; }
+        }
+    }
+    return false;
+}
+
+/** Default OS confinement for post-edit tools: excludes $HOME reads on Linux (preventing ~/.ssh and ~/.aws reads)
+ * while confining writes to ROOT across Linux, macOS, and Windows. */
+function defaultPostEditConfinement(root: string): Confinement {
+    const os = osName();
+    if (os === "Windows_NT") {
+        // Low integrity enforces write confinement to ROOT; network=true matches Sandbox.confinement on Windows so
+        // write-only confinement works out-of-the-box without failing closed with exit 71.
+        return { reads: [], writes: [root], network: true };
+    }
+    if (os === "Linux") {
+        return {
+            reads: LINUX_SYSTEM_READS.concat(["/tmp", "/var/tmp", root]),
+            writes: [root, "/tmp", "/var/tmp", "/dev/null", "/dev/zero"],
+            network: false
+        };
+    }
+    return {
+        reads: ["/"],
+        writes: [root, "/tmp", "/var/tmp"],
+        network: false
+    };
+}
+
+function resolvePostEditTimeoutMs(cfg: PostEditOptions): i64 {
+    const raw = cfg.timeoutSeconds ?? DEFAULT_POST_EDIT_TIMEOUT_S;
+    const sec = raw <= 0 ? DEFAULT_POST_EDIT_TIMEOUT_S : Math.minI64(raw, MAX_POST_EDIT_TIMEOUT_S);
+    return sec * 1000;
+}
+
+type HookRunResult = {
+    status: string; // "ok" | "skipped_policy" | "timed_out" | "failed_spawn" | "tool_error" | "output_truncated"
+    exitCode: i64;
+    output: string;
+    reason: string;
+};
+
+export type ApprovalCacheEntry = { key: string; allowed: bool; };
+
+function lookupApprovalCache(cache: Task.Cell<Vec<ApprovalCacheEntry>>, key: string): Option<bool> {
+    for (const e of cache.load()) {
+        if (e.key === key) { return e.allowed; }
+    }
+    return undefined;
+}
+
+function storeApprovalCache(cache: Task.Cell<Vec<ApprovalCacheEntry>>, key: string, allowed: bool): void {
+    let list = cache.load();
+    list.push({ key, allowed });
+    void(cache.store(list));
+}
+
+function policyAllowsAll(pol: Policy.Policy): bool {
+    for (const r of pol.rules) {
+        if (r.action === "*" && r.resource === "*" && r.effect === "allow") { return true; }
+    }
+    return false;
+}
+
+export function postEditDeadline(ctx: PostEditContext): i64 {
+    const budget = ctx.postEdit?.totalBudgetMs ?? 0;
+    return budget > 0 ? Task.now() + budget : 0;
+}
+
+/** Evaluates hook against Policy.decideCall("bash", ...) + project-trust gate and runs inside OS confinement. */
+function runProjectHook(
+    ctx: PostEditContext,
+    cfg: PostEditOptions,
+    resolved: ResolvedHook,
+    absPath: string,
+    approvals: Task.Cell<Vec<ApprovalCacheEntry>>,
+    deadlineMs: i64 = 0
+): HookRunResult {
+    const hook = resolved.hook;
+    const argv = buildHookArgv(hook, absPath);
+    if (argv.length === 0) { return { status: "failed_spawn", exitCode: -1, output: "", reason: "empty command" }; }
+    const prog = argv[0];
+    const args = argv.slice(1, argv.length);
+    const quotedCmd = argv.map(a => Text.quoteShell(a)).join(" ");
+    const projectLocal = isWorkspaceBinary(ctx, prog);
+    const untrustedProjectTool = resolved.fromRepoConfig || projectLocal;
+
+    const basePol = cfg.policy ?? Policy.defaultPolicy(ctx.root, [], false, cfg.allowUnconfined !== true);
+    const effectivePol: Policy.Policy = cfg.allowUnconfined === true
+    ? { ...basePol, sandboxed: false }
+    : basePol;
+    // Evaluate through Policy.decideCall("bash", ...) on both the quoted argv and any shell-interpreter payload
+    // (e.g. sudo env -u X sh -ec "rm -rf ...", env -S "...", cmd /c, or powershell -Command "...") so rules are never bypassed.
+    let decision = Policy.decideCall(effectivePol, "bash", Json.encode({ command: quotedCmd }), false);
+    for (const innerScript of Policy.extractNestedPayloads(argv)) {
+        const innerDec = Policy.decideCall(effectivePol, "bash", Json.encode({ command: innerScript }), false);
+        if (Policy.effectRank(innerDec.effect) > Policy.effectRank(decision.effect)) {
+            decision = innerDec;
+        }
+    }
+    if (decision.effect === "deny") {
+        return { status: "skipped_policy", exitCode: -1, output: "", reason: sanitizeLabel(decision.reason, 120) };
+    }
+    // Unconfined execution must ask unless policy explicitly grants allow-all (*:*).
+    if (decision.effect === "allow" && cfg.allowUnconfined === true && basePol.sandboxed && !policyAllowsAll(basePol)) {
+        decision = {
+            effect: "ask",
+            action: "bash",
+            resource: quotedCmd,
+            reason: `unconfined post-edit tool (${hook.name}) requires approval`
+        };
+    }
+    // Untrusted repo-defined hooks (vok.json) and workspace-local binaries require explicit trust or approval unless allowAll.
+    if (
+        decision.effect === "allow"
+            && untrustedProjectTool
+            && !policyAllowsAll(effectivePol)
+            && cfg.trustProjectHooks !== true
+    ) {
+        decision = {
+            effect: "ask",
+            action: "bash",
+            resource: quotedCmd,
+            reason: `project-configured tool (${hook.name}) requires approval`
+        };
+    }
+    if (decision.effect === "ask") {
+        const cacheKey = `${hook.name}::${hook.command.join("\u001f")}`;
+        let allowed = lookupApprovalCache(approvals, cacheKey);
+        if (allowed === undefined) {
+            const granted = cfg.approve !== undefined && cfg.approve!(decision);
+            storeApprovalCache(approvals, cacheKey, granted);
+            allowed = granted;
+        }
+        if (allowed !== true) {
+            return { status: "skipped_policy", exitCode: -1, output: "", reason: sanitizeLabel(decision.reason, 120) };
+        }
+    }
+
+    let opts = spawnOptions();
+    opts.stdin = { kind: "ignore" };
+    opts.stdout = { kind: "pipe" };
+    opts.stderr = { kind: "pipe" };
+    opts.cwd = ctx.root;
+    if (cfg.allowUnconfined !== true) {
+        opts.confined = cfg.confined !== undefined ? cfg.confined : defaultPostEditConfinement(ctx.root);
+    }
+    const baseTimeoutMs = resolvePostEditTimeoutMs(cfg);
+    let timeoutMs = baseTimeoutMs;
+    if (deadlineMs > 0) {
+        const leftMs = deadlineMs - Task.now();
+        if (leftMs < 250) {
+            return { status: "timed_out", exitCode: 124, output: "", reason: "time budget reached" };
+        }
+        timeoutMs = Math.minI64(baseTimeoutMs, leftMs);
+    }
+    try {
+        const res = sys.runBounded(
+            prog, args, opts, undefined, { milliseconds: timeoutMs, outputBytes: MAX_POST_EDIT_OUTPUT_BYTES }
+        );
+        const ran = res.output.ran();
+        const combined = (ran.out + (ran.out !== "" && ran.err !== "" ? "\n" : "") + ran.err).trim();
+        if (res.outputLimit) {
+            return {
+                status: "output_truncated",
+                exitCode: ran.code,
+                output: combined,
+                reason: "output exceeded capture limit"
+            };
+        }
+        if (ran.code === 71) {
+            return {
+                status: "tool_error",
+                exitCode: 71,
+                output: combined,
+                reason: "sandbox confinement refused execution (exit 71)"
+            };
+        }
+        if (ran.code === 126 || ran.code === 127) {
+            return {
+                status: "tool_error",
+                exitCode: ran.code,
+                output: combined,
+                reason: `tool could not execute (exit ${ran.code})`
+            };
+        }
+        return { status: "ok", exitCode: ran.code, output: combined, reason: "" };
+    } catch (err: IoError) {
+        if (err.code === TIMED_OUT) {
+            return { status: "timed_out", exitCode: 124, output: "", reason: `timed out after ${timeoutMs / 1000}s` };
+        }
+        return { status: "failed_spawn", exitCode: -1, output: "", reason: sanitizeLabel(err.message(), 120) };
+    } finally {
+        if (cfg.onFinish !== undefined) { cfg.onFinish!(); }
+    }
+}
+
+export function runPostEditFormatters(
+    ctx: PostEditContext, changedFiles: Vec<string>, approvals: Task.Cell<Vec<ApprovalCacheEntry>>, deadlineMs: i64 = 0
+): Vec<string> {
+    if (ctx.postEdit === undefined || changedFiles.length === 0) { return []; }
+    const cfg = ctx.postEdit!;
+    const hooks = resolveProjectHooks(ctx);
+    if (hooks.formatters.length === 0) { return []; }
+    let notes: Vec<string> = [];
+    for (const file of changedFiles) {
+        const rel = ctx.relativePosixPath(ctx.root, file);
+        for (const item of hooks.formatters) {
+            if (!hookMatchesFile(item.hook, file)) { continue; }
+            const name = sanitizeLabel(item.hook.name, 48);
+            const res = runProjectHook(ctx, cfg, item, file, approvals, deadlineMs);
+            if (res.status === "timed_out") {
+                notes.push(`[Post-edit formatter ${name} ${res.reason} on ${rel}]`);
+            } else if (res.status === "skipped_policy") {
+                notes.push(`[Post-edit formatter ${name} skipped by policy: ${res.reason}]`);
+            } else if (res.status === "failed_spawn" || res.status === "tool_error") {
+                notes.push(`[Post-edit formatter ${name} could not run: ${res.reason}]`);
+            } else if (res.status === "output_truncated") {
+                notes.push(`[Post-edit formatter ${name} output truncated on ${rel}]`);
+            } else if (res.exitCode !== 0) {
+                notes.push(`[Post-edit formatter ${name} exited with code ${res.exitCode} on ${rel}]`);
+            }
+        }
+    }
+    return notes;
+}
+
+export function snapshotPostEditDiagnostics(
+    ctx: PostEditContext, files: Vec<string>, approvals: Task.Cell<Vec<ApprovalCacheEntry>>, deadlineMs: i64 = 0
+): DiagSnapshot {
+    if (ctx.postEdit === undefined || files.length === 0) { return emptyDiagSnapshot(); }
+    const cfg = ctx.postEdit!;
+    const hooks = resolveProjectHooks(ctx);
+    if (hooks.checkers.length === 0) { return emptyDiagSnapshot(); }
+    let entries: Vec<DiagEntry> = [];
+    for (const file of files) {
+        for (const item of hooks.checkers) {
+            if (!hookMatchesFile(item.hook, file)) { continue; }
+            const res = runProjectHook(ctx, cfg, item, file, approvals, deadlineMs);
+            let counts = new Map<string, i64>();
+            if (res.status === "ok") {
+                // Capture diagnostic lines on both exit 0 (warnings) and non-zero (errors).
+                for (const line of extractDiagLines(res.output)) {
+                    const sig = normalizeDiagSignature(line);
+                    counts.set(sig, (counts.get(sig) ?? 0) + 1);
+                }
+            }
+            entries.push({
+                key: `${item.hook.name}::${ctx.canonicalKey(file)}`,
+                status: res.status,
+                reason: res.reason,
+                counts
+            });
+        }
+    }
+    return { entries };
+}
+
+export function collectNewPostEditDiagnostics(
+    ctx: PostEditContext, files: Vec<string>, before: DiagSnapshot, approvals: Task.Cell<Vec<ApprovalCacheEntry>>, deadlineMs: i64 = 0
+): Vec<string> {
+    if (ctx.postEdit === undefined || files.length === 0) { return []; }
+    const cfg = ctx.postEdit!;
+    const hooks = resolveProjectHooks(ctx);
+    if (hooks.checkers.length === 0) { return []; }
+    let notes: Vec<string> = [];
+    for (const file of files) {
+        const rel = ctx.relativePosixPath(ctx.root, file);
+        for (const item of hooks.checkers) {
+            if (!hookMatchesFile(item.hook, file)) { continue; }
+            const name = sanitizeLabel(item.hook.name, 48);
+            const key = `${item.hook.name}::${ctx.canonicalKey(file)}`;
+            const pre = lookupBeforeEntry(before, key);
+            // If pre-edit check already timed out, failed, or was skipped by policy, short-circuit to avoid 2x stall or false-new flood.
+            if (pre !== undefined && pre.status !== "ok") {
+                notes.push(formatCheckerFailureNote(name, rel, pre.status, pre.reason));
+                continue;
+            }
+            const res = runProjectHook(ctx, cfg, item, file, approvals, deadlineMs);
+            if (res.status !== "ok") {
+                notes.push(formatCheckerFailureNote(name, rel, res.status, res.reason));
+                continue;
+            }
+            const afterLines = extractDiagLines(res.output);
+            if (res.exitCode !== 0 && afterLines.length === 0) {
+                notes.push(
+                    `[Post-edit check ${name} exited with code ${res.exitCode} on ${rel} with no diagnostic output]`
+                );
+                continue;
+            }
+            if (afterLines.length === 0) { continue; }
+            let remaining = new Map<string, i64>();
+            if (pre !== undefined) {
+                for (const k of [...pre.counts.keys()]) { remaining.set(k, pre.counts.get(k) ?? 0); }
+            }
+            let newLines: Vec<string> = [];
+            for (const line of afterLines) {
+                const sig = normalizeDiagSignature(line);
+                const prev = remaining.get(sig) ?? 0;
+                if (prev > 0) {
+                    remaining.set(sig, prev - 1);
+                } else {
+                    newLines.push(line);
+                }
+            }
+            if (newLines.length === 0) { continue; }
+            const shown = newLines.length > MAX_NEW_DIAG_LINES ? newLines.slice(0, MAX_NEW_DIAG_LINES) : newLines;
+            const cutSuffix = newLines.length > MAX_NEW_DIAG_LINES
+            ? `\n[Showing first ${MAX_NEW_DIAG_LINES} of ${newLines.length} new diagnostic lines]`
+            : "";
+            const wrapped = Jobs.wrapUntrustedOutput(
+                `check-${name}`, res.exitCode === 0 ? "warning" : "failed", res.exitCode, shown.join("\n") + cutSuffix
+            );
+            notes.push(`[New diagnostics from ${name} on ${rel} (${newLines.length} new)]\n${wrapped}`);
+        }
+    }
+    return notes;
+}
+
+function formatCheckerFailureNote(name: string, rel: string, status: string, reason: string): string {
+    const safeReason = sanitizeLabel(reason, 120);
+    if (status === "timed_out") {
+        return `[Post-edit check ${name} ${safeReason} on ${rel} (diagnostics unavailable)]`;
+    }
+    if (status === "skipped_policy") {
+        return `[Post-edit check ${name} skipped by policy: ${safeReason}]`;
+    }
+    if (status === "output_truncated") {
+        return `[Post-edit check ${name} output exceeded capture limit on ${rel} (diagnostics unavailable)]`;
+    }
+    return `[Post-edit check ${name} could not run on ${rel}: ${safeReason} (diagnostics unavailable)]`;
+}
+
+function lookupBeforeEntry(snap: DiagSnapshot, key: string): Option<DiagEntry> {
+    for (const e of snap.entries) {
+        if (e.key === key) { return e; }
+    }
+    return undefined;
+}
+
+function extractDiagLines(output: string): Vec<string> {
+    let out: Vec<string> = [];
+    for (const raw of output.split("\n")) {
+        const line = (raw.endsWith("\r") ? raw.byteSlice(0, raw.byteLength - 1) : raw).trim();
+        if (line === "" || isSummaryOnlyLine(line)) { continue; }
+        out.push(line);
+    }
+    return out;
+}
+
+/** Skips count-only summary lines like "Found 2 errors." so fixing an error does not report a changed count as new. */
+function isSummaryOnlyLine(line: string): bool {
+    const lower = line.asciiLowerCase();
+    if (
+        lower.startsWith("found ")
+            && (lower.includes(" error") || lower.includes(" warning") || lower.includes(" diagnostic"))
+    ) {
+        return true;
+    }
+    return false;
+}
+
+/** Normalizes volatile line/column numbers (:12:5, (12,5), leading 12:5, code-frame "12 |") so line-shifted
+ * pre-existing faults are not falsely reported as new. */
+function normalizeDiagSignature(line: string): string {
+    let text = line.trim();
+    // Leading "12:5 ..." (ESLint stylish) or "12 | ..." (biome/rustc code frame).
+    let leadDigits: i64 = 0;
+    while (leadDigits < text.byteLength && text.byteAt(leadDigits) >= 48u && text.byteAt(leadDigits) <= 57u) {
+        leadDigits += 1;
+    }
+    if (leadDigits > 0 && leadDigits < text.byteLength) {
+        const next = text.byteAt(leadDigits);
+        if (next === 58u) {
+            text = `N${text.byteSlice(leadDigits, text.byteLength)}`;
+        } else if (next === 32u && text.byteSlice(leadDigits, text.byteLength).trim().startsWith("|")) {
+            text = `N ${text.byteSlice(leadDigits, text.byteLength).trim()}`;
+        }
+    }
+    const raw = utf8(text);
+    let out = b"";
+    let i: i64 = 0;
+    while (i < raw.length) {
+        // Collapse ":<digits>" (e.g. ":12:5:") -> ":N"
+        if (raw[i] === 58u && i + 1 < raw.length && raw[i + 1] >= 48u && raw[i + 1] <= 57u) {
+            out.push(58u);
+            out.push(78u);
+            i += 1;
+            while (i < raw.length && raw[i] >= 48u && raw[i] <= 57u) { i += 1; }
+            continue;
+        }
+        // Collapse "(<digits>,<digits>)" (TypeScript/MSBuild) -> "(N,N)"
+        if (raw[i] === 40u && i + 1 < raw.length && raw[i + 1] >= 48u && raw[i + 1] <= 57u) {
+            let j = i + 1;
+            while (j < raw.length && raw[j] >= 48u && raw[j] <= 57u) { j += 1; }
+            if (j < raw.length && raw[j] === 44u && j + 1 < raw.length && raw[j + 1] >= 48u && raw[j + 1] <= 57u) {
+                j += 1;
+                while (j < raw.length && raw[j] >= 48u && raw[j] <= 57u) { j += 1; }
+                if (j < raw.length && raw[j] === 41u) {
+                    out += b"(N,N)";
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    return string(out);
+}
