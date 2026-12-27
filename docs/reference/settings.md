@@ -37,7 +37,6 @@ fails when the code reads a variable that the table does not have.
 | `VOK_MACOS_ARM64_RUNTIME` | Path to the prebuilt macOS arm64 runtime archive used when cross-linking an Apple Silicon executable on a Mac. | build |
 | `VOK_MACOS_X64_RUNTIME` | Path to the prebuilt macOS x86_64 runtime archive used when linking a standalone Intel macOS executable on a Mac. | build |
 | `VOK_NO_SEED` | 1 skips automatic execution of project `seed.vok` during `vok live` and `vok verify`. | live, verify |
-| `VOK_CHECK_URL` | Stateless multi-file remote check endpoint used when local native toolchain is unavailable (default: `https://vok.sh/v1/check`). | check |
 | `VOK_JOBS` | Maximum parallel compilation jobs for native payload builds. | build |
 | `VOK_CACHE` | Store of compiled units, test passes and executables. Defaults to %LOCALAPPDATA%/vok/cache on Windows and $XDG_CACHE_HOME/vok or ~/.cache/vok elsewhere. An hourly pass prunes files unused for seven days. | build, check, run, test, live |
 | `VOK_CACHE_GB` | Size in GiB past which the hourly pass removes least recently used cache files; unset, it is 150, and never more than half the disk. | build, check, run, test, live |
@@ -55,7 +54,6 @@ fails when the code reads a variable that the table does not have.
 | `VOK_STORE` | Build store that machines share, as ssh://HOST/PATH or a folder; off means none. Unset: no store. A machine saves it with vok env -w. | build, check, run, test, live |
 | `VOK_STORE_GB` | Size of the build store in GB, past which the least recently used entries go; by default 150. | build, check, run, test, live |
 | `VOK_STORE_WAIT` | Set to 1 to wait until a compiler is sent to the build store before the command goes on; by default the send runs in the background. | build, check, run, test, live |
-| `VOK_TAILWIND` | Path of a Tailwind executable to run instead of the pinned compiler that the cache fetches. | program |
 | `VOK_TRUSTED_KEYS` | Comma-separated 64-hex Ed25519 public keys trusted for shared build-cache artifacts and appended to pinned root keys for @vok/* packages. | build, check, run, test, live, packages |
 | `VOK_WINDOWS_RUNTIME` | For a Windows build: the x86_64-pc-windows-gnu folder of the payload (tools/native/payload.vok build) with the runtime and libraries. Both Windows variables are needed, or the build fails with exit 2. | build |
 | `VOK_WINDOWS_TOOLS` | For a Windows build: the work folder of tools/native/payload.vok that holds llvm-mingw. Both Windows variables are needed, or the build fails with exit 2. | build |
@@ -282,11 +280,9 @@ fails when the code reads a variable that the table does not have.
 | `VOK_TEST_NEEDS` | The capabilities that the tests of a worker of VOK_TEST_QUEUE need. | test |
 | `VOK_TEST_SLOTS` | The number of build slots that share VOK_TEST_QUEUE. | test |
 | `VOK_TEST_SLOWER` | How many times slower this machine is than the ones that the time limits of tests are set for (1 to 20): each limit is that many times longer. The hosted CI sets 4. | test |
-| `VOK_TEST_ALONE` | 1 runs each test of a file in a process of its own, so one test's GPU context does not stay for the next; the test runner sets it for a GPU test file. | test |
 | `VOK_UPDATE_NOTICED` | Set to 1 by the launcher after checking for updates so child invocations do not repeat the check. | upgrade |
 | `VOK_WORKER` | Set to 1 by the runtime in each worker process, so a worker starts no workers and shares the listening port. | program |
 | `VOKPYTHONLIB` | The CPython standard library folder that a Python program loads; the CLI sets it for an installed release. Unset: the path set at build time. | program |
-| `VOK_INSTALLER` | Set by the install script: the path of the signed installer, which vok upgrade runs. | upgrade |
 | `VOK_COMMAND` | Set by the launcher for the programs it runs: the command that help and messages name. Unset: vok. |  |
 | `VOK_SETTINGS_READ` | Set to 1 once a command has read the saved settings, so a command that it starts does not read them again. |  |
 | `VOK_JOB_LOGS` | Writable folder for background job logs mounted into a coding-sandbox worker process. | agent |
