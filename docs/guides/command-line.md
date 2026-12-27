@@ -56,7 +56,7 @@ Local AI and inference (@vok/llm):
 ## Make a project
 
 `vok init NAME` copies [examples/start](https://github.com/vok-sh/vok/tree/main/examples/start) (`main.vok` and
-`main.test.vok`) and writes a `vok.json` manifest naming the package, entry file, and toolchain version.
+`main.test.vok`) and writes a `vok.json` manifest naming the package, entry file, permissions, and dependencies.
 `--template todo` copies the Native Vok live todo app (`examples/apps/todo-vok`, with `main.vok`, `model.vok`, `model.test.vok`, `seed.vok`, and `vok.json`). `--template todo-ts` copies the TypeScript todo app (`examples/apps/todo`, with `app.ts`, `model.ts`, `model.test.ts`, and `package.json`), and `--template visits` copies an API over SQL (`examples/app/service`). TypeScript (`app.ts`) templates keep `package.json`
 for Node/npm interoperability. You can also make the files yourself, as this section shows.
 
@@ -472,7 +472,7 @@ command. It does not run the linker. A missing component mapping, version or
 license text is an error. The toolchain holds the component mappings and their license texts.
 
 `vok build [FILE]` compiles FILE (a `.vok` file or a `package.json`; by default the entry of `vok.json`) to a native executable
-for this CPU, in the current folder. It prints the path of the executable.
+for this CPU. Pass `-o OUT` to choose the output path (without `-o`, an installed toolchain writes `./<name>` for standalone binaries or `dist/<name>` for hosted bundles, and a source checkout writes `build/<name>`). It prints the path of the executable.
 
 ```sh
 vok build main.vok -o hello
