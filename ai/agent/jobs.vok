@@ -209,6 +209,7 @@ type Entry = {
     token: string;
     logPath: string;
     startedAt: i64;
+    confined: bool;
     background: Task.Atomic;
     notified: Task.Atomic;
     cancelledByCaller: Task.Atomic;
@@ -946,6 +947,7 @@ function handleStart(
         token,
         logPath,
         startedAt: now,
+        confined: opts.confined !== undefined || cfg.confined !== undefined,
         background: Task.atomic(opts.background === true ? 1 : 0),
         notified: Task.atomic(0),
         cancelledByCaller: Task.atomic(0),
@@ -1280,8 +1282,18 @@ function cancelEntry(entry: Entry, timedOut: bool, myPid: i64): void {
     }
 }
 
+/** Returns true when a cleanly finished unconfined foreground command should keep explicitly detached daemons
+ * (`nohup` / `setsid`) alive across `closeAll()`, while still sweeping accidental plain `&` orphans. */
+function shouldPreserveDetached(e: Entry): bool {
+    if (e.background.load() !== 0 || e.confined) { return false; }
+    if (e.cancelledByCaller.load() !== 0 || e.timedOut.load() !== 0) { return false; }
+    if (e.reaped.load() === 0) { return false; }
+    const snap = e.cell.load();
+    return snap.status === "done" && (snap.exitCode ?? -1) === 0;
+}
+
 /** Stops all active jobs in parallel (SIGTERM wave -> single grace window -> SIGKILL wave) and sweeps any
- * lingering token-owned descendants left behind by already-exited shells (e.g. `cmd &`). */
+ * non-detached lingering descendants left behind by already-exited shells (e.g. plain `cmd &`). */
 function shutdownEntries(entries: Vec<Entry>, myPid: i64): void {
     let active: Vec<Entry> = [];
     for (const e of entries) {
@@ -1293,10 +1305,10 @@ function shutdownEntries(entries: Vec<Entry>, myPid: i64): void {
     if (isWindows()) {
         for (const e of active) { killWindowsEntry(e); }
     } else {
-        // Wave 1: collect and SIGTERM all active entries AND any lingering descendants of finished entries.
+        // Wave 1: collect and SIGTERM all active entries AND any non-detached lingering descendants of finished entries.
         let wave1: Vec<VerifiedPid> = [];
         for (const e of entries) {
-            const found = collectEntryPosixTargets(e, myPid);
+            const found = collectEntryPosixTargets(e, myPid, shouldPreserveDetached(e));
             wave1 = mergeVerifiedPids(wave1, found);
         }
         signalVerifiedPids(wave1, 15, myPid);
@@ -1313,7 +1325,7 @@ function shutdownEntries(entries: Vec<Entry>, myPid: i64): void {
             // Wave 2: re-scan and merge wave1 so reparented/env-scrubbed descendants are SIGKILLed too.
             let wave2 = wave1;
             for (const e of entries) {
-                wave2 = mergeVerifiedPids(wave2, collectEntryPosixTargets(e, myPid));
+                wave2 = mergeVerifiedPids(wave2, collectEntryPosixTargets(e, myPid, shouldPreserveDetached(e)));
             }
             signalVerifiedPids(wave2, 9, myPid);
         }
@@ -1485,13 +1497,13 @@ function killWindowsEntry(entry: Entry): void {
     }
 }
 
-function collectEntryPosixTargets(entry: Entry, myPid: i64): Vec<VerifiedPid> {
+function collectEntryPosixTargets(entry: Entry, myPid: i64, preserveDetached: bool = false): Vec<VerifiedPid> {
     const pid = entry.pidRef.load();
     if (pid <= 0) { return []; }
     const rootStartTick = entry.startStamp.load();
     const rootLstart = entry.startText.load();
     if (osName() === "Linux") {
-        return collectLinuxProcTree(pid, rootStartTick, entry.token, myPid);
+        return collectLinuxProcTree(pid, rootStartTick, entry.token, myPid, preserveDetached);
     }
     return collectPsTree(pid, rootLstart, entry.startedAt, entry.token, myPid);
 }
@@ -1517,9 +1529,42 @@ function signalVerifiedPids(targets: Vec<VerifiedPid>, sig: i64, myPid: i64): vo
     }
 }
 
-type LinuxProc = { pid: i64; ppid: i64; startTick: i64; };
+type LinuxProc = { pid: i64; ppid: i64; sid: i64; startTick: i64; };
 
-function collectLinuxProcTree(rootPid: i64, rootStartTick: i64, token: string, myPid: i64): Vec<VerifiedPid> {
+function linuxIgnoresSighup(pid: i64): bool {
+    const status = sys.readText(`/proc/${pid}/status`).valueOr("");
+    if (status === "") { return false; }
+    for (const line of status.split("\n")) {
+        if (!line.startsWith("SigIgn:")) { continue; }
+        const hex = line.byteSlice(7, line.byteLength).trim();
+        if (hex.byteLength === 0) { return false; }
+        const last = hex.byteAt(hex.byteLength - 1);
+        // SIGHUP is signal 1 (bit 0 of SigIgn), so the least-significant hex digit is odd.
+        return last === 49u || last === 51u || last === 53u || last === 55u || last === 57u
+            || last === 98u || last === 100u || last === 102u || last === 66u || last === 68u || last === 70u;
+    }
+    return false;
+}
+
+function isLinuxDetachedProc(pid: i64, procs: Vec<LinuxProc>, mySid: i64, myIgnoresHup: bool): bool {
+    let cur = pid;
+    for (const _ of range(0, 8)) {
+        let found: Option<LinuxProc> = undefined;
+        for (const pr of procs) {
+            if (pr.pid === cur) { found = pr; break; }
+        }
+        if (found === undefined) { return false; }
+        if (found!.sid > 0 && mySid > 0 && found!.sid !== mySid) { return true; }
+        if (!myIgnoresHup && linuxIgnoresSighup(found!.pid)) { return true; }
+        if (found!.ppid <= 1 || found!.ppid === cur) { return false; }
+        cur = found!.ppid;
+    }
+    return false;
+}
+
+function collectLinuxProcTree(
+    rootPid: i64, rootStartTick: i64, token: string, myPid: i64, preserveDetached: bool = false
+): Vec<VerifiedPid> {
     let procs: Vec<LinuxProc> = [];
     let roots: Vec<i64> = [];
     // Fail closed for rootPid if startTick was never recorded or changed (PID reuse).
@@ -1535,6 +1580,7 @@ function collectLinuxProcTree(rootPid: i64, rootStartTick: i64, token: string, m
     try { entries = sys.readDir("/proc"); } catch {
         return roots.length > 0 ? [{ pid: rootPid, startTick: rootStartTick, lstart: "" }] : [];
     }
+    let tokenPids: Vec<i64> = [];
     for (const ent of entries) {
         const p = parsePositiveInt(ent.name);
         if (p <= 1 || p === myPid) { continue; }
@@ -1544,10 +1590,16 @@ function collectLinuxProcTree(rootPid: i64, rootStartTick: i64, token: string, m
         procs.push(parsed);
         if (token !== "") {
             const envBytes = sys.readBounded(`/proc/${ent.name}/environ`, 262144).valueOr(b"");
-            if (envBytes.length > 0 && environHasExactEntry(envBytes, needle) && !roots.includes(p)) {
-                roots.push(p);
+            if (envBytes.length > 0 && environHasExactEntry(envBytes, needle) && !tokenPids.includes(p)) {
+                tokenPids.push(p);
             }
         }
+    }
+    const mySid = preserveDetached ? readLinuxStatInfo(myPid).sid : 0;
+    const myIgnoresHup = preserveDetached ? linuxIgnoresSighup(myPid) : false;
+    for (const p of tokenPids) {
+        if (preserveDetached && isLinuxDetachedProc(p, procs, mySid, myIgnoresHup)) { continue; }
+        if (!roots.includes(p)) { roots.push(p); }
     }
     let seen: Vec<i64> = [];
     for (const r of roots) {
@@ -1559,6 +1611,7 @@ function collectLinuxProcTree(rootPid: i64, rootStartTick: i64, token: string, m
         idx += 1;
         for (const proc of procs) {
             if (proc.ppid === cur && proc.pid > 1 && proc.pid !== myPid && !seen.includes(proc.pid)) {
+                if (preserveDetached && isLinuxDetachedProc(proc.pid, procs, mySid, myIgnoresHup)) { continue; }
                 seen.push(proc.pid);
             }
         }
@@ -1577,16 +1630,16 @@ function collectLinuxProcTree(rootPid: i64, rootStartTick: i64, token: string, m
 
 function readLinuxStatInfo(pid: i64): LinuxProc {
     let stat = "";
-    try { stat = sys.readText(`/proc/${pid}/stat`); } catch { return { pid, ppid: 0, startTick: 0 }; }
+    try { stat = sys.readText(`/proc/${pid}/stat`); } catch { return { pid, ppid: 0, sid: 0, startTick: 0 }; }
     let lastClose: i64 = -1;
     for (const i of range(0, stat.byteLength)) {
         if (stat.byteAt(i) === 41u) { lastClose = i; }
     }
-    if (lastClose < 0 || lastClose + 2 >= stat.byteLength) { return { pid, ppid: 0, startTick: 0 }; }
+    if (lastClose < 0 || lastClose + 2 >= stat.byteLength) { return { pid, ppid: 0, sid: 0, startTick: 0 }; }
     const rest = stat.byteSlice(lastClose + 2, stat.byteLength).trim();
     const parts = rest.split(" ");
-    if (parts.length < 20) { return { pid, ppid: 0, startTick: 0 }; }
-    return { pid, ppid: parsePositiveInt(parts[1]), startTick: parseUnsignedStrict(parts[19]) };
+    if (parts.length < 20) { return { pid, ppid: 0, sid: 0, startTick: 0 }; }
+    return { pid, ppid: parsePositiveInt(parts[1]), sid: parsePositiveInt(parts[3]), startTick: parseUnsignedStrict(parts[19]) };
 }
 
 function readLinuxStartTick(pid: i64): i64 {
