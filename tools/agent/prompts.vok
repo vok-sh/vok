@@ -1,0 +1,837 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Interactive permission prompts, policy-judge wiring, MCP elicitation, terminal ask handler,
+// tool hook/policy wrapping, and live TTY stdin/signal controls for `vok agent`.
+import {INT, Signals} from "vok/system";
+import * as Json from "vok/json";
+import {Json as JsonValue} from "vok/json";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import * as Text from "vok/text";
+import * as Agent from "@vok/ai/agent";
+import * as Coding from "@vok/ai/agent/coding";
+import * as Mcp from "@vok/ai/agent/mcp";
+import * as Policy from "@vok/ai/agent/policy";
+import * as Session from "@vok/ai/agent/session";
+import * as Screen from "./screen.vok";
+import * as McpHub from "./mcp.vok";
+import * as Config from "./config.vok";
+
+type PromptChoice = "once" | "session" | "persist" | "decline";
+
+/** What "for the session" or "always" covers: every resource of the action, but one tool of one server for MCP. A
+ * server that puts "*" or "?" in its names gets no rule, as that would cover other servers. */
+export function scopeOf(action: string, resource: string): string {
+    if (action !== "mcp") { return "*"; }
+    return resource.includes("*") || resource.includes("?") ? "-" : resource;
+}
+
+export function askTerminalChoice(
+    decision: Policy.Decision, promptLine: (promptText: string) => Option<string>
+): PromptChoice {
+    const scope = scopeOf(decision.action, decision.resource);
+    const canSave = scope !== "-";
+    const what = decision.action === "mcp" ? McpHub.safeText(`mcp:${scope}`, 160) : decision.action;
+    // Escape untrusted characters without clipping decision.reason so the full command is always shown before approval.
+    const reason = McpHub.safeText(decision.reason);
+    const text = canSave
+        ? `\n[permission] ${reason}\nAllow? [y] once / [a] session '${what}' / [p] always save '${what}' / [N] decline: `
+        : `\n[permission] ${reason}\nAllow? [y] once / [N] decline: `;
+    const next = promptLine(text);
+    const line = next !== undefined ? next!.trim().asciiLowerCase() : "";
+    if (line === "y" || line === "yes") { return "once"; }
+    if (canSave && line === "a") { return "session"; }
+    if (canSave && (line === "p" || line === "always" || line === "save")) { return "persist"; }
+    return "decline";
+}
+
+/** Consumes a single exact-match one-shot network grant for COMMAND (exact bytes, never trimmed), returning whether one was granted. */
+export function consumeExactOneShotNet(oneShotNet: Ref<Vec<string>>, command: string): bool {
+    return Memory.update(oneShotNet, (items: mut Vec<string>): bool => {
+        for (const i of range(0, items.length)) {
+            if (items[i] === command) {
+                let next: Vec<string> = [];
+                for (const j of range(0, items.length)) {
+                    if (j !== i) { next.push(items[j]); }
+                }
+                items = next;
+                return true;
+            }
+        }
+        return false;
+    });
+}
+
+/** Consumes a single exact-match one-shot network grant for COMMAND, returning whether one was granted. */
+export function consumeOneShotNet(oneShotNet: Ref<Vec<string>>, command: string): bool {
+    const trimmed = command.trim();
+    return Memory.update(oneShotNet, (items: mut Vec<string>): bool => {
+        for (const i of range(0, items.length)) {
+            if (items[i] === trimmed) {
+                let next: Vec<string> = [];
+                for (const j of range(0, items.length)) {
+                    if (j !== i) { next.push(items[j]); }
+                }
+                items = next;
+                return true;
+            }
+        }
+        return false;
+    });
+}
+
+const MAX_ELICIT_FIELDS: i64 = 20;
+const MAX_ELICIT_FIELD_NAME_BYTES: i64 = 128;
+const MAX_ELICIT_ATTEMPTS: i64 = 3;
+
+type ParsedElicitField = { ok: bool; value: JsonValue; error: string; };
+
+function isSupportedElicitSchema(schema: JsonValue): bool {
+    if (schema.kind === "null") { return true; }
+    if (!schema.isObject()) { return false; }
+    const propsOpt = schema.get("properties");
+    if (propsOpt === undefined || propsOpt!.kind === "null") { return true; }
+    const props = propsOpt!;
+    if (props.kind !== "object" || props.keys.length > MAX_ELICIT_FIELDS) { return false; }
+    for (let i: i64 = 0; i < props.keys.length; i++) {
+        const name = props.keys[i];
+        const fieldSchema = props.values[i];
+        if (name === "" || name.byteLength > MAX_ELICIT_FIELD_NAME_BYTES || !fieldSchema.isObject()) { return false; }
+        const kind = fieldSchema.field("type").text().trim().asciiLowerCase();
+        if (kind !== "" && kind !== "string" && kind !== "integer" && kind !== "number" && kind !== "boolean") {
+            return false;
+        }
+        if (fieldSchema.get("oneOf") !== undefined || fieldSchema.get("anyOf") !== undefined || fieldSchema.get("allOf") !== undefined) {
+            return false;
+        }
+        const enumOpt = fieldSchema.get("enum");
+        if (enumOpt !== undefined && enumOpt!.kind !== "null") {
+            const enumVal = enumOpt!;
+            if (enumVal.kind !== "array" || enumVal.items.length === 0) { return false; }
+            for (const item of enumVal.items) {
+                if (item.kind !== "string") { return false; }
+            }
+        }
+    }
+    return true;
+}
+
+function isValidElicitDefault(defVal: JsonValue, fieldSchema: JsonValue): bool {
+    const enumItems = fieldSchema.field("enum").list();
+    if (enumItems.length > 0) {
+        return defVal.kind === "string" && enumItems.map(v => v.text()).includes(defVal.text());
+    }
+    const kind = fieldSchema.field("type").text().trim().asciiLowerCase();
+    if (kind === "boolean") { return defVal.kind === "boolean"; }
+    if (kind === "integer" || kind === "number") { return defVal.kind === "number"; }
+    return defVal.kind === "string";
+}
+
+function parseStrictElicitFieldValue(raw: string, propSchema: JsonValue): ParsedElicitField {
+    const kind = propSchema.field("type").text().trim().asciiLowerCase();
+    const trimmed = raw.trim();
+    const enumItems = propSchema.field("enum").list();
+    if (enumItems.length > 0) {
+        const choices = enumItems.map(v => v.text());
+        if (choices.includes(trimmed)) { return { ok: true, value: JsonValue.string(trimmed), error: "" }; }
+        const shown = choices.map(c => McpHub.safeText(c, 40)).join(" | ");
+        return { ok: false, value: JsonValue.null(), error: `choose one of: ${shown}` };
+    }
+    if (kind === "boolean") {
+        const lower = trimmed.asciiLowerCase();
+        if (lower === "y" || lower === "yes" || lower === "true" || lower === "1") {
+            return { ok: true, value: JsonValue.boolean(true), error: "" };
+        }
+        if (lower === "n" || lower === "no" || lower === "false" || lower === "0") {
+            return { ok: true, value: JsonValue.boolean(false), error: "" };
+        }
+        return { ok: false, value: JsonValue.null(), error: "enter yes/no (true/false)" };
+    }
+    if (kind === "integer") {
+        const n = Text.parseI64(trimmed).option();
+        if (n === undefined) { return { ok: false, value: JsonValue.null(), error: "enter a whole integer" }; }
+        return { ok: true, value: Json.ofInteger(n!), error: "" };
+    }
+    if (kind === "number") {
+        const f = Text.parseF64(trimmed);
+        if (f === undefined) { return { ok: false, value: JsonValue.null(), error: "enter a valid number" }; }
+        return { ok: true, value: { kind: "number", value: f! }, error: "" };
+    }
+    return { ok: true, value: JsonValue.string(raw), error: "" };
+}
+
+function runTerminalElicit(
+    req: Mcp.ElicitRequest, promptLine: (promptText: string) => Option<string>
+): Mcp.ElicitResponse {
+    const server = McpHub.safeText(req.server, 80);
+    const msg = McpHub.safeText(req.message, 600);
+    if (req.mode === "url") {
+        const parsedUrl = McpHub.parseElicitUrl(req.url);
+        if (parsedUrl === undefined) {
+            return { action: "decline", content: JsonValue.null() };
+        }
+        const safeHost = McpHub.safeText(parsedUrl!.host, 256);
+        const ans = (promptLine(
+            `\n[mcp:${server}] Server asks you to visit/confirm a URL:\n  Host: ${safeHost}\n  URL: ${parsedUrl!.url}\n  Message: ${msg}\n[mcp:${server}] [a]ccept / [d]ecline / [c]ancel: `
+        ) ?? "").trim().asciiLowerCase();
+        if (ans === "a" || ans === "accept" || ans === "y" || ans === "yes") {
+            return { action: "accept", content: { kind: "object", keys: [], values: [] } };
+        }
+        if (ans === "c" || ans === "cancel") { return { action: "cancel", content: JsonValue.null() }; }
+        return { action: "decline", content: JsonValue.null() };
+    }
+    if (!isSupportedElicitSchema(req.requestedSchema)) {
+        return { action: "decline", content: JsonValue.null() };
+    }
+    const ans = (promptLine(
+        `\n[mcp:${server}] Server question:\n  ${msg}\n[mcp:${server}] Answer this question? [a]ccept / [d]ecline / [c]ancel: `
+    ) ?? "").trim().asciiLowerCase();
+    if (ans === "c" || ans === "cancel") { return { action: "cancel", content: JsonValue.null() }; }
+    if (ans !== "a" && ans !== "accept" && ans !== "y" && ans !== "yes") {
+        return { action: "decline", content: JsonValue.null() };
+    }
+    let keys: Vec<string> = [];
+    let values: Vec<JsonValue> = [];
+    const props = req.requestedSchema.field("properties");
+    if (props.kind === "object") {
+        const reqList = req.requestedSchema.field("required").list().map(v => v.text());
+        for (let i: i64 = 0; i < props.keys.length; i++) {
+            const fieldName = props.keys[i];
+            const fieldSchema = props.values[i];
+            const isReq = reqList.includes(fieldName);
+            const desc = fieldSchema.field("description").text().trim();
+            const enumItems = fieldSchema.field("enum").list();
+            const defVal = fieldSchema.get("default");
+            const hasDefault = defVal !== undefined && defVal!.kind !== "null" && isValidElicitDefault(defVal!, fieldSchema);
+            let hints: Vec<string> = [];
+            if (desc !== "") { hints.push(McpHub.safeText(desc, 120)); }
+            if (enumItems.length > 0) {
+                hints.push(`[${enumItems.map(v => McpHub.safeText(v.text())).join(" | ")}]`);
+            }
+            if (hasDefault) { hints.push(`default=${McpHub.safeText(Json.stringify(defVal!))}`); }
+            const hint = hints.length > 0 ? ` (${hints.join("; ")})` : "";
+            const label = `[mcp:${server}] ${McpHub.safeText(fieldName, 80)}${isReq ? "*" : ""}${hint}: `;
+            let accepted = false;
+            let errorHint = "";
+            for (let attempt: i64 = 0; attempt < MAX_ELICIT_ATTEMPTS; attempt++) {
+                const prefix = errorHint !== "" ? `  [mcp:${server}] Invalid value (${errorHint}).\n  ` : "  ";
+                const reply = promptLine(`${prefix}${label}`);
+                if (reply === undefined) { return { action: "cancel", content: JsonValue.null() }; }
+                const val = reply!;
+                if (val.trim() === "") {
+                    if (hasDefault) {
+                        keys.push(fieldName);
+                        values.push(defVal!);
+                        accepted = true;
+                        break;
+                    }
+                    if (!isReq) { accepted = true; break; }
+                    errorHint = "this field is required";
+                    continue;
+                }
+                const parsed = parseStrictElicitFieldValue(val, fieldSchema);
+                if (!parsed.ok) { errorHint = parsed.error; continue; }
+                keys.push(fieldName);
+                values.push(parsed.value);
+                accepted = true;
+                break;
+            }
+            if (!accepted) { return { action: "cancel", content: JsonValue.null() }; }
+        }
+    }
+    return { action: "accept", content: { kind: "object", keys, values } };
+}
+
+/** Interactive terminal handler for MCP server elicitation questions (form or URL confirmation).
+ * Serializes whole multi-field forms under one lock so concurrent server prompts never interleave. */
+export function makeTerminalElicitHandler(
+    interactive: bool, promptLine: (promptText: string) => Option<string>
+): Mcp.ElicitHandler {
+    const elicitLock = Task.channel<bool>(1);
+    void Task.trySend(elicitLock, true);
+    return (req: Mcp.ElicitRequest): Mcp.ElicitResponse => {
+        if (!interactive) { return { action: "decline", content: JsonValue.null() }; }
+        if (Task.receive(elicitLock) === undefined) { return { action: "cancel", content: JsonValue.null() }; }
+        let out: Mcp.ElicitResponse = { action: "cancel", content: JsonValue.null() };
+        try {
+            out = runTerminalElicit(req, promptLine);
+        } finally {
+            void Task.trySend(elicitLock, true);
+        }
+        return out;
+    };
+}
+
+
+/** Wraps TOOLS so read-only calls pass through `approve` when GATEREADONLY is true, and runs PostToolUse hooks after each tool call. */
+export function wrapToolsForHooksAndPolicy(
+    tools: Vec<Agent.Tool>, hooks: Vec<Policy.Hook>, workDir: string, gateReadOnly: bool
+): Vec<Agent.Tool> {
+    const hasPost = hooks.some(h => h.event === "PostToolUse");
+    if (!hasPost && !gateReadOnly) { return tools; }
+    let out: Vec<Agent.Tool> = [];
+    for (const t of tools) {
+        let wrapped = gateReadOnly ? { ...t, requiresApproval: true } : t;
+        if (hasPost) {
+            const inner = wrapped.run;
+            const toolName = wrapped.name;
+            wrapped = {
+                ...wrapped,
+                run: (arguments: string): string throws string => {
+                    const result = inner(arguments);
+                    const payload = Json.stringify({
+                        kind: "object",
+                        keys: ["event", "tool", "arguments", "output", "cwd"],
+                        values: [
+                            JsonValue.string("PostToolUse"), JsonValue.string(toolName),
+                            JsonValue.string(arguments), JsonValue.string(Text.clip(result, 8000)),
+                            JsonValue.string(workDir)
+                        ]
+                    });
+                    const hookRes = Policy.runHooks(hooks, "PostToolUse", toolName, payload, workDir);
+                    return hookRes.output !== "" ? `${result}\n\n[PostToolUse hook]\n${hookRes.output}` : result;
+                }
+            };
+        }
+        out.push(wrapped);
+    }
+    return out;
+}
+
+function matchChoiceToken(raw: string, choices: Vec<Coding.AskOption>): Option<string> {
+    const clean = raw.trim();
+    if (clean === "") { return undefined; }
+    const n = Text.parseI64(clean).option();
+    if (n !== undefined && n! >= 1 && n! <= choices.length) {
+        return choices[n! - 1].label;
+    }
+    const low = clean.asciiLowerCase();
+    for (const c of choices) {
+        if (c.label.asciiLowerCase() === low) { return c.label; }
+    }
+    return undefined;
+}
+
+/** Parses one line of terminal input for a `Coding.AskQuestion` into an `AskAnswer`, or undefined to re-prompt. */
+export function parseAskLine(q: Coding.AskQuestion, rawLine: Option<string>): Option<Coding.AskAnswer> {
+    if (rawLine === undefined) { return { selected: [], cancelled: true }; }
+    const trimmed = rawLine!.trim();
+    const low = trimmed.asciiLowerCase();
+    if (trimmed === "" || low === "cancel" || low === ":q") {
+        return { selected: [], cancelled: true };
+    }
+    if (q.multiSelect) {
+        const parts = trimmed.split(",");
+        let picked: Vec<string> = [];
+        let allMatched = parts.length > 0;
+        for (const p of parts) {
+            const m = matchChoiceToken(p, q.choices);
+            if (m === undefined) { allMatched = false; break; }
+            if (!picked.includes(m!)) { picked.push(m!); }
+        }
+        if (allMatched && picked.length > 0) { return { selected: picked }; }
+        if (q.allowFreeText) { return { selected: [], freeText: trimmed }; }
+        return undefined;
+    }
+    const one = matchChoiceToken(trimmed, q.choices);
+    if (one !== undefined) { return { selected: [one!] }; }
+    if (q.allowFreeText) { return { selected: [], freeText: trimmed }; }
+    return undefined;
+}
+
+export function makeTerminalAskHandler(
+    promptLine: (promptText: string) => Option<string>, mode: Screen.ScreenMode
+): Coding.AskHandler {
+    return (q: Coding.AskQuestion): Coding.AskAnswer throws string => {
+        const labels = q.choices.map(c => c.label);
+        const descs = q.choices.map(c => c.description ?? "");
+        const text = Screen.formatAskQuestion(q.question, labels, descs, q.multiSelect, q.allowFreeText, mode);
+        for (const attempt of range(0, 3)) {
+            const line = promptLine(attempt === 0 ? text : `Please pick 1-${q.choices.length} (or press Enter to cancel): `);
+            const parsed = parseAskLine(q, line);
+            if (parsed !== undefined) { return parsed!; }
+        }
+        return { selected: [], cancelled: true };
+    };
+}
+
+const POLICY_JUDGE_TIMEOUT_MS: i64 = 15000;
+
+function resolvePolicyJudgeModel(opts: Config.Options, spec: string): Agent.Model throws string {
+    const clean = spec.trim();
+    if (clean === "") { throw "empty policy judge model spec"; }
+    const r = Agent.route(clean);
+    if (r.place !== "") {
+        return Config.resolveModel({ ...opts, url: "", model: clean, effort: "" });
+    }
+    if (opts.url !== "") {
+        return Config.resolveModel({ ...opts, model: clean, effort: "" });
+    }
+    if (opts.model !== "") {
+        const parentRoute = Agent.route(opts.model);
+        if (parentRoute.place === "at" && parentRoute.address !== "") {
+            return Config.resolveModel({ ...opts, model: `${clean}@${parentRoute.address}`, effort: "" });
+        }
+        if (parentRoute.place !== "") {
+            return Config.resolveModel({ ...opts, model: `${parentRoute.place}:${clean}`, effort: "" });
+        }
+    }
+    return Config.resolveModel({ ...opts, model: clean, effort: "" });
+}
+
+export function makePolicyJudgeCaller(opts: Config.Options, cfg: Policy.Config): Option<Policy.JudgeCaller> {
+    const spec = opts.policyJudge !== "" ? opts.policyJudge : (cfg.policyJudge ?? "");
+    if (spec.trim() === "") { return undefined; }
+    let judgeModel: Agent.Model;
+    try {
+        judgeModel = resolvePolicyJudgeModel(opts, spec);
+    } catch (why) {
+        if (opts.json) {
+            Config.emitJson(["type", "text"], [JsonValue.string("status"), JsonValue.string(`policy judge disabled (${why})`)]);
+        } else {
+            Config.writeStderr(`[policy-judge] unavailable (failing closed to ask): ${Screen.sanitizeTerminal(why)}\n`);
+        }
+        return undefined;
+    }
+    const fixedModel = judgeModel;
+    const schema = Json.parse(
+        "{\"type\":\"object\",\"properties\":{\"allow\":{\"type\":\"boolean\"},\"reason\":{\"type\":\"string\"}},\"required\":[\"allow\",\"reason\"]}"
+    )!;
+    return (systemPrompt: string, payloadJson: string): string throws string => {
+        const work = Task.promiseOfThrowing((): string throws string => {
+            let ja = Agent.agent(fixedModel, systemPrompt, []);
+            ja.rounds = 2;
+            ja.compactAt = 0;
+            return Agent.askSchema(ja, payloadJson, schema, (_p: Agent.Piece): void => {});
+        });
+        const got: Option<string> = work.within(POLICY_JUDGE_TIMEOUT_MS, (): string => "policy judge timed out");
+        if (got === undefined) { throw "policy judge timed out"; }
+        return got!;
+    };
+}
+
+function rawBashCommand(toolName: string, rawArgs: string, fallback: string): string {
+    if (toolName !== "bash") { return fallback; }
+    try {
+        const parsed = Json.parse(rawArgs);
+        if (parsed.isObject()) {
+            const cmd = parsed.get("command");
+            if (cmd !== undefined && cmd!.kind === "string") { return cmd!.text(); }
+        }
+    } catch { /* fall back to classified resource */ }
+    return fallback;
+}
+
+function compactMcpArgs(rawArgs: string): string {
+    const trimmed = rawArgs.trim();
+    if (trimmed === "") { return ""; }
+    try { return Json.stringify(Json.parse(trimmed)); } catch { return trimmed; }
+}
+
+function emitJudgeAllowed(opts: Config.Options, d: Policy.Decision, rawArgs: string, outcome: Policy.JudgeOutcome): void {
+    const mcpArgs = d.action === "mcp" ? compactMcpArgs(rawArgs) : "";
+    if (opts.json) {
+        let keys: Vec<string> = ["type", "decision", "action", "resource", "reason", "count", "limit"];
+        let vals: Vec<JsonValue> = [
+            JsonValue.string("policy_judge"),
+            JsonValue.string("allow"),
+            JsonValue.string(d.action),
+            JsonValue.string(d.resource),
+            JsonValue.string(outcome.reason),
+            Json.ofInteger(outcome.usedAllows),
+            Json.ofInteger(Policy.MAX_JUDGE_ALLOWS_PER_RUN)
+        ];
+        if (mcpArgs !== "") {
+            keys.push("arguments");
+            vals.push(JsonValue.string(mcpArgs));
+        }
+        Config.emitJson(keys, vals);
+    } else {
+        const safeRes = McpHub.safeText(d.resource, 160);
+        const safeArgs = mcpArgs !== "" ? ` ${McpHub.safeText(mcpArgs, 160)}` : "";
+        const safeReason = McpHub.safeText(outcome.reason, 160);
+        Config.writeStderr(Screen.sanitizeTerminal(`[policy-judge allowed (${outcome.usedAllows}/${Policy.MAX_JUDGE_ALLOWS_PER_RUN}) ${d.action}: ${safeRes}${safeArgs} — ${safeReason}]\n`));
+    }
+}
+
+export function makeApprover(
+    opts: Config.Options, workDir: string, toolsRef: Ref<Vec<Agent.Tool>>, policyRef: Ref<Policy.Policy>,
+    oneShotNet: Ref<Vec<string>>, interactivePrompt: bool, promptLine: (promptText: string) => Option<string>,
+    hooks: Vec<Policy.Hook>, mcp: McpHub.Hub, isPlanOnly: () => bool,
+    judgeCaller: Option<Policy.JudgeCaller> = undefined,
+    judgeBudget: Option<Ref<i64>> = undefined
+): (c: Agent.Call) => string {
+    return (c: Agent.Call): string => {
+        if (hooks.some(h => h.event === "PreToolUse")) {
+            const payload = Json.stringify({
+                kind: "object",
+                keys: ["event", "tool", "arguments", "cwd"],
+                values: [JsonValue.string("PreToolUse"), JsonValue.string(c.name), JsonValue.string(c.arguments), JsonValue.string(workDir)]
+            });
+            const pre = Policy.runHooks(hooks, "PreToolUse", c.name, payload, workDir);
+            if (pre.output !== "") {
+                if (opts.json) { Config.emitJson(["type", "event", "output"], [JsonValue.string("hook"), JsonValue.string("PreToolUse"), JsonValue.string(pre.output)]); }
+                else { Config.writeStderr(`[hook PreToolUse] ${Screen.sanitizeTerminal(pre.output)}\n`); }
+            }
+            if (pre.blocked) {
+                if (opts.json) {
+                    Config.emitJson(["type", "event", "tool", "reason"], [JsonValue.string("hook_blocked"), JsonValue.string("PreToolUse"), JsonValue.string(c.name), JsonValue.string(pre.reason)]);
+                } else {
+                    Config.writeStderr(`[hook blocked ${Screen.sanitizeTerminal(c.name)}: ${Screen.sanitizeTerminal(pre.reason)}]\n`);
+                }
+                return `Blocked by PreToolUse hook: ${pre.reason}`;
+            }
+        }
+        const matchedTool = Memory.load(toolsRef).find(t => t.name === c.name);
+        const readOnly = matchedTool !== undefined ? matchedTool!.readOnly : false;
+        const curPolicy = Memory.load(policyRef);
+        const checks = Policy.classifyCall(workDir, c.name, c.arguments, readOnly, Policy.isKernelOfflineForPolicy(curPolicy));
+        for (const ch of checks) {
+            if (ch.action === "malformed") {
+                const msg = `Invalid arguments for ${c.name}: ${ch.reason}. Fix the arguments to match the tool schema and retry.`;
+                if (opts.json) {
+                    Config.emitJson(["type", "action", "decision", "reason"], [JsonValue.string("permission"), JsonValue.string("malformed"), JsonValue.string("invalid_arguments"), JsonValue.string(ch.reason)]);
+                }
+                return msg;
+            }
+        }
+        if (isPlanOnly()) {
+            for (const ch of checks) {
+                if (ch.action === "write" || ch.action === "external_write" || ch.action === "delete"
+                    || ch.action === "net" || (ch.action === "mcp" && !readOnly)) {
+                    const reason = "Blocked in read-only plan mode (use /plan off to allow changes).";
+                    if (opts.json) {
+                        Config.emitJson(["type", "action", "decision", "reason"], [JsonValue.string("permission"), JsonValue.string(ch.action), JsonValue.string("plan_only_denied"), JsonValue.string(reason)]);
+                    } else {
+                        Config.writeStderr(`[plan] ${reason}\n`);
+                    }
+                    return reason;
+                }
+            }
+        }
+        let asks: Vec<Policy.Decision> = [];
+        for (const ch of checks) {
+            const d = Policy.evaluate(curPolicy, ch.action, ch.resource, ch.reason);
+            if (d.effect === "deny") {
+                if (opts.json) {
+                    Config.emitJson(["type", "action", "decision", "reason"], [JsonValue.string("permission"), JsonValue.string(d.action), JsonValue.string("deny"), JsonValue.string(d.reason)]);
+                } else if (d.action === "external_write" && curPolicy.sandboxed) {
+                    Config.writeStderr(`[sandbox] ${Screen.sanitizeTerminal(d.reason)}\n`);
+                }
+                return d.action === "external_write" && curPolicy.sandboxed ? d.reason : Agent.DECLINED;
+            }
+            if (d.effect === "ask") { asks.push(d); }
+        }
+        let grantedOneShotNet: Vec<string> = [];
+        for (const d of asks) {
+            if (Policy.evaluate(Memory.load(policyRef), d.action, d.resource, d.reason).effect === "allow") { continue; }
+            if (judgeCaller !== undefined && judgeBudget !== undefined) {
+                const outcome = Policy.evaluateWithJudge(
+                    d, c.name, c.arguments, workDir, curPolicy.sandboxed, isPlanOnly(), judgeBudget!, judgeCaller!
+                );
+                if (outcome.allow) {
+                    if (d.action === "net") {
+                        const netKey = rawBashCommand(c.name, c.arguments, d.resource);
+                        Memory.update(oneShotNet, (items: mut Vec<string>): bool => { items.push(netKey); return true; });
+                        grantedOneShotNet.push(netKey);
+                    }
+                    emitJudgeAllowed(opts, d, c.arguments, outcome);
+                    continue;
+                }
+            }
+            if (!interactivePrompt) {
+                if (opts.json) {
+                    Config.emitJson(["type", "action", "decision", "reason"], [JsonValue.string("permission"), JsonValue.string(d.action), JsonValue.string("declined_noninteractive"), JsonValue.string(d.reason)]);
+                } else {
+                    Config.writeStderr(`[permission denied in non-interactive mode: ${Screen.sanitizeTerminal(d.reason)}; pass --allow ${d.action}]\n`);
+                }
+                for (const cmd of grantedOneShotNet) { void consumeExactOneShotNet(oneShotNet, cmd); }
+                return Agent.DECLINED;
+            }
+            const choice = askTerminalChoice(d, promptLine);
+            if (choice === "decline") {
+                for (const cmd of grantedOneShotNet) { void consumeExactOneShotNet(oneShotNet, cmd); }
+                return Agent.DECLINED;
+            }
+            if (choice === "session" || choice === "persist") {
+                const scope = scopeOf(d.action, d.resource);
+                Memory.update(policyRef, (p: mut Policy.Policy): bool => {
+                    Policy.allowForSession(p, d.action, scope);
+                    return true;
+                });
+                if (choice === "persist") {
+                    // A saved MCP rule is for the definition that was asked about, not for any server of that name.
+                    const of = d.action === "mcp" ? McpHub.serverOf(mcp, d.resource) : undefined;
+                    try {
+                        if (d.action === "mcp" && of === undefined) { throw "no MCP server of that name in this session"; }
+                        Policy.saveRule(opts.configPath, { action: d.action, resource: scope, effect: "allow", of });
+                        Config.writeStderr(Screen.sanitizeTerminal(`[saved permission: allow ${d.action}:${scope}]\n`));
+                    } catch (e) {
+                        Config.writeStderr(`[warning] could not save permission: ${e}\n`);
+                    }
+                }
+            } else if (d.action === "net") {
+                const netKey = rawBashCommand(c.name, c.arguments, d.resource);
+                Memory.update(oneShotNet, (items: mut Vec<string>): bool => { items.push(netKey); return true; });
+                grantedOneShotNet.push(netKey);
+            }
+        }
+        return Agent.RUN;
+    };
+}
+
+
+export type IdleInput =
+    | { kind: "line"; text: string }
+    | { kind: "wake" };
+
+export type LiveControls = {
+    stopCell: Task.Cell<bool>;
+    steerQueue: Ref<Vec<string>>;
+    turnActive: Task.Atomic;
+    onBtw: Ref<Option<(query: string) => void>>;
+    readIdle: () => Option<string>;
+    readIdleEvent: () => Option<IdleInput>;
+    triggerWake: () => void;
+    waitBtw: () => void;
+    promptPerm: (promptText: string) => Option<string>;
+    close: () => void;
+};
+
+export function drainSteer(q: Ref<Vec<string>>): Vec<Agent.Message> {
+    let taken: Vec<string> = [];
+    Memory.update(q, (items: mut Vec<string>): bool => {
+        taken = items;
+        items = [];
+        return true;
+    });
+    return taken.map((text): Agent.Message => ({ role: "user", content: text }));
+}
+
+export function drainSteerAndPeers(q: Ref<Vec<string>>, storeDir: string, peerIdRef: Ref<string>): Vec<Agent.Message> {
+    let out = drainSteer(q);
+    const peerMsgs = Session.drainPeerInbox(storeDir, Memory.load(peerIdRef));
+    if (peerMsgs.length > 0) {
+        out.push({ role: "user", content: Session.formatPeerMessages(peerMsgs) });
+    }
+    return out;
+}
+
+function wakeActivePerm(slot: Ref<Option<Task.Channel<Option<string>>>>, value: Option<string>): bool {
+    const ch = Memory.load(slot);
+    if (ch === undefined) { return false; }
+    void Task.trySend(ch!, value);
+    return true;
+}
+
+function dispatchActiveTurnLine(
+    line: string, asJson: bool, stopCell: Task.Cell<bool>, steerQueue: Ref<Vec<string>>,
+    onBtw: Ref<Option<(query: string) => void>>, btwInFlight: Task.Atomic, btwDone: Task.Cell<i64>,
+    idleCh: Task.Channel<Option<IdleInput>>
+): void {
+    const trimmed = line.trim();
+    if (trimmed === "/stop" || trimmed === "/cancel") {
+        void stopCell.store(true);
+        if (!asJson) { Config.writeStderr("\n[stopping current turn...]\n"); }
+    } else if (trimmed === "/btw" || trimmed.startsWith("/btw ")) {
+        const q = trimmed.byteLength > 5 ? trimmed.byteSlice(5, trimmed.byteLength).trim() : "";
+        if (q === "") {
+            if (!asJson) { Config.writeStderr("usage: /btw QUESTION\n"); }
+        } else {
+            const handler = Memory.load(onBtw);
+            if (handler !== undefined) {
+                const fn = handler!;
+                void btwInFlight.fetchAdd(1);
+                void Task.spawn((): i64 => {
+                    try { fn(q); }
+                    finally {
+                        const rem = btwInFlight.fetchAdd(-1) - 1;
+                        if (rem <= 0) { void btwDone.store(btwDone.load() + 1); }
+                    }
+                    return 0;
+                });
+            } else {
+                void Task.trySend(idleCh, { kind: "line", text: line });
+            }
+        }
+    } else if (trimmed.startsWith("/steer ")) {
+        const msg = trimmed.byteSlice(7, trimmed.byteLength).trim();
+        if (msg !== "") {
+            Memory.update(steerQueue, (items: mut Vec<string>): bool => { items.push(msg); return true; });
+            if (!asJson) { Config.writeStderr("[steering queued]\n"); }
+        }
+    } else if (trimmed !== "" && !trimmed.startsWith("/")) {
+        Memory.update(steerQueue, (items: mut Vec<string>): bool => { items.push(trimmed); return true; });
+        if (!asJson) { Config.writeStderr("[steering queued]\n"); }
+    } else if (trimmed !== "") {
+        void Task.trySend(idleCh, { kind: "line", text: line });
+    }
+}
+
+export function startInteractiveControls(isTty: bool, asJson: bool): LiveControls {
+    const stopCell = Task.cell(false);
+    const steerQueue = Memory.create<Vec<string>>([]);
+    const turnActive = Task.atomic(0);
+    const onBtw = Memory.create<Option<(query: string) => void>>(undefined);
+    const permLock = Task.channel<bool>(1);
+    void Task.send(permLock, true);
+    if (!isTty) {
+        let sharedLines = sys.stdin()!.lines();
+        const readSync = (): Option<string> => {
+            try { return sharedLines.next(); } catch { return undefined; }
+        };
+        const promptSync = (promptText: string): Option<string> => {
+            if (Task.receive(permLock) === undefined) { return undefined; }
+            try { Config.writeStderr(promptText); return readSync(); }
+            finally { void Task.trySend(permLock, true); }
+        };
+        return {
+            stopCell, steerQueue, turnActive, onBtw,
+            readIdle: readSync,
+            readIdleEvent: (): Option<IdleInput> => {
+                const l = readSync();
+                return l !== undefined ? { kind: "line", text: l! } : undefined;
+            },
+            triggerWake: (): void => {},
+            waitBtw: (): void => {},
+            promptPerm: promptSync, close: (): void => { void Task.close(permLock); }
+        };
+    }
+    const idleCh = Task.channel<Option<IdleInput>>(64);
+    const wakePending = Task.atomic(0);
+    const btwInFlight = Task.atomic(0);
+    const btwDone = Task.cell<i64>(0);
+    const activePermSlot = Memory.create<Option<Task.Channel<Option<string>>>>(undefined);
+    const closedFlag = Task.atomic(0);
+    const readerTask = Task.spawn((): i64 => {
+        let lines = sys.stdin()!.lines();
+        while (closedFlag.load() === 0) {
+            let line: Option<string> = undefined;
+            try { line = lines.next(); } catch { line = undefined; }
+            if (line === undefined) {
+                void stopCell.store(true);
+                void wakeActivePerm(activePermSlot, undefined);
+                void Task.close(idleCh);
+                break;
+            }
+            if (wakeActivePerm(activePermSlot, line)) { continue; }
+            if (turnActive.load() !== 0) {
+                dispatchActiveTurnLine(line!, asJson, stopCell, steerQueue, onBtw, btwInFlight, btwDone, idleCh);
+                continue;
+            }
+            void Task.send(idleCh, { kind: "line", text: line! });
+        }
+        return 0;
+    });
+    let sigHandle: Option<Signals> = undefined;
+    try { sigHandle = sys.signals([INT]); } catch { sigHandle = undefined; }
+    let sigTask: Option<Task.Task<i64>> = undefined;
+    if (sigHandle !== undefined) {
+        const s = sigHandle!;
+        sigTask = Task.spawn((): i64 => {
+            while (closedFlag.load() === 0) {
+                let got: i64 = -1;
+                try { got = s.next(); } catch { break; }
+                if (got < 0) { break; }
+                if (turnActive.load() !== 0) {
+                    void stopCell.store(true);
+                    void wakeActivePerm(activePermSlot, undefined);
+                    if (!asJson) { Config.writeStderr("\n[stopping on Ctrl-C...]\n"); }
+                } else {
+                    void stopCell.store(true);
+                    void wakeActivePerm(activePermSlot, undefined);
+                    void closedFlag.store(1);
+                    void Task.close(idleCh);
+                    break;
+                }
+            }
+            return 0;
+        });
+    }
+    const promptPerm = (promptText: string): Option<string> => {
+        // Serialize concurrent permission prompts (e.g. parallel helpers) and allocate a fresh 1-shot reply channel
+        // so stale input lines can never auto-approve a future prompt and Ctrl-C immediately unblocks waiting prompts.
+        if (Task.receive(permLock) === undefined) { return undefined; }
+        if (stopCell.load()) {
+            void Task.trySend(permLock, true);
+            return undefined;
+        }
+        const replyCh = Task.channel<Option<string>>(1);
+        Memory.store(activePermSlot, replyCh);
+        try {
+            Config.writeStderr(promptText);
+            const got = Task.receive(replyCh);
+            return got !== undefined ? got! : undefined;
+        } finally {
+            Memory.store(activePermSlot, undefined);
+            void Task.close(replyCh);
+            void Task.trySend(permLock, true);
+        }
+    };
+    const readIdleEvent = (): Option<IdleInput> => {
+        if (closedFlag.load() !== 0) { return undefined; }
+        const got = Task.receive(idleCh);
+        if (got === undefined || got! === undefined) { return undefined; }
+        const ev = got!!;
+        if (ev.kind === "wake") { void wakePending.store(0); }
+        return ev;
+    };
+    const triggerWake = (): void => {
+        if (closedFlag.load() !== 0 || turnActive.load() !== 0) { return; }
+        if (wakePending.compareExchange(0, 1)) {
+            if (!Task.trySend(idleCh, { kind: "wake" })) { void wakePending.store(0); }
+        }
+    };
+    const waitBtw = (): void => {
+        const deadline = Task.now() + 10_000;
+        while (btwInFlight.load() > 0) {
+            const ver = btwDone.version();
+            if (btwInFlight.load() <= 0) { break; }
+            const left = deadline - Task.now();
+            if (left <= 0) { break; }
+            void btwDone.wait(ver, left);
+        }
+    };
+    return {
+        stopCell, steerQueue, turnActive, onBtw,
+        readIdle: (): Option<string> => {
+            while (closedFlag.load() === 0) {
+                const ev = readIdleEvent();
+                if (ev === undefined) { return undefined; }
+                if (ev!.kind === "line") { return ev!.text; }
+            }
+            return undefined;
+        },
+        readIdleEvent,
+        triggerWake,
+        waitBtw,
+        promptPerm,
+        close: (): void => {
+            void closedFlag.store(1);
+            void wakeActivePerm(activePermSlot, undefined);
+            if (sigHandle !== undefined) { void sigHandle!.dispose(); }
+            void Task.close(idleCh);
+            void Task.close(permLock);
+            if (sigTask !== undefined) { void Task.cancel(sigTask!); }
+            void Task.cancel(readerTask);
+        }
+    };
+}
+
+
+export function makeMcpConsentPrompt(
+    controls: LiveControls, stdinTty: bool, stderrTty: bool, json: bool
+): Option<(prompt: Mcp.ConsentPrompt) => bool> {
+    // A project's server starts a program: only a person at a terminal can allow one.
+    if (!stdinTty || !stderrTty || json) { return undefined; }
+    return (prompt: Mcp.ConsentPrompt): bool => {
+        if (controls.stopCell.load()) { return false; }
+        const what = McpHub.asWritten(prompt.server);
+        const again = prompt.changed ? " (changed since you allowed it)" : "";
+        const answer = controls.promptPerm(
+            Screen.sanitizeTerminal(`\n[mcp] This project wants to use the server "${prompt.server.name}"${again}:\n  ${what}\n  ${prompt.notice}\nAllow it for this project? [y] yes / [N] no: `));
+        return (answer ?? "").trim().asciiLowerCase() === "y";
+    };
+}
+
