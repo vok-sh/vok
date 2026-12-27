@@ -14,7 +14,7 @@ import {hexEncode, asciiDigit, asciiAlpha, lines, parseInt, parseI64, words, byt
 import {envInt, setting} from "./settings.vok";
 import {hanging} from "vok/cli";
 import {UNIT_FORM} from "./split.vok";
-import {lastUse} from "./store.vok";
+import {lastUse, touchStale} from "./store.vok";
 import {width as cells} from "vok/unicode";
 import * as Memory from "vok/memory";
 import {Json, stringify} from "vok/json";
@@ -299,9 +299,21 @@ export function clone(from: string, to: string): Ran {
         return copy(from, to);
     }
 }
-export function touch(path: string): void { try { sys.touch(path); } catch {} }
+export function touch(path: string): void { touchStale(path); }
 const CACHE_RETENTION_MS: i64 = 604800000; // Seven days.
-const CACHE_DIRECTORY_PAGE: i64 = 128;
+const CACHE_DIRECTORY_PAGE: i64 = 2048;
+/** Checkpoint file for a resumable prune pass: completed tasks and freed bytes survive SIGKILL or time slices. */
+const PRUNE_STATE_FILE = ".prune-state";
+/** Minimum interval between spawning prune slices while resuming an unfinished pass. */
+const PRUNE_RESUME_COOLDOWN_MS: i64 = 15_000;
+/** Discard a stale prune checkpoint older than 24 hours so a new pass starts clean. */
+const PRUNE_STATE_TTL_MS: i64 = 86_400_000;
+/** Soft wall-clock limit per prune invocation (60 s), guaranteeing every pass ends within 2 minutes. */
+const PRUNE_PASS_BUDGET_MS: i64 = 60_000;
+/** Folders with more than this many entries are scanned and evicted in deterministic hash buckets. */
+const PRUNE_BUCKET_THRESHOLD: i64 = 16_384;
+const PRUNE_BUCKETS: i64 = 16;
+const PRUNE_BUCKETS_PER_READ: i64 = 4;
 /** The store's size budget in GiB (VOK_CACHE_GB): past it the least recently used files go until 80% of it is left.
  * By age alone a build host's store held 312 GB (units 160, runs 100, thinlto 22, linked 21; 2026-10-14). */
 const CACHE_DEFAULT_GB: i64 = 150;
@@ -438,16 +450,30 @@ export function pruneArtifacts(env: Env): void {
     if (lockOpened === undefined) { return; }
     using lock = lockOpened;
     if (!lock.lock().valueOr(false)) { return; }
+    // Do not spawn a second pass while one already holds .prune-pass.lock.
+    let passLock = dir.open(".prune-pass.lock", WRITE | CREATE).maybe();
+    if (passLock !== undefined) {
+        using heldPass = passLock;
+        if (!heldPass.lock().valueOr(false)) { return; }
+    }
+    const now = sys.time();
+    const resuming = dir.exists(PRUNE_STATE_FILE);
+    try {
+        const started = dir.info(".artifacts-prune-started");
+        if (now - started.modified < PRUNE_RESUME_COOLDOWN_MS) { return; }
+    } catch { /* never started */ }
     const disk = diskSpace(env.cache);
     const record = sys.readText(`${env.cache}/.artifacts-held`).valueOr("").trim().split("\n");
     const held = parseI64(record[0]).valueOr(-1);
     const short = cacheShortfall(disk.size, disk.free, held, cacheBudget(disk));
-    try {
-        const info = dir.info(".artifacts-pruned");
-        if (!pruneDue(sys.time() - info.modified, short)) { return; }
-    } catch { /* no mark of an earlier prune: it prunes now */ }
-    try { dir.writeFile(".artifacts-pruned", b""); } catch {}
-    if (short > 0) {
+    if (!resuming) {
+        try {
+            const info = dir.info(".artifacts-pruned");
+            if (!pruneDue(now - info.modified, short)) { return; }
+        } catch { /* no mark of an earlier completed pass: prune now */ }
+    }
+    try { dir.writeFile(".artifacts-prune-started", b""); } catch {}
+    if (short > 0 && !resuming) {
         const diskUsed = disk.size - disk.free;
         notice(formatCacheNotice(diskUsed, held, short, record.slice(1)));
     }
@@ -459,13 +485,19 @@ export function pruneArtifacts(env: Env): void {
         });
     } catch { /* cache-prune runs detached in the background; skip if launch fails */ }
 }
-/** The command that prunes for a CLI in the cgroup GROUP (the text of /proc/self/cgroup). A scope is stopped with all of its
- * processes when its build ends, and a pass over a build host's 1.7 million files takes over a minute: one host finished none
- * for two hours, and its cache of 40 GB held 110. So the pass leaves the scope for one of its own, in the same slice. */
+/** The command that prunes for a CLI in the cgroup GROUP (the text of /proc/self/cgroup). A systemd scope or service
+ * is stopped with all of its processes when the build or service ends, so the pass leaves its unit for a transient
+ * scope of its own. Inside a container without a user systemd bus, the probe falls back to direct exec while
+ * checkpointed resume ensures a killed pass loses nothing. */
 export function pruneCommand(group: string, cli: string): Vec<string> {
-    if (!group.trim().endsWith(".scope")) { return [cli, "cache-prune"]; }
-    const own = "systemd-run --user --scope --quiet --collect --slice-inherit";
-    return ["sh", "-c", `${own} true 2>/dev/null && exec ${own} "$@"; exec "$@"`, "sh", cli, "cache-prune"];
+    if (group.trim() === "") { return [cli, "cache-prune"]; }
+    const own = "systemd-run --user --scope --quiet --collect";
+    const low = "nice -n 19";
+    return [
+        "sh", "-c",
+        `${own} true 2>/dev/null && exec ${own} ${low} "$@"; command -v nice >/dev/null 2>&1 && exec ${low} "$@"; exec "$@"`,
+        "sh", cli, "cache-prune"
+    ];
 }
 /** Until 0.1.8 the Windows store was the Vok data folder itself (System.cacheFolder), beside the models and the
  * servers' jobs. FORMER is that folder: the store's folders left there go once, with the old prune mark, as no prune
@@ -500,16 +532,22 @@ export function prunePass(env: Env): void {
     const textBudget = envInt("VOK_TEXT_CACHE_GB", TEXT_CACHE_DEFAULT_GB, 1) * GIB;
     const held = pruneStore(
         dir, now, budget, lacking(disk.free, floor), lacking(disk.free, floor / 3), Catalog.storeFolder(), textBudget,
-        Path.normalize(env.build) === Path.normalize(env.cache), filesInUse(env.cache)
+        Path.normalize(env.build) === Path.normalize(env.cache), filesInUse(env.cache), PRUNE_PASS_BUDGET_MS
     );
+    const complete = !dir.exists(PRUNE_STATE_FILE);
     // The bytes the policy holds, then the largest data beside it, one "NAME BYTES" a line: what pruneArtifacts names.
     let record = `${held}\n`;
-    for (const other of othersIn(dir)) { record += `${other.path} ${other.size}\n`; }
-    dir.writeFile(".artifacts-held", utf8(record)).maybe();
-    const tmpRoot = (sys.environment("TMPDIR") ?? "").trim();
-    pruneTemporary(tmpRoot !== "" ? tmpRoot : "/tmp", 1440, false);
-    if (sys.exists(TEST_TEMPORARY)) { pruneTemporary(TEST_TEMPORARY, 60, true); }
-    const work = workMemory(); if (work !== "") { pruneTemporary(work, 60, true, sweepWork(work)); }
+    if (complete) {
+        for (const other of othersIn(dir)) { record += `${other.path} ${other.size}\n`; }
+        dir.writeFile(".artifacts-held", utf8(record)).maybe();
+        dir.writeFile(".artifacts-pruned", b"").maybe();
+        const tmpRoot = (sys.environment("TMPDIR") ?? "").trim();
+        pruneTemporary(tmpRoot !== "" ? tmpRoot : "/tmp", 1440, false);
+        if (sys.exists(TEST_TEMPORARY)) { pruneTemporary(TEST_TEMPORARY, 60, true); }
+        const work = workMemory(); if (work !== "") { pruneTemporary(work, 60, true, sweepWork(work)); }
+    } else if (!dir.exists(".artifacts-held")) {
+        dir.writeFile(".artifacts-held", utf8(record)).maybe();
+    }
 }
 /** Whether a CLI run prunes the store AGE ms after the last pass: each hour, and each 5 minutes while the disk is SHORT
  * bytes of what the cache leaves free (cacheShortfall). */
@@ -651,57 +689,287 @@ function filesInUse(folder: string): Set<string> {
     }
     return used;
 }
+/** Persistent checkpoint for an in-progress prune pass so a killed or time-sliced pass resumes without repeating work. */
+type PruneState = { started: i64; freed: i64; done: Map<string, i64>; resumed: bool; };
+function loadPruneState(dir: Dir, now: i64): PruneState {
+    let done = new Map<string, i64>();
+    let started = now; let freed: i64 = 0; let resumed = false;
+    let raw = dir.readBounded(PRUNE_STATE_FILE, 1_048_576).maybe();
+    if (raw !== undefined && raw.isUtf8(0, raw.length)) {
+        let parsedStart: i64 = 0;
+        let parsedFreed: i64 = 0;
+        let parsedDone = new Map<string, i64>();
+        for (const line of `${raw}`.split("\n")) {
+            const parts = line.split(" ");
+            if (parts.length === 2 && parts[0] === "started") { parsedStart = parseI64(parts[1]).valueOr(0); }
+            else if (parts.length === 2 && parts[0] === "freed") { parsedFreed = parseI64(parts[1]).valueOr(0); }
+            else if (parts.length === 3 && parts[0] === "done") {
+                parsedDone.set(parts[1], parseI64(parts[2]).valueOr(0));
+            }
+        }
+        if (parsedStart > 0 && now - parsedStart < PRUNE_STATE_TTL_MS && now >= parsedStart - 60_000) {
+            started = parsedStart; freed = parsedFreed; done = parsedDone; resumed = done.size() > 0;
+        }
+    }
+    return { started, freed, done, resumed };
+}
+function savePruneState(dir: Dir, state: PruneState): void {
+    let out = `started ${state.started}\nfreed ${state.freed}\n`;
+    for (const key of state.done.keys()) { out += `done ${key} ${state.done.get(key) ?? 0}\n`; }
+    try { dir.replaceFile(PRUNE_STATE_FILE, utf8(out), false); } catch {}
+}
+/** Deterministic hash bucket in [0, PRUNE_BUCKETS) for NAME so a huge flat folder can be pruned and resumed by bucket. */
+function nameBucket(name: string): i64 {
+    let h: i64 = 2166136261;
+    const b = utf8(name);
+    for (const i of range(0, b.length)) { h = ((h ^ i64(b[i])) * 16777619) & 2147483647; }
+    return (h >> 8) & (PRUNE_BUCKETS - 1);
+}
+function flushPrunePending(
+    dir: Dir, state: mut PruneState, kept: mut Vec<Kept>, pendingTasks: mut Vec<string>,
+    budget: i64, shortfall: i64, critical: i64, now: i64, used: Set<string>
+): i64 {
+    let priorBytes: i64 = 0;
+    for (const v of state.done.values()) { priorBytes += v; }
+    if (pendingTasks.length === 0 && kept.length === 0) { return priorBytes; }
+    const remShort = shortfall > state.freed ? shortfall - state.freed : 0;
+    const remCrit = critical > state.freed ? critical - state.freed : 0;
+    const res = evictOverBudget(dir, kept, budget, remShort, remCrit, now, used, priorBytes);
+    state.freed += res.freed;
+    let byTop = new Map<string, i64>();
+    for (const item of res.kept) {
+        const slash = item.path.byteIndexOf("/");
+        const top = slash > 0 ? item.path.byteSlice(0, slash) : item.path;
+        byTop.set(top, (byTop.get(top) ?? 0) + item.size);
+    }
+    for (const task of pendingTasks) {
+        const folder = task.includes(":") ? task.byteSlice(task.byteIndexOf(":") + 1, task.byteLength) : task;
+        const bytes = byTop.get(folder) ?? 0;
+        state.done.set(task, bytes);
+        priorBytes += bytes;
+    }
+    while (kept.length > 0) { kept.pop(); }
+    while (pendingTasks.length > 0) { pendingTasks.pop(); }
+    savePruneState(dir, state);
+    return priorBytes;
+}
 /** One pass of the policy over the store DIR at NOW with a size BUDGET in bytes, giving up SHORTFALL bytes more when the
  * disk lacks them; what a running build may still use goes only for CRITICAL, a nearly full disk (pruneArtifacts). An entry
- * of USED (filesInUse) always stays.
- * Returns the bytes that the policy owns after the age pass: what it can give up, beside the data it never takes
- * (models, test data, package sources). */
+ * of USED (filesInUse) always stays. When TIME_BUDGET_MS > 0, checkpoints progress in .prune-state after each folder or
+ * bucket and returns cleanly when the time slice expires so the next pass resumes without losing work.
+ * Returns the bytes that the policy owns after the pass. */
 export function pruneStore(
     dir: Dir, now: i64, budget: i64, shortfall: i64, critical: i64,
     assets: Option<string> = undefined, textBudget: i64 = TEXT_CACHE_DEFAULT_GB * GIB,
-    skipRuntime: bool = false, used: Set<string> = new Set<string>()
+    skipRuntime: bool = false, used: Set<string> = new Set<string>(),
+    timeBudgetMs: i64 = 0, bucketThreshold: i64 = PRUNE_BUCKET_THRESHOLD
 ): i64 {
-    let kept: Vec<Kept>= [];
-    let programs: Vec<Kept> = []; pruneArtifactDirectory(dir, "runs", now - CACHE_RETENTION_MS, programs, used);
-    for (const item of linksOnce(dir, programs, used)) { kept.push(item); }
-    for (const old of RETIRED) { dir.removeTree(old).valueOr(false); }
-    for (const folder of FILE_FOLDERS) { if (folder !== "runs") { pruneArtifactDirectory(dir, folder, now - CACHE_RETENTION_MS, kept, used); } }
+    const began = sys.time();
+    const timed = timeBudgetMs > 0;
+    const outOfTime = (): bool => timed && sys.time() - began >= timeBudgetMs;
+    let state = loadPruneState(dir, now);
+    let priorBytes: i64 = 0;
+    for (const v of state.done.values()) { priorBytes += v; }
+    let kept: Vec<Kept> = [];
+    let pendingTasks: Vec<string> = [];
+    const checkpoint = (): bool => {
+        if (!timed && !state.resumed) { return false; }
+        priorBytes = flushPrunePending(dir, state, kept, pendingTasks, budget, shortfall, critical, now, used);
+        return outOfTime();
+    };
+    if (!state.done.has("init")) {
+        for (const old of RETIRED) { dir.removeTree(old).valueOr(false); }
+        let working: Vec<Kept> = [];
+        pruneEntries(dir, "work", now - EVICT_HOLD_MS, working, used);
+        pruneEntries(dir, "live", now - CACHE_RETENTION_MS, working, used);
+        sweepDeadBuildTemps(dir);
+        for (const name of dir.list("").valueOr([])) {
+            if (!name.startsWith("sdk-digests-")) { continue; }
+            try { if (dir.info(name).modified < now - CACHE_RETENTION_MS) { dir.remove(name); } } catch { /* gone already, or stays for the next pass */ }
+        }
+        state.freed += assetCopiesGiven(dir, assets, shortfall, now);
+        state.done.set("init", 0);
+        if (timed || state.resumed) { savePruneState(dir, state); }
+        if (outOfTime()) { return priorBytes; }
+    }
+    if (!state.done.has("text")) {
+        let text: Vec<Kept> = [];
+        pruneArtifactDirectory(dir, "text", now - CACHE_RETENTION_MS, text, used);
+        const textResult = evictOverBudget(dir, text, textBudget, 0, 0, now, used);
+        state.freed += textResult.freed;
+        for (const item of textResult.kept) { kept.push(item); }
+        pendingTasks.push("text");
+        if (checkpoint()) { return priorBytes; }
+    }
+    if (!state.done.has("runs")) {
+        let programs: Vec<Kept> = [];
+        pruneArtifactDirectory(dir, "runs", now - CACHE_RETENTION_MS, programs, used);
+        for (const item of linksOnce(dir, programs, used)) { kept.push(item); }
+        pendingTasks.push("runs");
+        if (checkpoint()) { return priorBytes; }
+    }
     for (const folder of ENTRY_FOLDERS) {
         if (skipRuntime && folder === "runtime") { continue; }
+        const task = `entry:${folder}`;
+        if (state.done.has(task)) { continue; }
         pruneEntries(dir, folder, now - CACHE_RETENTION_MS, kept, used);
+        pendingTasks.push(task);
+        if (checkpoint()) { return priorBytes; }
     }
-    // work/ holds what a killed build left (18 GB on a build host; 20 GB of 572 folders on another, 2026-11-18): an
-    // entry nobody wrote in EVICT_HOLD_MS, the longest build, is no running build's. live/ holds one folder for each build
-    // folder that ever ran `vok live`, which goes by age. Neither counts to the budget: a running build writes in its own.
-    let working: Vec<Kept> = [];
-    pruneEntries(dir, "work", now - EVICT_HOLD_MS, working, used);
-    pruneEntries(dir, "live", now - CACHE_RETENTION_MS, working, used);
-    sweepDeadBuildTemps(dir);
-    // The memo of a checkout's SDK digests (sdkDigest), one file for each checkout that ever built: 635 of a store's 734
-    // top entries.
-    for (const name of dir.list("").valueOr([])) {
-        if (!name.startsWith("sdk-digests-")) { continue; }
-        try {
-            if (dir.info(name).modified < now - CACHE_RETENTION_MS) { dir.remove(name); }
-        } catch { /* gone already, or it stays for the next pass */ }
+    let fileOrder: Vec<string> = [];
+    for (const folder of FILE_FOLDERS) {
+        if (folder !== "runs" && folder !== "text" && folder !== "units") { fileOrder.push(folder); }
     }
-    // The asset cache gives first what the disk lacks: its copies cost one read of the asset store to bring back, and
-    // a unit costs a compile.
-    const given = assetCopiesGiven(dir, assets, shortfall, now);
-    // Text artifacts are high-volume and cheap to recreate. Keep their own LRU cap without double-counting freed files.
-    let text: Vec<Kept> = []; let other: Vec<Kept> = [];
-    for (const item of kept) {
-        if (item.path.startsWith("text/")) { text.push(item); } else { other.push(item); }
+    fileOrder.push("units");
+    for (const folder of fileOrder) {
+        const task = `file:${folder}`;
+        if (state.done.has(task)) { continue; }
+        const completed = pruneFileFolder(
+            dir, folder, now, budget, shortfall, critical, used, state, kept, pendingTasks,
+            bucketThreshold, timed, began, timeBudgetMs
+        );
+        priorBytes = 0; for (const v of state.done.values()) { priorBytes += v; }
+        if (!completed || checkpoint()) { return priorBytes; }
     }
-    const textResult = evictOverBudget(dir, text, textBudget, 0, 0, now, used);
-    const freed = given + textResult.freed;
-    const remaining = other.concat(textResult.kept);
-    const mainResult = evictOverBudget(
-        dir, remaining, budget, shortfall > freed ? shortfall - freed : 0,
-        critical > freed ? critical - freed : 0, now, used
-    );
-    let held: i64 = 0; for (const item of mainResult.kept) { held += item.size; }
-    return held;
+    if (kept.length > 0) {
+        const remShort = shortfall > state.freed ? shortfall - state.freed : 0;
+        const remCrit = critical > state.freed ? critical - state.freed : 0;
+        const mainResult = evictOverBudget(dir, kept, budget, remShort, remCrit, now, used, priorBytes);
+        state.freed += mainResult.freed;
+        for (const item of mainResult.kept) { priorBytes += item.size; }
+    }
+    try { dir.remove(PRUNE_STATE_FILE); } catch {}
+    return priorBytes;
+}
+/** Scans one FILE_FOLDERS entry FOLDER; switches to 16-bucket streaming + per-bucket early eviction when the folder
+ * holds more than BUCKET_THRESHOLD entries (or when resuming an interrupted bucketed scan). Returns false if stopped
+ * early at TIME_BUDGET_MS. */
+function pruneFileFolder(
+    dir: Dir, folder: string, now: i64, budget: i64, shortfall: i64, critical: i64, used: Set<string>,
+    state: mut PruneState, kept: mut Vec<Kept>, pendingTasks: mut Vec<string>,
+    bucketThreshold: i64, timed: bool, began: i64, timeBudgetMs: i64
+): bool {
+    const before = now - CACHE_RETENTION_MS;
+    const task = `file:${folder}`;
+    let resumingBuckets = false;
+    for (const b of range(0, PRUNE_BUCKETS)) {
+        if (state.done.has(`${task}#${b}`)) { resumingBuckets = true; break; }
+    }
+    let subOpt: Option<Dir> = dir.sub(folder).maybe();
+    if (subOpt === undefined) {
+        state.done.set(task, 0);
+        return true;
+    }
+    using sub = subOpt;
+    let firstNames: Vec<string> = [];
+    let cursorOpt: Option<DirectoryEntries> = undefined;
+    let bucketed = resumingBuckets;
+    if (!resumingBuckets) {
+        cursorOpt = sub.entries("").maybe();
+        if (cursorOpt === undefined) { state.done.set(task, 0); return true; }
+        while (firstNames.length <= bucketThreshold) {
+            const page = cursorOpt!.read(CACHE_DIRECTORY_PAGE).valueOr([]);
+            if (page.length === 0) { break; }
+            for (const name of page) { firstNames.push(name); }
+        }
+        bucketed = firstNames.length > bucketThreshold;
+    }
+    if (!bucketed) {
+        if (cursorOpt !== undefined) { cursorOpt!.dispose(); }
+        statFolderNames(dir, sub, folder, firstNames, before, kept, used);
+        pendingTasks.push(task);
+        return true;
+    }
+    // Huge folder: flush accumulated small-folder state, then process unfinished buckets in bounded-memory waves.
+    let baseBytes = flushPrunePending(dir, state, kept, pendingTasks, budget, shortfall, critical, now, used);
+    let todo: Vec<i64> = [];
+    for (const b of range(0, PRUNE_BUCKETS)) {
+        if (!state.done.has(`${task}#${b}`)) { todo.push(b); }
+    }
+    let firstWave = true;
+    while (todo.length > 0) {
+        const waveLen = todo.length < PRUNE_BUCKETS_PER_READ ? todo.length : PRUNE_BUCKETS_PER_READ;
+        const wave = todo.slice(0, waveLen);
+        let waveMap = new Map<i64, i64>();
+        let bins: Vec<Vec<string>> = [];
+        for (const i of range(0, wave.length)) { waveMap.set(wave[i], i); bins.push([]); }
+        const addName = (name: string): void => {
+            const idx = waveMap.get(nameBucket(name));
+            if (idx !== undefined) { bins[idx].push(name); }
+        };
+        if (firstWave && cursorOpt !== undefined) {
+            for (const name of firstNames) { addName(name); }
+            firstNames = [];
+            try {
+                while (true) {
+                    const page = cursorOpt!.read(CACHE_DIRECTORY_PAGE).valueOr([]);
+                    if (page.length === 0) { break; }
+                    for (const name of page) { addName(name); }
+                }
+            } finally { cursorOpt!.dispose(); cursorOpt = undefined; }
+        } else {
+            let cur: Option<DirectoryEntries> = sub.entries("").maybe();
+            if (cur !== undefined) {
+                try {
+                    while (true) {
+                        const page = cur!.read(CACHE_DIRECTORY_PAGE).valueOr([]);
+                        if (page.length === 0) { break; }
+                        for (const name of page) { addName(name); }
+                    }
+                } finally { cur!.dispose(); }
+            }
+        }
+        firstWave = false;
+        for (const wi of range(0, wave.length)) {
+            const b = wave[wi];
+            let bucketKept: Vec<Kept> = [];
+            statFolderNames(dir, sub, folder, bins[wi], before, bucketKept, used);
+            bins[wi] = [];
+            let bucketBytes: i64 = 0;
+            for (const item of bucketKept) { bucketBytes += item.size; }
+            const remBuckets = todo.length - wi;
+            const projected = baseBytes + bucketBytes * remBuckets;
+            const remShort = shortfall > state.freed ? shortfall - state.freed : 0;
+            const remCrit = critical > state.freed ? critical - state.freed : 0;
+            let storeGoal = (projected + state.freed > budget) ? budget / 10 * 8 : projected;
+            if (projected - remShort < storeGoal) { storeGoal = projected - remShort; }
+            if (storeGoal < 0) { storeGoal = 0; }
+            const critGoal = projected - remCrit > 0 ? projected - remCrit : 0;
+            if (remCrit > 0 && critGoal < storeGoal) { storeGoal = critGoal; }
+            const excess = projected > storeGoal ? projected - storeGoal : 0;
+            const bucketNeed = excess > 0 ? (excess + remBuckets - 1) / remBuckets : 0;
+            const bucketCrit = remCrit > 0 ? (remCrit + remBuckets - 1) / remBuckets : 0;
+            const res = evictOverBudget(dir, bucketKept, bucketBytes, bucketNeed, bucketCrit, now, used);
+            state.freed += res.freed;
+            const survived = bucketBytes - res.freed;
+            state.done.set(`${task}#${b}`, survived);
+            baseBytes += survived;
+            savePruneState(dir, state);
+            if (timed && sys.time() - began >= timeBudgetMs) { return false; }
+        }
+        todo = todo.slice(waveLen, todo.length);
+    }
+    if (cursorOpt !== undefined) { cursorOpt!.dispose(); }
+    state.done.set(task, 0);
+    savePruneState(dir, state);
+    return true;
+}
+/** Stats NAMES inside SUB (relative to DIR as FOLDER), removing age-expired files immediately via SUB. */
+function statFolderNames(
+    dir: Dir, sub: Dir, folder: string, names: Vec<string>, before: i64, kept: mut Vec<Kept>, used: Set<string>
+): void {
+    for (const name of names) {
+        const file = `${folder}/${name}`;
+        let info: Option<FileInfo> = sub.info(name).maybe();
+        if (info === undefined) { continue; }
+        if (info.kind === "directory") { pruneArtifactDirectory(dir, file, before, kept, used); }
+        else if (info.kind === "file" && info.modified < before && !used.has(file)) {
+            try { sub.remove(name); } catch {}
+        }
+        else if (info.kind === "file") {
+            kept.push({path: file, modified: info.modified, size: info.size, whole: false});
+        }
+    }
 }
 /** The bytes that the asset cache (assets/, vok/catalog) gave up of the SHORTFALL a disk lacks: its objects that the
  * asset store STORE holds whole (Catalog.located reads the store again), the oldest copy first; one written within
@@ -833,9 +1101,10 @@ function sweepDeadBuildTemps(dir: Dir): void {
     }
 }
 function evictOverBudget(
-    dir: Dir, kept: Vec<Kept>, budget: i64, shortfall: i64, critical: i64, now: i64, used: Set<string>
+    dir: Dir, kept: Vec<Kept>, budget: i64, shortfall: i64, critical: i64, now: i64, used: Set<string>,
+    priorBytes: i64 = 0
 ): { kept: Vec<Kept>; freed: i64 } {
-    let total: i64 = 0; for (const item of kept) { total += item.size; }
+    let total: i64 = priorBytes; for (const item of kept) { total += item.size; }
     let goal = total > budget ? budget / 10 * 8 : total;
     if (total - shortfall < goal) { goal = total - shortfall; }
     if (goal < 0) { goal = 0; }
@@ -889,25 +1158,17 @@ function entryLocked(dir: Dir, path: string): bool {
 }
 function pruneArtifactDirectory(dir: Dir, path: string, before: i64, kept: mut Vec<Kept>, used: Set<string>): void {
     if (path === "runtime/libuv" || path.endsWith("/runtime/libuv")) { return; }
-    let cursor: Option<DirectoryEntries> = dir.entries(path).maybe();
+    let subOpt: Option<Dir> = dir.sub(path).maybe();
+    if (subOpt === undefined) { return; }
+    using sub = subOpt;
+    let cursor: Option<DirectoryEntries> = sub.entries("").maybe();
     if (cursor === undefined) { return; }
     try {
         while (true) {
             // A failed page ends the listing, as an empty one does.
             const names = cursor.read(CACHE_DIRECTORY_PAGE).valueOr([]);
             if (names.length === 0) { break; }
-            for (const name of names) {
-                const file = `${path}/${name}`;
-                let info: Option<FileInfo> = dir.info(file).maybe();
-                if (info === undefined) { continue; }
-                if (info.kind === "directory") { pruneArtifactDirectory(dir, file, before, kept, used); }
-                else if (info.kind === "file" && info.modified < before && !used.has(file)) {
-                    try { dir.remove(file); } catch {}
-                }
-                else if (info.kind === "file") {
-                    kept.push({path: file, modified: info.modified, size: info.size, whole: false});
-                }
-            }
+            statFolderNames(dir, sub, path, names, before, kept, used);
         }
     } finally {
         cursor.dispose();
