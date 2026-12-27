@@ -347,8 +347,17 @@ import copy
 n2 = copy.copy(n)
 print(n2.a, n2.c, n2.__dict__)
 
-for base in (int, tuple, bytes):
+for base in (int, bytes):
     print(base.__name__, t(lambda b=base: type("Bad", (b,), {"__slots__": ("a",)})))
+
+
+class SlottedTuple(tuple):
+    __slots__ = ("tag",)
+
+
+st = SlottedTuple((1, 2))
+st.tag = "ok"
+print("tuple", st, st.tag, t(lambda: setattr(st, "zz", 1)))
 
 
 class L1(list):
