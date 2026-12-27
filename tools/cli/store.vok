@@ -15,7 +15,7 @@ import {gunzip, gzip} from "vok/compress";
 import {TarMember, tarHeader, tarPadding, untar} from "vok/archive";
 import {digest} from "vok/security";
 import {hexEncode, parseInt} from "vok/text";
-import {Stream, WRITE, CREATE, TRUNCATE, diskFloor} from "vok/system";
+import {Dir, READ, Stream, WRITE, CREATE, TRUNCATE, diskFloor} from "vok/system";
 import * as Json from "vok/json";
 import {iso} from "vok/time";
 import * as Path from "vok/path";
@@ -43,6 +43,10 @@ const READ_NAMESPACES = ["units", "libraries", "prebuilt", "compilers", "tools",
 const WRITE_NAMESPACES = ["units", "libraries", "prebuilt", "compilers", "tools", "passes"];
 /** How long the pass of a test stays: its name holds the day it is for (buildstore.vok sendPasses). */
 const PASSES_MS: i64 = 172_800_000;
+/** An entry touched within EVICT_HOLD_MS (4 h) stays over budget unless disk is critical or over file-count cap;
+ * EVICT_ACTIVE_MS (5 min) always stays so running builds do not lose active files. */
+export const EVICT_HOLD_MS: i64 = 14_400_000;
+const EVICT_ACTIVE_MS: i64 = 300_000;
 
 /** Whether NAME names an entry: one file of the folder, never a path out of it or a hidden file. */
 function entry(name: string): bool {
@@ -215,48 +219,88 @@ function sweepDeadUploads(top: string): void {
         }
     }
 }
+/** The size and the free bytes of the file system that holds PATH; 0 and 0 when statfs cannot tell. */
+export type DiskSpace = {size: i64; free: i64;};
+/** The size and free bytes of PATH's filesystem, or 0 and 0 when statfs fails. */
+export function diskSpace(path: string): DiskSpace {
+    try { const fs = sys.statFs(path); return {size: fs.blocks * fs.bsize, free: fs.bavail * fs.bsize}; }
+    catch { return {size: 0, free: 0}; }
+}
+/** The bytes that a disk with FREE bytes lacks of FLOOR, or 0. */
+export function lacking(free: i64, floor: i64): i64 { return free < floor ? floor - free : 0; }
+/** Whether a sibling `.lock` file beside PATH (e.g. `tools/payload-....lock`) is currently held by a live process. */
+export function entryLocked(dir: Dir, path: string): bool {
+    const lockPath = `${path}.lock`;
+    if (!dir.exists(lockPath)) { return false; }
+    let stream = dir.open(lockPath, READ | WRITE).maybe();
+    if (stream === undefined) { return true; }
+    using held = stream;
+    return !held.lock().valueOr(false);
+}
+/** Evicts least-recently-used ITEMS (by lastUse) down to TARGET when over BUDGET, SHORTFALL/CRITICAL bytes below total,
+ * or MAX_FILES entries when non-negative; when NOW > 0, enforces EVICT_ACTIVE_MS and EVICT_HOLD_MS guards. */
+export function evictHeld(
+    items: Vec<Held>, budget: i64, target: i64, shortfall: i64, critical: i64, now: i64,
+    holdCheck: (item: Held) => bool, tryRemove: (item: Held) => bool,
+    priorBytes: i64 = 0, maxFiles: i64 = -1
+): { removed: Set<string>; freed: i64 } {
+    let total: i64 = priorBytes; for (const f of items) { total += f.size; }
+    let remaining: i64 = items.length;
+    let goal = total > budget ? target : total;
+    if (total - shortfall < goal) { goal = total - shortfall; }
+    if (goal < 0) { goal = 0; }
+    const criticalGoal = total - critical > 0 ? total - critical : 0;
+    if (critical > 0 && criticalGoal < goal) { goal = criticalGoal; }
+    let removed = new Set<string>(); let freed: i64 = 0;
+    if (total <= goal && (maxFiles < 0 || remaining <= maxFiles)) { return { removed, freed }; }
+    for (const f of items.toSorted((a, b) => lastUse(a.path, a.used) < lastUse(b.path, b.used))) {
+        const needFiles = maxFiles >= 0 && remaining > maxFiles;
+        if (total <= goal && !needFiles) { break; }
+        if (now > 0) {
+            if (f.used > now - EVICT_ACTIVE_MS) { continue; }
+            if (holdCheck(f) && f.used > now - EVICT_HOLD_MS && !(critical > 0 && total > criticalGoal) && !needFiles) { continue; }
+        }
+        if (!tryRemove(f)) { continue; }
+        total -= f.size; remaining -= 1; freed += f.size; removed.add(f.path);
+    }
+    return { removed, freed };
+}
 /** Default file-count bound for the build store: past it LRU eviction trims entries even when under the byte budget. */
 const STORE_MAX_FILES: i64 = 300_000;
 /** Of FILES, the paths that the prune removes: the least recently used past SIZE bytes, past MAX_FILES entries when
  * positive, or past what leaves NEED bytes free on the disk (never clamping above `diskFloor` when `NEED > 0`). */
 export function pruned(files: Vec<Held>, size: i64, need: i64, floor: i64, maxFiles: i64 = 0): Vec<string> {
-    void floor;
-    let total: i64 = 0; for (const f of files) { total += f.size; }
-    let cap = total - need < size ? total - need : size;
-    if (cap < 0) { cap = 0; }
-    let sum: i64 = 0; let count: i64 = 0; let out: Vec<string> = [];
-    for (const f of files.toSorted((a, b) => lastUse(a.path, a.used) > lastUse(b.path, b.used))) {
-        sum += f.size; count += 1;
-        if (sum > cap || (maxFiles > 0 && count > maxFiles)) { out.push(f.path); }
-    }
-    return out;
+    void floor; let out: Vec<string> = [];
+    void evictHeld(files, size, size, need, 0, 0, _f => false, f => { out.push(f.path); return true; }, 0, maxFiles > 0 ? maxFiles : -1);
+    out.reverse(); return out;
 }
-/** Prunes the store TOP (pruned) when an hour passed since the last prune, when FORCE is set, or immediately when the
- * filesystem is below `diskFloor`; NEED is what keeps `diskFloor` bytes free. */
+/** Prunes the store TOP (evictHeld) when an hour passed since the last prune, when FORCE is set, or immediately when the
+ * filesystem is below `diskFloor`; filters expired passes first and respects hold, re-stat, and sibling `.lock` guards. */
 function prune(top: string, size: i64, free: i64, floor: i64, force: bool = false): void {
-    void free;
-    const mark = `${top}/.pruned`;
-    const lowDisk = !sys.diskRoom(0, top);
-    if (!force && !lowDisk) {
-        try { if (sys.info(mark).modified > sys.time() - PRUNE_MS) { return; } } catch { /* never pruned */ }
+    void free; void floor;
+    const mark = `${top}/.pruned`; const now = sys.time();
+    if (!force && sys.diskRoom(0, top)) {
+        try { if (sys.info(mark).modified > now - PRUNE_MS) { return; } } catch { /* never pruned */ }
     }
     try { sys.replaceFile(mark, b"", false); } catch { /* disk may be full: still prune */ }
     sweepDeadUploads(top);
-    let need: i64 = 0;
-    try {
-        const fs = sys.statFs(top);
-        const fsSize = fs.blocks * fs.bsize;
-        const fsAvail = fs.bavail * fs.bsize;
-        const target = diskFloor(fsSize);
-        need = fsAvail < target ? target - fsAvail : 0;
-    } catch { /* no disk figures: the size alone */ }
-    const files = held(top, true); const before = sys.time() - PASSES_MS;
-    const past = files.filter(f => f.used < before && f.path.startsWith(`${top}/passes/`)).map(f => f.path);
-    for (const path of [...past, ...pruned(files, size, need, floor, STORE_MAX_FILES)]) {
-        try { sys.unlink(path); } catch { /* removed meanwhile */ }
-        try { sys.unlink(`${path}.sha256`); } catch { /* removed meanwhile */ }
-        try { sys.unlink(`${path}.sig`); } catch { /* removed meanwhile */ }
+    const drop = (path: string): void => { for (const ext of ["", ".sha256", ".sig"]) { try { sys.unlink(`${path}${ext}`); } catch {} } };
+    const prefix = `${top}/`; const before = now - PASSES_MS;
+    let live: Vec<Held> = [];
+    for (const f of held(top, true)) {
+        if (f.used < before && f.path.startsWith(`${prefix}passes/`)) { drop(f.path); } else { live.push(f); }
     }
+    let dirOpt = sys.directory(top).maybe();
+    if (dirOpt === undefined) { return; }
+    using dir = dirOpt;
+    const disk = diskSpace(top); const target = diskFloor(disk.size);
+    void evictHeld(live, size, size, lacking(disk.free, target), lacking(disk.free, target / 3), now, _f => true, (f): bool => {
+        const rel = f.path.byteSlice(prefix.byteLength, f.path.byteLength);
+        const seen = dir.info(rel).maybe();
+        if (seen !== undefined && seen.modified > f.used) { return false; }
+        if (entryLocked(dir, rel)) { return false; }
+        drop(f.path); return true;
+    }, 0, STORE_MAX_FILES);
 }
 /** Appends one refusal record to `STORE/.refused` when disk space is above `diskFloor`, rotating by dropping the oldest
  * half whenever the file would exceed LIMIT bytes (256 KiB by default). */
