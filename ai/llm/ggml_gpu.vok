@@ -1,0 +1,532 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/ggml_gpu: general GPU execution for native raw GGML block formats preserved verbatim from GGUF files
+// (Q2_0_64, Q2_K, Q3_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS — including mixed-precision
+// GSQ-RCO GGUF models). Uses one shared 32-lane x 8-element per-superblock dequantizer emitter for both low-row
+// bandwidth-bound GEMV (`rows = 1..15` or non-BLAS fallback) and slab-dequant-to-F16 + Tensor-Core GEMM (`rows >= 16`).
+import * as Math from "vok/math";
+import {writeU32LE} from "vok/text";
+import * as Ggml from "@vok/ai/netops/ggml";
+import {Buffer, Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {
+    G_Q2_0, G_Q2_K, G_Q3_K, G_IQ1_S, G_IQ1_M, G_IQ2_XXS, G_IQ2_XS, G_IQ2_S, G_IQ3_XXS, G_IQ3_S, G_IQ4_NL, G_IQ4_XS,
+    ggmlRawBlock, ggmlRawDtype, isGgmlRaw
+} from "../quant.vok";
+import {DeviceLinear, Engine, W_SCRATCH, W_X8} from "./state.vok";
+
+// ---- Packed constant IQ lookup grids (33,856 bytes total, uploaded once per GPU) ------------------------------------
+
+const OFF_IQ4: i64 = 0;                          // 16 I32 values
+const OFF_IQ2XXS: i64 = OFF_IQ4 + 16;            // 256 * 2 I32 words
+const OFF_IQ2XS: i64 = OFF_IQ2XXS + 512;         // 512 * 2 I32 words
+const OFF_IQ2S: i64 = OFF_IQ2XS + 1024;          // 1024 * 2 I32 words
+const OFF_IQ3XXS: i64 = OFF_IQ2S + 2048;         // 256 * 1 I32 word
+const OFF_IQ3S: i64 = OFF_IQ3XXS + 256;          // 512 * 1 I32 word
+const OFF_IQ1S: i64 = OFF_IQ3S + 512;            // 2048 * 2 I32 words
+const GRID_WORDS: i64 = OFF_IQ1S + 4096;         // 8,464 I32 words (33,856 bytes)
+
+/** Packs all 7 constant llama.cpp IQ lookup grids into a single little-endian I32 byte buffer. */
+export function ggmlGridBytes(): bytes {
+    let out: bytes = b"";
+    for (const v of Ggml.IQ4) { writeU32LE(out, v < 0 ? u64(v + 4294967296) : u64(v)); }
+    for (const g of Ggml.IQ2XXS) { writeU32LE(out, g & 0xffffffffu); writeU32LE(out, (g >> 32u) & 0xffffffffu); }
+    for (const g of Ggml.IQ2XS) { writeU32LE(out, g & 0xffffffffu); writeU32LE(out, (g >> 32u) & 0xffffffffu); }
+    for (const g of Ggml.IQ2S) { writeU32LE(out, g & 0xffffffffu); writeU32LE(out, (g >> 32u) & 0xffffffffu); }
+    for (const g of Ggml.IQ3XXS) { writeU32LE(out, g & 0xffffffffu); }
+    for (const g of Ggml.IQ3S) { writeU32LE(out, g & 0xffffffffu); }
+    for (const g of Ggml.IQ1S) { writeU32LE(out, g & 0xffffffffu); writeU32LE(out, (g >> 32u) & 0xffffffffu); }
+    assert(out.length === GRID_WORDS * 4);
+    return out;
+}
+
+/** Uploads the constant IQ grid buffer onto `g`. */
+export function uploadGgmlGrids(g: Gpu): Buffer {
+    const raw = ggmlGridBytes();
+    const buf = g.bytes(raw.length)!;
+    g.writeBytes(buf, raw);
+    return buf;
+}
+
+/** Returns the engine's pre-uploaded GPU IQ grid buffer (uploaded during Engine init before graph capture). */
+export function ggmlGridsOf(e: Engine, g: Gpu): Buffer {
+    return e.device.ggmlGrids !== undefined ? e.device.ggmlGrids! : uploadGgmlGrids(g);
+}
+
+// ---- Kernel IR byte/half/sign helpers -------------------------------------------------------------------------------
+
+function loadU8(k: mut Kernel, buf: i64, at: i64): i64 { return k.load(buf, at); }
+function loadU16(k: mut Kernel, buf: i64, at: i64): i64 {
+    const lo = k.load(buf, at);
+    const hi = k.load(buf, k.add(at, k.long(1)));
+    return k.or(lo, k.shl(hi, k.int(8)));
+}
+function loadU32(k: mut Kernel, buf: i64, at: i64): i64 {
+    const b0 = k.load(buf, at);
+    const b1 = k.load(buf, k.add(at, k.long(1)));
+    const b2 = k.load(buf, k.add(at, k.long(2)));
+    const b3 = k.load(buf, k.add(at, k.long(3)));
+    return k.or(k.or(b0, k.shl(b1, k.int(8))), k.or(k.shl(b2, k.int(16)), k.shl(b3, k.int(24))));
+}
+function loadF16(k: mut Kernel, buf: i64, at: i64): i64 { return k.decode16(loadU16(k, buf, at), K.E_F16); }
+/** Computes the 8th parity bit for a 7-bit IQ sign field (matches `ggml.vok:signsOf`). */
+function signsOf7(k: mut Kernel, s7: i64): i64 {
+    const p1 = k.xor(s7, k.ushr(s7, k.int(4)));
+    const p2 = k.xor(p1, k.ushr(p1, k.int(2)));
+    const p3 = k.and(k.xor(p2, k.ushr(p2, k.int(1))), k.int(1));
+    return k.or(s7, k.shl(p3, k.int(7)));
+}
+/** Applies sign bit `bitIdx` of `sBits` (`1` -> negate, `0` -> keep). */
+function applySign(k: mut Kernel, val: i64, sBits: i64, bitIdx: i64): i64 {
+    const bit = k.and(k.ushr(sBits, k.int(bitIdx)), k.int(1));
+    return k.select(k.ne(bit, k.int(0)), k.neg(val), val);
+}
+/** Extracts unsigned byte `j` (0..3) from an I32 word. */
+function byteOfWord(k: mut Kernel, w: i64, j: i64): i64 {
+    const shifted = j === 0 ? w : k.ushr(w, k.int(8 * j));
+    return k.and(shifted, k.int(255));
+}
+/** Converts unsigned byte `b` (0..255) to signed integer (-128..127). */
+function signedByte(k: mut Kernel, b: i64): i64 {
+    return k.select(k.ge(b, k.int(128)), k.sub(b, k.int(256)), b);
+}
+
+/** Super-block stride in bytes covering 256 elements (4x64 for Q2_0_64, 8x32 for IQ4_NL, 1x256 for 256-elem types). */
+function superBlockBytes(format: i64): i64 {
+    const blk = ggmlRawBlock(format);
+    return (256 / blk[0]) * blk[1];
+}
+
+type Decoded8 = { cols: Vec<i64>; vals: Vec<i64>; };
+
+/** Emits 8 F32 weights for scalar/IQ4 raw GGML blocks (`Q2_0_64`, `Q2_K`, `Q3_K`, `IQ4_NL`, `IQ4_XS`). */
+function emitGgmlDequantScalar(
+    k: mut Kernel, format: i64, codes: i64, grids: i64, at: i64, ib: i64, lg: i64, ibI: i64, col32: i64, colBase8: i64
+): Decoded8 {
+    let cols: Vec<i64> = [];
+    let vals: Vec<i64> = [];
+    if (format === G_Q2_0) {
+        const blkIdx = k.ushr(ib, k.long(1));
+        const half64 = k.and(ib, k.long(1));
+        const bAt = k.add(at, k.mul(blkIdx, k.long(18)));
+        const d = loadF16(k, codes, bAt);
+        const qAt = k.add(bAt, k.add(k.long(2), k.add(k.mul(half64, k.long(8)), k.mul(lg, k.long(2)))));
+        const q0 = loadU8(k, codes, qAt);
+        const q1 = loadU8(k, codes, k.add(qAt, k.long(1)));
+        for (const j of range(0, 4)) {
+            const c0 = k.sub(k.and(j === 0 ? q0 : k.ushr(q0, k.int(2 * j)), k.int(3)), k.int(1));
+            cols.push(k.add(colBase8, k.long(j)));
+            vals.push(k.mul(d, k.to(K.F32, c0)));
+        }
+        for (const j of range(0, 4)) {
+            const c1 = k.sub(k.and(j === 0 ? q1 : k.ushr(q1, k.int(2 * j)), k.int(3)), k.int(1));
+            cols.push(k.add(colBase8, k.long(4 + j)));
+            vals.push(k.mul(d, k.to(K.F32, c1)));
+        }
+        return { cols, vals };
+    }
+    if (format === G_Q2_K) {
+        const d = loadF16(k, codes, k.add(at, k.long(80)));
+        const dmin = loadF16(k, codes, k.add(at, k.long(82)));
+        const n = k.ushr(ib, k.long(2));
+        const shift = k.shl(k.and(ibI, k.int(3)), k.int(1));
+        const hIdx = k.ushr(lg, k.long(1));
+        const sub8 = k.mul(k.and(lg, k.long(1)), k.long(8));
+        const gIdx = k.add(k.mul(ib, k.long(2)), hIdx);
+        const sc = loadU8(k, codes, k.add(at, gIdx));
+        const dl = k.mul(d, k.to(K.F32, k.and(sc, k.int(15))));
+        const ml = k.mul(dmin, k.to(K.F32, k.ushr(sc, k.int(4))));
+        const qBase = k.add(at, k.add(k.long(16), k.add(k.mul(n, k.long(32)), k.add(k.mul(hIdx, k.long(16)), sub8))));
+        for (const j of range(0, 8)) {
+            const q = k.and(k.ushr(loadU8(k, codes, k.add(qBase, k.long(j))), shift), k.int(3));
+            cols.push(k.add(colBase8, k.long(j)));
+            vals.push(k.sub(k.mul(dl, k.to(K.F32, q)), ml));
+        }
+        return { cols, vals };
+    }
+    if (format === G_Q3_K) {
+        const d = loadF16(k, codes, k.add(at, k.long(108)));
+        const n = k.ushr(ib, k.long(2));
+        const shift = k.shl(k.and(ibI, k.int(3)), k.int(1));
+        const mMask = k.shl(k.int(1), ibI);
+        const hIdx = k.ushr(lg, k.long(1));
+        const sub8 = k.mul(k.and(lg, k.long(1)), k.long(8));
+        const gIdx = k.add(k.mul(ib, k.long(2)), hIdx);
+        const gIdxI = k.to(K.I32, gIdx);
+        const sb = k.add(at, k.long(96));
+        const lowByte = loadU8(k, codes, k.add(sb, k.and(gIdx, k.long(7))));
+        const low = k.select(k.lt(gIdxI, k.int(8)), k.and(lowByte, k.int(15)), k.ushr(lowByte, k.int(4)));
+        const highByte = loadU8(k, codes, k.add(sb, k.add(k.long(8), k.and(gIdx, k.long(3)))));
+        const high = k.and(k.ushr(highByte, k.shl(k.ushr(gIdxI, k.int(2)), k.int(1))), k.int(3));
+        const dl = k.mul(d, k.to(K.F32, k.sub(k.or(low, k.shl(high, k.int(4))), k.int(32))));
+        const hBase = k.add(at, k.add(k.mul(hIdx, k.long(16)), sub8));
+        const qBase = k.add(at, k.add(k.long(32), k.add(k.mul(n, k.long(32)), k.add(k.mul(hIdx, k.long(16)), sub8))));
+        for (const j of range(0, 8)) {
+            const v = k.and(k.ushr(loadU8(k, codes, k.add(qBase, k.long(j))), shift), k.int(3));
+            const hm = k.and(loadU8(k, codes, k.add(hBase, k.long(j))), mMask);
+            const q = k.sub(v, k.select(k.ne(hm, k.int(0)), k.int(0), k.int(4)));
+            cols.push(k.add(colBase8, k.long(j)));
+            vals.push(k.mul(dl, k.to(K.F32, q)));
+        }
+        return { cols, vals };
+    }
+    let dl: i64 = 0;
+    let qBase: i64 = 0;
+    if (format === G_IQ4_NL) {
+        const bAt = k.add(at, k.mul(ib, k.long(18)));
+        dl = loadF16(k, codes, bAt);
+        qBase = k.add(bAt, k.add(k.long(2), k.mul(lg, k.long(4))));
+    } else {
+        const d = loadF16(k, codes, at);
+        const high = loadU16(k, codes, k.add(at, k.long(2)));
+        const scByte = loadU8(k, codes, k.add(at, k.add(k.long(4), k.ushr(ib, k.long(1)))));
+        const loSc = k.and(k.ushr(scByte, k.shl(k.and(ibI, k.int(1)), k.int(2))), k.int(15));
+        const hiSc = k.shl(k.and(k.ushr(high, k.shl(ibI, k.int(1))), k.int(3)), k.int(4));
+        dl = k.mul(d, k.to(K.F32, k.sub(k.or(loSc, hiSc), k.int(32))));
+        qBase = k.add(at, k.add(k.long(8), k.add(k.mul(ib, k.long(16)), k.mul(lg, k.long(4)))));
+    }
+    const col4 = k.add(col32, k.mul(lg, k.long(4)));
+    for (const j of range(0, 4)) {
+        const q = loadU8(k, codes, k.add(qBase, k.long(j)));
+        const vLo = k.load(grids, k.add(k.long(OFF_IQ4), k.to(K.I64, k.and(q, k.int(15)))));
+        const vHi = k.load(grids, k.add(k.long(OFF_IQ4), k.to(K.I64, k.ushr(q, k.int(4)))));
+        cols.push(k.add(col4, k.long(j)));
+        vals.push(k.mul(dl, k.to(K.F32, vLo)));
+        cols.push(k.add(col4, k.long(16 + j)));
+        vals.push(k.mul(dl, k.to(K.F32, vHi)));
+    }
+    return { cols, vals };
+}
+
+/** Emits 8 F32 weights for IQ2/IQ3 grid blocks (`IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`). */
+function emitGgmlDequantIq23(
+    k: mut Kernel, format: i64, codes: i64, grids: i64, at: i64, ib: i64, lg: i64, ibI: i64, lgI: i64, colBase8: i64
+): Decoded8 {
+    let cols: Vec<i64> = [];
+    let vals: Vec<i64> = [];
+    if (format === G_IQ2_XXS || format === G_IQ2_XS || format === G_IQ2_S) {
+        const d = loadF16(k, codes, at);
+        let dl: i64 = 0; let s: i64 = 0; let gBase: i64 = 0;
+        if (format === G_IQ2_XXS) {
+            const q = k.add(at, k.add(k.long(2), k.mul(ib, k.long(8))));
+            const aux = loadU32(k, codes, k.add(q, k.long(4)));
+            dl = k.mul(k.mul(d, k.add(k.float(0.5), k.to(K.F32, k.ushr(aux, k.int(28))))), k.float(0.25));
+            const gIdx = k.to(K.I64, loadU8(k, codes, k.add(q, lg)));
+            s = signsOf7(k, k.and(k.ushr(aux, k.mul(lgI, k.int(7))), k.int(127)));
+            gBase = k.add(k.long(OFF_IQ2XXS), k.mul(gIdx, k.long(2)));
+        } else if (format === G_IQ2_XS) {
+            const sc = loadU8(k, codes, k.add(at, k.add(k.long(66), ib)));
+            const scNib = k.select(k.lt(lgI, k.int(2)), k.and(sc, k.int(15)), k.ushr(sc, k.int(4)));
+            dl = k.mul(k.mul(d, k.add(k.float(0.5), k.to(K.F32, scNib))), k.float(0.25));
+            const q = loadU16(k, codes, k.add(at, k.add(k.long(2), k.mul(k.add(k.mul(ib, k.long(4)), lg), k.long(2)))));
+            const gIdx = k.to(K.I64, k.and(q, k.int(511)));
+            s = signsOf7(k, k.ushr(q, k.int(9)));
+            gBase = k.add(k.long(OFF_IQ2XS), k.mul(gIdx, k.long(2)));
+        } else {
+            const sc = loadU8(k, codes, k.add(at, k.add(k.long(74), ib)));
+            const qh = loadU8(k, codes, k.add(at, k.add(k.long(66), ib)));
+            const scNib = k.select(k.lt(lgI, k.int(2)), k.and(sc, k.int(15)), k.ushr(sc, k.int(4)));
+            dl = k.mul(k.mul(d, k.add(k.float(0.5), k.to(K.F32, scNib))), k.float(0.25));
+            const idx4 = k.add(k.mul(ib, k.long(4)), lg);
+            const qLo = loadU8(k, codes, k.add(at, k.add(k.long(2), idx4)));
+            const qHi = k.and(k.shl(qh, k.sub(k.int(8), k.shl(lgI, k.int(1)))), k.int(768));
+            const gIdx = k.to(K.I64, k.or(qLo, qHi));
+            s = loadU8(k, codes, k.add(at, k.add(k.long(34), idx4)));
+            gBase = k.add(k.long(OFF_IQ2S), k.mul(gIdx, k.long(2)));
+        }
+        const w0 = k.load(grids, gBase);
+        const w1 = k.load(grids, k.add(gBase, k.long(1)));
+        for (const j of range(0, 8)) {
+            const c = byteOfWord(k, j < 4 ? w0 : w1, j & 3);
+            cols.push(k.add(colBase8, k.long(j)));
+            vals.push(applySign(k, k.mul(dl, k.to(K.F32, c)), s, j));
+        }
+        return { cols, vals };
+    }
+    const d = loadF16(k, codes, at);
+    const qAt = k.add(at, k.add(k.long(2), k.add(k.mul(ib, k.long(8)), k.mul(lg, k.long(2)))));
+    let db: i64 = 0; let s: i64 = 0; let g0: i64 = 0; let g1: i64 = 0;
+    if (format === G_IQ3_XXS) {
+        const aux = loadU32(k, codes, k.add(at, k.add(k.long(66), k.mul(ib, k.long(4)))));
+        db = k.mul(k.mul(d, k.add(k.float(0.5), k.to(K.F32, k.ushr(aux, k.int(28))))), k.float(0.5));
+        s = signsOf7(k, k.and(k.ushr(aux, k.mul(lgI, k.int(7))), k.int(127)));
+        g0 = k.load(grids, k.add(k.long(OFF_IQ3XXS), k.to(K.I64, loadU8(k, codes, qAt))));
+        g1 = k.load(grids, k.add(k.long(OFF_IQ3XXS), k.to(K.I64, loadU8(k, codes, k.add(qAt, k.long(1))))));
+    } else {
+        const sc = loadU8(k, codes, k.add(at, k.add(k.long(106), k.ushr(ib, k.long(1)))));
+        const qh = loadU8(k, codes, k.add(at, k.add(k.long(66), ib)));
+        const scNib = k.select(k.eq(k.and(ibI, k.int(1)), k.int(0)), k.and(sc, k.int(15)), k.ushr(sc, k.int(4)));
+        db = k.mul(d, k.to(K.F32, k.add(k.int(1), k.shl(scNib, k.int(1)))));
+        s = loadU8(k, codes, k.add(at, k.add(k.long(74), k.add(k.mul(ib, k.long(4)), lg))));
+        const sh0 = k.sub(k.int(8), k.shl(lgI, k.int(1)));
+        const sh1 = k.sub(k.int(7), k.shl(lgI, k.int(1)));
+        const g0Idx = k.or(loadU8(k, codes, qAt), k.and(k.shl(qh, sh0), k.int(256)));
+        const g1Idx = k.or(loadU8(k, codes, k.add(qAt, k.long(1))), k.and(k.shl(qh, sh1), k.int(256)));
+        g0 = k.load(grids, k.add(k.long(OFF_IQ3S), k.to(K.I64, g0Idx)));
+        g1 = k.load(grids, k.add(k.long(OFF_IQ3S), k.to(K.I64, g1Idx)));
+    }
+    for (const h of range(0, 2)) {
+        const gw = h === 0 ? g0 : g1;
+        for (const j of range(0, 4)) {
+            const c = byteOfWord(k, gw, j);
+            cols.push(k.add(colBase8, k.long(4 * h + j)));
+            vals.push(applySign(k, k.mul(db, k.to(K.F32, c)), s, 4 * h + j));
+        }
+    }
+    return { cols, vals };
+}
+
+/** Emits 8 F32 weights for IQ1 grid blocks (`IQ1_S`, `IQ1_M`). */
+function emitGgmlDequantIq1(
+    k: mut Kernel, format: i64, codes: i64, grids: i64, at: i64, ib: i64, lg: i64, ibI: i64, lgI: i64, colBase8: i64
+): Decoded8 {
+    let cols: Vec<i64> = [];
+    let vals: Vec<i64> = [];
+    let dl: i64 = 0; let delta: i64 = 0; let gIdx: i64 = 0;
+    if (format === G_IQ1_S) {
+        const d = loadF16(k, codes, at);
+        const qh = loadU16(k, codes, k.add(at, k.add(k.long(34), k.mul(ib, k.long(2)))));
+        dl = k.mul(d, k.to(K.F32, k.add(k.shl(k.and(k.ushr(qh, k.int(12)), k.int(7)), k.int(1)), k.int(1))));
+        delta = k.select(k.ne(k.and(qh, k.int(32768)), k.int(0)), k.float(-0.125), k.float(0.125));
+        const qLo = loadU8(k, codes, k.add(at, k.add(k.long(2), k.add(k.mul(ib, k.long(4)), lg))));
+        const qHi = k.shl(k.and(k.ushr(qh, k.mul(lgI, k.int(3))), k.int(7)), k.int(8));
+        gIdx = k.to(K.I64, k.or(qLo, qHi));
+    } else {
+        assert(format === G_IQ1_M);
+        const sc0 = loadU16(k, codes, k.add(at, k.long(48)));
+        const sc1 = loadU16(k, codes, k.add(at, k.long(50)));
+        const sc2 = loadU16(k, codes, k.add(at, k.long(52)));
+        const sc3 = loadU16(k, codes, k.add(at, k.long(54)));
+        const dBits = k.or(
+            k.or(k.ushr(sc0, k.int(12)), k.and(k.ushr(sc1, k.int(8)), k.int(0x00f0))),
+            k.or(k.and(k.ushr(sc2, k.int(4)), k.int(0x0f00)), k.and(sc3, k.int(0xf000)))
+        );
+        const d = k.decode16(dBits, K.E_F16);
+        const wSc = loadU16(k, codes, k.add(at, k.add(k.long(48), k.mul(k.ushr(ib, k.long(1)), k.long(2)))));
+        const scShift = k.add(k.mul(k.and(ibI, k.int(1)), k.int(6)), k.mul(k.ushr(lgI, k.int(1)), k.int(3)));
+        dl = k.mul(d, k.to(K.F32, k.add(k.shl(k.and(k.ushr(wSc, scShift), k.int(7)), k.int(1)), k.int(1))));
+        const nibByte = loadU8(k, codes, k.add(at, k.add(k.long(32), k.add(k.mul(ib, k.long(2)), k.ushr(lg, k.long(1))))));
+        const nibble = k.and(k.ushr(nibByte, k.shl(k.and(lgI, k.int(1)), k.int(2))), k.int(15));
+        const qLo = loadU8(k, codes, k.add(at, k.add(k.mul(ib, k.long(4)), lg)));
+        gIdx = k.to(K.I64, k.or(qLo, k.shl(k.and(nibble, k.int(7)), k.int(8))));
+        delta = k.select(k.ne(k.and(nibble, k.int(8)), k.int(0)), k.float(-0.125), k.float(0.125));
+    }
+    const gBase = k.add(k.long(OFF_IQ1S), k.mul(gIdx, k.long(2)));
+    const w0 = k.load(grids, gBase);
+    const w1 = k.load(grids, k.add(gBase, k.long(1)));
+    for (const j of range(0, 8)) {
+        const c = signedByte(k, byteOfWord(k, j < 4 ? w0 : w1, j & 3));
+        cols.push(k.add(colBase8, k.long(j)));
+        vals.push(k.mul(dl, k.add(k.to(K.F32, c), delta)));
+    }
+    return { cols, vals };
+}
+
+/** Emits 8 dequantized F32 weights and their column offsets within a 256-element super-block for lane `l = 4*ib + lg`
+ * (`ib = 0..7`, `lg = 0..3`). Matches `safetensors.vok` and `ggml.vok` bit-for-bit across all 12 formats. */
+function emitGgmlDequant8(
+    k: mut Kernel, format: i64, codes: i64, grids: i64, at: i64, ib: i64, lg: i64
+): Decoded8 {
+    const ibI = k.to(K.I32, ib);
+    const lgI = k.to(K.I32, lg);
+    const col32 = k.mul(ib, k.long(32));
+    const colBase8 = k.add(col32, k.mul(lg, k.long(8)));
+    if (format === G_Q2_0 || format === G_Q2_K || format === G_Q3_K || format === G_IQ4_NL || format === G_IQ4_XS) {
+        return emitGgmlDequantScalar(k, format, codes, grids, at, ib, lg, ibI, col32, colBase8);
+    }
+    if (format === G_IQ1_S || format === G_IQ1_M) {
+        return emitGgmlDequantIq1(k, format, codes, grids, at, ib, lg, ibI, lgI, colBase8);
+    }
+    return emitGgmlDequantIq23(k, format, codes, grids, at, ib, lg, ibI, lgI, colBase8);
+}
+
+// ---- GPU Kernels: Decode GEMV, F16 Slab Dequant, and F32->F16 Input Cast --------------------------------------------
+
+const GEMV_WARPS: i64 = 4;
+
+/** Bandwidth-bound GEMV for `runRows` input rows (`1..8`) against raw GGML weights: 4 warps/CTA (1 warp per output
+ * row), 32 lanes x 8 elements = 256 elements per super-block iteration. */
+export function ggmlGemvKernel(format: i64, kk: i64, runRows: i64, add: bool, stride: i64): Kernel {
+    assert(isGgmlRaw(format) && runRows >= 1 && runRows <= 8);
+    const blk = ggmlRawBlock(format);
+    assert(kk % blk[0] === 0);
+    const rowBytes = (kk / blk[0]) * blk[1];
+    const sbBytes = superBlockBytes(format);
+    const sbCount = (kk + 255) / 256;
+    const guardK = kk % 256 !== 0;
+
+    let k = K.kernel("ggml_gemv", 32 * GEMV_WARPS);
+    const y = k.buffer("y", K.E_F32);
+    const x = k.buffer("x", K.E_F32);
+    const codes = k.buffer("codes", K.E_U8);
+    const grids = k.buffer("grids", K.E_I32);
+    const nRows = k.scalar("nRows");
+    const ys = k.scalar("ys");
+
+    const t = k.tid();
+    const warp = k.ushr(t, k.long(5));
+    const lane = k.and(t, k.long(31));
+    const ib = k.ushr(lane, k.long(2));
+    const lg = k.and(lane, k.long(3));
+    const row = k.add(k.mul(k.gid(), k.long(GEMV_WARPS)), warp);
+
+    k.when(k.lt(row, nRows));
+    let acc: Vec<i64> = [];
+    for (const _m of range(0, runRows)) { acc.push(k.variable(k.float(0.0))); }
+    const rowOff = k.mul(row, k.long(rowBytes));
+
+    const sb = k.repeat(k.long(0), k.long(sbCount), k.long(1));
+    const colBase = k.mul(sb, k.long(256));
+    const at = k.add(rowOff, k.mul(sb, k.long(sbBytes)));
+    const laneColBase = k.add(colBase, k.mul(ib, k.long(32)));
+    if (guardK) { k.when(k.lt(laneColBase, k.long(kk))); }
+    const dec = emitGgmlDequant8(k, format, codes, grids, at, ib, lg);
+    for (const j of range(0, 8)) {
+        const col = k.add(colBase, dec.cols[j]);
+        const wv = dec.vals[j];
+        for (const m of range(0, runRows)) {
+            const xv = k.load(x, k.add(k.mul(k.long(m), k.long(kk)), col));
+            k.set(acc[m], k.fma(wv, xv, k.get(acc[m])));
+        }
+    }
+    if (guardK) { k.end(); }
+    k.next();
+
+    for (const m of range(0, runRows)) {
+        let s = k.get(acc[m]);
+        s = k.add(s, k.shuffleXor(s, 16));
+        s = k.add(s, k.shuffleXor(s, 8));
+        s = k.add(s, k.shuffleXor(s, 4));
+        s = k.add(s, k.shuffleXor(s, 2));
+        s = k.add(s, k.shuffleXor(s, 1));
+        k.when(k.eq(lane, k.long(0)));
+        const outAt = k.add(k.mul(k.long(m), ys), row);
+        k.store(y, outAt, add ? k.add(k.load(y, outAt), s) : s);
+        k.end();
+    }
+    k.end();
+    return k;
+}
+
+/** Dequantizes `curN` rows starting at `row0` of a raw GGML matrix (`[n, kk]`) into row-major F16 `[curN, kk]`. */
+export function ggmlDequantF16Kernel(format: i64, kk: i64): Kernel {
+    assert(isGgmlRaw(format));
+    const blk = ggmlRawBlock(format);
+    assert(kk % blk[0] === 0);
+    const rowBytes = (kk / blk[0]) * blk[1];
+    const sbBytes = superBlockBytes(format);
+    const sbCount = (kk + 255) / 256;
+    const guardK = kk % 256 !== 0;
+
+    let k = K.kernel("ggml_deq_f16", 128);
+    const dst = k.buffer("dst", K.E_F16);
+    const codes = k.buffer("codes", K.E_U8);
+    const grids = k.buffer("grids", K.E_I32);
+    const row0 = k.scalar("row0");
+    const total = k.scalar("total");
+
+    const t = k.tid();
+    const warp = k.ushr(t, k.long(5));
+    const lane = k.and(t, k.long(31));
+    const ib = k.ushr(lane, k.long(2));
+    const lg = k.and(lane, k.long(3));
+    const pair = k.add(k.mul(k.gid(), k.long(4)), warp);
+
+    k.when(k.lt(pair, total));
+    const rowOff = k.udiv(pair, k.long(sbCount));
+    const sb = k.urem(pair, k.long(sbCount));
+    const row = k.add(row0, rowOff);
+    const colBase = k.mul(sb, k.long(256));
+    const laneColBase = k.add(colBase, k.mul(ib, k.long(32)));
+    if (guardK) { k.when(k.lt(laneColBase, k.long(kk))); }
+    const at = k.add(k.mul(row, k.long(rowBytes)), k.mul(sb, k.long(sbBytes)));
+    const dec = emitGgmlDequant8(k, format, codes, grids, at, ib, lg);
+    const dstRow = k.mul(rowOff, k.long(kk));
+    for (const j of range(0, 8)) {
+        k.store(dst, k.add(dstRow, k.add(colBase, dec.cols[j])), dec.vals[j]);
+    }
+    if (guardK) { k.end(); }
+    k.end();
+    return k;
+}
+
+/** Casts `count` F32 values to F16. */
+function f32ToF16Kernel(): Kernel {
+    let k = K.kernel("ggml_f32_f16", 256);
+    const dst = k.buffer("dst", K.E_F16);
+    const src = k.buffer("src", K.E_F32);
+    const count = k.scalar("count");
+    const i = k.add(k.mul(k.gid(), k.long(256)), k.tid());
+    k.when(k.lt(i, count));
+    k.store(dst, i, k.load(src, i));
+    k.end();
+    return k;
+}
+
+// ---- Dispatch -------------------------------------------------------------------------------------------------------
+
+/** Launches a raw GGML linear directly on explicit scratch buffers (used by `ggmlLinear` and GPU parity tests). */
+export function ggmlLinearDirect(
+    g: Gpu, grids: Buffer, w: DeviceLinear, x: u64, y: u64,
+    scratch: Buffer, x8: Buffer, rows: i64, add: bool, stride: i64, exact: bool = false
+): void {
+    assert(isGgmlRaw(w.format));
+    const outStride = stride > 0 ? stride : w.n;
+    const useBlas = !exact && rows >= 16 && g.kind === "cuda" && g.vendorBlas();
+    if (useBlas) {
+        {
+            const xF16Bytes = rows * w.k * 2;
+            const useX8 = x !== x8.address() && x8.bytes >= xF16Bytes;
+            const xF16Addr = useX8 ? x8.address() : scratch.address();
+            const wBaseOff = useX8 ? 0 : ((xF16Bytes + 255) / 256) * 256;
+            const wAvail = scratch.bytes - wBaseOff;
+            const rowF16Bytes = w.k * 2;
+            const maxSlab = Math.minI64(w.n, Math.minI64(4096, wAvail / rowF16Bytes));
+            if (maxSlab >= 16) {
+                const castK = g.compile("llm ggml_f32_f16", (): Kernel => f32ToF16Kernel());
+                const elems = rows * w.k;
+                g.launch(castK, (elems + 255) / 256, 256, [xF16Addr, x, u64(elems)])!;
+                const deqK = g.compile(`llm ggml_deq_f16 ${w.format} ${w.k}`, (): Kernel => ggmlDequantF16Kernel(w.format, w.k));
+                const sbCount = (w.k + 255) / 256;
+                const wScratchAddr = scratch.address() + u64(wBaseOff);
+                let row0: i64 = 0;
+                while (row0 < w.n) {
+                    const curN = Math.minI64(maxSlab, w.n - row0);
+                    const total = curN * sbCount;
+                    g.launch(deqK, (total + 3) / 4, 128, [wScratchAddr, w.codes.address(), grids.address(), u64(row0), u64(total)])!;
+                    g.vendorMatmulAddr(
+                        y + u64(4 * row0), xF16Addr, wScratchAddr,
+                        "f16", "f32", rows, w.k, curN, outStride, false, true, add
+                    );
+                    row0 += curN;
+                }
+                return;
+            }
+        }
+    }
+    // Bandwidth-bound GEMV path (decode rows 1..15, exact mode, or non-CUDA fallback) in chunks of up to 8 rows.
+    const groups = (w.n + GEMV_WARPS - 1) / GEMV_WARPS;
+    let at: i64 = 0;
+    while (at < rows) {
+        const chunk = Math.minI64(8, rows - at);
+        const km = g.compile(
+            `llm ggml_gemv ${w.format} ${w.k} ${chunk} ${add} ${stride > 0}`,
+            (): Kernel => ggmlGemvKernel(w.format, w.k, chunk, add, stride)
+        );
+        g.launch(km, groups, 32 * GEMV_WARPS, [
+            y + u64(4 * at * outStride), x + u64(4 * at * w.k), w.codes.address(), grids.address(),
+            u64(w.n), u64(outStride)
+        ])!;
+        at += chunk;
+    }
+}
+
+/** Dispatches a raw GGML linear inside `Engine` (`y = W x`, added to `y` when `add`). */
+export function ggmlLinear(
+    e: Engine, g: Gpu, w: DeviceLinear, x: u64, y: u64, rows: i64, add: bool, stride: i64 = 0
+): void {
+    const grids = ggmlGridsOf(e, g);
+    ggmlLinearDirect(g, grids, w, x, y, e.device.work[W_SCRATCH], e.device.work[W_X8], rows, add, stride, e.exact);
+}

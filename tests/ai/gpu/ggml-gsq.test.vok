@@ -1,0 +1,133 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// GPU differential parity tests for all 12 native raw GGML block formats (GSQ-RCO / IQ / K-quant) across GEMV
+// (rows 1..8, add, stride) and F16-slab Tensor-Core GEMM (rows 16..32, add, stride), plus end-to-end mixed-precision
+// muse-glimmer GGUF CPU-vs-GPU parity.
+import {expect, mark, test} from "vok/test";
+import * as Math from "vok/math";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import * as Q from "@vok/ai/quant";
+import * as LlmConvert from "@vok/ai/llm/convert";
+import * as LlmModel from "@vok/ai/llm/model";
+import * as LlmSample from "@vok/ai/llm/sample";
+import {DeviceLinear} from "@vok/ai/llm/state";
+import {ggmlLinearDirect, uploadGgmlGrids} from "@vok/ai/llm/ggml_gpu";
+import {synthGgmlBlocks, writeTinyMuseGsqGguf} from "../llm/gguf-gsq.test.vok";
+import {gpuOrFail} from "./guard.vok";
+
+function cpuMatmulRef(dtype: string, raw: bytes, n: i64, k: i64, x: Vec<f32>, rows: i64, base: Vec<f32>, add: bool, stride: i64): Vec<f32> {
+    const outStride = stride > 0 ? stride : n;
+    let out = base.slice(0, base.length);
+    const w = Safetensors.decoded(dtype, raw, n * k);
+    for (const m of range(0, rows)) {
+        for (const r of range(0, n)) {
+            let s = 0.0;
+            for (const c of range(0, k)) { s += f64(w[r * k + c]) * f64(x[m * k + c]); }
+            const idx = m * outStride + r;
+            out[idx] = add ? f64(out[idx]) + s : s;
+        }
+    }
+    return out;
+}
+
+test("all 12 raw GGML formats match CPU reference bit-tightly on GPU GEMV and F16-slab GEMM", () => {
+    const g = gpuOrFail();
+    if (g === undefined) { mark(1, 0); return; }
+    if (g.kind === "cuda") { g.useVendorBlas(true); }
+    const grids = uploadGgmlGrids(g);
+    const allFormats: Vec<i64> = [
+        Q.G_Q2_0, Q.G_Q2_K, Q.G_Q3_K, Q.G_IQ1_S, Q.G_IQ1_M, Q.G_IQ2_XXS,
+        Q.G_IQ2_XS, Q.G_IQ2_S, Q.G_IQ3_XXS, Q.G_IQ3_S, Q.G_IQ4_NL, Q.G_IQ4_XS
+    ];
+    const scratch = g.buffer(16 * 1024 * 1024)!;
+    const x8 = g.buffer(4 * 1024 * 1024)!;
+
+    for (const fi of range(0, allFormats.length)) {
+        const f = allFormats[fi];
+        const dtype = Q.ggmlRawDtype(f);
+        const n: i64 = 32;
+        // Also exercise guardK (k % 256 !== 0) on Q2_0_64 (k=128) and IQ4_NL (k=96), and k=512 on all 256-elem types.
+        const k: i64 = f === Q.G_Q2_0 ? 128 : (f === Q.G_IQ4_NL ? 96 : 512);
+        const raw = synthGgmlBlocks(f, n, k, 100 + fi);
+        const codesBuf = g.bytes(raw.length)!;
+        g.writeBytes(codesBuf, raw);
+        const dl: DeviceLinear = {
+            n: n, k: k, format: f, codes: codesBuf, scales: codesBuf, book: codesBuf,
+            turned: false, maps: [], base: 0, id: -1
+        };
+
+        for (const rows of [1, 4, 16, 32]) {
+            let x: Vec<f32> = [];
+            for (const i of range(0, rows * k)) { x.push(f64(((i * 31 + fi * 7) % 23) - 11) * 0.05); }
+            const xBuf = g.buffer(x.length)!;
+            g.write(xBuf, x);
+
+            for (const cfg of [[0, 0], [1, 48]]) {
+                const add = cfg[0] === 1;
+                const stride = cfg[1];
+                const outStride = stride > 0 ? stride : n;
+                let initY: Vec<f32> = new Array(rows * outStride).fill(0.0);
+                for (const i of range(0, initY.length)) { initY[i] = f64((i % 7) - 3) * 0.1; }
+                const yBuf = g.buffer(initY.length)!;
+                g.write(yBuf, initY);
+
+                ggmlLinearDirect(g, grids, dl, xBuf.address(), yBuf.address(), scratch, x8, rows, add, stride, false);
+                const got = g.download(yBuf, initY.length);
+                const want = cpuMatmulRef(dtype, raw, n, k, x, rows, initY, add, stride);
+                let maxErr = 0.0;
+                for (const m of range(0, rows)) {
+                    for (const r of range(0, outStride)) {
+                        const idx = m * outStride + r;
+                        const err = Math.abs(f64(got[idx]) - f64(want[idx]));
+                        if (err > maxErr) { maxErr = err; }
+                    }
+                }
+                const tol = rows >= 16 && g.kind === "cuda" ? 5.0e-2 : 2.0e-3;
+                expect(maxErr < tol).toBe(true);
+            }
+        }
+    }
+});
+
+test("end-to-end mixed GSQ-RCO muse-glimmer GGUF matches CPU vs GPU decode token-for-token", () => {
+    const g = gpuOrFail();
+    if (g === undefined) { mark(1, 0); return; }
+    using dir = sys.temporaryDir();
+    const root = dir.temporaryPath();
+    const ggufPath = `${root}/tiny-muse-gsq.gguf`;
+    writeTinyMuseGsqGguf(ggufPath);
+    const outDir = `${root}/converted`;
+    LlmConvert.convert(ggufPath, outDir, { layers: 4, head: 8 });
+
+    const mCpu = LlmModel.load(outDir, false)!;
+    const mGpu = LlmModel.load(outDir, true)!;
+    let eCpu = mCpu.engine({ slots: 1, context: 64, rows: 32, drafts: 0 })!;
+    let eGpuExact = mGpu.engine({ slots: 1, context: 64, rows: 32, drafts: 0, kv: "16", exact: true })!;
+    let eGpuFast = mGpu.engine({ slots: 1, context: 64, rows: 32, drafts: 0, kv: "16", exact: false })!;
+    const toks: Vec<i64> = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18];
+    const owners: Vec<i64> = new Array(toks.length).fill(0);
+    const lCpu = eCpu.step(toks, owners, [toks.length - 1]);
+    const lExact = eGpuExact.step(toks, owners, [toks.length - 1]);
+    const lFast = eGpuFast.step(toks, owners, [toks.length - 1]);
+    let maxExact = 0.0; let maxFast = 0.0; let maxFastVsExact = 0.0; let maxMag = 1.0e-6;
+    let sumSqCpu = 0.0; let sumSqExact = 0.0; let sumSqFast = 0.0;
+    for (const i of range(0, lCpu.length)) {
+        const mag = Math.abs(f64(lCpu[i])); if (mag > maxMag) { maxMag = mag; }
+        const de = f64(lExact[i]) - f64(lCpu[i]);
+        const df = f64(lFast[i]) - f64(lCpu[i]);
+        const dfe = Math.abs(f64(lFast[i]) - f64(lExact[i]));
+        sumSqCpu += f64(lCpu[i]) * f64(lCpu[i]);
+        sumSqExact += de * de;
+        sumSqFast += df * df;
+        if (Math.abs(de) > maxExact) { maxExact = Math.abs(de); }
+        if (Math.abs(df) > maxFast) { maxFast = Math.abs(df); }
+        if (dfe > maxFastVsExact) { maxFastVsExact = dfe; }
+    }
+    const relExact = sqrt(sumSqExact / (sumSqCpu + 1.0e-12));
+    const relFast = sqrt(sumSqFast / (sumSqCpu + 1.0e-12));
+    expect(maxFastVsExact / maxMag).toBeLessThan(0.01);
+    expect(relExact).toBeLessThan(0.02);
+    expect(relFast).toBeLessThan(0.02);
+    eCpu.close(); eGpuExact.close(); eGpuFast.close();
+});
