@@ -14,7 +14,7 @@ bin/vok check FILE.vok
 - `compiler/checker.vok`, `compiler/types.vok`, `compiler/builtins.vok`: type inference, generic instantiation, union narrowing, `T throws E` propagation, and effect verification.
 - `compiler/ownership.vok`, `compiler/managed.vok`: deterministic reference-counted buffer lifecycle (`vok_rc_retain` / `vok_rc_release`) and precise GC shadow-stack root frame emission for `Ref<T>`.
 - `compiler/llvm.vok`, `compiler/emit.vok`, `compiler/ir.vok`, `compiler/runtimecall.vok`: LLVM IR generation, SIMD vector intrinsic lowering, and multi-target ABI emission (`x86-64`, `aarch64`, `riscv64`, `wasm32`, `avr`).
-- `compiler/graph.vok`, `compiler/projection.vok`, `compiler/facts.vok`: canonical graphs, source projection, and checked facts for developer tools.
+- `compiler/graph.vok`, `compiler/projection_core.vok`, `compiler/projection_js.vok`, `compiler/projection_dts.vok`, `compiler/projection.vok`, `compiler/facts.vok`: canonical graphs, source/JavaScript/`.d.ts` projection, and checked facts for developer tools.
 - `compiler/driver/`: the compiler driver (`main.vok`), resident incremental check server (`resident.vok`, `transaction.vok`), diagnostic explanations (`explain.vok`), and IDE/LSP inspection queries (`inspection.vok`).
 
 ## Architectural Invariants
