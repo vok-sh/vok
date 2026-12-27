@@ -503,14 +503,37 @@ static int confine(const char *code, int input, int output) {
 
 /* CODE: a folder under the working directory whose files may be executed
  * (NULL: none). */
+#if defined(__APPLE__)
+static int isolate_darwin_readonly(void);
+#endif
 void vok_isolate_if_asked(const char *code, int input, int output) {
     const char *asked = getenv("VOK_ISOLATE");
-    if (!asked || strcmp(asked, "1")) return;
+    if (!asked || (strcmp(asked, "1") != 0 && strcmp(asked, "readonly") != 0)) return;
 #if defined(__linux__)
+    if (strcmp(asked, "1") != 0) {
+        fprintf(stderr, "vok: unsupported VOK_ISOLATE mode on Linux: %s\n", asked);
+        exit(71);
+    }
     /* Only a folder below the working directory: an absolute, dot, or upward CODE would make outside files executable. */
     if (code && (!code[0] || strcmp(code, ".") == 0 || code[0] == '/' || strchr(code, '/') || strstr(code, ".."))) { fprintf(stderr, "vok: the isolated code folder must be a name under the working directory\n"); exit(71); }
     if (confine(code, input, output) == 0) { unsetenv("VOK_ISOLATE"); unsetenv("VOK_ISOLATE_CODE"); return; }
     fprintf(stderr, "vok: cannot isolate this process: %s\n", strerror(errno));
+#elif defined(__APPLE__)
+    (void)input; (void)output;
+    if (strcmp(asked, "readonly") == 0) {
+        if (code && *code) {
+            fprintf(stderr, "vok: readonly isolation does not accept VOK_ISOLATE_CODE\n");
+            exit(71);
+        }
+        if (isolate_darwin_readonly() == 0) {
+            unsetenv("VOK_ISOLATE");
+            unsetenv("VOK_ISOLATE_CODE");
+            return;
+        }
+        fprintf(stderr, "vok: cannot isolate this process: macOS readonly sandbox profile was refused\n");
+        exit(71);
+    }
+    fprintf(stderr, "vok: cannot isolate this process: only Linux can\n");
 #else
     (void)code;
     (void)input; (void)output;
@@ -644,6 +667,8 @@ void vok_refuse_calls_if_asked(void) {
 #if defined(__APPLE__)
 /* libsandbox, part of libSystem. Apple marks sandbox_init deprecated, but it is the one call that confines a process
  * without an entitlement. */
+#include <dirent.h>
+#include <limits.h>
 #include <sandbox.h>
 /* PATH as an SBPL string literal, appended to OUT (of SIZE): quotes and backslashes escaped. 0, or -1 when it does not fit. */
 static int sbpl_quoted(char *out, size_t size, const char *path, size_t length) {
@@ -656,6 +681,36 @@ static int sbpl_quoted(char *out, size_t size, const char *path, size_t length) 
     }
     out[at++] = '"'; out[at] = 0;
     return 0;
+}
+/* Default-deny macOS Seatbelt profile for pure-compute sandboxes (VOK_ISOLATE=readonly, e.g. @vok/ai/agent/code):
+ * closes all inherited FDs >= 3, then denies ALL file reads/writes, network, fork/exec, Mach/XPC/IPC/IOKit,
+ * dynamic code generation, and signals to other processes. */
+static int close_extra_fds_darwin(void) {
+    DIR *folder = opendir("/dev/fd");
+    if (!folder) return -1;
+    int dfd = dirfd(folder);
+    struct dirent *entry;
+    while ((entry = readdir(folder))) {
+        char *tail = NULL;
+        long fd = strtol(entry->d_name, &tail, 10);
+        if (!entry->d_name[0] || *tail || fd < 3 || fd == dfd) continue;
+        close((int)fd);
+    }
+    closedir(folder);
+    return 0;
+}
+static int isolate_darwin_readonly(void) {
+    if (close_extra_fds_darwin() != 0) return -1;
+    static const char profile[] =
+        "(version 1)"
+        "(deny default)"
+        "(allow process-info* (target self))"
+        "(allow signal (target self))"
+        "(allow sysctl-read)";
+    char *reason = NULL;
+    int r = sandbox_init(profile, 0, &reason);
+    if (reason) sandbox_free_error(reason);
+    return r == 0 ? 0 : -1;
 }
 static int sbpl_append_paths(char *profile, size_t size, const char *paths) {
     for (const char *at = paths; at && *at;) {
