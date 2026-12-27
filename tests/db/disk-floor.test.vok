@@ -1,0 +1,464 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Verifies shared vok/system diskFloor/diskLimit/diskRoom enforcement across db/core:
+// #3 WAL archive (Engine.archiveLogsIn), #4 replication slots (Engine.createSlot & stale slot bounds),
+// #5 quota/fits (Engine.fits / admitGrowth with limit == 0), #10 backup pre-check & incomplete target cleanup,
+// and #11 spill gating, eager spill sweep, and crash-orphan seg-* unlink on reopen.
+import {expect, test} from "vok/test";
+import {IoError, NO_SPACE, diskFloor, diskRoom} from "vok/system";
+import {writeU32LE} from "vok/text";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import {Schema} from "@vok/model/value";
+import {
+    detached,
+    keyHashes,
+    operationBatch,
+    openRecoveryWithContext,
+    segmentName,
+    storageContext
+} from "../../db/core/engine.vok";
+import {Disk, DiskSpace, Entries, File, diskOf, resources, resourcePolicy} from "../../storage/disk.vok";
+import {fileName} from "../../db/core/log.vok";
+import {engineOn, HELD_MEMORY} from "./stored.vok";
+import * as FaultDisk from "./disk.vok";
+
+function fillBytes(n: i64, byte: u8 = 77u): bytes { return new Array<u8>(n).fill(byte); }
+
+function payload(seed: i64, size: i64): bytes {
+    let out: bytes = b"";
+    for (let i: i64 = 0; i < size; i += 4) { writeU32LE(out, u64(seed * 2654435761 + i * 17) & 4294967295u); }
+    return out.slice(0, size);
+}
+
+function testSchema(): Schema {
+    return {
+        name: "items",
+        columns: [
+            { name: "id", ty: { kind: "int" }, nullable: false, declared: "BIGINT", default: "", fill: { kind: "int", v: 0 } },
+            { name: "body", ty: { kind: "blob" }, nullable: false, declared: "BYTEA", default: "", fill: { kind: "blob", v: b"" } }
+        ],
+        keys: [0],
+        indexes: []
+    };
+}
+
+function leaveHeadroom(mountRoot: string, filler: string, headroomBytes: i64): void {
+    try { sys.unlink(filler); } catch {}
+    const fs = sys.statFs(mountRoot)!;
+    const fsSize = fs.blocks * fs.bsize;
+    const floor = diskFloor(fsSize);
+    const avail = fs.bavail * fs.bsize;
+    const need = avail - floor - headroomBytes;
+    if (need > 0) { sys.replaceFile(filler, fillBytes(need, 88u))!; }
+}
+
+function runSmallTmpfsChecks(mountRoot: string): void throws string {
+    const fs = sys.statFs(mountRoot)!;
+    const fsSize = fs.blocks * fs.bsize;
+    expect(fsSize > 0 && fsSize <= (32 << 20)).toBe(true);
+    const floor = diskFloor(fsSize);
+    expect(floor).toBe(fsSize / 5);
+
+    const dbPath = `${mountRoot}/db`;
+    const archivePath = `${mountRoot}/archive`;
+    const backupPath = `${mountRoot}/backup`;
+    const faultBackupPath = `${mountRoot}/backup-fault`;
+    const filler = `${mountRoot}/filler.bin`;
+    sys.makeDirectories(dbPath)!;
+    sys.makeDirectories(archivePath)!;
+    sys.makeDirectories(backupPath)!;
+    sys.makeDirectories(faultBackupPath)!;
+
+    const dbDir = sys.directory(dbPath)!;
+    const archiveDir = sys.directory(archivePath)!;
+    const backupDir = sys.directory(backupPath)!;
+    const faultBackupDir = sys.directory(faultBackupPath)!;
+
+    try {
+        // --- #5: Engine.fits / admitGrowth with limit == 0 (no explicit quota) ---
+        let engine = engineOn(diskOf(dbDir), HELD_MEMORY)!;
+        expect(engine.e.quota).toBeUndefined();
+        let tx = engine.e.begin();
+        engine.e.define(tx, testSchema())!;
+        for (const i of range(0, 8)) {
+            engine.e.put(tx, "items", [{ kind: "int", v: i }, { kind: "blob", v: payload(i, 32768) }])!;
+        }
+        engine.commit(tx)!;
+        engine.sync()!;
+        engine.checkpoint()!;
+
+        // Leave 128 KiB above diskFloor: diskRoom(0) is true, but a 256 KiB insert exceeds diskFloor.
+        leaveHeadroom(mountRoot, filler, 128 * 1024);
+        expect(diskRoom(0, dbPath)).toBe(true);
+        expect(diskRoom(256 * 1024, dbPath)).toBe(false);
+        expect(engine.e.fits(256 * 1024)).toBe(false);
+
+        let growTx = engine.e.begin();
+        engine.e.put(growTx, "items", [{ kind: "int", v: 100 }, { kind: "blob", v: payload(100, 256 * 1024) }])!;
+        let growErr = "";
+        let growCode = 0;
+        try { engine.commit(growTx); } catch (e) { growErr = e.message; growCode = e.nativeCode; }
+        expect(growErr !== "").toBe(true);
+        expect(growCode).toBe(NO_SPACE);
+        engine.e.abandon(growTx);
+        expect(engine.e.failed).toBe("");
+
+        // Push strictly below diskFloor: growing writes refused, but DELETE + CHECKPOINT still run cleanly.
+        leaveHeadroom(mountRoot, filler, -128 * 1024);
+        expect(diskRoom(0, dbPath)).toBe(false);
+        expect(engine.e.fits(0)).toBe(false);
+
+        let delTx = engine.e.begin();
+        engine.e.delete(delTx, "items", { kind: "int", v: 7 })!;
+        engine.commit(delTx)!;
+        engine.sync()!;
+        engine.checkpoint()!;
+        expect(engine.e.failed).toBe("");
+
+        // Committed rows 0..6 are untouched.
+        let rtx = engine.e.begin();
+        const tbl = engine.e.tables[engine.e.names.get("items")!];
+        expect(tbl.get({ kind: "int", v: 0 }, rtx.snapshot)).not.toBeUndefined();
+        expect(tbl.get({ kind: "int", v: 7 }, rtx.snapshot)).toBeUndefined();
+        engine.e.abandon(rtx);
+
+        // --- #4: createSlot refused below diskFloor ---
+        let slotTx = engine.e.begin();
+        let slotErr = "";
+        let slotCode = 0;
+        try { engine.e.createSlot(slotTx, engine.e.log.end, "standby-full"); } catch (e) {
+            slotErr = e.message; slotCode = e.nativeCode;
+        }
+        engine.e.abandon(slotTx);
+        expect(slotErr !== "").toBe(true);
+        expect(slotCode).toBe(NO_SPACE);
+
+        // --- #11: spillOps & addHashes refused below diskFloor without leaving orphan spills ---
+        let delOps = operationBatch();
+        delOps.push({ kind: "delete", table: "items", key: { kind: "int", v: 1 } });
+        let spillErr = "";
+        try { void engine.e.spillOps(delOps); } catch (e) { spillErr = e.message; }
+        expect(spillErr !== "").toBe(true);
+
+        let hashes = keyHashes();
+        let many: Vec<u64> = [];
+        for (const i of range(0, 64)) { many.push(u64(i + 1)); }
+        const oldBudget = engine.e.cold[0].budget;
+        engine.e.cold[0].budget = 256;
+        let hashErr = "";
+        try { engine.e.addHashes(hashes, many); } catch (e) { hashErr = e.message; }
+        engine.e.cold[0].budget = oldBudget;
+        expect(hashErr !== "").toBe(true);
+        const spillFiles = diskOf(dbDir).list("")!.filter(n => n.startsWith("spill-"));
+        expect(spillFiles.length).toBe(0);
+
+        // Free space: inserts and createSlot succeed again.
+        sys.unlink(filler)!;
+        let okTx = engine.e.begin();
+        engine.e.put(okTx, "items", [{ kind: "int", v: 8 }, { kind: "blob", v: payload(8, 200 * 1024) }])!;
+        const slotId = engine.e.createSlot(okTx, engine.e.log.end, "standby-a")!;
+        expect(slotId > 0).toBe(true);
+        engine.commit(okTx)!;
+        engine.sync()!;
+        engine.e.refreshSlots();
+        expect(engine.e.slots.size()).toBe(1);
+
+        // --- #3: archiveLogsIn refuses below diskFloor without advancing archivedTo or removing primary WAL ---
+        engine.e.archive = diskOf(archiveDir);
+        let walTx = engine.e.begin();
+        engine.e.put(walTx, "items", [{ kind: "int", v: 9 }, { kind: "blob", v: payload(9, 200 * 1024) }])!;
+        engine.commit(walTx)!;
+        engine.sync()!;
+        engine.e.log.rotate()!;
+        expect(engine.e.log.files.length >= 2).toBe(true);
+        const closedWal = fileName(engine.e.log.files[0]);
+        const priorArchived = engine.e.archivedTo;
+
+        // #4: staleSlots(0) stays empty above diskFloor, flags lagging slot below diskFloor.
+        expect(engine.e.staleSlots(0).length).toBe(0);
+        leaveHeadroom(mountRoot, filler, -128 * 1024);
+        expect(engine.e.staleSlots(0).includes(slotId)).toBe(true);
+
+        leaveHeadroom(mountRoot, filler, 64 * 1024);
+        const archived = engine.e.archiveLogsIn(undefined);
+        expect(archived).toBe(false);
+        expect(engine.e.archiveError !== "").toBe(true);
+        expect(engine.e.archivedTo).toBe(priorArchived);
+        expect(diskOf(dbDir).list("")!.includes(closedWal)).toBe(true);
+
+        // Free space -> archiving succeeds and advances archivedTo.
+        sys.unlink(filler)!;
+        expect(engine.e.archiveLogsIn(undefined)).toBe(true);
+        expect(engine.e.archiveError).toBe("");
+        expect(engine.e.archivedTo > priorArchived).toBe(true);
+
+        // --- #10: backupIn pre-checks diskRoom(totalBackupBytes, to) and cleans up on DbError ---
+        engine.checkpoint()!;
+        leaveHeadroom(mountRoot, filler, 64 * 1024);
+        let bkErr = "";
+        let bkCode = 0;
+        try {
+            engine.e.backupWithContext(diskOf(backupDir), 10, engine.storage, engine.policy);
+        } catch (e) { bkErr = e.message; bkCode = e.nativeCode; }
+        expect(bkErr !== "").toBe(true);
+        expect(bkCode).toBe(NO_SPACE);
+        expect(diskOf(backupDir).list("")!.length).toBe(0);
+        expect(engine.e.failed).toBe("");
+
+        // Mid-copy backup DbError removes incomplete destination files without touching primary DB.
+        sys.unlink(filler)!;
+        const faultDisk = FaultDisk.failingWriteDisk(faultBackupDir, FaultDisk.budget(0), 20);
+        let faultErr = "";
+        try {
+            engine.e.backupWithContext(faultDisk, 11, engine.storage, engine.policy);
+        } catch (e) { faultErr = e.message; }
+        expect(faultErr !== "").toBe(true);
+        expect(diskOf(faultBackupDir).list("")!.length).toBe(0);
+        expect(engine.e.failed).toBe("");
+
+        engine.dispose()!;
+
+        // --- #11: crash-orphan seg-* unlinked on reopen (repair=true), preserved on inspect (repair=false) ---
+        const orphanName = segmentName(999999);
+        diskOf(dbDir).replaceFile(orphanName, fillBytes(4096, 55u))!;
+        expect(diskOf(dbDir).list("")!.includes(orphanName)).toBe(true);
+
+        const scope = Memory.create(resources(8388608, 1048576, 256)!);
+        const policy = resourcePolicy(8388608, 1048576)!;
+        let roActor = storageContext(diskOf(dbDir), scope, 4, 512)!;
+        let inspected = openRecoveryWithContext(roActor, policy, false)!;
+        let roEng = inspected.engine;
+        inspected.engine = detached();
+        expect(diskOf(dbDir).list("")!.includes(orphanName)).toBe(true);
+        roEng.closeWithStorage(roActor.pending)!;
+        roActor.close(roEng)!;
+
+        let rwActor = storageContext(diskOf(dbDir), scope, 4, 512)!;
+        let reopened = openRecoveryWithContext(rwActor, policy, true)!;
+        let rwEng = reopened.engine;
+        reopened.engine = detached();
+        expect(diskOf(dbDir).list("")!.includes(orphanName)).toBe(false);
+        let vtx = rwEng.begin();
+        const rtbl = rwEng.tables[rwEng.names.get("items")!];
+        expect(rtbl.get({ kind: "int", v: 0 }, vtx.snapshot)).not.toBeUndefined();
+        expect(rtbl.get({ kind: "int", v: 8 }, vtx.snapshot)).not.toBeUndefined();
+        rwEng.abandon(vtx);
+        rwEng.closeWithStorage(rwActor.pending)!;
+        rwActor.close(rwEng)!;
+    } finally {
+        try { sys.unlink(filler); } catch {}
+        dbDir.dispose();
+        archiveDir.dispose();
+        backupDir.dispose();
+        faultBackupDir.dispose();
+    }
+}
+
+test("db/core enforces shared diskFloor/diskLimit/diskRoom on a real 16 MiB tmpfs", () => {
+    const active = sys.environment("VOK_DB_TMPFS_DIR") ?? "";
+    if (active !== "") {
+        runSmallTmpfsChecks(active);
+        return;
+    }
+    const probe = sys.run("unshare", ["-r", "-m", "sh", "-c", "true"])!;
+    const ps = probe.status;
+    if (ps.kind !== "code" || ps.code !== 0) { return; }
+    const mp = sys.makeTempDir("vok-db-tmpfs-");
+    try {
+        const selfBin = sys.realPath("/proc/self/exe")!;
+        const args = sys.arguments();
+        let cmd = "";
+        let argv: Vec<string> = [];
+        if (selfBin.includes("live-host") || selfBin.includes("vok-live")) {
+            const vok = sys.environment("VOK_CLI_PROGRAM") ?? "./bin/vok";
+            cmd = `mount -t tmpfs -o size=16m tmpfs "$1" && VOK_DB_TMPFS_DIR="$1" VOK_PASSES=own "$2" test --engine native tests/db/disk-floor.test.vok`;
+            argv = ["-r", "-m", "sh", "-c", cmd, "sh", mp, vok];
+        } else {
+            cmd = `mount -t tmpfs -o size=16m tmpfs "$1" && VOK_DB_TMPFS_DIR="$1" "$2"`;
+            argv = ["-r", "-m", "sh", "-c", cmd, "sh", mp, selfBin];
+            for (const a of args) { argv.push(a); }
+        }
+        const ran = sys.run("unshare", argv)!;
+        const rs = ran.status;
+        if (rs.kind !== "code" || rs.code !== 0) {
+            throw `small-tmpfs db test failed:\nstdout:\n${string(ran.stdout)}\nstderr:\n${string(ran.stderr)}`;
+        }
+    } finally { sys.removeTree(mp); }
+});
+
+type SpaceDisk = { inner: Disk; fsSize: i64; avail: Task.Cell<i64>; };
+function spaceDisk(inner: Disk, fsSize: i64, avail: Task.Cell<i64>): Disk {
+    const d: SpaceDisk = { inner, fsSize, avail };
+    return d;
+}
+function SpaceDisk.list(self: SpaceDisk, path: string): Vec<string> throws IoError { return self.inner.list(path); }
+function SpaceDisk.entries(self: SpaceDisk, path: string): Entries throws IoError { return self.inner.entries(path); }
+function SpaceDisk.open(self: SpaceDisk, path: string, mode: i64): File throws IoError { return self.inner.open(path, mode); }
+function SpaceDisk.readFile(self: SpaceDisk, path: string): bytes throws IoError { return self.inner.readFile(path); }
+function SpaceDisk.replaceFile(self: SpaceDisk, path: string, data: bytes): i64 throws IoError {
+    return self.inner.replaceFile(path, data);
+}
+function SpaceDisk.replaceRange(
+    self: SpaceDisk, path: string, source: File, start: i64, length: i64, windowBytes: i64
+): i64 throws IoError {
+    return self.inner.replaceRange(path, source, start, length, windowBytes);
+}
+function SpaceDisk.remove(self: SpaceDisk, path: string): bool throws IoError { return self.inner.remove(path); }
+function SpaceDisk.link(self: SpaceDisk, from: string, to: string): bool throws IoError { return self.inner.link(from, to); }
+function SpaceDisk.sync(self: SpaceDisk): bool throws IoError { return self.inner.sync(); }
+function SpaceDisk.space(self: SpaceDisk): Option<DiskSpace> {
+    return { size: self.fsSize, avail: self.avail.load() };
+}
+
+test("db/core enforces diskFloor/diskLimit/diskRoom deterministically via Disk.space", () => {
+    const fsSize: i64 = 16 << 20;
+    const floor = diskFloor(fsSize);
+    expect(floor).toBe(fsSize / 5);
+    const dbAvail = Task.cell<i64>(10 << 20);
+    const archAvail = Task.cell<i64>(10 << 20);
+    const bkAvail = Task.cell<i64>(10 << 20);
+    const root = sys.makeTempDir("vok-db-space-");
+    const dbDir = sys.directory(root)!;
+    dbDir.makeDir("db")!; dbDir.makeDir("archive")!; dbDir.makeDir("backup")!; dbDir.makeDir("fault")!;
+    const dbSub = dbDir.sub("db")!;
+    const archSub = dbDir.sub("archive")!;
+    const bkSub = dbDir.sub("backup")!;
+    const faultSub = dbDir.sub("fault")!;
+    try {
+        const dbDisk = spaceDisk(diskOf(dbSub), fsSize, dbAvail);
+        const archDisk = spaceDisk(diskOf(archSub), fsSize, archAvail);
+        const bkDisk = spaceDisk(diskOf(bkSub), fsSize, bkAvail);
+        let engine = engineOn(dbDisk, HELD_MEMORY)!;
+
+        let tx = engine.e.begin();
+        engine.e.define(tx, testSchema())!;
+        for (const i of range(0, 6)) {
+            engine.e.put(tx, "items", [{ kind: "int", v: i }, { kind: "blob", v: payload(i, 32768) }])!;
+        }
+        engine.commit(tx)!; engine.sync()!; engine.checkpoint()!;
+
+        // #5: 128 KiB above floor allows diskRoom(0), refuses 256 KiB growth; below floor still allows DELETE+CHECKPOINT.
+        dbAvail.store(floor + 128 * 1024);
+        expect(engine.e.fits(0)).toBe(true);
+        expect(engine.e.fits(256 * 1024)).toBe(false);
+        let growTx = engine.e.begin();
+        engine.e.put(growTx, "items", [{ kind: "int", v: 100 }, { kind: "blob", v: payload(100, 256 * 1024) }])!;
+        let growCode = 0;
+        try { engine.commit(growTx); } catch (e) { growCode = e.nativeCode; }
+        expect(growCode).toBe(NO_SPACE);
+        engine.e.abandon(growTx);
+        expect(engine.e.failed).toBe("");
+
+        dbAvail.store(floor - 64 * 1024);
+        expect(engine.e.fits(0)).toBe(false);
+        let delTx = engine.e.begin();
+        engine.e.delete(delTx, "items", { kind: "int", v: 5 })!;
+        engine.commit(delTx)!; engine.sync()!; engine.checkpoint()!;
+        expect(engine.e.failed).toBe("");
+
+        // #4: createSlot refused below floor.
+        let sTx = engine.e.begin();
+        let slotCode = 0;
+        try { engine.e.createSlot(sTx, engine.e.log.end, "s1"); } catch (e) { slotCode = e.nativeCode; }
+        engine.e.abandon(sTx);
+        expect(slotCode).toBe(NO_SPACE);
+
+        // #11: spillOps and addHashes refused below floor without creating spill-* files.
+        let ops = operationBatch();
+        ops.push({ kind: "delete", table: "items", key: { kind: "int", v: 1 } });
+        let spCode = 0;
+        try { void engine.e.spillOps(ops); } catch (e) { spCode = e.nativeCode; }
+        expect(spCode).toBe(NO_SPACE);
+        let hashes = keyHashes();
+        let many: Vec<u64> = []; for (const i of range(0, 64)) { many.push(u64(i + 1)); }
+        const oldBudget = engine.e.cold[0].budget;
+        engine.e.cold[0].budget = 256;
+        let hashCode = 0;
+        try { engine.e.addHashes(hashes, many); } catch (e) { hashCode = e.nativeCode; }
+        engine.e.cold[0].budget = oldBudget;
+        expect(hashCode).toBe(NO_SPACE);
+        expect(diskOf(dbSub).list("")!.filter(n => n.startsWith("spill-")).length).toBe(0);
+
+        // Restore room: create slot, generate WAL, test #4 staleSlots and #3 archiveLogsIn on separate archive mount.
+        dbAvail.store(10 << 20);
+        let okTx = engine.e.begin();
+        engine.e.put(okTx, "items", [{ kind: "int", v: 8 }, { kind: "blob", v: payload(8, 128 * 1024) }])!;
+        const slotId = engine.e.createSlot(okTx, engine.e.log.end, "s1")!;
+        engine.commit(okTx)!; engine.sync()!; engine.e.refreshSlots();
+        expect(engine.e.slots.size()).toBe(1);
+
+        engine.e.archive = archDisk;
+        let walTx = engine.e.begin();
+        engine.e.put(walTx, "items", [{ kind: "int", v: 9 }, { kind: "blob", v: payload(9, 128 * 1024) }])!;
+        engine.commit(walTx)!; engine.sync()!; engine.e.log.rotate()!;
+        const closedWal = fileName(engine.e.log.files[0]);
+        const priorArch = engine.e.archivedTo;
+
+        expect(engine.e.staleSlots(0).length).toBe(0);
+        // Active slot at log.end stays spared below diskFloor while the older slot pinning closed WAL is flagged.
+        let activeTx = engine.e.begin();
+        const activeSlotId = engine.e.createSlot(activeTx, engine.e.log.end, "s-live")!;
+        engine.commit(activeTx)!; engine.sync()!; engine.e.refreshSlots();
+        expect(engine.e.slots.size()).toBe(2);
+        dbAvail.store(floor - 64 * 1024);
+        const stale = engine.e.staleSlots(0);
+        expect(stale.includes(slotId)).toBe(true);
+        expect(stale.includes(activeSlotId)).toBe(false);
+        dbAvail.store(10 << 20);
+
+        archAvail.store(floor + 16 * 1024);
+        expect(engine.e.archiveLogsIn(undefined)).toBe(false);
+        expect(engine.e.archiveError !== "").toBe(true);
+        expect(engine.e.archivedTo).toBe(priorArch);
+        expect(diskOf(dbSub).list("")!.includes(closedWal)).toBe(true);
+
+        archAvail.store(10 << 20);
+        expect(engine.e.archiveLogsIn(undefined)).toBe(true);
+        expect(engine.e.archiveError).toBe("");
+        expect(engine.e.archivedTo > priorArch).toBe(true);
+
+        // #10: backup pre-check on target mount & mid-copy fault cleanup.
+        engine.checkpoint()!;
+        bkAvail.store(floor + 16 * 1024);
+        let bkCode = 0;
+        try { engine.e.backupWithContext(bkDisk, 10, engine.storage, engine.policy); } catch (e) { bkCode = e.nativeCode; }
+        expect(bkCode).toBe(NO_SPACE);
+        expect(diskOf(bkSub).list("")!.length).toBe(0);
+        expect(engine.e.failed).toBe("");
+
+        const faultDisk = FaultDisk.failingWriteDisk(faultSub, FaultDisk.budget(0), 20);
+        let faultErr = "";
+        try { engine.e.backupWithContext(faultDisk, 11, engine.storage, engine.policy); } catch (e) { faultErr = e.message; }
+        expect(faultErr !== "").toBe(true);
+        expect(diskOf(faultSub).list("")!.length).toBe(0);
+        expect(engine.e.failed).toBe("");
+        engine.dispose()!;
+
+        // #11: crash-orphan seg-* unlinked on repair=true reopen, preserved on inspect (repair=false).
+        const orphan = segmentName(999999);
+        diskOf(dbSub).replaceFile(orphan, fillBytes(4096, 55u))!;
+        const scope = Memory.create(resources(8388608, 1048576, 256)!);
+        const policy = resourcePolicy(8388608, 1048576)!;
+        let roActor = storageContext(diskOf(dbSub), scope, 4, 512)!;
+        let ro = openRecoveryWithContext(roActor, policy, false)!;
+        let roEng = ro.engine; ro.engine = detached();
+        expect(diskOf(dbSub).list("")!.includes(orphan)).toBe(true);
+        roEng.closeWithStorage(roActor.pending)!; roActor.close(roEng)!;
+
+        let rwActor = storageContext(diskOf(dbSub), scope, 4, 512)!;
+        let rw = openRecoveryWithContext(rwActor, policy, true)!;
+        let rwEng = rw.engine; rw.engine = detached();
+        expect(diskOf(dbSub).list("")!.includes(orphan)).toBe(false);
+        let vtx = rwEng.begin();
+        const rtbl = rwEng.tables[rwEng.names.get("items")!];
+        expect(rtbl.get({ kind: "int", v: 0 }, vtx.snapshot)).not.toBeUndefined();
+        expect(rtbl.get({ kind: "int", v: 8 }, vtx.snapshot)).not.toBeUndefined();
+        rwEng.abandon(vtx);
+        rwEng.closeWithStorage(rwActor.pending)!; rwActor.close(rwEng)!;
+    } finally {
+        dbSub.dispose(); archSub.dispose(); bkSub.dispose(); faultSub.dispose(); dbDir.dispose();
+        sys.removeTree(root);
+    }
+});
