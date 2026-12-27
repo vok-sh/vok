@@ -6,6 +6,7 @@ const next = {
   tick() {
     setTimeout(() => { throw new Error('timer'); }, 1);
     setTimeout(() => console.log('timer after'), 1);
+    const start = Date.now(); while (Date.now() < start + 5); // Both timers are due when the loop looks at them.
   },
   timer() { setImmediate(() => { throw new Error('immediate'); }); },
   immediate() {
