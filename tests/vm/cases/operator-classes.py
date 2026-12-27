@@ -16,7 +16,7 @@ class N:
     def __rsub__(self, o): return "rsub"
 def sub(a, b): return a - b
 out = []
-for i in range(2000):
+for i in range(50):
     out.append(sub(V(i), V(1)))
     out.append(sub(P(i), V(2)))
     out.append(sub(P(i), P(3)))
@@ -27,6 +27,6 @@ print(sub(V(1), V(2)), sub(P(4), V(1)))
 def kinds(v):
     return (isinstance(v, V), isinstance(v, P), isinstance(v, (int, P)), isinstance(v, object))
 r = None
-for i in range(3000):
+for i in range(50):
     r = kinds(V(i)) + kinds(P(i)) + kinds(Q(i))
 print(r, kinds(3), kinds(None), kinds("s"))

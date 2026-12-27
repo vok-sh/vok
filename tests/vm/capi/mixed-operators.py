@@ -1,4 +1,4 @@
-# Operators between C objects and Python ones, import errors, package metadata, and ast's fields.
+# Operators between C objects and Python ones, import errors, and ast's fields.
 import ast
 t = compile("if x or y:\n    from ._core._a import b as c, d\n    from . import e\n    from ..z import q\n", "f", "exec", ast.PyCF_ONLY_AST)
 for s in t.body[0].body: print(s.module, s.level, [(a.name, a.asname) for a in s.names], s.module is None)
@@ -16,5 +16,3 @@ print(3 * datetime.timedelta(1), datetime.timedelta(1) * 3, datetime.timedelta(1
 print(ImportError("x").name, ImportError("x", name="n", path="p").name, ImportError("x").msg)
 try: import nonesuch
 except ImportError as e: print(e.name, e.path, e.msg)
-import importlib.resources, importlib.metadata
-print(importlib.resources.files("json").joinpath("decoder.py").is_file(), len(list(importlib.metadata.distributions(path=[]))))

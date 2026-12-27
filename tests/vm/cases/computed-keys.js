@@ -17,7 +17,7 @@ console.log(getter("g", 4).g, method("m").m() !== undefined, nested("x", "y"), a
 const out = []; setter("s", out).s = 5; console.log(out, new (fields("e"))().e, fields("e").e);
 later("f").then((made) => console.log(made));
 try { alone({ toString() { throw new Error("no key"); } }); } catch (e) { console.log(e.message); }
-// Often enough to be compiled to machine code.
+// computed-keys-compiled.long.js runs the 20000-iteration compiled loop.
 let sum = 0;
-for (let i = 0; i < 20000; i++) { sum += spread({ n: i }, "k" + i % 3)["k" + i % 3] + alone(i % 7)[i % 7]; }
+for (let i = 0; i < 200; i++) { sum += spread({ n: i }, "k" + i % 3)["k" + i % 3] + alone(i % 7)[i % 7]; }
 console.log(sum);

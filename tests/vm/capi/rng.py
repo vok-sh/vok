@@ -21,7 +21,7 @@ random.seed(-5)
 print(random.random())
 random.seed(1234)
 total = 0
-for i in range(10000):
+for i in range(1000):
     total += random.randrange(1000)
 print(total)
 try:

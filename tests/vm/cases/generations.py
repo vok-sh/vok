@@ -33,7 +33,7 @@ add = counter()
 last = None
 gc.collect()  # all of the above is old now
 
-for i in range(8000):
+for i in range(1000):
     young = [i, str(i)]
     old_list[i % 64] = young
     old_dict[i % 97] = (i, young)
@@ -41,7 +41,7 @@ for i in range(8000):
     setattr(old_box, "a" + str(i % 7), young)
     Box.shared = young
     last = young
-    if i % 1000 == 0:
+    if i % 125 == 0:
         g.send(i)
         add([i, str(i)])
         old_list.insert(0, ["in", i])

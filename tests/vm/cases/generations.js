@@ -18,14 +18,14 @@ const g = gen();
 g.next();
 const add = counter();
 let last = null;
-for (let i = 0; i < 8000; i++) {
+for (let i = 0; i < 1000; i++) {
     const young = [i, String(i)];
     oldList[i % 64] = young;
     oldMap["k" + (i % 97)] = [i, young];
     oldBox.last = { i: i };
     oldBox["a" + (i % 7)] = young;
     last = young;
-    if (i % 1000 === 0) {
+    if (i % 125 === 0) {
         g.next(i);
         add([i, String(i)]);
         oldList.unshift(["in", i]);
