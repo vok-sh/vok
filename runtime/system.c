@@ -48,12 +48,15 @@
 #include <grp.h>
 #if defined(__APPLE__)
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <sys/sysctl.h>
 #include <net/if_dl.h>
 #include <sys/un.h>
 #include <sys/ucred.h>
 #elif defined(__linux__)
+#include <dirent.h>
 #include <netpacket/packet.h>
+#include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #endif
 #include <ifaddrs.h>
@@ -4063,4 +4066,491 @@ int64_t vok_system_parent(int32_t *status, Vok_Context *context, int64_t system)
 int64_t vok_system_parallelism(int32_t *status, Vok_Context *context, int64_t system) {
     (void)context; if (!find(status, system, 1u << SYSTEM)) return 0;
     return vok_cpus_allowed();
+}
+
+/* Process snapshot record matching sdk/sys/system.vok NativeProcessInfo. */
+typedef struct {
+    int64_t pid, parent, group, session, start, state, user_micros, system_micros, error;
+} Vok_ProcessInfo;
+
+#if defined(__linux__)
+static bool parse_u64_token(const char *p, const char *end, uint64_t *out) {
+    if (p >= end) return false;
+    uint64_t v = 0;
+    for (; p < end; p++) {
+        if (*p < '0' || *p > '9') return false;
+        uint64_t d = (uint64_t)(*p - '0');
+        if (v > (UINT64_MAX - d) / 10ULL) return false;
+        v = v * 10ULL + d;
+    }
+    *out = v;
+    return true;
+}
+static bool parse_i64_token(const char *p, const char *end, int64_t *out) {
+    if (p >= end) return false;
+    bool neg = (*p == '-');
+    if (neg) p++;
+    uint64_t mag = 0;
+    if (!parse_u64_token(p, end, &mag)) return false;
+    if (neg) {
+        if (mag > (uint64_t)INT64_MAX + 1ULL) return false;
+        *out = mag == (uint64_t)INT64_MAX + 1ULL ? INT64_MIN : -(int64_t)mag;
+    } else {
+        if (mag > (uint64_t)INT64_MAX) return false;
+        *out = (int64_t)mag;
+    }
+    return true;
+}
+static int64_t ticks_to_micros(uint64_t ticks, uint64_t hz) {
+    uint64_t sec = ticks / hz;
+    uint64_t rem = ticks % hz;
+    if (sec > (uint64_t)INT64_MAX / 1000000ULL) return INT64_MAX;
+    uint64_t base = sec * 1000000ULL;
+    uint64_t frac = (rem * 1000000ULL) / hz;
+    if (frac > (uint64_t)INT64_MAX - base) return INT64_MAX;
+    return (int64_t)(base + frac);
+}
+/* Verifies /proc belongs to our PID namespace using zero file descriptors (safe even at EMFILE). */
+static bool linux_proc_matches_pidns(void) {
+    char linkbuf[64];
+    ssize_t n = readlink("/proc/self", linkbuf, sizeof linkbuf - 1);
+    if (n <= 0 || (size_t)n >= sizeof linkbuf) return false;
+    int64_t self_pid = 0;
+    if (!parse_i64_token(linkbuf, linkbuf + n, &self_pid)) return false;
+    return self_pid == (int64_t)getpid();
+}
+#elif defined(__APPLE__)
+static mach_timebase_info_data_t process_mach_tb;
+static pthread_once_t process_mach_tb_once = PTHREAD_ONCE_INIT;
+static void init_process_mach_tb(void) { mach_timebase_info(&process_mach_tb); }
+#elif defined(_WIN32)
+typedef struct {
+    void *Reserved1;
+    void *PebBaseAddress;
+    void *Reserved2[2];
+    uintptr_t UniqueProcessId;
+    uintptr_t InheritedFromUniqueProcessId;
+} Vok_WinProcessBasicInfo;
+#endif
+
+static void read_process_info_checked(int64_t pid, bool check_pidns, Vok_ProcessInfo *out) {
+    memset(out, 0, sizeof *out);
+#if defined(_WIN32)
+    (void)check_pidns;
+    if (pid < 0 || pid > (int64_t)UINT32_MAX) { out->error = UV_EINVAL; return; }
+#else
+    if (pid < 0 || pid > INT32_MAX) { out->error = UV_EINVAL; return; }
+#endif
+#if defined(__linux__)
+    if (pid > 0 && check_pidns && !linux_proc_matches_pidns()) { out->error = UV_EIO; return; }
+    char path[64];
+    if (pid == 0) snprintf(path, sizeof path, "/proc/self/stat");
+    else snprintf(path, sizeof path, "/proc/%lld/stat", (long long)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { out->error = errno == ENOENT ? UV_ESRCH : -errno; return; }
+    char buf[4096];
+    size_t len = 0;
+    while (len + 1 < sizeof buf) {
+        ssize_t got = read(fd, buf + len, sizeof buf - 1 - len);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            int err = errno; close(fd);
+            out->error = (err == ENOENT || err == ESRCH) ? UV_ESRCH : -err;
+            return;
+        }
+        if (got == 0) break;
+        len += (size_t)got;
+    }
+    close(fd);
+    buf[len] = 0;
+    const char *sp = memchr(buf, ' ', len);
+    int64_t stat_pid = 0;
+    if (!sp || !parse_i64_token(buf, sp, &stat_pid) || stat_pid <= 0) { out->error = UV_EIO; return; }
+    if (pid == 0 && stat_pid != (int64_t)getpid()) { out->error = UV_EIO; return; }
+    if (pid > 0 && stat_pid != pid) { out->error = UV_EIO; return; }
+    if ((size_t)(sp - buf) + 1 >= len || sp[1] != '(') { out->error = UV_EIO; return; }
+    size_t close_at = len;
+    while (close_at > 0 && buf[close_at - 1] != ')') close_at--;
+    if (close_at == 0 || close_at <= (size_t)(sp - buf) + 1 || close_at + 2 > len || buf[close_at] != ' ') {
+        out->error = UV_EIO; return;
+    }
+    const char *p = buf + close_at + 1;
+    const char *end = buf + len;
+    while (end > p && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ')) end--;
+    int field = 0;
+    int64_t ppid = 0, pgrp = 0, sid = 0;
+    uint64_t utime = 0, stime = 0, starttime = 0;
+    char state_ch = 0;
+    while (p < end && field <= 19) {
+        const char *tok = p;
+        while (p < end && *p != ' ') p++;
+        if (field == 0) {
+            if (p - tok != 1) { out->error = UV_EIO; return; }
+            state_ch = *tok;
+        } else if (field == 1) { if (!parse_i64_token(tok, p, &ppid) || ppid < 0) { out->error = UV_EIO; return; } }
+        else if (field == 2) { if (!parse_i64_token(tok, p, &pgrp) || pgrp < 0) { out->error = UV_EIO; return; } }
+        else if (field == 3) { if (!parse_i64_token(tok, p, &sid) || sid < 0) { out->error = UV_EIO; return; } }
+        else if (field == 11) { if (!parse_u64_token(tok, p, &utime)) { out->error = UV_EIO; return; } }
+        else if (field == 12) { if (!parse_u64_token(tok, p, &stime)) { out->error = UV_EIO; return; } }
+        else if (field == 19) {
+            if (!parse_u64_token(tok, p, &starttime) || starttime > (uint64_t)INT64_MAX) { out->error = UV_EIO; return; }
+        }
+        field++;
+        while (p < end && *p == ' ') p++;
+    }
+    if (field <= 19) { out->error = UV_EIO; return; }
+    long clk = sysconf(_SC_CLK_TCK);
+    uint64_t hz = clk > 0 ? (uint64_t)clk : 100ULL;
+    out->pid = stat_pid;
+    out->parent = ppid;
+    out->group = pgrp;
+    out->session = sid;
+    out->start = (int64_t)starttime;
+    out->state = state_ch == 'Z' ? 1 : (state_ch == 'X' || state_ch == 'x') ? 2 : 0;
+    out->user_micros = ticks_to_micros(utime, hz);
+    out->system_micros = ticks_to_micros(stime, hz);
+#elif defined(__APPLE__)
+    (void)check_pidns;
+    pid_t target = pid ? (pid_t)pid : getpid();
+    struct proc_bsdinfo bsd;
+    errno = 0;
+    int got = proc_pidinfo((int)target, PROC_PIDTBSDINFO, 0, &bsd, (int)sizeof bsd);
+    if (got != (int)sizeof bsd) {
+        int err = errno;
+        if (err == ESRCH) { out->error = UV_ESRCH; return; }
+        if (err == 0 || err == EPERM) {
+            /* On macOS, proc_pidinfo can fail with errno == 0 (zombies/vanishing) or EPERM (other-user/setuid
+             * children) while sysctl(KERN_PROC_PID) still returns process metadata. */
+            int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)target};
+            struct kinfo_proc kp;
+            size_t klen = sizeof kp;
+            if (sysctl(mib, 4, &kp, &klen, NULL, 0) == 0) {
+                if (klen == 0) { out->error = UV_ESRCH; return; }
+                if (klen == sizeof kp) {
+                    out->pid = (int64_t)kp.kp_proc.p_pid;
+                    out->parent = (int64_t)kp.kp_eproc.e_ppid;
+                    out->group = (int64_t)kp.kp_eproc.e_pgid;
+                    pid_t sid = getsid(target);
+                    out->session = sid >= 0 ? (int64_t)sid : 0;
+                    out->start = (int64_t)kp.kp_proc.p_starttime.tv_sec * 1000000LL
+                        + (int64_t)kp.kp_proc.p_starttime.tv_usec;
+                    out->state = kp.kp_proc.p_stat == SZOMB ? 1 : 0;
+                    return;
+                }
+            }
+            err = (kill(target, 0) < 0 && errno == ESRCH) ? ESRCH : EPERM;
+        }
+        out->error = err == ESRCH ? UV_ESRCH : -err;
+        return;
+    }
+    out->pid = (int64_t)bsd.pbi_pid;
+    out->parent = (int64_t)bsd.pbi_ppid;
+    out->group = (int64_t)bsd.pbi_pgid;
+    pid_t sid = getsid(target);
+    out->session = sid >= 0 ? (int64_t)sid : 0;
+    out->start = (int64_t)bsd.pbi_start_tvsec * 1000000LL + (int64_t)bsd.pbi_start_tvusec;
+    out->state = bsd.pbi_status == SZOMB ? 1 : 0;
+    if (out->state == 0) {
+        struct proc_taskinfo ti;
+        if (proc_pidinfo((int)target, PROC_PIDTASKINFO, 0, &ti, (int)sizeof ti) == (int)sizeof ti) {
+            pthread_once(&process_mach_tb_once, init_process_mach_tb);
+            if (process_mach_tb.denom != 0) {
+                out->user_micros = (int64_t)(((__uint128_t)ti.pti_total_user * process_mach_tb.numer / process_mach_tb.denom) / 1000ULL);
+                out->system_micros = (int64_t)(((__uint128_t)ti.pti_total_system * process_mach_tb.numer / process_mach_tb.denom) / 1000ULL);
+            }
+        }
+    }
+#elif defined(_WIN32)
+    DWORD target = pid ? (DWORD)pid : GetCurrentProcessId();
+    BOOL synced = (pid == 0);
+    HANDLE h = pid == 0 ? GetCurrentProcess() : OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, target);
+    if (h && pid != 0) synced = TRUE;
+    if (!h) h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, target);
+    if (!h) {
+        DWORD err = GetLastError();
+        out->error = err == ERROR_ACCESS_DENIED ? UV_EPERM
+            : (err == ERROR_INVALID_PARAMETER ? UV_ESRCH : uv_translate_sys_error((int)err));
+        return;
+    }
+    FILETIME created, exited, kernel, user;
+    if (!GetProcessTimes(h, &created, &exited, &kernel, &user)) {
+        DWORD err = GetLastError();
+        if (pid) CloseHandle(h);
+        out->error = uv_translate_sys_error((int)err);
+        return;
+    }
+    int64_t st = 0;
+    if (synced) {
+        DWORD w = WaitForSingleObject(h, 0);
+        if (w == WAIT_OBJECT_0) st = 2;
+        else if (w == WAIT_FAILED) {
+            DWORD err = GetLastError();
+            if (pid) CloseHandle(h);
+            out->error = uv_translate_sys_error((int)err);
+            return;
+        }
+    } else {
+        DWORD code = 0;
+        if (!GetExitCodeProcess(h, &code)) {
+            DWORD err = GetLastError();
+            if (pid) CloseHandle(h);
+            out->error = uv_translate_sys_error((int)err);
+            return;
+        }
+        if (code != STILL_ACTIVE) st = 2;
+    }
+    int64_t parent_pid = 0;
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll) {
+        LONG (WINAPI *nt_query)(HANDLE, ULONG, PVOID, ULONG, PULONG) =
+            (LONG (WINAPI *)(HANDLE, ULONG, PVOID, ULONG, PULONG))(void *)GetProcAddress(ntdll, "NtQueryInformationProcess");
+        Vok_WinProcessBasicInfo pbi;
+        if (nt_query && nt_query(h, 0, &pbi, (ULONG)sizeof pbi, NULL) == 0) {
+            parent_pid = (int64_t)pbi.InheritedFromUniqueProcessId;
+        }
+    }
+    if (pid) CloseHandle(h);
+    out->pid = (int64_t)target;
+    out->parent = parent_pid;
+    out->start = (int64_t)(((uint64_t)created.dwHighDateTime << 32) | (uint64_t)created.dwLowDateTime);
+    out->state = st;
+    out->user_micros = (int64_t)((((uint64_t)user.dwHighDateTime << 32) | (uint64_t)user.dwLowDateTime) / 10ULL);
+    out->system_micros = (int64_t)((((uint64_t)kernel.dwHighDateTime << 32) | (uint64_t)kernel.dwLowDateTime) / 10ULL);
+#else
+    (void)pid; (void)check_pidns; out->error = UV_ENOSYS;
+#endif
+}
+
+static void read_process_info(int64_t pid, Vok_ProcessInfo *out) {
+    read_process_info_checked(pid, true, out);
+}
+
+/* System.processInfo: live metadata and OS creation stamp for PID (0: current process). */
+void vok_system_process_info(int32_t *status, Vok_Context *context, int64_t system, int64_t pid, Vok_ProcessInfo *out) {
+    (void)context; memset(out, 0, sizeof *out); if (!find(status, system, 1u << SYSTEM)) return;
+    read_process_info(pid, out);
+}
+
+/* Appends one 64-byte packed record (8 x int64_t) to the process snapshot buffer. */
+static void append_process_record(int64_t **recs, size_t *count, size_t *cap, const Vok_ProcessInfo *info) {
+    if (!*recs) return;
+    if (*count >= *cap) {
+        if (*cap > SIZE_MAX / (2 * 8 * sizeof(int64_t))) { free(*recs); *recs = NULL; return; }
+        size_t next = *cap * 2;
+        int64_t *more = realloc(*recs, next * 8 * sizeof(int64_t));
+        if (!more) { free(*recs); *recs = NULL; return; }
+        *recs = more; *cap = next;
+    }
+    int64_t *dst = *recs + (*count * 8);
+    dst[0] = info->pid;
+    dst[1] = info->parent;
+    dst[2] = info->group;
+    dst[3] = info->session;
+    dst[4] = info->start;
+    dst[5] = info->state;
+    dst[6] = info->user_micros;
+    dst[7] = info->system_micros;
+    *count += 1;
+}
+
+/* System.processes: snapshot of OS processes as packed 64-byte records (8 x int64_t) plus native error code. */
+void vok_system_processes(int32_t *status, Vok_Context *context, int64_t system, Vok_SystemText *out) {
+    memset(out, 0, sizeof *out); if (!find(status, system, 1u << SYSTEM)) return;
+    size_t cap = 256, count = 0;
+    int64_t *recs = malloc(cap * 8 * sizeof(int64_t));
+    if (!recs) { *status = VOK_FAULT_MEMORY; return; }
+    int err = 0;
+#if defined(__linux__)
+    if (!linux_proc_matches_pidns()) {
+        err = UV_EIO;
+    } else {
+        DIR *dir = opendir("/proc");
+        if (!dir) {
+            err = -errno;
+        } else {
+            struct dirent *ent;
+            while ((ent = readdir(dir)) != NULL && recs) {
+                const char *name = ent->d_name;
+                if (*name < '1' || *name > '9') continue;
+                uint64_t parsed = 0;
+                if (!parse_u64_token(name, name + strlen(name), &parsed) || parsed > (uint64_t)INT32_MAX) continue;
+                Vok_ProcessInfo info;
+                read_process_info_checked((int64_t)parsed, false, &info);
+                if (info.error == -EMFILE || info.error == -ENFILE) { err = info.error; break; }
+                if (info.error == 0) append_process_record(&recs, &count, &cap, &info);
+            }
+            closedir(dir);
+        }
+    }
+#elif defined(__APPLE__)
+    int est = proc_listallpids(NULL, 0);
+    int max_cap = (int)(INT_MAX / (int)sizeof(int)) - 512;
+    if (est < 0) {
+        err = errno ? -errno : UV_EIO;
+    } else if (est > 0) {
+        int pid_cap = est + 128;
+        if (pid_cap > max_cap) pid_cap = max_cap;
+        int *pids = malloc((size_t)pid_cap * sizeof(int));
+        if (!pids) { free(recs); *status = VOK_FAULT_MEMORY; return; }
+        int got = -1;
+        for (int attempt = 0; attempt < 4; attempt++) {
+            got = proc_listallpids(pids, (int)((size_t)pid_cap * sizeof(int)));
+            if (got < 0) { err = errno ? -errno : UV_EIO; break; }
+            if (got < pid_cap || pid_cap >= max_cap) break;
+            int next_cap = pid_cap <= max_cap / 2 ? pid_cap * 2 : max_cap;
+            if (next_cap <= pid_cap) break;
+            int *more = realloc(pids, (size_t)next_cap * sizeof(int));
+            if (!more) { free(pids); free(recs); *status = VOK_FAULT_MEMORY; return; }
+            pids = more; pid_cap = next_cap;
+        }
+        if (err == 0 && got > 0) {
+            if (got > pid_cap) got = pid_cap;
+            for (int i = 0; i < got && recs; i++) {
+                if (pids[i] <= 0) continue;
+                Vok_ProcessInfo info;
+                read_process_info_checked((int64_t)pids[i], false, &info);
+                if (info.error == 0) {
+                    append_process_record(&recs, &count, &cap, &info);
+                } else if (info.error == UV_EPERM || info.error == -EPERM) {
+                    memset(&info, 0, sizeof info);
+                    info.pid = (int64_t)pids[i];
+                    append_process_record(&recs, &count, &cap, &info);
+                }
+            }
+        }
+        free(pids);
+    }
+#elif defined(_WIN32)
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        err = uv_translate_sys_error((int)GetLastError());
+    } else {
+        PROCESSENTRY32W entry = {.dwSize = sizeof entry};
+        for (BOOL more = Process32FirstW(snapshot, &entry); more && recs; more = Process32NextW(snapshot, &entry)) {
+            if (entry.th32ProcessID == 0) continue;
+            Vok_ProcessInfo info;
+            read_process_info_checked((int64_t)entry.th32ProcessID, false, &info);
+            if (info.error == 0) {
+                if (info.state == 2) continue;
+                info.parent = (int64_t)entry.th32ParentProcessID;
+                append_process_record(&recs, &count, &cap, &info);
+            } else if (info.error == UV_EPERM) {
+                memset(&info, 0, sizeof info);
+                info.pid = (int64_t)entry.th32ProcessID;
+                info.parent = (int64_t)entry.th32ParentProcessID;
+                append_process_record(&recs, &count, &cap, &info);
+            }
+        }
+        CloseHandle(snapshot);
+    }
+#else
+    err = UV_ENOSYS;
+#endif
+    if (!recs) { *status = VOK_FAULT_MEMORY; return; }
+    system_text(status, context, (const char *)recs, count * 8 * sizeof(int64_t), err, out);
+    free(recs);
+}
+
+/* System.signalProcess: identity-verified signal delivery (pid, signal, expected_start).
+ * Uses pidfd_open + pidfd_send_signal on Linux 5.3+ (verifying /proc belongs to our PID namespace),
+ * single-handle OpenProcess + GetProcessTimes + TerminateProcess on Windows, and start-stamp verification on macOS. */
+int64_t vok_system_signal_verified(int32_t *status, Vok_Context *context, int64_t system,
+                                   int64_t pid, int64_t signal, int64_t expected_start) {
+    (void)context; if (!find(status, system, 1u << SYSTEM)) return 0;
+#if defined(_WIN32)
+    if (pid <= 0 || pid > (int64_t)UINT32_MAX || signal < 0 || signal > INT32_MAX) return UV_EINVAL;
+    if (expected_start <= 0) return UV_EINVAL;
+    /* Only probe (0), SIGKILL (9), and SIGTERM (15) are supported on Windows; never hard-kill on non-termination signals. */
+    if (signal != 0 && signal != 9 && signal != 15) return (signal > 0 && signal <= 31) ? UV_ENOSYS : UV_EINVAL;
+    DWORD access = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | (signal ? PROCESS_TERMINATE : 0);
+    HANDLE h = OpenProcess(access, FALSE, (DWORD)pid);
+    BOOL synced = TRUE;
+    if (!h) {
+        synced = FALSE;
+        h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | (signal ? PROCESS_TERMINATE : 0), FALSE, (DWORD)pid);
+    }
+    if (!h) {
+        DWORD err = GetLastError();
+        return err == ERROR_ACCESS_DENIED ? UV_EPERM
+            : (err == ERROR_INVALID_PARAMETER ? UV_ESRCH : uv_translate_sys_error((int)err));
+    }
+    FILETIME created, exited, kernel, user;
+    if (!GetProcessTimes(h, &created, &exited, &kernel, &user)) {
+        DWORD err = GetLastError();
+        CloseHandle(h);
+        return uv_translate_sys_error((int)err);
+    }
+    int64_t actual = (int64_t)(((uint64_t)created.dwHighDateTime << 32) | (uint64_t)created.dwLowDateTime);
+    if (actual != expected_start) { CloseHandle(h); return UV_ESRCH; }
+    if (synced) {
+        DWORD w = WaitForSingleObject(h, 0);
+        if (w == WAIT_OBJECT_0) { CloseHandle(h); return UV_ESRCH; }
+        if (w == WAIT_FAILED) { DWORD err = GetLastError(); CloseHandle(h); return uv_translate_sys_error((int)err); }
+    } else {
+        DWORD code = 0;
+        if (!GetExitCodeProcess(h, &code)) {
+            DWORD err = GetLastError(); CloseHandle(h); return uv_translate_sys_error((int)err);
+        }
+        if (code != STILL_ACTIVE) { CloseHandle(h); return UV_ESRCH; }
+    }
+    if (!signal) { CloseHandle(h); return 0; }
+    BOOL ok = TerminateProcess(h, 128 + (UINT)signal);
+    DWORD err = ok ? 0 : GetLastError();
+    if (!ok && err == ERROR_ACCESS_DENIED) {
+        DWORD code = 0;
+        if ((synced && WaitForSingleObject(h, 0) == WAIT_OBJECT_0) || (GetExitCodeProcess(h, &code) && code != STILL_ACTIVE)) {
+            CloseHandle(h);
+            return UV_ESRCH;
+        }
+    }
+    CloseHandle(h);
+    return ok ? 0 : (err == ERROR_ACCESS_DENIED ? UV_EPERM : uv_translate_sys_error((int)err));
+#else
+    if (pid <= 0 || pid > INT32_MAX || signal < 0 || signal > INT32_MAX) return UV_EINVAL;
+    int platform = vok_signal_platform(signal);
+    if (platform < 0) return UV_EINVAL;
+    if (expected_start <= 0) return UV_EINVAL;
+#if defined(__linux__)
+    if (!linux_proc_matches_pidns()) return UV_EIO;
+#if defined(__NR_pidfd_open) && defined(__NR_pidfd_send_signal)
+    int pidfd = (int)syscall(__NR_pidfd_open, (pid_t)pid, 0u);
+    if (pidfd >= 0) {
+        Vok_ProcessInfo info;
+        read_process_info_checked(pid, false, &info);
+        if (info.error == -EMFILE || info.error == -ENFILE) {
+            /* Only 1 free FD was left: release pidfd and fall through to 1-FD read_process_info + kill(). */
+            close(pidfd);
+        } else {
+            if (info.error != 0) { close(pidfd); return info.error; }
+            if (info.start != expected_start || info.state != 0) { close(pidfd); return UV_ESRCH; }
+            int rc = (int)syscall(__NR_pidfd_send_signal, pidfd, platform, NULL, 0u);
+            if (rc < 0 && (errno == ENOSYS || errno == EPERM || errno == EACCES || errno == EOPNOTSUPP)) {
+                /* Seccomp may block pidfd_send_signal while allowing kill; keep pidfd open across kill. */
+                int krc = kill((pid_t)pid, platform);
+                int kerr = krc == 0 ? 0 : -errno;
+                close(pidfd);
+                return kerr;
+            }
+            int err = rc < 0 ? -errno : 0;
+            close(pidfd);
+            return err;
+        }
+    } else if (errno != ENOSYS && errno != EPERM && errno != EACCES && errno != EOPNOTSUPP
+               && errno != EMFILE && errno != ENFILE) {
+        return -errno;
+    }
+#endif
+    Vok_ProcessInfo info;
+    read_process_info_checked(pid, false, &info);
+    if (info.error != 0) return info.error;
+    if (info.start != expected_start || info.state != 0) return UV_ESRCH;
+    return kill((pid_t)pid, platform) == 0 ? 0 : -errno;
+#else
+    Vok_ProcessInfo info;
+    read_process_info(pid, &info);
+    if (info.error != 0) return info.error;
+    if (info.start != expected_start || info.state != 0) return UV_ESRCH;
+    return kill((pid_t)pid, platform) == 0 ? 0 : -errno;
+#endif
+#endif
 }
