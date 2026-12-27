@@ -22,6 +22,7 @@ import {
     PACE_CLASSES,
     Plan,
     Progress,
+    Queue,
     SamState,
     clearSamState,
     W_POOL,
@@ -41,8 +42,8 @@ import {
     acquireStateSlot,
     releaseStateSlot,
     stateful,
-    STREAM_PIECE,
-    STREAM_SHORT
+    PACED_BUCKETS,
+    TARGET_ITL_NS
 } from "./state.vok";
 import {canCheckpoint, captures, evict, keptStart, near, nextStateMark, pooled, promptCheckpoint, restoreHost, save, saveHost, shared, sharedFrom, stateEvery, stores, take, unmark, unmarkFirst, vacate, warming} from "./kept.vok";
 
@@ -975,30 +976,45 @@ export function plan(e: Engine): Plan {
     // others' tokens and the tower's parts go on between them. Alone it reads the whole step. A 128K prompt's full
     // steps held small requests and pictures 4-30 s; a cap of rows alone still made 1.5 s steps deep in it (11/25).
     const busy = p.tokens.length > 0 || order.length > 1 || (pooled(e) && Memory.load(e.device.passes) > 0);
-    // A stream model's step launches thousands of kernels: a step of a shape not recorded costs the host about 50 ms
-    // (Qwen4-35B-A3B, RTX 5090), and a step that holds generating rows and a prompt's piece never repeats its shape. So
-    // such a model's step holds the one or the other: the prompts read in steps of their own (streamTurn), in pieces of
-    // STREAM_PIECE rows that are recorded. Mixed, 12 chats made 12 steps a second and read 3,000 prompt tokens a second.
-    const stream = e.model.arch.hc > 1 || (e.block !== undefined && e.queue.readNs > STREAM_HOLD);
+    // A stream or block-drafted model's step launches hundreds of kernels: mixing decode and prompt rows produces
+    // unrecorded shapes (~50 ms host launch tax). Separate prefill from decode using the ITL-bounded credit scheduler,
+    // and never lift the chunk cap at order.length >= 8 while active decoders are running.
+    const stream = e.model.arch.hc > 1 || e.block !== undefined;
     let generating: i64 = 0; for (const s of range(0, e.slots)) { generating += p.count[s] > 0 ? 1 : 0; }
+    let limit: i64 = e.rows;
     if (stream && p.tokens.length > 0 && order.length > 0) {
-        // What the prompts read in all (Turn.fresh), not what is left of them: by what is left, the prompts' share
-        // fell as they were read, and a prompt of 6,500 tokens took 1.8 s where 0.9 s read it.
-        let unread: i64 = 0; for (const s of order) { unread += Math.maxI64(left[s], e.queue.turns[s].fresh); }
-        // A persistent backlog still owes the live streams a decode step.
-        if (e.queue.steps - e.queue.turned < streamTurn(e, unread, generating)) { return p; }
-        p = noRows(e); used = 0;
+        let totalUnread: i64 = 0; let shortUnread: i64 = 0;
+        for (const s of order) {
+            totalUnread += left[s];
+            if (left[s] <= SHORT_ADMIT_TOKENS) { shortUnread += left[s]; }
+        }
+        for (const w of e.queue.waiting) {
+            totalUnread += Math.maxI64(0, w.fresh > 0 ? w.fresh : w.request.prompt.length);
+        }
+        const choice = choosePacedStep(
+            e.queue, order.length, generating, e.rows, totalUnread, left[order[0]], TARGET_ITL_NS,
+            e.queue.waiting.length, shortUnread
+        );
+        if (!choice.prefill) { return p; }
+        p = noRows(e); used = 0; limit = Math.minI64(e.rows, choice.rows);
+    } else if (generating > 0 && order.length > 0) {
+        let totalUnread: i64 = 0;
+        for (const s of order) { totalUnread += left[s]; }
+        for (const w of e.queue.waiting) {
+            totalUnread += Math.maxI64(0, w.fresh > 0 ? w.fresh : w.request.prompt.length);
+        }
+        const effTarget = effectiveTargetItlNs(totalUnread, e.queue.waiting.length, TARGET_ITL_NS);
+        const bi = pickPrefillBucket(e.queue, e.rows, maxPrefillBudgetNs(e.queue, effTarget));
+        limit = Math.minI64(e.rows, used + PACED_BUCKETS[bi]);
     }
-    // All prompt arrivals share one step budget while another sequence generates; keep full `e.rows` when a large
-    // multi-agent swarm arrives (`order.length >= 8`) so concurrent bursts finish admission without stalling TTFT.
-    const limit = generating > 0 && order.length < 8 ? Math.minI64(e.rows, used + streamPiece(e)) : e.rows;
+    const baseWanted = p.wanted.length;
     for (const s of order) {
         const t = e.queue.turns[s];
         if (used >= limit) { break; }
         const read = e.queue.held[s].length; const prompt = t.request.prompt;
         // Deliver the short replies already ready in this step before starting
         // a prompt that cannot finish in it. Never defer the first prompt.
-        if (used > 0 && generating === 0 && p.wanted.length > 0 && left[s] > limit - used) { break; }
+        if (used > 0 && p.wanted.length > baseWanted && left[s] > limit - used) { break; }
         // A prompt is read in pieces of the rows left. On a model with recurrent layers a piece also ends at its mark and
         // its head, where the slot saves its states; on another a cut there only makes the first token wait a step more.
         let take = Math.minI64(limit - used, prompt.length - read);
@@ -1150,42 +1166,158 @@ const QUICK_PROMPT: i64 = 4096;
  * at least PIECE_LEAST rows. */
 export const PIECE_KEYS: i64 = 512 * 8192;
 const PIECE_LEAST: i64 = 16;
-/** The steps of the `generating` sequences between two steps of a stream model's prompts (plan), by the tokens
- * `unread` of the prompts that slots read now: as many as leave the prompts read within STREAM_WAIT at what the two
- * kinds of step take (Queue.readNs, Queue.madeNs; a step of 1,024 prompt rows 84 ms and one of the sequences 12 to
- * 56 ms, RTX 5090). Scale the minimum by piece size. Cap the wait at STREAM_MOST steps or STREAM_HOLD beside 8 sequences or more
- * (beside fewer, less: a prompt waits for as many as gain by it). A prompt's work is small beside its wait, and a
- * step of the sequences gives every chat a token: with 12 steps between always, a server that 2,816 prompt tokens a
- * second reached read no more, and a request waited 10 s for its first token; with 2 always, a chat made 18 tokens a
- * second whenever a prompt was read. So a short prompt waits a few steps, which also fills the prompts' step (a step
- * of few rows costs half of a full one). A long prompt still yields to active decoders. */
-export function streamTurn(e: Engine, unread: i64, generating: i64): i64 {
-    const read = e.queue.readNs > 0.0 ? e.queue.readNs : 84.0e6;
-    const made = e.queue.madeNs > 0.0 ? e.queue.madeNs : 14.0e6;
-    const piece = streamPiece(e);
-    const pieces = Math.max(1.0, f64(unread) / f64(piece));
-    // A prompt that came just after the prompts' step waits all the steps between: STREAM_HOLD at most.
-    const hold = STREAM_HOLD * Math.min(1.0, f64(generating) / 8.0);
-    const between = Math.min((STREAM_WAIT / pieces - read) / made, hold / made);
-    if (between >= f64(STREAM_MOST)) { return STREAM_MOST; }
-    // Shortening the piece must not increase the minimum decode turns per input token.
-    // Always yield at least one decode step, even under sustained arrivals; dense block-drafted models with
-    // slow prefill steps give active decoders 2-4 recorded steps per prefill turn so decode stays fast.
-    const floor = e.model.arch.hc <= 1 && e.block !== undefined && read > 1.5 * STREAM_HOLD
-        ? Math.minI64(4, Math.maxI64(2, i64(read / Math.max(1.0, 2.5 * made))))
-        : Math.maxI64(1, STREAM_LEAST * piece / STREAM_PIECE);
-    return Math.maxI64(floor, i64(between));
+/** Minimum prefill time slice (ns) so forward progress is never starved even if decode approaches TARGET_ITL_NS. */
+const MIN_PREFILL_BUDGET_NS: f64 = 15.0e6;
+/** Shortest waiting prompt length (tokens) eligible for fast batch admission (~1-2 decode steps of credit). */
+const SHORT_ADMIT_TOKENS: i64 = 128;
+/** Unread prompt token backlog below which strict interactive ITL (`TARGET_ITL_NS`) and 1:1 credit hold. */
+const BURST_BACKLOG_TOKENS: i64 = 32768;
+/** Remaining ITL-safe prefill budget (ns) beside active decoders. */
+export function maxPrefillBudgetNs(q: Queue, targetItlNs: f64 = TARGET_ITL_NS): f64 {
+    return Math.max(MIN_PREFILL_BUDGET_NS, targetItlNs - (q.decodeNs > 0.0 ? q.decodeNs : 7.0e6));
 }
-const STREAM_WAIT: f64 = 0.75e9; const STREAM_HOLD: f64 = 0.1e9; const STREAM_LEAST: i64 = 2; const STREAM_MOST: i64 = 12;
-/** Limit long pauses on slower devices without introducing arbitrary graph shapes. */
-function streamPiece(e: Engine): i64 {
-    if (e.model.arch.hc <= 1 && e.block !== undefined && e.queue.readNs > 2.0 * STREAM_HOLD) { return 512; }
-    if (e.queue.readNs > 2.0 * STREAM_HOLD) { return STREAM_SHORT; }
-    if (e.rows >= 2048 && e.queue.readNs > 0.0 && e.queue.readNs < 0.75 * STREAM_HOLD) { return 2048; }
-    return STREAM_PIECE;
+/** Credit earn multiplier per decode step: 1.0 under interactive mixed load (`<= 32K` unread, no waiting queue)
+ * scaling smoothly up to 3.0 under burst overload (`>= 96K` unread or waiting queue) so burst prompts drain fast. */
+export function creditEarnRate(unread: i64, waiting: i64 = 0): f64 {
+    if (waiting <= 0 && unread <= BURST_BACKLOG_TOKENS) { return 1.0; }
+    const excess = Math.maxI64(0, unread - BURST_BACKLOG_TOKENS) + Math.maxI64(0, waiting) * 8192;
+    return Math.min(3.0, 1.0 + f64(excess) / 32768.0);
 }
-/** A step's time `ns` added to the moving average `was` of its kind (Queue.readNs, Queue.madeNs). */
-export function paced(was: f64, ns: f64): f64 { return was === 0.0 ? ns : 0.875 * was + 0.125 * ns; }
+/** Effective ITL target (ns): holds strict `targetItlNs` (`45 ms`) under interactive mixed load (`<= 32K` unread,
+ * no waiting queue), relaxing smoothly up to `2.25 * targetItlNs` (`~101 ms`) under burst overload so weight-amortized
+ * 512/1024-row chunks drain saturated queues without unbounded TTFT buildup. */
+export function effectiveTargetItlNs(unread: i64, waiting: i64 = 0, targetItlNs: f64 = TARGET_ITL_NS): f64 {
+    if (waiting <= 0 && unread <= BURST_BACKLOG_TOKENS) { return targetItlNs; }
+    const excess = Math.maxI64(0, unread - BURST_BACKLOG_TOKENS) + Math.maxI64(0, waiting) * 8192;
+    return targetItlNs * Math.min(2.25, 1.0 + f64(excess) / 49152.0);
+}
+/** Largest recordable prefill bucket index in `PACED_BUCKETS` (<= `maxRows`) whose measured EMA fits `maxPreNs`.
+ * Cold-start probes 256 first, then steps up one bucket when the prior bucket stays under 70% of the ITL budget. */
+export function pickPrefillBucket(q: Queue, maxRows: i64, maxPreNs: f64): i64 {
+    let best: i64 = 0;
+    for (const i of range(0, PACED_BUCKETS.length)) {
+        if (PACED_BUCKETS[i] > maxRows) { break; }
+        const t = i < q.preBucketNs.length ? q.preBucketNs[i] : 0.0;
+        if (t === 0.0) {
+            if (i === 0 || q.preBucketNs[i - 1] < maxPreNs * 0.70) { best = i; }
+            break;
+        }
+        if (t <= maxPreNs) { best = i; } else { break; }
+    }
+    return best;
+}
+/** Decision of the ITL-bounded credit scheduler for one step. */
+export type PacedStep = { prefill: bool; rows: i64; };
+/** Chooses decode vs prefill and the graph-recordable prefill bucket for mixed load. Solo prefill (`generating === 0`)
+ * is unthrottled at `maxRows`; mixed load runs prefill iff decode-earned `creditNs` covers the step's scaled cost
+ * (short prompts `firstUnread <= 128` charge only their real rows and cap step rows to short prompts when admitted on
+ * the discount so they never drag long prompts into a 256-row prefill). */
+export function choosePacedStep(
+    q: Queue, orderLen: i64, generating: i64, maxRows: i64,
+    totalUnread: i64 = 0, firstUnread: i64 = 0, targetItlNs: f64 = TARGET_ITL_NS,
+    waitingCount: i64 = 0, shortUnread: i64 = 0
+): PacedStep {
+    if (orderLen <= 0) { return { prefill: false, rows: 0 }; }
+    if (generating <= 0) { return { prefill: true, rows: maxRows }; }
+    const effTarget = effectiveTargetItlNs(totalUnread, waitingCount, targetItlNs);
+    const maxPre = maxPrefillBudgetNs(q, effTarget);
+    const bi = pickPrefillBucket(q, maxRows, maxPre);
+    const bucketRows = Math.minI64(maxRows, PACED_BUCKETS[bi]);
+    const floorEst = q.preBucketNs.length > 0 ? q.preBucketNs[0] : 0.0;
+    const creditCap = Math.max(maxPre, floorEst);
+    const measured = bi < q.preBucketNs.length && q.preBucketNs[bi] > 0.0;
+    const estPre = measured ? q.preBucketNs[bi] : Math.min(maxPre, effTarget * 0.5);
+    const decodeEst = q.decodeNs > 0.0 ? q.decodeNs : 7.0e6;
+    let need = Math.min(estPre, creditCap);
+    let rows = bucketRows;
+    if (firstUnread > 0 && firstUnread <= SHORT_ADMIT_TOKENS) {
+        const realRows = shortUnread > 0 ? Math.minI64(bucketRows, shortUnread) : Math.minI64(bucketRows, firstUnread);
+        const scaled = estPre * f64(realRows) / f64(Math.maxI64(1, bucketRows));
+        need = Math.min(need, Math.max(decodeEst, scaled));
+        if (q.creditNs < estPre) { rows = realRows; }
+    } else if (totalUnread > 0 && totalUnread < bucketRows) {
+        need = Math.min(need, estPre * Math.max(0.15, f64(totalUnread) / f64(bucketRows)));
+        rows = totalUnread;
+    }
+    return q.creditNs >= need
+        ? { prefill: true, rows }
+        : { prefill: false, rows: 0 };
+}
+/** Updates the ITL credit scheduler EMAs and bounded signed credit after a step completes.
+ * Steady prefill steps matching an exact bucket (both pure prefill and non-stream mixed prefill via marginal
+ * prompt rows) update `preBucketNs`, and unchosen larger buckets decay so transient spikes recover cleanly. */
+export function onPacedStepDone(
+    q: mut Queue, isPrefill: bool, used: i64, elapsedNs: f64, hasDecoders: bool, hasWaiting: bool,
+    targetItlNs: f64 = TARGET_ITL_NS, unread: i64 = 0, waitingCount: i64 = 0,
+    steady: bool = true, maxRows: i64 = 2048, purePrefill: bool = true
+): void {
+    const effTarget = effectiveTargetItlNs(unread, waitingCount, targetItlNs);
+    const maxPre = maxPrefillBudgetNs(q, effTarget);
+    if (isPrefill) {
+        if (steady) {
+            let bi: i64 = -1;
+            for (const i of range(0, PACED_BUCKETS.length)) {
+                if (used === PACED_BUCKETS[i]) { bi = i; break; }
+            }
+            if (bi < 0 && purePrefill && maxRows > 0 && maxRows < PACED_BUCKETS[0] && used === maxRows) { bi = 0; }
+            if (bi >= 0 && bi < q.preBucketNs.length) {
+                const sampleNs = purePrefill ? elapsedNs
+                    : (q.decodeNs > 0.0 ? Math.max(1.0e6, elapsedNs - q.decodeNs) : elapsedNs);
+                const prev = q.preBucketNs[bi];
+                const clamped = prev === 0.0 ? sampleNs : Math.min(sampleNs, 2.5 * prev);
+                q.preBucketNs[bi] = prev === 0.0 ? clamped : 0.7 * prev + 0.3 * clamped;
+                for (const j of range(bi + 1, q.preBucketNs.length)) {
+                    if (q.preBucketNs[j] > 0.0) { q.preBucketNs[j] *= 0.995; }
+                }
+            }
+        }
+        q.creditNs = hasDecoders ? Math.max(-maxPre, q.creditNs - elapsedNs) : 0.0;
+    } else {
+        if (steady) {
+            const prev = q.decodeNs;
+            const clamped = prev === 0.0 ? elapsedNs : Math.min(elapsedNs, 2.5 * prev);
+            q.decodeNs = prev === 0.0 ? clamped : 0.7 * prev + 0.3 * clamped;
+        }
+        const floorEst = q.preBucketNs.length > 0 ? q.preBucketNs[0] : 0.0;
+        const cap = Math.max(maxPrefillBudgetNs(q, effTarget), floorEst);
+        const earn = hasWaiting ? creditEarnRate(unread, waitingCount) : 1.0;
+        q.creditNs = Math.min(q.creditNs + earn * elapsedNs, cap);
+    }
+}
+/** Whether any slot is already decoding before `Engine.advance` populates `next[s]` for newly finished prompts. */
+export function hasActiveDecoders(e: Engine, generating: i64): bool {
+    if (generating > 0) { return true; }
+    for (const s of range(0, e.slots)) {
+        if (e.queue.turns[s].id >= 0 && e.queue.next[s] >= 0) { return true; }
+    }
+    return false;
+}
+/** Records step timing into the ITL-bounded credit scheduler after `Engine.advance` completes a step.
+ * `hadDecoders` is snapshotted before `advance` populates `next[s]` for newly finished prompts so mixed stream
+ * prefills (`generating === 0` with active decoders waiting) pay back overshoot while solo prefills reset to 0. */
+export function recordStepPacing(
+    e: mut Engine, prompted: bool, generating: i64, hadDecoders: bool, used: i64, took: f64, steady: bool = true
+): void {
+    if (!prompted && generating <= 0) { return; }
+    const waitingCount = e.queue.waiting.length;
+    let hasWaiting = waitingCount > 0;
+    let unread: i64 = 0;
+    for (const w of e.queue.waiting) {
+        unread += Math.maxI64(0, w.fresh > 0 ? w.fresh : w.request.prompt.length);
+    }
+    for (const s of range(0, e.slots)) {
+        const t = e.queue.turns[s];
+        if (t.id < 0) { continue; }
+        if (e.queue.next[s] < 0) {
+            hasWaiting = true;
+            unread += Math.maxI64(0, t.request.prompt.length - e.queue.held[s].length);
+        }
+    }
+    onPacedStepDone(
+        e.queue, prompted, used, took, hadDecoders, hasWaiting, TARGET_ITL_NS,
+        unread, waitingCount, steady, e.rows, prompted && generating === 0
+    );
+}
 function quick(e: Engine, t: Turn): bool { return t.fresh <= Math.minI64(QUICK_PROMPT, e.context / 8); }
 /** The tokens of `prompt` that no kept chat covers now: what a request of it
  * reads (Turn.fresh) if it is admitted now. */
