@@ -1,0 +1,608 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Memory and temporary-disk admission ledger, resource leases, fences, and policy helpers.
+
+import {
+    IoError, osError, INVALID_ARGUMENT, NO_SPACE,
+    OUT_OF_MEMORY as RESOURCE_MEMORY,
+    CORRUPT_DATA as RESOURCE_CORRUPT,
+    STALE_RESOURCE as RESOURCE_STALE
+} from "vok/system";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+
+// One mutable owner admits buffer and temporary-file bytes for every DB operator.
+// Read-only prepared batches may cross threads; these bookkeeping values may not.
+export {
+    OUT_OF_MEMORY as RESOURCE_MEMORY, CORRUPT_DATA as RESOURCE_CORRUPT, STALE_RESOURCE as RESOURCE_STALE
+} from "vok/system";
+const RESOURCE_HEADER_BYTES: i64 = 120;
+
+const CLAIM_BYTES: i64 = 104;
+const LAST_GENERATION: i64 = 9223372036854775807;
+const NO_FREE_CLAIM: i64 = -1;
+type ResourceClaim = {
+    generation: i64;
+    memory: i64;
+    temporary: i64;
+    active: bool;
+    nextFree: i64;
+    parent: i64;
+    parentGeneration: i64;
+    fence: bool;
+    memoryCeiling: i64;
+    temporaryCeiling: i64;
+    children: i64;
+    childrenMemory: i64;
+    childrenTemporary: i64;
+    /** The ledger's count of claims when this one was issued (Resources.serial, releaseSince). */
+    serial: i64;
+};
+/** A claim on resources: its owner, slot and generation, so an old lease cannot name a reused slot. */
+export type ResourceLease = { owner: Ref<bool>; slot: i64; generation: i64; };
+/** Memory and temporary-disk credit with limits, and the claims that hold it. */
+export type Resources = {
+    identity: Ref<bool>;
+    memoryLimit: i64;
+    temporaryLimit: i64;
+    memoryUsed: i64;
+    temporaryUsed: i64;
+    claims: Vec<ResourceClaim>;
+    /** Reserve credit for the full directory but allocate slots only as they are issued. */
+    maxLeases: i64;
+    cursor: i64;
+    binding: Option<ResourceLease>;
+    /** The claims issued so far: a mark a statement takes before it runs (releaseSince). */
+    serial: i64;
+};
+/** The memory and temporary bytes in use, their limits, and whether the memory is under pressure. */
+export type ResourceUsage = { memory: i64; temporary: i64; memoryLimit: i64; temporaryLimit: i64; pressured: bool; };
+/** Internal geometry comes from one caller-supplied allocator ceiling and temporary/disk
+ * credit. These are admission limits, never an estimate of available memory or RSS. */
+export type ResourcePolicy = {
+    memory: i64;
+    temporary: i64;
+    maxLeases: i64;
+    cacheSlots: i64;
+    pageBytes: i64;
+    manifestBytes: i64;
+    queryBytes: i64;
+    queryRows: i64;
+};
+const HOST_MEMORY_MIN: i64 = 67108864;
+/** What a server process holds before any data, outside every credit: its threads' stacks and allocator arenas and its
+ * binary (an empty vokdb of 73 threads holds 86-102 MB, tests/db/scale). */
+const PROCESS_FIXED_BYTES: i64 = 100663296;
+/** Temporary bytes with no quota: 1 PiB, a bound no disk reaches, which still leaves room to add query credits. */
+const TEMPORARY_UNBOUNDED: i64 = 1125899906842624;
+/** The policy of a database actor: half the runtime's memory limit (Memory.limitBytes, the one owner of the process's
+ * memory) less the process's fixed cost, at least 64 MiB, and spill credit within QUOTA (0: none). Half the whole limit
+ * put a restarted vokdb under 256 MiB at 295 MB: its cells and a scan's window (144 MB) on top of 143 MB held before. Its data (resident and cold columns) takes half of
+ * that again (Engine.dataBudget), and the rest of the limit stays for values no credit counts. A quarter of the memory
+ * available, up to 16 GiB, passed the runtime's 4 GiB on larger hosts: a 100M-row COPY stopped with R011. The server
+ * and the data actor (db/access.vok) both size themselves here. */
+export function hostPolicy(quota: i64): ResourcePolicy throws IoError {
+    let memory = (Memory.limitBytes() - PROCESS_FIXED_BYTES) / 2 / 1048576 * 1048576;
+    if (memory<HOST_MEMORY_MIN) { memory = HOST_MEMORY_MIN; }
+    // Temporary files (spills, a COPY's staged rows) are bounded by the quota, else by the disk itself (ENOSPC): twice the
+    // memory refused a 100M-row COPY of ClickBench's hits with ENOSPC while 539 GB were free.
+    let temporary = TEMPORARY_UNBOUNDED; if (quota > 0) { temporary = quota; }
+    return resourcePolicy(memory, temporary);
+}
+/** The resource policy of MEMORY bytes (at least 1 MiB) and TEMPORARY bytes, with its cache and lease geometry. */
+export function resourcePolicy(memory: i64, temporary: i64): ResourcePolicy throws IoError {
+    if (memory < 1048576 || temporary < 0) { throw osError(INVALID_ARGUMENT); }
+    // The page cache holds a slot per 256 KiB of memory: at most a quarter of the actor in 64 KiB pages, so a fold or a
+    // statement keeps the rest (a slot per 64 KiB filled the actor and refused a memtable fold). Each resident page holds
+    // a lease. The former 128 slots held under 1% of a pgbench scale-10 table, so almost every point read opened the file.
+    let slots = memory / 262144;
+    if (slots < 4) { slots = 4; }
+    if (slots > 262144) { slots = 262144; }
+    let leases = memory / 16384;
+    if (leases > 4096 + slots) { leases = 4096 + slots; }
+    let page = memory / 64;
+    if (page > 65536) { page = 65536; }
+    let manifest = memory / 16;
+    if (manifest > 16777216) { manifest = 16777216; }
+    // One statement may use an eighth of the actor, and its rows follow its bytes (256 each). Replay
+    // and consensus frames reserve four times a statement, so a quarter would take the whole actor
+    // and refuse every reopen. The former memory/16 and 4096-row cap refused a COPY of 2,000 rows
+    // (scale case DB-1).
+    const query = memory / 8; let rows = query / 256; if (rows > 4194304) { rows = 4194304; }
+    return
+    {
+        memory: memory,
+        temporary: temporary,
+        maxLeases: leases,
+        cacheSlots: slots,
+        pageBytes: page,
+        manifestBytes: manifest,
+        queryBytes: query,
+        queryRows: rows
+    }
+    ;
+}
+/** The resources of POLICY. It fails when POLICY is not one that resourcePolicy gives. */
+export function resourcesForPolicy(policy: ResourcePolicy): Resources throws IoError {
+    const canonical = resourcePolicy(policy.memory, policy.temporary);
+    if (canonical !== policy) { throw osError(INVALID_ARGUMENT); }
+    return resources(policy.memory, policy.temporary, policy.maxLeases);
+}
+/** Admission credits include a bounded lease directory. They do not replace the runtime's
+ * allocator accounting or claim to measure RSS. A lease is not clonable ownership. */
+export function resources(memory: i64, temporary: i64, maxLeases: i64): Resources throws IoError {
+    if (memory <= RESOURCE_HEADER_BYTES || temporary < 0 || maxLeases <= 0) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    const directory = pageDirectoryReservation(maxLeases, CLAIM_BYTES);
+    if (directory > memory - RESOURCE_HEADER_BYTES) { throw osError(INVALID_ARGUMENT); }
+    return {
+        identity: Memory.create<bool>(true),
+        memoryLimit: memory,
+        temporaryLimit: temporary,
+        memoryUsed: RESOURCE_HEADER_BYTES + directory,
+        temporaryUsed: 0,
+        claims: [],
+        maxLeases,
+        cursor: NO_FREE_CLAIM,
+        binding: undefined,
+        serial: 0
+    };
+}
+/** The bytes in use and the limits. */
+export function Resources.usage(self: Resources): ResourceUsage {
+    return {
+        memory: self.memoryUsed,
+        temporary: self.temporaryUsed,
+        memoryLimit: self.memoryLimit,
+        temporaryLimit: self.temporaryLimit,
+        pressured: self.memoryUsed > self.memoryLimit
+            || self.temporaryUsed > self.temporaryLimit
+    };
+}
+/** Reducing a limit preserves live work and reports pressure; it never invalidates a lease. */
+export function Resources.limit(self: mut Resources, memory: i64, temporary: i64): ResourceUsage throws IoError {
+    if (memory <= 0 || temporary < 0) { throw osError(INVALID_ARGUMENT); }
+    self.memoryLimit = memory;
+    self.temporaryLimit = temporary;
+    return self.usage();
+}
+function emptyClaim(generation: i64): ResourceClaim {
+    return {
+        generation: generation,
+        memory: 0,
+        temporary: 0,
+        active: false,
+        nextFree: NO_FREE_CLAIM,
+        parent: NO_FREE_CLAIM,
+        parentGeneration: 0,
+        fence: false,
+        memoryCeiling: 0,
+        temporaryCeiling: 0,
+        children: 0,
+        childrenMemory: 0,
+        childrenTemporary: 0,
+        serial: 0
+    };
+}
+function Resources.issued(self: Resources, lease: ResourceLease): bool {
+    if (!Memory.sameIdentity(lease.owner, self.identity) || lease.slot < 0 || lease.slot >= self.claims.length) {
+        return false;
+    }
+    const claim = self.claims[lease.slot]; return claim.active && claim.generation === lease.generation;
+}
+/** Whether the two leases are the same claim. */
+export function ResourceLease.same(self: ResourceLease, other: ResourceLease): bool {
+    return Memory.sameIdentity(self.owner, other.owner)
+        && self.slot === other.slot
+        && self.generation === other.generation;
+}
+
+export function Resources.validFence(self: Resources, lease: ResourceLease): bool {
+    return self.issued(lease) && self.claims[lease.slot].fence;
+}
+export function Resources.valid(self: Resources, lease: ResourceLease): bool {
+    if (!self.issued(lease)) { return false; } const claim = self.claims[lease.slot]; if (claim.fence) { return false; }
+    if (claim.parent !== NO_FREE_CLAIM) {
+        const parent: ResourceLease = { owner: self.identity, slot: claim.parent, generation: claim.parentGeneration };
+        if (!self.validFence(parent)) { return false; }
+    }
+    const fence2 = self.binding;
+    if (fence2 === undefined) { return true; } else {
+        return self.validFence(fence2) && claim.parent === fence2.slot && claim.parentGeneration === fence2.generation;
+    }
+}
+/** Headroom is the intersection of global credit and the bound execution cap. */
+export function Resources.available(self: Resources): i64 {
+    let available = self.memoryLimit - self.memoryUsed;
+    const fence = self.binding;
+    if (fence !== undefined) {
+        if (!self.validFence(fence)) { return 0; }
+        const claim = self.claims[fence.slot];
+        const child = claim.memoryCeiling - claim.childrenMemory;
+        if (child < available) { available = child; }
+    }
+    if (available < 0) { return 0; }
+    return available;
+}
+export function Resources.admit(self: Resources, memory: i64, temporary: i64): bool throws IoError {
+    if (memory < 0 || temporary < 0) { throw osError(INVALID_ARGUMENT); }
+    if (memory > 0 && memory > self.memoryLimit - self.memoryUsed) { throw osError(RESOURCE_MEMORY); }
+    if (temporary > 0 && temporary > self.temporaryLimit - self.temporaryUsed) { throw osError(NO_SPACE); }
+    const fence = self.binding;
+    if (fence !== undefined) {
+        if (!self.validFence(fence)) { throw osError(RESOURCE_STALE); }
+        const parent = self.claims[fence.slot];
+        if (memory > 0 && memory > parent.memoryCeiling - parent.childrenMemory) {
+            throw osError(RESOURCE_MEMORY);
+        }
+        if (temporary > 0 && temporary > parent.temporaryCeiling - parent.childrenTemporary) {
+            throw osError(NO_SPACE);
+        }
+    }
+    return true;
+}
+function Resources.adjustParent(
+    self: mut Resources, claim: ResourceClaim, memory: i64, temporary: i64, children: i64
+): void {
+    if (claim.parent === NO_FREE_CLAIM) { return; }
+    let parent = self.claims[claim.parent];
+    assert(parent.active && parent.fence && parent.generation === claim.parentGeneration);
+    parent.childrenMemory += memory;
+    parent.childrenTemporary += temporary;
+    parent.children += children;
+    assert(parent.childrenMemory >= 0 && parent.childrenTemporary >= 0 && parent.children >= 0);
+    self.claims[claim.parent] = parent;
+}
+/** A lease of MEMORY and TEMPORARY bytes. It fails when they do not fit. */
+export function Resources.reserve(self: mut Resources, memory: i64, temporary: i64): ResourceLease throws IoError {
+    self.admit(memory, temporary);
+    while (self.cursor !== NO_FREE_CLAIM || self.claims.length < self.maxLeases) {
+        let slot = self.claims.length;
+        let generation: i64 = 1;
+        if (self.cursor !== NO_FREE_CLAIM) {
+            slot = self.cursor;
+            const old = self.claims[slot];
+            self.cursor = old.nextFree;
+            if (old.generation === LAST_GENERATION) { continue; }
+            generation = old.generation + 1;
+        }
+        let claim = emptyClaim(generation);
+        claim.memory = memory;
+        claim.temporary = temporary;
+        claim.active = true;
+        self.serial += 1;
+        claim.serial = self.serial;
+        const parent = self.binding;
+        if (parent !== undefined) { claim.parent = parent.slot; claim.parentGeneration = parent.generation; }
+        self.adjustParent(claim, memory, temporary, 1);
+        if (slot === self.claims.length) { self.claims.push(claim); } else { self.claims[slot] = claim; }
+        self.memoryUsed += memory;
+        self.temporaryUsed += temporary;
+        return {owner: self.identity, slot: slot, generation: generation};
+    } throw osError(RESOURCE_MEMORY);
+}
+/** Changes LEASE to MEMORY and TEMPORARY bytes. It fails when the lease is stale or the bytes do not fit. */
+export function Resources.resize(
+    self: mut Resources, lease: ResourceLease, memory: i64, temporary: i64
+): bool throws IoError {
+    if (!self.valid(lease)) { throw osError(RESOURCE_STALE); }
+    if (memory < 0 || temporary < 0) { throw osError(INVALID_ARGUMENT); }
+    const old = self.claims[lease.slot];
+    let moreMemory = memory - old.memory;
+    let moreTemporary = temporary - old.temporary;
+    if (moreMemory < 0) { moreMemory = 0; }
+    if (moreTemporary < 0) { moreTemporary = 0; }
+    if (moreMemory > 0 || moreTemporary > 0) { self.admit(moreMemory, moreTemporary); }
+    // An unrestricted actor may finalize a child, but never widen its fence.
+    if (old.parent !== NO_FREE_CLAIM) {
+        const parent = self.claims[old.parent];
+        if (moreMemory > 0 && moreMemory > parent.memoryCeiling - parent.childrenMemory) {
+            throw osError(RESOURCE_MEMORY);
+        }
+        if (moreTemporary > 0 && moreTemporary > parent.temporaryCeiling - parent.childrenTemporary) {
+            throw osError(NO_SPACE);
+        }
+    }
+    self.adjustParent(old, memory - old.memory, temporary - old.temporary, 0);
+    self.memoryUsed = self.memoryUsed - old.memory + memory;
+    self.temporaryUsed = self.temporaryUsed - old.temporary + temporary;
+    let resized = old;
+    resized.memory = memory;
+    resized.temporary = temporary;
+    self.claims[lease.slot] = resized;
+    return true;
+}
+/** Gives back LEASE. It fails when the lease is stale. */
+export function Resources.release(self: mut Resources, lease: ResourceLease): bool throws IoError {
+    if (!self.valid(lease)) { throw osError(RESOURCE_STALE); }
+    const old = self.claims[lease.slot];
+    self.adjustParent(old, -old.memory, -old.temporary, -1);
+    self.memoryUsed -= old.memory;
+    self.temporaryUsed -= old.temporary;
+    let released = emptyClaim(old.generation);
+    released.nextFree = self.cursor;
+    self.claims[lease.slot] = released;
+    self.cursor = lease.slot;
+    return true;
+}
+/** A fence holds no placeholder bytes: its children consume the global grant
+ * once. The already admitted directory owns its metadata and generation. */
+export function Resources.beginFence(self: mut Resources, memory: i64, temporary: i64): ResourceLease throws IoError {
+    if (
+        self.binding !== undefined
+            || memory < 0
+            || temporary < 0
+            || memory > self.memoryLimit
+            || temporary > self.temporaryLimit
+    ) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    const lease = self.reserve(0, 0);
+    let claim = self.claims[lease.slot];
+    claim.fence = true;
+    claim.memoryCeiling = memory;
+    claim.temporaryCeiling = temporary;
+    self.claims[lease.slot] = claim;
+    return lease;
+}
+/** The bytes in use under the fence FENCE, and its limits. */
+export function Resources.fenceUsage(self: Resources, fence: ResourceLease): ResourceUsage throws IoError {
+    if (!self.validFence(fence)) { throw osError(RESOURCE_STALE); }
+    const claim = self.claims[fence.slot];
+    return { memory: claim.childrenMemory, temporary: claim.childrenTemporary, memoryLimit: claim.memoryCeiling, temporaryLimit: claim.temporaryCeiling, pressured: claim.childrenMemory > claim.memoryCeiling
+        || claim.childrenTemporary > claim.temporaryCeiling };
+}
+function Resources.closeFence(self: mut Resources, fence: ResourceLease): bool throws IoError {
+    if (self.binding !== undefined || !self.validFence(fence)) { throw osError(RESOURCE_STALE); }
+    const claim = self.claims[fence.slot];
+    if (claim.children !== 0 || claim.childrenMemory !== 0 || claim.childrenTemporary !== 0) {
+        throw osError(RESOURCE_MEMORY);
+    }
+    let released = emptyClaim(claim.generation);
+    released.nextFree = self.cursor;
+    self.claims[fence.slot] = released;
+    self.cursor = fence.slot;
+    return true;
+}
+// Moving already admitted bytes between leases neither allocates nor creates quota headroom.
+export function Resources.combine(self: mut Resources, target: ResourceLease, source: ResourceLease): bool throws IoError {
+    if (!self.valid(target) || !self.valid(source) || target.same(source)) {
+        throw osError(RESOURCE_STALE);
+    }
+    const a = self.claims[target.slot]; const b = self.claims[source.slot];
+    if (a.parent !== b.parent || a.parentGeneration !== b.parentGeneration) {
+        throw osError(RESOURCE_STALE);
+    }
+    let combined = a;
+    combined.memory += b.memory;
+    combined.temporary += b.temporary;
+    self.claims[target.slot] = combined;
+    self.adjustParent(b, 0, 0, -1);
+    let released = emptyClaim(b.generation);
+    released.nextFree = self.cursor;
+    self.claims[source.slot] = released;
+    self.cursor = source.slot;
+    return true;
+}
+
+/** Releases the claims issued after MARK (a value of Resources.serial), children before their fences: what a statement
+ * left reserved when it ended with a runtime fault, which ran no cleanup (db/sql/exec/stored.vok abandonStored). Left,
+ * they held its fence open and its session's close failed ("not enough memory"), which made storage read-only. The
+ * statement ran alone on its loop, so every claim past the mark is its own. The number of claims released. */
+export function Resources.releaseSince(self: mut Resources, mark: i64): i64 { return self.releaseLeft(mark, undefined); }
+/** Releases the claims still held under FENCE, which stays: what a part of a statement that ended with a runtime fault
+ * left there, when the rest of the statement ran its own cleanup (an INSERT whose source query was lost). Left, they
+ * held the statement's fence open, and the session's close failed and gave its slot up. */
+export function Resources.releaseUnder(self: mut Resources, fence: ResourceLease): i64 {
+    return self.releaseLeft(-1, Option.some(fence));
+}
+function Resources.releaseLeft(self: mut Resources, mark: i64, under: Option<ResourceLease>): i64 {
+    let slots: Vec<i64> = []; let depths: Vec<i64> = []; let deepest: i64 = 0;
+    for (const slot of range(0, self.claims.length)) {
+        const claim = self.claims[slot];
+        if (!claim.active || claim.serial <= mark) { continue; }
+        let parent = claim.parent; let generation = claim.parentGeneration; let depth: i64 = 1;
+        let below = under === undefined;
+        while (parent !== NO_FREE_CLAIM && depth <= self.claims.length) {
+            const above = self.claims[parent];
+            if (!above.active || above.generation !== generation) { break; }
+            if (under !== undefined && parent === under.slot && generation === under.generation) { below = true; }
+            parent = above.parent; generation = above.parentGeneration; depth += 1;
+        }
+        if (!below) { continue; }
+        slots.push(slot); depths.push(depth); if (depth > deepest) { deepest = depth; }
+    }
+    let released: i64 = 0;
+    while (deepest > 0) {
+        for (const i of range(0, slots.length)) {
+            if (depths[i] !== deepest) { continue; }
+            const claim = self.claims[slots[i]];
+            const lease: ResourceLease = { owner: self.identity, slot: slots[i], generation: claim.generation };
+            let done = false;
+            try { claim.fence ? self.closeFence(lease) : self.release(lease); done = true; } catch { /* a lease that is stale is not counted */ }
+            if (done) { released += 1; }
+        }
+        deepest -= 1;
+    }
+    return released;
+}
+/** The ledger's mark for releaseSince. */
+export function resourceSerial(scope: Ref<Resources>): i64 { return Memory.load(scope).serial; }
+/** Resources.releaseUnder on the context's ledger. */
+export function ResourceContext.releaseUnder(self: ResourceContext, fence: ResourceLease): i64 {
+    return Memory.update<Resources, i64>(self.ledger(), (credits: mut Resources): i64 => {
+        return credits.releaseUnder(fence);
+    });
+}
+/** Resources.releaseSince on the context's ledger. */
+export function ResourceContext.releaseSince(self: ResourceContext, mark: i64): i64 {
+    return Memory.update<Resources, i64>(self.ledger(), (credits: mut Resources): i64 => {
+        return credits.releaseSince(mark);
+    });
+}
+/** One accounting capability for shared Store algorithms: an actor's ledger (scoped), or a fence of it whose leases
+ * share its bytes (fenced). It holds the ledger's reference, never a loaded ledger: each operation runs on the ledger in
+ * place, synchronously (apply), and IO between operations reloads it. The one form of each ledger operation. */
+export type ResourceContext = | {
+    kind: "scoped";
+    scope: Ref<Resources>;
+} | {
+    kind: "fenced";
+    scope: Ref<Resources>;
+    fence: ResourceLease;
+};
+/** The ledger the context issues from. */
+function ResourceContext.ledger(self: ResourceContext): Ref<Resources> {
+    switch (self.kind) {
+        case "scoped": { const scope = self.scope; return scope; }
+        case "fenced": { const scope = self.scope; return scope; }
+    }
+}
+/** The fence a fenced context binds its operations to: an admission capability, never published into the ledger. */
+function ResourceContext.binding(self: ResourceContext): Option<ResourceLease> {
+    switch (self.kind) {
+        case "scoped": { return undefined; }
+        case "fenced": { const fence = self.fence; return fence; }
+    }
+}
+/** OPERATION on the ledger in place, under the context's fence. */
+export function ResourceContext.apply<T>(
+    self: ResourceContext, operation: (credits: mut Resources) => T throws IoError
+): T throws IoError {
+    const fence = self.binding();
+    const ledger = self.ledger();
+    let credits = Memory.take(ledger);
+    try {
+        credits.binding = fence;
+        const result = operation(credits);
+        credits.binding = undefined;
+        return result;
+    } finally { Memory.store(ledger, credits); }
+}
+// The operation changes the ledger in place: while it runs, the scope holds an empty parked ledger, so `credits` is the
+// ledger's only owner. A loaded ledger shared with the scope copied each claim-directory node it wrote, which was most of
+// the page pins of a point read's index seek. Nothing reads the scope during the (synchronous) operation; one that
+// did would see a zero limit and refuse, never a stale ledger.
+export function ResourceContext.applyState<S, T>(
+    self: ResourceContext, state: mut S, operation: (state: mut S, credits: mut Resources) => T throws IoError
+): T throws IoError {
+    let credits = self.load();
+    Memory.store(self.ledger(), parkedResources(credits.identity));
+    try {
+        return operation(state, credits);
+    } finally {
+        credits.binding = undefined;
+        Memory.store(self.ledger(), credits);
+    }
+}
+function parkedResources(identity: Ref<bool>): Resources {
+    return {
+        identity: identity,
+        memoryLimit: 0,
+        temporaryLimit: 0,
+        memoryUsed: 0,
+        temporaryUsed: 0,
+        claims: [],
+        maxLeases: 0,
+        cursor: NO_FREE_CLAIM,
+        binding: undefined,
+        serial: 0
+    };
+}
+/** A read-only copy of the ledger under the context's fence, for checks before IO. */
+export function ResourceContext.load(self: ResourceContext): Resources {
+    let credits = Memory.load(self.ledger());
+    credits.binding = self.binding();
+    return credits;
+}
+/** The memory bytes that are still free. */
+export function ResourceContext.available(self: ResourceContext): i64 { return self.load().available(); }
+/** The memory limit. */
+export function ResourceContext.memoryLimit(self: ResourceContext): i64 { return self.load().memoryLimit; }
+/** The usage of the ledger. */
+export function ResourceContext.usage(self: ResourceContext): ResourceUsage { return self.load().usage(); }
+/** Resources.limit with this context. */
+export function ResourceContext.limit(
+    self: ResourceContext, memory: i64, temporary: i64
+): ResourceUsage throws IoError {
+    return self.apply((credits: mut Resources): ResourceUsage throws IoError => {
+        return credits.limit(memory, temporary);
+    });
+}
+// These reads take the ledger and store it back: a load shares it, and every field it shares is counted up and down
+// again (a point read checks its grants several times).
+/** Whether LEASE is live. */
+export function ResourceContext.valid(self: ResourceContext, lease: ResourceLease): bool {
+    let credits = Memory.take(self.ledger());
+    credits.binding = self.binding();
+    const valid = credits.valid(lease);
+    credits.binding = undefined;
+    Memory.store(self.ledger(), credits);
+    return valid;
+}
+/** The memory LEASE holds, or -1 when it is not live: a grant that already covers a need takes no resize. */
+export function ResourceContext.granted(self: ResourceContext, lease: ResourceLease): i64 {
+    let credits = Memory.take(self.ledger());
+    let granted: i64 = -1;
+    if (credits.valid(lease)) { granted = credits.claims[lease.slot].memory; }
+    Memory.store(self.ledger(), credits);
+    return granted;
+}
+/** Resources.reserve with this context. */
+export function ResourceContext.reserve(
+    self: ResourceContext, memory: i64, temporary: i64
+): ResourceLease throws IoError {
+    return self.apply((credits: mut Resources): ResourceLease throws IoError => {
+        return credits.reserve(memory, temporary);
+    });
+}
+/** Resources.resize with this context. */
+export function ResourceContext.resize(
+    self: ResourceContext, lease: ResourceLease, memory: i64, temporary: i64
+): bool throws IoError {
+    return self.apply((credits: mut Resources): bool throws IoError => {
+        return credits.resize(lease, memory, temporary);
+    });
+}
+/** Moves the bytes of SOURCE to TARGET and ends SOURCE: many rows read for one batch then hold one lease of the table. */
+export function ResourceContext.combine(
+    self: ResourceContext, target: ResourceLease, source: ResourceLease
+): bool throws IoError {
+    return self.apply((credits: mut Resources): bool throws IoError => { return credits.combine(target, source); });
+}
+/** Resources.release with this context. */
+export function ResourceContext.release(self: ResourceContext, lease: ResourceLease): bool throws IoError {
+    return self.apply((credits: mut Resources): bool throws IoError => { return credits.release(lease); });
+}
+/** Gives back LEASE when it is live, and does nothing for a stale one (given back before, or under a fence that ended):
+ * the release of a failure path, which has a failure of its own to report, and of a lease that another task holds. */
+export function ResourceContext.giveBack(self: ResourceContext, lease: ResourceLease): void {
+    try { self.release(lease); } catch {}
+}
+/** A lease that a block holds: `using held = credits.hold(memory, temporary);` gives it back at every exit of the
+ * block, a return or a throw. The lease of a value that outlives the block is reserved and released by its owner. */
+export type HeldLease = { context: ResourceContext; lease: ResourceLease; };
+/** Reserves MEMORY and TEMPORARY bytes for the block that holds the result with `using`. */
+export function ResourceContext.hold(self: ResourceContext, memory: i64, temporary: i64): HeldLease throws IoError {
+    return { context: self, lease: self.reserve(memory, temporary) };
+}
+/** Gives the lease back (ResourceContext.giveBack). */
+export function HeldLease.dispose(self: HeldLease): void { self.context.giveBack(self.lease); }
+/** Starts a fence of MEMORY and TEMPORARY bytes: the leases under it share its bytes. */
+export function ResourceContext.beginFence(
+    self: ResourceContext, memory: i64, temporary: i64
+): ResourceLease throws IoError {
+    return self.apply((credits: mut Resources): ResourceLease throws IoError => {
+        return credits.beginFence(memory, temporary);
+    });
+}
+/** Closes the fence FENCE and gives back its bytes. */
+export function ResourceContext.closeFence(self: ResourceContext, fence: ResourceLease): bool throws IoError {
+    return self.apply((credits: mut Resources): bool throws IoError => { return credits.closeFence(fence); });
+}
+/** Resources.fenceUsage of FENCE. */
+export function ResourceContext.fenceUsage(self: ResourceContext, fence: ResourceLease): ResourceUsage throws IoError {
+    return self.load().fenceUsage(fence);
+}
