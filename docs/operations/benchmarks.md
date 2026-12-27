@@ -238,6 +238,12 @@ bin/vok bench run tools/firstrun --size quick
 `--size quick` uses the smallest input, `std` (the default) the published one, and `full` the largest. Set
 `VOK_CPUS` to a CPU list to pin both sides to the same CPUs. A suite that cannot measure a row prints the reason.
 
+Development runs are kept privately. The CLI saves them to the local queue before sending them. `vok bench login`
+sends the queued runs once you sign in as a maker. `vok bench keep` retries delivery and `vok bench log` reads the
+history. For `ai/endpoint`, pass `--model-id ID` after `--` when the server uses a different name from the site's
+public catalog. The private record keeps the catalog model, engine version, workload and card without command text
+or server addresses. Use `--submit` for the existing public submission flow.
+
 ## Measuring a change
 
 How to find where a program's time and memory go (`vok profile`), how to compare a change (instructions, CPU time,

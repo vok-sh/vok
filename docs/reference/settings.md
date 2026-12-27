@@ -210,7 +210,6 @@ fails when the code reads a variable that the table does not have.
 | `VOK_BENCH_REPORTED` | Lines file that a benchmark host wrote on another machine, which bench record merges instead of measuring here; unset, record measures here. | bench |
 | `VOK_BENCH_SITE` | Address of the benchmark site that bench signs in to and sends results to; unset, https://bench.vok.sh. | bench |
 | `VOK_BENCH_CONFIG` | File that keeps the sign-in of bench login; unset, ~/.config/vok-bench/credentials.json. | bench |
-| `VOK_BENCH_HOST` | Short host label recorded in private kept benchmark runs (letters, digits, - and _ only); unset, no host label is added. | bench |
 | `VOK_BENCH_QUEUE` | Directory where unsent private benchmark runs wait when the benchmark site cannot be reached; unset, queue/ beside VOK_BENCH_CONFIG. | bench |
 | `VOK_BENCH_TOKEN` | Token for the benchmark site, in place of the sign-in of bench login; bench publish requires one of an administrator. | bench |
 
@@ -220,7 +219,6 @@ fails when the code reads a variable that the table does not have.
 | --- | --- | --- |
 | `VOK_OUTPUT_LOCK` | Set by bin/vok while it holds the lock of one build output, so the build it starts does not wait for that lock again. | build |
 | `VOK_BENCH_KEEP_FILE` | Temporary file where a suite writes an allow-listed vok.bench.v1 document for vok bench --keep to send or queue. | bench |
-| `VOK_BENCH_NOTE` | Explicit --note text forwarded to a suite when writing a private kept benchmark document. | bench |
 | `VOK_BENCH_BUILD` | Commit of the build that a benchmark run measures, set by vok bench for its suite programs. | bench |
 | `VOK_BENCH_LINES` | File where a benchmark measure writes its lines for bench record to merge, set by vok bench for a local record. | bench |
 | `VOK_BENCH_RECORD` | Folder where bench record writes published results, set by vok bench for a record only; empty means record refuses to run. | bench |
