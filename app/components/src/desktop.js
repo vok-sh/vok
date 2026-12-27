@@ -11,6 +11,7 @@
 // A screen that asks for VNC's password gets the property `password`, set before the element is in the page.
 import RFB from "@novnc/novnc";
 import { asked } from "./terminal/link.js";
+import { translator } from "./terminal/i18n.js";
 import { copyText, getUserMedia } from "./webcap.js";
 
 const RATE = 48000;
@@ -53,11 +54,13 @@ class VokDesktop extends HTMLElement {
   }
 
   connect(src) {
+    const t = translator(this);
+    this.t = t;
     const screen = document.createElement("div"), state = document.createElement("p");
     const retry = document.createElement("button");
-    retry.type = "button"; retry.className = "ui-button pri"; retry.textContent = "Reconnect"; retry.hidden = true;
+    retry.type = "button"; retry.className = "ui-button pri"; retry.textContent = t("Reconnect"); retry.hidden = true;
     retry.onclick = () => this.reconnect();
-    screen.dataset.screen = ""; screen.setAttribute("role", "application"); screen.setAttribute("aria-label", this.dataset.label || "Desktop");
+    screen.dataset.screen = ""; screen.setAttribute("role", "application"); screen.setAttribute("aria-label", this.dataset.label || t("Desktop"));
     state.dataset.state = ""; state.setAttribute("aria-live", "polite");
     this.sound = { speaker: null, microphone: null };
     this.buttons = {};
@@ -69,17 +72,17 @@ class VokDesktop extends HTMLElement {
     }
     this.replaceChildren(screen, state, retry);
     this.say = (s, text) => { this.dataset.s = s; state.textContent = text; retry.hidden = s !== "closed"; };
-    this.say("connecting", "Connecting to the desktop…");
+    this.say("connecting", t("Connecting to the desktop…"));
     this.rfb = new RFB(screen, src, this.password ? { shared: true, credentials: { password: this.password } } : { shared: true });
     this.rfb.addEventListener("credentialsrequired", () => {
       if (this.password) this.rfb.sendCredentials({ password: this.password });
-      else this.say("closed", "The screen asks for a password this page does not have.");
+      else this.say("closed", t("The screen asks for a password this page does not have."));
     });
     this.rfb.scaleViewport = true;
     this.rfb.resizeSession = true;
     this.rfb.focusOnClick = true;
     this.rfb.addEventListener("connect", () => { this.say("open", ""); this.rfb.focus(); });
-    this.rfb.addEventListener("disconnect", (e) => this.say("closed", e.detail.clean ? "The desktop closed." : "The connection to the desktop was lost."));
+    this.rfb.addEventListener("disconnect", (e) => this.say("closed", e.detail.clean ? t("The desktop closed.") : t("The connection to the desktop was lost.")));
     // The remote clipboard goes to the person's, and a paste here goes to the remote one.
     this.rfb.addEventListener("clipboard", (e) => copyText(e.detail.text).catch(() => {}));
     this.addEventListener("paste", (e) => { const text = e.clipboardData?.getData("text/plain"); if (text && this.rfb) this.rfb.clipboardPasteFrom(text); }, { signal: this.ac.signal });
@@ -92,7 +95,8 @@ class VokDesktop extends HTMLElement {
       if (next) { this.dataset.src = next; this.connect(next); }
     } catch (e) {
       this.connect(this.dataset.src);
-      this.say("closed", `Reconnect failed: ${e.message}`);
+      const t = this.t || translator(this);
+      this.say("closed", `${t("Reconnect failed")}: ${e.message}`);
     }
   }
 

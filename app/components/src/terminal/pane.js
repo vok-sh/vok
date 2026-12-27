@@ -78,11 +78,13 @@ export class Pane extends EventTarget {
 
   async dial() {
     clearTimeout(this.timer);
-    this.setState("connecting", this.failures ? "Reconnecting…" : "");
+    const tr = this.ctx.t || ((s) => s);
+    this.setState("connecting", this.failures ? tr("Reconnecting…") : "");
     this.refit(true);
     let ws;
     try { ws = await openShell(this.ctx.base, this.ctx.name, this.session, Math.max(this.term.cols, 20), Math.max(this.term.rows, 5), this.ctx.tickets); } catch (e) {
-      return this.lost(String(e.message).includes("signed out") ? "Signed out. Reload to sign in." : "Cannot get a ticket for the terminal.", true);
+      const signedOut = String(e.message).includes("signed out");
+      return this.lost(signedOut ? tr("Signed out. Reload to sign in.") : tr("Cannot get a ticket for the terminal."), signedOut);
     }
     if (this.disposed) { ws.close(); return; }
     this.ws = ws;
@@ -112,18 +114,18 @@ export class Pane extends EventTarget {
       this.closedAt = Date.now();
       // A clean close after the shell ended; the list says whether the session still exists.
       this.dispatchEvent(new CustomEvent("ended", { detail: e.code }));
-      this.lost(this.state === "closed" && this.note ? this.note : "Disconnected.", false);
+      this.lost(this.state === "closed" && this.note ? this.note : tr("Disconnected."), false);
     };
     ws.onerror = () => {};
   }
 
   /** The connection is gone: say so, and try again unless the session ended. */
-  lost(note, ticketProblem) {
+  lost(note, signedOut) {
     if (this.disposed) return;
     this.setState("closed", note);
     if (this.gone) return;
     const wait = Math.min(15000, 600 * 2 ** Math.min(this.failures++, 5));
-    this.timer = setTimeout(() => this.connect(), ticketProblem && note.startsWith("Signed") ? 3600000 : wait);
+    this.timer = setTimeout(() => this.connect(), signedOut ? 3600000 : wait);
   }
 
   /** Reconnect now: the page came back, the network did, or the person asked. */

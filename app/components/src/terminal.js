@@ -25,6 +25,7 @@ import { gestures } from "./terminal/touch.js";
 import { Modifiers, shellQuote, tabTitles, newSessionId, ago } from "./terminal/keys.js";
 import { themeFor } from "./terminal/theme.js";
 import { load, save, History } from "./terminal/store.js";
+import { translator } from "./terminal/i18n.js";
 import { copyText, readText } from "./webcap.js";
 
 const KEEP = 6;
@@ -52,6 +53,7 @@ class VokTerminal extends HTMLElement {
   start() {
     const d = this.dataset;
     if (!d.cell || !d.name) throw new Error("this page does not say where the Computer is");
+    this.t = translator(this);
     this.unit = d.name; this.base = d.cell;
     this.home = d.home || "/home/user";
     this.scope = `${this.unit}:`;
@@ -97,11 +99,12 @@ class VokTerminal extends HTMLElement {
       reorder: (ids) => this.reorder(ids),
       menu: (id, e) => this.tabMenu(id, e),
     });
-    this.chip = h("button.gt-chip", { type: "button", "aria-haspopup": "dialog", "aria-label": "Terminals", onclick: () => this.sessionsSheet() });
+    const t = this.t;
+    this.chip = h("button.gt-chip", { type: "button", "aria-haspopup": "dialog", "aria-label": t("Terminals"), onclick: () => this.sessionsSheet() });
     this.status = h("div.gt-status", { role: "status", "aria-live": "polite", hidden: true });
-    this.jump = h("button.gt-jump", { type: "button", hidden: true, onclick: () => this.latest() }, icon("jump"), "Latest");
+    this.jump = h("button.gt-jump", { type: "button", hidden: true, onclick: () => this.latest() }, icon("jump"), t("Latest"));
     this.searchBar = this.buildSearch();
-    this.drop = h("div.gt-drop", { hidden: true }, icon("upload"), h("p", { text: "Drop files to upload to the terminal's folder" }));
+    this.drop = h("div.gt-drop", { hidden: true }, icon("upload"), h("p", { text: t("Drop files to upload to the terminal's folder") }));
     this.stage = h("div.gt-stage", { dataset: { split: "0" } }, this.searchBar, this.jump, this.status, this.drop);
     this.keybar = new KeyBar({
       send: (b) => this.sendActive(b), mods: this.mods, pane: () => this.pane(this.active), paste: () => this.pasteClipboard(),
@@ -109,17 +112,17 @@ class VokTerminal extends HTMLElement {
     });
     const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     this.compose = new Compose({
-      history: this.history, close: () => this.toggleCompose(false), listen: Recognition || null, lang: navigator.language || "en-US",
+      history: this.history, close: () => this.toggleCompose(false), listen: Recognition || null, lang: this.dataset.locale || document.documentElement.lang || navigator.language || "en-US",
       send: (text, enter) => this.sendLine(text, enter),
     });
     this.btn = {
-      add: iconButton("plus", "New terminal", () => this.newSession()),
-      list: iconButton("list", "All terminals", (e) => this.sessionsSheet(e.currentTarget)),
-      search: iconButton("search", "Search", () => this.openSearch()),
-      split: iconButton("split", "Split view", () => this.toggleSplit(), { "aria-pressed": "false", class: "gt-btn gt-wide" }),
-      type: iconButton("keyboard", "Type a line", () => this.toggleCompose(), { "aria-pressed": "false" }),
-      full: iconButton("full", "Full screen", () => this.toggleFull(), { class: "gt-btn gt-wide" }),
-      more: iconButton("more", "Menu", (e) => this.mainMenu(e.currentTarget), { "aria-haspopup": "menu" }),
+      add: iconButton("plus", t("New terminal"), () => this.newSession()),
+      list: iconButton("list", t("All terminals"), (e) => this.sessionsSheet(e.currentTarget)),
+      search: iconButton("search", t("Search"), () => this.openSearch()),
+      split: iconButton("split", t("Split view"), () => this.toggleSplit(), { "aria-pressed": "false", class: "gt-btn gt-wide" }),
+      type: iconButton("keyboard", t("Type a line"), () => this.toggleCompose(), { "aria-pressed": "false" }),
+      full: iconButton("full", t("Full screen"), () => this.toggleFull(), { class: "gt-btn gt-wide" }),
+      more: iconButton("more", t("Menu"), (e) => this.mainMenu(e.currentTarget), { "aria-haspopup": "menu" }),
     };
     this.bar = h("header.gt-bar", { role: "banner" }, this.chip, this.tabs.strip, this.btn.add, this.btn.list, this.btn.search, this.btn.split, this.btn.type, this.btn.full, this.btn.more);
     // One session: no tabs to add, list or split.
@@ -130,7 +133,7 @@ class VokTerminal extends HTMLElement {
     this.replaceChildren(this.root, this.toast, this.fileInput);
     this.layer = new Layer(this.root);
     this.ctx = {
-      base: this.base, name: this.unit, tickets: this.tickets, mods: this.mods, root: this.stage, prefs: () => ({ fontSize: this.font, theme: this.theme }),
+      base: this.base, name: this.unit, tickets: this.tickets, mods: this.mods, root: this.stage, t: this.t, prefs: () => ({ fontSize: this.font, theme: this.theme }),
       openLink: (u) => window.open(u, "_blank", "noopener,noreferrer"), key: (e, pane) => this.onKey(e, pane), intercept: (pane, data) => this.intercept(pane, data),
     };
     this.applyKeys();
@@ -138,8 +141,9 @@ class VokTerminal extends HTMLElement {
   }
 
   buildSearch() {
+    const t = this.t;
     const input = h("input", {
-      type: "search", placeholder: "Search this terminal", "aria-label": "Search this terminal", autocomplete: "off", spellcheck: "false", enterkeyhint: "search",
+      type: "search", placeholder: t("Search this terminal"), "aria-label": t("Search this terminal"), autocomplete: "off", spellcheck: "false", enterkeyhint: "search",
       oninput: () => this.searchSoon(),
       onkeydown: (e) => {
         if (e.key === "Enter") { e.preventDefault(); this.searchStep(e.shiftKey ? "newer" : "older"); } else if (e.key === "Escape") { e.preventDefault(); this.closeSearch(); }
@@ -148,9 +152,9 @@ class VokTerminal extends HTMLElement {
     this.searchInput = input;
     this.searchCount = h("span.gt-count", { "aria-live": "polite" });
     return h("div.gt-search", { hidden: true, role: "search" }, input, this.searchCount,
-      iconButton("up", "Previous match (older)", () => this.searchStep("older")),
-      iconButton("down", "Next match (newer)", () => this.searchStep("newer")),
-      iconButton("x", "Close search", () => this.closeSearch()));
+      iconButton("up", t("Previous match (older)"), () => this.searchStep("older")),
+      iconButton("down", t("Next match (newer)"), () => this.searchStep("newer")),
+      iconButton("x", t("Close search"), () => this.closeSearch()));
   }
 
   listen() {
@@ -158,7 +162,7 @@ class VokTerminal extends HTMLElement {
     this.control.addEventListener("sessions", (e) => this.onSessions(e.detail));
     this.control.addEventListener("state", (e) => { this.controlState = e.detail; this.paintStatus(); });
     this.control.addEventListener("problem", (e) => this.say(e.detail));
-    this.control.addEventListener("signedout", () => this.say("Signed out. Reload the page to sign in again."));
+    this.control.addEventListener("signedout", () => this.say(this.t("Signed out. Reload the page to sign in again.")));
     const wake = () => { this.control.poke(); for (const p of this.panes.values()) if (this.shown.includes(p.session)) p.probe(); this.wantLock(); };
     on(document, "visibilitychange", () => { if (document.visibilityState === "visible") wake(); });
     on(window, "online", wake);
@@ -364,31 +368,33 @@ class VokTerminal extends HTMLElement {
     try { await this.control.request("rename", { session: id, title }); } catch (e) { this.say(e.message); }
   }
 
-  titleOf(id) { const i = this.sessions.findIndex((s) => s.id === id); return i < 0 ? "Terminal" : tabTitles(this.sessions, this.home)[i]; }
+  titleOf(id) { const i = this.sessions.findIndex((s) => s.id === id); return i < 0 ? this.t("Terminal") : tabTitles(this.sessions, this.home)[i]; }
 
   // ---- painting ----
 
   paintTabs() {
+    const t = this.t;
     const titles = tabTitles(this.sessions, this.home);
     const items = this.sessions.map((s, i) => {
       const p = this.panes.get(s.id);
       const behind = !this.shown.includes(s.id) && (this.unread.has(s.id) || ((this.seen.get(s.id) ?? s.activity) < s.activity && this.seen.has(s.id)));
       return { id: s.id, title: titles[i], state: p ? p.state : "idle", unread: behind, active: s.id === this.active };
     });
-    if (this.active && !items.some((i) => i.id === this.active)) items.push({ id: this.active, title: "Terminal", state: this.panes.get(this.active)?.state || "connecting", unread: false, active: true });
+    if (this.active && !items.some((i) => i.id === this.active)) items.push({ id: this.active, title: t("Terminal"), state: this.panes.get(this.active)?.state || "connecting", unread: false, active: true });
     this.tabs.render(items);
     const cur = items.find((i) => i.active);
-    this.chip.replaceChildren(h("span.gt-dot", { dataset: { state: cur?.state || "idle" } }), h("span.gt-title", { text: cur?.title || "Terminal" }), ...(items.length > 1 ? [h("span.gt-n", { text: String(items.length) })] : []), icon("down"));
+    this.chip.replaceChildren(h("span.gt-dot", { dataset: { state: cur?.state || "idle" } }), h("span.gt-title", { text: cur?.title || t("Terminal") }), ...(items.length > 1 ? [h("span.gt-n", { text: String(items.length) })] : []), icon("down"));
     this.chip.dataset.unread = items.some((i) => i.unread) ? "1" : "0";
     const s = this.pane(this.active)?.state || "connecting";
     this.root.dataset.s = this.dataset.s = s;
   }
 
   paintStatus() {
+    const t = this.t;
     const p = this.pane(this.active);
     let text = "", action = null;
-    if (!navigator.onLine) text = "You are offline. What you type is kept until the connection is back.";
-    else if (p && p.state === "closed") { text = p.note || "Disconnected."; action = ["Reconnect", () => p.reconnect()]; } else if (p && p.state === "connecting" && p.failures) text = "Reconnecting…";
+    if (!navigator.onLine) text = t("You are offline. What you type is kept until the connection is back.");
+    else if (p && p.state === "closed") { text = p.note || t("Disconnected."); action = [t("Reconnect"), () => p.reconnect()]; } else if (p && p.state === "connecting" && p.failures) text = t("Reconnecting…");
     else if (this.controlState === "unavailable") text = "";
     this.status.hidden = !text;
     this.status.replaceChildren(...(text ? [h("span", { text }), ...(action ? [h("button", { type: "button", text: action[0], onclick: action[1] })] : [])] : []));
@@ -400,7 +406,7 @@ class VokTerminal extends HTMLElement {
     this.jump.hidden = !((s && s.scrolled) || (this.hint && Date.now() - this.hint < 4000));
   }
 
-  paintFull() { this.root.dataset.full = this.full ? "1" : "0"; this.btn.full.replaceChildren(icon(this.full ? "unfull" : "full")); this.btn.full.setAttribute("aria-label", this.full ? "Leave full screen" : "Full screen"); }
+  paintFull() { const t = this.t; this.root.dataset.full = this.full ? "1" : "0"; this.btn.full.replaceChildren(icon(this.full ? "unfull" : "full")); this.btn.full.setAttribute("aria-label", this.full ? t("Leave full screen") : t("Full screen")); }
 
   paintTheme() {
     const t = themeFor(this.theme, this);
@@ -640,80 +646,85 @@ class VokTerminal extends HTMLElement {
   }
 
   mainMenu(anchor) {
+    const t = this.t;
     const p = this.pane(this.active);
     this.layer.open(menuList([
       { head: this.titleOf(this.active) },
-      { label: "New terminal", icon: "plus", hint: "Alt+Shift+T", run: () => this.newSession() },
-      { label: "All terminals…", icon: "list", run: () => this.sessionsSheet() },
-      { label: "Split view", icon: "split", checked: this.shown.length > 1, run: () => this.toggleSplit() },
-      { label: "Rename…", icon: "edit", run: () => this.renameSheet(this.active) },
-      { label: "Close terminal", icon: "x", run: () => this.closeSession(this.active) },
+      { label: t("New terminal"), icon: "plus", hint: "Alt+Shift+T", run: () => this.newSession() },
+      { label: t("All terminals…"), icon: "list", run: () => this.sessionsSheet() },
+      { label: t("Split view"), icon: "split", checked: this.shown.length > 1, run: () => this.toggleSplit() },
+      { label: t("Rename…"), icon: "edit", run: () => this.renameSheet(this.active) },
+      { label: t("Close terminal"), icon: "x", run: () => this.closeSession(this.active) },
       "-",
-      { label: "Search", icon: "search", hint: "Ctrl+Shift+F", run: () => this.openSearch() },
-      { label: "Copy", icon: "copy", hint: "Ctrl+Shift+C", run: () => this.copySelection() },
-      { label: "Paste", icon: "paste", hint: "Ctrl+Shift+V", run: () => this.pasteClipboard() },
-      { label: "Select text…", icon: "select", run: () => this.selectSheet() },
-      { label: "Upload files…", icon: "upload", run: () => this.chooseFiles() },
-      { label: "Type a line", icon: "keyboard", checked: !this.compose.el.hidden, run: () => this.toggleCompose() },
-      { label: "Key bar", icon: "keyboard", checked: !this.keybar.el.hidden, run: () => { this.keysPref = this.keybar.el.hidden; save("keys", this.keysPref); this.applyKeys(); } },
+      { label: t("Search"), icon: "search", hint: "Ctrl+Shift+F", run: () => this.openSearch() },
+      { label: t("Copy"), icon: "copy", hint: "Ctrl+Shift+C", run: () => this.copySelection() },
+      { label: t("Paste"), icon: "paste", hint: "Ctrl+Shift+V", run: () => this.pasteClipboard() },
+      { label: t("Select text…"), icon: "select", run: () => this.selectSheet() },
+      { label: t("Upload files…"), icon: "upload", run: () => this.chooseFiles() },
+      { label: t("Type a line"), icon: "keyboard", checked: !this.compose.el.hidden, run: () => this.toggleCompose() },
+      { label: t("Key bar"), icon: "keyboard", checked: !this.keybar.el.hidden, run: () => { this.keysPref = this.keybar.el.hidden; save("keys", this.keysPref); this.applyKeys(); } },
       "-",
-      { label: "Larger text", icon: "font", hint: "Ctrl+=", run: () => this.setFont(this.font + 1) },
-      { label: "Smaller text", icon: "font", hint: "Ctrl+-", run: () => this.setFont(this.font - 1) },
-      { label: "Theme…", icon: "theme", run: () => this.themeSheet() },
-      { label: "Keep the screen on", icon: "awake", checked: this.awake, disabled: !("wakeLock" in navigator), run: () => this.toggleAwake() },
-      { label: this.full ? "Leave full screen" : "Full screen", icon: this.full ? "unfull" : "full", run: () => this.toggleFull() },
+      { label: t("Larger text"), icon: "font", hint: "Ctrl+=", run: () => this.setFont(this.font + 1) },
+      { label: t("Smaller text"), icon: "font", hint: "Ctrl+-", run: () => this.setFont(this.font - 1) },
+      { label: t("Theme…"), icon: "theme", run: () => this.themeSheet() },
+      { label: t("Keep the screen on"), icon: "awake", checked: this.awake, disabled: !("wakeLock" in navigator), run: () => this.toggleAwake() },
+      { label: this.full ? t("Leave full screen") : t("Full screen"), icon: this.full ? "unfull" : "full", run: () => this.toggleFull() },
       "-",
-      { label: "Clear screen", icon: "eraser", run: () => p?.clear() },
-      { label: "Reconnect", icon: "reconnect", run: () => { this.control.poke(); p?.reconnect(); } },
-      { label: "Fit to this window", icon: "full", run: () => p?.refit(true) },
+      { label: t("Clear screen"), icon: "eraser", run: () => p?.clear() },
+      { label: t("Reconnect"), icon: "reconnect", run: () => { this.control.poke(); p?.reconnect(); } },
+      { label: t("Fit to this window"), icon: "full", run: () => p?.refit(true) },
       "-",
-      { label: "Close all terminals", icon: "trash", danger: true, run: () => this.closeAll() },
-      { label: "Help", icon: "help", run: () => this.helpSheet() },
-    ], this.layer), { anchor, label: "Terminal menu", onclose: () => p?.focus() });
+      { label: t("Close all terminals"), icon: "trash", danger: true, run: () => this.closeAll() },
+      { label: t("Help"), icon: "help", run: () => this.helpSheet() },
+    ], this.layer), { anchor, label: t("Terminal menu"), onclose: () => p?.focus() });
   }
 
   sheet(title, body, { anchor, wide = false, onclose } = {}) {
-    return this.layer.open(h("div.gt-sheet", {}, h("header", {}, h("h2", { text: title }), iconButton("x", "Close", () => this.layer.close())), body), { anchor, label: title, wide, onclose });
+    return this.layer.open(h("div.gt-sheet", {}, h("header", {}, h("h2", { text: title }), iconButton("x", this.t("Close"), () => this.layer.close())), body), { anchor, label: title, wide, onclose });
   }
 
   sessionsSheet(anchor) {
+    const t = this.t;
     const titles = tabTitles(this.sessions, this.home);
     const rows = this.sessions.map((s, i) => h("div.gt-srow", { dataset: { active: s.id === this.active ? "1" : "0" } },
       h("button.gt-sbtn", { type: "button", onclick: () => { this.layer.close(); this.openSession(s.id); } },
         h("span.gt-dot", { dataset: { state: this.panes.get(s.id)?.state || "idle" } }),
         h("span.gt-stext", {}, h("b", { text: titles[i] }), h("small", { text: [s.cwd.replace(this.home, "~"), s.command !== "bash" ? s.command : "", ago(s.activity, this.clock || Date.now() / 1000), s.attached > 1 ? `${s.attached} devices` : ""].filter(Boolean).join(" · ") }))),
-      iconButton("edit", `Rename ${titles[i]}`, () => this.renameSheet(s.id)),
-      iconButton("x", `Close ${titles[i]}`, () => { this.layer.close(); this.closeSession(s.id); })));
-    this.sheet("Terminals", h("div.gt-slist", {}, rows.length ? rows : h("p.gt-empty", { text: "No terminals yet." }), h("button.gt-primary", { type: "button", onclick: () => { this.layer.close(); this.newSession(); } }, icon("plus"), "New terminal")), { anchor, wide: true });
+      iconButton("edit", `${t("Rename…")} ${titles[i]}`, () => this.renameSheet(s.id)),
+      iconButton("x", `${t("Close")} ${titles[i]}`, () => { this.layer.close(); this.closeSession(s.id); })));
+    this.sheet(t("Terminals"), h("div.gt-slist", {}, rows.length ? rows : h("p.gt-empty", { text: t("No terminals yet.") }), h("button.gt-primary", { type: "button", onclick: () => { this.layer.close(); this.newSession(); } }, icon("plus"), t("New terminal"))), { anchor, wide: true });
   }
 
   renameSheet(id) {
+    const t = this.t;
     const s = this.sessions.find((x) => x.id === id);
-    const input = h("input", { type: "text", value: s?.manual ? s.title : this.titleOf(id), maxlength: "60", "aria-label": "Name", autofocus: true, autocomplete: "off", spellcheck: "false" });
+    const input = h("input", { type: "text", value: s?.manual ? s.title : this.titleOf(id), maxlength: "60", "aria-label": t("Name"), autofocus: true, autocomplete: "off", spellcheck: "false" });
     const save = () => { this.layer.close(); this.rename(id, input.value.trim()); };
     input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); save(); } });
-    this.sheet("Rename terminal", h("div.gt-form", {}, input, h("div.gt-actions", {}, h("button", { type: "button", onclick: () => { this.layer.close(); this.rename(id, ""); }, text: "Use the folder name" }), h("button.gt-primary", { type: "button", onclick: save, text: "Save" }))));
+    this.sheet(t("Rename terminal"), h("div.gt-form", {}, input, h("div.gt-actions", {}, h("button", { type: "button", onclick: () => { this.layer.close(); this.rename(id, ""); }, text: t("Use the folder name") }), h("button.gt-primary", { type: "button", onclick: save, text: t("Save") }))));
     queueMicrotask(() => input.select());
   }
 
   confirm(title, text, action) {
+    const t = this.t;
     return new Promise((resolve) => {
       let done = false;
       const finish = (v) => { if (!done) { done = true; resolve(v); } };
-      this.sheet(title, h("div.gt-form", {}, h("p", { text }), h("div.gt-actions", {}, h("button", { type: "button", onclick: () => { this.layer.close(); }, text: "Cancel" }, ), h("button.gt-primary.gt-danger", { type: "button", onclick: () => { finish(true); this.layer.close(); }, text: action }))), { onclose: () => finish(false) });
+      this.sheet(title, h("div.gt-form", {}, h("p", { text }), h("div.gt-actions", {}, h("button", { type: "button", onclick: () => { this.layer.close(); }, text: t("Cancel") }, ), h("button.gt-primary.gt-danger", { type: "button", onclick: () => { finish(true); this.layer.close(); }, text: action }))), { onclose: () => finish(false) });
     });
   }
 
   themeSheet() {
-    this.sheet("Theme", menuList(THEMES.map(([id, label]) => ({ label, icon: "theme", checked: this.theme === id, run: () => { this.theme = id; save("theme", id); this.paintTheme(); } })), this.layer));
+    this.sheet(this.t("Theme"), menuList(THEMES.map(([id, label]) => ({ label, icon: "theme", checked: this.theme === id, run: () => { this.theme = id; save("theme", id); this.paintTheme(); } })), this.layer));
   }
 
   /** The text of the screen and its history as a page the phone's own selection works on. */
   selectSheet() {
+    const t = this.t;
     const p = this.pane(this.active);
     const text = p ? p.text() : "";
     const pre = h("pre.gt-selectable", { tabindex: "0", text });
-    this.sheet("Select text", h("div.gt-selection", {}, pre, h("div.gt-actions", {}, h("button", { type: "button", text: "Copy all", onclick: async () => { try { await copyText(text); this.say("Copied"); } catch { this.say("The browser did not allow copying."); } this.layer.close(); } }), h("button.gt-primary", { type: "button", text: "Done", onclick: () => this.layer.close() }))), { wide: true });
+    this.sheet(t("Select text"), h("div.gt-selection", {}, pre, h("div.gt-actions", {}, h("button", { type: "button", text: t("Copy all"), onclick: async () => { try { await copyText(text); this.say(t("Copied")); } catch { this.say(t("The browser did not allow copying.")); } this.layer.close(); } }), h("button.gt-primary", { type: "button", text: t("Done"), onclick: () => this.layer.close() }))), { wide: true });
     queueMicrotask(() => { pre.scrollTop = pre.scrollHeight; });
   }
 
