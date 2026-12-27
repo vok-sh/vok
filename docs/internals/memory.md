@@ -48,9 +48,12 @@ fails with fault 11 on the thread that asks (the table below).
   buffer copy). A store gives the object the new value and drops the old one. A write to a
   loaded value copies only what it changes. A read of one field, `Memory.load(r).f` or a class
   instance's `obj.f`, loads only that field from the object's payload. A function resolves the
-  payload once (`vok_services_ref_payload`: owner thread, generation, type, taken, writer and
-  lent) and its later reads of the same Ref load from it, up to the next call or join; after any
-  call it resolves again. A read is counted once per resolve. Its temporary holds
+  payload once (`vok_ref_at`, which the compiler puts in each module: generation, type, taken,
+  writer and lent; anything out of the ordinary goes to `vok_services_ref_payload`, which says what is
+  wrong) and its later reads of the same Ref load from it, up to the next call or join; after any
+  call it resolves again. A context has a World only while the call that entered it runs, on the thread
+  that owns the heap, so the resolve asks for no thread. A statement that only sets a non-faulting
+  plain field of an object (`this.last = x`) writes to the resolved payload with no loan. A read is counted once per resolve. Its temporary holds
   that field alone, and the drop at the end of the statement releases and clears only that field.
   A read of one cell that needs no drop, `obj.f[i]`, releases the field at once, so a write to
   `obj.f` in the same statement finds its buffer unshared and does not copy it.

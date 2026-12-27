@@ -38,6 +38,8 @@ struct Vok_WorldServices {
  * enterManaged), at these offsets. */
 VOK_ABI_ASSERT(offsetof(Vok_Context,world_services)==40,"generated root push: context World offset");
 VOK_ABI_ASSERT(offsetof(Vok_WorldServices,heap)==24,"generated root push: World heap offset");
+VOK_ABI_ASSERT(sizeof(Vok_WorldServices)>=32,"generated ref read: World size");
+VOK_ABI_ASSERT(_Alignof(Vok_Context)>=8&&_Alignof(Vok_WorldServices)>=8,"generated ref read: context and World alignment");
 static int32_t owner(Vok_Services *services){
     if(!services)return VOK_SERVICES_ARGUMENT;
     if(services->owner!=vok_thread())return VOK_SERVICES_THREAD;
