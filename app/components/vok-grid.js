@@ -563,7 +563,7 @@ ${CONTROL_STYLE}
 .pop .ui-control{max-width:100%}
 .bar{display:var(--vok-grid-bar,flex);flex-wrap:wrap;gap:6px;align-items:center;padding:6px 8px;border:1px solid var(--g-line);border-bottom:0;border-radius:var(--g-radius) var(--g-radius) 0 0;background:var(--g-head)}
 .bar input[type=search]{min-width:10rem;flex:1 1 12rem;max-width:22rem}
-.views{display:flex;gap:2px;flex:1 0 100%;overflow-x:auto;scrollbar-width:none;margin:0 -8px 2px;padding:0 12px 6px 8px;border-bottom:1px solid var(--g-line);mask-image:linear-gradient(to right,black calc(100% - 24px),transparent)}
+.views{display:flex;flex-wrap:wrap;gap:2px 4px;flex:1 0 100%;margin:0 -8px 2px;padding:0 8px 6px;border-bottom:1px solid var(--g-line)}
 .bar .views button{flex:none;white-space:nowrap;gap:6px;padding:0 10px;border:0;background:none;box-shadow:none;color:var(--g-muted)}
 .bar .views button[aria-selected=true]{color:var(--g-fg);background:var(--g-bg);font-weight:600;box-shadow:inset 0 -2px 0 var(--g-accent),0 1px 2px rgb(15 23 42/.08)}
 :host([data-entry]) :is(.bar,.status){display:none}
@@ -702,7 +702,7 @@ canvas{position:absolute;inset:0;display:block;pointer-events:none}
 .pager{display:inline-flex;gap:6px;align-items:center}
 .pager :is(button,select){height:22px;padding:0 6px;border-radius:5px}
 .sr{position:absolute!important;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
-@media (max-width:640px){.bar{gap:4px;padding:4px 6px}.bar .views{flex-wrap:nowrap;overflow-x:auto}.bar .chips,.bar .cmdk{display:none}}
+@media (max-width:640px){.bar{gap:4px;padding:4px 6px}.bar .views{flex-wrap:wrap}.bar .chips,.bar .cmdk{display:none}}
 @media (forced-colors:active){.editor{border-color:Highlight}.bar button[aria-pressed=true],button.pri{background:Highlight;color:HighlightText}:focus-visible{outline-color:Highlight}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 `;
@@ -737,6 +737,18 @@ const GRID_KO = {
   "+ Measure": "+ 측정값", "Add a measure": "측정값 추가", Add: "추가",
   Column: "열", Rows: "행", Aggregate: "집계", "Name (optional)": "이름(선택)",
   "or an expression: sum(amount) / count()": "또는 수식: sum(amount) / count()",
+  Chart: "차트", "Chart settings": "차트 설정", Trend: "추세선", "No total": "합계 없음",
+  bar: "막대", line: "꺾은선", area: "영역", scatter: "산점도", pie: "원형",
+  histogram: "히스토그램", heatmap: "히트맵", candle: "캔들 차트", box: "상자 그림",
+  treemap: "트리맵", sankey: "생키", map: "지도", funnel: "퍼널", gauge: "게이지",
+  radar: "레이더", waterfall: "폭포수",
+  count: "개수", distinct: "고유 개수", sum: "합계", avg: "평균", min: "최솟값", max: "최댓값",
+  median: "중앙값", p25: "25백분위(p25)", p75: "75백분위(p75)", p90: "90백분위(p90)",
+  p95: "95백분위(p95)", p99: "99백분위(p99)", stddev: "표준편차", variance: "분산", raw: "원본",
+  "Loading…": "불러오는 중…", "The view could not load": "보기를 불러올 수 없습니다",
+  "No rows match": "일치하는 행이 없습니다", "No rows yet": "아직 행이 없습니다",
+  "Change or clear the filters to see rows.": "필터를 바꾸거나 해제해 행을 확인하세요.",
+  "Add the first row.": "첫 번째 행을 추가하세요.", "This view is empty.": "이 보기는 비어 있습니다.",
 };
 const isKo = () => typeof document !== "undefined" && (document.documentElement?.lang || "").toLowerCase().startsWith("ko");
 const tGrid = (s) => (isKo() && GRID_KO[s]) || s;
@@ -1095,7 +1107,7 @@ class FlatModel {
     }
     return {};
   }
-  load() {}
+  load() { if (this.total > 0) this.blocks.get(this.base, this.wake); }
   columns() { return this.g.cols; }
   count() { return this.g.state.paged ? Math.max(0, Math.min(this.g.pageSize(), this.total - this.base)) : this.total; }
   wake = (r, e) => {
@@ -1595,8 +1607,8 @@ Object.assign(VokGrid.prototype, {
     const clear = () => { this.state.spec = { ...this.state.spec, filters: [], search: "", where: "" }; this.search.value = ""; this.changed(); this.publish(); };
     this.cover.replaceChildren(
       kind === "loading" ? el("div", { class: "spin", "aria-hidden": "true" }) : el("div", { class: "glyph", "aria-hidden": "true", text: kind === "error" ? "!" : "∅" }),
-      el("b", { text: kind === "loading" ? "Loading…" : kind === "error" ? "The view could not load" : filtered ? "No rows match" : "No rows yet" }),
-      kind === "loading" ? "" : el("span", { text: kind === "error" ? this.error : filtered ? "Change or clear the filters to see rows." : this.canEdit() ? "Add the first row." : "This view is empty." }),
+      el("b", { text: kind === "loading" ? tGrid("Loading…") : kind === "error" ? tGrid("The view could not load") : filtered ? tGrid("No rows match") : tGrid("No rows yet") }),
+      kind === "loading" ? "" : el("span", { text: kind === "error" ? this.error : filtered ? tGrid("Change or clear the filters to see rows.") : this.canEdit() ? tGrid("Add the first row.") : tGrid("This view is empty.") }),
       kind === "error" ? button("Retry", () => { this.error = null; this.start(); }) : kind === "empty" && filtered ? button("Clear filters", clear) : kind === "empty" && this.canEdit() ? button("+ Row", () => this.addRow()) : "");
   },
   stats(col) {
@@ -2797,7 +2809,7 @@ Object.assign(VokGrid.prototype, {
       ["Pivot by this column", () => { s.spec.pivot = [...(s.spec.pivot || []).filter((p) => p !== name), name]; if (!s.spec.groups.length) s.spec.groups = [this.columnsOf().find((q) => q.name !== name)?.name].filter(Boolean); this.setLayout("pivot"); }],
       ["Chart this column", () => { s.chart = { ...s.chart, x: name, kind: numeric ? "histogram" : "bar" }; this.setLayout("chart"); }],
       "Total",
-      ...["none", ...AGGS].filter((a) => numeric || ["none", "count", "distinct", "min", "max"].includes(a)).map((a) => [a === "none" ? "No total" : a, () => {
+      ...["none", ...AGGS].filter((a) => numeric || ["none", "count", "distinct", "min", "max"].includes(a)).map((a) => [a === "none" ? tGrid("No total") : tGrid(a), () => {
         if (a === "none") delete s.totals[name]; else s.totals[name] = a;
         this.keep(); this.loadTotals(); this.fit();
       }, { checked: a === "none" ? !total : total === a }]),
@@ -3279,7 +3291,7 @@ Object.assign(VokGrid.prototype, {
   },
   measurePop(anchor) {
     const field = el("select", { "aria-label": tGrid("Column") }, el("option", { value: "*", text: tGrid("Rows") }), ...(this.meta?.columns || []).map((c) => el("option", { value: c.name, text: c.label || c.name })));
-    const agg = el("select", { "aria-label": tGrid("Aggregate") }, ...AGGS.map((a) => el("option", { value: a, text: a })));
+    const agg = el("select", { "aria-label": tGrid("Aggregate") }, ...AGGS.map((a) => el("option", { value: a, text: tGrid(a) })));
     // A measure expression over aggregates, such as sum(amount) / total(sum(amount)); with one, the aggregate and column are not used.
     const expr = el("input", { type: "text", "aria-label": "Measure expression", placeholder: tGrid("or an expression: sum(amount) / count()"), spellcheck: "false" });
     const name = el("input", { type: "text", "aria-label": "Measure name", placeholder: tGrid("Name (optional)") });
@@ -3907,14 +3919,14 @@ Object.assign(VokGrid.prototype, {
     const conf = this.state.chart, types = Object.fromEntries(this.meta.columns.map((c) => [c.name, c.type]));
     conf.x = conf.x && types[conf.x] ? conf.x : this.first((c) => !RANGED(c.type)) || this.meta.columns[0]?.name;
     const marks = ["bar", "line", "area", "scatter", "pie", "histogram", "heatmap", "candle", "box", "treemap", "sankey", "map", "funnel", "gauge", "radar", "waterfall"];
-    const kind = el("select", { "aria-label": "Chart", onchange: () => { conf.kind = kind.value; this.changed(true); } }, ...marks.map((m) => el("option", { value: m, text: m[0].toUpperCase() + m.slice(1) })));
+    const kind = el("select", { "aria-label": tGrid("Chart"), onchange: () => { conf.kind = kind.value; this.changed(true); } }, ...marks.map((m) => el("option", { value: m, text: isKo() ? tGrid(m) : m[0].toUpperCase() + m.slice(1) })));
     kind.value = conf.kind || "bar";
-    const agg = el("select", { "aria-label": "Aggregate", onchange: () => { conf.agg = agg.value; this.changed(true); } }, ...[...AGGS, "raw"].map((a) => el("option", { value: a, text: a })));
+    const agg = el("select", { "aria-label": tGrid("Aggregate"), onchange: () => { conf.agg = agg.value; this.changed(true); } }, ...[...AGGS, "raw"].map((a) => el("option", { value: a, text: tGrid(a) })));
     agg.value = conf.agg || "count";
     // A measure expression in place of the aggregate, the reference lines (avg, median, pNN, a target number) and a trend line.
     const text = (label, key, hint, short) => el("label", {}, el("span", { text: short }), el("input", { type: "text", "aria-label": label, placeholder: hint, value: conf[key] || "", spellcheck: "false", onchange: (e) => { conf[key] = e.target.value.trim(); this.changed(true); } }));
-    const trend = el("label", { class: "check" }, el("input", { type: "checkbox", checked: conf.trend === "linear", onchange: (e) => { conf.trend = e.target.checked ? "linear" : ""; this.changed(true); } }), "Trend");
-    const head = el("div", { class: "ui-toolbar", "aria-label": "Chart settings" }, kind, this.pick("X", conf, "x", () => true), this.pick("Y", conf, "y", (c) => NUMERIC.has(c.type) || ["heatmap", "scatter"].includes(conf.kind), conf.kind === "map" ? "Latitude" : "Rows"), agg, this.pick("Series", conf, "series", (c) => !RANGED(c.type), "None"),
+    const trend = el("label", { class: "check" }, el("input", { type: "checkbox", checked: conf.trend === "linear", onchange: (e) => { conf.trend = e.target.checked ? "linear" : ""; this.changed(true); } }), tGrid("Trend"));
+    const head = el("div", { class: "ui-toolbar", "aria-label": tGrid("Chart settings") }, kind, this.pick("X", conf, "x", () => true), this.pick("Y", conf, "y", (c) => NUMERIC.has(c.type) || ["heatmap", "scatter"].includes(conf.kind), conf.kind === "map" ? "Latitude" : "Rows"), agg, this.pick("Series", conf, "series", (c) => !RANGED(c.type), "None"),
       text("Measure expression", "expr", "sum(x) / count()", "Expr"), text("Reference lines", "ref", "avg, median, 5000", "Ref"), trend);
     const host = el("div", { class: "chartbox" }, head);
     this.panel.replaceChildren(host);
