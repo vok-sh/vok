@@ -1,0 +1,154 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Server-loop driver for stepped chunked rewrites: one active rewrite, read-only bypass,
+// fairness cap, and one exit path that ends the ChunkedTx group and wakes parked writers.
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import {Value} from "@vok/model/value";
+import {Statement} from "@vok/model/sql/ast";
+import {DbError, dbError} from "@vok/model/error";
+import {Rows} from "@vok/model/sql/batch";
+import {mix64} from "@vok/model/sql/types/scalar";
+import {noRows} from "../sql/conn.vok";
+import {executionBudget} from "../sql/exec/execenv.vok";
+import {RewriteStep, stepRewriteChunk, endRewriteStep} from "../sql/rewritestep.vok";
+import {} from "../sql/writeupdate.vok";
+import {Server, ActiveRewrite, ENGINE, FORWARD} from "./actor.vok";
+import {publish} from "../pg/session.vok";
+
+export const REWRITE_WAIT: string = "\u0001rewrite";
+const REWRITE_MAX_READS: i64 = 16;
+const REWRITE_MAX_WAIT_MS: i64 = 2;
+export type RewriteAttempt = { handled: bool; done: bool; rows: Rows; };
+function attempt(handled: bool, done: bool, rows: Rows): RewriteAttempt { return { handled, done, rows }; }
+
+/** Initializes per-statement connection state (timestamp, random() seed, SQL text, cache key, and activity board). */
+export function initClientStatement(s: mut Server, slot: i64, sql: string, key: string): void {
+    const now = sys.time() * 1000;
+    let seed = s.clients[slot].conn.seed;
+    if (seed === 0u) { seed = sys.entropy(); s.clients[slot].conn.key = sys.entropy(); } else { seed = mix64(seed); }
+    s.clients[slot].conn.now = now; s.clients[slot].conn.seed = seed;
+    s.clients[slot].conn.sql = sql; s.clients[slot].conn.cacheKey = key;
+    if (s.role !== FORWARD && s.clients[slot].ownsBackend) {
+        const text = utf8(sql); s.shared.board.began(slot, text, 0, text.length, now / 1000);
+    }
+}
+
+/** Records post-commit durability, synchronous standby wait, and explicit-transaction snapshot tracking for one statement. */
+export function finishClientStatement(s: mut Server, slot: i64, st: Statement, before: i64, affected: i64): void {
+    const writes = (st.op === "insert" || st.op === "update" || st.op === "delete" || st.op === "merge")
+        && !s.clients[slot].conn.readsOnlyLocked(s.e, st, affected);
+    const localSlotOp = st.op === "replication" && (st.name === "join" || st.name === "base" || st.name === "drop");
+    if (s.e.clock > before) {
+        if (localSlotOp) { s.clients[slot].awaitRead = true; } else { s.clients[slot].awaitCommit = true; }
+    } else if (writes && s.e.durable < s.e.clock) {
+        s.clients[slot].awaitRead = true;
+    }
+    if (s.clients[slot].conn.explicit) {
+        if (s.clients[slot].conn.tx.snapshot > s.clients[slot].seen) { s.clients[slot].seen = s.clients[slot].conn.tx.snapshot; }
+    } else if (s.clients[slot].seen > 0) {
+        if (s.clients[slot].seen > s.e.durable) { s.clients[slot].awaitRead = true; }
+        s.clients[slot].seen = 0;
+    }
+}
+
+export function rewriteNeedsStep(s: mut Server): bool {
+    const ref = s.rewriting;
+    if (ref === undefined) { return false; }
+    let active = Memory.take(ref); active.readsSinceStep += 1;
+    const due = !s.set.queued() || active.readsSinceStep >= REWRITE_MAX_READS
+        || Task.now() - active.lastStep >= REWRITE_MAX_WAIT_MS;
+    Memory.store(ref, active); return due;
+}
+function wakeRewriteWaiters(s: mut Server): void {
+    for (const i of range(0, s.clients.length)) {
+        if (s.clients[i].live && s.clients[i].parked && s.clients[i].lock === REWRITE_WAIT) {
+            s.clients[i].parked = false; s.clients[i].lock = "";
+            const dispatch = s.dispatch; dispatch(s, i);
+        }
+    }
+}
+/** Single server exit for the active rewrite (commit, cancel, timeout, disconnect, shutdown, error). */
+export function finishActiveRewrite(s: mut Server, commit: bool, failure: Option<DbError>): Rows throws DbError {
+    const ref = s.rewriting;
+    if (ref === undefined) { if (failure !== undefined) { throw failure; } return noRows(); }
+    let active = Memory.take(ref); s.rewriting = undefined;
+    const slot = active.slot; let rows = noRows(); let err: Option<DbError> = undefined;
+    if (s.storage !== undefined) {
+        let storage = Memory.take(s.storage!);
+        try { rows = endRewriteStep(s.clients[slot].conn, s.e, active.step, storage, commit, failure); }
+        catch (e) { err = e; } finally { Memory.store(s.storage!, storage); }
+    } else if (failure !== undefined) { err = failure; }
+    wakeRewriteWaiters(s);
+    if (s.options.threads > 1 || s.data.length > 0) { publish(s); }
+    if (err !== undefined) { throw err; }
+    if (commit) { finishClientStatement(s, slot, active.st, active.clockBefore, rows.affected); }
+    return rows;
+}
+/** Parks a conflicting client on REWRITE_WAIT when a chunked rewrite is active. */
+export function parkForRewrite(s: mut Server, slot: i64): bool {
+    if (s.rewriting === undefined) { return false; }
+    s.clients[slot].parked = true; s.clients[slot].lock = REWRITE_WAIT;
+    return true;
+}
+export function abortRewriteFor(s: mut Server, slot: i64): void {
+    const ref = s.rewriting;
+    if (ref === undefined || Memory.load(ref).slot !== slot) { return; }
+    try { finishActiveRewrite(s, false, dbError({ kind: "cancelled" }, "canceling statement")); } catch {}
+}
+export function abortActiveRewrite(s: mut Server): void {
+    if (s.rewriting === undefined) { return; }
+    try { finishActiveRewrite(s, false, dbError({ kind: "cancelled" }, "canceling statement due to shutdown")); } catch {}
+}
+/** Runs, continues, or parks around an active chunked rewrite for simple and extended PG protocols. */
+export function tryRewriteStep(
+    s: mut Server, slot: i64, sql: string, st: Statement, params: Vec<Value>, declared: Vec<string> = [], allowOpen: bool = true
+): RewriteAttempt throws DbError {
+    const ref = s.rewriting;
+    if (ref !== undefined) {
+        if (Memory.load(ref).slot !== slot) {
+            if (s.clients[slot].conn.snapshotSafe(s.e, st, sql)) { return attempt(false, false, noRows()); }
+            s.clients[slot].parked = true; s.clients[slot].lock = REWRITE_WAIT;
+            return attempt(true, false, noRows());
+        }
+        if (s.stopped) {
+            finishActiveRewrite(s, false, dbError({ kind: "cancelled" }, "canceling statement due to shutdown"));
+            return attempt(true, true, noRows());
+        }
+        let active = Memory.take(ref); let storage = Memory.take(s.storage!);
+        const prevDeclared = s.clients[slot].conn.declaredParams;
+        s.clients[slot].conn.declaredParams = active.declared;
+        let done = false; let err: Option<DbError> = undefined;
+        try { done = stepRewriteChunk(s.clients[slot].conn, s.e, active.step, storage); }
+        catch (e) { err = e; } finally {
+            s.clients[slot].conn.declaredParams = prevDeclared;
+            Memory.store(s.storage!, storage); active.readsSinceStep = 0; active.lastStep = Task.now(); Memory.store(ref, active);
+        }
+        if (err !== undefined) { finishActiveRewrite(s, false, err); return attempt(true, true, noRows()); }
+        if (!done) { return attempt(true, false, noRows()); }
+        return attempt(true, true, finishActiveRewrite(s, true, undefined));
+    }
+    if (!allowOpen || s.role !== ENGINE || s.storage === undefined || s.clients[slot].conn.aborted || st.op !== "update") {
+        return attempt(false, false, noRows());
+    }
+    if (s.e.failed !== "") { throw dbError({ kind: "stopped" }, s.e.failed); }
+    const clockBefore = s.e.clock;
+    const savedSeed = s.clients[slot].conn.seed; const savedKey = s.clients[slot].conn.key;
+    const prevDeclared = s.clients[slot].conn.declaredParams;
+    initClientStatement(s, slot, sql, "");
+    s.clients[slot].conn.declaredParams = declared;
+    s.clients[slot].conn.deadline.at = s.clients[slot].conn.timeout > 0 ? Task.now() + s.clients[slot].conn.timeout : 0;
+    let storage = Memory.take(s.storage!); let step: Option<RewriteStep> = undefined;
+    try { step = s.clients[slot].conn.beginUpdateStep(s.e, st, params, storage, s.policy, executionBudget(s.policy)); }
+    finally { s.clients[slot].conn.declaredParams = prevDeclared; Memory.store(s.storage!, storage); }
+    if (step === undefined) {
+        s.clients[slot].conn.seed = savedSeed; s.clients[slot].conn.key = savedKey;
+        return attempt(false, false, noRows());
+    }
+    s.clients[slot].conn.currvals.set("\u0001queried", 1);
+    s.rewriting = Option.some(Memory.create({
+        slot, step: step!, st, clockBefore, declared, readsSinceStep: 0, lastStep: Task.now()
+    }));
+    return attempt(true, false, noRows());
+}

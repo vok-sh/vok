@@ -4,7 +4,9 @@
 // Writes: UPDATE and MERGE.
 import {} from "../core/metrics.vok";
 import {Value, compareValues, sameTuple} from "@vok/model/value";
-import {Engine, rowLock} from "../core/engine.vok";
+import * as Memory from "vok/memory";
+import {Engine, StorageContext, rowLock} from "../core/engine.vok";
+import {requireRoom, WRITE_ROOM} from "../core/segment.vok";
 import {DbError, dbError} from "@vok/model/error";
 import {From, Expr, Statement, lit, expr, columnRef, select, statement} from "@vok/model/sql/ast";
 import {truth, kept, assignAs} from "@vok/model/sql/types/types";
@@ -12,15 +14,19 @@ import {evalRow, overdue} from "./exec/vm.vok";
 import {Rows} from "@vok/model/sql/batch";
 import {rel, out} from "./exec/plan.vok";
 import {explain} from "./exec/optimize.vok";
-import {} from "./exec/execenv.vok";
+import {ExecutionBudget} from "./exec/execenv.vok";
+import {ResourcePolicy} from "@vok/storage/disk";
+import {RewriteStep, releaseStepPrep} from "./rewritestep.vok";
 import {permit, permitColumns} from "./catalog/acl.vok";
-import {StatementBacking} from "./exec/stored.vok";
+import {foreignServer} from "./catalog/foreigndata.vok";
+import {replicaCheck} from "./catalog/publication.vok";
+import {StatementBacking, beginStoredPreparation} from "./exec/stored.vok";
 import {Conn, noRows} from "./conn.vok";
 import {Table} from "../core/table.vok";
 import {join} from "vok/task";
 import {} from "./copy.vok";
 import {} from "./select.vok";
-import {RowEvent, rowFields, tableOf} from "./trigger.vok";
+import {RowEvent, partitionKey, rowFields, tableOf} from "./trigger.vok";
 import {} from "./liveview.vok";
 import {sourceQualified} from "./plexec.vok";
 import {patchable, picked, targetQuery} from "./foreignkey.vok";
@@ -29,6 +35,7 @@ import {
     routinesCalled,
     updatedBy,
     readsTable,
+    ruleTable,
     targetColumnsRead
 } from "./write.vok";
 import {} from "./writeinsert.vok";
@@ -85,10 +92,7 @@ export function Conn.explainTargets(self: mut Conn, e: mut Engine, s: Statement)
     } finally { self.target = ""; self.command = ""; }
     return lines;
 }
-export function Conn.update(
-    self: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>, backing: mut StatementBacking
-): Rows throws DbError {
-    const t = tableOf(e, self.tx, s.table);
+function Conn.permitUpdate(self: mut Conn, e: mut Engine, s: Statement, t: Table): void throws DbError {
     let setNames: Vec<string> = []; for (const a of s.sets) { for (const c of a.columns) { setNames.push(c); } }
     permitColumns(e, self.tx, self.roles, t.schema.name, "w", setNames);
     // A column the SET values or WHERE read needs SELECT on it too (SET b = NOT b); MERGE checked its own reads.
@@ -98,6 +102,66 @@ export function Conn.update(
         for (const w of s.where) { for (const n of targetColumnsRead(w, s)) { read.push(n); } }
         self.mayRead(e, t.schema, t.schema.name, read);
     }
+}
+/** Starts a stepped chunked UPDATE for the server loop, or returns undefined if the row path should run. */
+export function Conn.beginUpdateStep(
+    self: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>,
+    storage: mut StorageContext, policy: ResourcePolicy, budget: ExecutionBudget
+): Option<RewriteStep> throws DbError {
+    if (s.from.length > 0 || s.returning.length > 0 || self.depth !== 0 || self.readOnlyNow() || self.aborted
+        || (s.where.length === 1 && s.where[0].op === "current_of")) { return undefined; }
+    const lower = s.table.asciiLowerCase(); const bare = lower.withoutPrefix("pg_catalog.");
+    if ((bare.startsWith("pg_") && e.schemaIn(self.tx, bare) === undefined)
+        || (s.method !== "\u0001rules" && e.objectIn(self.tx, "rules", ruleTable(s.table)) !== undefined)
+        || e.objectIn(self.tx, "view", lower) !== undefined || foreignServer(e, self.tx, s.table) !== ""
+        || (!self.stalled && e.stalled(lower))) { return undefined; }
+    let pre: Table | undefined = undefined;
+    try { pre = tableOf(e, self.tx, s.table); } catch { return undefined; }
+    if (self.dialect.oraErrors && e.objectIn(self.tx, "read only", pre!.schema.name) !== undefined) { return undefined; }
+    if (s.options !== "only" && (e.objectIn(self.tx, "children", lower) !== undefined
+        || e.objectIn(self.tx, "children", pre!.schema.name) !== undefined
+        || partitionKey(e, self.tx, pre!.schema.name) !== "")) { return undefined; }
+    if (!self.bulkMayTable(s, pre!, budget.stateBytes, true, e)) { return undefined; }
+    if (self.dialect.name === "postgres"
+        && !(s.where.length === 1 && s.where[0].op === "lit" && s.where[0].value.show() === "false")) {
+        replicaCheck(e, self.tx, pre!.schema.name, "update");
+    }
+    requireRoom(WRITE_ROOM);
+    const freshTx = !self.explicit;
+    if (freshTx) { self.tx = e.beginWrite(); self.tx.isolation = self.isolation; e.seed(self.tx, self.prior); }
+    let taken: Option<RewriteStep> = undefined;
+    try {
+        const t = tableOf(e, self.tx, s.table);
+        self.permitUpdate(e, s, t);
+        const bound = self.updateBound(e, s, t);
+        if (bound.returning.length > 0 || bound.guards.length > 0 || bound.views.length > 0
+            || bound.parents || routinesCalled(bound.calls) || bound.subs.length > 0) { return undefined; }
+        const reference = beginStoredPreparation(self.failedStored, storage, budget);
+        let backing: StatementBacking = {
+            kind: "stored", actor: storage, policy, budget, grant: Memory.load(reference).leases[1],
+            finite: true, delivery: undefined, construction: reference
+        };
+        try {
+            if (self.bulkMay(s, t, backing, true, e)) {
+                const bulkCtx = self.ctxOf(e, bound.fns, bound.seqs, bound.params, params);
+                taken = self.openRewriteStep(e, s, t, "update", bound.cols, bound.values, bound.checks, bulkCtx, params, backing).step;
+            }
+        } finally {
+            switch (backing.kind) { case "stored": { const actor = backing.actor; storage = actor; break; } }
+            if (taken === undefined) { releaseStepPrep(self, reference, storage); }
+        }
+        if (taken === undefined) { return undefined; }
+        let step = taken!; step.construction = Option.some(reference);
+        return Option.some(step);
+    } finally {
+        if (taken === undefined && freshTx) { e.abandon(self.tx); self.tx = e.begin(); self.tx.isolation = self.isolation; }
+    }
+}
+export function Conn.update(
+    self: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    const t = tableOf(e, self.tx, s.table);
+    self.permitUpdate(e, s, t);
     const bound = self.updateBound(e, s, t);
     const cols = bound.cols;
     const checks = bound.checks;
