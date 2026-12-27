@@ -1,0 +1,377 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// WatchColumn + DepFilter: cross-table ancestry isolation, conservative fallbacks, and Gate.watchDependencies.
+import {expect, test} from "vok/test";
+import * as Memory from "vok/memory";
+import * as Security from "vok/security";
+import * as Access from "../../../db/access.vok";
+import * as Local from "../../../db/local.vok";
+import * as Data from "@vok/model/data";
+import * as Model from "@vok/model/model";
+import * as Query from "@vok/model/query";
+import * as Policy from "@vok/model/policy";
+import * as Gate from "@vok/model/gate";
+import * as Typed from "@vok/model/typed";
+import {Value, Type} from "@vok/model/value";
+import {DbError, dbError} from "@vok/model/error";
+import {parse} from "@vok/model/sql/parse";
+import {connection} from "../../../db/sql/session.vok";
+import {executionBudget} from "../../../db/sql/exec/execenv.vok";
+import {Position, boundary} from "vok/journal";
+import {storageContext, openRecoveryWithContext} from "../../../db/core/engine.vok";
+import {newHistory, writeHistory} from "../../../db/core/history.vok";
+import {diskOf, resourcePolicy, resourcesForPolicy} from "../../../storage/disk.vok";
+import {run} from "../stored.vok";
+
+type Watched = { token: Access.Token; position: Position; };
+function mustObserved(reply: Access.Reply): Watched throws DbError {
+    if (reply.kind === "observed") { return { token: reply.watch, position: reply.position }; }
+    throw dbError({ kind: "internal" }, "expected observed reply");
+}
+function mustDelta(reply: Access.Reply): { batches: i64; generation: string; through: Position; } throws DbError {
+    if (reply.kind !== "delta") { throw dbError({ kind: "internal" }, "expected delta reply"); }
+    let rows: i64 = 0;
+    for (const s of reply.delivery.batches) { rows += s.batch.n; }
+    return { batches: rows, generation: reply.delivery.generation, through: reply.delivery.through };
+}
+
+test("DepFilter isolates unrelated ancestry writes, captures old/deleted/exact/prefix matches, and honors catalog checks", () => {
+    const dir = sys.temporaryDir();
+    const disk = diskOf(dir);
+    writeHistory(disk, newHistory());
+    const policy = resourcePolicy(67108864, 67108864);
+    const scope = Memory.create(resourcesForPolicy(policy));
+    let storage = storageContext(disk, scope, policy.cacheSlots, policy.pageBytes);
+    let engine = openRecoveryWithContext(storage, policy, true).engine;
+    let sql = connection("postgres");
+    const budget = executionBudget(policy);
+    let actor = Access.mailbox();
+    const secret = b"0123456789abcdef0123456789abcdef";
+    actor.desk.config.authority.register(Security.Identity("owner", "t1", "", secret));
+    const connected = actor.dispatch(engine, storage, policy, Access.Command.connect("owner", secret))!;
+    if (connected.kind !== "connected") { expect.fail("connect failed"); return; }
+    const session = connected.session;
+
+    expect(run(sql, engine, storage, policy, budget,
+        "CREATE TABLE chats(id BIGINT PRIMARY KEY, title TEXT NOT NULL);"
+            + "CREATE TABLE items(id BIGINT PRIMARY KEY, body TEXT NOT NULL);"
+            + "CREATE TABLE grants(principal TEXT NOT NULL, target TEXT NOT NULL, role TEXT NOT NULL, PRIMARY KEY(principal, target));"
+            + "CREATE TABLE ancestry(descendant TEXT NOT NULL, ancestor TEXT NOT NULL, depth BIGINT NOT NULL, PRIMARY KEY(descendant, ancestor));"
+            + "INSERT INTO chats VALUES(1, 'hello');"
+            + "INSERT INTO ancestry VALUES('sp/table/chats', 'sp/table/chats', 0);")).toBe("");
+    engine.syncWithStorage(storage.pending);
+
+    const def = Access.Definition(
+        parse("SELECT id, title FROM chats")[0].query[0], [],
+        [Typed.Slot("id", Type.int(), false), Typed.Slot("title", Type.text(), false)], [], b"", ""
+    );
+    const filter: Access.DepFilter = {
+        table: "ancestry", column: "descendant", exact: ["sp", "sp/table/chats"], prefixes: ["sp/chats/"]
+    };
+    let w = mustObserved(actor.dispatch(
+        engine, storage, policy, Access.Command.observe(session, "chats", def, ["grants"], [filter])
+    )!);
+
+    // 1. Unrelated table + unrelated ancestry.descendant must NOT wake the chats watch (O(1) empty delta).
+    expect(run(sql, engine, storage, policy, budget,
+        "INSERT INTO items VALUES(1, 'msg'); INSERT INTO ancestry VALUES('sp/items/1', 'sp/table/items', 1)")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    const quiet = mustDelta(actor.dispatch(engine, storage, policy, Access.Command.changes(session, w.token, w.position))!);
+    expect(quiet.batches).toBe(0);
+    expect(quiet.generation).toBe("");
+    expect(quiet.through).toEqual(boundary(engine.history, engine.committed));
+    w.position = quiet.through;
+
+    // 2. Prefix match on ancestry.descendant triggers replacement snapshot.
+    expect(run(sql, engine, storage, policy, budget,
+        "INSERT INTO ancestry VALUES('sp/chats/1', 'sp/table/chats', 1)")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    const prefHit = mustDelta(actor.dispatch(engine, storage, policy, Access.Command.changes(session, w.token, w.position))!);
+    expect(prefHit.generation !== "").toBe(true);
+    expect(prefHit.batches).toBe(1);
+    w.position = prefHit.through;
+
+    // 3. Updating a matching descendant away to an unrelated value must STILL invalidate (old value captured).
+    expect(run(sql, engine, storage, policy, budget,
+        "UPDATE ancestry SET descendant='sp/other/1' WHERE descendant='sp/chats/1' AND ancestor='sp/table/chats'")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    const updHit = mustDelta(actor.dispatch(engine, storage, policy, Access.Command.changes(session, w.token, w.position))!);
+    expect(updHit.generation !== "").toBe(true);
+    w.position = updHit.through;
+
+    // 4. Deleting an exact-matched row must invalidate (endLive reads valuesAt).
+    expect(run(sql, engine, storage, policy, budget,
+        "DELETE FROM ancestry WHERE descendant='sp/table/chats'")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    const delHit = mustDelta(actor.dispatch(engine, storage, policy, Access.Command.changes(session, w.token, w.position))!);
+    expect(delHit.generation !== "").toBe(true);
+    w.position = delHit.through;
+
+    // 5. Exact space ref match invalidates.
+    expect(run(sql, engine, storage, policy, budget,
+        "INSERT INTO ancestry VALUES('sp', 'sp', 0)")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    const spaceHit = mustDelta(actor.dispatch(engine, storage, policy, Access.Command.changes(session, w.token, w.position))!);
+    expect(spaceHit.generation !== "").toBe(true);
+    w.position = spaceHit.through;
+
+    // 6. Whole-table dependency (grants) invalidates.
+    expect(run(sql, engine, storage, policy, budget,
+        "INSERT INTO grants VALUES('person:a', 'sp/table/chats', 'viewer')")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    const grantHit = mustDelta(actor.dispatch(engine, storage, policy, Access.Command.changes(session, w.token, w.position))!);
+    expect(grantHit.generation !== "").toBe(true);
+    w.position = grantHit.through;
+
+    // 7. Row write to chats with no ancestry match returns incremental delta (generation === "").
+    expect(run(sql, engine, storage, policy, budget, "INSERT INTO chats VALUES(2, 'world')")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    const inc = mustDelta(actor.dispatch(engine, storage, policy, Access.Command.changes(session, w.token, w.position))!);
+    expect(inc.generation).toBe("");
+    expect(inc.batches).toBe(1);
+    w.position = inc.through;
+
+    // 8. Oversized (>1024B) unrelated value bumps floor -> conservative invalidation.
+    const big = "sp/items/" + "x".repeat(1100);
+    expect(run(sql, engine, storage, policy, budget,
+        `INSERT INTO ancestry VALUES('${big}', 'sp/table/items', 1)`)).toBe("");
+    engine.syncWithStorage(storage.pending);
+    const bigHit = mustDelta(actor.dispatch(engine, storage, policy, Access.Command.changes(session, w.token, w.position))!);
+    expect(bigHit.generation !== "").toBe(true);
+    w.position = bigHit.through;
+
+    // 9. Ring eviction (>2048 unrelated writes) bumps floor -> conservative invalidation from prior cursor.
+    const beforeFlood = w.position;
+    expect(run(sql, engine, storage, policy, budget,
+        "INSERT INTO ancestry SELECT 'sp/items/f' || x, 'sp/table/items', 1 FROM generate_series(1, 2100) AS s(x)")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    const floodHit = mustDelta(actor.dispatch(engine, storage, policy, Access.Command.changes(session, w.token, beforeFlood))!);
+    expect(floodHit.generation !== "").toBe(true);
+    w.position = floodHit.through;
+
+    // 10. Catalog change even when after.sequence >= readable(e) must throw trimmed (no O(1) skip).
+    expect(run(sql, engine, storage, policy, budget, "ALTER TABLE chats ADD COLUMN extra TEXT")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    let catErr = "none";
+    try {
+        actor.dispatch(engine, storage, policy, Access.Command.changes(session, w.token, w.position));
+    } catch (e) { catErr = e.code.kind; }
+    expect(catErr).toBe("trimmed");
+
+    actor.close(engine, storage);
+    sql.closeStored(engine, storage);
+    engine.closeWithStorage(storage.pending);
+    storage.close(engine);
+    dir.dispose();
+});
+
+test("DepFilter conservative fallbacks: RLS, views, 4-column cap, and non-rowTable subqueries", () => {
+    const dir = sys.temporaryDir();
+    const disk = diskOf(dir);
+    writeHistory(disk, newHistory());
+    const policy = resourcePolicy(67108864, 67108864);
+    const scope = Memory.create(resourcesForPolicy(policy));
+    let storage = storageContext(disk, scope, policy.cacheSlots, policy.pageBytes);
+    let engine = openRecoveryWithContext(storage, policy, true).engine;
+    let sql = connection("postgres");
+    const budget = executionBudget(policy);
+    let actor = Access.mailbox();
+    const secret = b"0123456789abcdef0123456789abcdef";
+    actor.desk.config.authority.register(Security.Identity("owner", "t2", "", secret));
+    actor.desk.config.authority.register(Security.Identity("viewer", "t2", "viewer", secret));
+    const ownerConn = actor.dispatch(engine, storage, policy, Access.Command.connect("owner", secret))!;
+    if (ownerConn.kind !== "connected") { expect.fail("owner connect failed"); return; }
+    const session = ownerConn.session;
+
+    expect(run(sql, engine, storage, policy, budget,
+        "CREATE ROLE viewer LOGIN;"
+            + "CREATE TABLE target(id BIGINT PRIMARY KEY, val TEXT NOT NULL);"
+            + "CREATE TABLE aux(id BIGINT PRIMARY KEY, tag TEXT NOT NULL);"
+            + "CREATE TABLE rls_deny(id BIGINT PRIMARY KEY, tag TEXT NOT NULL);"
+            + "CREATE TABLE rls_all(id BIGINT PRIMARY KEY, tag TEXT NOT NULL);"
+            + "CREATE TABLE wide(id BIGINT PRIMARY KEY, c1 TEXT NOT NULL, c2 TEXT NOT NULL, c3 TEXT NOT NULL, c4 TEXT NOT NULL, c5 TEXT NOT NULL);"
+            + "CREATE VIEW v_aux AS SELECT tag FROM aux;"
+            + "INSERT INTO target VALUES(1, 'a'); INSERT INTO aux VALUES(1, 'init');"
+            + "GRANT SELECT ON target, aux, rls_deny, rls_all, wide, v_aux TO viewer;"
+            + "ALTER TABLE rls_deny ENABLE ROW LEVEL SECURITY;"
+            + "ALTER TABLE rls_all ENABLE ROW LEVEL SECURITY;"
+            + "CREATE POLICY p_all ON rls_all FOR ALL TO viewer USING (tag = 'allowed');")).toBe("");
+    engine.syncWithStorage(storage.pending);
+
+    const viewerConn = actor.dispatch(engine, storage, policy, Access.Command.connect("viewer", secret))!;
+    if (viewerConn.kind !== "connected") { expect.fail("viewer connect failed"); return; }
+    const vSession = viewerConn.session;
+
+    const targetDef = Access.Definition(
+        parse("SELECT id, val FROM target")[0].query[0], [],
+        [Typed.Slot("id", Type.int(), false), Typed.Slot("val", Type.text(), false)], [], b"", ""
+    );
+
+    // 1. Default-deny RLS on depFilter table must fall back to whole-table invalidation (no value oracle).
+    const wDeny = mustObserved(actor.dispatch(
+        engine, storage, policy,
+        Access.Command.observe(vSession, "rls_deny", targetDef, [], [
+            { table: "rls_deny", column: "tag", exact: ["match"], prefixes: [] }
+        ])
+    )!);
+    expect(run(sql, engine, storage, policy, budget, "INSERT INTO rls_deny VALUES(1, 'unrelated')")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    expect(mustDelta(actor.dispatch(engine, storage, policy, Access.Command.changes(vSession, wDeny.token, wDeny.position))!).generation !== "").toBe(true);
+
+    // 2. FOR ALL RLS on depFilter table must fall back to whole-table invalidation.
+    const wAll = mustObserved(actor.dispatch(
+        engine, storage, policy,
+        Access.Command.observe(vSession, "rls_all", targetDef, [], [
+            { table: "rls_all", column: "tag", exact: ["match"], prefixes: [] }
+        ])
+    )!);
+    expect(run(sql, engine, storage, policy, budget, "INSERT INTO rls_all VALUES(1, 'unrelated')")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    expect(mustDelta(actor.dispatch(engine, storage, policy, Access.Command.changes(vSession, wAll.token, wAll.position))!).generation !== "").toBe(true);
+
+    // 3. View depFilter must fall back to whole-table dependency on underlying base table.
+    const wView = mustObserved(actor.dispatch(
+        engine, storage, policy,
+        Access.Command.observe(session, "view_dep", targetDef, [], [
+            { table: "v_aux", column: "tag", exact: ["match"], prefixes: [] }
+        ])
+    )!);
+    expect(run(sql, engine, storage, policy, budget, "INSERT INTO aux VALUES(2, 'unrelated')")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    expect(mustDelta(actor.dispatch(engine, storage, policy, Access.Command.changes(session, wView.token, wView.position))!).generation !== "").toBe(true);
+
+    // 4. 4-column WatchColumn cap: c1..c4 isolate, 5th column c5 falls back to whole-table invalidation.
+    let wideWatches: Vec<Watched> = [];
+    for (const col of ["c1", "c2", "c3", "c4", "c5"]) {
+        wideWatches.push(mustObserved(actor.dispatch(
+            engine, storage, policy,
+            Access.Command.observe(session, `wide_${col}`, targetDef, [], [
+                { table: "wide", column: col, exact: ["hit"], prefixes: [] }
+            ])
+        )!));
+    }
+    expect(run(sql, engine, storage, policy, budget,
+        "INSERT INTO wide VALUES(1, 'miss', 'miss', 'miss', 'miss', 'miss')")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    for (const idx of range(0, 4)) {
+        const d = mustDelta(actor.dispatch(engine, storage, policy, Access.Command.changes(session, wideWatches[idx].token, wideWatches[idx].position))!);
+        expect(d.generation).toBe("");
+        expect(d.batches).toBe(0);
+    }
+    const d5 = mustDelta(actor.dispatch(engine, storage, policy, Access.Command.changes(session, wideWatches[4].token, wideWatches[4].position))!);
+    expect(d5.generation !== "").toBe(true);
+
+    // 5. Join referencing non-rowTable `aux` must NOT be skipped on O(1) fast path when `aux` changes.
+    const joinDef = Access.Definition(
+        parse("SELECT t.id, t.val FROM target t JOIN aux a ON t.id = a.id")[0].query[0], [],
+        [Typed.Slot("id", Type.int(), false), Typed.Slot("val", Type.text(), false)], [], b"", ""
+    );
+    const wJoin = mustObserved(actor.dispatch(
+        engine, storage, policy, Access.Command.observe(session, "joinq", joinDef, [], [])
+    )!);
+    expect(run(sql, engine, storage, policy, budget, "UPDATE aux SET tag='changed' WHERE id=1")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    const joinDelta = mustDelta(actor.dispatch(engine, storage, policy, Access.Command.changes(session, wJoin.token, wJoin.position))!);
+    expect(joinDelta.generation !== "").toBe(true);
+
+    // 6. watchKey must NOT collide across delimiter-bearing patterns (no cross-watch poisoning).
+    const wK1 = mustObserved(actor.dispatch(
+        engine, storage, policy,
+        Access.Command.observe(session, "k1", targetDef, [], [
+            { table: "aux", column: "tag", exact: ["a\u0002b"], prefixes: [] }
+        ])
+    )!);
+    const wK2 = mustObserved(actor.dispatch(
+        engine, storage, policy,
+        Access.Command.observe(session, "k2", targetDef, [], [
+            { table: "aux", column: "tag", exact: ["a", "b"], prefixes: [] }
+        ])
+    )!);
+    expect(Access.tokenText(wK1.token) !== Access.tokenText(wK2.token)).toBe(true);
+    expect(run(sql, engine, storage, policy, budget, "INSERT INTO aux VALUES(99, 'a')")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    expect(mustDelta(actor.dispatch(engine, storage, policy, Access.Command.changes(session, wK1.token, wK1.position))!).generation).toBe("");
+    expect(mustDelta(actor.dispatch(engine, storage, policy, Access.Command.changes(session, wK2.token, wK2.position))!).generation !== "").toBe(true);
+
+    actor.close(engine, storage);
+    sql.closeStored(engine, storage);
+    engine.closeWithStorage(storage.pending);
+    storage.close(engine);
+    dir.dispose();
+});
+
+@Model.Table("wf_chats")
+type WfChat = { @Model.Key id: string; title: string; };
+
+@Model.Table("wf_items")
+type WfItem = { @Model.Key id: string; @Model.Within @Model.References("wf_chats", "id", "cascade") chat: string; body: string; };
+
+@Model.Table("wf_notes")
+type WfNote = { @Model.Key id: string; @Model.Under("team") team: string; text: string; };
+
+test("Gate.watchDependencies isolates cross-table scoped inserts while invalidating matching ancestry", () => {
+    const served = Local.memory();
+    try {
+        const owner = Security.Principal.person("u1");
+        const chatShape = Model.shape<WfChat>();
+        const itemShape = Model.shape<WfItem>();
+        const noteShape = Model.shape<WfNote>();
+        const raw = Data.open("", { engine: served.engine });
+        const db = raw.as("desk", owner);
+        db.install([chatShape, itemShape, noteShape]);
+
+        const chatDeps = Gate.watchDependencies(db.source, db.scope!, chatShape);
+        expect(chatDeps.tables.includes("grants")).toBe(true);
+        expect(chatDeps.tables.includes("ancestry")).toBe(false);
+        expect(chatDeps.filters.length).toBe(1);
+        expect(chatDeps.filters[0].exact.includes("desk")).toBe(true);
+        expect(chatDeps.filters[0].exact.includes("desk/table/wf_chats")).toBe(true);
+        expect(chatDeps.filters[0].prefixes.includes("desk/wf_chats/")).toBe(true);
+
+        const itemDeps = Gate.watchDependencies(db.source, db.scope!, itemShape);
+        expect(itemDeps.filters.length).toBe(1);
+        // @Within parent wf_chats must be included in WfItem's ancestry filter.
+        expect(itemDeps.filters[0].exact.includes("desk/table/wf_chats")).toBe(true);
+        expect(itemDeps.filters[0].prefixes.includes("desk/wf_chats/")).toBe(true);
+        expect(itemDeps.filters[0].prefixes.includes("desk/wf_items/")).toBe(true);
+
+        const noteDeps = Gate.watchDependencies(db.source, db.scope!, noteShape);
+        expect(noteDeps.filters.length).toBe(1);
+        expect(noteDeps.filters[0].exact.includes("desk/team")).toBe(true);
+        expect(noteDeps.filters[0].prefixes.includes("desk/team/")).toBe(true);
+
+        db.createRow(chatShape, Model.valuesOf<WfChat>(chatShape, { id: "c1", title: "First" }));
+        const chatFollow = db.follow(Query.of(chatShape), chatDeps.tables, chatDeps.filters);
+        const noteFollow = db.follow(Query.of(noteShape), noteDeps.tables, noteDeps.filters);
+
+        // Scoped insert into wf_items writes ancestry(desk/wf_items/i1, ...):
+        // wf_chats and wf_notes watches must NOT wake!
+        db.createRow(itemShape, Model.valuesOf<WfItem>(itemShape, { id: "i1", chat: "c1", body: "hello" }));
+        const chatQuiet = db.changed(chatFollow, 10);
+        expect(chatQuiet.lost).toBe(false);
+        expect(chatQuiet.whole).toBe(false);
+        expect(chatQuiet.keys.length).toBe(0);
+        const noteQuiet = db.changed(noteFollow, 10);
+        expect(noteQuiet.lost).toBe(false);
+        expect(noteQuiet.whole).toBe(false);
+        expect(noteQuiet.keys.length).toBe(0);
+
+        // Adding a new wf_chat row writes wf_chats + ancestry(desk/wf_chats/c2):
+        // wf_chats watch MUST wake, while wf_notes watch stays quiet!
+        db.createRow(chatShape, Model.valuesOf<WfChat>(chatShape, { id: "c2", title: "Second" }));
+        const chatHit = db.changed(chatQuiet.follow, 10);
+        expect(chatHit.lost).toBe(false);
+        expect(chatHit.whole || chatHit.keys.length > 0).toBe(true);
+        const noteStillQuiet = db.changed(noteQuiet.follow, 10);
+        expect(noteStillQuiet.lost).toBe(false);
+        expect(noteStillQuiet.whole).toBe(false);
+        expect(noteStillQuiet.keys.length).toBe(0);
+
+        db.unfollow(chatHit.follow);
+        db.unfollow(noteStillQuiet.follow);
+        raw.dispose();
+    } finally {
+        served.stop();
+    }
+});

@@ -1,0 +1,171 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Watch dependency filter binding and dirty checks: proves direct base-table text columns with no DB RLS,
+// enforces admission bounds, and evaluates column-scoped invalidation alongside whole-table write stamps.
+import {quoteIdentifier, quoteIdentifierPath} from "vok/text";
+import {DbError, dbError} from "@vok/model/error";
+import * as Tree from "@vok/model/sql/tree";
+import {Engine, Tx} from "./core/engine.vok";
+import {Conn} from "./sql/conn.vok";
+import {DataPlan, DATA_DEPENDENCIES} from "./sql/select.vok";
+import {Rel, SCAN, PROJECT} from "./sql/exec/plan.vok";
+import {COL} from "./sql/exec/vm.vok";
+
+/** A column-filtered watch dependency: only commits writing text values matching EXACT or PREFIXES to TABLE.COLUMN
+ * invalidate the watch (falling back conservatively to whole-table invalidation whenever safety cannot be proven). */
+export type DepFilter = {
+    table: string;
+    column: string;
+    exact: Vec<string>;
+    prefixes: Vec<string>;
+};
+/** A bound, verified base-table text column filter ready for Engine.trackColumn / Engine.columnDirty. */
+export type BoundDepFilter = {
+    table: string;
+    col: i64;
+    exact: Vec<string>;
+    prefixes: Vec<string>;
+};
+/** Result of binding whole-table dependencies and DepFilters for a watch. */
+export type BoundDeps = {
+    depTables: Vec<string>;
+    boundFilters: Vec<BoundDepFilter>;
+};
+
+const MAX_DEP_FILTERS: i64 = 16;
+const MAX_DEP_PATTERNS: i64 = 128;
+const MAX_DEP_PATTERN_BYTES: i64 = 512;
+
+type DirectColumn = { table: string; col: i64; };
+
+/** Proves REL is an unfiltered direct base-table column read: SCAN(tbl, pred=[], cols=[c]) or PROJECT([COL(k)], SCAN). */
+function directBaseColumn(rel: Rel): Option<DirectColumn> {
+    if (rel.op === SCAN && rel.kids.length === 0 && rel.pred.length === 0 && rel.cols.length === 1 && rel.cols[0] >= 0) {
+        return { table: rel.table, col: rel.cols[0] };
+    }
+    if (rel.op === PROJECT && rel.kids.length === 1 && rel.exprs.length === 1 && rel.exprs[0].op === COL) {
+        const scan = rel.kids[0];
+        const k = rel.exprs[0].a;
+        if (
+            scan.op === SCAN
+                && scan.kids.length === 0
+                && scan.pred.length === 0
+                && k >= 0
+                && k < scan.cols.length
+                && scan.cols[k] >= 0
+        ) {
+            return { table: scan.table, col: scan.cols[k] };
+        }
+    }
+    return undefined;
+}
+function filtersWithinBounds(filters: Vec<DepFilter>): bool {
+    if (filters.length > MAX_DEP_FILTERS) { return false; }
+    let total: i64 = 0;
+    for (const f of filters) {
+        total += f.exact.length + f.prefixes.length;
+        if (total > MAX_DEP_PATTERNS) { return false; }
+        for (const s of f.exact) { if (s.byteLength > MAX_DEP_PATTERN_BYTES) { return false; } }
+        for (const s of f.prefixes) { if (s.byteLength > MAX_DEP_PATTERN_BYTES) { return false; } }
+    }
+    return true;
+}
+function addBoundedTables(dest: mut Vec<string>, seen: mut Vec<string>, tables: Vec<string>): void throws DbError {
+    for (const table of tables) {
+        if (!dest.includes(table)) { dest.push(table); }
+        if (!seen.includes(table)) { seen.push(table); }
+        if (seen.length > DATA_DEPENDENCIES) {
+            throw dbError({ kind: "limit" }, "watch dependency graph exceeds admission");
+        }
+    }
+}
+function bindWholeTable(
+    conn: mut Conn, e: Engine, role: string, name: string, depTables: mut Vec<string>, seen: mut Vec<string>
+): void throws DbError {
+    const text = `SELECT * FROM ${quoteIdentifierPath(name)}`;
+    conn.cacheKey = `${role}\u0000${text}`;
+    const query = Tree.statements(text);
+    const related = conn.bindData(e, query[0].query[0], []);
+    addBoundedTables(depTables, seen, related.tables);
+}
+/** Length-prefixed framing for collision-free watch deduplication keys. */
+export function frameText(s: string): string { return `${s.byteLength}:${s};`; }
+export function frameList(items: Vec<string>): string {
+    let out = `${items.length}:`;
+    for (const s of items) { out += frameText(s); }
+    return out + ";";
+}
+/** Binds whole-table dependencies and DepFilters through SQL ACL, falling back to whole-table deps whenever a filter
+ * cannot be proved as an unfiltered, non-view, non-RLS base-table text column. */
+export function bindWatchDeps(
+    conn: mut Conn, e: Engine, role: string, queryTables: Vec<string>,
+    dependencies: Vec<string>, depFilters: Vec<DepFilter>
+): BoundDeps throws DbError {
+    let seen: Vec<string> = [...queryTables];
+    let depTables: Vec<string> = [];
+    for (const name of dependencies) { bindWholeTable(conn, e, role, name, depTables, seen); }
+    let boundFilters: Vec<BoundDepFilter> = [];
+    if (!filtersWithinBounds(depFilters)) {
+        let tried = new Set<string>();
+        for (const f of depFilters) {
+            if (tried.has(f.table)) { continue; }
+            tried.add(f.table);
+            bindWholeTable(conn, e, role, f.table, depTables, seen);
+        }
+        return { depTables, boundFilters };
+    }
+    for (const f of depFilters) {
+        const text = `SELECT ${quoteIdentifier(f.column)} FROM ${quoteIdentifierPath(f.table)}`;
+        conn.cacheKey = `${role}\u0000${text}`;
+        let bound: Option<DataPlan> = undefined;
+        try {
+            const query = Tree.statements(text);
+            bound = conn.bindData(e, query[0].query[0], []);
+        } catch { bound = undefined; }
+        if (bound === undefined) {
+            bindWholeTable(conn, e, role, f.table, depTables, seen);
+            continue;
+        }
+        const related = bound!;
+        const direct = directBaseColumn(related.rel);
+        const schema = direct !== undefined ? e.schemaOf(direct!.table) : undefined;
+        const textCol = schema !== undefined && direct!.col < schema!.columns.length
+            && schema!.columns[direct!.col].ty.same({ kind: "text" });
+        const noRls = direct !== undefined && e.object("view", direct!.table) === undefined
+            && conn.policyText(e, direct!.table, "select") === "";
+        if (direct !== undefined && direct!.table === f.table && textCol && noRls) {
+            if (!seen.includes(direct!.table)) {
+                seen.push(direct!.table);
+                if (seen.length > DATA_DEPENDENCIES) {
+                    throw dbError({ kind: "limit" }, "watch dependency graph exceeds admission");
+                }
+            }
+            boundFilters.push({ table: direct!.table, col: direct!.col, exact: f.exact, prefixes: f.prefixes });
+        } else {
+            addBoundedTables(depTables, seen, related.tables);
+        }
+    }
+    return { depTables, boundFilters };
+}
+/** Collision-free length-prefixed deduplication key fragment for effective bound filters. */
+export function filterWatchKey(filters: Vec<BoundDepFilter>): string {
+    let out = `${filters.length}:`;
+    for (const bf of filters) {
+        out += frameText(bf.table) + `${bf.col};` + frameList(bf.exact) + frameList(bf.prefixes);
+    }
+    return out;
+}
+/** Whether any whole-table dependency or column-filtered dependency changed in (afterSeq, snapSeq]. */
+export function watchDepsDirty(
+    e: Engine, tx: Tx, relatedTables: Vec<string>, depFilters: Vec<BoundDepFilter>, afterSeq: i64, snapSeq: i64
+): bool {
+    if (relatedTables.length > 0) {
+        const stamp = e.writeStamp(tx, relatedTables);
+        if (stamp < 0 || stamp > afterSeq) { return true; }
+    }
+    for (const bf of depFilters) {
+        if (e.columnDirty(tx, bf.table, bf.col, afterSeq, snapSeq, bf.exact, bf.prefixes)) { return true; }
+    }
+    return false;
+}
