@@ -1,0 +1,939 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Dual-era MCP server over Streamable HTTP (with SSE subscriptions) and local stdio.
+import * as Http from "vok/http";
+import * as Json from "vok/json";
+import {Json as JsonValue} from "vok/json";
+import * as Text from "vok/text";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import {Stream} from "vok/system";
+import * as Agent from "../../agent.vok";
+import * as OpenAi from "../../netops/openai.vok";
+import * as Rpc from "../rpc.vok";
+import * as AuthUtilMod from "./auth_util.vok";
+import * as AuthServerMod from "./auth_server.vok";
+import * as HttpServerMod from "./http_server.vok";
+import {
+    PROTOCOL_LATEST, PROTOCOL_2025_11, PROTOCOL, ERR_HEADER_MISMATCH, ERR_MISSING_CAPABILITY, ERR_UNSUPPORTED_VERSION,
+    Header, ResourceContent, PromptResult, ChangeSet, SubscriptionFilter, ServerHooks, HeaderParam,
+    MAX_STDIO_FRAME, MODERN_VERSIONS, LEGACY_VERSIONS, ALL_VERSIONS,
+    emptyHooks, parseHeaderSchema, jsonSafeInt, parseHeaderSafeInt, lookupArgPath, validRpcId, cleanText, readLineBounded
+} from "./protocol.vok";
+
+// ---- The server --------------------------------------------------------------------------------------------------
+/** Who an MCP server is: its name and version, and the instructions a client gives its model. */
+export type Server = { name: string; version: string; instructions: string; };
+/** The tool list MCP answers for `tools`: each one's name, description, input schema and its behavior hints. */
+export function toolList(tools: Vec<Agent.Tool>): JsonValue {
+    let out: Vec<JsonValue> = [];
+    for (const t of tools) {
+        out.push(
+            { kind: "object", keys: ["name", "description", "inputSchema", "annotations"], values: [
+                { kind: "string", value: t.name },
+                { kind: "string", value: t.description },
+                t.parameters,
+                {
+                    kind: "object",
+                    keys: ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"],
+                    values: [
+                        { kind: "boolean", value: t.readOnly },
+                        { kind: "boolean", value: t.destructive ?? true },
+                        { kind: "boolean", value: t.idempotent ?? false },
+                        { kind: "boolean", value: t.openWorld ?? true }
+                    ]
+                }
+            ] }
+        );
+    }
+    return { kind: "object", keys: ["tools"], values: [{ kind: "array", items: out }] };
+}
+/** One multimodal content block (`text` or base64 `image`) inside an MCP tool result envelope. */
+export type ContentBlock = { type: string; text?: string; mimeType?: string; data?: string; };
+
+/** Encodes multimodal content blocks into the `__mcp_content` JSON envelope unwrapped by `Mcp.handle` and `Agent`. */
+export function mcpContentJson(blocks: Vec<ContentBlock>): JsonValue {
+    let items: Vec<JsonValue> = [];
+    for (const b of blocks) {
+        if (b.type === "image" && b.data !== undefined) {
+            items.push({
+                kind: "object",
+                keys: ["type", "mimeType", "data"],
+                values: [
+                    { kind: "string", value: "image" },
+                    { kind: "string", value: b.mimeType ?? "image/png" },
+                    { kind: "string", value: b.data! }
+                ]
+            });
+        } else if (b.type === "text" && b.text !== undefined) {
+            items.push({
+                kind: "object",
+                keys: ["type", "text"],
+                values: [{ kind: "string", value: "text" }, { kind: "string", value: b.text! }]
+            });
+        }
+    }
+    return { kind: "object", keys: ["__mcp_content"], values: [{ kind: "array", items }] };
+}
+
+function content(body: string, error: bool): JsonValue {
+    if (!error && body.startsWith("{\"__mcp_content\":")) {
+        try {
+            const parsed = Json.parse(body);
+            const list = parsed.field("__mcp_content").list();
+            if (list.length > 0) {
+                return { kind: "object", keys: ["content"], values: [{ kind: "array", items: list }] };
+            }
+        } catch { /* fall back to plain text content when __mcp_content JSON is malformed */ }
+    }
+    let names = ["content"];
+    let values = [
+        (
+            {
+                kind: "array",
+                items: [
+                    {
+                        kind: "object",
+                        keys: ["type", "text"],
+                        values: [{ kind: "string", value: "text" }, { kind: "string", value: body }]
+                    }
+                ]
+            }
+            satisfies JsonValue
+        )
+    ];
+    if (error) { names.push("isError"); values.push({ kind: "boolean", value: true }); }
+    return { kind: "object", keys: names, values };
+}
+/** A call without a token: 401 with the Bearer challenge of REALM, and MESSAGE as the error. METADATA is the address of the
+ * server's protected resource metadata (RFC 9728), where an MCP client finds how to get a token ("": none). SCOPE is
+ * an optional RFC 6750 scope hint ("": omitted). */
+export function unauthorized(realm: string, message: string, metadata: string = "", scope: string = ""): Http.Response {
+    return AuthServerMod.bearerUnauthorized(realm, message, metadata, scope);
+}
+
+/** Dispatches one parsed JSON-RPC message against SERVER, TOOLS, and optional HOOKS (resources, prompts).
+ * Supports 2026-07-28 (`server/discover`, per-request `_meta`, `resultType`) and legacy `initialize`/`ping`.
+ * Returns none for notifications (no `id`). */
+export function dispatchMessage(
+    message: JsonValue, server: Server, tools: Vec<Agent.Tool>, hooks: Option<ServerHooks> = undefined
+): Option<JsonValue> {
+    const activeHooks = hooks ?? emptyHooks();
+    if (!message.isObject()) {
+        return Json.rpcError({ kind: "null" }, Json.RPC_INVALID_REQUEST, "A request must be a JSON object.");
+    }
+    const method = message.field("method").text();
+    const rawId = message.get("id");
+    if (method === "") {
+        return Json.rpcError(
+            rawId !== undefined && validRpcId(rawId!) ? rawId! : { kind: "null" },
+            Json.RPC_INVALID_REQUEST,
+            "A request needs a method; batches are not accepted."
+        );
+    }
+    if (rawId === undefined) { return undefined; }
+    if (!validRpcId(rawId!)) {
+        return Json.rpcError({ kind: "null" }, Json.RPC_INVALID_REQUEST, "Request id must be a string or number.");
+    }
+    const id = rawId!;
+    const params = message.field("params");
+    const meta = params.field("_meta");
+    const rawProto = meta.get("io.modelcontextprotocol/protocolVersion");
+    const isModern = rawProto !== undefined;
+    if (isModern) {
+        if (rawProto!.kind !== "string" || !MODERN_VERSIONS.includes(rawProto!.text().trim())) {
+            return unsupportedVersionError(id, rawProto!.kind === "string" ? rawProto!.text().trim() : Json.stringify(rawProto!));
+        }
+        if (method === "initialize") {
+            return Json.rpcError(id, Json.RPC_METHOD_NOT_FOUND, "initialize is not supported on revision 2026-07-28; use server/discover.");
+        }
+        if (method === "ping") {
+            return Json.rpcError(id, Json.RPC_METHOD_NOT_FOUND, "ping is not supported on revision 2026-07-28; use server/discover.");
+        }
+    }
+    if (method === "server/discover") { return Json.rpcResult(id, discoverResult(server, activeHooks)); }
+    if (method === "initialize") { return Json.rpcResult(id, initializeResult(params, server, activeHooks)); }
+    if (method === "ping") { return Json.rpcResult(id, { kind: "object", keys: [], values: [] }); }
+    if (method === "tools/list") {
+        let listed = toolList(tools);
+        if (isModern) { listed = withModernResultMeta(listed, server, true); }
+        return Json.rpcResult(id, listed);
+    }
+    if (method === "tools/call") { return dispatchToolCall(id, params, server, tools, isModern); }
+    return dispatchResourcesOrPrompts(id, method, params, server, activeHooks, isModern);
+}
+
+function serverCapabilitiesJson(hooks: ServerHooks): JsonValue {
+    const canSub = hooks.subscribe !== undefined;
+    let keys = ["tools"];
+    let values: Vec<JsonValue> = [
+        { kind: "object", keys: ["listChanged"], values: [{ kind: "boolean", value: canSub }] }
+    ];
+    if (hooks.resources !== undefined || hooks.resourceTemplates !== undefined || hooks.readResource !== undefined) {
+        keys.push("resources");
+        if (canSub) {
+            values.push({ kind: "object", keys: ["listChanged", "subscribe"], values: [{ kind: "boolean", value: true }, { kind: "boolean", value: true }] });
+        } else {
+            values.push({ kind: "object", keys: ["listChanged"], values: [{ kind: "boolean", value: false }] });
+        }
+    }
+    if (hooks.prompts !== undefined || hooks.getPrompt !== undefined) {
+        keys.push("prompts");
+        values.push({ kind: "object", keys: ["listChanged"], values: [{ kind: "boolean", value: canSub }] });
+    }
+    return { kind: "object", keys, values };
+}
+
+function dispatchResourcesOrPrompts(
+    id: JsonValue, method: string, params: JsonValue, server: Server, hooks: ServerHooks, isModern: bool
+): JsonValue {
+    const hasResources = hooks.resources !== undefined || hooks.resourceTemplates !== undefined || hooks.readResource !== undefined;
+    const hasPrompts = hooks.prompts !== undefined || hooks.getPrompt !== undefined;
+    if (method === "resources/list" && hasResources) {
+        let items: Vec<JsonValue> = [];
+        const list = hooks.resources !== undefined ? hooks.resources!() : [];
+        for (const r of list) {
+            let k = ["uri", "name"];
+            let v: Vec<JsonValue> = [{ kind: "string", value: r.uri }, { kind: "string", value: r.name }];
+            if (r.title !== "") { k.push("title"); v.push({ kind: "string", value: r.title }); }
+            if (r.description !== "") { k.push("description"); v.push({ kind: "string", value: r.description }); }
+            if (r.mimeType !== "") { k.push("mimeType"); v.push({ kind: "string", value: r.mimeType }); }
+            items.push({ kind: "object", keys: k, values: v });
+        }
+        let res: JsonValue = { kind: "object", keys: ["resources"], values: [{ kind: "array", items }] };
+        if (isModern) { res = withModernResultMeta(res, server, true); }
+        return Json.rpcResult(id, res);
+    }
+    if (method === "resources/templates/list" && hooks.resourceTemplates !== undefined) {
+        let items: Vec<JsonValue> = [];
+        for (const r of hooks.resourceTemplates!()) {
+            let k = ["uriTemplate", "name"];
+            let v: Vec<JsonValue> = [{ kind: "string", value: r.uriTemplate }, { kind: "string", value: r.name }];
+            if (r.title !== "") { k.push("title"); v.push({ kind: "string", value: r.title }); }
+            if (r.description !== "") { k.push("description"); v.push({ kind: "string", value: r.description }); }
+            if (r.mimeType !== "") { k.push("mimeType"); v.push({ kind: "string", value: r.mimeType }); }
+            items.push({ kind: "object", keys: k, values: v });
+        }
+        let res: JsonValue = { kind: "object", keys: ["resourceTemplates"], values: [{ kind: "array", items }] };
+        if (isModern) { res = withModernResultMeta(res, server, true); }
+        return Json.rpcResult(id, res);
+    }
+    if (method === "resources/read" && hooks.readResource !== undefined) {
+        const uri = params.field("uri").text();
+        if (uri === "") { return Json.rpcError(id, Json.RPC_INVALID_PARAMS, "Resource uri is required."); }
+        let read: Vec<ResourceContent> = [];
+        try { read = hooks.readResource!(uri); } catch (why) {
+            return Json.rpcError(id, Json.RPC_INVALID_PARAMS, why);
+        }
+        let contents: Vec<JsonValue> = [];
+        for (const c of read) {
+            let k = ["uri"];
+            let v: Vec<JsonValue> = [{ kind: "string", value: c.uri !== "" ? c.uri : uri }];
+            if (c.mimeType !== "") { k.push("mimeType"); v.push({ kind: "string", value: c.mimeType }); }
+            if (c.blobBase64 !== "") { k.push("blob"); v.push({ kind: "string", value: c.blobBase64 }); }
+            else { k.push("text"); v.push({ kind: "string", value: c.text }); }
+            contents.push({ kind: "object", keys: k, values: v });
+        }
+        let res: JsonValue = { kind: "object", keys: ["contents"], values: [{ kind: "array", items: contents }] };
+        if (isModern) { res = withModernResultMeta(res, server, true); }
+        return Json.rpcResult(id, res);
+    }
+    if (method === "prompts/list" && hasPrompts) {
+        let items: Vec<JsonValue> = [];
+        const list = hooks.prompts !== undefined ? hooks.prompts!() : [];
+        for (const p of list) {
+            let argItems: Vec<JsonValue> = [];
+            for (const a of p.arguments) {
+                argItems.push({
+                    kind: "object",
+                    keys: ["name", "description", "required"],
+                    values: [
+                        { kind: "string", value: a.name },
+                        { kind: "string", value: a.description },
+                        { kind: "boolean", value: a.required }
+                    ]
+                });
+            }
+            let k = ["name", "arguments"];
+            let v: Vec<JsonValue> = [{ kind: "string", value: p.name }, { kind: "array", items: argItems }];
+            if (p.title !== "") { k.push("title"); v.push({ kind: "string", value: p.title }); }
+            if (p.description !== "") { k.push("description"); v.push({ kind: "string", value: p.description }); }
+            items.push({ kind: "object", keys: k, values: v });
+        }
+        let res: JsonValue = { kind: "object", keys: ["prompts"], values: [{ kind: "array", items }] };
+        if (isModern) { res = withModernResultMeta(res, server, true); }
+        return Json.rpcResult(id, res);
+    }
+    if (method === "prompts/get" && hooks.getPrompt !== undefined) {
+        const name = params.field("name").text();
+        if (name === "") { return Json.rpcError(id, Json.RPC_INVALID_PARAMS, "Prompt name is required."); }
+        const rawArgs = params.get("arguments");
+        if (rawArgs !== undefined && rawArgs!.kind !== "null" && !rawArgs!.isObject()) {
+            return Json.rpcError(id, Json.RPC_INVALID_PARAMS, "Prompt arguments must be a JSON object.");
+        }
+        const args: JsonValue = rawArgs !== undefined && rawArgs!.isObject() ? rawArgs! : { kind: "object", keys: [], values: [] };
+        let got: PromptResult;
+        try { got = hooks.getPrompt!(name, args); } catch (why) {
+            return Json.rpcError(id, Json.RPC_INVALID_PARAMS, why);
+        }
+        let msgs: Vec<JsonValue> = [];
+        for (const m of got.messages) {
+            msgs.push({
+                kind: "object",
+                keys: ["role", "content"],
+                values: [
+                    { kind: "string", value: m.role },
+                    { kind: "object", keys: ["type", "text"], values: [{ kind: "string", value: "text" }, { kind: "string", value: m.text }] }
+                ]
+            });
+        }
+        let res: JsonValue = {
+            kind: "object",
+            keys: ["description", "messages"],
+            values: [{ kind: "string", value: got.description }, { kind: "array", items: msgs }]
+        };
+        if (isModern) { res = withModernResultMeta(res, server, false); }
+        return Json.rpcResult(id, res);
+    }
+    return Json.rpcError(id, Json.RPC_METHOD_NOT_FOUND, `Unknown method: ${method}`);
+}
+
+function unsupportedVersionError(id: JsonValue, requested: string): JsonValue {
+    let supported: Vec<JsonValue> = [];
+    for (const v of ALL_VERSIONS) { supported.push({ kind: "string", value: v }); }
+    return {
+        kind: "object",
+        keys: ["jsonrpc", "id", "error"],
+        values: [
+            { kind: "string", value: "2.0" },
+            id,
+            {
+                kind: "object",
+                keys: ["code", "message", "data"],
+                values: [
+                    Json.ofInteger(ERR_UNSUPPORTED_VERSION),
+                    { kind: "string", value: `Unsupported protocol version: ${requested}` },
+                    {
+                        kind: "object",
+                        keys: ["supported", "requested"],
+                        values: [{ kind: "array", items: supported }, { kind: "string", value: requested }]
+                    }
+                ]
+            }
+        ]
+    };
+}
+
+function serverInfoJson(server: Server): JsonValue {
+    return {
+        kind: "object",
+        keys: ["name", "version"],
+        values: [{ kind: "string", value: server.name }, { kind: "string", value: server.version }]
+    };
+}
+
+function withModernResultMeta(result: JsonValue, server: Server, cacheable: bool): JsonValue {
+    let out = result.with("resultType", { kind: "string", value: "complete" }).with("_meta", {
+        kind: "object",
+        keys: ["io.modelcontextprotocol/serverInfo"],
+        values: [serverInfoJson(server)]
+    });
+    if (cacheable) {
+        out = out.with("ttlMs", Json.ofInteger(0)).with("cacheScope", { kind: "string", value: "private" });
+    }
+    return out;
+}
+
+function discoverResult(server: Server, hooks: ServerHooks): JsonValue {
+    let versions: Vec<JsonValue> = [];
+    for (const v of ALL_VERSIONS) { versions.push({ kind: "string", value: v }); }
+    const base: JsonValue = {
+        kind: "object",
+        keys: ["supportedVersions", "capabilities", "instructions"],
+        values: [
+            { kind: "array", items: versions },
+            serverCapabilitiesJson(hooks),
+            { kind: "string", value: server.instructions }
+        ]
+    };
+    return withModernResultMeta(base, server, true);
+}
+
+function initializeResult(params: JsonValue, server: Server, hooks: ServerHooks): JsonValue {
+    const reqVer = params.field("protocolVersion").text().trim();
+    const negotiated = LEGACY_VERSIONS.includes(reqVer) ? reqVer : PROTOCOL;
+    return {
+        kind: "object",
+        keys: ["protocolVersion", "capabilities", "serverInfo", "instructions"],
+        values: [
+            { kind: "string", value: negotiated },
+            serverCapabilitiesJson(hooks),
+            serverInfoJson(server),
+            { kind: "string", value: server.instructions }
+        ]
+    };
+}
+
+function dispatchToolCall(
+    id: JsonValue, params: JsonValue, server: Server, tools: Vec<Agent.Tool>, isModern: bool
+): JsonValue {
+    const name = params.field("name").text();
+    let input = "{}";
+    const value = params.get("arguments");
+    if (value !== undefined) {
+        if (!value.isObject()) {
+            return Json.rpcError(id, Json.RPC_INVALID_PARAMS, "Tool arguments must be a JSON object.");
+        }
+        input = Json.stringify(value);
+    }
+    for (const t of tools) {
+        if (t.name !== name) { continue; }
+        let body = "";
+        let failed = false;
+        try { body = t.run(input); } catch (why) { body = why; failed = true; }
+        let res = content(body, failed);
+        if (isModern) { res = withModernResultMeta(res, server, false); }
+        return Json.rpcResult(id, res);
+    }
+    return Json.rpcError(id, Json.RPC_INVALID_PARAMS, `Unknown tool: ${name}`);
+}
+
+function decodeHeaderValue(raw: string): Option<string> {
+    if (raw.startsWith("=?base64?") && raw.endsWith("?=")) {
+        if (raw.byteLength < 11) { return undefined; }
+        const inner = raw.byteSlice(9, raw.byteLength - 2);
+        const decoded = Text.base64Decode(inner);
+        if (decoded === undefined || !decoded!.isUtf8(0, decoded!.length)) { return undefined; }
+        return string(decoded!);
+    }
+    for (const b of utf8(raw)) {
+        if (!(b === 9u || (b >= 32u && b <= 126u))) { return undefined; }
+    }
+    return raw;
+}
+
+function headerCount(headers: Vec<Header>, lowerName: string): i64 {
+    let n: i64 = 0;
+    for (const h of headers) { if (h.name.asciiLowerCase() === lowerName) { n += 1; } }
+    return n;
+}
+
+function hasModernEnvelope(request: Http.Request, message: JsonValue): bool {
+    if (message.field("params").field("_meta").get("io.modelcontextprotocol/protocolVersion") !== undefined) { return true; }
+    if (Http.header(request.headers, "mcp-method") !== undefined || Http.header(request.headers, "mcp-name") !== undefined) {
+        return true;
+    }
+    const hv = (Http.header(request.headers, "mcp-protocol-version") ?? "").trim();
+    return MODERN_VERSIONS.includes(hv);
+}
+
+function validateModernHeaders(request: Http.Request, message: JsonValue, tools: Vec<Agent.Tool>): Option<JsonValue> {
+    const rawId = message.get("id");
+    const id: JsonValue = rawId !== undefined && validRpcId(rawId!) ? rawId! : { kind: "null" };
+    if (
+        headerCount(request.headers, "mcp-protocol-version") > 1
+            || headerCount(request.headers, "mcp-method") > 1
+            || headerCount(request.headers, "mcp-name") > 1
+    ) {
+        return Json.rpcError(id, ERR_HEADER_MISMATCH, "Duplicate MCP metadata headers are not allowed.");
+    }
+    const rawBodyVer = message.field("params").field("_meta").get("io.modelcontextprotocol/protocolVersion");
+    const bodyVer = rawBodyVer !== undefined && rawBodyVer!.kind === "string" ? rawBodyVer!.text().trim() : "";
+    const hdrVer = (Http.header(request.headers, "mcp-protocol-version") ?? "").trim();
+    if (hdrVer === "" || bodyVer === "" || hdrVer !== bodyVer) {
+        return Json.rpcError(id, ERR_HEADER_MISMATCH, "MCP-Protocol-Version header is missing or does not match body _meta.");
+    }
+    const hdrMethod = (Http.header(request.headers, "mcp-method") ?? "").trim();
+    const bodyMethod = message.field("method").text();
+    if (hdrMethod === "" || hdrMethod !== bodyMethod) {
+        return Json.rpcError(id, ERR_HEADER_MISMATCH, "Mcp-Method header is missing or does not match body method.");
+    }
+    const needsName = bodyMethod === "tools/call" || bodyMethod === "resources/read" || bodyMethod === "prompts/get";
+    const hdrName = Http.header(request.headers, "mcp-name");
+    if (needsName && hdrName === undefined) {
+        return Json.rpcError(id, ERR_HEADER_MISMATCH, "Mcp-Name header is required for this method.");
+    }
+    if (hdrName !== undefined) {
+        const dec = decodeHeaderValue(hdrName!.trim());
+        const expected = bodyMethod === "resources/read"
+            ? message.field("params").field("uri").text()
+            : message.field("params").field("name").text();
+        if (dec === undefined || dec! !== expected) {
+            return Json.rpcError(id, ERR_HEADER_MISMATCH, "Mcp-Name header does not match body target.");
+        }
+    }
+    if (bodyMethod === "tools/call") {
+        const toolName = message.field("params").field("name").text();
+        for (const t of tools) {
+            if (t.name !== toolName) { continue; }
+            const hRes = parseHeaderSchema(t.parameters);
+            if (!hRes.valid || hRes.params.length === 0) { break; }
+            const rawArgs = message.field("params").get("arguments");
+            const argsObj: JsonValue = rawArgs !== undefined && rawArgs!.isObject()
+                ? rawArgs!
+                : { kind: "object", keys: [], values: [] };
+            for (const hp of hRes.params) {
+                const hdrKey = `mcp-param-${hp.lowerName}`;
+                if (headerCount(request.headers, hdrKey) > 1) {
+                    return Json.rpcError(id, ERR_HEADER_MISMATCH, `Duplicate Mcp-Param-${hp.headerName} header is not allowed.`);
+                }
+                const rawHdr = Http.header(request.headers, hdrKey);
+                const bodyValOpt = lookupArgPath(argsObj, hp.path);
+                if (bodyValOpt === undefined) {
+                    if (rawHdr !== undefined) {
+                        return Json.rpcError(id, ERR_HEADER_MISMATCH, `Unexpected Mcp-Param-${hp.headerName} header when parameter is absent or null.`);
+                    }
+                    continue;
+                }
+                if (rawHdr === undefined) {
+                    return Json.rpcError(id, ERR_HEADER_MISMATCH, `Missing required Mcp-Param-${hp.headerName} header.`);
+                }
+                const decodedOpt = decodeHeaderValue(rawHdr!.trim());
+                if (decodedOpt === undefined) {
+                    return Json.rpcError(id, ERR_HEADER_MISMATCH, `Malformed Mcp-Param-${hp.headerName} header value.`);
+                }
+                const decoded = decodedOpt!;
+                const bodyVal = bodyValOpt!;
+                let matched = false;
+                if (hp.kind === "string") {
+                    matched = bodyVal.kind === "string" && decoded === bodyVal.text();
+                } else if (hp.kind === "boolean") {
+                    matched = bodyVal.kind === "boolean" && decoded === (bodyVal.value ? "true" : "false");
+                } else if (hp.kind === "integer") {
+                    const bInt = jsonSafeInt(bodyVal);
+                    const hInt = parseHeaderSafeInt(decoded);
+                    matched = bInt !== undefined && hInt !== undefined && bInt! === hInt!;
+                }
+                if (!matched) {
+                    return Json.rpcError(id, ERR_HEADER_MISMATCH, `Header mismatch: Mcp-Param-${hp.headerName} does not match body value.`);
+                }
+            }
+            break;
+        }
+    }
+    return undefined;
+}
+
+const SUBSCRIPTION_SSE_HEADERS: Vec<Http.Header> = [
+    { name: "content-type", value: "text/event-stream; charset=utf-8" },
+    { name: "cache-control", value: "no-store" },
+    { name: "X-Accel-Buffering", value: "no" }
+];
+const MAX_SUB_URIS: i64 = 256;
+const SSE_KEEPALIVE_MS: i64 = 15000;
+
+type ParsedSubscription = {
+    ok: bool;
+    filter: SubscriptionFilter;
+    error: string;
+};
+
+type BoolFlagResult = {
+    ok: bool;
+    val: bool;
+};
+
+function readBoolFlag(nNode: JsonValue, key: string): BoolFlagResult {
+    const v = nNode.get(key);
+    if (v === undefined || v!.kind === "null") { return { ok: true, val: false }; }
+    if (v!.kind !== "boolean") { return { ok: false, val: false }; }
+    return { ok: true, val: v!.value };
+}
+
+function parseSubscriptionFilter(params: JsonValue): ParsedSubscription {
+    const empty: SubscriptionFilter = {
+        toolsListChanged: false, resourcesListChanged: false, promptsListChanged: false, resourceSubscriptions: []
+    };
+    const nNode = params.get("notifications");
+    if (nNode === undefined || nNode!.kind === "null") {
+        return { ok: true, filter: empty, error: "" };
+    }
+    if (!nNode!.isObject()) {
+        return { ok: false, filter: empty, error: "subscriptions/listen params.notifications must be a JSON object." };
+    }
+    const tf = readBoolFlag(nNode!, "toolsListChanged");
+    const rf = readBoolFlag(nNode!, "resourcesListChanged");
+    const pf = readBoolFlag(nNode!, "promptsListChanged");
+    if (!tf.ok || !rf.ok || !pf.ok) {
+        return { ok: false, filter: empty, error: "subscriptions/listen notification flags must be booleans." };
+    }
+    let uris: Vec<string> = [];
+    const uNode = nNode!.get("resourceSubscriptions");
+    if (uNode !== undefined && uNode!.kind !== "null") {
+        if (uNode!.kind !== "array") {
+            return { ok: false, filter: empty, error: "subscriptions/listen resourceSubscriptions must be an array of strings." };
+        }
+        for (const u of uNode!.list()) {
+            if (u.kind !== "string" || u.text().trim() === "") {
+                return { ok: false, filter: empty, error: "subscriptions/listen resourceSubscriptions entries must be non-empty strings." };
+            }
+            if (uris.length >= MAX_SUB_URIS) { break; }
+            const clean = u.text();
+            if (!uris.includes(clean)) { uris.push(clean); }
+        }
+    }
+    return {
+        ok: true,
+        filter: {
+            toolsListChanged: tf.val,
+            resourcesListChanged: rf.val,
+            promptsListChanged: pf.val,
+            resourceSubscriptions: uris
+        },
+        error: ""
+    };
+}
+
+function honoredSubscriptionFilter(req: SubscriptionFilter, hooks: ServerHooks): SubscriptionFilter {
+    const canSub = hooks.subscribe !== undefined;
+    const hasRes = hooks.resources !== undefined || hooks.resourceTemplates !== undefined || hooks.readResource !== undefined;
+    const hasPrompts = hooks.prompts !== undefined || hooks.getPrompt !== undefined;
+    return {
+        toolsListChanged: canSub && req.toolsListChanged,
+        resourcesListChanged: canSub && hasRes && req.resourcesListChanged,
+        promptsListChanged: canSub && hasPrompts && req.promptsListChanged,
+        resourceSubscriptions: (canSub && hasRes) ? req.resourceSubscriptions : []
+    };
+}
+
+function subscriptionIdString(id: JsonValue): string {
+    return id.kind === "string" ? id.text() : id.toString();
+}
+
+function acknowledgedNotificationJson(subId: string, honored: SubscriptionFilter): JsonValue {
+    let nKeys: Vec<string> = [];
+    let nVals: Vec<JsonValue> = [];
+    if (honored.toolsListChanged) { nKeys.push("toolsListChanged"); nVals.push({ kind: "boolean", value: true }); }
+    if (honored.resourcesListChanged) { nKeys.push("resourcesListChanged"); nVals.push({ kind: "boolean", value: true }); }
+    if (honored.promptsListChanged) { nKeys.push("promptsListChanged"); nVals.push({ kind: "boolean", value: true }); }
+    if (honored.resourceSubscriptions.length > 0) {
+        nKeys.push("resourceSubscriptions");
+        nVals.push({ kind: "array", items: honored.resourceSubscriptions.map((u): JsonValue => ({ kind: "string", value: u })) });
+    }
+    return {
+        kind: "object",
+        keys: ["jsonrpc", "method", "params"],
+        values: [
+            { kind: "string", value: "2.0" },
+            { kind: "string", value: "notifications/subscriptions/acknowledged" },
+            {
+                kind: "object",
+                keys: ["notifications", "_meta"],
+                values: [
+                    { kind: "object", keys: nKeys, values: nVals },
+                    { kind: "object", keys: ["io.modelcontextprotocol/subscriptionId"], values: [{ kind: "string", value: subId }] }
+                ]
+            }
+        ]
+    };
+}
+
+function changeNotificationsJson(subId: string, honored: SubscriptionFilter, ch: ChangeSet): Vec<JsonValue> {
+    const metaNode: JsonValue = {
+        kind: "object",
+        keys: ["io.modelcontextprotocol/subscriptionId"],
+        values: [{ kind: "string", value: subId }]
+    };
+    let out: Vec<JsonValue> = [];
+    if (honored.toolsListChanged && ch.tools) {
+        out.push({
+            kind: "object",
+            keys: ["jsonrpc", "method", "params"],
+            values: [
+                { kind: "string", value: "2.0" },
+                { kind: "string", value: "notifications/tools/list_changed" },
+                { kind: "object", keys: ["_meta"], values: [metaNode] }
+            ]
+        });
+    }
+    if (honored.resourcesListChanged && ch.resources) {
+        out.push({
+            kind: "object",
+            keys: ["jsonrpc", "method", "params"],
+            values: [
+                { kind: "string", value: "2.0" },
+                { kind: "string", value: "notifications/resources/list_changed" },
+                { kind: "object", keys: ["_meta"], values: [metaNode] }
+            ]
+        });
+    }
+    if (honored.promptsListChanged && ch.prompts) {
+        out.push({
+            kind: "object",
+            keys: ["jsonrpc", "method", "params"],
+            values: [
+                { kind: "string", value: "2.0" },
+                { kind: "string", value: "notifications/prompts/list_changed" },
+                { kind: "object", keys: ["_meta"], values: [metaNode] }
+            ]
+        });
+    }
+    for (const uri of ch.updatedUris) {
+        if (honored.resourceSubscriptions.includes(uri)) {
+            out.push({
+                kind: "object",
+                keys: ["jsonrpc", "method", "params"],
+                values: [
+                    { kind: "string", value: "2.0" },
+                    { kind: "string", value: "notifications/resources/updated" },
+                    { kind: "object", keys: ["uri", "_meta"], values: [{ kind: "string", value: uri }, metaNode] }
+                ]
+            });
+        }
+    }
+    return out;
+}
+
+function sseDataFrame(msg: JsonValue): bytes {
+    return utf8(`data: ${Json.stringify(msg)}\n\n`);
+}
+
+function acceptsSse(request: Http.Request): bool {
+    const raw = (Http.header(request.headers, "accept") ?? "").trim().asciiLowerCase();
+    if (raw === "") { return true; }
+    return raw.includes("text/event-stream") || raw.includes("*/*") || raw.includes("text/*");
+}
+
+type PreparedListen = {
+    errorResp: Option<Http.Response>;
+    subId: string;
+    honored: SubscriptionFilter;
+};
+
+function readyResp(resp: Http.Response): PreparedListen {
+    return {
+        errorResp: resp, subId: "",
+        honored: { toolsListChanged: false, resourcesListChanged: false, promptsListChanged: false, resourceSubscriptions: [] }
+    };
+}
+
+function prepareSubscriptionsListen(
+    request: Http.Request, message: JsonValue, isModern: bool, hooks: ServerHooks
+): PreparedListen {
+    const rawId = message.get("id");
+    if (rawId === undefined || !validRpcId(rawId!)) {
+        return readyResp(Http.json(400, utf8(Json.stringify(Json.rpcError({ kind: "null" }, Json.RPC_INVALID_REQUEST, "subscriptions/listen requires a string or number id.")))));
+    }
+    const id = rawId!;
+    if (!isModern) {
+        return readyResp(Http.json(200, utf8(Json.stringify(Json.rpcError(id, Json.RPC_METHOD_NOT_FOUND, "subscriptions/listen requires MCP revision 2026-07-28.")))));
+    }
+    const rawProto = message.field("params").field("_meta").get("io.modelcontextprotocol/protocolVersion");
+    if (rawProto === undefined || rawProto!.kind !== "string" || !MODERN_VERSIONS.includes(rawProto!.text().trim())) {
+        const reqVer = rawProto !== undefined && rawProto!.kind === "string" ? rawProto!.text().trim() : "";
+        return readyResp(Http.json(400, utf8(Json.stringify(unsupportedVersionError(id, reqVer)))));
+    }
+    if (!acceptsSse(request)) {
+        return readyResp(Http.json(406, utf8(Json.stringify(Json.rpcError(id, Json.RPC_INVALID_REQUEST, "subscriptions/listen requires Accept: text/event-stream.")))));
+    }
+    const parsed = parseSubscriptionFilter(message.field("params"));
+    if (!parsed.ok) {
+        return readyResp(Http.json(200, utf8(Json.stringify(Json.rpcError(id, Json.RPC_INVALID_PARAMS, parsed.error)))));
+    }
+    return {
+        errorResp: undefined,
+        subId: subscriptionIdString(id),
+        honored: honoredSubscriptionFilter(parsed.filter, hooks)
+    };
+}
+
+/** Parses, validates modern headers, and dispatches any non-subscription MCP HTTP JSON-RPC request.
+ * Returns `errorResp: undefined` only for a valid `subscriptions/listen` request. */
+function dispatchBufferedHttp(
+    request: Http.Request, server: Server, tools: Vec<Agent.Tool>, hooks: ServerHooks
+): PreparedListen {
+    let message: JsonValue = { kind: "null" };
+    try { const m = Rpc.rpcMessage(request); message = m; } catch (refused) { return readyResp(refused); }
+    const isModern = hasModernEnvelope(request, message);
+    if (isModern) {
+        const mismatch = validateModernHeaders(request, message, tools);
+        if (mismatch !== undefined) { return readyResp(Http.json(400, utf8(Json.stringify(mismatch!)))); }
+    }
+    if (message.field("method").text() === "subscriptions/listen") {
+        return prepareSubscriptionsListen(request, message, isModern, hooks);
+    }
+    const reply = dispatchMessage(message, server, tools, hooks);
+    if (reply === undefined) {
+        return readyResp({ status: 202, headers: [{ name: "cache-control", value: "no-store" }], body: b"" });
+    }
+    const errCode = reply!.field("error").field("code").integerOr(0);
+    let status: i64 = 200;
+    if (errCode === ERR_UNSUPPORTED_VERSION || errCode === ERR_HEADER_MISMATCH || errCode === ERR_MISSING_CAPABILITY) {
+        status = 400;
+    } else if (isModern && errCode === Json.RPC_METHOD_NOT_FOUND) {
+        status = 404;
+    }
+    return readyResp(Http.json(status, utf8(Json.stringify(reply!))));
+}
+
+/** One JSON-RPC message to the stateless MCP server `server` whose tools are `tools` and optional `hooks`:
+ * server/discover, initialize, ping, tools/list, tools/call, resources, prompts, and buffered subscriptions/listen. */
+export function handle(
+    request: Http.Request, server: Server, tools: Vec<Agent.Tool>, hooks: Option<ServerHooks> = undefined
+): Http.Response {
+    const prep = dispatchBufferedHttp(request, server, tools, hooks ?? emptyHooks());
+    if (prep.errorResp !== undefined) { return prep.errorResp!; }
+    return { status: 200, headers: SUBSCRIPTION_SSE_HEADERS, body: sseDataFrame(acknowledgedNotificationJson(prep.subId, prep.honored)) };
+}
+
+/** Dispatches one MCP Streamable HTTP request as a `ReplyPlan` (buffered JSON for ordinary RPCs, or a live
+ * progressive SSE stream with `X-Accel-Buffering: no` for `subscriptions/listen`). */
+export function handlePlanWith(
+    request: Http.Request, server: Server, tools: Vec<Agent.Tool>, hooks: ServerHooks,
+    draining: Option<Task.Cell<bool>> = undefined
+): Http.ReplyPlan {
+    const prep = dispatchBufferedHttp(request, server, tools, hooks);
+    if (prep.errorResp !== undefined) { return prep.errorResp!.plan(); }
+    const subId = prep.subId;
+    const honored = prep.honored;
+    const subFnOpt = hooks.subscribe;
+    const ackFrame = sseDataFrame(acknowledgedNotificationJson(subId, honored));
+    return Http.progressive((exchange: mut Http.Exchange): bool throws Http.HttpError => {
+        exchange.respond(Http.STATUS_OK, SUBSCRIPTION_SSE_HEADERS, Http.UNKNOWN_LENGTH);
+        exchange.write(ackFrame);
+        if (subFnOpt !== undefined) {
+            const subFn = subFnOpt!;
+            const ch = Task.channel<Option<ChangeSet>>(64);
+            const stop = Task.cell(false);
+            const producer = Task.spawn((): bool => {
+                try {
+                    subFn(honored, stop, (change: ChangeSet): bool => {
+                        if (stop.load()) { return false; }
+                        return Task.deliver(ch, Option.some(change));
+                    });
+                } finally {
+                    Task.close(ch);
+                }
+                return true;
+            });
+            const heartbeat = Task.spawn((): bool => {
+                while (!stop.load()) {
+                    if (draining !== undefined) {
+                        const v = draining!.version();
+                        if (draining!.load()) { stop.store(true); Task.close(ch); break; }
+                        void draining!.wait(v, SSE_KEEPALIVE_MS);
+                        if (draining!.load()) { stop.store(true); Task.close(ch); break; }
+                    } else {
+                        if (!Task.sleep(SSE_KEEPALIVE_MS)) { break; }
+                    }
+                    if (!stop.load()) { void Task.trySend(ch, undefined); }
+                }
+                return true;
+            });
+            try {
+                while (true) {
+                    const got = Task.receive(ch);
+                    if (got === undefined) { break; }
+                    const item = got!;
+                    if (item === undefined) {
+                        exchange.write(b":\n\n");
+                        continue;
+                    }
+                    for (const notif of changeNotificationsJson(subId, honored, item!)) {
+                        exchange.write(sseDataFrame(notif));
+                    }
+                }
+            } finally {
+                stop.store(true);
+                Task.close(ch);
+                Task.cancel(heartbeat);
+                Task.cancel(producer);
+                Task.ended(heartbeat);
+                Task.ended(producer);
+            }
+        }
+        exchange.finish();
+        return true;
+    });
+}
+
+/** Handles one HTTP request on the Streamable HTTP MCP endpoint (`/mcp`, `/health`, OAuth 2.1 + PKCE + metadata)
+ * backed by SERVER, TOOLS, optional HOOKS (resources/prompts), and HTTP/OAuth options OPTS. */
+export function handleHttpRequest(
+    request: Http.Request, server: Server, tools: Vec<Agent.Tool>, opts: HttpServerMod.HttpRequestOptions,
+    hooks: Option<ServerHooks> = undefined
+): Http.Response {
+    return HttpServerMod.handleHttpRequestWith(
+        request,
+        (req: Http.Request, effectiveTools: Vec<Agent.Tool>): Http.Response => handle(req, server, effectiveTools, hooks),
+        tools,
+        opts
+    );
+}
+
+/** Runs a Streamable HTTP MCP server for SERVER with optional resource/prompt/subscription HOOKS and OPTS. */
+export function serveHttp(
+    server: Server, opts: HttpServerMod.ServeHttpOptions, hooks: Option<ServerHooks> = undefined
+): i64 throws string {
+    const activeHooks = hooks ?? emptyHooks();
+    return HttpServerMod.serveHttpPlanWith(
+        (req: Http.Request, effectiveTools: Vec<Agent.Tool>, draining: Option<Task.Cell<bool>>): Http.ReplyPlan =>
+            handlePlanWith(req, server, effectiveTools, activeHooks, draining),
+        opts
+    );
+}
+
+/** Runs the MCP server loop over process stdin/stdout until stdin EOF (stdout carries newline-delimited JSON-RPC only). */
+export function serveStdio(
+    server: Server, tools: Vec<Agent.Tool>, onClientName: Option<(name: string) => void> = undefined,
+    hooks: Option<ServerHooks> = undefined
+): i64 throws string {
+    const stdin = sys.stdin().mapErr(e => `cannot open stdin: ${e.reason()}`);
+    let stdoutOpt: Option<Stream> = undefined;
+    try {
+        stdoutOpt = sys.stdout().mapErr(e => `cannot open stdout: ${e.reason()}`);
+    } catch (why) {
+        stdin.dispose();
+        throw why;
+    }
+    const stdout = stdoutOpt!;
+    let pending = b"";
+    let offset: i64 = 0;
+    let clientNamed = false;
+    try {
+        while (true) {
+            const line = readLineBounded(stdin, pending, offset, MAX_STDIO_FRAME);
+            if (!line.ok) {
+                if (line.error !== "" && !line.eof) {
+                    const err = Json.stringify(Json.rpcError({ kind: "null" }, Json.RPC_PARSE_ERROR, line.error));
+                    try { void(stdout.write(utf8(`${err}\n`))); } catch {}
+                }
+                break;
+            }
+            const trimmed = line.text.trim();
+            if (trimmed === "") { continue; }
+            let msg: JsonValue = { kind: "null" };
+            try {
+                msg = Json.parseUnique(trimmed);
+            } catch (e) {
+                const err = Json.stringify(Json.rpcError({ kind: "null" }, Json.RPC_PARSE_ERROR, `Invalid JSON: ${e.message}`));
+                try { void(stdout.write(utf8(`${err}\n`))); } catch { break; }
+                continue;
+            }
+            if (onClientName !== undefined && !clientNamed) {
+                const cname = extractClientName(msg);
+                if (cname !== "") { clientNamed = true; onClientName!(cname); }
+            }
+            const reply = dispatchMessage(msg, server, tools, hooks);
+            if (reply !== undefined) {
+                try { void(stdout.write(utf8(`${Json.stringify(reply!)}\n`))); } catch { break; }
+            }
+        }
+    } finally {
+        stdin.dispose();
+        stdout.dispose();
+    }
+    return 0;
+}
+
+function extractClientName(msg: JsonValue): string {
+    const method = msg.field("method").text();
+    if (method === "initialize") {
+        const legacy = msg.field("params").field("clientInfo").field("name").text();
+        if (legacy.trim() !== "") { return cleanText(legacy, 60); }
+    }
+    const modern = msg.field("params").field("_meta").field("io.modelcontextprotocol/clientInfo").field("name").text();
+    return modern.trim() !== "" ? cleanText(modern, 60) : "";
+}
+
