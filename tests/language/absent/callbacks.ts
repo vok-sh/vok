@@ -18,3 +18,5 @@ console.log("null:", mappedNull.join(","));
 
 const rows: (number | undefined)[][] = [[1, undefined], [undefined, 4]];
 console.log("nested:", rows.map(([a = 8, b = 9]) => a * 10 + b).join(","));
+
+console.log("replace:", "a-b-a".replaceAll("a", (m: string, offset: number) => `${m}${offset}`));
