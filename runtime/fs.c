@@ -873,33 +873,71 @@ typedef struct {char from[VOK_FS_PATH_CAPACITY],to[VOK_FS_PATH_CAPACITY];int sou
  * The hard link goes first: it names the same blocks at once. A clone of a file just written waits until the filesystem
  * has written it out (ZFS: 0.25 to 8 s for each 1 MB run of a database log, 2026-11-11). With DURABLE 0 nothing waits for
  * the disk: no sync, and a file of the last 30 s is not cloned (ENOTSUP; the caller copies its bytes, which are in memory). */
-typedef struct {int input,output,source_parent,target_parent;const char *source_name,*target_name;uint32_t linkable,durable;struct stat original;bool created;int kind;} CloneWork;
+static int rename_no_replace(int source,const char *from_name,int target,const char *to_name){
+    int renamed;
+#if defined(__linux__) && defined(SYS_renameat2)
+    renamed=(int)syscall(SYS_renameat2,source,from_name,target,to_name,1u);
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    renamed=renameatx_np(source,from_name,target,to_name,RENAME_EXCL);
+#elif defined(_WIN32)
+    renamed=vok_win32_rename(source,from_name,target,to_name,0);
+#else
+    renamed=-1;errno=ENOTSUP;
+#endif
+    // A filesystem without the no-replace flag (NFS gives EINVAL, others ENOTSUP or ENOSYS) refused every
+    // store publish on an NFS home (a build host, 2026-10-14). A file publishes with link, atomic and no-replace on
+    // every filesystem, then the staging name goes; a directory cannot be linked, and a plain rename refuses
+    // a destination that is not an empty directory. EEXIST stays "someone else published it".
+    if(renamed<0&&(errno==EINVAL||errno==ENOTSUP||errno==ENOSYS)){
+        struct stat staged;
+        if(fstatat(source,from_name,&staged,AT_SYMLINK_NOFOLLOW)<0){renamed=-1;}
+        else if(S_ISDIR(staged.st_mode)){renamed=renameat(source,from_name,target,to_name);if(renamed<0&&errno==ENOTEMPTY)errno=EEXIST;}
+        else{renamed=linkat(source,from_name,target,to_name,0);if(renamed==0)unlinkat(source,from_name,0);}
+    }
+    return renamed;
+}
+#if defined(__linux__)
+static _Atomic uint64_t clone_staging_seq=0;
+#endif
+typedef struct {int input,source_parent,target_parent;const char *source_name,*target_name;uint32_t linkable,durable;struct stat original;bool created;int kind;} CloneWork;
 static int32_t clone_work(void *state){
     CloneWork *w=state;int32_t error=0;
     if(w->linkable){
-        if(unlinkat(w->target_parent,w->target_name,0)<0)error=-errno;
-        else{w->created=false;
-            if(linkat(w->source_parent,w->source_name,w->target_parent,w->target_name,0)==0){
-                w->created=true;close(w->output);w->output=-1;struct stat linked;
-                if(fstatat(w->target_parent,w->target_name,&linked,AT_SYMLINK_NOFOLLOW)<0)error=-errno;
-                else if(!S_ISREG(linked.st_mode)||linked.st_dev!=w->original.st_dev||linked.st_ino!=w->original.st_ino)error=-ESTALE;
-                else w->kind=1;
-            }else{
-                /* No link here (another filesystem, a link limit): the clone takes the name again. */
-                int again=openat(w->target_parent,w->target_name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
-                if(again<0)error=-errno;else{close(w->output);w->output=again;w->created=true;}
-            }
+        if(linkat(w->source_parent,w->source_name,w->target_parent,w->target_name,0)==0){
+            w->created=true;struct stat linked;
+            if(fstatat(w->target_parent,w->target_name,&linked,AT_SYMLINK_NOFOLLOW)<0)error=-errno;
+            else if(!S_ISREG(linked.st_mode)||linked.st_dev!=w->original.st_dev||linked.st_ino!=w->original.st_ino)error=-ESTALE;
+            else w->kind=1;
+        }else if(errno==EEXIST){
+            error=-EEXIST;
+        }else if(errno!=EXDEV&&errno!=EMLINK&&errno!=EPERM&&errno!=EACCES&&errno!=ENOTSUP&&errno!=EOPNOTSUPP&&errno!=EINVAL){
+            error=-errno;
         }
     }
     if(!error&&w->kind!=1){
 #if defined(__linux__)
-        if(!w->durable&&time(NULL)-w->original.st_mtime<30)error=-ENOTSUP;
-        else if(ioctl(w->output,FICLONE,w->input)<0)error=-errno;
+        if(!w->durable&&time(NULL)-w->original.st_mtime<30){error=-ENOTSUP;}
+        else{
+            char staging[64];
+            snprintf(staging,sizeof(staging),".vok.clone.%lu.%llu",(unsigned long)getpid(),
+                (unsigned long long)atomic_fetch_add_explicit(&clone_staging_seq,1,memory_order_relaxed));
+            int output=openat(w->target_parent,staging,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+            if(output<0){error=-errno;}
+            else{
+                if(ioctl(output,FICLONE,w->input)<0)error=-errno;
+                if(!error&&(fchmod(output,w->original.st_mode&0777)<0||(w->durable&&fsync(output)<0)))error=-errno;
+                if(close(output)<0&&!error)error=-errno;
+                if(!error){
+                    if(rename_no_replace(w->target_parent,staging,w->target_parent,w->target_name)<0){
+                        error=-errno;unlinkat(w->target_parent,staging,0);
+                    }else{w->created=true;}
+                }else{unlinkat(w->target_parent,staging,0);}
+            }
+        }
 #else
         error=-ENOTSUP;
 #endif
     }
-    if(!error&&w->output>=0){if(fchmod(w->output,w->original.st_mode&0777)<0||(w->durable&&fsync(w->output)<0))error=-errno;}
     if(!error&&w->durable&&fsync(w->target_parent)<0)error=-errno;
     return error;
 }
@@ -916,18 +954,16 @@ int32_t vok_fs_clone_file(Vok_Resources *resources,Vok_FSCap cap,Vok_FSCap desti
     if(destination!=cap){error=vok_resource_borrow(resources,destination,FS_CAP_KIND,world,0,&target_borrow);if(!error)target_grant=target_borrow.value;}
     if(!error&&(!(source_grant->permissions&VOK_FS_READ)||(target_grant->permissions&(VOK_FS_WRITE|VOK_FS_CREATE))!=(VOK_FS_WRITE|VOK_FS_CREATE)))error=VOK_FS_DENIED;
     if(!error){vok_inputs_note('r',source_grant->fd,from,from_length);vok_inputs_note('w',target_grant->fd,to,to_length);}
-    int source_parent=-1,target_parent=-1,input=-1,output=-1,kind=0;bool created=false;char *source_name=NULL,*target_name=NULL;
+    int source_parent=-1,target_parent=-1,input=-1,kind=0;bool created=false;char *source_name=NULL,*target_name=NULL;
     struct stat original;
     if(!error){source_parent=open_parent(source_grant->fd,work.from,&source_name);if(source_parent<0)error=source_parent;}
     if(!error){target_parent=open_parent(target_grant->fd,work.to,&target_name);if(target_parent<0)error=target_parent;}
     if(!error){input=open_entry(source_parent,source_name,O_RDONLY|O_NOFOLLOW|O_CLOEXEC,0);if(input<0)error=-errno;else if(fstat(input,&original)<0)error=-errno;else if(!S_ISREG(original.st_mode))error=VOK_FS_DENIED;}
-    if(!error){output=openat(target_parent,target_name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);if(output<0)error=-errno;else created=true;}
     if(!error){
-        CloneWork work={input,output,source_parent,target_parent,source_name,target_name,immutable&&(source_grant->permissions&VOK_FS_WRITE),durable,original,created,kind};
+        CloneWork work={input,source_parent,target_parent,source_name,target_name,immutable&&(source_grant->permissions&VOK_FS_WRITE),durable,original,false,0};
         error=offload?offload(offload_state,clone_work,&work):clone_work(&work);
-        output=work.output;created=work.created;kind=work.kind;
+        created=work.created;kind=work.kind;
     }
-    if(output>=0&&close(output)<0&&!error)error=-errno;
     if(error&&created)unlinkat(target_parent,target_name,0);
     if(input>=0)close(input);if(source_parent>=0)close(source_parent);if(target_parent>=0)close(target_parent);
     if(target_borrow.value){int32_t returned=vok_resource_return(resources,&target_borrow);if(!error)error=returned;}
@@ -939,27 +975,7 @@ static int32_t rename_work(void *state){
     {char *from_name=NULL,*to_name=NULL;int source=open_parent(w->source,w->from,&from_name);
         if(source<0)error=source;else{int target=open_parent(w->target,w->to,&to_name);
             if(target<0)error=target;else{
-                int renamed;
-                if(!w->no_replace){renamed=renameat(source,from_name,target,to_name);}
-#if defined(__linux__) && defined(SYS_renameat2)
-                else{renamed=(int)syscall(SYS_renameat2,source,from_name,target,to_name,1u);}
-#elif defined(__APPLE__) && defined(RENAME_EXCL)
-                else{renamed=renameatx_np(source,from_name,target,to_name,RENAME_EXCL);}
-#elif defined(_WIN32)
-                else{renamed=vok_win32_rename(source,from_name,target,to_name,0);}
-#else
-                else{renamed=-1;errno=ENOTSUP;}
-#endif
-                // A filesystem without the no-replace flag (NFS gives EINVAL, others ENOTSUP or ENOSYS) refused every
-                // store publish on an NFS home (a build host, 2026-10-14). A file publishes with link, atomic and no-replace on
-                // every filesystem, then the staging name goes; a directory cannot be linked, and a plain rename refuses
-                // a destination that is not an empty directory. EEXIST stays "someone else published it".
-                if(renamed<0&&w->no_replace&&(errno==EINVAL||errno==ENOTSUP||errno==ENOSYS)){
-                    struct stat staged;
-                    if(fstatat(source,from_name,&staged,AT_SYMLINK_NOFOLLOW)<0){renamed=-1;}
-                    else if(S_ISDIR(staged.st_mode)){renamed=renameat(source,from_name,target,to_name);if(renamed<0&&errno==ENOTEMPTY)errno=EEXIST;}
-                    else{renamed=linkat(source,from_name,target,to_name,0);if(renamed==0)unlinkat(source,from_name,0);}
-                }
+                int renamed=w->no_replace?rename_no_replace(source,from_name,target,to_name):renameat(source,from_name,target,to_name);
                 if(renamed<0)error=-errno;close(target);}close(source);}}
     return error;
 }
