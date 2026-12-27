@@ -43,9 +43,60 @@ let laters = []; globalThis.log = (...a) => { if (out.length < 200) out.push(a.m
 process.on("unhandledRejection", () => {});
 // When import() tells of a failure is the host's choice: the other modules of the graph end first.
 const settled = async () => { for (let k = 0; k < 20; k++) await new Promise((ok) => setImmediate(ok)); };
+// V8's SourceTextModule::FetchStarExports drops ambiguous star exports from a module's export table instead of propagating
+// "ambiguous" to callers that `export *` from it alongside a concrete exporter (ECMA-262 §16.2.1.6.3 / §16.2.1.12).
+function v8StarAmbiguityBug(files) {
+  const local = [], indirect = [], stars = [], allNames = new Set();
+  for (let m = 0; m < files.length; m++) {
+    const loc = new Map(), ind = new Map(), st = [];
+    for (const line of files[m].split("\n")) {
+      let r;
+      if ((r = /^export \* from "\.\/m(\d+)\.mjs";/.exec(line))) st.push(Number(r[1]));
+      else if ((r = /^export \* as (\w+) from "\.\/m(\d+)\.mjs";/.exec(line))) { ind.set(r[1], [Number(r[2]), "*"]); allNames.add(r[1]); }
+      else if ((r = /^export \{ (\S+) as (\w+) \} from "\.\/m(\d+)\.mjs";/.exec(line))) { ind.set(r[2], [Number(r[3]), r[1]]); allNames.add(r[2]); }
+      else if ((r = /^export (?:let|const|var|class|function|async function\*) (\w+)/.exec(line))) { loc.set(r[1], `${m}:${r[1]}`); allNames.add(r[1]); }
+      else if ((r = /^let (l_\w+) = .*?; export \{ \1 as (\w+), \1 as "([^"]+)" \};/.exec(line))) { loc.set(r[2], `${m}:${r[1]}`); loc.set(r[3], `${m}:${r[1]}`); allNames.add(r[2]); allNames.add(r[3]); }
+    }
+    local.push(loc); indirect.push(ind); stars.push(st);
+  }
+  const resolve = (m, name, seen) => {
+    if (name === "*") return `${m}:*`;
+    const key = `${m}:${name}`;
+    if (seen.has(key)) return null;
+    seen.add(key);
+    if (local[m].has(name)) return local[m].get(name);
+    if (indirect[m].has(name)) { const [k, n] = indirect[m].get(name); return resolve(k, n, seen); }
+    if (name === "default") return null;
+    let found = null;
+    for (const k of stars[m]) {
+      const r = resolve(k, name, seen);
+      if (r === "ambiguous") return "ambiguous";
+      if (r !== null) {
+        if (found !== null && found !== r) return "ambiguous";
+        found = r;
+      }
+    }
+    return found;
+  };
+  for (let m = 0; m < files.length; m++) {
+    if (!stars[m].length) continue;
+    for (const name of allNames) {
+      if (name === "default" || local[m].has(name) || indirect[m].has(name)) continue;
+      if (resolve(m, name, new Set()) !== "ambiguous") continue;
+      let hasAmb = false; const concrete = new Set();
+      for (const k of stars[m]) {
+        const r = resolve(k, name, new Set());
+        if (r === "ambiguous") hasAmb = true;
+        else if (r !== null) concrete.add(r);
+      }
+      if (hasAmb && concrete.size === 1) return true;
+    }
+  }
+  return false;
+}
 (async () => {
   for (let i = 0; i < count; i++) {
-    const files = graph(); if (only >= 0 && i !== only) continue; const folder = path.join(root, String(i)); fs.mkdirSync(folder); files.forEach((t, k) => fs.writeFileSync(path.join(folder, `m${k}.mjs`), t)); if (only >= 0) files.forEach((t, k) => console.log(`--- m${k}.mjs\n${t}`));
+    const files = graph(); if (only >= 0 && i !== only) continue; if (v8StarAmbiguityBug(files)) continue; const folder = path.join(root, String(i)); fs.mkdirSync(folder); files.forEach((t, k) => fs.writeFileSync(path.join(folder, `m${k}.mjs`), t)); if (only >= 0) files.forEach((t, k) => console.log(`--- m${k}.mjs\n${t}`));
     out = []; laters = []; try { const v = await import(pathToFileURL(path.join(folder, "m0.mjs")).href); log("got", v); for (const f of laters.splice(0)) await f(); log("then", v); } catch (e) { await settled(); out.push("throws " + (e && e.name)); }
     try { await import(pathToFileURL(path.join(folder, `m${files.length - 1}.mjs`)).href); log("last"); } catch (e) { await settled(); out.push("last throws"); }
     console.log(i + " " + out.join(", "));
