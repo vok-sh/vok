@@ -29,6 +29,7 @@ uintptr_t heap_api(const char *name) {
     ENTRY(vok_heap_lend)
     ENTRY(vok_heap_return)
     ENTRY(vok_heap_payload)
+    ENTRY(vok_heap_same_type)
     ENTRY(vok_heap_destroy)
     ENTRY(vok_heap_hold)
     ENTRY(vok_heap_release_hold)

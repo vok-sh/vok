@@ -93,6 +93,7 @@ int32_t vok_heap_can_destroy(Vok_Heap *); /* nonmutating same owner checks */
 int32_t vok_heap_allocate(Vok_Heap *,Vok_Context *,const Vok_HeapType *,const void *,Vok_Ref *);
 int32_t vok_heap_read(Vok_Heap *,Vok_Ref,const Vok_HeapType *,const void **value,const Vok_HeapType **actual);
 int32_t vok_heap_payload(Vok_Heap *,Vok_Ref,const Vok_HeapType *,void **output);
+int32_t vok_heap_same_type(Vok_Heap *,const Vok_HeapType *actual,const Vok_HeapType *expected);
 /* The exact schema of an object (immutable metadata, borrowed). */
 int32_t vok_heap_type_of(Vok_Heap *,Vok_Ref,const Vok_HeapType **);
 /* VALUE replaces the object's value, as allocate takes it; the old value is
