@@ -1,0 +1,665 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Live E2E proof for `vok agent mcp --http --code FOLDER` (Vok MCP):
+// 1. CLI routing, flag validation, and mode-0600 `--token-file` checks.
+// 2. Loopback HTTP mode: mode-0600 `mcp-token` (auto-generated and `--token-file`), `/health`, 401 challenge,
+//    authenticated `initialize` ("vok-mcp"), `tools/list` (6 coding tools), sandboxed `open`/`look` via `--code-worker`,
+//    and clean SIGTERM drain + lock release.
+// 3. Outside origin (`--public-url`): static bearer disabled, RFC 9728/8414/9207 discovery, DCR (`vmc_`),
+//    mode-0600 `oauth-pairing` bound PIN, PKCE S256 token exchange, authenticated sandboxed tool call, pairing cleanup.
+// 4. Existing Gemini `oauth-state.json` v2 (`scope: "deskact:tools"`, `owner: "user"`, `clientId: "dac_..."`,
+//    `resource: "https://code-gemini.example.test"`) working immediately without re-sign-in, rotating via refresh token
+//    while preserving `scope: "deskact:tools"` and `owner: "user"` across restart, and rejecting unknown `dac_` clients.
+import {expect, test} from "vok/test";
+import * as Crypto from "vok/crypto";
+import * as Http from "vok/http";
+import * as Json from "vok/json";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import * as Text from "vok/text";
+import {Child, TERM, spawnOptions} from "vok/system";
+import * as Sandbox from "@vok/ai/agent/sandbox";
+import * as McpCli from "../../../tools/agent/mcp_cli.vok";
+
+const SIGKILL: i64 = 9;
+const builtBinRef = Memory.create<string>("");
+
+function sandboxTempDir(prefix: string): string {
+    const made = sys.realPath(sys.makeTempDir(prefix)!)!;
+    if (!made.startsWith("/dev/")) { return made; }
+    void sys.removeTree(made).maybe();
+    const alt = `/tmp/${prefix}${Text.hexEncode(sys.randomBytes(8)!)}`;
+    sys.makeDirectories(alt)!;
+    return sys.realPath(alt)!;
+}
+
+function buildAgentBin(): string {
+    const cached = Memory.load(builtBinRef);
+    if (cached !== "" && sys.exists(cached)) { return cached; }
+    const dir = sandboxTempDir("vok-mcp-http-bin-");
+    const bin = `${dir}/vok-agent`;
+    const cli = sys.environment("VOK_CLI") ?? "bin/vok";
+    const res = sys.ranBounded(
+        cli, ["build", "--fast", "-o", bin, "tools/agent/main.vok"],
+        spawnOptions(), undefined, { milliseconds: 120000, outputBytes: 1048576 }
+    )!;
+    expect(res.code).toBe(0);
+    Memory.store(builtBinRef, bin);
+    return bin;
+}
+
+function pkceChallenge(verifier: string): string {
+    return Text.base64UrlEncode(Crypto.sha256(utf8(verifier))).replaceAll("=", "");
+}
+
+function sha256Hex(raw: string): string {
+    return Text.hexEncode(Crypto.sha256(utf8(raw)));
+}
+
+function extractHidden(html: string, fieldName: string): string {
+    const marker = `name="${fieldName}" value="`;
+    const at = html.byteIndexOf(marker);
+    if (at < 0) { return ""; }
+    const start = at + marker.byteLength;
+    const end = html.byteIndexOf(`"`, start);
+    return end > start ? html.byteSlice(start, end) : "";
+}
+
+function parseKvLine(body: string, key: string): string {
+    const prefix = `${key}=`;
+    for (const line of body.split("\n")) {
+        const clean = line.trim();
+        if (clean.startsWith(prefix)) {
+            return clean.byteSlice(prefix.byteLength, clean.byteLength);
+        }
+    }
+    return "";
+}
+
+function extractQueryParam(url: string, key: string): string {
+    const qAt = url.byteIndexOf("?");
+    if (qAt < 0) { return ""; }
+    const qs = url.byteSlice(qAt + 1, url.byteLength);
+    for (const part of qs.split("&")) {
+        const eq = part.byteIndexOf("=");
+        if (eq > 0 && part.byteSlice(0, eq) === key) {
+            return Http.decode(part.byteSlice(eq + 1, part.byteLength), false) ?? "";
+        }
+    }
+    return "";
+}
+
+function parseListeningPort(stderrText: string): i64 {
+    const marker = "listening on http://";
+    const at = stderrText.byteIndexOf(marker);
+    if (at < 0) { return -1; }
+    const after = stderrText.byteSlice(at + marker.byteLength, stderrText.byteLength);
+    const slash = after.byteIndexOf("/mcp");
+    if (slash <= 0) { return -1; }
+    const hostPort = after.byteSlice(0, slash);
+    const parts = hostPort.split(":");
+    if (parts.length < 2) { return -1; }
+    return Text.parseInt(parts[parts.length - 1]) ?? -1;
+}
+
+type LiveServer = {
+    child: Child;
+    port: i64;
+    stderrRef: Ref<string>;
+    drainTask: Task.Task<bool>;
+};
+
+function spawnHttpCodeServer(agentBin: string, args: Vec<string>, extraEnv: Vec<string> = []): LiveServer {
+    let opts = spawnOptions();
+    opts.stdout = { kind: "pipe" };
+    opts.stderr = { kind: "pipe" };
+    opts.stdin = { kind: "pipe" };
+    opts.environment = extraEnv;
+    opts.inheritEnvironment = true;
+    const child = sys.spawn(agentBin, args, opts)!;
+    const stderrRef = Memory.create<string>("");
+    const portCell = Task.cell<i64>(0);
+    const errStream = child.stderr()!;
+    const drainTask = Task.spawn((): bool => {
+        try {
+            while (true) {
+                const chunk = errStream.read(4096);
+                if (chunk.length === 0) { break; }
+                const piece = string(chunk);
+                const full = Memory.update(stderrRef, (cur: mut string): string => {
+                    cur = cur + piece;
+                    return cur;
+                });
+                if (portCell.load() <= 0) {
+                    const p = parseListeningPort(full);
+                    if (p > 0) { portCell.store(p); }
+                }
+            }
+        } catch { /* pipe closed */ }
+        if (portCell.load() <= 0) { portCell.store(-1); }
+        return true;
+    });
+    const deadline = Task.now() + 15000;
+    while (portCell.load() === 0 && Task.now() < deadline) {
+        const v = portCell.version();
+        const left = deadline - Task.now();
+        if (left <= 0) { break; }
+        void portCell.wait(v, Math.minI64(left, 200));
+    }
+    const port = portCell.load();
+    if (port <= 0) {
+        const logs = Memory.load(stderrRef);
+        try { void child.kill(SIGKILL); } catch {}
+        try { void child.wait(); } catch {}
+        Task.ended(drainTask);
+        expect(`server failed to start (port=${port}): ${logs}`).toBe("started");
+    }
+    return { child, port, stderrRef, drainTask };
+}
+
+function stopLiveServer(srv: LiveServer): { exited: bool; code: i64; elapsedMs: i64 } {
+    const done = Memory.create<bool>(false);
+    const codeRef = Memory.create<i64>(-1);
+    const endMs = Memory.create<i64>(0);
+    const waiter = Task.spawn((): bool => {
+        try {
+            const st = srv.child.wait();
+            Memory.store(codeRef, st.exitCode());
+        } catch {
+            Memory.store(codeRef, -1);
+        }
+        Memory.store(endMs, Task.now());
+        Memory.store(done, true);
+        return true;
+    });
+    const t0 = Task.now();
+    try { void srv.child.kill(TERM); } catch {}
+    const deadline = t0 + 3500;
+    while (!Memory.load(done) && Task.now() < deadline) {
+        Task.sleep(20);
+    }
+    const exited = Memory.load(done);
+    const elapsedMs = exited ? (Memory.load(endMs) - t0) : (Task.now() - t0);
+    if (!exited) {
+        try { void srv.child.kill(SIGKILL); } catch {}
+    }
+    Task.ended(waiter);
+    Task.ended(srv.drainTask);
+    return { exited, code: Memory.load(codeRef), elapsedMs };
+}
+
+function httpReq(port: i64, method: string, path: string, headers: Vec<Http.Header>, body: bytes = b""): Http.Response {
+    let raw = `${method} ${path} HTTP/1.1\r\n`;
+    for (const h of headers) { raw += `${h.name}: ${h.value}\r\n`; }
+    raw += `Content-Length: ${body.length}\r\nConnection: close\r\n\r\n`;
+    using s = sys.connect("127.0.0.1", port)!;
+    void s.write(utf8(raw))!;
+    if (body.length > 0) { void s.write(body)!; }
+    let buf = b"";
+    while (true) {
+        const chunk = s.read(65536)!;
+        if (chunk.length === 0) { break; }
+        buf += chunk;
+    }
+    const text = string(buf);
+    const sep = text.byteIndexOf("\r\n\r\n");
+    const head = sep >= 0 ? text.byteSlice(0, sep) : text;
+    const respBody = sep >= 0 ? buf.slice(sep + 4, buf.length) : b"";
+    const lines = head.split("\r\n");
+    const statusLine = lines.length > 0 ? lines[0] : "";
+    const sp1 = statusLine.byteIndexOf(" ");
+    const sp2 = sp1 >= 0 ? statusLine.byteIndexOf(" ", sp1 + 1) : -1;
+    const codeStr = sp1 >= 0 ? statusLine.byteSlice(sp1 + 1, sp2 > sp1 ? sp2 : statusLine.byteLength) : "0";
+    const status = Text.parseInt(codeStr) ?? 0;
+    let respHeaders: Vec<Http.Header> = [];
+    for (let i: i64 = 1; i < lines.length; i += 1) {
+        const col = lines[i].byteIndexOf(":");
+        if (col > 0) {
+            respHeaders.push({
+                name: lines[i].byteSlice(0, col).trim().asciiLowerCase(),
+                value: lines[i].byteSlice(col + 1, lines[i].byteLength).trim()
+            });
+        }
+    }
+    return { status, headers: respHeaders, body: respBody };
+}
+
+test("mcp_cli: routing, flag parsing, and mode-0600 token-file validation", () => {
+    // Invocation dispatch keeps natural-language chat tasks untouched while catching all server flags.
+    expect(McpCli.isMcpInvocation(["mcp"])).toBe(true);
+    expect(McpCli.isMcpInvocation(["mcp", "--http", "--code", "/tmp/ws"])).toBe(true);
+    expect(McpCli.isMcpInvocation(["mcp", "--code=/tmp/ws", "--http"])).toBe(true);
+    expect(McpCli.isMcpInvocation(["mcp", "--code-worker"])).toBe(true);
+    expect(McpCli.isMcpInvocation(["mcp", "--help"])).toBe(true);
+    expect(McpCli.isMcpInvocation(["mcp", "serve", "--root", "/tmp/ws"])).toBe(true);
+    expect(McpCli.isMcpInvocation(["mcp", "server", "is", "broken"])).toBe(false);
+    expect(McpCli.isMcpInvocation(["other"])).toBe(false);
+
+    // Full HTTP flag set parses cleanly with both space and '=' syntax.
+    const opts = McpCli.parseServeArgs([
+        "--http", "--code", "/tmp/ws", "--bind", "127.0.0.1", "--port=8791",
+        "--public-url", "https://Code-Test.Example.com/", "--state-dir", "/tmp/state",
+        "--read", "/usr", "--read=/opt/llvm", "--jobs", "8", "--memory", "4096",
+        "--processes", "256", "--disk", "1024", "--workspace-disk", "2048", "--total-disk", "8192",
+        "--token-file", "/tmp/tok", "--accept-scope", "custom:scope"
+    ], false)!;
+    expect(opts.http).toBe(true);
+    expect(opts.root).toBe("/tmp/ws");
+    expect(opts.bind).toBe("127.0.0.1");
+    expect(opts.port).toBe(8791);
+    expect(opts.publicUrl).toBe("https://code-test.example.com");
+    expect(opts.stateDir).toBe("/tmp/state");
+    expect(opts.reads).toEqual(["/usr", "/opt/llvm"]);
+    expect(opts.jobs!).toBe(8);
+    expect(opts.memoryMb!).toBe(4096);
+    expect(opts.processes!).toBe(256);
+    expect(opts.diskMb!).toBe(1024);
+    expect(opts.workspaceDiskMb!).toBe(2048);
+    expect(opts.totalDiskMb!).toBe(8192);
+    expect(opts.tokenFile).toBe("/tmp/tok");
+    expect(opts.acceptScopes).toEqual(["custom:scope"]);
+
+    // Worker mode standalone only.
+    expect(McpCli.parseServeArgs(["--code-worker"], false)!.worker).toBe(true);
+    expect(McpCli.parseServeArgs(["--worker"], true)!.worker).toBe(true);
+
+    const expectErr = (args: Vec<string>, needle: string, dotDefault: bool = false): void => {
+        let err = "";
+        try { void McpCli.parseServeArgs(args, dotDefault); } catch (why) { err = why; }
+        expect(err).toContain(needle);
+    };
+    expectErr(["--http"], "--code FOLDER");
+    expectErr(["--http", "--code", "/tmp/ws", "--token", "secret"], "--token-file");
+    expectErr(["--code", "/tmp/ws", "--port", "8765"], "require --http");
+    expectErr(["--http", "--stdio", "--code", "/tmp/ws"], "cannot combine");
+    expectErr(["--code-worker", "--http"], "takes no other flags");
+    expectErr(["--http", "--code", "/tmp/ws", "--port", "70000"], "0 and 65535");
+    expectErr(["--http", "--code", "/tmp/ws", "--jobs", "0"], "positive integer");
+    expectErr(["--http", "--code", "/tmp/ws", "--public-url", "https://mcp.example.com/mcp"], "without a path");
+    expectErr(["--http", "--code", "/tmp/ws", "--accept-scope", "bad scope"], "invalid scope");
+
+    // Token file validation enforces mode 0600, regular file, non-empty, single line.
+    const tmp = sandboxTempDir("vok-mcp-tokfile-");
+    try {
+        const good = `${tmp}/good-tok`;
+        using d = sys.directory(tmp)!;
+        void d.replaceSecret("good-tok", utf8("tok-secret-value-123\n"))!;
+        expect(McpCli.readTokenFile(good)!).toBe("tok-secret-value-123");
+
+        const badMode = `${tmp}/world-tok`;
+        sys.replaceFile(badMode, utf8("tok-world\n"), false)!;
+        expect(sys.run("chmod", ["644", badMode])!.status.exitCode()).toBe(0);
+        let modeErr = "";
+        try { void McpCli.readTokenFile(badMode); } catch (why) { modeErr = why; }
+        expect(modeErr).toContain("chmod 600");
+
+        const multi = `${tmp}/multi-tok`;
+        void d.replaceSecret("multi-tok", utf8("line1\nline2\n"))!;
+        let multiErr = "";
+        try { void McpCli.readTokenFile(multi); } catch (why) { multiErr = why; }
+        expect(multiErr).toContain("single line");
+    } finally {
+        void sys.removeTree(tmp).maybe();
+    }
+});
+
+test("live E2E: loopback --http --code writes 0600 bearer, honors --token-file, serves sandboxed tools, drains on SIGTERM", () => {
+    if (!Sandbox.hasBubblewrap()) { return; }
+    const bin = buildAgentBin();
+    const tmp = sandboxTempDir("vok-mcp-http-loop-");
+    const root = `${tmp}/root`;
+    const stateDir = `${tmp}/state`;
+    const slotsDir = `${tmp}/slots`;
+    sys.makeDirectories(`${root}/demo/src`)!;
+    sys.makeDirectories(slotsDir)!;
+    sys.replaceFile(`${root}/demo.md`, utf8("Fix the greeting.\n"), false)!;
+    sys.replaceFile(`${root}/demo/src/hello.txt`, utf8("hello-vok-mcp\n"), false)!;
+
+    const srv = spawnHttpCodeServer(bin, [
+        "mcp", "--http", "--code", root, "--bind", "127.0.0.1", "--port", "0", "--state-dir", stateDir
+    ], [`VOK_SLOTS_DIR=${slotsDir}`, "VOK_LOCAL_SLOTS=4"]);
+    try {
+        // Loopback mode writes mode-0600 mcp-token automatically.
+        const tokPath = `${stateDir}/mcp-token`;
+        expect(sys.exists(tokPath)).toBe(true);
+        const st = sys.stat(tokPath, false)!;
+        expect(st.mode & 63).toBe(0);
+        const token = string(sys.readFile(tokPath)!).trim();
+        expect(token.byteLength >= 32).toBe(true);
+
+        // /health reports vok-mcp and 6 coding tools.
+        const health = httpReq(srv.port, "GET", "/health", [{ name: "host", value: `127.0.0.1:${srv.port}` }]);
+        expect(health.status).toBe(200);
+        expect(string(health.body)).toContain(`"service":"vok-mcp"`);
+        expect(string(health.body)).toContain(`"tools":6`);
+
+        // Unauthenticated POST /mcp returns 401 with PRM + scope.
+        const unauth = httpReq(srv.port, "POST", "/mcp", [
+            { name: "host", value: `127.0.0.1:${srv.port}` },
+            { name: "content-type", value: "application/json" }
+        ], utf8(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`));
+        expect(unauth.status).toBe(401);
+        expect(Http.header(unauth.headers, "www-authenticate") ?? "").toContain(`scope="mcp:tools"`);
+
+        const authHeaders: Vec<Http.Header> = [
+            { name: "host", value: `127.0.0.1:${srv.port}` },
+            { name: "content-type", value: "application/json" },
+            { name: "authorization", value: `Bearer ${token}` }
+        ];
+        // Initialize identifies as "vok-mcp".
+        const initRes = httpReq(srv.port, "POST", "/mcp", authHeaders,
+            utf8(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"e2e","version":"1"}}}`));
+        expect(initRes.status).toBe(200);
+        expect(string(initRes.body)).toContain(`"name":"vok-mcp"`);
+
+        // tools/list returns the 6 coding tools only.
+        const listRes = httpReq(srv.port, "POST", "/mcp", authHeaders,
+            utf8(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`));
+        expect(listRes.status).toBe(200);
+        const listBody = string(listRes.body);
+        expect(listBody).toContain(`"open"`);
+        expect(listBody).toContain(`"look"`);
+        expect(listBody).toContain(`"change"`);
+        expect(listBody).not.toContain(`"browser_`);
+
+        // Live sandboxed worker (`["mcp", "--code-worker"]`) executes `open` and `look`.
+        const openRes = httpReq(srv.port, "POST", "/mcp", authHeaders,
+            utf8(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"open","arguments":{"workspace":"demo"}}}`));
+        expect(openRes.status).toBe(200);
+        expect(string(openRes.body)).toContain("Fix the greeting.");
+        expect(string(openRes.body)).toContain("src/hello.txt");
+
+        const lookRes = httpReq(srv.port, "POST", "/mcp", authHeaders,
+            utf8(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"look","arguments":{"workspace":"demo","read":["src/hello.txt"]}}}`));
+        expect(lookRes.status).toBe(200);
+        expect(string(lookRes.body)).toContain("hello-vok-mcp");
+    } finally {
+        const stop = stopLiveServer(srv);
+        expect(stop.exited).toBe(true);
+        expect(stop.code).toBe(0);
+    }
+
+    // Second run with explicit mode-0600 `--token-file` honors the caller-supplied token.
+    const customTokFile = `${tmp}/custom-token`;
+    using d = sys.directory(tmp)!;
+    void d.replaceSecret("custom-token", utf8("custom-loopback-bearer-token-0123456789\n"))!;
+    const stateDir2 = `${tmp}/state2`;
+    const srv2 = spawnHttpCodeServer(bin, [
+        "mcp", "--http", "--code", root, "--bind", "127.0.0.1", "--port", "0",
+        "--state-dir", stateDir2, "--token-file", customTokFile
+    ], [`VOK_SLOTS_DIR=${slotsDir}`, "VOK_LOCAL_SLOTS=4"]);
+    try {
+        expect(string(sys.readFile(`${stateDir2}/mcp-token`)!).trim()).toBe("custom-loopback-bearer-token-0123456789");
+        const okRes = httpReq(srv2.port, "POST", "/mcp", [
+            { name: "host", value: `127.0.0.1:${srv2.port}` },
+            { name: "content-type", value: "application/json" },
+            { name: "authorization", value: "Bearer custom-loopback-bearer-token-0123456789" }
+        ], utf8(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`));
+        expect(okRes.status).toBe(200);
+        expect(string(okRes.body)).toContain(`"open"`);
+    } finally {
+        const stop2 = stopLiveServer(srv2);
+        expect(stop2.exited).toBe(true);
+        expect(stop2.code).toBe(0);
+        void sys.removeTree(tmp).maybe();
+    }
+});
+
+test("live E2E: outside origin enforces OAuth 2.1 + PKCE S256 + mode-0600 bound PIN (static bearer disabled)", () => {
+    if (!Sandbox.hasBubblewrap()) { return; }
+    const bin = buildAgentBin();
+    const tmp = sandboxTempDir("vok-mcp-http-out-");
+    const root = `${tmp}/root`;
+    const stateDir = `${tmp}/state`;
+    const slotsDir = `${tmp}/slots`;
+    const origin = "https://code-out.example.test";
+    const hostHdr = "code-out.example.test";
+    sys.makeDirectories(`${root}/ws-out`)!;
+    sys.makeDirectories(slotsDir)!;
+    sys.replaceFile(`${root}/ws-out/README.md`, utf8("outside-oauth-ok\n"), false)!;
+
+    // Even if `--token-file` is passed, outside origin MUST disable static bearer tokens.
+    using d = sys.directory(tmp)!;
+    void d.replaceSecret("ignored-tok", utf8("must-not-work-outside-0123456789\n"))!;
+    const srv = spawnHttpCodeServer(bin, [
+        "mcp", "--http", "--code", root, "--bind", "127.0.0.1", "--port", "0",
+        "--public-url", origin, "--state-dir", stateDir, "--token-file", `${tmp}/ignored-tok`
+    ], [`VOK_SLOTS_DIR=${slotsDir}`, "VOK_LOCAL_SLOTS=4", "VOK_MCP_OWNER=alice"]);
+    try {
+        expect(sys.exists(`${stateDir}/mcp-token`)).toBe(false);
+
+        // Static token is rejected on outside origin.
+        const rejectedStatic = httpReq(srv.port, "POST", "/mcp", [
+            { name: "host", value: hostHdr },
+            { name: "content-type", value: "application/json" },
+            { name: "authorization", value: "Bearer must-not-work-outside-0123456789" }
+        ], utf8(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`));
+        expect(rejectedStatic.status).toBe(401);
+
+        // RFC 9728 PRM & RFC 8414 / 9207 AS metadata advertise the public origin.
+        const prm = httpReq(srv.port, "GET", "/.well-known/oauth-protected-resource/mcp", [{ name: "host", value: hostHdr }]);
+        expect(prm.status).toBe(200);
+        expect(string(prm.body)).toContain(`"resource":"${origin}/mcp"`);
+        const asMeta = httpReq(srv.port, "GET", "/.well-known/oauth-authorization-server", [{ name: "host", value: hostHdr }]);
+        expect(asMeta.status).toBe(200);
+        expect(string(asMeta.body)).toContain(`"issuer":"${origin}"`);
+        expect(string(asMeta.body)).toContain(`"authorization_response_iss_parameter_supported":true`);
+
+        // 1. Dynamic Client Registration -> vmc_...
+        const redirectUri = "http://127.0.0.1:19876/cb";
+        const reg = httpReq(srv.port, "POST", "/oauth/register", [
+            { name: "host", value: hostHdr },
+            { name: "content-type", value: "application/json" }
+        ], utf8(`{"client_name":"Outside Agent","redirect_uris":["${redirectUri}"]}`));
+        expect(reg.status).toBe(201);
+        const cid = Json.parse(string(reg.body))!.field("client_id").text();
+        expect(cid.startsWith("vmc_")).toBe(true);
+
+        // 2. GET /oauth/authorize -> writes mode-0600 oauth-pairing bound to (cid, redirectUri).
+        const verifier = "outside-e2e-pkce-verifier-0123456789abcdef0123456789abcdef";
+        const challenge = pkceChallenge(verifier);
+        const authPath = `/oauth/authorize?client_id=${Http.encode(cid)}&redirect_uri=${Http.encode(redirectUri)}&response_type=code&code_challenge=${Http.encode(challenge)}&code_challenge_method=S256&scope=mcp%3Atools&resource=${Http.encode(`${origin}/mcp`)}&state=st42`;
+        const getAuth = httpReq(srv.port, "GET", authPath, [{ name: "host", value: hostHdr }]);
+        expect(getAuth.status).toBe(200);
+        const nonce = extractHidden(string(getAuth.body), "consent_nonce");
+        expect(nonce !== "").toBe(true);
+
+        const pairPath = `${stateDir}/oauth-pairing`;
+        expect(sys.exists(pairPath)).toBe(true);
+        expect(sys.stat(pairPath, false)!.mode & 63).toBe(0);
+        const pairBody = string(sys.readFile(pairPath)!);
+        expect(parseKvLine(pairBody, "client_id")).toBe(cid);
+        expect(parseKvLine(pairBody, "redirect_uri")).toBe(redirectUri);
+        const pin = parseKvLine(pairBody, "pin");
+        expect(pin.byteLength >= 8).toBe(true);
+
+        // 3. POST /oauth/authorize with bound PIN -> 302 with code + state + iss, and clears oauth-pairing.
+        const form = `client_id=${Http.encode(cid)}&redirect_uri=${Http.encode(redirectUri)}&state=st42&code_challenge=${Http.encode(challenge)}&code_challenge_method=S256&scope=mcp%3Atools&resource=${Http.encode(`${origin}/mcp`)}&consent_nonce=${Http.encode(nonce)}&pairing_code=${Http.encode(pin)}`;
+        const postAuth = httpReq(srv.port, "POST", "/oauth/authorize", [
+            { name: "host", value: hostHdr },
+            { name: "origin", value: origin },
+            { name: "content-type", value: "application/x-www-form-urlencoded" }
+        ], utf8(form));
+        expect(postAuth.status).toBe(302);
+        const loc = Http.header(postAuth.headers, "location") ?? "";
+        const authCode = extractQueryParam(loc, "code");
+        expect(authCode.startsWith("vma_")).toBe(true);
+        expect(extractQueryParam(loc, "state")).toBe("st42");
+        expect(extractQueryParam(loc, "iss")).toBe(origin);
+        expect(sys.exists(pairPath)).toBe(false);
+
+        // 4. POST /oauth/token with PKCE verifier -> 200 with vmt_/vmtr_ tokens.
+        const tokRes = httpReq(srv.port, "POST", "/oauth/token", [
+            { name: "host", value: hostHdr },
+            { name: "content-type", value: "application/x-www-form-urlencoded" }
+        ], utf8(`grant_type=authorization_code&code=${Http.encode(authCode)}&redirect_uri=${Http.encode(redirectUri)}&client_id=${Http.encode(cid)}&code_verifier=${Http.encode(verifier)}&resource=${Http.encode(`${origin}/mcp`)}`));
+        expect(tokRes.status).toBe(200);
+        const tokDoc = Json.parse(string(tokRes.body))!;
+        const accessTok = tokDoc.field("access_token").text();
+        expect(accessTok.startsWith("vmt_")).toBe(true);
+        expect(tokDoc.field("scope").text()).toBe("mcp:tools");
+
+        // 5. Authenticated /mcp call succeeds inside sandboxed workspace.
+        const openRes = httpReq(srv.port, "POST", "/mcp", [
+            { name: "host", value: hostHdr },
+            { name: "content-type", value: "application/json" },
+            { name: "authorization", value: `Bearer ${accessTok}` }
+        ], utf8(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"look","arguments":{"workspace":"ws-out","read":["README.md"]}}}`));
+        expect(openRes.status).toBe(200);
+        expect(string(openRes.body)).toContain("outside-oauth-ok");
+
+        // Persisted oauth-state.json binds owner=alice.
+        const stateText = string(sys.readFile(`${stateDir}/oauth-state.json`)!);
+        expect(stateText).toContain(`"owner":"alice"`);
+    } finally {
+        const stop = stopLiveServer(srv);
+        expect(stop.exited).toBe(true);
+        expect(stop.code).toBe(0);
+        void sys.removeTree(tmp).maybe();
+    }
+});
+
+test("live E2E: existing Gemini oauth-state.json v2 (scope deskact:tools, owner user, dac_ client) works without re-sign-in", () => {
+    if (!Sandbox.hasBubblewrap()) { return; }
+    const bin = buildAgentBin();
+    const tmp = sandboxTempDir("vok-mcp-http-gemv2-");
+    const root = `${tmp}/root`;
+    const stateDir = `${tmp}/profile`;
+    const slotsDir = `${tmp}/slots`;
+    const origin = "https://code-gemini.example.test";
+    const hostHdr = "code-gemini.example.test";
+    sys.makeDirectories(`${root}/gem-ws`)!;
+    sys.makeDirectories(stateDir)!;
+    sys.makeDirectories(slotsDir)!;
+    sys.replaceFile(`${root}/gem-ws/NOTE.md`, utf8("gemini-v2-grant-reused\n"), false)!;
+
+    // Seed a legacy v2 oauth-state.json (mode 0600) with scope="deskact:tools", owner="user", and clientId="dac_...".
+    const now = sys.time();
+    const existingAccess = "dat_existing_gemini_access_token_0123456789abcdef";
+    const existingRefresh = "datr_existing_gemini_refresh_token_0123456789abcdef";
+    const clientId = "dac_5ad605ffb4ec21b7";
+    const v2Json = Json.stringify({
+        kind: "object",
+        keys: ["version", "clients", "grants"],
+        values: [
+            Json.ofInteger(2),
+            {
+                kind: "array",
+                items: [{
+                    kind: "object",
+                    keys: ["clientId", "clientName", "redirectUris", "createdAtMs"],
+                    values: [
+                        { kind: "string", value: clientId },
+                        { kind: "string", value: "Google Gemini" },
+                        { kind: "array", items: [{ kind: "string", value: "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-test" }] },
+                        Json.ofInteger(now - 60000)
+                    ]
+                }]
+            },
+            {
+                kind: "array",
+                items: [{
+                    kind: "object",
+                    keys: [
+                        "id", "tokenHash", "refreshHash", "scope", "resource", "owner", "clientId", "clientName",
+                        "vendorSlug", "pairedAtMs", "lastUsedAtMs", "expiresAtMs", "refreshExpiresAtMs", "grant", "spent"
+                    ],
+                    values: [
+                        { kind: "string", value: "ts_bc97d888e4ff584e" },
+                        { kind: "string", value: sha256Hex(existingAccess) },
+                        { kind: "string", value: sha256Hex(existingRefresh) },
+                        { kind: "string", value: "deskact:tools" },
+                        { kind: "string", value: origin },
+                        { kind: "string", value: "user" },
+                        { kind: "string", value: clientId },
+                        { kind: "string", value: "Google Gemini" },
+                        { kind: "string", value: "gemini" },
+                        Json.ofInteger(now - 60000),
+                        Json.ofInteger(now - 60000),
+                        Json.ofInteger(now + 86400000),
+                        Json.ofInteger(now + 2592000000),
+                        { kind: "string", value: "ts_bc97d888e4ff584e" },
+                        { kind: "array", items: [] }
+                    ]
+                }]
+            }
+        ]
+    });
+    using sd = sys.directory(stateDir)!;
+    void sd.replaceSecret("oauth-state.json", utf8(`${v2Json}\n`))!;
+
+    let rotatedAccess = "";
+    const srv1 = spawnHttpCodeServer(bin, [
+        "mcp", "--http", "--code", root, "--bind", "127.0.0.1", "--port", "0",
+        "--public-url", origin, "--state-dir", stateDir
+    ], [`VOK_SLOTS_DIR=${slotsDir}`, "VOK_LOCAL_SLOTS=4", "VOK_MCP_OWNER=user"]);
+    try {
+        // 1. Existing Gemini access token works immediately without re-sign-in and claims workspace under person:user.
+        const look1 = httpReq(srv1.port, "POST", "/mcp", [
+            { name: "host", value: hostHdr },
+            { name: "content-type", value: "application/json" },
+            { name: "authorization", value: `Bearer ${existingAccess}` }
+        ], utf8(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"look","arguments":{"workspace":"gem-ws","read":["NOTE.md"]}}}`));
+        expect(look1.status).toBe(200);
+        expect(string(look1.body)).toContain("gemini-v2-grant-reused");
+
+        // 2. Unregistered legacy `dac_` client ID is rejected by `knownClientPrefixes: ["vmc_", "dac_"]`.
+        const badClient = httpReq(srv1.port, "GET",
+            `/oauth/authorize?client_id=dac_unregistered9999&redirect_uri=${Http.encode("http://127.0.0.1:9999/cb")}&response_type=code&code_challenge=${Http.encode(pkceChallenge("verifier-bad-client-0123456789abcdef0123456789"))}&code_challenge_method=S256`,
+            [{ name: "host", value: hostHdr }]);
+        expect(badClient.status).toBe(400);
+        expect(string(badClient.body)).toContain("Unknown or expired OAuth client");
+
+        // 3. Refresh token rotates cleanly while preserving scope="deskact:tools" and owner="user".
+        const refRes = httpReq(srv1.port, "POST", "/oauth/token", [
+            { name: "host", value: hostHdr },
+            { name: "content-type", value: "application/x-www-form-urlencoded" }
+        ], utf8(`grant_type=refresh_token&refresh_token=${Http.encode(existingRefresh)}&client_id=${Http.encode(clientId)}`));
+        expect(refRes.status).toBe(200);
+        const refDoc = Json.parse(string(refRes.body))!;
+        rotatedAccess = refDoc.field("access_token").text();
+        expect(rotatedAccess !== "" && rotatedAccess !== existingAccess).toBe(true);
+        expect(refDoc.field("scope").text()).toBe("deskact:tools");
+
+        // 4. Rotated token still accesses the same `person:user`-owned workspace.
+        const look2 = httpReq(srv1.port, "POST", "/mcp", [
+            { name: "host", value: hostHdr },
+            { name: "content-type", value: "application/json" },
+            { name: "authorization", value: `Bearer ${rotatedAccess}` }
+        ], utf8(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"open","arguments":{"workspace":"gem-ws"}}}`));
+        expect(look2.status).toBe(200);
+        expect(string(look2.body)).toContain("NOTE.md");
+    } finally {
+        const stop1 = stopLiveServer(srv1);
+        expect(stop1.exited).toBe(true);
+        expect(stop1.code).toBe(0);
+    }
+
+    // 5. After server restart, persisted oauth-state.json v2 keeps scope="deskact:tools", owner="user", clientId="dac_...",
+    //    and the rotated token works immediately without re-sign-in.
+    const persisted = string(sys.readFile(`${stateDir}/oauth-state.json`)!);
+    expect(persisted).toContain(`"version":2`);
+    expect(persisted).toContain(`"scope":"deskact:tools"`);
+    expect(persisted).toContain(`"owner":"user"`);
+    expect(persisted).toContain(`"clientId":"${clientId}"`);
+
+    const srv2 = spawnHttpCodeServer(bin, [
+        "mcp", "--http", "--code", root, "--bind", "127.0.0.1", "--port", "0",
+        "--public-url", origin, "--state-dir", stateDir
+    ], [`VOK_SLOTS_DIR=${slotsDir}`, "VOK_LOCAL_SLOTS=4", "VOK_MCP_OWNER=user"]);
+    try {
+        const look3 = httpReq(srv2.port, "POST", "/mcp", [
+            { name: "host", value: hostHdr },
+            { name: "content-type", value: "application/json" },
+            { name: "authorization", value: `Bearer ${rotatedAccess}` }
+        ], utf8(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"look","arguments":{"workspace":"gem-ws","read":["NOTE.md"]}}}`));
+        expect(look3.status).toBe(200);
+        expect(string(look3.body)).toContain("gemini-v2-grant-reused");
+    } finally {
+        const stop2 = stopLiveServer(srv2);
+        expect(stop2.exited).toBe(true);
+        expect(stop2.code).toBe(0);
+        void sys.removeTree(tmp).maybe();
+    }
+});

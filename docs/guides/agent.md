@@ -168,18 +168,32 @@ each call; what a server answers is treated as data, not as instructions. A serv
 not the session. Use `/mcp` in a conversation (or `/doctor` / `--doctor`) to see live MCP server status, tool counts,
 and pending project consent. Over ACP the agent also uses the servers that the editor names.
 
-## Lend your computer's coding tools to another agent
+## Lend your computer's coding tools to another agent (Vok MCP)
 
-`vok agent mcp serve --root DIR` is an MCP server over stdio with six tools, made for few steps (Linux, needs
-bubblewrap): `open` (the job, the project's `AGENTS.md`, how to check and test, git status, a map), `look` (searches
-and file ranges at once), `change` (edits in many files, all or none, then check and test commands), `run` (commands
-in parallel), `wait` and `plan`. Each call names a `workspace`, a folder of its own below `DIR`; a file
-`DIR/WORKSPACE.md` or `DIR/JOB.md` is its job text. The tools run in a sandbox that holds only that folder,
-`DIR/.cache` and the folders of `--read` (a toolchain), with no network, an empty home and a fixed environment.
-`--jobs` (10) bounds the open workspaces, `--memory` (8192 MB), `--processes` (512), `--disk` (2048 MB a file and
-`/tmp`), `--workspace-disk` (4096 MB a workspace) and `--total-disk` (16384 MB in all) bound each one. Each workspace
-gets its own build cache (shared seed archives are read-only), belongs to the token that opened it, and queues on the
-host's build slots.
+`vok agent mcp serve --root DIR` (stdio) and `vok agent mcp --http --code DIR` (Streamable HTTP) expose the same six
+sandboxed coding tools over MCP (Linux, needs bubblewrap): `open` (the job, the project's `AGENTS.md`, how to check and
+test, git status, a map), `look` (searches and file ranges at once), `change` (edits in many files, all or none, then
+check and test commands), `run` (commands in parallel), `wait` and `plan`. Each call names a `workspace`, a folder of
+its own below `DIR`; a file `DIR/WORKSPACE.md` or `DIR/JOB.md` is its job text. The tools run in a sandbox that holds
+only that folder, `DIR/.cache` and the folders of `--read` (a toolchain), with no network, an empty home and a fixed
+environment. `--jobs` (10) bounds the open workspaces, `--memory` (8192 MB), `--processes` (512), `--disk` (2048 MB a
+file and `/tmp`), `--workspace-disk` (4096 MB a workspace) and `--total-disk` (16384 MB in all) bound each one. Each
+workspace gets its own build cache (shared seed archives are read-only), belongs to the person or token that opened it,
+and queues on the host's build slots.
+
+```sh
+# Loopback Streamable HTTP (writes a mode-0600 bearer token to STATE_DIR/mcp-token)
+vok agent mcp --http --code DIR --bind 127.0.0.1 --port 8765 --state-dir STATE_DIR
+
+# Outside origin (static bearer disabled; OAuth 2.1 + PKCE S256 + mode-0600 bound PIN)
+vok agent mcp --http --code DIR --bind 127.0.0.1 --port 8791 --public-url https://mcp.example.com --state-dir STATE_DIR
+```
+
+Over `--http`, `--bind` (default `127.0.0.1`), `--port` (default `8765`), `--public-url` (external origin),
+`--state-dir` (OAuth state, lock, bearer token, and pairing PIN files, all mode `0600`), `--token-file` (optional
+mode-0600 file or `-` for the loopback bearer token; `--token` is refused), and `--accept-scope` configure transport
+and sign-in. OAuth 2.1 grants persist in `oauth-state.json` v2 (SHA-256 digests only) and accept existing `deskact:tools`
+grants and `dac_` clients without re-sign-in.
 
 The first `vok` command of a new `DIR` builds the compiler in `DIR/.cache` and takes some minutes.
 
