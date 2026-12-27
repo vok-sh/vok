@@ -7,6 +7,7 @@ import * as Crypto from "vok/crypto";
 import * as Live from "vok/live";
 import * as Memory from "vok/memory";
 import * as Task from "vok/task";
+import * as Text from "vok/text";
 import {Json} from "vok/json";
 import * as JsonText from "vok/json";
 import * as Model from "@vok/model/model";
@@ -35,6 +36,24 @@ export function live(out: mut bytes, topic: string, id: string): void {
 /** The answer to one topic poll of `channel` (SUBSCRIPTIONS?t&p&u) for a Data.Db follow: the patches that `patch`
  * makes of the changes, after up to SUBSCRIBE_MS. A lost follow answers a "page" patch: the kernel fetches the page
  * again, which follows anew. `refresh` is the patch of an app that renders the whole page again. */
+const SEQ_HEADER = "x-vok-seq";
+const ORDER_HEADER = "x-vok-order";
+type PageOrder = { lock: Task.Channel<bool>; seq: Ref<i64>; inFlight: Ref<Map<string, i64>>; };
+type ChannelFrame = { gen: i64; seq: i64; reset: bool; frame: string; };
+type RenderBox = { resp: Option<Http.Response>; rej: Option<Model.Rejection>; };
+const pageOrders = Memory.create<Map<string, PageOrder>>(new Map<string, PageOrder>());
+
+function releasePageOrder(key: string, orderOpt: Option<PageOrder>): void {
+    if (key !== "") {
+        Memory.update(pageOrders, (m: mut Map<string, PageOrder>): bool => { m.delete(key); return true; });
+    }
+    if (orderOpt !== undefined) {
+        const order = orderOpt!;
+        Task.close(order.lock);
+        void Task.tryReceive(order.lock);
+    }
+}
+
 export function subscribed(
     d: Data.Db,
     request: Http.Request,
@@ -47,7 +66,54 @@ export function subscribed(
     // The page's socket closed (channel): its follow ends now, not at its lease.
     if (q.get("end") === "1") { d.unfollow(q.get("p")); return changes(q.get("p"), Html.patch()); }
     const c = d.changed(q.get("p"), SUBSCRIBE_MS);
-    return changes(c.follow, c.lost ? refresh(c) : patch(c));
+    const rawOrder = Http.header(request.headers, ORDER_HEADER) ?? "";
+    const sep = rawOrder.indexOf("#");
+    const orderKey = sep >= 0 ? rawOrder.slice(0, sep) : rawOrder;
+    const pollId = sep >= 0 ? rawOrder.slice(sep + 1) : "";
+    const orderOpt = orderKey !== "" ? Memory.load(pageOrders).get(orderKey) : undefined;
+    if (orderOpt === undefined) {
+        return changes(c.follow, c.lost ? refresh(c) : patch(c));
+    }
+    const order = orderOpt!;
+    if (Task.receive(order.lock) === undefined) {
+        return changes(c.follow, c.lost ? refresh(c) : patch(c));
+    }
+    let respOpt: Option<Http.Response> = undefined;
+    let rejOpt: Option<Model.Rejection> = undefined;
+    let faulted = false;
+    let seq: i64 = 0;
+    {
+        using _shield = Task.shield();
+        let box: RenderBox = { resp: undefined, rej: undefined };
+        try {
+            void Task.contained(box, (st: mut RenderBox): bool => {
+                try {
+                    st.resp = changes(c.follow, c.lost ? refresh(c) : patch(c));
+                } catch (e) {
+                    st.rej = e;
+                }
+                return true;
+            });
+            respOpt = box.resp;
+            rejOpt = box.rej;
+            if (respOpt !== undefined) {
+                Memory.update(order.seq, (n: mut i64): bool => { n += 1; seq = n; return true; });
+                if (pollId !== "") {
+                    Memory.update(order.inFlight, (m: mut Map<string, i64>): bool => { m.set(pollId, seq); return true; });
+                }
+            }
+        } catch {
+            faulted = true;
+        } finally {
+            void Task.send(order.lock, true);
+        }
+    }
+    if (rejOpt !== undefined) { throw rejOpt!; }
+    if (faulted || respOpt === undefined) { throw Model.rejection(Http.STATUS_INTERNAL_ERROR, "live update failed"); }
+    const resp = respOpt!;
+    let headers = resp.headers;
+    headers.push({ name: SEQ_HEADER, value: `${seq}` });
+    return { ...resp, headers };
 }
 /** One open page (its channel) that shows the view of TOPIC (WITH + the view's address) to PERSON. */
 type Present = { page: string; topic: string; person: string; };
@@ -125,96 +191,145 @@ export function channel(request: Http.Request, poll: (request: Http.Request) => 
     let headers: Vec<Http.Header> = [{ name: "content-type", value: "application/x-www-form-urlencoded" }];
     for (const h of request.headers) {
         const n = h.name.asciiLowerCase();
-        if (n !== "upgrade" && n !== "connection" && n !== "accept-encoding" && !n.startsWith("sec-websocket-")) {
+        if (n !== "upgrade" && n !== "connection" && n !== "accept-encoding" && n !== ORDER_HEADER && !n.startsWith("sec-websocket-")) {
             headers.push(h);
         }
     }
     const carried = headers;
     return Http.webSocket(request, "", (socket: mut Http.WebSocket): bool throws Http.HttpError => {
-        // One writer: the follows' messages go out one whole frame at a time.
-        const out = Task.channel<string>(MOST_WAITING);
+        // One ordered writer: cross-table snapshot renders for this page arrive in strict render sequence
+        // so an earlier table render can never overwrite a newer render on the WebSocket.
+        const out = Task.channel<ChannelFrame>(MOST_WAITING);
         const sending = socket;
         Task.spawn((): bool => {
-            while (true) { const m = Task.receive(out);
-                if (m !== undefined) {
-                    let failed = false;
-                    try { sending.send(m); } catch { failed = true; }
-                    if (failed) { return false; }
-                } else { return true; } }
+            let activeGen: i64 = 0;
+            let expectedSeq: i64 = 1;
+            let held = new Map<i64, string>();
+            let dead = false;
+            while (true) {
+                const m = Task.receive(out);
+                if (m === undefined) { return !dead; }
+                if (dead) { continue; }
+                const msg = m!;
+                if (msg.reset) {
+                    activeGen = msg.gen;
+                    expectedSeq = 1;
+                    held.clear();
+                    continue;
+                }
+                if (msg.seq <= 0) {
+                    if (msg.frame !== "") {
+                        try { sending.send(msg.frame); } catch { dead = true; held.clear(); }
+                    }
+                    continue;
+                }
+                if (msg.gen !== activeGen || msg.seq < expectedSeq) { continue; }
+                held.set(msg.seq, msg.frame);
+                while (!dead) {
+                    const ready = held.get(expectedSeq);
+                    if (ready === undefined) { break; }
+                    held.delete(expectedSeq);
+                    expectedSeq += 1;
+                    if (ready! !== "") {
+                        try { sending.send(ready!); } catch { dead = true; held.clear(); }
+                    }
+                }
+            }
         });
         const set = Memory.create<i64>(0);
-        // The page of this socket, for the presence of the views it shows (Presence).
+        // The page of this socket, for the presence of the views it shows (Presence) and cross-table ordering.
+        const pageId = `${PAGES.fetchAdd(1)}`;
         let polled = carried;
-        polled.push({ name: "x-giz-page", value: `${PAGES.fetchAdd(1)}` });
+        polled.push({ name: "x-giz-page", value: pageId });
         const paged = polled;
         let present: Vec<Vec<string>> = [];
         // The table follows of the set: each one the next set drops, or the close, ends at once. Left to its next answer,
         // each would render its gone page on the next commit, and one commit then ran over the store's 128 readers.
         let followed: Vec<Vec<string>> = [];
         let following: Vec<Task.Task<bool>> = [];
-        while (true) {
-            let message: Option<Http.Message> = undefined;
-            let closed = false;
-            try { const received = socket.receive(); message = received; } catch { closed = true; }
-            if (closed || message === undefined) { break; }
-            const got = message;
-            if (!got.text) { continue; }
-            const parsed: Json | undefined = JsonText.parse(`${got.data}`).maybe();
-            if (parsed !== undefined) { const j = parsed!;
-                    const generation = j.field("g").integerOr(0);
-                    if (generation < 0) { continue; }
-                    const follows = j.field("s").list();
-                    // Admit the whole page before starting any follow; truncation silently leaves later regions stale.
-                    if (follows.length > MOST_FOLLOWED) {
-                        socket.close(Http.CLOSE_TOO_BIG, "A live channel supports at most 64 subscriptions");
-                        continue;
-                    }
-                    const mine = Memory.load(set) + 1;
-                    Memory.store(set, mine);
-                    for (const task of following) { Task.cancel(task); }
-                    for (const task of following) { Task.ended(task); }
-                    following = [];
-                    let headed = paged;
-                    headed.push({ name: VERSION, value: j.field("v").text() });
-                    const asked = headed;
-                    let first = true;
-                    const state = utf8(j.field("st").text());
-                    let shown: Vec<Vec<string>> = [];
-                    let next: Vec<Vec<string>> = [];
-                    for (const k of range(0, follows.length)) {
-                        const s = follows[k].list();
-                        if (s.length !== 3) { continue; }
-                        const topic = s[0].text(); const from = s[1].text(); const address = s[2].text();
-                        if (topic.startsWith(WITH)) {
-                            shown.push([topic, address]);
-                        } else if (Data.holdsWatch(from)) {
-                            next.push([topic, from, address]);
+        let activeOrderKey = "";
+        let activeOrder: Option<PageOrder> = undefined;
+        try {
+            while (true) {
+                let message: Option<Http.Message> = undefined;
+                let closed = false;
+                try { const received = socket.receive(); message = received; } catch { closed = true; }
+                if (closed || message === undefined) { break; }
+                const got = message;
+                if (!got.text) { continue; }
+                const parsed: Json | undefined = JsonText.parse(`${got.data}`).maybe();
+                if (parsed !== undefined) { const j = parsed!;
+                        const generation = j.field("g").integerOr(0);
+                        if (generation < 0) { continue; }
+                        const follows = j.field("s").list();
+                        // Admit the whole page before starting any follow; truncation silently leaves later regions stale.
+                        if (follows.length > MOST_FOLLOWED) {
+                            socket.close(Http.CLOSE_TOO_BIG, "A live channel supports at most 64 subscriptions");
+                            continue;
                         }
-                        // Preserve the transport peer for every poll. One client subscription set costs one request.
-                        const opening = first; first = false;
-                        following.push(Task.spawn((): bool => {
-                            return follow(poll, opening, asked, state, topic, from, address, set, mine, generation, out);
-                        }));
-                    }
-                    // A view the new set no longer shows is left now; one it still shows its follow joins again.
-                    for (const was of present) { if (!shown.some(s => s[0] === was[0])) { left(poll, asked, was); } }
-                    present = shown;
-                    for (const was of followed) {
-                        // Only a follow of a watch has something to end; an app's own topic would wait out its long poll here.
-                        if (!next.some(s => Data.sameFollow(s[1], was[1]))) {
-                            unfollowed(poll, asked, was);
+                        const mine = Memory.load(set) + 1;
+                        Memory.store(set, mine);
+                        for (const task of following) { Task.cancel(task); }
+                        for (const task of following) { Task.ended(task); }
+                        following = [];
+                        releasePageOrder(activeOrderKey, activeOrder);
+                        activeOrderKey = Text.hexEncode(Crypto.randomBytes(16));
+                        const orderLock = Task.channel<bool>(1);
+                        Task.send(orderLock, true);
+                        const nextOrderKey = activeOrderKey;
+                        const nextOrder: PageOrder = {
+                            lock: orderLock,
+                            seq: Memory.create<i64>(0),
+                            inFlight: Memory.create<Map<string, i64>>(new Map<string, i64>())
+                        };
+                        activeOrder = Option.some(nextOrder);
+                        Memory.update(pageOrders, (m: mut Map<string, PageOrder>): bool => { m.set(nextOrderKey, nextOrder); return true; });
+                        void Task.send(out, { gen: mine, seq: 0, reset: true, frame: "" });
+                        let headed = paged;
+                        headed.push({ name: VERSION, value: j.field("v").text() });
+                        const asked = headed;
+                        const pollIds = Memory.create<i64>(0);
+                        let first = true;
+                        const state = utf8(j.field("st").text());
+                        let shown: Vec<Vec<string>> = [];
+                        let next: Vec<Vec<string>> = [];
+                        for (const k of range(0, follows.length)) {
+                            const s = follows[k].list();
+                            if (s.length !== 3) { continue; }
+                            const topic = s[0].text(); const from = s[1].text(); const address = s[2].text();
+                            if (topic.startsWith(WITH)) {
+                                shown.push([topic, address]);
+                            } else if (Data.holdsWatch(from)) {
+                                next.push([topic, from, address]);
+                            }
+                            // Preserve the transport peer for every poll. One client subscription set costs one request.
+                            const opening = first; first = false;
+                            following.push(Task.spawn((): bool => {
+                                return follow(poll, opening, asked, state, topic, from, address, set, mine, generation, out, nextOrderKey, nextOrder, pollIds);
+                            }));
                         }
-                    }
-                    followed = next;
+                        // A view the new set no longer shows is left now; one it still shows its follow joins again.
+                        for (const was of present) { if (!shown.some(s => s[0] === was[0])) { left(poll, asked, was); } }
+                        present = shown;
+                        for (const was of followed) {
+                            // Only a follow of a watch has something to end; an app's own topic would wait out its long poll here.
+                            if (!next.some(s => Data.sameFollow(s[1], was[1]))) {
+                                unfollowed(poll, asked, was);
+                            }
+                        }
+                        followed = next;
+                }
             }
+        } finally {
+            // The follows end with their next answer; the writer once they have. The views of the page are left at once.
+            Memory.store(set, -1);
+            for (const task of following) { Task.cancel(task); }
+            for (const task of following) { Task.ended(task); }
+            releasePageOrder(activeOrderKey, activeOrder);
+            for (const was of present) { left(poll, paged, was); }
+            for (const was of followed) { unfollowed(poll, paged, was); }
+            Task.close(out);
         }
-        // The follows end with their next answer; the writer once they have. The views of the page are left at once.
-        Memory.store(set, -1);
-        for (const task of following) { Task.cancel(task); }
-        for (const task of following) { Task.ended(task); }
-        for (const was of present) { left(poll, paged, was); }
-        for (const was of followed) { unfollowed(poll, paged, was); }
-        Task.close(out);
         return true;
     });
 }
@@ -231,33 +346,53 @@ function follow(
     set: Ref<i64>,
     mine: i64,
     generation: i64,
-    out: Task.Channel<string>
+    out: Task.Channel<ChannelFrame>,
+    orderKey: string,
+    order: PageOrder,
+    pollIds: Ref<i64>
 ): bool {
     let position = from; let continuation = !opening;
     while (Memory.load(set) === mine) {
+        let pid: i64 = 0;
+        Memory.update(pollIds, (n: mut i64): bool => { n += 1; pid = n; return true; });
+        const pollId = `${pid}`;
+        let reqHeaders = headers;
+        reqHeaders.push({ name: ORDER_HEADER, value: `${orderKey}#${pollId}` });
         const r = poll(
             {
                 method: state.length > 0 ? "POST" : "GET",
                 path: `${SUBSCRIPTIONS}?t=${Http.encode(topic)}&p=${Http.encode(position)}&u=${Http.encode(address)}`,
-                headers, continuation,
+                headers: reqHeaders, continuation,
                 body: state
             }
         );
         continuation = true;
-        if (Memory.load(set) !== mine) { return true; }
+        let trackedSeq: i64 = 0;
+        Memory.update(order.inFlight, (m: mut Map<string, i64>): bool => {
+            const v = m.get(pollId);
+            if (v !== undefined) { trackedSeq = v!; m.delete(pollId); }
+            return true;
+        });
+        const seqText = Http.header(r.headers, SEQ_HEADER) ?? "";
+        const hdrSeq = seqText !== "" ? (parseInt(seqText) ?? 0) : 0;
+        const seq = trackedSeq > 0 ? trackedSeq : hdrSeq;
+        if (Memory.load(set) !== mine) {
+            if (seq > 0) { void Task.send(out, { gen: mine, seq, reset: false, frame: "" }); }
+            return true;
+        }
         let head = utf8(`{${generation > 0 ? `"g":${generation},` : ""}"t":${JSON.stringify(topic)}`);
         if (r.status !== Http.STATUS_OK) {
             head += b",\"r\":";
             head += utf8(`${r.status}`);
             head.push(125u);
-            Task.send(out, `${head}`);
+            Task.send(out, { gen: mine, seq, reset: false, frame: `${head}` });
             return false;
         }
         const parsed: Json | undefined = JsonText.parse(`${r.body}`).maybe();
         // An answer that is no JSON ends the topic as a failed one does: the page hears it and follows anew.
         if (parsed === undefined) {
             head += b",\"r\":502}";
-            Task.send(out, `${head}`);
+            Task.send(out, { gen: mine, seq, reset: false, frame: `${head}` });
             return false;
         }
         const j = parsed;
@@ -266,9 +401,11 @@ function follow(
         const patches = j.field("o").list();
         if (patches.length > 0) {
             head.push(44u); head += r.body.slice(1, r.body.length);
-            if (!Task.send(out, `${head}`)) { return false; }
+            if (!Task.send(out, { gen: mine, seq, reset: false, frame: `${head}` })) { return false; }
             // A lost cursor that did not move answers at once each time: the page it asks for follows anew.
             if (position === before && patches.some(patch => patch.field("kind").text() === "page")) { return true; }
+        } else if (seq > 0) {
+            if (!Task.send(out, { gen: mine, seq, reset: false, frame: "" })) { return false; }
         }
     }
     return true;
