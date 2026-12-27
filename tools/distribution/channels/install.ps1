@@ -12,6 +12,7 @@
 	$ErrorActionPreference = 'Stop'
 	[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 	$Site = 'https://vok.sh'
+	$DownloadCdn = '@DOWNLOAD_CDN@'
 	# Published Windows installers: target, version, installer SHA-256.
 	$Releases = @'
 @RELEASES@
@@ -56,67 +57,82 @@
 	$IsTty = -not [Console]::IsOutputRedirected
 	try {
 		$Installer = Join-Path $Work '@COMMAND@-installer.exe'
-		$CurrentUrl = "$Site/objects/sha256/$Digest"
 		$SiteOrigin = ([Uri]$Site).GetLeftPart('Authority')
-		$Resp = $null
-		for ($Hop = 0; $Hop -le 5; $Hop++) {
-			$TargetUri = [Uri]$CurrentUrl
-			if ($TargetUri.Scheme -ne 'https') { Fail "refusing non-HTTPS redirect: $CurrentUrl" }
-			$Req = [Net.HttpWebRequest]::Create($TargetUri)
-			$Req.AllowAutoRedirect = $false
-			$Req.AutomaticDecompression = [Net.DecompressionMethods]::GZip -bor [Net.DecompressionMethods]::Deflate
-			if ($Token -ne '' -and $TargetUri.GetLeftPart('Authority') -eq $SiteOrigin) {
-				$Req.Headers.Add('Authorization', "Bearer $Token")
-			}
-			$Resp = $Req.GetResponse()
-			$Code = [int]$Resp.StatusCode
-			if ($Code -ge 300 -and $Code -lt 400 -and $Resp.Headers['Location']) {
-				$NextUrl = ([Uri]::new($TargetUri, $Resp.Headers['Location'])).AbsoluteUri
-				$Resp.Dispose()
-				$Resp = $null
-				$CurrentUrl = $NextUrl
-				continue
-			}
-			break
+		$DownloadUrls = @()
+		if ($Token -eq '' -and $DownloadCdn -match '^https://[^\s]+$') {
+			$DownloadUrls += "$($DownloadCdn.TrimEnd('/'))/objects/sha256/$Digest"
 		}
-		if ($null -eq $Resp) { Fail "too many redirects downloading installer" }
-		try {
-			$Total = $Resp.ContentLength
-			$In = $Resp.GetResponseStream()
-			$Out = [IO.File]::Create($Installer)
-			$Buf = New-Object byte[] 65536
-			[long]$Done = 0
-			$LastDraw = [Environment]::TickCount
+		$DownloadUrls += "$Site/objects/sha256/$Digest"
+		$Actual = ''
+		for ($TryIdx = 0; $TryIdx -lt $DownloadUrls.Count; $TryIdx++) {
+			$CurrentUrl = $DownloadUrls[$TryIdx]
+			$HasFallback = $TryIdx + 1 -lt $DownloadUrls.Count
+			$Resp = $null
 			try {
-				while (($Read = $In.Read($Buf, 0, $Buf.Length)) -gt 0) {
-					$Out.Write($Buf, 0, $Read)
-					$Done += $Read
-					if ($IsTty -and ($Total -le 0 -or ([Environment]::TickCount - $LastDraw) -ge 80 -or $Done -eq $Total)) {
-						$LastDraw = [Environment]::TickCount
-						$DoneMb = [Math]::Round($Done / 1MB, 1)
-						if ($Total -gt 0) {
-							$Pct = [Math]::Min(100, [int](($Done * 100) / $Total))
-							$TotalMb = [Math]::Round($Total / 1MB, 1)
-							$Filled = [int]($Pct / 5)
-							$Bar = ('=' * $Filled) + (' ' * (20 - $Filled))
-							[Console]::Write("`r  Downloading Vok $Version ($Target)  [$Bar] $Pct%  $DoneMb / $TotalMb MB   ")
-						} else {
-							[Console]::Write("`r  Downloading Vok $Version ($Target)  $DoneMb MB   ")
-						}
+				for ($Hop = 0; $Hop -le 5; $Hop++) {
+					$TargetUri = [Uri]$CurrentUrl
+					if ($TargetUri.Scheme -ne 'https') { Fail "refusing non-HTTPS redirect: $CurrentUrl" }
+					$Req = [Net.HttpWebRequest]::Create($TargetUri)
+					$Req.AllowAutoRedirect = $false
+					$Req.AutomaticDecompression = [Net.DecompressionMethods]::GZip -bor [Net.DecompressionMethods]::Deflate
+					if ($Token -ne '' -and $TargetUri.GetLeftPart('Authority') -eq $SiteOrigin) {
+						$Req.Headers.Add('Authorization', "Bearer $Token")
 					}
+					$Resp = $Req.GetResponse()
+					$Code = [int]$Resp.StatusCode
+					if ($Code -ge 300 -and $Code -lt 400 -and $Resp.Headers['Location']) {
+						$NextUrl = ([Uri]::new($TargetUri, $Resp.Headers['Location'])).AbsoluteUri
+						$Resp.Dispose()
+						$Resp = $null
+						$CurrentUrl = $NextUrl
+						continue
+					}
+					break
 				}
-				if ($IsTty) {
-					$W = 110
-					try { if ([Console]::WindowWidth -gt 1) { $W = [Math]::Max(110, [Console]::WindowWidth - 1) } } catch {}
-					[Console]::Write("`r" + (' ' * $W) + "`r")
-				}
-			} finally { $Out.Dispose(); $In.Dispose() }
-		} finally { $Resp.Dispose() }
-		$Sha = [Security.Cryptography.SHA256]::Create()
-		$Stream = [IO.File]::OpenRead($Installer)
-		try {
-			$Actual = [BitConverter]::ToString($Sha.ComputeHash($Stream)).Replace('-', '').ToLowerInvariant()
-		} finally { $Stream.Dispose(); $Sha.Dispose() }
+				if ($null -eq $Resp) { Fail "too many redirects downloading installer" }
+				try {
+					$Total = $Resp.ContentLength
+					$In = $Resp.GetResponseStream()
+					$Out = [IO.File]::Create($Installer)
+					$Buf = New-Object byte[] 65536
+					[long]$Done = 0
+					$LastDraw = [Environment]::TickCount
+					try {
+						while (($Read = $In.Read($Buf, 0, $Buf.Length)) -gt 0) {
+							$Out.Write($Buf, 0, $Read)
+							$Done += $Read
+							if ($IsTty -and ($Total -le 0 -or ([Environment]::TickCount - $LastDraw) -ge 80 -or $Done -eq $Total)) {
+								$LastDraw = [Environment]::TickCount
+								$DoneMb = [Math]::Round($Done / 1MB, 1)
+								if ($Total -gt 0) {
+									$Pct = [Math]::Min(100, [int](($Done * 100) / $Total))
+									$TotalMb = [Math]::Round($Total / 1MB, 1)
+									$Filled = [int]($Pct / 5)
+									$Bar = ('=' * $Filled) + (' ' * (20 - $Filled))
+									[Console]::Write("`r  Downloading Vok $Version ($Target)  [$Bar] $Pct%  $DoneMb / $TotalMb MB   ")
+								} else {
+									[Console]::Write("`r  Downloading Vok $Version ($Target)  $DoneMb MB   ")
+								}
+							}
+						}
+						if ($IsTty) {
+							$W = 110
+							try { if ([Console]::WindowWidth -gt 1) { $W = [Math]::Max(110, [Console]::WindowWidth - 1) } } catch {}
+							[Console]::Write("`r" + (' ' * $W) + "`r")
+						}
+					} finally { $Out.Dispose(); $In.Dispose() }
+				} finally { $Resp.Dispose() }
+				$Sha = [Security.Cryptography.SHA256]::Create()
+				$Stream = [IO.File]::OpenRead($Installer)
+				try {
+					$Actual = [BitConverter]::ToString($Sha.ComputeHash($Stream)).Replace('-', '').ToLowerInvariant()
+				} finally { $Stream.Dispose(); $Sha.Dispose() }
+				if ($Actual -eq $Digest) { break }
+				if (-not $HasFallback) { Fail "the installer SHA-256 is $Actual, not $Digest; nothing was installed" }
+			} catch {
+				if (-not $HasFallback) { throw }
+			}
+		}
 		if ($Actual -ne $Digest) { Fail "the installer SHA-256 is $Actual, not $Digest; nothing was installed" }
 		# Move any stale bin\vok.exe aside inside an owned Vok root so a failed install restores it cleanly.
 		$ExistingBin = Join-Path $Root 'bin\vok.exe'

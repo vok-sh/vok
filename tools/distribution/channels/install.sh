@@ -30,6 +30,7 @@
 set -u
 
 SITE="https://vok.sh"
+DOWNLOAD_CDN="@DOWNLOAD_CDN@"
 PLATFORM="https://vok.sh"
 DOCS="$PLATFORM/docs/quickstart"
 # The access token this script was served for (the server writes it here), or empty.
@@ -276,8 +277,22 @@ main() {
 		cp "$local_installer" "$installer" || fail "cannot read the installer $local_installer"
 	else
 		resolve_access
-		if ! download "$SITE/objects/sha256/$digest" "$installer"; then
-			fail "the installer download failed: $SITE/objects/sha256/$digest (check network or retry; if private access is required, set VOK_ACCESS_TOKEN)"
+		downloaded=0
+		if [ -z "$KEY" ] && [ -n "$DOWNLOAD_CDN" ]; then
+			case "$DOWNLOAD_CDN" in
+				https://*)
+					if download "$DOWNLOAD_CDN/objects/sha256/$digest" "$installer" 2>/dev/null; then
+						if [ "$(sha256 "$installer")" = "$digest" ]; then
+							downloaded=1
+						fi
+					fi
+					;;
+			esac
+		fi
+		if [ "$downloaded" != 1 ]; then
+			if ! download "$SITE/objects/sha256/$digest" "$installer"; then
+				fail "the installer download failed: $SITE/objects/sha256/$digest (check network or retry; if private access is required, set VOK_ACCESS_TOKEN)"
+			fi
 		fi
 	fi
 	actual=$(sha256 "$installer")
