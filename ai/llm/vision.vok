@@ -21,6 +21,7 @@ import * as Memory from "vok/memory";
 import {Gpu} from "@vok/hw/gpu";
 import * as Blocks from "../parts/stack.vok";
 import {Pass, Stack} from "../parts/stack.vok";
+import {sourceOf} from "../parts/cache.vok";
 import * as K from "@vok/hw/kernel";
 import {Kernel} from "@vok/hw/kernel";
 import {ChatTokens, Visual, rowKey} from "./sample.vok";
@@ -52,8 +53,10 @@ export type Vision = {
     width: i64;
     heads: i64;
     side: i64;
-    // The tower's form (VisionForm): Qwen's, or Inkling 2's.
+    // The tower's form (VisionForm): Qwen's, Inkling 2's, PaddleOCR-VL's, or Muse's.
     form: VisionForm;
+    // Per-block full-attention mask for windowed towers (empty: all blocks run full attention).
+    fullLayers?: Vec<bool>;
     // Deferred CPU lazy-load: non-empty folder until materialized on first image/video pass (`loaded`).
     folder: string;
     loaded: Ref<Option<Vision>>;
@@ -66,6 +69,8 @@ export type Vision = {
 export type VisionForm = {
     patch: i64; cls: bool; centers: bool; erf: bool; start: string; pad: string; end: string; video: string;
     mergerEps: f64; pointing: string;
+    normEps?: f64; bare?: bool; mrope?: bool; zeroPad?: bool; window?: i64;
+    channelShuffle?: bool; posOffset?: i64; flipPos?: bool;
 };
 /** Qwen's form: 16-pixel patches of two frames, corners, tanh GELU, <|vision_start|><|image_pad|><|vision_end|>. */
 const QWEN: VisionForm = {
@@ -83,6 +88,24 @@ function paddleForm(patch: i64): VisionForm {
         patch, cls: false, centers: true, erf: false, start: "<|IMAGE_START|>", pad: "<|IMAGE_PLACEHOLDER|>",
         end: "<|IMAGE_END|>", video: "", mergerEps: 1.0e-5, pointing: ""
     };
+}
+function museForm(patch: i64, window: i64): VisionForm {
+    return {
+        patch, cls: false, centers: true, erf: true, start: "<|image_start|>", pad: "<|patch|>",
+        end: "<|image_end|>", video: "", mergerEps: 1.0e-5, pointing: "",
+        normEps: 1.0e-5, bare: true, mrope: false, zeroPad: true, window: window,
+        channelShuffle: true, posOffset: 1, flipPos: true
+    };
+}
+function museFullLayers(meta: JsonValue, depth: i64): Vec<bool> {
+    const raw = meta.field("layer_types").text();
+    if (raw !== "") {
+        const parts = raw.split(",");
+        if (parts.length === depth) { return parts.map(x => x === "f" || x === "full_attention"); }
+    }
+    let out: Vec<bool> = [];
+    for (const i of range(0, depth)) { out.push((i + 1) % 4 === 0 || i + 1 === depth); }
+    return out;
 }
 function qwenDeep(path: string, meta: JsonValue, mergers: i64, depth: i64): Vec<i64> throws string {
     const listed = meta.field("deep").text();
@@ -107,7 +130,7 @@ function Vision.ready(self: Vision): Vision throws string {
         named: loaded.named, streams: loaded.streams, linears: loaded.linears, held: loaded.held,
         turns: self.turns, kept: self.kept, gpu: loaded.gpu, deep: loaded.deep, depth: loaded.depth,
         width: loaded.width, heads: loaded.heads, side: loaded.side, form: loaded.form,
-        folder: "", loaded: self.loaded
+        fullLayers: loaded.fullLayers, folder: "", loaded: self.loaded
     };
     const someBound: Option<Vision> = bound;
     Memory.store(self.loaded, someBound);
@@ -131,6 +154,16 @@ function deferVision(folder: string): Vision throws string {
     } else if (by.get("embeddings.patch_embedding.weight") !== undefined) {
         const patch = by.get("embeddings.patch_embedding.weight")!;
         form = paddleForm(patch.shape[2]); width = patch.shape[0];
+    } else if (by.get("vision_tower.patch_embedder.patch_embedding.weight") !== undefined) {
+        const patch = by.get("vision_tower.patch_embedder.patch_embedding.weight")!;
+        const p = parseI64(meta.field("patch").text()).valueOr(i64(Math.round(Math.sqrt(f64(patch.shape[1] / 6)))));
+        const table = by.get("vision_tower.patch_embedder.position_embedding_table.weight")!;
+        side = i64(Math.round(Math.sqrt(f64(table.shape[0]))));
+        const win = parseI64(meta.field("window").text()).valueOr(side);
+        form = museForm(p, win); width = patch.shape[0];
+        for (const s of stored) {
+            if (s.name.startsWith("vision_tower.layers.") && s.name.endsWith(".norm1.weight")) { depth += 1; }
+        }
     } else {
         let mergers: i64 = 0;
         for (const s of stored) {
@@ -183,6 +216,9 @@ function loadVisionNow(
         return inklingTower(path, stored, meta, gpu);
     }
     if (stored.some(s => s.name === "embeddings.patch_embedding.weight")) { return paddleTower(path, stored, meta, gpu); }
+    if (stored.some(s => s.name === "vision_tower.patch_embedder.patch_embedding.weight")) {
+        return museTower(path, stored, meta, gpu, streamed);
+    }
     let vision = new Map<string, Tensor>();
     let streams = new Map<string, Vec<i64>>();
     const placed = (name: string, shape: Vec<i64>): bool => streamed && gpu !== undefined && shape.length === 2
@@ -422,6 +458,111 @@ function paddleTower(
         form: paddleForm(p), folder: "", loaded: Memory.create(noVision)
     };
 }
+/** Muse Glimmer's perception encoder (`vision_tower.*`, `vision_adapter.*`, `vision_projection.weight`): ViT with
+ * temporal-2 patch embedding, 32x32 zero-padded position grid, `ln_pre`, mixed window/full attention blocks with
+ * 2D axial RoPE, `ln_post`, channel-major 2x2 pixel shuffle, and 3-linear GELU adapter+projection. When `streamed`,
+ * all 2D linears live in a `Blocks.stack` (53 groups, max ~74 MB/group) so the card keeps zero permanent vision weights. */
+function museTower(
+    path: string, stored: Vec<Safetensors.Stored>, meta: JsonValue, gpu: Option<Gpu>, streamed: bool
+): Vision throws string {
+    const by = Safetensors.byName(stored); const none: Option<Gpu> = undefined;
+    const found = (name: string): Safetensors.Stored throws string => {
+        const s = by.get(name); if (s === undefined) { throw `${path}: no ${name}`; } return s!;
+    };
+    const read = (name: string): Vec<f32> throws string => { const s = found(name); return s.read(0, s.count()); };
+    const put = (shape: Vec<i64>, data: Vec<f32>, linear: bool): Tensor => {
+        const t = placedOn(TensorCore.fromData(shape, data), gpu);
+        return gpu !== undefined && linear ? t.cast(TensorCore.BF16) : t;
+    };
+    const patch = found("vision_tower.patch_embedder.patch_embedding.weight");
+    const width = patch.shape[0]; const cols = patch.shape[1];
+    const p = parseI64(meta.field("patch").text()).valueOr(i64(Math.round(Math.sqrt(f64(cols / 6)))));
+    const halfCols = 3 * p * p;
+    const heads = parseI64(meta.field("heads").text()).valueOr(16);
+    if (cols !== 2 * halfCols || width % heads !== 0 || (width / heads) % 4 !== 0) {
+        throw `${path}: not a Muse vision tower`;
+    }
+    let named = new Map<string, Tensor>();
+    let streams = new Map<string, Vec<i64>>();
+    // Temporal=2 patch projection [width, 2 * 3 * p * p]: sum the two frame slices for single images.
+    const pw = read("vision_tower.patch_embedder.patch_embedding.weight");
+    let pe: Vec<f32> = new Array(width * halfCols).fill(0.0);
+    for (const o of range(0, width)) {
+        for (const j of range(0, halfCols)) {
+            pe[o * halfCols + j] = Math.roundF32(f64(pw[o * cols + j]) + f64(pw[o * cols + halfCols + j]));
+        }
+    }
+    named.set("patch_embed.proj.weight", put([width, halfCols], pe, false));
+    named.set("patch_embed.proj.bias", put([width], new Array(width).fill(0.0), false));
+    const table = found("vision_tower.patch_embedder.position_embedding_table.weight");
+    named.set("pos_embed.weight", storedOn(table, none, false));
+    const side = i64(Math.round(Math.sqrt(f64(table.shape[0]))));
+    const win = parseI64(meta.field("window").text()).valueOr(side);
+    for (const part of ["weight", "bias"]) {
+        named.set(`pre_norm.${part}`, storedOn(found(`vision_tower.ln_pre.${part}`), gpu, false));
+        named.set(`post_norm.${part}`, storedOn(found(`vision_tower.ln_post.${part}`), gpu, false));
+    }
+    let depth: i64 = 0;
+    while (by.get(`vision_tower.layers.${depth}.norm1.weight`) !== undefined) { depth += 1; }
+    if (depth === 0 || side * side !== table.shape[0]) { throw `${path}: not a Muse vision tower`; }
+    const useStream = streamed && gpu !== undefined;
+    let linears: Option<Stack> = undefined;
+    const src = useStream ? sourceOf(path) : "";
+    if (useStream) { linears = Blocks.stack(gpu, "muse vision linears", depth + 3, 1 << 60, false); }
+    for (const i of range(0, depth)) {
+        const a = `vision_tower.layers.${i}.`; const b = `blocks.${i}.`;
+        for (const n of [1, 2]) {
+            named.set(`${b}norm${n}.weight`, storedOn(found(`${a}norm${n}.weight`), gpu, false));
+            named.set(`${b}norm${n}.bias`, storedOn(found(`${a}norm${n}.bias`), gpu, false));
+            named.set(`${b}mlp.linear_fc${n}.bias`, storedOn(found(`${a}mlp.fc${n}.bias`), gpu, false));
+        }
+        named.set(
+            `${b}attn.qkv.bias`,
+            put([3 * width], read(`${a}attn.q_proj.bias`).concat(read(`${a}attn.k_proj.bias`)).concat(read(`${a}attn.v_proj.bias`)), false)
+        );
+        named.set(`${b}attn.proj.bias`, storedOn(found(`${a}attn.proj.bias`), gpu, false));
+        const makeQkv = (): Tensor throws string => put(
+            [3 * width, width],
+            read(`${a}attn.q_proj.weight`).concat(read(`${a}attn.k_proj.weight`)).concat(read(`${a}attn.v_proj.weight`)),
+            true
+        );
+        if (useStream) {
+            streams.set(`${b}attn.qkv.weight`, [i, 0]);
+            streams.set(`${b}attn.proj.weight`, [i, 1]);
+            streams.set(`${b}mlp.linear_fc1.weight`, [i, 2]);
+            streams.set(`${b}mlp.linear_fc2.weight`, [i, 3]);
+            linears!.make(src, (): Vec<Tensor> throws string => [
+                makeQkv(), storedOn(found(`${a}attn.proj.weight`), gpu, true),
+                storedOn(found(`${a}mlp.fc1.weight`), gpu, true), storedOn(found(`${a}mlp.fc2.weight`), gpu, true)
+            ], true);
+        } else {
+            named.set(`${b}attn.qkv.weight`, makeQkv());
+            named.set(`${b}attn.proj.weight`, storedOn(found(`${a}attn.proj.weight`), gpu, true));
+            named.set(`${b}mlp.linear_fc1.weight`, storedOn(found(`${a}mlp.fc1.weight`), gpu, true));
+            named.set(`${b}mlp.linear_fc2.weight`, storedOn(found(`${a}mlp.fc2.weight`), gpu, true));
+        }
+    }
+    const mergerSrcs = ["vision_adapter.fc1.weight", "vision_adapter.fc2.weight", "vision_projection.weight"];
+    for (const idx of range(0, mergerSrcs.length)) {
+        const s = found(mergerSrcs[idx]);
+        const dst = `merger.linear_fc${idx + 1}.`;
+        named.set(`${dst}bias`, put([s.shape[0]], new Array(s.shape[0]).fill(0.0), false));
+        if (useStream) {
+            streams.set(`${dst}weight`, [depth + idx, 0]);
+            linears!.make(src, (): Vec<Tensor> throws string => [storedOn(s, gpu, true)], true);
+        } else {
+            named.set(`${dst}weight`, storedOn(s, gpu, true));
+        }
+    }
+    const nothing: Vec<Tensor> = []; const waiting: Vec<Turn> = []; const noKept: Vec<Kept> = [];
+    const noVision: Option<Vision> = undefined;
+    return {
+        named: named, streams: streams, linears: linears, held: Memory.create(nothing),
+        turns: Memory.create(waiting), kept: Memory.create(noKept), gpu: gpu, deep: [], depth: depth,
+        width: width, heads: heads, side: side, form: museForm(p, win), fullLayers: museFullLayers(meta, depth),
+        folder: "", loaded: Memory.create(noVision)
+    };
+}
 /** Lets the other tasks of the thread run between parts of a pass: a server steps its chats while a picture is seen
  * (seeing, in @vok/ai). Then this tower's GPU is current again. */
 function stepAside(v: Vision): void {
@@ -429,8 +570,98 @@ function stepAside(v: Vision): void {
     const g = v.gpu;
     if (g !== undefined) { g.enter(); }
 }
-/** A picture's tower input, made on the host (Vision.seen): its patches, position rows and rotary angles. */
-type Prepared = { patches: Vec<f32>; pos: Vec<f32>; cos: Vec<f32>; sin: Vec<f32>; };
+/** A picture's tower input, made on the host (Vision.seen): its patches, position rows, rotary angles, optional window
+ * boundaries (`cuWin`), and un-windowed 2x2 pixel-shuffle gather indices (`shuffleFromWin`). */
+type Prepared = {
+    patches: Vec<f32>; pos: Vec<f32>; cos: Vec<f32>; sin: Vec<f32>;
+    cuWin: Vec<i64>; shuffleFromWin: Vec<i64>;
+};
+/** Builds Muse's windowed patch layout, zero-padded grid_sample pos_embed, flipped 1-based axial 2D RoPE, window
+ * boundaries, and un-windowed 2x2 merge gather indices. */
+function preparedWindowed(
+    p: Vec<f32>, h: i64, w: i64, table: Vec<f32>, side: i64, width: i64, head: i64, form: VisionForm
+): Prepared {
+    const size = form.patch; const area = size * size;
+    const gh = h / size; const gw = w / size; const n = gh * gw;
+    const pw = 3 * area; const half = head / 2; const quarter = half / 2;
+    const win = Math.maxI64(1, form.window ?? side);
+    const turns = frequencies(10000.0, half);
+    let winPy: Vec<i64> = []; let winPx: Vec<i64> = [];
+    let cuWin: Vec<i64> = [0];
+    let posInWin: Vec<i64> = new Array(n).fill(0);
+    for (let wy: i64 = 0; wy < gh; wy += win) {
+        const yEnd = Math.minI64(gh, wy + win);
+        for (let wx: i64 = 0; wx < gw; wx += win) {
+            const xEnd = Math.minI64(gw, wx + win);
+            let cnt: i64 = 0;
+            for (const py of range(wy, yEnd)) {
+                for (const px of range(wx, xEnd)) {
+                    posInWin[py * gw + px] = winPy.length;
+                    winPy.push(py); winPx.push(px); cnt += 1;
+                }
+            }
+            cuWin.push(cuWin[cuWin.length - 1] + cnt);
+        }
+    }
+    let shuffleFromWin: Vec<i64> = [];
+    for (const by of range(0, gh / 2)) {
+        for (const bx of range(0, gw / 2)) {
+            for (const iy of range(0, 2)) {
+                for (const ix of range(0, 2)) {
+                    shuffleFromWin.push(posInWin[(2 * by + iy) * gw + (2 * bx + ix)]);
+                }
+            }
+        }
+    }
+    let patches: Vec<f32> = new Array(n * pw).fill(0.0);
+    let pos: Vec<f32> = new Array(n * width).fill(0.0);
+    let cos: Vec<f32> = new Array(n * half).fill(1.0);
+    let sin: Vec<f32> = new Array(n * half).fill(0.0);
+    const clamped = (i: i64): i64 => Math.maxI64(0, Math.minI64(i, side - 1));
+    const off = form.posOffset ?? 0;
+    for (const r of range(0, n)) {
+        const py = winPy[r]; const px = winPx[r];
+        for (const c of range(0, 3)) {
+            for (const y of range(0, size)) {
+                for (const x of range(0, size)) {
+                    const at = (c * h + py * size + y) * w + px * size + x;
+                    patches[r * pw + c * area + y * size + x] = Math.roundBf16(Math.roundF32(2.0 * f64(p[at]) - 1.0));
+                }
+            }
+        }
+        // Matches HF `get_vision_interpolation_indices_and_weights(grid_thw[:, [0, 2, 1]], align_corners=False, padding="zeros")`.
+        const within = py * gw + px;
+        const iRow = within / gh; const iCol = within % gh;
+        const hy = Math.roundF32((f64(iRow) + 0.5) * f64(side) / f64(gw) - 0.5);
+        const wx = Math.roundF32((f64(iCol) + 0.5) * f64(side) / f64(gh) - 0.5);
+        const fy = Math.floor(hy); const fx = Math.floor(wx);
+        const ry0 = i64(fy); const ry1 = ry0 + 1;
+        const rx0 = i64(fx); const rx1 = rx0 + 1;
+        const y0 = clamped(ry0); const y1 = clamped(ry1);
+        const x0 = clamped(rx0); const x1 = clamped(rx1);
+        const wy0 = ry0 >= 0 && ry0 < side ? 1.0 - (hy - fy) : 0.0;
+        const wy1 = ry1 >= 0 && ry1 < side ? hy - fy : 0.0;
+        const wx0 = rx0 >= 0 && rx0 < side ? 1.0 - (wx - fx) : 0.0;
+        const wx1 = rx1 >= 0 && rx1 < side ? wx - fx : 0.0;
+        const ws = [wy0 * wx0, wy0 * wx1, wy1 * wx0, wy1 * wx1];
+        const at = [y0 * side + x0, y0 * side + x1, y1 * side + x0, y1 * side + x1];
+        for (const e of range(0, width)) {
+            let s = 0.0; for (const k of range(0, 4)) { s += ws[k] * f64(table[at[k] * width + e]); }
+            pos[r * width + e] = Math.roundF32(s);
+        }
+        const c0 = form.flipPos ?? false ? px + off : py + off;
+        const c1 = form.flipPos ?? false ? py + off : px + off;
+        for (const j of range(0, quarter)) {
+            const f = Math.roundF32(turns[j]);
+            const a0 = Math.roundF32(f64(c0) * f); const a1 = Math.roundF32(f64(c1) * f);
+            cos[r * half + j] = Math.cos(a0);
+            sin[r * half + j] = Math.sin(a0);
+            cos[r * half + quarter + j] = Math.cos(a1);
+            sin[r * half + quarter + j] = Math.sin(a1);
+        }
+    }
+    return { patches: patches, pos: pos, cos: cos, sin: sin, cuWin: cuWin, shuffleFromWin: shuffleFromWin };
+}
 /** The patches of pixels `p` (and `q`, a video's later frame, when `pair`) of an h x w picture in merge order (2 x 2
  * blocks of patches, a row of blocks after another), each its 3 x P x P values (P = form.patch; channel, row, column)
  * at 2 x - 1 in BF16 as the patch embedding casts them; its position row, bilinear in `table` (side x side rows of
@@ -440,6 +671,7 @@ function prepared(
     p: Vec<f32>, q: Vec<f32>, pair: bool, h: i64, w: i64, table: Vec<f32>, side: i64, width: i64, head: i64,
     form: VisionForm
 ): Prepared {
+    if ((form.window ?? 0) > 0 && !pair) { return preparedWindowed(p, h, w, table, side, width, head, form); }
     const size = form.patch; const area = size * size;
     const gh = h / size; const gw = w / size; const n = gh * gw; const first = form.cls ? 1 : 0;
     const pw = (pair ? 6 : 3) * area; const tap = pair ? 2 * area : area;
@@ -497,7 +729,7 @@ function prepared(
             }
         }
     }
-    return { patches: patches, pos: pos, cos: cos, sin: sin };
+    return { patches: patches, pos: pos, cos: cos, sin: sin, cuWin: [], shuffleFromWin: [] };
 }
 /** The vision tower's rows of a picture ([3, h, w] f32 in [0, 1] on the host, h and w multiples of Vision.unit): its
  * merged rows ([h w / (2 patch)^2, the language model's width]) and the deepstack features after each of its `deep`
@@ -528,50 +760,31 @@ export function Vision.seen(self0: Vision, picture: Tensor, later: Vec<Tensor> =
     ).add(
         TensorLazy.lazy(placedOn(TensorCore.fromData([n, width], pos), gpu))
     ).eval();
+    const eps = form.normEps ?? VISION_EPS;
     if (form.cls) { x = TensorCore.concat([self.w("cls"), x], 0); }
-    if (self.named.has("pre_norm.weight")) { x = self.norm(x, "pre_norm."); }
+    if (self.named.has("pre_norm.weight")) { x = self.norm(x, "pre_norm.", eps); }
     const c = placedOn(TensorCore.fromData([1, rows, half], cos), gpu);
     const s = placedOn(TensorCore.fromData([1, rows, half], sin), gpu);
-    // Rotary positions on a head's halves: (x1, x2) to (x1 cos - x2 sin, x2 cos + x1 sin).
-    const turned = (t: Tensor): Tensor => {
-        const t1 = t.slice(2, 0, half); const t2 = t.slice(2, half, head);
-        return TensorCore.concat(
-            [
-                TensorLazy.lazy(t1).mul(TensorLazy.lazy(c)).sub(TensorLazy.lazy(t2).mul(TensorLazy.lazy(s))).eval(),
-                TensorLazy.lazy(t2).mul(TensorLazy.lazy(c)).add(TensorLazy.lazy(t1).mul(TensorLazy.lazy(s))).eval()
-            ],
-            2
-        );
-    };
+    const runAttn = (qkv: Tensor, cu: Vec<i64>): Tensor => attendChunks(gpu, qkv, c, s, self.heads, head, width, cu);
     let out: Vec<Tensor> = [];
     const none: Vec<Tensor> = [];
     let pass: Option<Pass> = self.linears !== undefined ? self.linears!.pass() : undefined;
+    const loadGroup = (gIdx: i64): void => {
+        if (pass !== undefined) { let at = pass!; Memory.store(self.held, at.at(gIdx)); pass = at; }
+    };
+    const fullMask = self.fullLayers ?? [];
+    const noWin: Vec<i64> = [];
     try {
         for (const i of range(0, self.depth)) {
             // Each block steps aside: four in a row held a server's thread for 220 ms, every chat waiting (11/24).
             if (i > 0) { stepAside(self); }
-            if (pass !== undefined) { let at = pass; Memory.store(self.held, at.at(i)); pass = at; }
+            loadGroup(i);
             const b = `blocks.${i}.`;
             const qkv = Rows.affine(
-                self.norm(x, `${b}norm1.`), self.w(`${b}attn.qkv.weight`), self.w(`${b}attn.qkv.bias`), -1
+                self.norm(x, `${b}norm1.`, eps), self.w(`${b}attn.qkv.weight`), self.w(`${b}attn.qkv.bias`), -1
             );
-            let att = x;
-            const g = gpu;
-            // attended runs the BF16 matrix-core attention, which exists only where hasMma holds (gfx11, NVIDIA): elsewhere
-            // the generic attention runs on the same tensors, as on the host.
-            if (g !== undefined && K.hasMma(g.kind, g.arch)) {
-                att = attended(g, qkv, c, s, self.heads, head);
-            } else {
-                const parts = qkv.reshape([rows, 3, self.heads, head]).permute([1, 2, 0, 3]);
-                const part = (j: i64): Tensor => parts.slice(0, j, j + 1).reshape([self.heads, rows, head]);
-                const [q1, k1, v1] = [turned(part(0)), turned(part(1)), part(2)]; const scale = 1.0 / sqrt(f64(head));
-                att = (g === undefined ? attend(q1, k1, v1, scale)
-                    : Attention.attention(q1, k1, v1, scale, false, 0.0, TensorRandom.key(0u))).permute(
-                    [1, 0, 2]
-                ).reshape(
-                    [rows, width]
-                );
-            }
+            const isFull = fullMask.length === 0 || fullMask[i];
+            const att = runAttn(qkv, isFull ? noWin : ready.cuWin);
             x = TensorLazy.lazy(
                 x
             ).add(
@@ -579,7 +792,7 @@ export function Vision.seen(self0: Vision, picture: Tensor, later: Vec<Tensor> =
             ).eval();
             const up = TensorLazy.lazy(
                 Rows.affine(
-                    self.norm(x, `${b}norm2.`), self.w(`${b}mlp.linear_fc1.weight`), self.w(`${b}mlp.linear_fc1.bias`), -1
+                    self.norm(x, `${b}norm2.`, eps), self.w(`${b}mlp.linear_fc1.weight`), self.w(`${b}mlp.linear_fc1.bias`), -1
                 )
             );
             const u = (form.erf ? up.geluErf() : up.gelu()).eval();
@@ -589,19 +802,102 @@ export function Vision.seen(self0: Vision, picture: Tensor, later: Vec<Tensor> =
                 TensorLazy.lazy(Rows.affine(u, self.w(`${b}mlp.linear_fc2.weight`), self.w(`${b}mlp.linear_fc2.bias`), -1))
             ).eval();
             for (const d of range(0, self.deep.length)) {
-                if (self.deep[d] === i) { out.push(self.merged(x, `deepstack_merger_list.${d}.`, true)); }
+                if (self.deep[d] === i) { out.push(self.merged(x, `deepstack_merger_list.${d}.`, true, loadGroup)); }
             }
         }
-        // A norm after the blocks (PaddleOCR-VL's), before the merger's own.
-        if (self.named.has("post_norm.weight")) { x = self.norm(x, "post_norm."); }
+        // A norm after the blocks (PaddleOCR-VL's / Muse's), before the merger's own.
+        if (self.named.has("post_norm.weight")) { x = self.norm(x, "post_norm.", eps); }
         // The class row is not merged: the patches' rows are.
-        const merged = self.merged(form.cls ? x.slice(0, 1, rows).contiguous() : x, "merger.", false);
+        let toMerge = form.cls ? x.slice(0, 1, rows).contiguous() : x;
+        if (form.channelShuffle ?? false) {
+            toMerge = shuffleGather(toMerge, ready.shuffleFromWin, width, gpu);
+        }
+        const merged = self.merged(toMerge, "merger.", false, loadGroup);
         // merged() already settled and copied the output rows to the host; re-enter this context if another task
         // yielded.
         const g = self.gpu;
         if (g !== undefined) { g.enter(); }
         return [merged].concat(out);
-    } finally { if (pass !== undefined) { let at = pass; at.end(); Memory.store(self.held, none); } }
+    } finally { if (pass !== undefined) { let at = pass!; at.end(); Memory.store(self.held, none); } }
+}
+/** Attention over full sequence (`cu.length <= 2`) or per-window slices (`cu` cumulative boundaries). */
+function attendChunks(
+    gpu: Option<Gpu>, qkv: Tensor, c: Tensor, s: Tensor, heads: i64, head: i64, width: i64, cu: Vec<i64>
+): Tensor {
+    const runOne = (q: Tensor, cs: Tensor, sn: Tensor): Tensor => {
+        const rows = q.shape[0]; const half = head / 2;
+        if (gpu !== undefined && K.hasMma(gpu!.kind, gpu!.arch)) {
+            return attended(gpu!, q, cs, sn, heads, head);
+        }
+        const turned = (t: Tensor): Tensor => {
+            const t1 = t.slice(2, 0, half); const t2 = t.slice(2, half, head);
+            return TensorCore.concat(
+                [
+                    TensorLazy.lazy(t1).mul(TensorLazy.lazy(cs)).sub(TensorLazy.lazy(t2).mul(TensorLazy.lazy(sn))).eval(),
+                    TensorLazy.lazy(t2).mul(TensorLazy.lazy(cs)).add(TensorLazy.lazy(t1).mul(TensorLazy.lazy(sn))).eval()
+                ],
+                2
+            );
+        };
+        const parts = q.reshape([rows, 3, heads, head]).permute([1, 2, 0, 3]);
+        const part = (j: i64): Tensor => parts.slice(0, j, j + 1).reshape([heads, rows, head]);
+        const [q1, k1, v1] = [turned(part(0)), turned(part(1)), part(2)];
+        const scale = 1.0 / sqrt(f64(head));
+        return (gpu === undefined ? attend(q1, k1, v1, scale)
+            : Attention.attention(q1, k1, v1, scale, false, 0.0, TensorRandom.key(0u))).permute(
+            [1, 0, 2]
+        ).reshape([rows, width]);
+    };
+    if (cu.length <= 2) { return runOne(qkv, c, s); }
+    let pieces: Vec<Tensor> = [];
+    for (const w of range(0, cu.length - 1)) {
+        const lo = cu[w]; const hi = cu[w + 1];
+        if (hi <= lo) { continue; }
+        pieces.push(runOne(qkv.slice(0, lo, hi).contiguous(), c.slice(1, lo, hi).contiguous(), s.slice(1, lo, hi).contiguous()));
+    }
+    return TensorCore.concat(pieces, 0);
+}
+/** Un-windows `x` (`[n, width]`) by `perm` (length `n = 4 * m`) and applies Muse's channel-major 2x2 pixel shuffle
+ * (`view(m, 4, width).permute(0, 2, 1).reshape(m, 4 * width)`). */
+function shuffleGather(x: Tensor, perm: Vec<i64>, width: i64, gpu: Option<Gpu>): Tensor {
+    const n = perm.length; const m = n / 4; const wide = 4 * width;
+    if (gpu === undefined) {
+        const flat = x.flat();
+        let out: Vec<f32> = new Array(m * wide).fill(0.0);
+        for (const t of range(0, m)) {
+            for (const s of range(0, 4)) {
+                const src = perm[4 * t + s];
+                for (const c of range(0, width)) { out[t * wide + c * 4 + s] = flat[src * width + c]; }
+            }
+        }
+        return TensorCore.fromData([m, wide], out);
+    }
+    const g = gpu!;
+    const src = x.cast(TensorCore.F32);
+    const pBuf = g.bytes(4 * perm.length)!;
+    g.writeBytes(pBuf, Rows.packI32Bytes(perm), 0);
+    const out = TensorCore.onDevice([m, wide], g, g.buffer(m * wide)!, TensorCore.F32);
+    const count = m * wide;
+    g.launch(
+        g.compile(`vision shuffle ${width}`, (): Kernel => shuffleKernel(width)),
+        (count + 255) / 256,
+        256,
+        [out.address(), src.address(), pBuf.address(), u64(count)]
+    )!;
+    return out;
+}
+function shuffleKernel(width: i64): Kernel {
+    let k = K.kernel("vision_shuffle", 256);
+    const out = k.buffer("out", K.E_F32); const x = k.buffer("x", K.E_F32); const perm = k.buffer("perm", K.E_I32);
+    const count = k.scalar("count");
+    const i = k.global();
+    k.when(k.lt(i, count));
+    const t = k.udiv(i, k.long(4 * width)); const rem = k.urem(i, k.long(4 * width));
+    const c = k.udiv(rem, k.long(4)); const s = k.urem(rem, k.long(4));
+    const srcRow = k.to(K.I64, k.load(perm, k.add(k.mul(t, k.long(4)), s)));
+    k.store(out, i, k.load(x, k.add(k.mul(srcRow, k.long(width)), c)));
+    k.end();
+    return k;
 }
 /** The attention of a block on the BF16 matrix cores (Attention.attentionRows): qkv's rows ([n, 3 heads head] f32: q,
  * k and v of each head) turned by `cos` and `sin` ([n, head / 2] on the GPU), to [n, heads head] f32. The cores take
@@ -692,22 +988,37 @@ function Vision.norm(self: Vision, x: Tensor, prefix: string, eps: f64 = VISION_
     return Rows.layerNorm(x, self.w(`${prefix}weight`), self.w(`${prefix}bias`), eps)[0];
 }
 /** A merger's rows of x: each 2 x 2 patches' rows side by side (normed before when `after`, else each patch's row; no norm
- * where it has none),
- * then fc1, GELU (erf), fc2; f32 on the host. */
-function Vision.merged(self: Vision, x: Tensor, prefix: string, after: bool): Tensor {
-    const n = x.shape[0] / 4;
-    // A merger without a norm (Inkling 2's) reads the rows as they are.
-    const y = !self.named.has(`${prefix}norm.weight`) ? x.reshape([n, 4 * self.width]) : after ? self.norm(
+ * where it has none), then fc1, GELU (erf), fc2 (and optional GELU (erf), fc3 for Muse); f32 on the host. */
+function Vision.merged(
+    self: Vision, x: Tensor, prefix: string, after: bool, loadGroup: (gIdx: i64) => void = (_: i64): void => {}
+): Tensor {
+    const preFolded = x.shape[1] === 4 * self.width;
+    const n = preFolded ? x.shape[0] : x.shape[0] / 4;
+    // A merger without a norm (Inkling 2's / Muse's) reads the rows as they are.
+    const y = preFolded ? x : !self.named.has(`${prefix}norm.weight`) ? x.reshape([n, 4 * self.width]) : after ? self.norm(
         x.reshape([n, 4 * self.width]), `${prefix}norm.`
     ): self.norm(
         x, `${prefix}norm.`, self.form.mergerEps
     ).reshape(
         [n, 4 * self.width]
     );
+    const loadFor = (name: string): void => {
+        const s = self.streams.get(name);
+        if (s !== undefined && s[0] >= self.depth) { stepAside(self); loadGroup(s[0]); }
+    };
+    loadFor(`${prefix}linear_fc1.weight`);
     const u = TensorLazy.lazy(
         Rows.affine(y, self.w(`${prefix}linear_fc1.weight`), self.w(`${prefix}linear_fc1.bias`), -1)
     ).geluErf().eval();
-    const out = Rows.affine(u, self.w(`${prefix}linear_fc2.weight`), self.w(`${prefix}linear_fc2.bias`), -1);
+    loadFor(`${prefix}linear_fc2.weight`);
+    const fc2 = Rows.affine(u, self.w(`${prefix}linear_fc2.weight`), self.w(`${prefix}linear_fc2.bias`), -1);
+    const hasFc3 = self.named.has(`${prefix}linear_fc3.weight`) || self.streams.has(`${prefix}linear_fc3.weight`);
+    let out = fc2;
+    if (hasFc3) {
+        const u2 = TensorLazy.lazy(fc2).geluErf().eval();
+        loadFor(`${prefix}linear_fc3.weight`);
+        out = Rows.affine(u2, self.w(`${prefix}linear_fc3.weight`), self.w(`${prefix}linear_fc3.bias`), -1);
+    }
     // The wait for the pass suspends this task only: a server's other requests run meanwhile.
     const g = self.gpu; if (g !== undefined) { g.settle()!; }
     return out.host();
@@ -800,20 +1111,26 @@ function Stream.pictureInto(
     }
     const columns = w / unit;
     const m = blank ? h / unit * columns : seen[0].shape[0];
+    const useMrope = vision.form.mrope ?? true;
     self.token(start, 0);
     const first = self.ids.length;
     for (const k of range(0, m)) {
         self.ids.push(pad); self.tags.push(0); self.visual.rows.push(first + k);
-        self.grid.push(first + self.shift);
-        self.grid.push(first + self.shift + k / columns);
-        self.grid.push(first + self.shift + k % columns);
+        if (useMrope) {
+            self.grid.push(first + self.shift);
+            self.grid.push(first + self.shift + k / columns);
+            self.grid.push(first + self.shift + k % columns);
+        } else {
+            const p1d = first + k + self.shift;
+            self.grid.push(p1d); self.grid.push(p1d); self.grid.push(p1d);
+        }
     }
     if (!blank) {
         parts.embeds.push(seen[0].flat());
         parts.keys.push(rowKeys);
         for (const j of range(0, self.visual.deep.length)) { parts.deep[j].push(seen[1 + j].flat()); }
     }
-    self.shift += Math.maxI64(h / unit, columns) - m;
+    if (useMrope) { self.shift += Math.maxI64(h / unit, columns) - m; }
     self.token(end, 0);
 }
 /** Picture ([3, h, w] f32 in [0, 1] on the host, h and w multiples of Vision.unit) as `vision` reads it: the token `start`, a
@@ -1074,17 +1391,19 @@ function Vision.seenChat(
     let s = stream(self.deep.length); let parts = visualParts(self.deep.length);
     let used: i64 = 0; let mark = chat.mark; let head = chat.head;
     const t = chat.tokens; let i: i64 = 0;
+    const bare = f.bare ?? false;
     while (i < t.length) {
-        const marker = i + 2 < t.length
-            && t[i] === start[0]
-            && (t[i + 1] === image[0] || t[i + 1] === video[0])
-            && t[i + 2] === end[0];
+        const span = bare ? 1 : 3;
+        const marker = bare
+            ? (t[i] === image[0] || t[i] === video[0])
+            : (i + 2 < t.length && t[i] === start[0] && (t[i + 1] === image[0] || t[i + 1] === video[0]) && t[i + 2] === end[0]);
         if (!marker) { s.token(t[i], 0); i += 1; continue; }
         if (used >= shown.length) {
             throw `the chat shows more than its ${shown.length} pictures and videos`;
         }
         const before = s.ids.length; const x = shown[used]; used += 1;
-        if (t[i + 1] === video[0]) {
+        const tokKind = bare ? t[i] : t[i + 1];
+        if (tokKind === video[0]) {
             if (pass >= 0) { self.turn(pass, shown.length - used + 1); }
             if (x.picture.shape.length !== 4) {
                 throw `item ${used} is a picture where the chat shows a video`;
@@ -1105,10 +1424,10 @@ function Vision.seenChat(
                 s.pictureInto(self, pic, start[0], image[0], end[0], [], false, x.key, parts);
             }
         }
-        const grown = s.ids.length - before - 3;
+        const grown = s.ids.length - before - span;
         if (chat.mark > i) { mark += grown; }
         if (chat.head > i) { head += grown; }
-        i += 3;
+        i += span;
         if (self.gpu !== undefined) { self.gpu!.trim(); }
     }
     if (used < shown.length) { throw `the chat shows ${used} of its ${shown.length} pictures and videos`; }
