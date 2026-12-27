@@ -1,0 +1,16 @@
+class CountingRegExp extends RegExp {
+  #calls = 0;
+  exec(input) {
+    this.#calls++;
+    return super.exec(input);
+  }
+  get calls() { return this.#calls; }
+}
+
+const re = new CountingRegExp("\\d+", "g");
+const replaced = "a1b22c333".replace(re, (s) => `[${s}]`);
+console.log(replaced, re.calls);
+
+const re2 = new CountingRegExp("[a-z]+", "g");
+const matched = "a1b22c333".match(re2);
+console.log(matched.join(","), re2.calls);
