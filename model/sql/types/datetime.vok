@@ -1,0 +1,1597 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// PostgreSQL datetime.c parsing/decoding, dates/times, and Oracle TIMESTAMP WITH TIME ZONE.
+import {precisionWritten, offsetText, Value, TS_INFINITY, DATE_INFINITY, compareValues, formatClock, micros, convertUnit, DAY_US, SECOND_US, MINUTE_US, DATE, TIMESTAMP, TIME, TIMESTAMPTZ, ZONED, REGION_BASE, isTz, fixedZone, fixedEast} from "../../value.vok";
+import {DbError, dbError} from "../../error.vok";
+import {Dialect} from "./dialect.vok";
+import {parseF64, parseI64, asciiDigit, asciiAlpha, asciiPunct, asciiSpace, lowerAscii} from "vok/text";
+import {parseDecimal, decFloat, trimmed} from "../../decimal.vok";
+import {floorDiv} from "vok/math";
+import {daysFromCivil, dateOfDay, monthDays, posixZone, Zone, dayNames} from "vok/time";
+import {zoneIndex, builtinZone, zoneSpelling} from "vok/time";
+import {fnv1a32} from "vok/compress";
+import {numberOf, numeric, roundHalfAway, typmodDigits, intervalParts, dayInRange} from "./core.vok";
+
+/** Whether S is a numeric timezone offset like +09, -05:30, +0900, -05:30:00. */
+function isNumericZone(s: string): bool {
+    if (s.byteLength < 2) { return false; }
+    const b = utf8(s);
+    if (b[0] !== 43u && b[0] !== 45u) { return false; }
+    let digits: i64 = 0; let colons: i64 = 0;
+    for (const i of range(1, b.length)) {
+        if (b[i] >= 48u && b[i] <= 57u) { digits += 1; }
+        else if (b[i] === 58u) { colons += 1; }
+        else { return false; }
+    }
+    return digits >= 1 && digits <= 6 && colons <= 2;
+}
+/** A time of day's text without its trailing zone: a zone name or an offset after a space, or a signed offset. */
+function withoutZone(text: string): string {
+    const t = text.trim();
+    const sp = t.byteLastIndexOf(" ");
+    if (sp > 0) {
+        const last = t.byteSlice(sp + 1, t.byteLength).asciiUpperCase();
+        if (zoneHours(last) !== undefined || dynamicZone(last) !== "" || isNumericZone(last)) {
+            return t.byteSlice(0, sp).trim();
+        }
+        // A zone with a POSIX offset after it: PST+8, MST+7:00.
+        let k: i64 = 0; const b = utf8(last); while (k < b.length && b[k] >= 65u && b[k] <= 90u) { k += 1; }
+        if (k > 0 && k < b.length && (b[k] === 43u || b[k] === 45u) && zoneHours(last.byteSlice(0, k)) !== undefined) {
+            return t.byteSlice(0, sp).trim();
+        }
+    }
+    const colon = t.byteIndexOf(":");
+    if (colon > 0) {
+        for (const i of range(colon, t.byteLength)) {
+            const c = t.byteSlice(i, i + 1);
+            if (c === "+" || c === "-") { return t.byteSlice(0, i); }
+        }
+    }
+    return t;
+}
+
+// ---- PostgreSQL's datetime.c: ParseDateTime, DecodeDateTime, DecodeTimeOnly and their helpers ----------------------
+
+// Field kinds (ParseDateTime's DTK_NUMBER, DTK_DATE, DTK_TIME, DTK_STRING, DTK_SPECIAL, DTK_TZ).
+const F_NUMBER: i64 = 0;
+const F_DATE: i64 = 1;
+const F_TIME: i64 = 2;
+const F_STRING: i64 = 3;
+const F_SPECIAL: i64 = 4;
+const F_TZ: i64 = 5;
+// Field masks (DTK_M): the date is YEAR | MONTH | DAY, the time one bit.
+const M_YEAR: i64 = 1;
+const M_MONTH: i64 = 2;
+const M_DAY: i64 = 4;
+const M_DATE: i64 = 7;
+const M_DOY: i64 = 8;
+const M_TIME: i64 = 16;
+const M_TZ: i64 = 32;
+const M_DTZMOD: i64 = 64;
+const M_AMPM: i64 = 128;
+const M_ADBC: i64 = 256;
+const M_DOW: i64 = 512;
+// Decode results (DTERR_*): 0 is success.
+const DT_BAD: i64 = -1;
+const DT_FIELD: i64 = -2;
+const DT_MD_FIELD: i64 = -3;
+const DT_TZDISP: i64 = -4;
+const DT_ZONE: i64 = -5;
+// Prefix types for the next field: a Julian day (J), the ISO time (T), another unit (refused).
+const P_JULIAN: i64 = 1;
+const P_TIME: i64 = 2;
+const P_UNIT: i64 = 3;
+type DtFields = { texts: Vec<string>; kinds: Vec<i64>; };
+/** The decode state (PostgreSQL's pg_tm, fsec, tz and DecodeDateTime's locals). `tz` is seconds west of UTC. */
+type Dt = {
+    year: i64; mon: i64; mday: i64; yday: i64; hour: i64; min: i64; sec: i64; fsec: i64; tz: i64;
+    fmask: i64; tmask: i64; is2digits: bool; bc: bool; mer: i64; textMonth: bool; julian: bool; ptype: i64;
+    special: string; zone: string; clock: i64; order: i64; texts: Vec<string>; kinds: Vec<i64>;
+    /** `zone` is a tz database zone: its offset is the one at the local time read. */
+    named: bool;
+    /** `zone` came from an abbreviation (TimeZone.abbrev). */
+    abbrev: bool;
+};
+/** Whether B can stand inside a word of a date or time text: a letter, a digit or one of + - / _ . : */
+export function isDateWordByte(b: u8): bool {
+    return b === 43u || b === 45u || b === 47u || b === 95u || b === 46u || b === 58u || asciiDigit(b) || asciiAlpha(b);
+}
+/** ParseDateTime: the fields of a date/time string, text in lower case; none for a character it cannot place. */
+function dtFields(text: string): Option<DtFields> {
+    const d = utf8(text); const n = d.length; let i: i64 = 0;
+    let out: DtFields = { texts: [], kinds: [] };
+    while (i < n) {
+        const c = d[i];
+        if (asciiSpace(c)) { i += 1; continue; }
+        let f = b""; let kind = F_NUMBER;
+        if (asciiDigit(c)) {
+            while (i < n && asciiDigit(d[i])) { f.push(d[i]); i += 1; }
+            if (i < n && d[i] === 58u) {
+                kind = F_TIME; f.push(d[i]); i += 1;
+                while (i < n && (asciiDigit(d[i]) || d[i] === 58u || d[i] === 46u)) { f.push(d[i]); i += 1; }
+            } else if (i < n && (d[i] === 45u || d[i] === 47u || d[i] === 46u)) {
+                const delim = d[i]; f.push(delim); i += 1;
+                if (i < n && asciiDigit(d[i])) {
+                    kind = F_DATE; if (delim === 46u) { kind = F_NUMBER; }
+                    while (i < n && asciiDigit(d[i])) { f.push(d[i]); i += 1; }
+                    // Three fields need the same delimiter twice.
+                    if (i < n && d[i] === delim) {
+                        kind = F_DATE;
+                        f.push(delim);
+                        i += 1;
+                        while (i < n && (asciiDigit(d[i]) || d[i] === delim)) { f.push(d[i]); i += 1; }
+                    }
+                } else {
+                    kind = F_DATE;
+                    while (i < n && (asciiDigit(d[i]) || asciiAlpha(d[i]) || d[i] === delim)) {
+                        f.push(lowerAscii(d[i]));
+                        i += 1;
+                    }
+                }
+            }
+        } else if (c === 46u) {
+            f.push(c); i += 1;
+            while (i < n && asciiDigit(d[i])) { f.push(d[i]); i += 1; }
+        } else if (asciiAlpha(c)) {
+            kind = F_STRING;
+            while (i < n && asciiAlpha(d[i])) { f.push(lowerAscii(d[i])); i += 1; }
+            // A date with a text month, or a zone name with punctuation (America/New_York, GMT-8) unless the word
+            // is a keyword.
+            let isDate = false;
+            if (i < n && (d[i] === 45u || d[i] === 47u || d[i] === 46u)) { isDate = true; }
+            else if (i < n && (d[i] === 43u || asciiDigit(d[i]))) { isDate = dtToken(string(f))[0] === 0; }
+            if (isDate) {
+                kind = F_DATE; f.push(lowerAscii(d[i])); i += 1;
+                while (i < n && isDateWordByte(d[i])) {
+                    f.push(lowerAscii(d[i]));
+                    i += 1;
+                }
+            }
+        } else if (c === 43u || c === 45u) {
+            f.push(c); i += 1;
+            while (i < n && asciiSpace(d[i])) { i += 1; }
+            if (i < n && asciiDigit(d[i])) {
+                kind = F_TZ;
+                while (i < n && (asciiDigit(d[i]) || d[i] === 58u || d[i] === 46u || d[i] === 45u)) {
+                    f.push(d[i]);
+                    i += 1;
+                }
+            } else if (i < n && asciiAlpha(d[i])) {
+                kind = F_SPECIAL;
+                while (i < n && asciiAlpha(d[i])) { f.push(lowerAscii(d[i])); i += 1; }
+            } else { return undefined; }
+        } else if (asciiPunct(c)) { i += 1; continue; }
+        else { return undefined; }
+        out.texts.push(string(f)); out.kinds.push(kind);
+    }
+    return out;
+}
+/** A date/time keyword (datetktbl) as [kind, value]: kind 0 unknown, 1 reserved (value 1 now, 2 today, 3 tomorrow,
+ * 4 yesterday, 5 zulu, 6 epoch, 7 infinity, 8 -infinity), 2 month, 3 AM (0) or PM (1), 4 AD (0) or BC (1),
+ * 5 weekday, 6 unit (a P_ prefix), 7 the ISO "t", 8 ignored (at, on), 9 the DST modifier (seconds). */
+function dtToken(w: string): Vec<i64> {
+    if (w === "now") { return [1, 1]; } if (w === "today") { return [1, 2]; } if (w === "tomorrow") { return [1, 3]; }
+    if (w === "yesterday") { return [1, 4]; }
+    if (w === "allballs") { return [1, 5]; }
+    if (w === "epoch") { return [1, 6]; }
+    if (w === "infinity") { return [1, 7]; } if (w === "-infinity") { return [1, 8]; }
+    const months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    const fullMonths = [
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december"
+    ];
+    for (const i of range(0, 12)) {
+        if (w === months[i] || w === fullMonths[i] || (i === 8 && w === "sept")) { return [2, i + 1]; }
+    }
+    if (w === "am") { return [3, 0]; } if (w === "pm") { return [3, 1]; }
+    if (w === "ad") { return [4, 0]; } if (w === "bc") { return [4, 1]; }
+    const days = dayNames(false);
+    const fullDays = dayNames(true);
+    for (const i of range(0, 7)) {
+        if (w === days[i].asciiLowerCase() || w === fullDays[i].asciiLowerCase()) { return [5, i]; }
+    }
+    if (w === "tues" || w === "thur" || w === "thurs" || w === "weds") { return [5, 0]; }
+    if (w === "j" || w === "jd" || w === "julian") { return [6, P_JULIAN]; }
+    if (
+        w === "d"
+            || w === "h"
+            || w === "m"
+            || w === "mm"
+            || w === "s"
+            || w === "y"
+            || w === "dow"
+            || w === "doy"
+            || w === "isodow"
+            || w === "isoyear"
+    ) {
+        return [6, P_UNIT];
+    }
+    if (w === "t") { return [7, P_TIME]; }
+    if (w === "at" || w === "on") { return [8, 0]; }
+    if (w === "dst") { return [9, 3600]; }
+    return [0, 0];
+}
+/** Leading digits of `s` from `at` as a number, and where they end; [0, at] when none. */
+function leadingInt(s: string, at: i64): Vec<i64> {
+    const d = utf8(s); let i = at; let v: i64 = 0;
+    while (i < d.length && asciiDigit(d[i])) { if (v < 1000000000000) { v = v * 10 + i64(d[i] - 48u); } i += 1; }
+    return [v, i];
+}
+/** Microseconds of a fraction ".123": [micros, ok]. */
+function fractionMicros(s: string): Vec<i64> {
+    if (s === ".") { return [0, 1]; }
+    const f = parseF64(`0${s}`);
+    if (f !== undefined) { return [roundHalfAway(f * 1000000.0), 1]; } else { return [0, 0]; }
+}
+/** DecodeTimezone: a numeric zone (+08, -0800, +7:00) as seconds west of UTC, or a DT_ code. */
+function Dt.timezone(self: mut Dt, s: string): i64 {
+    const d = utf8(s);
+    if (d.length === 0 || (d[0] !== 43u && d[0] !== 45u)) { return DT_BAD; }
+    const h = leadingInt(s, 1); let hr = h[0]; let at = h[1]; let min: i64 = 0; let sec: i64 = 0;
+    if (at < d.length && d[at] === 58u) {
+        const m = leadingInt(s, at + 1); min = m[0]; at = m[1];
+        if (at < d.length && d[at] === 58u) { const x = leadingInt(s, at + 1); sec = x[0]; at = x[1]; }
+    } else if (at === d.length && d.length > 3) { min = hr % 100; hr = hr / 100; }
+    if (hr > 15 || min >= 60 || sec >= 60) { return DT_TZDISP; }
+    let tz = (hr * 60 + min) * 60 + sec; if (d[0] === 45u) { tz = -tz; }
+    self.tz = -tz;
+    if (at !== d.length) { return DT_BAD; }
+    return 0;
+}
+/** DecodeNumberField: a run of digits as a date (yyyymmdd) or time (hhmmss, hhmm), with a fraction. */
+function Dt.numberField(self: mut Dt, s0: string, fmask: i64): i64 {
+    let s = s0;
+    const dot = s.byteIndexOf(".");
+    if (dot >= 0) {
+        const fr = fractionMicros(s.byteSlice(dot, s.byteLength)); if (fr[1] === 0) { return DT_BAD; }
+        self.fsec = fr[0]; s = s.byteSlice(0, dot);
+    } else if ((fmask & M_DATE) !== M_DATE && s.byteLength >= 6) {
+        const n = s.byteLength;
+        self.tmask = M_DATE;
+        self.mday = leadingInt(s.byteSlice(n - 2, n), 0)[0];
+        self.mon = leadingInt(s.byteSlice(n - 4, n - 2), 0)[0];
+        self.year = leadingInt(s.byteSlice(0, n - 4), 0)[0];
+        if (n - 4 === 2) { self.is2digits = true; }
+        return F_DATE;
+    }
+    if ((fmask & M_TIME) !== M_TIME) {
+        if (s.byteLength === 6) {
+            self.tmask = M_TIME;
+            self.sec = leadingInt(s.byteSlice(4, 6), 0)[0];
+            self.min = leadingInt(s.byteSlice(2, 4), 0)[0];
+            self.hour = leadingInt(s.byteSlice(0, 2), 0)[0];
+            return F_TIME;
+        }
+        if (s.byteLength === 4) {
+            self.tmask = M_TIME;
+            self.sec = 0;
+            self.min = leadingInt(s.byteSlice(2, 4), 0)[0];
+            self.hour = leadingInt(s.byteSlice(0, 2), 0)[0];
+            return F_TIME;
+        }
+    }
+    return DT_BAD;
+}
+/** DecodeNumber: one number in the context of the fields so far and the DateStyle order. */
+function Dt.number(self: mut Dt, s: string, fmask: i64): i64 {
+    self.tmask = 0;
+    const flen = s.byteLength;
+    const lead = leadingInt(s, 0); const val = lead[0]; const at = lead[1];
+    if (at === 0) { return DT_BAD; }
+    if (at < flen) {
+        if (utf8(s)[at] !== 46u) { return DT_BAD; }
+        // More than two digits before the point: a date or run-together time (2001.360, 040506.789).
+        if (at > 2) { const r = self.numberField(s, fmask | M_DATE); if (r < 0) { return r; } return 0; }
+        const fr = fractionMicros(s.byteSlice(at, flen)); if (fr[1] === 0) { return DT_BAD; }
+        self.fsec = fr[0];
+    }
+    if (flen === 3 && (fmask & M_DATE) === M_YEAR && val >= 1 && val <= 366) {
+        self.tmask = M_DOY | M_MONTH | M_DAY;
+        self.yday = val;
+        return 0;
+    }
+    const have = fmask & M_DATE;
+    if (have === 0) {
+        if (flen >= 3 || self.order === 2) {
+            self.tmask = M_YEAR;
+            self.year = val;
+        } else if (self.order === 1) {
+            self.tmask = M_DAY;
+            self.mday = val;
+        } else {
+            self.tmask = M_MONTH;
+            self.mon = val;
+        }
+    }
+    else if (have === M_YEAR) { self.tmask = M_MONTH; self.mon = val; }
+    else if (have === M_MONTH) {
+        if (self.textMonth && (flen >= 3 || self.order === 2)) {
+            self.tmask = M_YEAR;
+            self.year = val;
+        } else {
+            self.tmask = M_DAY;
+            self.mday = val;
+        }
+    }
+    else if (have === (M_YEAR | M_MONTH)) {
+        if (self.textMonth && flen >= 3 && self.is2digits) {
+            self.tmask = M_DAY;
+            self.mday = self.year;
+            self.year = val;
+            self.is2digits = false;
+        }
+        else { self.tmask = M_DAY; self.mday = val; }
+    }
+    else if (have === M_DAY) { self.tmask = M_MONTH; self.mon = val; }
+    else if (have === (M_MONTH | M_DAY)) { self.tmask = M_YEAR; self.year = val; }
+    else if (have === M_DATE) { const r = self.numberField(s, fmask); if (r < 0) { return r; } return 0; }
+    else { return DT_BAD; }
+    if (self.tmask === M_YEAR) { self.is2digits = flen <= 2; }
+    return 0;
+}
+/** DecodeDate: a date field with delimiters (1999-01-08, jan-08-1999, 08.jan.1999). */
+function Dt.date(self: mut Dt, s: string, fmask0: i64): i64 {
+    let fmask = fmask0; let tmask: i64 = 0;
+    const d = utf8(s); const n = d.length; let i: i64 = 0;
+    let parts: Vec<string> = [];
+    while (i < n) {
+        while (i < n && !asciiDigit(d[i]) && !asciiAlpha(d[i])) { i += 1; }
+        if (i >= n) { return DT_BAD; }
+        const from = i;
+        if (asciiDigit(d[i])) {
+            while (i < n && asciiDigit(d[i])) { i += 1; }
+        } else {
+            while (i < n && asciiAlpha(d[i])) { i += 1; }
+        }
+        parts.push(string(d.slice(from, i)));
+        if (i < n) { i += 1; }
+    }
+    let numeric: Vec<string> = [];
+    for (const p of parts) {
+        if (!asciiAlpha(utf8(p)[0])) { numeric.push(p); continue; }
+        const t = dtToken(p);
+        if (t[0] === 8) { continue; }
+        if (t[0] !== 2) { return DT_BAD; }
+        if ((fmask & M_MONTH) !== 0) { return DT_BAD; }
+        self.mon = t[1]; self.textMonth = true; fmask = fmask | M_MONTH; tmask = tmask | M_MONTH;
+    }
+    for (const p of numeric) {
+        if (p.byteLength === 0) { return DT_BAD; }
+        const r = self.number(p, fmask); if (r !== 0) { return r; }
+        if ((fmask & self.tmask) !== 0) { return DT_BAD; }
+        fmask = fmask | self.tmask; tmask = tmask | self.tmask;
+    }
+    if ((fmask & (M_DATE | M_TIME | M_DTZMOD | M_AMPM | M_ADBC | M_DOW)) !== M_DATE) { return DT_BAD; }
+    self.tmask = tmask;
+    return 0;
+}
+/** DecodeTime: hh:mm[:ss[.fff]] or mm:ss.fff. */
+function Dt.time(self: mut Dt, s: string): i64 {
+    self.tmask = M_TIME;
+    const d = utf8(s);
+    const h = leadingInt(s, 0); let hour = h[0]; let at = h[1];
+    if (at >= d.length || d[at] !== 58u) { return DT_BAD; }
+    const m = leadingInt(s, at + 1); let min = m[0]; at = m[1]; let sec: i64 = 0; let fsec: i64 = 0;
+    if (at === d.length) {}
+    else if (d[at] === 46u) {
+        const fr = fractionMicros(s.byteSlice(at, d.length)); if (fr[1] === 0) { return DT_BAD; }
+        fsec = fr[0]; sec = min; min = hour; hour = 0;
+    } else if (d[at] === 58u) {
+        const x = leadingInt(s, at + 1); sec = x[0]; at = x[1];
+        if (at < d.length) {
+            if (d[at] !== 46u) { return DT_BAD; }
+            const fr = fractionMicros(s.byteSlice(at, d.length)); if (fr[1] === 0) { return DT_BAD; }
+            fsec = fr[0];
+        }
+    } else { return DT_BAD; }
+    if (min > 59 || sec > 60 || fsec > 1000000) { return DT_FIELD; }
+    self.hour = hour; self.min = min; self.sec = sec; self.fsec = fsec;
+    return 0;
+}
+/** ValidateDate: the year by era and digits, the day of year, and the month and day in range. */
+function Dt.validate(self: mut Dt): i64 {
+    const fmask = self.fmask;
+    if ((fmask & M_YEAR) !== 0) {
+        if (self.julian) {}
+        else if (self.bc) { if (self.year <= 0) { return DT_FIELD; } self.year = -(self.year - 1); }
+        else if (self.is2digits) {
+            if (self.year < 70) { self.year += 2000; } else if (self.year < 100) { self.year += 1900; }
+        }
+        else if (self.year <= 0) { return DT_FIELD; }
+    }
+    if ((fmask & M_DOY) !== 0) {
+        const c = dateOfDay(daysFromCivil(self.year, 1, 1) + self.yday - 1);
+        self.year = c.year;
+        self.mon = c.month;
+        self.mday = c.day;
+    }
+    if ((fmask & M_MONTH) !== 0 && (self.mon < 1 || self.mon > 12)) { return DT_MD_FIELD; }
+    if ((fmask & M_DAY) !== 0 && (self.mday < 1 || self.mday > 31)) { return DT_MD_FIELD; }
+    if ((fmask & M_DATE) === M_DATE && self.mday > monthDays(self.year, self.mon)) { return DT_FIELD; }
+    return 0;
+}
+function Dt.julianDay(self: mut Dt, jday: i64): bool {
+    const c = dateOfDay(jday - 2440588);
+    self.year = c.year;
+    self.mon = c.month;
+    self.mday = c.day;
+    self.julian = true;
+    return true;
+}
+/** The zone of a field PostgreSQL reads by name (UTC, GMT+8 as POSIX): seconds west, or DT_ZONE for a name it
+ * does not know (the time zone database is not here). */
+function Dt.namedZone(self: mut Dt, name: string): i64 {
+    let east = 0; let numeric = true;
+    try { east = zoneSeconds(name, false); } catch { numeric = false; }
+    if (numeric) { self.tz = -east; return 0; }
+    self.zone = name;
+    if (zoneSpelling(name) !== "") { self.named = true; self.tz = 0; return 0; }
+    return DT_ZONE;
+}
+/** A text field: a zone abbreviation, a keyword or a zone name (DecodeDateTime's DTK_STRING and DTK_SPECIAL). */
+function Dt.word(self: mut Dt, w: string, timeOnly: bool): i64 {
+    const dynamic = dynamicZone(w.asciiUpperCase());
+    if (dynamic !== "") {
+        self.tmask = M_TZ;
+        self.zone = dynamic;
+        self.named = true;
+        self.abbrev = true;
+        self.tz = 0;
+        return 0;
+    }
+    const h = zoneHours(w.asciiUpperCase());
+    if (h !== undefined) { self.tmask = M_TZ; self.tz = -h * 3600; return 0; }
+    const t = dtToken(w);
+    const kind = t[0]; const val = t[1];
+    if (kind === 8) { self.tmask = 0; return 0; }
+    if (kind === 1) {
+        if (timeOnly && val !== 1 && val !== 5) { return DT_BAD; }
+        if (val === 5) { self.tmask = M_TIME | M_TZ; self.hour = 0; self.min = 0; self.sec = 0; self.tz = 0; return 0; }
+        if (val === 2 || val === 3 || val === 4) {
+            // today, tomorrow and yesterday: the date by the clock (UTC).
+            let day = floorDiv(self.clock, DAY_US); if (val === 3) { day += 1; } else if (val === 4) { day -= 1; }
+            const c = dateOfDay(day); self.year = c.year; self.mon = c.month; self.mday = c.day;
+            self.tmask = M_DATE; return 0;
+        }
+        if (timeOnly) { self.tmask = M_TIME; } else { self.tmask = M_DATE | M_TIME | M_TZ; }
+        self.special = "now";
+        if (val === 6) {
+            self.special = "epoch";
+        } else if (val === 7) {
+            self.special = "infinity";
+        } else if (val === 8) {
+            self.special = "-infinity";
+        }
+        return 0;
+    }
+    if (kind === 2) {
+        self.tmask = M_MONTH;
+        if (
+            (self.fmask & M_MONTH) !== 0
+                && !self.textMonth
+                && (self.fmask & M_DAY) === 0
+                && self.mon >= 1
+                && self.mon <= 31
+        ) {
+            self.mday = self.mon;
+            self.tmask = M_DAY;
+        }
+        self.textMonth = true; self.mon = val;
+        return 0;
+    }
+    if (kind === 3) { self.tmask = M_AMPM; self.mer = val; return 0; }
+    if (kind === 4) { self.tmask = M_ADBC; self.bc = val === 1; return 0; }
+    if (kind === 5) { self.tmask = M_DOW; return 0; }
+    if (kind === 6 || kind === 7) {
+        self.tmask = 0;
+        if (self.ptype !== 0) { return DT_BAD; }
+        if (kind === 7 && !timeOnly && (self.fmask & M_DATE) !== M_DATE) { return DT_BAD; }
+        self.ptype = val;
+        return 0;
+    }
+    if (kind === 9) { self.tmask = M_DTZMOD; self.tz -= val; return 0; }
+    self.tmask = M_TZ;
+    const r = self.namedZone(w); if (r === DT_ZONE) { return DT_BAD; }
+    return r;
+}
+/** A number after a prefix field: a Julian day after J, a run-together time after T. */
+function Dt.prefixed(self: mut Dt, s: string, fmask: i64): i64 {
+    const lead = leadingInt(s, 0); const value = lead[0]; const at = lead[1];
+    if (at < s.byteLength && utf8(s)[at] !== 46u) { return DT_BAD; }
+    if (self.ptype === P_JULIAN) {
+        self.tmask = M_DATE; self.julianDay(value);
+        if (at < s.byteLength) {
+            const fr = fractionMicros(s.byteSlice(at, s.byteLength)); if (fr[1] === 0) { return DT_BAD; }
+            let us = fr[0] * 86400;
+            self.hour = us / 3600000000;
+            us = us % 3600000000;
+            self.min = us / 60000000;
+            us = us % 60000000;
+            self.sec = us / 1000000;
+            self.fsec = us % 1000000;
+            self.tmask = self.tmask | M_TIME;
+        }
+    } else if (self.ptype === P_TIME) {
+        const r = self.numberField(s, fmask | M_DATE); if (r < 0) { return r; }
+        if (self.tmask !== M_TIME) { return DT_BAD; }
+    } else { return DT_BAD; }
+    self.ptype = 0;
+    return 0;
+}
+/** DecodeDateTime (`timeOnly` false) or DecodeTimeOnly over the fields. */
+function Dt.decode(self: mut Dt, timeOnly: bool): i64 {
+    const nf = self.texts.length;
+    for (const i of range(0, nf)) {
+        const s = self.texts[i]; const kind = self.kinds[i]; const fmask = self.fmask;
+        self.tmask = 0;
+        let r: i64 = 0;
+        if (kind === F_DATE) {
+            let asDate = !timeOnly && self.ptype === 0 && (fmask & (M_MONTH | M_DAY)) !== (M_MONTH | M_DAY);
+            if (timeOnly) {
+                asDate = i === 0 && nf >= 2 && (self.kinds[nf - 1] === F_DATE || self.kinds[1] === F_TIME);
+            }
+            if (!timeOnly && self.ptype === P_JULIAN) {
+                // A Julian day with a zone attached: J2451187-08.
+                const lead = leadingInt(s, 0); self.julianDay(lead[0]);
+                r = self.timezone(s.byteSlice(lead[1], s.byteLength));
+                self.tmask = M_DATE | M_TIME | M_TZ;
+                self.ptype = 0;
+            } else if (asDate) { r = self.date(s, fmask); }
+            else if (asciiDigit(utf8(s)[0]) || self.ptype !== 0) {
+                // A run-together time with a zone (040506-08).
+                if (self.ptype !== 0) { if (self.ptype !== P_TIME) { return DT_BAD; } self.ptype = 0; }
+                if ((fmask & M_TIME) === M_TIME) { return DT_BAD; }
+                const dash = s.byteIndexOf("-"); if (dash < 0) { return DT_BAD; }
+                r = self.timezone(s.byteSlice(dash, s.byteLength)); if (r !== 0) { return r; }
+                let mask = fmask; if (timeOnly) { mask = fmask | M_DATE; }
+                const f = self.numberField(s.byteSlice(0, dash), mask); if (f < 0) { return f; }
+                self.tmask = self.tmask | M_TZ; r = 0;
+            } else { r = self.namedZone(s); self.tmask = M_TZ; }
+        } else if (kind === F_TIME) {
+            if (self.ptype !== 0) { if (self.ptype !== P_TIME) { return DT_BAD; } self.ptype = 0; }
+            r = self.time(s);
+            if (r === 0 && !timeOnly && timeOverflows(self)) { return DT_FIELD; }
+        } else if (kind === F_TZ) { r = self.timezone(s); self.tmask = M_TZ; }
+        else if (kind === F_NUMBER) {
+            if (self.ptype !== 0) { r = self.prefixed(s, fmask); }
+            else {
+                const flen = s.byteLength; const dot = s.byteIndexOf(".");
+                if (timeOnly) {
+                    if (dot >= 0) {
+                        if (i === 0 && nf >= 2 && self.kinds[nf - 1] === F_DATE) { r = self.date(s, fmask); }
+                        else if (dot > 2) { const f = self.numberField(s, fmask | M_DATE); if (f < 0) { return f; } }
+                        else { return DT_BAD; }
+                    } else if (flen > 4) { const f = self.numberField(s, fmask | M_DATE); if (f < 0) { return f; } }
+                    else { r = self.number(s, fmask | M_DATE); }
+                } else if (dot >= 0 && (fmask & M_DATE) === 0) { r = self.date(s, fmask); }
+                else if (dot > 2) { const f = self.numberField(s, fmask); if (f < 0) { return f; } }
+                else if (flen >= 6 && ((fmask & M_DATE) === 0 || (fmask & M_TIME) === 0)) {
+                    const f = self.numberField(s, fmask);
+                    if (f < 0) { return f; }
+                }
+                else { r = self.number(s, fmask); }
+            }
+        } else { r = self.word(s, timeOnly); }
+        if (r !== 0) { return r; }
+        if ((self.tmask & fmask) !== 0) { return DT_BAD; }
+        self.fmask = fmask | self.tmask;
+    }
+    if (self.ptype !== 0) { return DT_BAD; }
+    if (!timeOnly && self.special !== "") { return 0; }
+    const v = self.validate(); if (v !== 0) { return v; }
+    if (self.mer !== 2 && self.hour > 12) { return DT_FIELD; }
+    if (self.mer === 0 && self.hour === 12) {
+        self.hour = 0;
+    } else if (self.mer === 1 && self.hour !== 12) {
+        self.hour += 12;
+    }
+    if (timeOnly) {
+        if (timeOverflows(self)) { return DT_FIELD; }
+        if ((self.fmask & M_TIME) !== M_TIME) { return DT_BAD; }
+        return 0;
+    }
+    if ((self.fmask & M_DATE) !== M_DATE) { return DT_BAD; }
+    if ((self.fmask & M_DTZMOD) !== 0 && (self.fmask & M_TZ) === 0) { return DT_BAD; }
+    return 0;
+}
+function timeOverflows(t: Dt): bool {
+    if (
+        t.hour < 0
+            || t.hour > 24
+            || t.min < 0
+            || t.min > 59
+            || t.sec < 0
+            || t.sec > 60
+            || t.fsec < 0
+            || t.fsec > 1000000
+    ) {
+        return true;
+    }
+    return ((t.hour * 60 + t.min) * 60 + t.sec) * SECOND_US + t.fsec > DAY_US;
+}
+/** PostgreSQL's input of a date, time, timestamp or timestamp with time zone (`unit`) as ParseDateTime and
+ * DecodeDateTime read it: a timestamptz without a zone is local time in the session's zone (Dialect.zone), and
+ * Dialect.clock is now (for now, today, tomorrow and yesterday). */
+export function pgTemporal(text: string, unit: i64, dialect: Dialect, label: string): i64 throws DbError {
+    const clock = dialect.clock; const order = dialect.dateOrder % 4;
+    const syntax = dbError(
+        { kind: "datetime" }, `invalid input syntax for type ${label.replaceAll(" without time zone", "")}: "${text}"`
+    );
+    const t = decoded(text, unit === TIME, clock, order, syntax);
+    const clockDay = floorDiv(clock, DAY_US);
+    const timeOfDay = ((t.hour * 60 + t.min) * 60 + t.sec) * SECOND_US + t.fsec;
+    if (unit === TIME) {
+        if (t.special === "now") { return clock - clockDay * DAY_US; }
+        // A zone name tells no offset without a date.
+        if (t.named && (t.fmask & M_DATE) !== M_DATE) { throw syntax; }
+        return timeOfDay;
+    }
+    if (t.special === "infinity" || t.special === "-infinity") {
+        let v = TS_INFINITY; if (unit === DATE) { v = DATE_INFINITY; } if (t.special === "-infinity") { v = 0 - v; }
+        return v;
+    }
+    let us: i64 = 0;
+    if (t.special === "now") { us = clock; }
+    else if (t.special === "epoch") { us = 0; }
+    else {
+        const days = daysFromCivil(t.year, t.mon, t.mday);
+        // A local day before the first one may still end in range after its zone (PostgreSQL checks the UTC value).
+        const early = unit === TIMESTAMPTZ && days === -2440589;
+        if (!dayInRange(days) && !early) {
+            let what = "timestamp"; if (unit === DATE) { what = "date"; }
+            throw dbError({ kind: "sqlstate", state: "22008" }, `${what} out of range: "${text}"`);
+        }
+        us = days * DAY_US + timeOfDay;
+        if (unit === TIMESTAMPTZ && t.named) {
+            const z = builtinZone(t.zone);
+            if (z !== undefined) { us = ({ east: 0, zone: z, abbrev: t.abbrev } satisfies TimeZone).utcOf(us); }
+        }
+        else if (unit === TIMESTAMPTZ && (t.fmask & M_TZ) === 0 && dialect.zone !== "") {
+            us = sessionTimeZone(dialect).utcOf(us);
+        }
+        else if (unit === TIMESTAMPTZ) { us += t.tz * SECOND_US; }
+        if (early && us < -2440588 * DAY_US) {
+            throw dbError({ kind: "sqlstate", state: "22008" }, `timestamp out of range: "${text}"`);
+        }
+    }
+    return convertUnitOr(us, unit, syntax);
+}
+function decoded(text: string, timeOnly: bool, clock: i64, order: i64, syntax: DbError): Dt throws DbError {
+    let fields: DtFields = { texts: [], kinds: [] };
+    const f = dtFields(text);
+    if (f !== undefined) { fields = f; } else { throw syntax; }
+    if (fields.texts.length === 0) { throw syntax; }
+    let t: Dt = {
+        year: 0,
+        mon: 0,
+        mday: 0,
+        yday: 0,
+        hour: 0,
+        min: 0,
+        sec: 0,
+        fsec: 0,
+        tz: 0,
+        fmask: 0,
+        tmask: 0,
+        is2digits: false,
+        abbrev: false,
+        bc: false,
+        mer: 2,
+        textMonth: false,
+        julian: false,
+        ptype: 0,
+        special: "",
+        zone: "",
+        clock: clock,
+        order: order,
+        texts: fields.texts,
+        kinds: fields.kinds,
+        named: false
+    };
+    const r = t.decode(timeOnly);
+    if (r === DT_FIELD || r === DT_MD_FIELD) {
+        throw dbError({ kind: "sqlstate", state: "22008" }, `date/time field value out of range: "${text}"`);
+    }
+    if (r === DT_TZDISP) {
+        throw dbError({ kind: "sqlstate", state: "22009" }, `time zone displacement out of range: "${text}"`);
+    }
+    if (r === DT_ZONE) {
+        throw dbError({ kind: "query", cause: { kind: "invalid_parameter" } }, `time zone "${t.zone}" not recognized`);
+    }
+    if (r !== 0) { throw syntax; }
+    return t;
+}
+/** A time with time zone as PostgreSQL 16 reads it (timetz_in) for a column or cast of `declared`, rounded to its
+ * precision: [time of day in microseconds, seconds east of UTC]. A zone name needs a date; no zone is the session's (UTC). */
+export function timetzParts(text: string, declared: string, clock: i64): Vec<i64> throws DbError {
+    const syntax = dbError({ kind: "datetime" }, `invalid input syntax for type time with time zone: "${text}"`);
+    const t = decoded(text, true, clock, 0, syntax);
+    let us = ((t.hour * 60 + t.min) * 60 + t.sec) * SECOND_US + t.fsec;
+    if (t.special === "now") { us = clock - floorDiv(clock, DAY_US) * DAY_US; }
+    let west: i64 = 0;
+    if (t.named) {
+        if ((t.fmask & M_DATE) !== M_DATE) { throw syntax; }
+        const z = builtinZone(t.zone);
+        if (z !== undefined) {
+            const local = daysFromCivil(t.year, t.mon, t.mday) * DAY_US + us;
+            west = (({ east: 0, zone: z, abbrev: t.abbrev } satisfies TimeZone).utcOf(local) - local) / SECOND_US;
+        }
+    } else if ((t.fmask & M_TZ) !== 0) { west = t.tz; }
+    const p = typmodDigits(declared);
+    if (p >= 0 && p < 6) {
+        let step: i64 = 1;
+        for (const i of range(p, 6)) { step *= 10; }
+        us = (us + step / 2) / step * step;
+    }
+    return [us, 0 - west];
+}
+/** The text of a time with time zone: 04:05:06.789+08. */
+export function timetzText(parts: Vec<i64>): string { return formatClock(parts[0]) + offsetText(parts[1]); }
+/** The declared type of timetzApply's result for `op`. */
+export function timetzResultOf(op: string): string {
+    if (op === "key") { return "TEXT"; }
+    if (op === "at") { return "TIMESTAMPTZ"; }
+    if (op === "+i" || op === "-i") { return "TIMETZ"; }
+    if (op.startsWith("part:")) { return "NUMERIC"; }
+    return "BOOLEAN";
+}
+/** An operator of time with time zone values (a text one is read as one): "key" (text that orders as timetz_cmp),
+ * the comparisons, "part:FIELD" (EXTRACT; a third argument 2 asks date_part's double precision), "+i" and "-i" of an
+ * interval (its time part, around the clock) and "at" of a date (date + timetz, timestamptz(date, timetz)). */
+export function timetzApply(op: string, args: Vec<Value>): Value throws DbError {
+    for (const arg of args) { if (arg.isNull()) { return { kind: "null" }; } }
+    const a = timetzParts(args[0].show(), "TIMETZ", 0);
+    // timetz_cmp: the UTC clock, then the zone (the one further west is greater).
+    const utc = a[0] - a[1] * SECOND_US;
+    if (op === "key") {
+        return { kind: "text", v: `${utc + 2 * DAY_US}`.padStart(15, "0") + `${100000 - a[1]}`.padStart(6, "0") };
+    }
+    if (op === "+i" || op === "-i") {
+        let us = intervalParts(args[1].show())[2]; if (op === "-i") { us = 0 - us; }
+        return { kind: "text", v: timetzText([((a[0] + us) % DAY_US + DAY_US) % DAY_US, a[1]]) };
+    }
+    if (op === "at") {
+        const cell = args[1];
+        if (cell.kind === "temporal") {
+            const v = cell.v;
+            const u = cell.unit;
+            return { kind: "temporal", v: micros(v, u) + utc, unit: TIMESTAMPTZ };
+        }
+    }
+    if (op.startsWith("part:")) {
+        const field = op.byteSlice(5, op.byteLength); const s = a[0] % 60000000;
+        let text = "";
+        if (field === "microsecond" || field === "microseconds") { text = `${s}`; }
+        else if (field === "millisecond" || field === "milliseconds") {
+            text = `${s / 1000}.${`${s % 1000}`.padStart(3, "0")}`;
+        }
+        else if (field === "second" || field === "seconds") {
+            text = `${s / SECOND_US}.${`${s % SECOND_US}`.padStart(6, "0")}`;
+        }
+        else if (field === "minute" || field === "minutes") { text = `${(a[0] / 60000000) % 60}`; }
+        else if (field === "hour" || field === "hours") { text = `${a[0] / 3600000000}`; }
+        else if (field === "timezone") { text = `${a[1]}`; }
+        else if (field === "timezone_hour") { text = `${a[1] / 3600}`; }
+        else if (field === "timezone_minute") { text = `${(a[1] / 60) % 60}`; }
+        else if (field === "epoch") {
+            let e = utc;
+            let sign = "";
+            if (e < 0) { sign = "-"; e = 0 - e; }
+            text = `${sign}${e / SECOND_US}.${`${e % SECOND_US}`.padStart(6, "0")}`;
+        }
+        else if (
+            field === "day"
+                || field === "days"
+                || field === "month"
+                || field === "year"
+                || field === "week"
+                || field === "quarter"
+                || field === "decade"
+                || field === "century"
+                || field === "millennium"
+                || field === "dow"
+                || field === "doy"
+                || field === "isodow"
+                || field === "isoyear"
+                || field === "julian"
+        ) {
+            throw dbError(
+                { kind: "sqlstate", state: "0A000" }, `unit "${field}" not supported for type time with time zone`
+            );
+        } else {
+            throw dbError(
+                { kind: "query", cause: { kind: "invalid_parameter" } },
+                `unit "${field}" not recognized for type time with time zone`
+            );
+        }
+        const d = parseDecimal(text)!;
+        if (args.length > 1 && args[1].show() === "2") { return { kind: "float", v: decFloat(d) }; }
+        return { kind: "decimal", d };
+    }
+    const b = timetzParts(args[1].show(), "TIMETZ", 0);
+    const ub = b[0] - b[1] * SECOND_US;
+    let c: i64 = 0;
+    if (utc < ub) {
+        c = -1;
+    } else if (utc > ub) {
+        c = 1;
+    } else if (a[1] < b[1]) {
+        c = 1;
+    } else if (a[1] > b[1]) {
+        c = -1;
+    }
+    if (op === "=") { return { kind: "boolean", v: c === 0 }; }
+    if (op === "<>") { return { kind: "boolean", v: c !== 0 }; }
+    if (op === "<") { return { kind: "boolean", v: c < 0 }; }
+    if (op === "<=") { return { kind: "boolean", v: c <= 0 }; }
+    if (op === ">") { return { kind: "boolean", v: c > 0 }; }
+    return { kind: "boolean", v: c >= 0 };
+}
+function convertUnitOr(us: i64, unit: i64, e: DbError): i64 throws DbError {
+    const v = convertUnit(us, TIMESTAMP, unit);
+    if (v !== undefined) { return v; } else { throw e; }
+}
+/** Text as a temporal value of `unit`, with PostgreSQL's special inputs: now, today, tomorrow and yesterday
+ * by the statement's clock (Dialect.clock), epoch and allballs (midnight). */
+export function temporalInput(text: string, unit: i64, dialect: Dialect): Option<i64> {
+    // Another DateStyle order, or a timestamptz in a session zone: the full decode reads it.
+    if (dialect.dateOrder % 4 !== 0 || (unit === TIMESTAMPTZ && dialect.zone !== "")) { return undefined; }
+    const w = text.trim().asciiLowerCase();
+    let us: i64 = -1; let known = false;
+    if ((w === "infinity" || w === "+infinity" || w === "-infinity") && unit !== TIME && dialect.name === "postgres") {
+        let v = TS_INFINITY; if (unit === DATE) { v = DATE_INFINITY; } if (w === "-infinity") { v = 0 - v; }
+        return v;
+    }
+    if (w === "epoch" || w === "allballs") { us = 0; known = true; }
+    else if (dialect.clock !== 0 && dialect.name === "postgres") {
+        const day = floorDiv(dialect.clock, DAY_US) * DAY_US;
+        if (w === "now") { us = dialect.clock; known = true; } else if (w === "today") { us = day; known = true; }
+        else if (w === "tomorrow") {
+            us = day + DAY_US;
+            known = true;
+        } else if (w === "yesterday") {
+            us = day - DAY_US;
+            known = true;
+        }
+        else if (w.startsWith("today ") || w.startsWith("tomorrow ") || w.startsWith("yesterday ")) {
+            // 'today 10:00' and the like: the day, then the time of day.
+            const sp = w.byteIndexOf(" "); const word = w.byteSlice(0, sp);
+            const t = parseTimeOfDay(w.byteSlice(sp + 1, w.byteLength));
+            if (t !== undefined) {
+                let d = day;
+                if (word === "tomorrow") { d += DAY_US; }
+                if (word === "yesterday") { d -= DAY_US; }
+                us = d + t;
+                known = true;
+            }
+        }
+    }
+    if (known) {
+        if (unit === TIME) { return us - floorDiv(us, DAY_US) * DAY_US; }
+        return convertUnit(us, TIMESTAMP, unit);
+    }
+    // PostgreSQL's timestamp without time zone and date ignore a zone given with them ('... 1997 PST', '2026-09-01 +09').
+    if ((unit === TIMESTAMP || unit === DATE) && dialect.name === "postgres") {
+        const bare = withoutZone(text);
+        if (bare !== text.trim()) { return temporalOfText(bare, unit); }
+    }
+    return temporalOfText(text, unit);
+}
+/** Text as a temporal value of `unit`. */
+export function temporalOfText(text: string, unit: i64): Option<i64> {
+    if (unit === TIME) {
+        const us2 = parseTimeOfDay(text);
+        if (us2 !== undefined) { return us2; }
+        // A time without time zone ignores a zone given with it ('02:03 PST', '04:05:06-08').
+        const bare = withoutZone(text);
+        if (bare !== text) {
+            const us3 = parseTimeOfDay(bare);
+            if (us3 !== undefined) { return us3; }
+        }
+        const us4 = parseTemporal(text);
+        if (us4 !== undefined) { return convertUnit(us4, TIMESTAMP, TIME); } else { return undefined; }
+    }
+    const us5 = parseTemporal(text);
+    if (us5 !== undefined) { return convertUnit(us5, TIMESTAMP, unit); } else { return undefined; }
+}
+/** The order of the number N and a TEXT read as a number (as a decimal against a decimal); FLIP turns it round. */
+export function compareNumberText(n: Value, text: string, flip: bool): i64 {
+    // Against a decimal the text is read as one, so '0.1' equals 0.1 exactly.
+    let m = numberOf(text);
+    if (n.kind === "decimal") {
+        const d = parseDecimal(text);
+        if (d !== undefined) { m = Value.decimal(d); }
+    }
+    const x = m;
+    if (x !== undefined) {
+        const c = compareValues(n, x);
+        if (flip) { return -c; }
+        return c;
+    } else {
+        if (flip) { return 1; }
+        return -1;
+    }
+}
+
+// ---- dates and times ------------------------------------------------------------------------
+
+/** Microseconds since the epoch of 'YYYY-MM-DD', 'YYYY-MM-DD HH:MM[:SS[.f]]' (T or space),
+ * with an optional Z or ±HH[:MM] offset (converted to UTC), or of a SQLite julian day / unix
+ * number is not read here. */
+export function parseTemporal(text: string): Option<i64> {
+    const us = isoTemporal(text);
+    if (us !== undefined) { return us; }
+    return wordTemporal(text);
+}
+const MONTH_NAMES = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC";
+const DAY_NAMES = "SUN MON TUE WED THU FRI SAT";
+/** The tz database zone of an abbreviation whose offset changed over time (PostgreSQL's Default set), or "". */
+function dynamicZone(w: string): string { if (w === "MSK") { return "Europe/Moscow"; } return ""; }
+/** Hours east of UTC of the zone abbreviations PostgreSQL's regression inputs use; none for other words. */
+function zoneHours(w: string): Option<i64> {
+    const zones = [
+        ["UTC", "0"],
+        ["GMT", "0"],
+        ["Z", "0"],
+        ["ZULU", "0"],
+        ["UT", "0"],
+        ["PST", "-8"],
+        ["PDT", "-7"],
+        ["MST", "-7"],
+        ["MDT", "-6"],
+        ["CST", "-6"],
+        ["CDT", "-5"],
+        ["EST", "-5"],
+        ["EDT", "-4"],
+        ["CET", "1"],
+        ["CEST", "2"],
+        ["EET", "2"],
+        ["JST", "9"],
+        ["IST", "2"],
+        ["BST", "1"],
+        ["MET", "1"],
+        ["MEST", "2"],
+        ["MEZ", "1"],
+        ["MESZ", "2"],
+        ["EEST", "3"],
+        ["WET", "0"],
+        ["WEST", "1"],
+        ["AKST", "-9"],
+        ["AKDT", "-8"],
+        ["HST", "-10"],
+        ["AST", "-4"],
+        ["ADT", "-3"],
+        ["NZST", "12"],
+        ["NZDT", "13"],
+        ["AEST", "10"],
+        ["AEDT", "11"],
+        ["KST", "9"],
+        ["HKT", "8"]
+    ];
+    for (const z of zones) {
+        if (z[0] === w) {
+            const matched = parseI64(z[1]).option();
+            if (matched !== undefined) { return matched; }
+        }
+    }
+    return undefined;
+}
+/** Seconds east of UTC of time zone `z`: an abbreviation (PST, UTC), or a numeric offset, which `iso`
+ * reads as ISO 8601 (make_timestamptz: +05 is east) and otherwise as POSIX (AT TIME ZONE: +05 and
+ * UTC+05 are west). A name from the time zone database is not known. */
+export function zoneSeconds(z: string, iso: bool): i64 throws DbError {
+    const t = z.trim();
+    const unknown = dbError({ kind: "query", cause: { kind: "invalid_parameter" } }, `time zone "${z}" not recognized`);
+    const h = zoneHours(t.asciiUpperCase());
+    if (h !== undefined) { return h * 3600; }
+    const b = utf8(t);
+    let i: i64 = 0;
+    while (i < b.length && asciiAlpha(b[i])) { i += 1; }
+    const named = i > 0;
+    if (i === b.length) { throw unknown; }
+    let sign: i64 = 1;
+    if (b[i] === 43u) {
+        i += 1;
+    } else if (b[i] === 45u) {
+        sign = -1;
+        i += 1;
+    } else if (iso && !named) {
+        throw dbError(
+            { kind: "query", cause: { kind: "invalid_parameter" } },
+            `invalid input syntax for type numeric time zone: "${z}"`
+        );
+    }
+    let parts: Vec<i64> = [0, 0, 0]; let k: i64 = 0; let n: i64 = 0; let digits: i64 = 0;
+    while (i < b.length) {
+        const c = b[i];
+        if (asciiDigit(c)) {
+            n = n * 10 + i64(c - 48u);
+            digits += 1;
+            if (n > 100000000) { throw unknown; }
+        }
+        else if (c === 58u && k < 2) { parts[k] = n; k += 1; n = 0; }
+        else { throw unknown; }
+        i += 1;
+    }
+    parts[k] = n;
+    if (k === 0 && digits > 2) { parts[1] = parts[0] % 100; parts[0] = parts[0] / 100; }
+    let most: i64 = 24; if (iso && !named) { most = 15; }
+    if (parts[0] > most || parts[1] >= 60 || parts[2] >= 60) {
+        if (iso && !named) {
+            throw dbError(
+                { kind: "query", cause: { kind: "invalid_parameter" } }, `numeric time zone "${z}" out of range`
+            );
+        }
+        throw unknown;
+    }
+    const secs = (parts[0] * 60 + parts[1]) * 60 + parts[2];
+    if (iso && !named) { return sign * secs; }
+    return -sign * secs;
+}
+/** A time zone as AT TIME ZONE, make_timestamptz and date_trunc read it: `east` seconds east of UTC, or a tz
+ * database zone whose offset changes with the instant. `abbrev`: the zone came from an abbreviation whose offset
+ * changed over time (MSK); a local time takes the offset in effect at the instant the zone's rules give it, as
+ * PostgreSQL's DetermineTimeZoneAbbrevOffset does. */
+export type TimeZone = { east: i64; zone: Option<Zone>; abbrev: bool; };
+/** The zone NAME names: an abbreviation or offset zoneSeconds reads (`iso` as there), else a tz database zone. */
+export function timeZoneOf(name: string, iso: bool): TimeZone throws DbError {
+    const t = name.trim();
+    // "<-01:30>+01:30", as a numeric SET TimeZone shows: the offset after the name.
+    if (t.startsWith("<") && t.byteIndexOf(">") > 0) {
+        const rest = t.byteSlice(t.byteIndexOf(">") + 1, t.byteLength);
+        let east = 0; let numeric = true;
+        try { east = zoneSeconds(`UTC${rest}`, false); } catch { numeric = false; }
+        if (numeric) { return { east, zone: undefined, abbrev: false }; }
+    }
+    try {
+        const east = zoneSeconds(name, iso);
+        return { east, zone: undefined, abbrev: false };
+    } catch (e) {
+        let zone = t; const dynamic = dynamicZone(t.asciiUpperCase()); if (dynamic !== "") { zone = dynamic; }
+        const z2 = builtinZone(zone);
+        if (z2 !== undefined) { return { east: 0, zone: z2, abbrev: dynamic !== "" }; }
+        // A POSIX zone with rules (CST7CDT,M4.1.0,M10.5.0); daylight without rules follows the US rules, as posixrules.
+        // A failure of the POSIX zone is dropped: the failure of the name goes on.
+        try { const z = posixZone(t, "M3.2.0,M11.1.0"); return { east: 0, zone: z, abbrev: false }; } catch { throw e; }
+    }
+}
+/** The zone that SET TimeZone's value `v` names, as Dialect.zone keeps it ("" is UTC), or none when it names no zone.
+ * A number is hours east (+10, -1.5), as PostgreSQL's check_timezone reads it; it is kept as PostgreSQL shows it, a POSIX zone
+ * named by its offset ("<-01:30>+01:30"). Other text is a POSIX zone, an abbreviation or a zone name, which timeZoneOf
+ * reads. */
+export function sessionZone(v: string): Option<string> {
+    const t = v.trim(); const l = t.asciiLowerCase();
+    if (l === "" || l === "default" || l === "local" || l === "utc") { return ""; }
+    const b = utf8(t); let i: i64 = 0; let sign: i64 = 1;
+    if (b[0] === 43u || b[0] === 45u) {
+        if (b[0] === 45u) { sign = -1; }
+        i = 1;
+        while (i < b.length && b[i] === 32u) { i++; }
+    }
+    let whole: i64 = 0; let frac: i64 = 0; let scale: i64 = 1; let point = false; let digits: i64 = 0;
+    while (i < b.length) {
+        const c = b[i];
+        if (asciiDigit(c) && digits < 9) {
+            if (point) { frac = frac * 10 + i64(c - 48u); scale *= 10; } else { whole = whole * 10 + i64(c - 48u); }
+            digits += 1;
+        }
+        else if (c === 46u && !point) { point = true; }
+        else { digits = -1; break; }
+        i += 1;
+    }
+    if (digits > 0) {
+        const east = sign * (whole * 3600 + frac * 3600 / scale);
+        if (east > 15 * 3600 || east < -15 * 3600) { return undefined; }
+        if (east === 0) { return ""; }
+        return `<${offsetText(east)}>${offsetText(-east)}`;
+    }
+    try { timeZoneOf(t, false); return t; } catch { return undefined; }
+}
+/** The session's zone (Dialect.zone). */
+export function sessionTimeZone(dialect: Dialect): TimeZone {
+    if (dialect.zone === "") { return { east: 0, zone: undefined, abbrev: false }; }
+    try {
+        const z = timeZoneOf(dialect.zone, false);
+        return z;
+    } catch {
+        return { east: 0, zone: undefined, abbrev: false };
+    }
+}
+// ---- Oracle's TIMESTAMP WITH TIME ZONE: a value keeps its zone (value.vok ZONED) ----------------------------
+
+/** The 28-bit FNV-1a hash of a zone's lower-case name: the code of a region unit. */
+function zoneHash(key: string): i64 {
+    return i64(fnv1a32(utf8(key))) % 268435456;
+}
+/** The unit of a value in the tz database region NAME (any case), or none when there is no such region. */
+export function regionUnit(name: string): Option<i64> {
+    if (zoneSpelling(name.trim()) === "") { return undefined; }
+    return ZONED + REGION_BASE + zoneHash(name.trim().asciiLowerCase());
+}
+/** The tz database name of a region unit as the database spells it ("Asia/Seoul"), "" for a fixed zone. */
+export function regionName(u: i64): string {
+    const code = u - ZONED - REGION_BASE;
+    if (code < 0) { return ""; }
+    for (const line of zoneIndex().split("\n")) {
+        const space = line.byteIndexOf(" ");
+        if (space > 0 && zoneHash(line.byteSlice(0, space)) === code) {
+            return line.byteSlice(space + 1, line.byteLength).split(" ")[0];
+        }
+    }
+    return "";
+}
+/** The zone of a zoned unit. */
+export function unitZone(u: i64): TimeZone {
+    const east = fixedEast(u);
+    if (east !== undefined) { return { east, zone: undefined, abbrev: false }; }
+    const z = builtinZone(regionName(u));
+    if (z !== undefined) { return { east: 0, zone: z, abbrev: false }; }
+    return { east: 0, zone: undefined, abbrev: false };
+}
+/** Seconds east of UTC in the zone of unit `u` at the instant `us`. */
+export function unitEast(u: i64, us: i64): i64 { return unitZone(u).eastAt(us); }
+/** The abbreviation of a region unit's zone at the instant `us` (KST, PDT), "" for a fixed zone. */
+export function unitAbbreviation(u: i64, us: i64): string {
+    const z = builtinZone(regionName(u));
+    if (z !== undefined) { return z.abbreviation(floorDiv(us, 1000)); } else { return ""; }
+}
+/** Seconds east of UTC that a signed offset ("+05:30", "-8") names, or none. */
+function offsetSeconds(t: string): Option<i64> {
+    if (!t.startsWith("+") && !t.startsWith("-")) { return undefined; }
+    let sign: i64 = 1; if (t.startsWith("-")) { sign = -1; }
+    const parts = t.byteSlice(1, t.byteLength).split(":");
+    if (parts.length > 2) { return undefined; }
+    let h: i64 = 0; let m: i64 = 0;
+    const matched = parseI64(parts[0].trim()).option();
+    if (matched !== undefined) { const n = matched; h = n; } else { return undefined; }
+    if (parts.length === 2) {
+        const matched2 = parseI64(parts[1].trim()).option();
+        if (matched2 !== undefined) { const n = matched2; m = n; } else { return undefined; }
+    }
+    if (h < 0 || h > 15 || m < 0 || m > 59) { return undefined; }
+    return sign * (h * 3600 + m * 60);
+}
+/** The unit of the session's zone: Oracle's SESSIONTIMEZONE. */
+export function sessionUnit(dialect: Dialect): i64 {
+    if (dialect.zone === "") { return ZONED; }
+    const u = regionUnit(dialect.zone);
+    if (u !== undefined) { return u; }
+    return fixedZone(sessionTimeZone(dialect).east / 60 * 60);
+}
+/** The zone unit an Oracle time zone name designates: a region (Asia/Seoul), a signed offset (+05:30), LOCAL or DBTIMEZONE;
+ * none when no such zone exists. */
+export function zoneUnitOf(spec: string, dialect: Dialect): Option<i64> {
+    const t = spec.trim(); const l = t.asciiLowerCase();
+    if (l === "local" || l === "sessiontimezone") { return sessionUnit(dialect); }
+    if (l === "dbtimezone") { return ZONED; }
+    if (t.startsWith("+") || t.startsWith("-")) {
+        const east = offsetSeconds(t);
+        if (east !== undefined) { return fixedZone(east); } else { return undefined; }
+    }
+    return regionUnit(t);
+}
+/** The Dialect.zone that ALTER SESSION SET TIME_ZONE = spec gives ("" for the database zone), or none for no such zone. */
+export function oracleZone(spec: string, dialect: Dialect): Option<string> {
+    const l = spec.trim().asciiLowerCase();
+    if (l === "local" || l === "dbtimezone" || l === "default" || l === "") { return ""; }
+    const u = zoneUnitOf(spec, dialect);
+    if (u !== undefined) {
+        const east = fixedEast(u);
+        if (east !== undefined) {
+            if (east === 0) { return ""; }
+            return `<${offsetText(east)}>${offsetText(0 - east)}`;
+        } else { return regionName(u); }
+    } else { return undefined; }
+}
+/** Oracle's text of an offset: +05:30. */
+export function oracleOffset(east: i64): string {
+    let a = east; let sign = "+"; if (a < 0) { a = 0 - a; sign = "-"; }
+    return `${sign}${`${a / 3600}`.padStart(2, "0")}:${`${a / 60 % 60}`.padStart(2, "0")}`;
+}
+/** A timestamp's wall time `local` read in the zone of unit `zone`, as a zoned value (Oracle's FROM_TZ). */
+export function zonedLocal(local: i64, zone: i64): Value {
+    if (local >= TS_INFINITY || local <= 0 - TS_INFINITY) { return { kind: "temporal", v: local, unit: zone }; }
+    return { kind: "temporal", v: unitZone(zone).utcOf(local), unit: zone };
+}
+/** The wall time of a zoned value in its own zone. */
+export function zonedWall(us: i64, zone: i64): i64 {
+    if (us >= TS_INFINITY || us <= 0 - TS_INFINITY) { return us; }
+    return us + unitEast(zone, us) * SECOND_US;
+}
+/** A timestamp's text with a zone after its time ("2021-05-07 13:04:05 +02:00", "... 13:04:05 Asia/Seoul"): the zoned
+ * value; none when the text names no zone. */
+export function zonedText(text: string, dialect: Dialect): Option<Value> throws DbError {
+    const x = text.trim(); const colon = x.byteIndexOf(":");
+    if (colon < 0) { return undefined; }
+    let at = x.byteLastIndexOf("+"); const minus = x.byteLastIndexOf("-"); if (minus > at) { at = minus; }
+    let token = ""; let prefix = x; let region = false;
+    if (at > colon) { token = x.byteSlice(at, x.byteLength).trim(); prefix = x.byteSlice(0, at).trim(); }
+    else {
+        const space = x.byteLastIndexOf(" ");
+        if (space > colon) {
+            const w = x.byteSlice(space + 1, x.byteLength);
+            let letters = false; for (const c of utf8(w)) { if (asciiAlpha(c)) { letters = true; } }
+            const u = w.asciiUpperCase();
+            if (letters && u !== "AM" && u !== "PM") {
+                token = w;
+                prefix = x.byteSlice(0, space).trim();
+                region = true;
+            }
+        }
+    }
+    if (token === "") { return undefined; }
+    let local: i64 = 0;
+    const us = temporalOfText(prefix, TIMESTAMP);
+    if (us !== undefined) { local = us; } else { throw temporalFailure("timestamp", x, dialect); }
+    if (region) {
+        const zone = regionUnit(token);
+        if (zone !== undefined) { return zonedLocal(local, zone); } else {
+            throw dbError({ kind: "sqlstate", state: "GZ1882" }, `timezone region ${token} not found`);
+        }
+    }
+    const east = offsetSeconds(token);
+    if (east !== undefined) { return Value.temporal(local - east * SECOND_US, fixedZone(east)); } else {
+        throw dbError({ kind: "sqlstate", state: "GZ1857" }, `${token} is not a valid time zone`);
+    }
+}
+/** Text cast to TIMESTAMP WITH TIME ZONE (`unit` ZONED) or WITH LOCAL TIME ZONE (TIMESTAMPTZ), Oracle's: the zone in the
+ * text, else the session's. */
+export function zonedCast(x: string, unit: i64, t: string, dialect: Dialect): Value throws DbError {
+    const z = zonedText(x, dialect);
+    if (z !== undefined && z.kind === "temporal") {
+        if (unit === ZONED) { return temporalTypmod(z.v, z.unit, t); }
+        return temporalTypmod(z.v, TIMESTAMPTZ, t);
+    }
+    let local: i64 = 0;
+    const us = temporalOfText(x, TIMESTAMP);
+    if (us !== undefined) { local = us; } else { throw temporalFailure("timestamp", x, dialect); }
+    const session = sessionUnit(dialect);
+    const w = unitZone(session).utcOf(local);
+    if (unit === ZONED) { return temporalTypmod(w, session, t); }
+    return temporalTypmod(w, TIMESTAMPTZ, t);
+}
+/** convertUnit in the session's zone: a timestamptz becomes its local time there, and a local date or timestamp
+ * becomes the instant of that local time. */
+export function convertIn(v: i64, from0: i64, to0: i64, dialect: Dialect): Option<i64> {
+    // A zoned value (Oracle) reads as its own wall time in a date or timestamp; any timestamptz kind is an instant.
+    if (from0 >= ZONED && !isTz(to0) && v < TS_INFINITY && v > 0 - TS_INFINITY) {
+        return convertUnit(zonedWall(v, from0), TIMESTAMP, to0);
+    }
+    let from = from0; if (isTz(from0)) { from = TIMESTAMPTZ; }
+    let to = to0; if (isTz(to0)) { to = TIMESTAMPTZ; }
+    if (
+        dialect.zone === ""
+            || (from === TIMESTAMPTZ) === (to === TIMESTAMPTZ)
+            || v >= TS_INFINITY
+            || v <= 0 - TS_INFINITY
+    ) {
+        return convertUnit(v, from, to);
+    }
+    if (from === DATE && (v >= DATE_INFINITY || v <= 0 - DATE_INFINITY)) { return convertUnit(v, from, to); }
+    const z = sessionTimeZone(dialect);
+    if (from === TIMESTAMPTZ) { return convertUnit(v + z.eastAt(v) * SECOND_US, TIMESTAMP, to); }
+    const local = convertUnit(v, from, TIMESTAMP);
+    if (local !== undefined) { return z.utcOf(local); } else { return undefined; }
+}
+/** Seconds east of UTC at the instant `us` (microseconds since the epoch). */
+export function TimeZone.eastAt(self: TimeZone, us: i64): i64 {
+    const z = self.zone;
+    if (z !== undefined) { return z.offset(floorDiv(us, 1000)); } else { return self.east; }
+}
+/** The instant of the local time `local` in the zone. A local time that a transition skips or repeats takes the
+ * later instant, as PostgreSQL's DetermineTimeZoneOffset does: the offset before a spring-forward gap, the one after
+ * a fall-back overlap. */
+export function TimeZone.utcOf(self: TimeZone, local: i64): i64 {
+    if (self.abbrev) { const at = self.zoneUtc(local); return local - self.eastAt(at) * SECOND_US; }
+    return self.zoneUtc(local);
+}
+function TimeZone.zoneUtc(self: TimeZone, local: i64): i64 {
+    const before = self.eastAt(local - DAY_US); const after = self.eastAt(local + DAY_US);
+    const early = local - before * SECOND_US; if (before === after) { return early; }
+    const late = local - after * SECOND_US;
+    const earlyHolds = self.eastAt(early) === before; const lateHolds = self.eastAt(late) === after;
+    if (earlyHolds && !lateHolds) { return early; } if (lateHolds && !earlyHolds) { return late; }
+    if (early > late) { return early; } return late;
+}
+/** The month (1-12) a word names (JAN, JANUARY, SEPT), or 0. */
+function monthOf(w: string): i64 {
+    if (w.length < 3) { return 0; }
+    for (const i of range(0, 12)) {
+        const full = [
+            "JANUARY",
+            "FEBRUARY",
+            "MARCH",
+            "APRIL",
+            "MAY",
+            "JUNE",
+            "JULY",
+            "AUGUST",
+            "SEPTEMBER",
+            "OCTOBER",
+            "NOVEMBER",
+            "DECEMBER"
+        ][
+            i
+        ];
+        if (w === MONTH_NAMES.split(" ")[i] || w === full || (i === 8 && w === "SEPT")) { return i + 1; }
+    }
+    return 0;
+}
+/** The days of the week by their full names, Sunday first (a function: reading a module Vec is an effect). */
+export function weekdays(): Vec<string> {
+    return ["SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"];
+}
+function isDayName(w: string): bool {
+    if (w.length < 3) { return false; }
+    const full = weekdays();
+    for (const i of range(0, 7)) {
+        if (w === DAY_NAMES.split(" ")[i] || w === full[i] || (w.length >= 3 && full[i].startsWith(w))) { return true; }
+    }
+    return false;
+}
+/** A date and time in the words PostgreSQL also reads (DateStyle ISO, MDY): 'January 8, 1999', 'Jan-08-1999',
+ * '08-Jan-1999', '1999-Jan-08', '1/8/1999', '1999/01/08', with an optional time, zone abbreviation or
+ * offset, weekday and AD or BC. Microseconds from the epoch, UTC when a zone is given. */
+function wordTemporal(text: string): Option<i64> {
+    let words: Vec<string> = []; let w = b"";
+    for (const c of utf8(text.asciiUpperCase())) {
+        // A date's separators split words; a time keeps its colons and fraction, an offset its sign.
+        if (
+            c === 32u || c === 44u || c === 9u || ((c === 45u || c === 47u) && w.length > 0 && !string(w).includes(":"))
+        ) {
+            if (w.length > 0) { words.push(string(w)); }
+            w = b"";
+            if (c === 45u && words.length > 0 && words[words.length - 1].includes(":")) { w.push(45u); }
+            continue;
+        }
+        w.push(c);
+    }
+    if (w.length > 0) { words.push(string(w)); }
+    let month: i64 = 0;
+    let numbers: Vec<i64> = [];
+    let widths: Vec<i64> = [];
+    let monthAt: i64 = -1;
+    let us: i64 = 0;
+    let timed = false;
+    let offset: i64 = 0;
+    let bc = false;
+    for (const x of words) {
+        const m = monthOf(x);
+        if (m > 0 && month === 0) { month = m; monthAt = numbers.length; continue; }
+        if (x === "AD") { continue; } if (x === "BC") { bc = true; continue; }
+        if (isDayName(x)) { continue; }
+        if (x.includes(":")) {
+            if (timed) { return undefined; }
+            const d = utf8(x);
+            const t2 = timeAt(d, 0);
+            if (t2 !== undefined) {
+                if (t2.end !== d.length) { return undefined; }
+                us = t2.us;
+                timed = true;
+            } else {
+                return undefined;
+            }
+            continue;
+        }
+        const h2 = zoneHours(x);
+        if (h2 !== undefined) { offset = h2 * 60 * MINUTE_US; continue; }
+        if ((x.startsWith("+") || x.startsWith("-")) && x.length >= 3) {
+            const matched = parseI64(x.slice(1, x.length)).option();
+            if (matched !== undefined) {
+                const v = matched;
+                let h = v;
+                let mm: i64 = 0;
+                if (x.length > 3) { h = v / 100; mm = v % 100; }
+                offset = (h * 60 + mm) * MINUTE_US;
+                if (x.startsWith("-")) { offset = -offset; }
+                continue;
+            } else { return undefined; }
+        }
+        const matched2 = parseI64(x).option();
+        if (matched2 !== undefined) { const v = matched2; numbers.push(v); widths.push(x.length); } else { return undefined; }
+    }
+    let year: i64 = 0; let day: i64 = 0; let yearWidth: i64 = 0;
+    if (month > 0) {
+        if (numbers.length !== 2) { return undefined; }
+        // The year is the three-or-more-digit (or larger than 31) number; else the day comes first.
+        if (widths[0] >= 3 || numbers[0] > 31) {
+            year = numbers[0];
+            day = numbers[1];
+            yearWidth = widths[0];
+        } else {
+            day = numbers[0];
+            year = numbers[1];
+            yearWidth = widths[1];
+        }
+    } else {
+        if (numbers.length !== 3) { return undefined; }
+        if (widths[0] >= 3) {
+            year = numbers[0];
+            month = numbers[1];
+            day = numbers[2];
+            yearWidth = widths[0];
+        } else {
+            month = numbers[0];
+            day = numbers[1];
+            year = numbers[2];
+            yearWidth = widths[2];
+        }
+    }
+    // A two-digit year is 1970-2069, as PostgreSQL reads it; 0097 is the year 97.
+    if (yearWidth <= 2 && !bc) { if (year < 70) { year += 2000; } else { year += 1900; } }
+    if (bc) { if (year < 1) { return undefined; } year = 1 - year; }
+    if (month < 1 || month > 12 || day < 1 || day > 31) { return undefined; }
+    const days = daysFromCivil(year, month, day);
+    if (dateOfDay(days).day !== day || !dayInRange(days)) { return undefined; }
+    return days * DAY_US + us - offset;
+}
+function isoTemporal(text: string): Option<i64> {
+    // A trailing BC counts the year back from 1 BC (year 0), as PostgreSQL reads it; AD changes nothing.
+    let trimmed = text.trim(); let bc = false; const upper = trimmed.asciiUpperCase();
+    if (upper.endsWith(" BC")) {
+        bc = true;
+        trimmed = trimmed.byteSlice(0, trimmed.byteLength - 3).trim();
+    } else if (upper.endsWith(" AD")) {
+        trimmed = trimmed.byteSlice(0, trimmed.byteLength - 3).trim();
+    }
+    if (upper === "EPOCH") { return 0; }
+    const d = utf8(trimmed);
+    const n = d.length;
+    let i: i64 = 0;
+    let neg = false;
+    if (i < n && d[i] === 45u) { neg = true; i += 1; }
+    const y = fixedDigits(d, i, 4); if (y < 0) { return undefined; } i += 4;
+    while (i < n && asciiDigit(d[i])) { return undefined; }
+    if (i >= n || d[i] !== 45u) { return undefined; } i += 1;
+    const m = fixedDigits(d, i, 2); if (m < 1 || m > 12) { return undefined; } i += 2;
+    if (i >= n || d[i] !== 45u) { return undefined; } i += 1;
+    const day = fixedDigits(d, i, 2); if (day < 1 || day > 31) { return undefined; } i += 2;
+    let year = y; if (neg) { year = -y; }
+    if (bc) { if (neg || y < 1) { return undefined; } year = 1 - y; }
+    const days = daysFromCivil(year, m, day);
+    if (dateOfDay(days).day !== day || !dayInRange(days)) { return undefined; }
+    let us = days * DAY_US;
+    if (i === n) { return us; }
+    if (d[i] !== 32u && d[i] !== 84u && d[i] !== 116u) { return undefined; }
+    i += 1;
+    while (i < n && d[i] === 32u) { i += 1; }
+    const t = timeAt(d, i);
+    if (t !== undefined) { us += t.us; i = t.end; } else { return undefined; }
+    while (i < n && d[i] === 32u) { i += 1; }
+    if (i === n) { return us; }
+    if (d[i] === 90u || d[i] === 122u) { if (i + 1 === n) { return us; } return undefined; }
+    if (d[i] === 43u || d[i] === 45u) {
+        const sign = d[i] === 45u;
+        i += 1;
+        const hh = fixedDigits(d, i, 2); if (hh < 0) { return undefined; } i += 2;
+        let mm: i64 = 0;
+        if (i < n && d[i] === 58u) { i += 1; }
+        if (i < n) { mm = fixedDigits(d, i, 2); if (mm < 0) { return undefined; } i += 2; }
+        if (i !== n) { return undefined; }
+        const off = (hh * 60 + mm) * MINUTE_US;
+        // Local time = UTC + offset, so UTC = local - offset.
+        if (sign) { return us + off; }
+        return us - off;
+    }
+    return undefined;
+}
+type TimeAt = { us: i64; end: i64; };
+function timeAt(d: bytes, start: i64): Option<TimeAt> {
+    let i = start;
+    const n = d.length;
+    const hh = fixedDigits(d, i, 2); if (hh < 0 || hh > 24) { return undefined; } i += 2;
+    if (i >= n || d[i] !== 58u) { return undefined; } i += 1;
+    const mi = fixedDigits(d, i, 2); if (mi < 0 || mi > 59) { return undefined; } i += 2;
+    let ss: i64 = 0;
+    let frac: i64 = 0;
+    if (i < n && d[i] === 58u) {
+        i += 1;
+        ss = fixedDigits(d, i, 2); if (ss < 0 || ss > 60) { return undefined; } i += 2;
+        if (i < n && d[i] === 46u) {
+            i += 1;
+            let scale: i64 = 100000;
+            const fs = i;
+            // Digits past the microsecond round it.
+            while (i < n && asciiDigit(d[i])) {
+                if (scale === 0 && i === fs + 6 && d[i] >= 53u) { frac += 1; }
+                frac += (i64(d[i]) - 48) * scale;
+                scale = scale / 10;
+                i += 1;
+            }
+            if (i === fs) { return undefined; }
+        }
+    }
+    // A time of day ends at 24:00:00.
+    const us = ((hh * 60 + mi) * 60 + ss) * SECOND_US + frac;
+    if (us > DAY_US) { return undefined; }
+    return { us: us, end: i };
+}
+/** Parses a 24-hour or 12-hour (`AM`/`PM`, where 12 AM is midnight and 12 PM noon) time of day into microseconds since midnight. */
+export function parseTimeOfDay(text: string): Option<i64> {
+    const upper = text.trim().asciiUpperCase();
+    if (upper.endsWith("AM") || upper.endsWith("PM")) {
+        const us2 = parseTimeOfDay(upper.byteSlice(0, upper.byteLength - 2));
+        if (us2 !== undefined) {
+            const hour = us2 / 3600000000; if (hour < 1 || hour > 12) { return undefined; }
+            let r = us2;
+            if (upper.endsWith("PM") && hour < 12) { r += 43200000000; }
+            if (upper.endsWith("AM") && hour === 12) { r -= 43200000000; }
+            return r;
+        } else { return undefined; }
+    }
+    const d = utf8(text.trim());
+    const t = timeAt(d, 0);
+    if (t !== undefined) { if (t.end === d.length) { return t.us; } return undefined; } else { return undefined; }
+}
+function fixedDigits(d: bytes, at: i64, count: i64): i64 {
+    if (at + count > d.length) { return -1; }
+    let v: i64 = 0;
+    for (const i of range(at, at + count)) {
+        if (d[i] < 48u || d[i] > 57u) { return -1; }
+        v = v * 10 + (i64(d[i]) - 48);
+    }
+    return v;
+}
+/** Whether a text is a date or timestamp that arithmetic treats as one (not in SQLite, where
+ * '2024-01-01' + 1 is 2025). */
+export function isTemporal(text: string, dialect: Dialect): bool {
+    if (dialect.affinity || text.byteLength < 10) { return false; }
+    const d = utf8(text);
+    return d[4] === 45u && d[7] === 45u && parseTemporal(text) !== undefined;
+}
+/** Whether a date text has a time of day after its ten characters of date. */
+export function hasTime(text: string): bool { return text.trim().byteLength > 10; }
+/** A date or time operand: a temporal value, or (outside SQLite) text that reads as a date or
+ * timestamp, typed DATE or TIMESTAMP by whether it has a time of day. */
+export type Tm = { v: i64; unit: i64; };
+/** A timestamp or time of `unit` rounded to the p fractional digits of TIMESTAMP(p) or TIME(p) in `t`, half away
+ * from zero (AdjustTimestampForTypmod); a date, infinity or a precision of 6 or none keeps its value. */
+export function temporalTypmod(x: i64, unit: i64, t: string): Value {
+    if (t.byteIndexOf("(") < 0) { return { kind: "temporal", v: x, unit }; }
+    return temporalAt(x, unit, precisionWritten(t));
+}
+/** temporalTypmod with the precision p read already (-1 for none). */
+export function temporalAt(x: i64, unit: i64, p: i64): Value {
+    if (p < 0 || p >= 6 || unit === DATE || x === TS_INFINITY || x === 0 - TS_INFINITY) {
+        return { kind: "temporal", v: x, unit };
+    }
+    let scale: i64 = 1; for (const i of range(p, 6)) { scale *= 10; }
+    const half = scale / 2;
+    if (x >= 0) { return { kind: "temporal", v: ((x + half) / scale) * scale, unit }; }
+    return { kind: "temporal", v: 0 - ((half - x) / scale) * scale, unit };
+}
+/** Why `x` is not a `label` value: a date with a year of six or more digits that did not parse is past the range
+ * (22008), anything else bad syntax. */
+export function temporalFailure(label: string, x: string, dialect: Dialect): DbError {
+    const d = utf8(x.trim()); let n: i64 = 0;
+    // Oracle reads the text by the session model, YYYY-MM-DD...: no year at the start is ORA-01841, no separator ORA-01840.
+    if (dialect.name === "oracle") {
+        if (d.length === 0 || d[0] < 48u || d[0] > 57u) {
+            return dbError({ kind: "sqlstate", state: "GZ1841" }, "date conversion");
+        }
+        if (!x.includes("-")) { return dbError({ kind: "sqlstate", state: "GZ1840" }, "date conversion"); }
+    }
+    while (n < d.length && asciiDigit(d[n])) { n += 1; }
+    if (n >= 6 && n < d.length && d[n] === 45u) {
+        let what = "timestamp";
+        if (label === "date") { what = "date"; }
+        return dbError({ kind: "sqlstate", state: "22008" }, `${what} out of range: "${x}"`);
+    }
+    return dbError({ kind: "datetime" }, `invalid input syntax for type ${label}: "${x}"`);
+}
+/** Whether a date or timestamp is infinity or -infinity. */
+export function infinite(t: Tm): bool {
+    const m = micros(t.v, t.unit);
+    return t.unit !== TIME && (m === TS_INFINITY || m === 0 - TS_INFINITY);
+}
