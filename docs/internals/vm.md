@@ -222,7 +222,7 @@ Node 24 or CPython 3.12 prints (`PYTHONHASHSEED=0`). A program named `fail.*` en
 holds the programs that start Node's lib (`--node`: modules, event loop, `structuredClone`, `net` and `http`); they run in
 the first three modes. The suites share `tests/vm/programs.vok` and one VM build in the machine's store:
 
-- `tests/vm` (2 parts): `--no-jit`, `--jit-eager` and `--exit-stress`, and the checks of the VM's own flags and pipes.
+- `tests/vm` (4 parts): `--no-jit`, `--jit-eager` and `--exit-stress`, and the checks of the VM's own flags and pipes.
 - `tests/vm/gc-stress/javascript` (3 parts) and `tests/vm/gc-stress/python` (5 parts): `--exit-stress --gc-stress --rope-stress`.
 - `tests/vm/speed`: the programs of `bench/vm` against the stored counts of slow work (`speed.tsv`; `VM_SPEED=write` stores new ones).
 - `tests/vm/embed`: a Vok program that calls JavaScript, TypeScript and Python.
