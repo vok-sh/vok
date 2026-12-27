@@ -285,5 +285,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_INSTALLER` | Set by the install script: the path of the signed installer, which vok upgrade runs. | upgrade |
 | `VOK_COMMAND` | Set by the launcher for the programs it runs: the command that help and messages name. Unset: vok. |  |
 | `VOK_SETTINGS_READ` | Set to 1 once a command has read the saved settings, so a command that it starts does not read them again. |  |
+| `VOK_JOB_LOGS` | Writable folder for background job logs mounted into a coding-sandbox worker process. | agent |
+| `VOK_JOB_LOGS_RO` | Read-only folder of background job logs mounted into a coding-sandbox companion reader process. | agent |
 
 <!-- /structure:settings -->
