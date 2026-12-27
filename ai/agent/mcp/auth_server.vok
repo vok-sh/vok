@@ -15,6 +15,7 @@ import * as Memory from "vok/memory";
 import {CREATE, Dir, NOT_FOUND, READ, Stream, WRITE, windowsHost} from "vok/system";
 import * as Task from "vok/task";
 import * as Text from "vok/text";
+import * as TLS from "vok/tls";
 import * as AuthUtil from "./auth_util.vok";
 
 /** Pending PKCE authorization code awaiting `/oauth/token` redemption. */
@@ -79,6 +80,22 @@ type ClientEntry = {
     client: AuthUtil.OAuthClient;
     createdAtMs: i64;
 };
+
+type CimdCacheEntry = {
+    client: AuthUtil.OAuthClient;
+    expiresAtMs: i64;
+    fetchedAtMs: i64;
+};
+
+/** Raw HTTP response from fetching a Client ID Metadata Document URL. */
+export type CimdFetchResult = {
+    status: i64;
+    headers: Vec<Http.Header>;
+    body: bytes;
+};
+
+/** Custom Client ID Metadata Document fetcher (defaults to SSRF-safe HTTPS GET via `TLS.openPublic`). */
+export type CimdFetcher = (url: string) => CimdFetchResult throws string;
 
 /** Issued 8-character Crockford Base32 pairing code and its expiration timestamp. */
 export type PairCode = {
@@ -147,6 +164,8 @@ export type AuthServerConfig = {
     tokenPrefix?: string;
     /** Optional custom approval/error HTML renderer (falls back to clean built-in JS-free HTML page). */
     renderPage?: AuthPageRenderer;
+    /** Optional custom Client ID Metadata Document fetcher (defaults to built-in SSRF-safe HTTPS fetch). */
+    fetchCimd?: CimdFetcher;
 };
 
 type ResolvedAuthConfig = {
@@ -157,12 +176,14 @@ type ResolvedAuthConfig = {
     knownClientPrefixes: Vec<string>;
     tokenPrefix: string;
     renderPage: Option<AuthPageRenderer>;
+    fetchCimd: Option<CimdFetcher>;
 };
 
 /** Isolated OAuth 2.1 server store (clients, codes, grants, PINs, persistence handles, rate limiters, nonce key). */
 export type AuthStore = {
     config: ResolvedAuthConfig;
     clients: Ref<Vec<ClientEntry>>;
+    cimdCache: Ref<Vec<CimdCacheEntry>>;
     codes: Ref<Vec<PendingCode>>;
     tokens: Ref<Vec<AuthGrant>>;
     pair: Ref<PairSlot>;
@@ -187,6 +208,12 @@ const MAX_STATE_BYTES: i64 = 1048576;
 const MAX_CLIENTS_BYTES: i64 = 131072;
 const MAX_REDIRECT_URIS: i64 = 8;
 const MAX_REDIRECT_URI_BYTES: i64 = 512;
+const MAX_CIMD_URL_BYTES: i64 = 2048;
+const MAX_CIMD_BYTES: i64 = 65536;
+const MAX_CIMD_CACHE: i64 = 64;
+const DEFAULT_CIMD_TTL_MS: i64 = 300000;
+const MAX_CIMD_TTL_MS: i64 = 86400000;
+const CIMD_FETCH_TIMEOUT_MS: i64 = 5000;
 const DEFAULT_SERVICE_NAME = "vok-mcp";
 const DEFAULT_SCOPE = "mcp:tools";
 const DEFAULT_CLIENT_PREFIX = "vmc_";
@@ -232,7 +259,8 @@ function resolveAuthConfig(cfg?: AuthServerConfig): ResolvedAuthConfig {
         clientIdPrefix,
         knownClientPrefixes,
         tokenPrefix,
-        renderPage: cfg?.renderPage
+        renderPage: cfg?.renderPage,
+        fetchCimd: cfg?.fetchCimd
     };
 }
 
@@ -241,6 +269,7 @@ export function createAuthStore(cfg?: AuthServerConfig): AuthStore {
     return {
         config: resolveAuthConfig(cfg),
         clients: Memory.create<Vec<ClientEntry>>([]),
+        cimdCache: Memory.create<Vec<CimdCacheEntry>>([]),
         codes: Memory.create<Vec<PendingCode>>([]),
         tokens: Memory.create<Vec<AuthGrant>>([]),
         pair: Memory.create<PairSlot>({ code: "", approver: "", expiresAtMs: 0 }),
@@ -630,6 +659,7 @@ export function configurePersistenceIn(
         Memory.store(s.storeDir, "");
         Memory.store(s.storeAudience, normAud);
         Memory.store(s.clients, []);
+        Memory.store(s.cimdCache, []);
         Memory.store(s.tokens, []);
         Memory.store(s.codes, []);
         Memory.store(s.pair, { code: "", approver: "", expiresAtMs: 0 });
@@ -888,7 +918,209 @@ export function clientLabelOfIn(s: AuthStore, clientId: string, redirectUri: str
     for (const e of Memory.load(s.clients)) {
         if (e.client.clientId === clientId) { rawName = e.client.clientName; break; }
     }
+    if (rawName === "") {
+        const now = sys.time();
+        for (const e of Memory.load(s.cimdCache)) {
+            if (e.client.clientId === clientId && e.expiresAtMs > now) { rawName = e.client.clientName; break; }
+        }
+    }
     return AuthUtil.resolveVendor(rawName, redirectUri).label;
+}
+
+/** Whether CLIENTID is a valid OAuth Client ID Metadata Document URL (`https://` with a non-root path,
+ * no fragment, no userinfo, no dot-segments, and no control characters). */
+export function isCimdUrl(clientId: string): bool {
+    const u = clientId.trim();
+    if (u === "" || u !== clientId || u.byteLength > MAX_CIMD_URL_BYTES) { return false; }
+    if (!u.startsWith("https://") || u.includes("#") || u.includes("\\")) { return false; }
+    for (let i: i64 = 0; i < u.byteLength; i += 1) {
+        const b = u.byteAt(i);
+        if (b <= 32u || b >= 127u) { return false; }
+    }
+    const rest = u.slice(8);
+    const slash = rest.indexOf("/");
+    if (slash <= 0) { return false; }
+    const authority = rest.slice(0, slash);
+    if (authority.includes("@") || authority.includes("?")) { return false; }
+    const parsed = Http.url(u);
+    if (parsed === undefined || !parsed!.secure || parsed!.host === "") { return false; }
+    const qIdx = parsed!.target.byteIndexOf("?");
+    const path = qIdx >= 0 ? parsed!.target.byteSlice(0, qIdx) : parsed!.target;
+    if (path === "" || path === "/") { return false; }
+    if (path.includes("/./") || path.includes("/../") || path.endsWith("/.") || path.endsWith("/..")) { return false; }
+    return true;
+}
+
+function looksLikeUrlClientId(clientId: string): bool {
+    return clientId.includes("://");
+}
+
+type CimdOutcome = {
+    ok: bool;
+    res?: CimdFetchResult;
+    error: string;
+};
+
+function defaultFetchCimd(url: string): CimdFetchResult throws string {
+    const parsed = Http.url(url);
+    if (parsed === undefined || !parsed!.secure) {
+        throw "Client ID Metadata Document URL must use https://.";
+    }
+    const targetUrl = parsed!;
+    const req: Http.Request = {
+        method: "GET",
+        path: targetUrl.target,
+        headers: [{ name: "accept", value: "application/json" }],
+        body: b""
+    };
+    const fetchOnce = (): CimdOutcome => {
+        try {
+            const opened = TLS.openPublic(targetUrl, req, 0, false, []);
+            let incoming = opened.incoming;
+            try {
+                const body = incoming.restUpTo(MAX_CIMD_BYTES).mapErr(e => e.message);
+                const fetched: CimdFetchResult = { status: incoming.status, headers: incoming.headers, body };
+                const okOut: CimdOutcome = { ok: true, res: Option.some(fetched), error: "" };
+                return okOut;
+            } finally {
+                incoming.dispose();
+            }
+        } catch (why) {
+            const errOut: CimdOutcome = { ok: false, error: why };
+            return errOut;
+        }
+    };
+    let outcome: CimdOutcome;
+    try {
+        outcome = Task.within(CIMD_FETCH_TIMEOUT_MS, fetchOnce);
+    } catch (fault: Task.Fault) {
+        throw `Client ID Metadata Document fetch timed out or failed: ${fault.message}`;
+    }
+    if (!outcome.ok || outcome.res === undefined) { throw outcome.error; }
+    return outcome.res!;
+}
+
+function cimdCacheTtlMs(headers: Vec<Http.Header>, now: i64): i64 {
+    let sawCacheControl = false;
+    let maxAgeSec: i64 = -1;
+    for (const h of headers) {
+        if (h.name.asciiLowerCase() !== "cache-control") { continue; }
+        sawCacheControl = true;
+        for (const rawPart of h.value.split(",")) {
+            const dir = rawPart.trim().asciiLowerCase();
+            if (dir === "no-store" || dir === "no-cache" || dir === "private") {
+                if (dir === "no-store" || dir === "no-cache") { return 0; }
+            }
+            if (dir.startsWith("max-age=")) {
+                let rawNum = dir.slice(8).trim();
+                if (rawNum.startsWith(`"`) && rawNum.endsWith(`"`) && rawNum.length >= 2) {
+                    rawNum = rawNum.slice(1, rawNum.length - 1);
+                }
+                const parsed = Text.parseI64(rawNum).valueOr(-1);
+                if (parsed <= 0) { return 0; }
+                maxAgeSec = parsed;
+            }
+        }
+    }
+    if (sawCacheControl && maxAgeSec > 0) {
+        const capped = maxAgeSec > MAX_CIMD_TTL_MS / 1000 ? MAX_CIMD_TTL_MS / 1000 : maxAgeSec;
+        return capped * 1000;
+    }
+    const expHdr = (Http.header(headers, "expires") ?? "").trim();
+    if (expHdr !== "") {
+        const expMs = Http.parseHttpDate(expHdr, now);
+        if (expMs === undefined || expMs! <= now) { return 0; }
+        const delta = expMs! - now;
+        return delta > MAX_CIMD_TTL_MS ? MAX_CIMD_TTL_MS : delta;
+    }
+    return DEFAULT_CIMD_TTL_MS;
+}
+
+function parseAndValidateCimd(expectedClientId: string, resp: CimdFetchResult): AuthUtil.OAuthClient throws string {
+    if (resp.status !== 200) {
+        throw `Client ID Metadata Document fetch returned HTTP ${resp.status}.`;
+    }
+    if (resp.body.length === 0 || resp.body.length > MAX_CIMD_BYTES) {
+        throw "Client ID Metadata Document body is empty or exceeds 64 KiB.";
+    }
+    if (!resp.body.isUtf8(0, resp.body.length)) {
+        throw "Client ID Metadata Document is not valid UTF-8.";
+    }
+    let doc: Json.Json;
+    try {
+        doc = Json.parseUnique(string(resp.body));
+    } catch (e) {
+        throw `Client ID Metadata Document is not valid JSON: ${e.message}`;
+    }
+    if (!doc.isObject()) {
+        throw "Client ID Metadata Document must be a JSON object.";
+    }
+    const cidNode = doc.get("client_id");
+    if (cidNode === undefined || cidNode!.kind !== "string" || cidNode!.text() !== expectedClientId) {
+        throw "Client ID Metadata Document client_id must match the document URL exactly.";
+    }
+    const cnameNode = doc.get("client_name");
+    const rawName = cnameNode !== undefined && cnameNode!.kind === "string" ? cnameNode!.text().trim() : "";
+    if (rawName === "" || hasControlChars(rawName)) {
+        throw "Client ID Metadata Document must include a valid client_name.";
+    }
+    const urisNode = doc.get("redirect_uris");
+    if (urisNode === undefined || urisNode!.kind !== "array") {
+        throw "Client ID Metadata Document must include a redirect_uris array.";
+    }
+    let uris: Vec<string> = [];
+    for (const u of urisNode!.list()) {
+        if (u.kind !== "string") {
+            throw "Client ID Metadata Document redirect_uris entries must be strings.";
+        }
+        if (uris.length >= MAX_REDIRECT_URIS) { break; }
+        const sUri = u.text().trim();
+        if (sUri !== "" && sUri.byteLength <= MAX_REDIRECT_URI_BYTES && AuthUtil.isAllowedRedirectUri(sUri, "", [], true)) {
+            uris.push(sUri);
+        }
+    }
+    if (uris.length === 0) {
+        throw "Client ID Metadata Document contains no valid redirect_uris.";
+    }
+    const authMethodNode = doc.get("token_endpoint_auth_method");
+    if (authMethodNode !== undefined && authMethodNode!.kind !== "null") {
+        if (authMethodNode!.kind !== "string" || authMethodNode!.text().trim() !== "none") {
+            throw "Client ID Metadata Document token_endpoint_auth_method must be 'none' (symmetric client secrets are forbidden).";
+        }
+    }
+    const grantNode = doc.get("grant_types");
+    if (grantNode !== undefined && grantNode!.kind !== "null") {
+        if (grantNode!.kind !== "array" || !grantNode!.list().some(g => g.kind === "string" && g.text() === "authorization_code")) {
+            throw "Client ID Metadata Document grant_types must allow authorization_code.";
+        }
+    }
+    const respTypeNode = doc.get("response_types");
+    if (respTypeNode !== undefined && respTypeNode!.kind !== "null") {
+        if (respTypeNode!.kind !== "array" || !respTypeNode!.list().some(r => r.kind === "string" && r.text() === "code")) {
+            throw "Client ID Metadata Document response_types must allow code.";
+        }
+    }
+    return { clientId: expectedClientId, clientName: Text.clip(rawName, 64), redirectUris: uris };
+}
+
+function resolveCimdClientIn(s: AuthStore, clientId: string, now: i64): AuthUtil.OAuthClient throws string {
+    for (const e of Memory.load(s.cimdCache)) {
+        if (e.client.clientId === clientId && e.expiresAtMs > now) { return e.client; }
+    }
+    const resp = s.config.fetchCimd !== undefined ? s.config.fetchCimd!(clientId) : defaultFetchCimd(clientId);
+    const client = parseAndValidateCimd(clientId, resp);
+    const ttl = cimdCacheTtlMs(resp.headers, now);
+    if (ttl > 0) {
+        Memory.update(s.cimdCache, (list: mut Vec<CimdCacheEntry>): bool => {
+            list = list.filter(e => e.expiresAtMs > now && e.client.clientId !== clientId);
+            if (list.length >= MAX_CIMD_CACHE) {
+                list = list.slice(list.length - (MAX_CIMD_CACHE - 1), list.length);
+            }
+            list.push({ client, expiresAtMs: now + ttl, fetchedAtMs: now });
+            return true;
+        });
+    }
+    return client;
 }
 
 /** Builds a JSON HTTP response with `no-store` / `no-cache` and optional CORS headers. */
@@ -1106,6 +1338,9 @@ export function defaultAuthPage(req: AuthPageRequest): AuthPageResult {
         + (req.scope !== "" ? `<div><dt>Scope</dt><dd><code>${escHtml(req.scope)}</code></dd></div>` : "")
         + (req.resource !== "" ? `<div><dt>Resource</dt><dd><code>${escHtml(req.resource)}</code></dd></div>` : "")
         + `</dl>`;
+    const localhostWarn = (req.fatalError === "" && isCimdUrl(req.clientId) && AuthUtil.isLoopbackHostName(req.redirectHost))
+        ? `<div class="warn" role="note">Localhost callback (<code>${escHtml(req.redirectHost)}</code>): confirm this sign-in was started by an app running on this computer.</div>`
+        : "";
     const formHtml = req.fatalError !== "" ? "" : (
         `<form method="post" action="${escHtml(req.formAction)}" autocomplete="off">`
         + hiddenHtml
@@ -1116,21 +1351,22 @@ export function defaultAuthPage(req: AuthPageRequest): AuthPageResult {
     );
     const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">`
         + `<title>${escHtml(title)}</title>`
-        + `<style>*{box-sizing:border-box}:root{color-scheme:light dark;--bg:#f6f7fb;--card:#fff;--sunken:#f4f4f8;--fg:#09090b;--muted:#52525b;--line:#e4e4e7;--accent:#2563eb;--err:#b91c1c;--err-bg:#fef2f2}`
-        + `@media(prefers-color-scheme:dark){:root{--bg:#09090b;--card:#111115;--sunken:#18181f;--fg:#fafafa;--muted:#a1a1aa;--line:#272730;--accent:#3b82f6;--err:#fca5a5;--err-bg:#2a1215}}`
+        + `<style>*{box-sizing:border-box}:root{color-scheme:light dark;--bg:#f6f7fb;--card:#fff;--sunken:#f4f4f8;--fg:#09090b;--muted:#52525b;--line:#e4e4e7;--accent:#2563eb;--err:#b91c1c;--err-bg:#fef2f2;--warn:#92400e;--warn-bg:#fffbeb}`
+        + `@media(prefers-color-scheme:dark){:root{--bg:#09090b;--card:#111115;--sunken:#18181f;--fg:#fafafa;--muted:#a1a1aa;--line:#272730;--accent:#3b82f6;--err:#fca5a5;--err-bg:#2a1215;--warn:#fcd34d;--warn-bg:#2a200d}}`
         + `body{margin:0;min-height:100dvh;display:grid;place-items:center;padding:20px;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,sans-serif}`
         + `.box{width:100%;max-width:460px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:24px}`
         + `h1{margin:0 0 8px;font-size:1.3rem}p{margin:0 0 14px;color:var(--muted);font-size:.92rem}`
         + `.meta{margin:0 0 16px;padding:10px 12px;background:var(--sunken);border:1px solid var(--line);border-radius:10px;font-size:.82rem}`
         + `.meta div{display:flex;justify-content:space-between;gap:8px;margin:4px 0}.meta dt{color:var(--muted);font-weight:600}.meta dd{margin:0;word-break:break-all}`
         + `.err{padding:10px 12px;border-radius:10px;background:var(--err-bg);color:var(--err);margin-bottom:14px;font-size:.88rem;font-weight:600}`
+        + `.warn{padding:10px 12px;border-radius:10px;background:var(--warn-bg);color:var(--warn);margin-bottom:14px;font-size:.84rem}`
         + `label{display:block;font-size:.84rem;font-weight:600;margin-bottom:6px}`
         + `input[type=text]{width:100%;height:46px;padding:0 12px;border-radius:10px;border:1.5px solid var(--line);background:var(--sunken);color:var(--fg);font:700 1.15rem ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.12em;text-transform:uppercase;margin-bottom:14px}`
         + `button{width:100%;height:44px;border:0;border-radius:10px;background:var(--accent);color:#fff;font:700 .95rem system-ui,sans-serif;cursor:pointer}`
         + `</style></head><body><main class="box">`
         + `<h1>${req.fatalError !== "" ? escHtml(req.serviceName) : `Connect ${escHtml(req.clientName)}`}</h1>`
         + (req.fatalError === "" ? `<p>Enter the single-use 8-character PIN from ${escHtml(req.serviceName)} to authorize access.</p>` : "")
-        + metaRows + errBlock + formHtml
+        + metaRows + localhostWarn + errBlock + formHtml
         + `</main></body></html>`;
     const status = req.httpStatus > 0 ? req.httpStatus : (req.fatalError !== "" ? 400 : (req.errorMsg !== "" ? 401 : 200));
     return { status, html, allowInlineScript: false };
@@ -1333,31 +1569,61 @@ export function handleAuthorizeIn(s: AuthStore, request: Http.Request, publicOri
         return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, method, scope, rawResource, "", 400, "Invalid or mismatched OAuth target resource.");
     }
     const canonicalResource = resCheck.canonical;
-    if (isKnownDynamicPrefix(s.config, clientId) && !foundClient) {
-        return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, method, scope, canonicalResource, "", 400, "Unknown or expired OAuth client.");
-    }
-    if (!AuthUtil.isAllowedRedirectUri(redirectUri, clientId, clients)) {
-        return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, method, scope, canonicalResource, "", 400, "Invalid or unregistered redirect_uri.");
-    }
     if (!AuthUtil.isValidPkceChallenge(challenge) || method !== "S256") {
         return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, method, scope, canonicalResource, "", 400, "Security requirement: PKCE S256 code_challenge is required.");
     }
-    if (request.method === "GET") {
-        const getAsker = askerOf(request);
-        if (s.authorizeGets.used(getAsker) >= 10) {
-            return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, "S256", scope, canonicalResource, "Too many authorization page requests. Wait a minute.", 429);
+    let effVendor = vendor;
+    let getRateCharged = false;
+    if (looksLikeUrlClientId(clientId)) {
+        if (!isCimdUrl(clientId)) {
+            return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, method, scope, canonicalResource, "", 400, "Invalid Client ID Metadata Document URL (must use https:// with a non-root path and no fragment).");
         }
-        void s.authorizeGets.spend(getAsker, 1);
-        return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, "S256", scope, canonicalResource, "");
+        if (request.method === "GET") {
+            const getAsker = askerOf(request);
+            if (s.authorizeGets.used(getAsker) >= 10) {
+                return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, "S256", scope, canonicalResource, "Too many authorization page requests. Wait a minute.", 429);
+            }
+            void s.authorizeGets.spend(getAsker, 1);
+            getRateCharged = true;
+        } else if (!Http.sameOrigin({ ...request, origin: undefined }) && !Http.sameOrigin({ ...request, origin: effectiveOrigin })) {
+            return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, "S256", scope, canonicalResource, "Cross-origin authorization submission blocked.", 403);
+        }
+        let cimdClient: AuthUtil.OAuthClient;
+        try {
+            cimdClient = resolveCimdClientIn(s, clientId, now0);
+        } catch (why) {
+            return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, method, scope, canonicalResource, "", 400, why);
+        }
+        effVendor = AuthUtil.resolveVendor(cimdClient.clientName, redirectUri);
+        if (AuthUtil.callbackSource(redirectUri) === "" || !AuthUtil.redirectMatchesRegistered(cimdClient.redirectUris, redirectUri)) {
+            return buildAuthPageResponse(s, effectiveOrigin, effVendor.label, effVendor.slug, clientId, redirectUri, state, challenge, method, scope, canonicalResource, "", 400, "Invalid or unregistered redirect_uri for Client ID Metadata Document.");
+        }
+    } else {
+        if (isKnownDynamicPrefix(s.config, clientId) && !foundClient) {
+            return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, method, scope, canonicalResource, "", 400, "Unknown or expired OAuth client.");
+        }
+        if (!AuthUtil.isAllowedRedirectUri(redirectUri, clientId, clients)) {
+            return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, method, scope, canonicalResource, "", 400, "Invalid or unregistered redirect_uri.");
+        }
+    }
+    if (request.method === "GET") {
+        if (!getRateCharged) {
+            const getAsker = askerOf(request);
+            if (s.authorizeGets.used(getAsker) >= 10) {
+                return buildAuthPageResponse(s, effectiveOrigin, effVendor.label, effVendor.slug, clientId, redirectUri, state, challenge, "S256", scope, canonicalResource, "Too many authorization page requests. Wait a minute.", 429);
+            }
+            void s.authorizeGets.spend(getAsker, 1);
+        }
+        return buildAuthPageResponse(s, effectiveOrigin, effVendor.label, effVendor.slug, clientId, redirectUri, state, challenge, "S256", scope, canonicalResource, "");
     }
     if (!Http.sameOrigin({ ...request, origin: undefined }) && !Http.sameOrigin({ ...request, origin: effectiveOrigin })) {
-        return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, "S256", scope, canonicalResource, "Cross-origin authorization submission blocked.", 403);
+        return buildAuthPageResponse(s, effectiveOrigin, effVendor.label, effVendor.slug, clientId, redirectUri, state, challenge, "S256", scope, canonicalResource, "Cross-origin authorization submission blocked.", 403);
     }
     const asker = askerOf(request);
     const rawPin = AuthUtil.normalizePairCode((params.get("pairing_code") ?? "").trim() !== "" ? (params.get("pairing_code") ?? "") : (params.get("code") ?? ""));
     let authCode = "";
     try { authCode = `${s.config.tokenPrefix}a_${randHex(16)}`; } catch {
-        return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, "S256", scope, canonicalResource, "", 500, "Temporary cryptographic failure; try again.");
+        return buildAuthPageResponse(s, effectiveOrigin, effVendor.label, effVendor.slug, clientId, redirectUri, state, challenge, "S256", scope, canonicalResource, "", 500, "Temporary cryptographic failure; try again.");
     }
     let failStatus: i64 = 0;
     let failMsg = "";
@@ -1393,7 +1659,7 @@ export function handleAuthorizeIn(s: AuthStore, request: Http.Request, publicOri
                     codes = codes.filter(c => c.expiresAtMs >= now);
                     if (codes.length >= MAX_CODES) { codes = codes.slice(codes.length - (MAX_CODES - 1), codes.length); }
                     codes.push({
-                        code: authCode, clientId, clientName: vendor.label, vendorSlug: vendor.slug,
+                        code: authCode, clientId, clientName: effVendor.label, vendorSlug: effVendor.slug,
                         redirectUri, challenge, scope, resource: canonicalResource, approver, epoch, expiresAtMs: now + CODE_TTL_MS
                     });
                     return true;
@@ -1404,7 +1670,7 @@ export function handleAuthorizeIn(s: AuthStore, request: Http.Request, publicOri
         unlockState(lock);
     }
     if (failStatus !== 0) {
-        return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, "S256", scope, canonicalResource, failMsg, failStatus);
+        return buildAuthPageResponse(s, effectiveOrigin, effVendor.label, effVendor.slug, clientId, redirectUri, state, challenge, "S256", scope, canonicalResource, failMsg, failStatus);
     }
     const sep = redirectUri.includes("?") ? "&" : "?";
     const stPart = state !== "" ? `&state=${Http.encode(state)}` : "";
@@ -1711,7 +1977,7 @@ export function handleMetadataIn(s: AuthStore, path: string, effectiveOrigin: st
                 "issuer", "authorization_endpoint", "token_endpoint", "registration_endpoint", "revocation_endpoint",
                 "response_types_supported", "grant_types_supported",
                 "token_endpoint_auth_methods_supported", "code_challenge_methods_supported", "scopes_supported",
-                "authorization_response_iss_parameter_supported"
+                "authorization_response_iss_parameter_supported", "client_id_metadata_document_supported"
             ],
             values: [
                 { kind: "string", value: origin },
@@ -1724,6 +1990,7 @@ export function handleMetadataIn(s: AuthStore, path: string, effectiveOrigin: st
                 { kind: "array", items: [{ kind: "string", value: "none" }, { kind: "string", value: "client_secret_post" }, { kind: "string", value: "client_secret_basic" }] },
                 { kind: "array", items: [{ kind: "string", value: "S256" }] },
                 { kind: "array", items: [scopeItem] },
+                { kind: "boolean", value: true },
                 { kind: "boolean", value: true }
             ]
         });

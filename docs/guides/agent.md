@@ -192,8 +192,11 @@ vok agent mcp --http --code DIR --bind 127.0.0.1 --port 8791 --public-url https:
 Over `--http`, `--bind` (default `127.0.0.1`), `--port` (default `8765`), `--public-url` (external origin),
 `--state-dir` (OAuth state, lock, bearer token, and pairing PIN files, all mode `0600`), `--token-file` (optional
 mode-0600 file or `-` for the loopback bearer token; `--token` is refused), and `--accept-scope` configure transport
-and sign-in. OAuth 2.1 grants persist in `oauth-state.json` v2 (SHA-256 digests only) and accept existing `deskact:tools`
-grants and `dac_` clients without re-sign-in.
+and sign-in. Both the MCP client and server implement MCP `2026-07-28` Streamable HTTP (`server/discover`, stateless
+`_meta`, `Mcp-Method`/`Mcp-Name`/`Mcp-Param-*` via `x-mcp-header`, `subscriptions/listen` SSE with
+`X-Accel-Buffering: no`, and OAuth 2.1 + PKCE S256 + Client ID Metadata Documents) with automatic fallback to earlier
+revisions (`2025-11-25` / `2025-06-18`). OAuth 2.1 grants persist in `oauth-state.json` v2 (SHA-256 digests only) and
+accept existing `deskact:tools` grants and `dac_` clients without re-sign-in.
 
 The first `vok` command of a new `DIR` builds the compiler in `DIR/.cache` and takes some minutes.
 
