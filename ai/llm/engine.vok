@@ -32,16 +32,24 @@ import {downloadStreams, uploadStreams} from "./streams.vok";
 import {stagePle} from "./models/qwen4/ple.vok";
 import {loopSetup} from "./loop.vok";
 import {nvLines, tunedRows} from "./gemm.vok";
+import {deltaChunkFloats} from "./delta.vok";
 import {
     admit,
     ahead,
     draftLevel,
     draftLimit,
     draftReads,
+    expectedProgress,
+    canSoloDraftTree,
+    clearDraftTree,
+    filterNonCopied,
     fixRowShares,
     isTiered,
     copyJudged,
     copyProgress,
+    COPY_WIDTHS,
+    measureCopy,
+    copyWidthFor,
     preferCopy,
     copyMost,
     canonicalDraftLevels, warmedLevels,
@@ -51,8 +59,10 @@ import {
     hasActiveDecoders,
     recordStepPacing, fits, maxPromptPositions, judged,
     LOOKUP,
+    MAX_ASYNC_PREFILL,
     RECALL_MATCH,
     RECALL_SURE,
+    recallMultiSlots,
     recalled,
     lacks,
     makeRoom, reapActiveWriteErrors,
@@ -61,10 +71,13 @@ import {
     needed,
     paceClass,
     PIECE_KEYS,
+    SETTLE_STEP_NS,
     plan,
     release,
     shareable,
     sharesDrafts,
+    shouldSettleStep,
+    shouldSkipSoloDraft,
     warmText
 } from "./generate.vok";
 import {readyIndex} from "./models/qwen4/indexer.vok";
@@ -163,8 +176,14 @@ import {
     PACE_CLASSES,
     Progress,
     Rows,
+    W_C,
     W_CAND,
     W_CONV,
+    W_Q,
+    allocEngineWork,
+    workInputWidths,
+    workNeedBytes,
+    workScratchFloats,
     W_KV_HI,
     W_LAYER_EMBED,
     W_MAP,
@@ -220,7 +239,7 @@ import {
     , OffloadedPage, closeOffloads, Plan, Sent, RECORD_ROOM, SPLIT_ROOM, STREAM_RESERVE, noLora, NO_RING, STALE_LORA, SETTLE_ROWS, Constraint, drafterCodebookAddrs, prefillStepNsFor } from "./state.vok";
 import {PICTURE_SLACK, visualPart} from "./vision.vok";
 export {PAGE, kvPlanName} from "./kvformat.vok";
-export {maxPromptPositions} from "./generate.vok";
+export {COPY_WIDTHS, MAX_ASYNC_PREFILL, copyWidthFor, maxPromptPositions, measureCopy, shouldSettleStep, shouldSkipSoloDraft} from "./generate.vok";
 
 // ---- Engine ------------------------------------------------------------------------------------
 // A step reads rows of tokens of many sequences at once. Each sequence lives in a slot: on the host its keys and
@@ -1832,7 +1851,7 @@ export function trimExcessDrafts(self: mut Engine): void {
         gs.pop();
         self.queue.guesses[pick] = gs;
         if (self.draft.copied[pick] > gs.length) { self.draft.copied[pick] = gs.length; }
-        if (self.draft.treeSlot === pick) { self.draft.treeSlot = -1; self.draft.tree = undefined; }
+        if (self.draft.treeSlot === pick) { clearDraftTree(self); }
         excess -= 1;
     }
 }
@@ -1959,6 +1978,7 @@ export function Engine.advance(self: mut Engine): Vec<Progress> throws string {
     const copyWidth = generating === 1 ? self.draft.copied[among[0]] : 0;
     const previousKept = self.draft.kept;
     const hadDecoders = hasActiveDecoders(self, generating);
+    const hadUnsettled = (self.device.unsettled ?? 0) > 0;
     let skipTap = self.block !== undefined && self.model.drafter !== undefined && generating === 0 && p.wanted.length === 0;
     if (skipTap) {
         const ringKeep = ringPositions(self.model.drafter!.shape, self.draft.depth);
@@ -1974,7 +1994,7 @@ export function Engine.advance(self: mut Engine): Vec<Progress> throws string {
         const okTree = p.count[ts] === self.draft.tree!.tokens.length && p.tokens.length === p.count[ts] && self.queue.next[ts] >= 0;
         if (!okTree) {
             // Another slot joined or tree slot released; fall back to linear prefix safely.
-            self.draft.treeSlot = -1; self.draft.tree = undefined; usedTree = false;
+            clearDraftTree(self); usedTree = false;
         }
     }
     let d: Decided;
@@ -2113,7 +2133,7 @@ export function Engine.advance(self: mut Engine): Vec<Progress> throws string {
                 if (self.model.gpu !== undefined) {
                     compactTreeKv(self, self.model.gpu!, s, p.before[s], treePath);
                 }
-                self.draft.treeSlot = -1; self.draft.tree = undefined;
+                clearDraftTree(self);
             } else {
                 if (uncutKept[s] >= 0 && uncutResTok[s] >= 0) {
                     kept = uncutKept[s];
@@ -2364,59 +2384,43 @@ export function Engine.advance(self: mut Engine): Vec<Progress> throws string {
         ahead(self, selfSlot, gs.map((g: Guess): i64 => g.token));
     }
     if (recalling.length > 0) {
-        // A long verified-history match needs no neural proposal. Keep it out of the neural acceptance estimate.
-        // Honor explicit --drafts N (and Engine.warm canonical shape warming) without suffix recall overriding depth.
-        const copied = self.draft.copying > 0 ? forceCopy(self, recalling[0])
-            : guessing && self.draft.forced < 0 ? recallOne(self, recalling, [], reads) : -1;
-        let neural: Vec<i64> = []; let tokens: Vec<i64> = [];
-        for (const i of range(0, anchors.length)) {
-            if (copied < 0 || anchors[i] !== recalling[copied]) { neural.push(anchors[i]); tokens.push(anchorTokens[i]); }
-        }
+        const copiedSlots: Vec<i64> = self.draft.copying > 0
+            ? (forceCopy(self, recalling[0]) >= 0 ? [recalling[0]] : [])
+            : guessing && self.draft.forced < 0 ? recallMany(self, recalling, reads) : [];
+        const rem = filterNonCopied(anchors, anchorTokens, copiedSlots);
+        const neural = rem.neural; const tokens = rem.tokens;
+        if (copiedSlots.length > 1 && neural.length === 0) { self.draft.mixed = true; }
         if (neural.length > 0) {
             const denseC1 = neural.length === 1 && !isTiered(self) && self.model.arch.experts === 0;
-            // Alone, a sequence of a mixture of experts on the card reads the drafts that are worth their rows, a count that
-            // changes each round: the host sees the drafts first. A step sent behind the draft pass (send) reads all of
-            // them, and on chat and prose that cost more than the wait (Qwen4-35B-A3B on an RTX 5090: 459 and 376 tokens
-            // a second, against 538 and 446).
             const alone = neural.length === 1 && among.length === 1 && self.model.arch.experts > 0 && !isTiered(self)
                 && !self.plan.unified && self.draft.forced < 0;
-            // A few sequences do as well, and share the step's rows by the chances of all their drafts.
-            const together = among.length === neural.length && sharesDrafts(self, neural.length);
-            // Periodically judge the unseen tail so short windows can grow again (skip when --drafts N is fixed).
+            const together = among.length === neural.length + copiedSlots.length && sharesDrafts(self, among.length);
             const width = judge && self.draft.forced < 0 ? draftBudget(neural.length, draftLimit(self)) : level;
-            // Solo greedy dense DFlash 2 (e.g. Muse-Glimmer): build a 16-node best-first DraftTree (single M=16
-            // Blackwell Tensor Core tile) over the 15-position drafter candidates.
             const s0 = neural[0];
-            const t0 = self.queue.turns[s0];
             const r0 = self.model.drafter;
             const treeNodes = Math.minI64(16, Math.minI64(wantedRows(self), self.rows));
-            const canTree = denseC1 && sys.environment("VOK_DRAFT_TREE") !== "0" && self.stages.length === 0 && self.model.gpu !== undefined && !self.exact
-                && r0 !== undefined && r0!.selector >= 0 && drafterCodebookAddrs(r0!).length === 2
-                && r0!.shape.rank > 0 && r0!.shape.top === 16 && self.model.arch.loop === undefined
-                && self.model.arch.ixHeads === 0 && stateLayers(self.model.arch) === 0
-                && t0.request.sampling.temperature === 0.0 && !shaped(t0.request.sampling)
-                && t0.request.sampling.grammar === undefined && t0.request.sampling.calls === undefined
-                && width >= 3 && width <= 15 && treeNodes >= width + 1
-                && maxPromptPositions(self) - self.lengths[s0] > treeNodes + 1 && reads.counts[s0] >= width
-                && self.queue.turns.count(tu => tu.id >= 0) === 1;
-            const direct = !canTree && (alone || together || (reads.confidence ?? false) || !sends(self, neural, width));
-            if (!direct) { replayKept(self, gpuReplays); }
-            if (canTree) {
+            const canTree = canSoloDraftTree(
+                self, s0, denseC1, width, treeNodes, reads,
+                r0 !== undefined && drafterCodebookAddrs(r0!).length === 2,
+                shaped(self.queue.turns[s0].request.sampling), stateLayers(self.model.arch)
+            );
+            const skipSolo = alone && copiedSlots.length === 0
+                && shouldSkipSoloDraft(self.draft.own[s0 * LEVELS], expectedProgress(self, s0, 3, true), self.queue.steps, JUDGE);
+            const direct = !canTree && !skipSolo && (alone || together || (reads.confidence ?? false) || !sends(self, neural, width));
+            if (!direct && !canTree && !skipSolo) { replayKept(self, gpuReplays); }
+            if (skipSolo) {
+                clearDraftTree(self); self.queue.guesses[s0] = [];
+            } else if (canTree) {
                 const tree = blockDraftTree(self, s0, tokens[0], width, treeNodes);
-                let gs: Vec<Guess> = [];
-                for (const j of range(1, tree.tokens.length)) {
-                    const tok = tree.tokens[j];
-                    gs.push({ token: tok, q: { ids: [tok], weights: [1.0] }, conf: 1.0 });
-                }
-                self.queue.guesses[s0] = gs;
-                self.draft.treeSlot = s0;
-                self.draft.treeBase = self.lengths[s0];
-                self.draft.tree = tree;
+                self.queue.guesses[s0] = tree.tokens.slice(1, tree.tokens.length).map(
+                    (tok: i64): Guess => ({ token: tok, q: { ids: [tok], weights: [1.0] }, conf: 1.0 })
+                );
+                self.draft.treeSlot = s0; self.draft.treeBase = self.lengths[s0]; self.draft.tree = tree;
                 ahead(self, s0, tree.tokens.slice(1, tree.tokens.length));
             } else if (!direct && send(self, neural, tokens, width)) {
-                self.draft.treeSlot = -1; self.draft.tree = undefined;
+                clearDraftTree(self);
             } else {
-                self.draft.treeSlot = -1; self.draft.tree = undefined;
+                clearDraftTree(self);
                 let drafts: Vec<Vec<Guess>> = [];
                 try { drafts = blockDrafted(self, neural, tokens, width); } finally { replayKept(self, gpuReplays); }
                 const confMin = DRAFT_CONF;
@@ -2425,11 +2429,12 @@ export function Engine.advance(self: mut Engine): Vec<Progress> throws string {
                     && !(reads.probing ?? false) && reads.row > 0.0 && neural.length <= 2 && confMin > 0.0));
                 let few: Vec<i64> = [];
                 if (together) {
+                    const grain: i64 = neural.length <= 3 ? 2 : 4;
                     few = Block.sharedDrafts(
-                        drafts.map((own: Vec<Guess>): Vec<f64> => own.map((x: Guess): f64 => x.conf ?? 1.0)), SHARED_ROW, 4
+                        drafts.map((own: Vec<Guess>): Vec<f64> => own.map((x: Guess): f64 => x.conf ?? 1.0)), SHARED_ROW, grain
                     );
                 }
-                self.draft.mixed = together;
+                self.draft.mixed = together || copiedSlots.length > 0;
                 for (const i of range(0, neural.length)) {
                     const s = neural[i];
                     const lim = Math.minI64(reads.counts[s], drafts[i].length);
@@ -2439,7 +2444,7 @@ export function Engine.advance(self: mut Engine): Vec<Progress> throws string {
                     if (together) {
                         keep = Math.minI64(lim, few[i]);
                     } else if (alone) {
-                        keep = Block.worthDrafts(confs, ALONE_ROW);
+                        keep = confs.length > 0 && confs[0] < ALONE_ROW ? 0 : Block.worthDrafts(confs, ALONE_ROW);
                     } else if (pruneConf && lim > 1 && self.queue.turns[s].request.sampling.temperature === 0.0) {
                         const plain = reads.plain ?? 0.0;
                         const cands = canonicalDraftLevels(self, neural.length);
@@ -2544,6 +2549,7 @@ export function Engine.advance(self: mut Engine): Vec<Progress> throws string {
     const mtp = drafting(self) || blocksOn(self) || selfDrafting(self);
     if (
         !prompted
+            && !hadUnsettled
             && made > 0
             && !recalls
             && even
@@ -2566,7 +2572,11 @@ export function Engine.advance(self: mut Engine): Vec<Progress> throws string {
         if (generating === 0 && p.tokens.length === self.rows) { self.queue.fullPrompts += 1; }
     }
     if (!prompted && generating > 0) { self.queue.decoded += self.queue.made - previousMade; self.queue.decodeTime += i64(took); }
-    recordStepPacing(self, prompted, generating, hadDecoders, prompted ? p.tokens.length - decodeRows : p.tokens.length, took, shapesKnown(self) === launched && (self.model.gpu === undefined || p.wanted.length > 0 || hadDecoders || (self.stages.length === 0 && p.tokens.length >= SETTLE_ROWS)));
+    recordStepPacing(
+        self, prompted, generating, hadDecoders, prompted ? p.tokens.length - decodeRows : p.tokens.length, took,
+        shapesKnown(self) === launched && !hadUnsettled && (self.device.unsettled ?? 0) === 0
+            && (self.model.gpu === undefined || p.wanted.length > 0 || hadDecoders || (self.stages.length === 0 && p.tokens.length >= SETTLE_ROWS))
+    );
     self.device.owed = 0;
     for (const i of range(0, self.stages.length)) { let st = self.stages[i]; st.device.owed = 0; self.stages[i] = st; }
     return out;
@@ -2584,39 +2594,6 @@ const ALONE_ROW: f64 = 0.1;
 /** The same for 4 to 8 sequences that share a step (Block.sharedDrafts): the step's fixed part serves all of them, so a
  * row weighs less of it. 0.02 to 0.06 measure alike. */
 const SHARED_ROW: f64 = 0.035;
-/** One verified anchor plus these drafts fits a reusable graph shape. */
-export const COPY_WIDTHS: Vec<i64> = [15,31,47,63,95,127];
-export function measureCopy(e: mut Engine, c: i64, width: i64, kept: i64, ns: i64): void {
-    const i = COPY_WIDTHS.indexOf(width);
-    if (i < 0 || ns <= 0) { return; }
-    const at = c * COPY_WIDTHS.length + i;
-    while (e.draft.copyStats.length <= at) { e.draft.copyStats.push({ steps: 0, kept: 0, ns: 0 }); }
-    e.draft.copyStats[at].steps += 1;
-    e.draft.copyStats[at].kept += kept;
-    e.draft.copyStats[at].ns += ns;
-}
-/** Prefer the widest eligible probe until it has samples. Compare only observed
- * shapes in this context class. Include the anchor and the full step cost. */
-export function copyWidthFor(e: Engine, c: i64, limit: i64, solo: bool, share: f64 = 0.0): i64 {
-    let best: i64 = 0; let rate = 0.0;
-    for (let i = COPY_WIDTHS.length - 1; i >= 0; i -= 1) {
-        const width = COPY_WIDTHS[i];
-        if (width > limit) { continue; }
-        const at = c * COPY_WIDTHS.length + i;
-        if (best === 0 && (!solo || at >= e.draft.copyStats.length || e.draft.copyStats[at].steps < 3
-            || e.queue.steps % 512 === 0)) { return width; }
-        if (at >= e.draft.copyStats.length) { continue; }
-        const stats = e.draft.copyStats[at];
-        if (stats.steps < 3) { continue; }
-        // A short window cannot observe the tokens beyond it. Estimate that tail from
-        // recent acceptance, using the measured latency of each width on this GPU.
-        const observed = 1.0 + f64(stats.kept) / f64(stats.steps);
-        const expected = copyProgress(share, width);
-        const speed = (share > 0.0 ? expected : observed) * f64(stats.steps) / f64(stats.ns);
-        if (speed > rate) { rate = speed; best = width; }
-    }
-    return best;
-}
 /** Whether sequences recall drafts. On low-residency tiered MoE, speculative multi-token recall bursts amplify cold-expert
  * misses whenever values diverge. */
 function recalls(e: Engine): bool {
@@ -2691,6 +2668,17 @@ export function recallOne(e: mut Engine, slots: Vec<i64>, firsts: Vec<i64>, read
         e.draft.copied[slots[chosen]] = chosenRecall.length;
     }
     return chosen;
+}
+/** Multi-slot suffix/cursor recall: tries wide solo recall (`recallOne`) first, then per-slot SAM recall. */
+export function recallMany(e: mut Engine, slots: Vec<i64>, reads: Option<Reads> = undefined): Vec<i64> {
+    if (!recalls(e) || slots.length === 0 || e.queue.guesses.some(gs => gs.length > LEVELS)) { return []; }
+    if (slots.length === 1) {
+        const one = recallOne(e, slots, [], reads);
+        if (one >= 0) { return [slots[one]]; }
+        if (!blocksOn(e)) { return []; }
+    }
+    if (blocksOn(e) && slots.length > 16) { return []; }
+    return recallMultiSlots(e, slots, reads);
 }
 /** The text the model writes after `prompt` (special tokens in it read as such), at most `limit` tokens. */
 export function Engine.complete(
@@ -3131,16 +3119,6 @@ function forwardStageTaps(
         Block.tap(headSt, headGpu, n, idxs[k], headBuf.address() + u64(4 * k * sliceFloats));
     }
 }
-/** Step duration (ns) above which the next step settles off the serving thread so slow or degraded GPU work
- * never spins the event loop (40 ms stays well above fast decode and well below the 100 ms watchdog). */
-const SETTLE_STEP_NS: f64 = 40_000_000.0;
-/** Whether a step of `rows` rows (`wanted` producing logits, `longest` KV positions) should settle off-loop
- * before the first host readback (`finishStep`), using existing paced step times (`prefillNs`, `decodeNs`). */
-export function shouldSettleStep(rows: i64, wanted: i64, longest: i64, prefillNs: f64, decodeNs: f64, pacedPrefill: bool = false): bool {
-    if (rows >= SETTLE_ROWS) { return true; }
-    if (rows > wanted) { return pacedPrefill || rows * longest >= PIECE_KEYS / 2 || prefillNs >= SETTLE_STEP_NS; }
-    return decodeNs >= SETTLE_STEP_NS;
-}
 /** Checks that any active cold-MoE helper pool on `e` (and its pipeline stages / peers) is still alive and healthy. */
 function checkColdMoeAll(e: Engine): void throws string {
     checkColdMoe(e.flash.coldMoe);
@@ -3152,9 +3130,20 @@ function checkColdMoeAll(e: Engine): void throws string {
 function finishStep(e: mut Engine, g: Gpu, rows: i64, wanted: i64, tiles: Tiles): void throws string {
     const tiered = !e.vramOnly && e.model.tierHost !== undefined;
     const single = e.stages.length === 0 && e.model.firstLayer === 0;
+    const paced = wanted === 0 && hasActiveDecoders(e, 0);
+    const asyncOk = single && wanted === 0 && !tiered && !paced && e.queue.waiting.length === 0
+        && (e.device.unsettled ?? 0) < MAX_ASYNC_PREFILL;
     // Settle mixed intermediate prefill (wanted === 0 beside decoders) so graphed chunks cannot queue ahead of decode.
-    const long = shouldSettleStep(rows, wanted, tiles.longest, prefillStepNsFor(e.queue, rows), e.queue.decodeNs, wanted === 0 && hasActiveDecoders(e, 0));
-    if (long && (single || wanted > 0 || tiered)) { g.settle().mapErr(why => why.message); }
+    const long = shouldSettleStep(rows, wanted, tiles.longest, prefillStepNsFor(e.queue, rows), e.queue.decodeNs, paced, asyncOk);
+    if (long && (single || wanted > 0 || tiered)) {
+        g.settle().mapErr(why => why.message);
+        e.device.unsettled = 0;
+    } else if (asyncOk) {
+        e.device.unsettled = (e.device.unsettled ?? 0) + 1;
+        Task.pause();
+    } else if (wanted > 0) {
+        e.device.unsettled = 0;
+    }
     if (tiered && e.draft.sending === 0) { promoteTiered(e, g); }
     checkColdMoe(e.flash.coldMoe);
 }
@@ -3908,19 +3897,17 @@ function makeEngine(self: Model, o: EngineOptions, down: mut Lean): Option<Engin
     // The widest linears of the model and of its block drafter: a drafter's dense MLP is wider than the experts of a
     // mixture (DFlash 2 on Inkling: 13824 outputs, more than the model's widest).
     const da = drafter !== undefined ? drafter.shape.arch : a;
-    let inputs = Math.maxI64(widestInput(a), widestInput(da));
-    for (const w of self.device) { inputs = Math.maxI64(inputs, w.k); }
+    const widths = workInputWidths(self, a, da);
+    const inputs = widths.inputs; const yInputs = widths.yInputs;
     const outputs = Math.maxI64(widestOutput(a), widestOutput(da));
-    // The block drafter's logits and candidates: each sequence's later rows (reading only draftBlocks when set).
     const vocab = roundUp(a.vocab, 16);
     const mainWanted = wantedRows(e);
     const wanted = Math.maxI64(mainWanted, most * slots);
     const draftStride = e.draft.draftBlocks.length > 0 ? 16 * e.draft.draftBlocks.length : vocab;
     const logitsFloats = Math.maxI64(mainWanted * vocab, most * slots * draftStride);
-    // Above 16 rows full-vocab lm_head saturates N-tiles without 2-split K scratch; shrink W_SCRATCH for KV room.
-    const scratchFloats = Math.maxI64(big * outputs, Math.minI64(mainWanted, 16) * vocab * 2);
+    const scratchFloats = workScratchFloats(big, a.dim, outputs, inputs, r > 0 ? deltaChunkFloats(a) : 0, mainWanted, vocab);
     // The floats of the work buffers W_X to W_X8. The KV pool (W_POOL) takes what is left after them.
-    const sizes = [big * a.dim, big * inputs, big * outputs, big * Math.maxI64(1, attentionWidth(a)),
+    const sizes = [big * a.dim, big * yInputs, big * outputs, big * Math.maxI64(1, attentionWidth(a)),
         big * Math.maxI64(1, a.convDim()),
         a.oLoraRank > 0 ? big * a.heads * a.headDim : partCapacity(big) * a.heads * partFloats(Math.maxI64(a.headDim, a.wide)),
         descSize(a, big),
@@ -3955,9 +3942,8 @@ function makeEngine(self: Model, o: EngineOptions, down: mut Lean): Option<Engin
     const stageTapSlots = Block.stageTapIndices(e).length;
     const tapBufFloats: i64 = stageTapSlots > 0 ? stageTapSlots * big * a.dim
         : (drafter !== undefined && self.firstLayer > 0 ? drafter!.shape.taps.length * big * a.dim : 0);
-    let need: i64 = 4 * tapBufFloats;
-    for (const n of sizes) { need += 4 * n; }
-    for (const n of blockSizes) { need += 4 * n; }
+    const shareQC = self.mistral5 === undefined && sizes[W_Q] > 1 && sizes[W_C] > 1;
+    const need = workNeedBytes(sizes, blockSizes, tapBufFloats, shareQC);
     // Gpu.memory counts the pool of dropped buffers as used (a load's f32 copies cast to BF16, 0.7 GB for H3's vision).
     // A picture's pass needs bytes past the pool: the largest picture's (Vision.peak) stay free, or the first picture's
     // upload failed and ended the server (R004, 11/6).
@@ -4086,9 +4072,8 @@ function makeEngine(self: Model, o: EngineOptions, down: mut Lean): Option<Engin
             `the engine needs ${need >> 20} MiB of GPU memory and ${Math.maxI64(0, left) >> 20} MiB are free: give it fewer slots or rows (live ${g.used() >> 20} MiB, pooled ${(g.taken() - g.used()) >> 20} MiB, reserve ${preReserve >> 20} MiB, vision ${seeing >> 20} MiB)`
         );
     }
-    // The picture's bytes are held from now on, past what the pool and the recordings take (pictureRoom).
     if (seeing > 0) { Memory.store(e.device.held, [g.bytes(seeing)!]); }
-    for (const n of sizes) { e.device.work.push(g.buffer(n)!); }
+    allocEngineWork(e, g, sizes, shareQC);
     if (tapBufFloats > 0) { e.device.tapBuf = g.buffer(tapBufFloats)!; }
     if (staged) {
         const maxStageTaps = headDrafter !== undefined ? headDrafter!.shape.taps.length : 1;
@@ -4099,7 +4084,7 @@ function makeEngine(self: Model, o: EngineOptions, down: mut Lean): Option<Engin
         let made: Vec<Buffer> = [];
         for (const n of blockSizes) { made.push(g.buffer(n)!); }
         e.block = {
-            ring: made[0], rope: made[1], meta: made[2], parts: made[3], mixed: made[4], picks: made[5],
+            ring: made[0], rope: made[1], meta: made[2], parts: made[3], mixed: made[4], picks: made[5], dyn: made[6],
             from: new Array(slots).fill(0), high: new Array(slots).fill(0)
         };
     }
