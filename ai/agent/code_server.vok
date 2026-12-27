@@ -41,20 +41,23 @@ export type Options = {
 
 /** A running sandbox host that hands out owner-scoped tool lists (`toolsFor`) for multi-token HTTP servers. */
 export type Host = {
-    toolsFor: (owner: string) => Vec<Agent.Tool>;
+    toolsFor: (owner: string, legacyOwner?: string) => Vec<Agent.Tool>;
     close: () => void;
 };
 
 /** Hard per-call RPC ceiling: every tool call (`open`, `look`, `change`, `run`, `wait`) must finish within 8 s so
  * 10-12 s MCP clients never hang or drop; any wedged worker is killed by cgroup and recycled cleanly. */
 const CALL_MS: i64 = 8000;
-/** Maximum time `acquireBuildSlot` waits before asking the caller to retry (1.8 s + 6 s ANSWER_S <= 7.8 s < 8 s). */
+/** Maximum time `acquireBuildSlot` waits before asking the caller to retry (1.8 s + 5.5 s ANSWER_MS <= 7.3 s < 8 s). */
 const SLOT_WAIT_MS: i64 = 1800;
-/** Shared toolchain/SDK build-cache subdirectories of `~/.cache/vok` exposed read-only via kernel Copy-on-Write
- * overlayfs (strictly excludes host private state such as `kv` and project-derived caches such as `libraries`/`units`). */
+/** Shared toolchain/SDK build-cache and testdata subdirectories of `~/.cache/vok` exposed read-only via kernel
+ * Copy-on-Write overlayfs (strictly excludes host private state such as `kv` and project-derived caches such as
+ * `libraries`/`units`). */
 const OVERLAY_CACHE_SUBDIRS: Vec<string> = [
-    "compilers", "prebuilt", "bare", "clang", "tools"
+    "compilers", "prebuilt", "bare", "clang", "tools", "testdata"
 ];
+/** Where the sandbox shows the host read-only testdata blob store when present. */
+const TESTDATA_MOUNT: string = "/run/vok-testdata";
 /** Where the sandbox shows the worker program. */
 const WORKER: string = "/run/vok-worker";
 /** The most of a job text handed over by `open`. */
@@ -74,7 +77,8 @@ export function server(name: string = "vok-code", version: string = "1"): Mcp.Se
 /** Serves the tools of the current folder over stdio until stdin ends: the process the host starts in a sandbox. */
 export function serveWorker(): i64 throws string {
     const workDir = sys.currentDirectory().mapErr(e => `no current folder: ${e.message()}`);
-    const jobs = Jobs.open({ cwd: workDir });
+    const jobLogs = (sys.environment("VOK_JOB_LOGS") ?? "").trim();
+    const jobs = Jobs.open(jobLogs !== "" ? { cwd: workDir, tempDir: jobLogs } : { cwd: workDir });
     try {
         return Mcp.serveStdio(server(), CodeTools.tools(workDir, jobs));
     } finally {
@@ -123,6 +127,8 @@ type Open = {
     readerBusy: i64;
     readerBroken: bool;
     wtCommonDir: string;
+    alternates: Vec<string>;
+    altMaskDir: string;
     busy: i64;
     writeBusy: i64;
     runBusy: i64;
@@ -143,7 +149,7 @@ type Answer = {
     error: string;
 };
 type Request =
-    | { kind: "take"; name: string; owner: string; readOnlyCall: bool; forceCancel: bool; needsWatch: bool; isRun: bool; isChange: bool; reply: Task.Channel<Answer>; }
+    | { kind: "take"; name: string; owner: string; legacyOwner: string; readOnlyCall: bool; forceCancel: bool; needsWatch: bool; isRun: bool; isChange: bool; reply: Task.Channel<Answer>; }
     | { kind: "give"; name: string; gen: i64; usingReader: bool; needsWatch: bool; isRun: bool; isChange: bool; broken: bool; slot: Option<Stream>; keepSlot: bool; releaseBgSlot: bool; slotUntil: i64; }
     | { kind: "sweep"; }
     | { kind: "close"; };
@@ -159,6 +165,31 @@ export function workspaceName(name: string): bool {
     return true;
 }
 
+/** Accepts either a bare workspace name or a full folder path directly inside ROOT (with optional trailing slash),
+ * returning the validated workspace name or a clear error explaining the expected format. */
+export function resolveWorkspaceName(root: string, raw: string): string throws string {
+    let cleaned = raw.trim();
+    while (cleaned.byteLength > 1 && cleaned.endsWith("/")) {
+        cleaned = cleaned.byteSlice(0, cleaned.byteLength - 1);
+    }
+    if (workspaceName(cleaned)) { return cleaned; }
+    const normRoot = root.byteLength > 1 && root.endsWith("/")
+        ? root.byteSlice(0, root.byteLength - 1)
+        : root;
+    if (normRoot !== "" && cleaned.startsWith(`${normRoot}/`)) {
+        const rel = cleaned.withoutPrefix(`${normRoot}/`);
+        if (workspaceName(rel)) { return rel; }
+        const slash = rel.byteIndexOf("/");
+        if (slash > 0) {
+            const first = rel.byteSlice(0, slash);
+            if (workspaceName(first)) {
+                throw `workspace: pass the workspace name "${first}" (or "${normRoot}/${first}"), not a subfolder path.`;
+            }
+        }
+    }
+    throw "workspace: pass a workspace name (letters, digits, '.', '_' or '-', at most 64, starting with a letter or digit) or a workspace folder directly inside the configured root.";
+}
+
 /** PATH when it is a real folder or file at exactly that place, not a link that leads elsewhere. */
 function inPlace(path: string): void throws string {
     if (sys.realPath(path).valueOr("") !== path) { throw `${path} is a link or cannot be read; remove it.`; }
@@ -167,10 +198,16 @@ function inPlace(path: string): void throws string {
 type DiskScan = { bytes: i64; error: string; };
 type CachedWsSize = { bytes: i64; at: i64; };
 const WS_SIZE_CACHE = Memory.create<Map<string, CachedWsSize>>(new Map<string, CachedWsSize>());
-const SIBLING_SIZE_TTL_MS: i64 = 10000;
+/** Live list of currently open workspace names so `checkDiskLimits()` always scans active siblings fresh. */
+const ACTIVE_WORKSPACES = Memory.create<Vec<string>>([]);
+/** Active open sibling workspaces refresh every 5 s (while `target` is scanned fresh on every check, `sweeper` scans
+ * open workspaces every 1 s, and `closeOpen` evicts immediately); idle closed siblings reuse cached totals for 60 s. */
+const ACTIVE_SIBLING_TTL_MS: i64 = 5000;
+const IDLE_SIBLING_TTL_MS: i64 = 60000;
 
 /** Recursively sums regular file sizes under DIR without following symlinks.
  * FAILS CLOSED if any directory or entry is unreadable (e.g. `chmod 000/111/444` hiding files) or if entry count exceeds MAX_DISK_ENTRIES.
+ * Periodically yields with `Task.pause()` so large workspace scans never starve concurrent HTTP/RPC tasks.
  * When STOP is provided and becomes true, aborts promptly so `Task.join(watchTask)` never stalls on large repos. */
 function folderBytes(dir: string, stop: Option<Task.Cell<bool>> = undefined): DiskScan {
     if (!sys.exists(dir)) { return { bytes: 0, error: "" }; }
@@ -191,7 +228,10 @@ function folderBytes(dir: string, stop: Option<Task.Cell<bool>> = undefined): Di
         }
         for (const entry of entriesOpt!) {
             seen += 1;
-            if (stop !== undefined && (seen % 128) === 0 && stop!.load()) { return { bytes: 0, error: "" }; }
+            if ((seen % 256) === 0) {
+                if (stop !== undefined && stop!.load()) { return { bytes: 0, error: "" }; }
+                Task.pause();
+            }
             if (seen > MAX_DISK_ENTRIES) {
                 return { bytes: -1, error: `workspace exceeds ${MAX_DISK_ENTRIES} entries (disk scan limit reached)` };
             }
@@ -289,6 +329,9 @@ type OverlayMount = {
 type Prepared = {
     folder: string;
     worktree?: WorktreeInfo;
+    alternates: Vec<string>;
+    altMaskDir: string;
+    pinnedAlternatesFile: string;
     emptyMask: string;
     emptyFileMask: string;
     maskDir: string;
@@ -490,6 +533,109 @@ function resolveWorktree(root: string, folder: string): WorktreeInfo throws stri
     };
 }
 
+/** Validates one git alternate objects directory entry from `objects/info/alternates`: must resolve to a real
+ * `<repo>/objects` directory whose parent is a valid git repository dir (`HEAD` file + `refs` dir) AND must live
+ * strictly inside one of the host-authorized `reads` roots (never arbitrary host repos under `$HOME`), outside
+ * `/`, `$HOME` ancestors, workspace `root`, and host system mounts. Errors omit host paths to prevent oracles. */
+function validateAlternateObjectsDir(
+    root: string, reads: Vec<string>, rawLine: string, baseObjectsDir: string
+): string throws string {
+    let entry = rawLine.trim();
+    if (entry === "" || entry.startsWith("#")) { return ""; }
+    if (entry.startsWith("\"") && entry.endsWith("\"") && entry.byteLength >= 2) {
+        entry = entry.byteSlice(1, entry.byteLength - 1);
+        if (entry.includes("\\")) { throw "invalid git alternate configuration."; }
+    }
+    if (entry.includes("\u0000") || entry.includes("\n") || entry.includes("\r")) {
+        throw "invalid git alternate configuration.";
+    }
+    const cand = entry.startsWith("/") ? entry : `${baseObjectsDir}/${entry}`;
+    const real = sys.realPath(cand).valueOr("");
+    if (real === "" || !isRealDir(real) || !real.endsWith("/objects")) {
+        throw "invalid git alternate configuration.";
+    }
+    const gitParent = real.byteSlice(0, real.byteLength - 8);
+    if (gitParent === "" || !isRealDir(gitParent) || !isRealFile(`${gitParent}/HEAD`) || !isRealDir(`${gitParent}/refs`)) {
+        throw "invalid git alternate configuration.";
+    }
+    const home = sys.realPath(sys.homeDirectory().valueOr("")).valueOr("");
+    for (const p of [real, gitParent]) {
+        if (p === "/" || overlapsSystemMount(p)
+            || (home !== "" && (p === home || home.startsWith(`${p}/`)))
+            || p === root || p.startsWith(`${root}/`) || root.startsWith(`${p}/`)) {
+            throw "invalid git alternate configuration.";
+        }
+    }
+    let allowed = false;
+    for (const r of reads) {
+        if (real === `${r}/objects` || real === `${r}/.git/objects` || real.startsWith(`${r}/`)) {
+            allowed = true;
+            break;
+        }
+    }
+    if (!allowed) {
+        throw "invalid git alternate configuration.";
+    }
+    return real;
+}
+
+/** Resolves up to 16 validated read-only git object alternates (following chained `info/alternates` up to depth 5,
+ * cycle-safe) restricted strictly to `reads` so shared clones (`git clone --shared` / `--reference`) can read base
+ * objects without exposing arbitrary host repos or host git config, refs, or sibling worktrees. */
+function resolveAlternates(root: string, reads: Vec<string>, objectsDir: string): Vec<string> throws string {
+    let out: Vec<string> = [];
+    let visited: Vec<string> = [objectsDir];
+    let queueDirs: Vec<string> = [objectsDir];
+    let queueDepths: Vec<i64> = [0];
+    while (queueDirs.length > 0) {
+        const curDir = queueDirs.shift()!;
+        const depth = queueDepths.shift()!;
+        const altFile = `${curDir}/info/alternates`;
+        if (!sys.exists(altFile)) { continue; }
+        if (!isRealFile(altFile)) { throw "invalid git alternate configuration."; }
+        const raw = sys.readBounded(altFile, 16384).valueOr(b"");
+        if (raw.length === 0) { continue; }
+        if (!raw.isUtf8(0, raw.length)) { throw "invalid git alternate configuration."; }
+        for (const line of string(raw).split("\n")) {
+            const alt = validateAlternateObjectsDir(root, reads, line, curDir);
+            if (alt === "") { continue; }
+            if (!out.includes(alt)) {
+                if (out.length >= 16) { throw "invalid git alternate configuration."; }
+                out.push(alt);
+            }
+            if (depth < 5 && !visited.includes(alt)) {
+                visited.push(alt);
+                queueDirs.push(alt);
+                queueDepths.push(depth + 1);
+            }
+        }
+    }
+    return out;
+}
+
+/** Reads previously pinned canonical alternates from host-private `${metaDir}/alternates`, re-validating every line
+ * against `reads` so sandbox renames of `.git/objects/info` can NEVER inject alternates across worker restarts. */
+function loadOrPinAlternates(
+    root: string, reads: Vec<string>, metaDir: string, objectsDir: string
+): { alternates: Vec<string>; pinnedFile: string; } throws string {
+    const pinnedPath = `${metaDir}/alternates`;
+    if (sys.exists(pinnedPath)) {
+        if (!isRealFile(pinnedPath)) { throw "invalid git alternate configuration."; }
+        const raw = sys.readBounded(pinnedPath, 16384).valueOr(b"");
+        if (raw.length > 0 && !raw.isUtf8(0, raw.length)) { throw "invalid git alternate configuration."; }
+        let out: Vec<string> = [];
+        for (const line of string(raw).split("\n")) {
+            const alt = validateAlternateObjectsDir(root, reads, line, objectsDir);
+            if (alt !== "" && !out.includes(alt)) { out.push(alt); }
+        }
+        return { alternates: out, pinnedFile: pinnedPath };
+    }
+    const resolved = resolveAlternates(root, reads, objectsDir);
+    const body = resolved.length > 0 ? `${resolved.join("\n")}\n` : "";
+    const pinnedFile = ensureNoSymlinkFile(metaDir, "alternates", utf8(body), true);
+    return { alternates: resolved, pinnedFile };
+}
+
 /** Inspects live sandbox processes in PIDS for:
  *  1. `prctl(PR_SET_DUMPABLE, 0)` blocking `/proc/<pid>/fd` or `/proc/<pid>/maps` -> FAILS CLOSED (ignoring ENOENT/ESRCH
  *     when a process exits mid-scan);
@@ -566,15 +712,7 @@ function scanProcDisk(root: string, wsName: string, pids: Vec<i64>, wtCommonDir:
     return { bytes: total, error: "" };
 }
 
-/** Disk bytes held by workspace NAME: its working folder plus its private build/git cache and overlay workdir. */
-function workspaceBytes(root: string, name: string, stop: Option<Task.Cell<bool>> = undefined): DiskScan {
-    const a = folderBytes(`${root}/${name}`, stop);
-    if (a.error !== "" || (stop !== undefined && stop!.load())) { return a; }
-    const b = folderBytes(`${root}/.ws-cache/${name}`, stop);
-    if (b.error !== "" || (stop !== undefined && stop!.load())) { return b; }
-    const c = folderBytes(`${root}/.ws-git/${name}/ov-work`, stop);
-    if (c.error !== "" || (stop !== undefined && stop!.load())) { return c; }
-    const bytes = a.bytes + b.bytes + c.bytes;
+function recordWsCache(root: string, name: string, bytes: i64): void {
     const key = `${root}\u0000${name}`;
     const now = Task.now();
     Memory.update(WS_SIZE_CACHE, (m: mut Map<string, CachedWsSize>): bool => {
@@ -582,6 +720,33 @@ function workspaceBytes(root: string, name: string, stop: Option<Task.Cell<bool>
         m.set(key, { bytes, at: now });
         return true;
     });
+}
+
+function evictWsCache(root: string, name: string): void {
+    const key = `${root}\u0000${name}`;
+    Memory.update(WS_SIZE_CACHE, (m: mut Map<string, CachedWsSize>): bool => {
+        void m.delete(key);
+        return true;
+    });
+}
+
+/** Disk bytes held by workspace NAME: its working folder plus its private build/git cache and overlay workdir.
+ * On unreadable directories (`chmod 000/444`), charges `workspaceCapBytes` in `WS_SIZE_CACHE` immediately so closed
+ * workspaces with hidden files can never reuse a stale `0` cache entry against `totalDiskBytes`. */
+function workspaceBytes(
+    root: string, name: string, workspaceCapBytes: i64 = 0, stop: Option<Task.Cell<bool>> = undefined
+): DiskScan {
+    const a = folderBytes(`${root}/${name}`, stop);
+    if (stop !== undefined && stop!.load()) { return a; }
+    if (a.error !== "") { if (workspaceCapBytes > 0) { recordWsCache(root, name, workspaceCapBytes); } return a; }
+    const b = folderBytes(`${root}/.ws-cache/${name}`, stop);
+    if (stop !== undefined && stop!.load()) { return b; }
+    if (b.error !== "") { if (workspaceCapBytes > 0) { recordWsCache(root, name, workspaceCapBytes); } return b; }
+    const c = folderBytes(`${root}/.ws-git/${name}/ov-work`, stop);
+    if (stop !== undefined && stop!.load()) { return c; }
+    if (c.error !== "") { if (workspaceCapBytes > 0) { recordWsCache(root, name, workspaceCapBytes); } return c; }
+    const bytes = a.bytes + b.bytes + c.bytes;
+    recordWsCache(root, name, bytes);
     return { bytes, error: "" };
 }
 
@@ -591,7 +756,8 @@ function workspaceBytes(root: string, name: string, stop: Option<Task.Cell<bool>
  * permissions is charged `workspaceCapBytes` so one malicious token cannot DoS others. */
 function totalWorkspacesBytes(
     root: string, workspaceCapBytes: i64, target: string,
-    targetScan: Option<DiskScan> = undefined, stop: Option<Task.Cell<bool>> = undefined
+    targetScan: Option<DiskScan> = undefined, stop: Option<Task.Cell<bool>> = undefined,
+    activeNames: Vec<string> = []
 ): DiskScan {
     let names: Vec<string> = [];
     for (const entry of sys.readDir(root).valueOr([])) {
@@ -609,7 +775,6 @@ function totalWorkspacesBytes(
     }
     const now = Task.now();
     const cacheSnap = Memory.load(WS_SIZE_CACHE);
-    const ttlMs = target !== "" ? SIBLING_SIZE_TTL_MS : 2000;
     let total: i64 = 0;
     for (const wsName of names) {
         if (stop !== undefined && stop!.load()) { return { bytes: 0, error: "" }; }
@@ -618,13 +783,14 @@ function totalWorkspacesBytes(
             continue;
         }
         if (wsName !== target) {
+            const ttlMs = activeNames.includes(wsName) ? ACTIVE_SIBLING_TTL_MS : IDLE_SIBLING_TTL_MS;
             const cached = cacheSnap.get(`${root}\u0000${wsName}`);
             if (cached !== undefined && (now - cached!.at) < ttlMs) {
                 total += cached!.bytes;
                 continue;
             }
         }
-        const wsScan = workspaceBytes(root, wsName, stop);
+        const wsScan = workspaceBytes(root, wsName, workspaceCapBytes, stop);
         if (stop !== undefined && stop!.load()) { return { bytes: 0, error: "" }; }
         if (wsScan.error !== "") {
             if (wsName === target) { return wsScan; }
@@ -652,7 +818,7 @@ function checkDiskLimits(
     if (procScan.error !== "") {
         return `workspace "${name}" disk limit check failed: ${procScan.error}; close unlinked files or retry.`;
     }
-    const wsScan = workspaceBytes(config.root, name, stop);
+    const wsScan = workspaceBytes(config.root, name, config.workspaceDiskBytes, stop);
     if (stop !== undefined && stop!.load()) { return ""; }
     if (wsScan.error !== "") {
         return `workspace "${name}" disk limit check failed: ${wsScan.error}; restore permissions or delete files.`;
@@ -661,7 +827,8 @@ function checkDiskLimits(
     if (ws > config.workspaceDiskBytes) {
         return `workspace "${name}" reached its disk limit (${formatMb(ws)} / ${config.workspaceDiskMb} MB); delete files before writing or running commands.`;
     }
-    const allScan = totalWorkspacesBytes(config.root, config.workspaceDiskBytes, name, wsScan, stop);
+    const activeNames = Memory.load(ACTIVE_WORKSPACES);
+    const allScan = totalWorkspacesBytes(config.root, config.workspaceDiskBytes, name, wsScan, stop, activeNames);
     if (stop !== undefined && stop!.load()) { return ""; }
     if (allScan.error !== "") {
         return `total disk limit check failed: ${allScan.error}; delete files or free a workspace.`;
@@ -673,8 +840,11 @@ function checkDiskLimits(
     return "";
 }
 
-/** Ensures workspace NAME belongs to OWNER (persisted outside the sandbox in `${root}/.owners/${name}`, mode 0600). */
-function claimOwner(root: string, name: string, owner: string): string {
+/** Ensures workspace NAME belongs to OWNER (persisted outside the sandbox in `${root}/.owners/${name}`, mode 0600).
+ * When LEGACYOWNER is non-empty (exact prior grant ID of this same authenticated token) and matches the existing
+ * record, atomically upgrades the owner record to OWNER so existing workspaces migrate cleanly to person-bound owners
+ * without ever permitting a different person or grant. */
+function claimOwner(root: string, name: string, owner: string, legacyOwner: string = ""): string {
     if (owner === "") { return ""; }
     const ownersDir = `${root}/.owners`;
     try { sys.makeDirectories(ownersDir); } catch (e) { return `cannot prepare ownership store: ${e.message()}`; }
@@ -683,10 +853,17 @@ function claimOwner(root: string, name: string, owner: string): string {
     if (sys.exists(file)) {
         try { inPlace(file); } catch (why) { return why; }
         const existing = sys.readText(file).valueOr("").trim();
-        if (existing !== owner) {
-            return `workspace "${name}" belongs to another token.`;
+        if (existing === owner) { return ""; }
+        if (legacyOwner !== "" && existing === legacyOwner) {
+            try {
+                using d = sys.directory(ownersDir);
+                void d.replaceSecret(name, utf8(`${owner}\n`));
+                return "";
+            } catch (e) {
+                return `cannot upgrade workspace owner: ${e.message()}`;
+            }
         }
-        return "";
+        return `workspace "${name}" belongs to another token.`;
     }
     try {
         using d = sys.directory(ownersDir);
@@ -800,6 +977,9 @@ function prepareFolder(config: Config, name: string, useOverlay: bool): Prepared
     const wsCache = ensureNoSymlinkDir(config.root, [".ws-cache", name]);
     void ensureNoSymlinkDir(wsCache, ["vok", "runtime"]);
     void ensureNoSymlinkDir(wsCache, ["build"]);
+    // Clear any stale `vok-jobs-*` logs left behind by a previously SIGKILLed worker before starting a fresh worker.
+    const jobLogsDir = ensureNoSymlinkDir(wsCache, ["job-logs"]);
+    clearStaleJobLogs(jobLogsDir);
     const gitMetaBase = ensureNoSymlinkDir(config.root, [".ws-git"]);
     const emptyMask = ensureNoSymlinkDir(gitMetaBase, ["_empty"]);
     const emptyFileMask = ensureNoSymlinkFile(gitMetaBase, "_empty-file", b"", true);
@@ -886,8 +1066,15 @@ function prepareFolder(config: Config, name: string, useOverlay: bool): Prepared
         void ensureNoSymlinkFile(metaDir, "gitdir", utf8(`${git}\n`), true);
         void ensureNoSymlinkFile(metaDir, "empty-file", b"", true);
         void ensureNoSymlinkDir(metaDir, ["empty-hooks"]);
+        const altState = loadOrPinAlternates(config.root, config.reads, metaDir, `${wt.commonDir}/objects`);
+        let altMaskDir = "";
+        if (altState.alternates.length > 0) {
+            altMaskDir = ensureNoSymlinkDir(config.root, [".ws-git", name, "alt-mask"]);
+            void ensureNoSymlinkDir(config.root, [".ws-git", name, "alt-mask", "objects"]);
+        }
         return {
-            folder, worktree: wt, emptyMask, emptyFileMask, maskDir, safeConfig, metaDir,
+            folder, worktree: wt, alternates: altState.alternates, altMaskDir,
+            pinnedAlternatesFile: altState.pinnedFile, emptyMask, emptyFileMask, maskDir, safeConfig, metaDir,
             privGitDir, privRefs, privCommonLogs, privPackedRefs, privateObjects, overlays
         };
     }
@@ -909,8 +1096,22 @@ function prepareFolder(config: Config, name: string, useOverlay: bool): Prepared
     void ensureNoSymlinkFile(git, "config", b"", false);
     // "." names this folder itself: without the file, one written later could point git at another config.
     void ensureNoSymlinkFile(git, "commondir", utf8(".\n"), false);
+    // Pin validated alternates in host-private `.ws-git/<name>/alternates` on first open and mount that pinned file
+    // read-only over `.git/objects/info/alternates` so even `mv .git/objects/info` inside the sandbox can never inject
+    // arbitrary host paths across restarts.
+    const metaDir = ensureNoSymlinkDir(config.root, [".ws-git", name]);
+    void ensureNoSymlinkDir(git, ["objects"]);
+    void ensureNoSymlinkDir(git, ["objects", "info"]);
+    void ensureNoSymlinkFile(`${git}/objects/info`, "alternates", b"", false);
+    const altState = loadOrPinAlternates(config.root, config.reads, metaDir, `${git}/objects`);
+    let altMaskDir = "";
+    if (altState.alternates.length > 0) {
+        altMaskDir = ensureNoSymlinkDir(config.root, [".ws-git", name, "alt-mask"]);
+        void ensureNoSymlinkDir(config.root, [".ws-git", name, "alt-mask", "objects"]);
+    }
     return {
-        folder, emptyMask, emptyFileMask, maskDir: "", safeConfig: "", metaDir: "",
+        folder, alternates: altState.alternates, altMaskDir, pinnedAlternatesFile: altState.pinnedFile,
+        emptyMask, emptyFileMask, maskDir: "", safeConfig: "", metaDir,
         privGitDir: "", privRefs: "", privCommonLogs: "", privPackedRefs: "", privateObjects: "", overlays
     };
 }
@@ -989,6 +1190,30 @@ function appendBaseBwrap(
     return paths;
 }
 
+/** Mounts validated read-only git object alternates. When an alternate sits at `${read}/.git/objects` (under a
+ * masked `--read` mount), replaces the empty `.git` mask with a read-only mask containing only an empty `objects/`
+ * mountpoint so host `.git/config`, `refs`, `worktrees`, and `work-index` remain completely hidden. */
+function appendAlternateMounts(
+    config: Config, words: mut Vec<string>, alternates: Vec<string>, altMaskDir: string, skipObjectsDir: string = ""
+): void {
+    let maskedReadGits: Vec<string> = [];
+    for (const alt of alternates) {
+        if (alt === skipObjectsDir) { continue; }
+        for (const read of config.reads) {
+            const readGit = `${read}/.git`;
+            if (alt === `${readGit}/objects` && altMaskDir !== "" && !maskedReadGits.includes(readGit)) {
+                words.push("--ro-bind");
+                words.push(altMaskDir);
+                words.push(readGit);
+                maskedReadGits.push(readGit);
+            }
+        }
+        words.push("--ro-bind");
+        words.push(alt);
+        words.push(alt);
+    }
+}
+
 /** The command that starts the worker of workspace NAME in PREPARED: its limits, then its sandbox. */
 function command(config: Config, name: string, prepared: Prepared, unit: string): Vec<string> {
     const folder = prepared.folder;
@@ -1035,11 +1260,17 @@ function command(config: Config, name: string, prepared: Prepared, unit: string)
     let environment: Vec<Vec<string>> = [
         ["PATH", paths.concat(["/usr/bin", "/bin"]).join(":")], ["HOME", "/tmp/home"], ["TMPDIR", "/tmp"],
         ["LANG", "C.UTF-8"], ["TERM", "dumb"], ["VOK_CACHE", `${wsCache}/vok`], ["VOK_BUILD", `${wsCache}/build`],
+        ["VOK_JOB_LOGS", `${wsCache}/job-logs`],
         ["VOK_SLOT", "sandbox"], ["VOK_THREADS", `${config.slotThreads}`],
         ["GIT_CONFIG_NOSYSTEM", "1"],
         ["GIT_AUTHOR_NAME", "agent"], ["GIT_AUTHOR_EMAIL", "agent@localhost"],
         ["GIT_COMMITTER_NAME", "agent"], ["GIT_COMMITTER_EMAIL", "agent@localhost"]
     ];
+    const hostTestdata = config.hostCacheDir !== "" ? `${config.hostCacheDir}/testdata` : "";
+    if (hostTestdata !== "" && isRealDir(hostTestdata)) {
+        words = words.concat(["--ro-bind", hostTestdata, TESTDATA_MOUNT]);
+        environment.push(["VOK_TESTDATA_STORE", TESTDATA_MOUNT]);
+    }
     if (config.hostClang !== "") {
         environment.push(["VOK_CLANG", config.hostClang]);
     }
@@ -1068,6 +1299,7 @@ function command(config: Config, name: string, prepared: Prepared, unit: string)
             "--ro-bind", `${prepared.metaDir}/empty-file`, `${wt.gitDir}/config`,
             "--ro-bind", `${prepared.metaDir}/empty-file`, `${wt.gitDir}/config.worktree`
         ]);
+        appendAlternateMounts(config, words, prepared.alternates, prepared.altMaskDir, `${wt.commonDir}/objects`);
         environment.push(["GIT_OBJECT_DIRECTORY", prepared.privateObjects]);
         environment.push(["GIT_ALTERNATE_OBJECT_DIRECTORIES", `${wt.commonDir}/objects`]);
     } else {
@@ -1075,29 +1307,39 @@ function command(config: Config, name: string, prepared: Prepared, unit: string)
         for (const part of ["hooks", "config", "commondir"]) {
             words = words.concat(["--ro-bind", `${git}/${part}`, `${git}/${part}`]);
         }
+        words = words.concat(["--ro-bind", prepared.pinnedAlternatesFile, `${git}/objects/info/alternates`]);
+        appendAlternateMounts(config, words, prepared.alternates, prepared.altMaskDir);
     }
     return finishWorkerCommand(words, environment, folder, config.worker);
 }
 
 /** Strictly read-only companion sandbox command for answering `look`/`open` while the main worker is busy:
- * NEVER touches `prepareFolder`, `wsCache`, `git-wt/*`, or overlays (eliminating live-worker TOCTOU races). */
-function readerCommand(config: Config, folder: string, unit: string): Vec<string> {
+ * NEVER touches `prepareFolder`, `wsCache` writable mounts, `git-wt/*`, or overlays (eliminating live-worker TOCTOU races). */
+function readerCommand(
+    config: Config, name: string, folder: string, alternates: Vec<string>, altMaskDir: string, unit: string
+): Vec<string> {
     let words = limitPrefix(config, unit, Math.minI64(config.memoryMb, 512), Math.minI64(config.processes, 64));
     words = words.concat(BWRAP_PLAIN);
     const paths = appendBaseBwrap(
         config, words, "67108864", `${config.root}/.ws-git/_empty`, `${config.root}/.ws-git/_empty-file`
     );
     words = words.concat(["--ro-bind", folder, folder]);
-    const environment: Vec<Vec<string>> = [
+    appendAlternateMounts(config, words, alternates, altMaskDir);
+    let environment: Vec<Vec<string>> = [
         ["PATH", paths.concat(["/usr/bin", "/bin"]).join(":")], ["HOME", "/tmp/home"], ["TMPDIR", "/tmp"],
         ["LANG", "C.UTF-8"], ["TERM", "dumb"], ["VOK_SLOT", "sandbox"], ["GIT_CONFIG_NOSYSTEM", "1"]
     ];
+    const jobLogs = `${config.root}/.ws-cache/${name}/job-logs`;
+    if (isRealDir(jobLogs)) {
+        words = words.concat(["--ro-bind", jobLogs, jobLogs]);
+        environment.push(["VOK_JOB_LOGS_RO", jobLogs]);
+    }
     return finishWorkerCommand(words, environment, folder, config.worker);
 }
 
 const UNIT_SEQ = Memory.create<i64>(0);
 
-function connect(config: Config, name: string, useOverlay: bool): { client: Mcp.StdioClient; cgroupProcs: string; wtCommonDir: string; } throws string {
+function connect(config: Config, name: string, useOverlay: bool): { client: Mcp.StdioClient; cgroupProcs: string; wtCommonDir: string; alternates: Vec<string>; altMaskDir: string; } throws string {
     const seq = Memory.update(UNIT_SEQ, (n: mut i64): i64 => { n += 1; return n; });
     const unit = `vok-code-${sys.processId()}-${seq}`;
     const prepared = prepareFolder(config, name, useOverlay);
@@ -1111,10 +1353,13 @@ function connect(config: Config, name: string, useOverlay: bool): { client: Mcp.
         ? `${config.cgroupSlice}/${unit}.scope/cgroup.procs`
         : "";
     const wtCommonDir = prepared.worktree !== undefined ? prepared.worktree!.commonDir : "";
-    return { client: Mcp.connectStdio(spec), cgroupProcs, wtCommonDir };
+    return {
+        client: Mcp.connectStdio(spec), cgroupProcs, wtCommonDir,
+        alternates: prepared.alternates, altMaskDir: prepared.altMaskDir
+    };
 }
 
-function connectWithFallback(config: Config, name: string): { client: Mcp.StdioClient; cgroupProcs: string; wtCommonDir: string; } throws string {
+function connectWithFallback(config: Config, name: string): { client: Mcp.StdioClient; cgroupProcs: string; wtCommonDir: string; alternates: Vec<string>; altMaskDir: string; } throws string {
     try {
         return connect(config, name, true);
     } catch (ovWhy) {
@@ -1124,12 +1369,14 @@ function connectWithFallback(config: Config, name: string): { client: Mcp.StdioC
     }
 }
 
-function connectReader(config: Config, name: string): { client: Mcp.StdioClient; cgroupProcs: string; } throws string {
+function connectReader(
+    config: Config, name: string, alternates: Vec<string>, altMaskDir: string
+): { client: Mcp.StdioClient; cgroupProcs: string; } throws string {
     const folder = `${config.root}/${name}`;
     if (!isRealDir(folder)) { throw `${folder} is not a real directory.`; }
     const seq = Memory.update(UNIT_SEQ, (n: mut i64): i64 => { n += 1; return n; });
     const unit = `vok-code-ro-${sys.processId()}-${seq}`;
-    const words = readerCommand(config, folder, unit);
+    const words = readerCommand(config, name, folder, alternates, altMaskDir, unit);
     const spec: Mcp.LocalServer = {
         id: `${name}-ro`, name: `${name}-ro`, command: words[0], args: words.slice(1), inheritEnv: false, rememberEra: false,
         env: config.runtimeDir !== "" ? [`XDG_RUNTIME_DIR=${config.runtimeDir}`] : [],
@@ -1180,6 +1427,18 @@ function killWorker(cgroupProcs: string, rootPid: i64): void {
     }
 }
 
+/** Removes orphaned `vok-jobs-*` log directories left behind by SIGKILLed workers (called only when no worker runs). */
+function clearStaleJobLogs(jobLogsDir: string): void {
+    if (!isRealDir(jobLogsDir)) { return; }
+    for (const entry of sys.readDir(jobLogsDir).valueOr([])) {
+        if (!entry.name.startsWith("vok-jobs-")) { continue; }
+        const p = `${jobLogsDir}/${entry.name}`;
+        try {
+            if ((sys.stat(p, false).mode & 61440) === 16384) { sys.removeTree(p); }
+        } catch { /* best-effort cleanup */ }
+    }
+}
+
 /** Restores mode 0700 on kernel-created `0000` overlayfs `work/` and `index/` subdirs so host cleanup succeeds. */
 function relaxOverlayWorkdirs(root: string, name: string): void {
     const ovBase = `${root}/.ws-git/${name}/ov-work`;
@@ -1202,6 +1461,9 @@ function closeOpen(root: string, one: Open): void {
     }
     if (one.slot !== undefined) { one.slot!.dispose(); }
     relaxOverlayWorkdirs(root, one.name);
+    clearStaleJobLogs(`${root}/.ws-cache/${one.name}/job-logs`);
+    // Evict cached size so the first post-close scan measures the true quiescent size (or charges cap if unreadable).
+    evictWsCache(root, one.name);
 }
 
 function pidsOfOpen(ws: Open): Vec<i64> {
@@ -1229,7 +1491,7 @@ function sweepOpen(config: Config, open: mut Vec<Open>): void {
             i += 1;
             continue;
         }
-        const wsScan = workspaceBytes(config.root, ws.name);
+        const wsScan = workspaceBytes(config.root, ws.name, config.workspaceDiskBytes);
         const wsOver = procScan.error !== "" || wsScan.error !== ""
             || (wsScan.bytes + procScan.bytes) > config.workspaceDiskBytes;
         if (wsOver || slotExpired) {
@@ -1241,13 +1503,14 @@ function sweepOpen(config: Config, open: mut Vec<Open>): void {
         i += 1;
     }
     if (open.length === 0) { return; }
-    const allScan = totalWorkspacesBytes(config.root, config.workspaceDiskBytes, "");
+    const openNames = open.map(ws => ws.name);
+    const allScan = totalWorkspacesBytes(config.root, config.workspaceDiskBytes, "", undefined, undefined, openNames);
     if (allScan.bytes + totalProcBytes <= config.totalDiskBytes) { return; }
     let j: i64 = 0;
     while (j < open.length) {
         const ws = open[j];
         const procScan = scanProcDisk(config.root, ws.name, pidsOfOpen(ws), ws.wtCommonDir);
-        const wsScan = workspaceBytes(config.root, ws.name);
+        const wsScan = workspaceBytes(config.root, ws.name, config.workspaceDiskBytes);
         const used = wsScan.bytes + (procScan.bytes > 0 ? procScan.bytes : 0);
         if (used > 0 || procScan.error !== "") {
             closeOpen(config.root, ws);
@@ -1313,10 +1576,10 @@ function emptyAnswer(error: string, cancelled: bool = false): Answer {
 }
 
 function takeOpen(
-    config: Config, open: mut Vec<Open>, nextGen: mut i64, name: string, owner: string, readOnlyCall: bool,
+    config: Config, open: mut Vec<Open>, nextGen: mut i64, name: string, owner: string, legacyOwner: string, readOnlyCall: bool,
     forceCancel: bool, needsWatch: bool, isRun: bool, isChange: bool, reply: Task.Channel<Answer>
 ): void {
-    const ownerErr = claimOwner(config.root, name, owner);
+    const ownerErr = claimOwner(config.root, name, owner, legacyOwner);
     if (ownerErr !== "") { void Task.send(reply, emptyAnswer(ownerErr)); return; }
     let found: i64 = -1;
     for (let i: i64 = 0; i < open.length; i++) { if (open[i].name === name) { found = i; } }
@@ -1341,7 +1604,7 @@ function takeOpen(
         if (open[found].reader === undefined || open[found].readerBroken) {
             if (open[found].readerBroken) { void Task.send(reply, emptyAnswer("reader is resetting; retry.")); return; }
             try {
-                const r = connectReader(config, name);
+                const r = connectReader(config, name, open[found].alternates, open[found].altMaskDir);
                 open[found].reader = r.client;
                 open[found].readerCgroupProcs = r.cgroupProcs;
                 open[found].readerBroken = false;
@@ -1378,6 +1641,7 @@ function takeOpen(
             open.push({
                 name, gen: nextGen, client: started.client, cgroupProcs: started.cgroupProcs,
                 readerCgroupProcs: "", readerBusy: 0, readerBroken: false, wtCommonDir: started.wtCommonDir,
+                alternates: started.alternates, altMaskDir: started.altMaskDir,
                 busy: 0, writeBusy: 0, runBusy: 0, changeBusy: 0, watchAt: 0, used: Task.now(), slotUntil: 0
             });
             found = open.length - 1;
@@ -1418,11 +1682,13 @@ function keep(config: Config, requests: Task.Channel<Request>, sweepPending: Ref
             );
         } else if (request.kind === "take") {
             takeOpen(
-                config, open, nextGen, request.name, request.owner, request.readOnlyCall,
+                config, open, nextGen, request.name, request.owner, request.legacyOwner, request.readOnlyCall,
                 request.forceCancel, request.needsWatch, request.isRun, request.isChange, request.reply
             );
         }
+        Memory.store(ACTIVE_WORKSPACES, open.map(w => w.name));
     }
+    Memory.store(ACTIVE_WORKSPACES, []);
     Task.close(requests);
     // Drain any requests that arrived right before close so no caller hangs waiting for a reply.
     while (true) {
@@ -1462,13 +1728,10 @@ function pendingChangeBytes(input: Json.Json): i64 {
 /** Sends one call to the worker of its workspace, enforcing ownership FIRST (preventing existence/size oracles),
  * then per-workspace & total disk limits and host build slots. */
 function forward(
-    config: Config, requests: Task.Channel<Request>, owner: string, tool: string, arguments: string
+    config: Config, requests: Task.Channel<Request>, owner: string, legacyOwner: string, tool: string, arguments: string
 ): string throws string {
     const input = Json.parse(arguments).valueOr({ kind: "null" });
-    const name = input.field("workspace").text();
-    if (!workspaceName(name)) {
-        throw "workspace: a name of letters, digits, '.', '_' or '-', at most 64, starting with a letter or digit.";
-    }
+    const name = resolveWorkspaceName(config.root, input.field("workspace").text());
     const callStart = Task.now();
     const isWriteCall = tool === "run" || (tool === "change" && !isDeleteOnlyChange(input));
     const isRun = tool === "run" || tool === "wait";
@@ -1483,7 +1746,7 @@ function forward(
         && input.field("cancel").booleanOr(false)
         && input.field("ids").list().length === 0;
     const reply = Task.channel<Answer>(1);
-    if (!Task.send(requests, { kind: "take", name, owner, readOnlyCall, forceCancel, needsWatch, isRun, isChange, reply })) {
+    if (!Task.send(requests, { kind: "take", name, owner, legacyOwner, readOnlyCall, forceCancel, needsWatch, isRun, isChange, reply })) {
         throw "the server is closing.";
     }
     const answer = Task.receive(reply) ?? {
@@ -1896,14 +2159,16 @@ export function openHost(options: Options): Host throws string {
         return true;
     });
     return {
-        toolsFor: (owner: string): Vec<Agent.Tool> => {
+        toolsFor: (owner: string, legacyOwner?: string): Vec<Agent.Tool> => {
+            const legacy = legacyOwner ?? "";
             let out: Vec<Agent.Tool> = [];
             for (const spec of CodeTools.SPECS) {
                 const name = spec.name;
                 out.push(CodeTools.toolOf(spec, true, (arguments): string throws string => {
-                    const said = forward(config, requests, owner, name, arguments);
+                    const said = forward(config, requests, owner, legacy, name, arguments);
                     if (name !== "open") { return said; }
-                    const workspace = Json.parse(arguments).valueOr({ kind: "null" }).field("workspace").text();
+                    const rawWs = Json.parse(arguments).valueOr({ kind: "null" }).field("workspace").text();
+                    const workspace = resolveWorkspaceName(config.root, rawWs);
                     return `${jobText(config.root, workspace)}${said}`;
                 }));
             }
