@@ -170,16 +170,20 @@ and pending project consent. Over ACP the agent also uses the servers that the e
 
 ## Lend your computer's coding tools to another agent (Vok MCP)
 
-`vok agent mcp serve --root DIR` (stdio) and `vok agent mcp --http --code DIR` (Streamable HTTP) expose the same six
-sandboxed coding tools over MCP (Linux, needs bubblewrap): `open` (the job, the project's `AGENTS.md`, how to check and
-test, git status, a map), `look` (searches and file ranges at once), `change` (edits in many files, all or none, then
-check and test commands), `run` (commands in parallel), `wait` and `plan`. Each call names a `workspace`, a folder of
-its own below `DIR`; a file `DIR/WORKSPACE.md` or `DIR/JOB.md` is its job text. The tools run in a sandbox that holds
-only that folder, `DIR/.cache` and the folders of `--read` (a toolchain), with no network, an empty home and a fixed
-environment. `--network` gives the commands this computer's network, its local services too. `--github-push` (off by default) lets `git` in a workspace with a configured GitHub remote sign in to `https://github.com` for that workspace's repository through a host proxy backed by this computer's git credential helper — the GitHub token never enters the workspace, environment, `/proc`, or tool answers — and refuses pushes to the repository's default branch (as well as `main` and `master`), branch deletions, non-branch refs, and force pushes on the host. `--jobs` (10) bounds the open workspaces, `--memory` (8192 MB), `--processes` (512), `--disk` (2048 MB a
-file and `/tmp`), `--workspace-disk` (4096 MB a workspace) and `--total-disk` (16384 MB in all) bound each one. Each
-workspace gets its own build cache (shared seed archives are read-only), belongs to the person or token that opened it,
-and queues on the host's build slots.
+`vok agent mcp serve --root DIR` (stdio) and `vok agent mcp --http --code DIR` (Streamable HTTP) expose the unified
+coding tools over MCP (`read`, `glob`, `grep`, `edit`, `patch`, `write`, `bash`, `job`, and `plan`). Each call names a
+`workspace`, a starting folder below `DIR`; a file `DIR/WORKSPACE.md` or `DIR/JOB.md` is its job text.
+
+By default, a signed-in client can do everything that this user can do: commands run directly as the user who started
+the server with full network, local services, disk, `HOME`, `PATH`, git config, `gh` sign-in, and GPUs; `read`/edit
+tools accept any absolute path; existing git worktrees are used as they are; and no memory, disk, process, or workspace
+limits apply unless `--jobs` is given. Process trees of cancelled commands still end with the call, and workspaces stay
+bound to the signed-in owner.
+
+Pass `--sandbox` (Linux, needs bubblewrap) to isolate each workspace to its own folder below `DIR`, `DIR/.cache`, and
+any `--read` folders with no network, an empty home, and a fixed environment; `--jobs` (10), `--memory` (8192 MB),
+`--processes` (512), `--disk` (2048 MB a file and `/tmp`), `--workspace-disk` (4096 MB a workspace), and `--total-disk`
+(16384 MB in all) bound sandboxed workspaces and queue them on the host's build slots.
 
 ```sh
 # Loopback Streamable HTTP (writes a mode-0600 bearer token to STATE_DIR/mcp-token)
@@ -197,10 +201,6 @@ and sign-in. Both the MCP client and server implement MCP `2026-07-28` Streamabl
 `X-Accel-Buffering: no`, and OAuth 2.1 + PKCE S256 + Client ID Metadata Documents) with automatic fallback to earlier
 revisions (`2025-11-25` / `2025-06-18`). OAuth 2.1 grants persist in `oauth-state.json` v2 (SHA-256 digests only) and
 accept existing `deskact:tools` grants and `dac_` clients without re-sign-in.
-
-The first `vok` command of a new `DIR` builds the compiler in `DIR/.cache` and takes some minutes.
-
-Treat what comes out of a workspace as untrusted: do not run its programs or scripts outside the sandbox.
 
 ## Come back to a conversation
 
