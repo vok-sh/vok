@@ -176,7 +176,7 @@ test, git status, a map), `look` (searches and file ranges at once), `change` (e
 check and test commands), `run` (commands in parallel), `wait` and `plan`. Each call names a `workspace`, a folder of
 its own below `DIR`; a file `DIR/WORKSPACE.md` or `DIR/JOB.md` is its job text. The tools run in a sandbox that holds
 only that folder, `DIR/.cache` and the folders of `--read` (a toolchain), with no network, an empty home and a fixed
-environment. `--jobs` (10) bounds the open workspaces, `--memory` (8192 MB), `--processes` (512), `--disk` (2048 MB a
+environment. `--network` gives the commands this computer's network, its local services too. `--jobs` (10) bounds the open workspaces, `--memory` (8192 MB), `--processes` (512), `--disk` (2048 MB a
 file and `/tmp`), `--workspace-disk` (4096 MB a workspace) and `--total-disk` (16384 MB in all) bound each one. Each
 workspace gets its own build cache (shared seed archives are read-only), belongs to the person or token that opened it,
 and queues on the host's build slots.
