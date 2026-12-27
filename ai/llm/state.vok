@@ -97,6 +97,65 @@ export const W_MLA_KV: i64 = 25;
 export const W_KV_HI: i64 = 26;
 /** Per-slot F16 hi-precision bounds for 2-bit KV (`3 * slots` floats: `[hiSink, recentLo, hiBase]` per slot). */
 export const W_KV_HI_META: i64 = 27;
+/** Dedicated fixed-size sliding-window KV ring pool (`slots * ringPages * swaPageBytes` bytes, 1 float when unused). */
+export const W_SWA_POOL: i64 = 28;
+/** Default host-RAM headroom floor kept free for the OS and co-located services before spilling KV to disk (8 GiB). */
+export const DEFAULT_KV_RAM_FLOOR: i64 = 8_589_934_592;
+/** Snapshot of a chat's sliding-window KV ring over positions `[from, end)` (`from` page-aligned, `end <= tokens.length`). */
+export type SwaSnap = { from: i64; end: i64; pages: Vec<bytes>; file: string; };
+/** What a slot's VRAM sliding-window ring still holds after its chat left (`chat === -1`: none). */
+export type SwaRing = { chat: i64; from: i64; end: i64; };
+/** Empty VRAM SWA ring marker. */
+export const NO_SWA_RING: SwaRing = { chat: -1, from: 0, end: 0 };
+/** Split sliding-window KV ring configuration: SWA attention layers live in `W_SWA_POOL` (fixed per-slot ring of
+ * `ringPages` pages) while only global attention layers occupy the long paged `W_POOL`. */
+export type SwaState = {
+    active: bool;
+    window: i64;
+    ringPages: i64;
+    stepCap: i64;
+    kv: KvPlan;
+    globalPlace: Vec<i64>;
+    swaPlace: Vec<i64>;
+};
+/** Inactive sliding-window ring state (all attention layers share `W_POOL`). */
+export function noSwa(): SwaState {
+    return {
+        active: false, window: 0, ringPages: 0, stepCap: 0,
+        kv: { formats: [], groups: [], places: [], bytes: 0 },
+        globalPlace: [], swaPlace: []
+    };
+}
+/** Collision-free ring page count per slot for sliding window `window` and max per-slot step chunk `stepCap`.
+ * Worst-case page span from `low = pos0 + 1 - window` (offset `PAGE - 1`) to `pos0 + stepCap - 1` (offset `0`)
+ * is `floor((window + stepCap + PAGE - 3) / PAGE) + 1` distinct pages. */
+export function swaRingPages(window: i64, stepCap: i64): i64 {
+    return (window + stepCap + PAGE - 3) / PAGE + 1;
+}
+/** Content-addressed Tier-1 host-RAM KV cache pool for evicted kept chats (sits between GPU `W_POOL` and disk files). */
+export type RamKvPool = {
+    pages: Map<string, bytes>;
+    refs: Map<string, i64>;
+    bytes: i64;
+    floorBytes: i64;
+    maxBytes: i64;
+    swapsToRam: i64;
+    restoresFromRam: i64;
+    demotesToDisk: i64;
+};
+/** Creates an empty Tier-1 host-RAM KV pool with headroom floor `floorBytes` and optional hard cap `maxBytes` (`0`: uncapped up to floor). */
+export function newRamKvPool(floorBytes: i64 = DEFAULT_KV_RAM_FLOOR, maxBytes: i64 = 0): RamKvPool {
+    return {
+        pages: new Map<string, bytes>(),
+        refs: new Map<string, i64>(),
+        bytes: 0,
+        floorBytes: Math.maxI64(0, floorBytes),
+        maxBytes: Math.maxI64(0, maxBytes),
+        swapsToRam: 0,
+        restoresFromRam: 0,
+        demotesToDisk: 0
+    };
+}
 // ---- Flash work buffers (Flash.bufs, f32 unless noted) --------------------------------------------------------------
 /** The hc residual streams (rows by hc by dim; BF16 when halfStreams). */
 export const F_H: i64 = 0;
@@ -391,6 +450,8 @@ export type DeviceState = {
     /** Active-request host-RAM KV spill pool and per-slot list of logical page indices currently spilled to RAM. */
     spill: SpillPool;
     spilledPages: Vec<Vec<i64>>;
+    /** Dedicated sliding-window KV ring state (active on hybrid SWA+global GPU models). */
+    swa: SwaState;
     seen: Map<string, i64>; recordings: Vec<G.Recording>; seeing: i64; slack: i64;
     // Whether the picture room stays held between passes (the plan's preallocVision). Else pictureRoom makes it for
     // each pass and gives it back after, so a plan that keeps every expert on the card still sees pictures.
@@ -487,7 +548,7 @@ export function clearSamState(sam: mut SamState): void {
  * its bounded suffix automaton for recent matches and its full-history 6-gram index. The next request id and step. */
 export type Queue = {
     waiting: Vec<Turn>; turns: Vec<Turn>; next: Vec<i64>; guesses: Vec<Vec<Guess>>; held: Vec<Vec<i64>>;
-    marks: Vec<Vec<Saved>>;
+    marks: Vec<Vec<Saved>>; swaMarks: Vec<Vec<SwaSnap>>;
     grams6: Vec<Map<i64, i64>>; chains6: Vec<Vec<i64>>; cursor: Vec<i64>; sam: Vec<SamState>; ids: i64; steps: i64;
     // The tokens the steps gave out and the prompt rows they read, since the engine was made (the server's /metrics),
     // and the ns of the steps that read prompt rows: the prefill rate is read over readTime, not over the wall clock.
@@ -521,6 +582,8 @@ export type PrefixCache = {
     kept: Vec<Kept>;
     from: Vec<i64>;
     rings: Vec<Ring>;
+    swaRings: Vec<SwaRing>;
+    ram: RamKvPool;
     ids: i64;
     reuse: bool;
     folder: string;
@@ -598,8 +661,29 @@ export function pageBytes(e: Engine): i64 { return e.kv.bytes; }
 export function poolShapes(e: Engine): Vec<i64> {
     return kvShapes(e.model.arch, mtpOn(e));
 }
+/** Whether pool layer `at` (Layer.source) lives in the dedicated sliding-window KV ring (`W_SWA_POOL`). */
+export function isSwaPoolLayer(e: Engine, at: i64): bool {
+    return e.device.swa.active && at >= 0 && at < e.device.swa.swaPlace.length && e.device.swa.swaPlace[at] >= 0;
+}
 /** The group of the KV pages that keeps the keys and values pool layer `at` (Layer.source) reads. */
-export function kvGroup(e: Engine, at: i64): KvGroup { return e.kv.groups[e.kv.places[at].group]; }
+export function kvGroup(e: Engine, at: i64): KvGroup {
+    if (isSwaPoolLayer(e, at)) {
+        const idx = e.device.swa.swaPlace[at];
+        return e.device.swa.kv.groups[e.device.swa.kv.places[idx].group];
+    }
+    const idx = e.device.swa.active ? e.device.swa.globalPlace[at] : at;
+    return e.kv.groups[e.kv.places[idx].group];
+}
+/** The KV group index and within-group layer index for pool layer `at` (Layer.source). */
+export function kvPlaceOf(e: Engine, at: i64): { swa: bool; group: i64; index: i64; } {
+    if (isSwaPoolLayer(e, at)) {
+        const p = e.device.swa.kv.places[e.device.swa.swaPlace[at]];
+        return { swa: true, group: p.group, index: p.index };
+    }
+    const idx = e.device.swa.active ? e.device.swa.globalPlace[at] : at;
+    const p = e.kv.places[idx];
+    return { swa: false, group: p.group, index: p.index };
+}
 /** Floats of a position's keys (or values) in pool layer l (Layer.at) on the host. */
 export function hostWidth(e: Engine, l: i64): i64 {
     const a = e.model.arch; const ix = indexLayers(a, mtpOn(e)); let at: i64 = 0;
@@ -793,6 +877,8 @@ export type Kept = {
     common: bool;
     marks: Vec<Saved>;
     pages: Vec<i64>;
+    ramPages?: Vec<string>;
+    swa?: Vec<SwaSnap>;
     keys: Vec<Vec<f32>>;
     values: Vec<Vec<f32>>;
     means: Vec<Vec<f32>>;
@@ -1361,8 +1447,10 @@ export function Engine.reset(self: mut Engine, slot: i64): void {
     self.queue.grams6[slot].clear(); self.queue.chains6[slot] = []; self.queue.cursor[slot] = 0;
     clearSamState(self.queue.sam[slot]);
     const marks = self.queue.marks[slot]; marksLeft(self, marks); self.queue.marks[slot] = [];
+    if (slot < self.queue.swaMarks.length) { self.queue.swaMarks[slot] = []; }
     for (const p of self.device.pages[slot]) { if (p >= 0) { pageLeft(self, p); } }
     self.device.pages[slot] = []; self.prefix.from[slot] = -1; self.prefix.rings[slot] = NO_RING;
+    if (slot < self.prefix.swaRings.length) { self.prefix.swaRings[slot] = NO_SWA_RING; }
     dropSlotSpills(self.device.spill, slot);
     if (slot < self.device.spilledPages.length) { self.device.spilledPages[slot] = []; }
     if (slot < self.device.hiSink.length) { self.device.hiSink[slot] = KV2_SINK; self.device.hiBase[slot] = 0; }

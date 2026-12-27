@@ -25,12 +25,16 @@ import {DELTA_CHUNK, DELTA_COLUMNS} from "./delta.vok";
 import {
     Engine,
     Kept,
+    NO_SWA_RING,
     Saved,
+    SwaRing,
+    SwaSnap,
     W_CONV,
     W_DRAFT_CONV,
     W_DRAFT_DELTA,
     W_POOL,
     W_STATE,
+    W_SWA_POOL,
     W_TABLE,
     blockOf,
     headOf,
@@ -387,6 +391,421 @@ function own(e: mut Engine, s: i64, j: i64): bool {
     pageLeft(e, p);
     return true;
 }
+// ---- SWA snapshots & Tier-1 Host-RAM KV pool ------------------------------------------------------------------------
+/** Total RAM bytes held by SWA snapshots in `snaps`. */
+function swaSnapBytes(snaps: Vec<SwaSnap>): i64 {
+    let n: i64 = 0;
+    for (const sn of snaps) { for (const p of sn.pages) { n += p.length; } }
+    return n;
+}
+/** Whether SWA snapshot `snap` covers every SWA key position `[max(0, keep - window), keep)` needed to resume at `keep`. */
+export function swaSnapCovers(snap: SwaSnap, keep: i64, window: i64): bool {
+    return keep > 0 && keep <= snap.end && (snap.from === 0 || keep >= snap.from + window);
+}
+/** Highest position `<= matchLen` covered by any SWA snapshot in `snaps` for sliding window `window` (`0` if none). */
+export function swaBestKeep(snaps: Vec<SwaSnap>, matchLen: i64, window: i64): i64 {
+    let best: i64 = 0;
+    for (const sn of snaps) {
+        const cand = Math.minI64(matchLen, sn.end);
+        if (cand > best && swaSnapCovers(sn, cand, window)) { best = cand; }
+    }
+    return best;
+}
+/** Deterministic disk basename for an SWA snapshot ending at `end` covering `[from, end)`. */
+function swaSnapFileName(tokens: Vec<i64>, long: bool, from: i64, end: i64, stage: i64): string {
+    const h = named(tokens, long, 0, [end]).marks[0];
+    return staged(`${h}_${from}w`, stage);
+}
+/** Captures the live SWA ring pages of slot `s` covering `[max(0, at - window - extraBack), at)` into host RAM. */
+function captureSwaSnap(e: mut Engine, s: i64, at: i64, extraBack: i64 = 0): Option<SwaSnap> {
+    if (!e.device.swa.active || at <= 0 || e.model.gpu === undefined) { return undefined; }
+    const swa = e.device.swa;
+    const swaSize = swa.kv.bytes;
+    const rp = swa.ringPages;
+    const ringOldest = Math.maxI64(0, ((e.lengths[s] - 1) / PAGE - (rp - 1)) * PAGE);
+    const needFrom = Math.maxI64(0, (at - swa.window) / PAGE * PAGE);
+    if (ringOldest > needFrom) { return undefined; }
+    const wantFrom = Math.maxI64(0, (at - swa.window - extraBack) / PAGE * PAGE);
+    const from = Math.maxI64(wantFrom, ringOldest);
+    const p0 = from / PAGE;
+    const p1 = (at - 1) / PAGE;
+    const needBytes = (p1 - p0 + 1) * swaSize;
+    if (!ensureRamRoom(e, needBytes)) { return undefined; }
+    let offs: Vec<i64> = [];
+    for (const lp of range(p0, p1 + 1)) {
+        const phys = s * rp + (lp % rp);
+        offs.push(phys * swaSize);
+    }
+    const pages = e.model.gpu!.downloadPieces(e.device.work[W_SWA_POOL], swaSize, offs);
+    e.prefix.ram.bytes += needBytes;
+    return { from: from, end: at, pages: pages, file: "" };
+}
+/** Saves a prompt-end SWA snapshot for slot `s` when a long prompt finishes prefill before a long answer could overwrite it. */
+export function saveSwaMark(e: mut Engine, s: i64): void {
+    if (!e.device.swa.active || !stores(e) || e.lengths[s] <= e.device.swa.window) { return; }
+    const at = e.lengths[s];
+    const have = e.queue.swaMarks[s];
+    if (have.length > 0 && have[have.length - 1].end >= at) { return; }
+    const snap = captureSwaSnap(e, s, at, 0);
+    if (snap === undefined) { return; }
+    let marks = e.queue.swaMarks[s]; marks.push(snap!); e.queue.swaMarks[s] = marks;
+    const reps = replicaCount(e);
+    for (const i of range(0, reps)) {
+        let sub = replicaGet(e, i); sub.model.gpu!.enter(); sub.lengths = e.lengths;
+        const subSnap = captureSwaSnap(sub, s, at, 0);
+        if (subSnap !== undefined) { let sm = sub.queue.swaMarks[s]; sm.push(subSnap!); sub.queue.swaMarks[s] = sm; }
+        replicaSet(e, i, sub);
+    }
+    if (reps > 0) { e.model.gpu!.enter(); }
+}
+/** Restores the SWA ring pages needed to resume kept chat `k` at position `keep` into slot `s`'s `W_SWA_POOL` ring. */
+function restoreSwaToSlot(e: mut Engine, s: i64, k: Kept, keep: i64): bool {
+    if (!e.device.swa.active || keep <= 0 || e.model.gpu === undefined) { return true; }
+    const swa = e.device.swa;
+    const ring = s < e.prefix.swaRings.length ? e.prefix.swaRings[s] : NO_SWA_RING;
+    if (ring.chat === k.id && keep <= ring.end && (ring.from === 0 || keep >= ring.from + swa.window)) {
+        return true;
+    }
+    const snaps = k.swa ?? [];
+    let picked: Option<SwaSnap> = undefined;
+    for (const sn of snaps) {
+        if (!swaSnapCovers(sn, keep, swa.window)) { continue; }
+        if (picked === undefined || (sn.pages.length > 0 && picked!.pages.length === 0)) { picked = sn; }
+    }
+    if (picked === undefined) { return false; }
+    const sn = picked!;
+    const needP0 = Math.maxI64(0, keep - swa.window) / PAGE;
+    const needP1 = (keep - 1) / PAGE;
+    const snapP0 = sn.from / PAGE;
+    const rp = swa.ringPages;
+    const swaSize = swa.kv.bytes;
+    const gpu = e.model.gpu!;
+    const buf = e.device.work[W_SWA_POOL];
+    if (sn.pages.length > 0) {
+        if (needP0 < snapP0 || needP1 - snapP0 >= sn.pages.length) { return false; }
+        for (const lp of range(needP0, needP1 + 1)) {
+            const phys = s * rp + (lp % rp);
+            gpu.writeBytes(buf, sn.pages[lp - snapP0], phys * swaSize);
+        }
+        return true;
+    }
+    if (sn.file === "") { return false; }
+    const fd = stateFile(sn.file);
+    if (fd < 0) { return false; }
+    try {
+        const totalPages = (sn.end - 1) / PAGE - snapP0 + 1;
+        if (sys.statFd(fd).size !== totalPages * swaSize) { return false; }
+        const firstIdx = needP0 - snapP0;
+        const count = needP1 - needP0 + 1;
+        const raw = sys.readFd(fd, count * swaSize, firstIdx * swaSize);
+        if (raw.length !== count * swaSize) { return false; }
+        for (const j of range(0, count)) {
+            const lp = needP0 + j;
+            const phys = s * rp + (lp % rp);
+            gpu.writeBytes(buf, raw.slice(j * swaSize, (j + 1) * swaSize), phys * swaSize);
+        }
+        return true;
+    } catch { return false; } finally { try { sys.closeFd(fd); } catch {} }
+}
+/** Whether kept chat `k` holds its global KV pages in Tier-1 host RAM. */
+export function inRam(k: Kept): bool {
+    return !inPool(k) && k.file === ""
+        && ((k.ramPages ?? []).length > 0 || k.stages.some(y => (y.ramPages ?? []).length > 0));
+}
+function ramReleaseStage(e: mut Engine, k: Kept): void {
+    const keys = k.ramPages ?? [];
+    for (const key of keys) {
+        const cur = (e.prefix.ram.refs.get(key) ?? 0) - 1;
+        if (cur <= 0) {
+            e.prefix.ram.refs.delete(key);
+            const buf = e.prefix.ram.pages.get(key);
+            if (buf !== undefined) {
+                e.prefix.ram.bytes = Math.maxI64(0, e.prefix.ram.bytes - buf!.length);
+                e.prefix.ram.pages.delete(key);
+            }
+        } else {
+            e.prefix.ram.refs.set(key, cur);
+        }
+    }
+    const swaB = swaSnapBytes(k.swa ?? []);
+    if (swaB > 0) { e.prefix.ram.bytes = Math.maxI64(0, e.prefix.ram.bytes - swaB); }
+}
+/** Releases all Tier-1 host-RAM page references and SWA snapshot accounting held by kept chat `k`. */
+function ramReleaseChat(e: mut Engine, k: Kept): void {
+    ramReleaseStage(e, k);
+    for (const i of range(0, replicaCount(e))) {
+        if (i >= k.stages.length) { break; }
+        let sub = replicaGet(e, i); ramReleaseStage(sub, k.stages[i]); replicaSet(e, i, sub);
+    }
+}
+/** Least-recently-used Tier-1 host-RAM kept chat index (non-common before common; `-1` if none). */
+function leastUsedRam(e: Engine, excludeId: i64 = -1): i64 {
+    let at: i64 = -1;
+    for (const i of range(0, e.prefix.kept.length)) {
+        const x = e.prefix.kept[i];
+        if (!inRam(x) || x.id === excludeId) { continue; }
+        if (at < 0) { at = i; continue; }
+        const y = e.prefix.kept[at];
+        if (x.common !== y.common ? y.common : x.used < y.used) { at = i; }
+    }
+    return at;
+}
+/** Ensures `needBytes` can be placed in Tier-1 host RAM without breaching `ram.maxBytes` or leaving less than
+ * `ram.floorBytes` (default 8 GiB) of host RAM available; demotes LRU Tier-1 chats to Tier-2 disk first. */
+export function ensureRamRoom(
+    e: mut Engine, needBytes: i64, excludeId: i64 = -1, availOverride: i64 = -1
+): bool {
+    if (needBytes <= 0) { return true; }
+    const ram = e.prefix.ram;
+    if (ram.maxBytes > 0 && needBytes > ram.maxBytes) { return false; }
+    const avail = availOverride >= 0 ? availOverride : Store.hostRoom();
+    let freed: i64 = 0;
+    while ((ram.maxBytes > 0 && e.prefix.ram.bytes + needBytes > ram.maxBytes)
+        || (avail + freed - needBytes < ram.floorBytes)) {
+        const victim = leastUsedRam(e, excludeId);
+        if (victim < 0) { return false; }
+        const before = e.prefix.ram.bytes;
+        demoteRamToDisk(e, victim);
+        const delta = Math.maxI64(0, before - e.prefix.ram.bytes);
+        freed += delta;
+        if (delta === 0) { break; }
+    }
+    return (ram.maxBytes <= 0 || e.prefix.ram.bytes + needBytes <= ram.maxBytes)
+        && (avail + freed - needBytes >= ram.floorBytes);
+}
+function toRamStage(
+    x: mut Engine, y: Kept, names: Names, stage: i64
+): { ramPages: Vec<string>; marks: Vec<Saved>; } {
+    const size = pageBytes(x); const gpu = x.model.gpu!;
+    const a = x.model.arch; const r = stateLayers(a);
+    const cs = r * (a.conv - 1) * a.convDim(); const ss = savedWords(x) - cs;
+    let missKeys: Vec<string> = []; let missOffs: Vec<i64> = []; let allKeys: Vec<string> = [];
+    for (const j of range(0, y.pages.length)) {
+        const key = staged(names.pages[j], stage);
+        allKeys.push(key);
+        if (!x.prefix.ram.pages.has(key)) {
+            missKeys.push(key);
+            missOffs.push(y.pages[j] * size);
+        }
+    }
+    if (missOffs.length > 0) {
+        const blobs = gpu.downloadPieces(x.device.work[W_POOL], size, missOffs);
+        for (const j of range(0, missKeys.length)) {
+            if (!x.prefix.ram.pages.has(missKeys[j])) {
+                x.prefix.ram.pages.set(missKeys[j], blobs[j]);
+                x.prefix.ram.bytes += blobs[j].length;
+            }
+        }
+    }
+    for (const key of allKeys) {
+        x.prefix.ram.refs.set(key, (x.prefix.ram.refs.get(key) ?? 0) + 1);
+    }
+    let marks: Vec<Saved> = [];
+    for (const m0 of y.marks) {
+        let m = m0;
+        if (r > 0 && m.pages.length > 0) {
+            const rawBlobs = gpu.downloadPieces(x.device.work[W_POOL], size, m.pages.map(p => p * size));
+            let joinedRaw: bytes = b"";
+            for (const b of rawBlobs) { joinedRaw = joinedRaw + b; }
+            m.conv = unpackF32s(joinedRaw, 0, cs);
+            m.state = unpackF32s(joinedRaw, 4 * cs, ss);
+            m.pages = [];
+        }
+        marks.push(m);
+    }
+    return { ramPages: allKeys, marks: marks };
+}
+/** Moves Tier-0 GPU-pool kept chat `i` into Tier-1 host RAM (deduplicating shared radix pages) if host RAM headroom allows. */
+export function toRam(e: mut Engine, i: i64, availOverride: i64 = -1): bool {
+    if (!pooled(e) || e.model.gpu === undefined) { return false; }
+    const k0 = e.prefix.kept[i];
+    const id = k0.id;
+    const reps = replicaCount(e);
+    let ats: Vec<i64> = []; for (const m of k0.marks) { ats.push(m.at); }
+    const names = named(k0.tokens, k0.long, k0.pages.length, ats);
+    // Estimate exact net-new host-RAM bytes needed (deduping pages already resident in e.prefix.ram.pages).
+    let needBytes: i64 = 0;
+    for (const stage of range(0, 1 + reps)) {
+        const x = stage === 0 ? e : replicaGet(e, stage - 1);
+        const y = stage === 0 ? k0 : k0.stages[stage - 1];
+        const size = pageBytes(x);
+        const r = stateLayers(x.model.arch);
+        for (const j of range(0, y.pages.length)) {
+            const key = staged(names.pages[j], stage);
+            if (!x.prefix.ram.pages.has(key)) { needBytes += size; }
+        }
+        if (r > 0) {
+            for (const m of y.marks) {
+                if (m.pages.length > 0) { needBytes += 4 * savedWords(x); }
+            }
+        }
+    }
+    if (!ensureRamRoom(e, needBytes, id, availOverride)) { return false; }
+    const cur = keptOf(e, id);
+    if (cur < 0 || !inPool(e.prefix.kept[cur])) { return false; }
+    const k = e.prefix.kept[cur];
+    let q = k;
+    const r0 = toRamStage(e, k, names, 0);
+    q.pages = []; q.ramPages = r0.ramPages; q.marks = r0.marks;
+    for (const j of range(0, reps)) {
+        let sub = replicaGet(e, j); sub.model.gpu!.enter();
+        const rj = toRamStage(sub, k.stages[j], names, j + 1);
+        let z = q.stages[j]; z.pages = []; z.ramPages = rj.ramPages; z.marks = rj.marks; q.stages[j] = z;
+        replicaSet(e, j, sub);
+    }
+    if (reps > 0) { e.model.gpu!.enter(); }
+    left(e, k);
+    e.prefix.kept[cur] = q;
+    e.prefix.ram.swapsToRam += 1;
+    return true;
+}
+/** Demotes Tier-1 host-RAM kept chat `i` to Tier-2 disk files (no GPU copy) and frees its host-RAM pages. */
+export function demoteRamToDisk(e: mut Engine, i: i64): bool {
+    const k = e.prefix.kept[i];
+    if (!inRam(k)) { return false; }
+    const folder = folderOf(e);
+    if (folder === "") { gone(e, i); return false; }
+    let present = filedNames(folder);
+    let ats: Vec<i64> = []; for (const m of k.marks) { ats.push(m.at); }
+    const names = named(k.tokens, k.long, (k.ramPages ?? []).length, ats);
+    const base = names.pages.length > 0 ? names.pages[names.pages.length - 1] : hexEncode(
+        Crypto.sha256(k.long ? b"long" : b"plain")
+    ).slice(0, 32);
+    const file = `${folder}/${base}`;
+    const reps = replicaCount(e);
+    let q = k; let fine = true; let wrote: i64 = 0;
+    for (const stage of range(0, 1 + reps)) {
+        const x = stage === 0 ? e : replicaGet(e, stage - 1);
+        const y = stage === 0 ? k : k.stages[stage - 1];
+        const states = 4 * savedWords(x);
+        const rKeys = y.ramPages ?? [];
+        for (const key of rKeys) {
+            if (!fine) { break; }
+            if (present.get(key) === true && Store.again(folder, key) !== "") { continue; }
+            const blob = x.prefix.ram.pages.get(key);
+            if (blob === undefined) { fine = false; break; }
+            fine = Cache.publish(`${folder}/pages/${key}`, (fd): void throws string => Cache.writeAll(fd, blob!));
+            if (fine) { present.set(key, true); wrote += blob!.length; }
+        }
+        let marks: Vec<Saved> = [];
+        for (const j of range(0, y.marks.length)) {
+            let m = y.marks[j]; const name = staged(`${names.marks[j]}s`, stage);
+            if (states > 0 && m.file === "" && fine) {
+                if (present.get(name) !== true || Store.again(folder, name) === "") {
+                    let floated: bytes = b""; packF32s(floated, m.conv); packF32s(floated, m.state);
+                    fine = Cache.publish(`${folder}/pages/${name}`, (fd): void throws string => Cache.writeAll(fd, floated));
+                    if (fine) { present.set(name, true); wrote += floated.length; }
+                }
+            }
+            if (states > 0) { m.file = `${folder}/pages/${name}`; m.conv = []; m.state = []; }
+            m.pages = []; marks.push(m);
+        }
+        let swas: Vec<SwaSnap> = [];
+        for (const sn0 of (y.swa ?? [])) {
+            let sn = sn0;
+            const sName = swaSnapFileName(k.tokens, k.long, sn.from, sn.end, stage);
+            if (sn.pages.length > 0 && fine) {
+                if (present.get(sName) !== true || Store.again(folder, sName) === "") {
+                    let blob: bytes = b"";
+                    for (const pg of sn.pages) { blob = blob + pg; }
+                    fine = Cache.publish(`${folder}/pages/${sName}`, (fd): void throws string => Cache.writeAll(fd, blob));
+                    if (fine) { present.set(sName, true); wrote += blob.length; }
+                }
+            }
+            sn.file = `${folder}/pages/${sName}`; sn.pages = []; swas.push(sn);
+        }
+        if (stage === 0) {
+            q.marks = marks; q.ramPages = []; q.swa = swas;
+        } else {
+            let z = q.stages[stage - 1]; z.marks = marks; z.ramPages = []; z.swa = swas; q.stages[stage - 1] = z;
+        }
+    }
+    q.file = file;
+    const head = record(q);
+    if (fine) {
+        fine = Cache.publish(`${file}.start`, (fd): void throws string => Cache.writeAll(fd, head));
+        if (fine) { wrote += head.length; }
+    }
+    if (wrote > 0) {
+        const count = Store.filedBy();
+        count.store(count.load() + wrote);
+        Store.wrote(wrote);
+    }
+    ramReleaseChat(e, k);
+    if (!fine) {
+        e.prefix.kept = e.prefix.kept.slice(0, i).concat(e.prefix.kept.slice(i + 1, e.prefix.kept.length));
+        return false;
+    }
+    e.prefix.kept[i] = q;
+    e.prefix.ram.demotesToDisk += 1;
+    return true;
+}
+function restoreFromRamStage(st: mut Engine, s: i64, y: Kept, mark: i64, keep: i64, count: i64): bool {
+    const gpu = st.model.gpu!; const size = pageBytes(st); const pool = st.device.work[W_POOL];
+    let pages: Vec<i64> = [];
+    const rKeys = y.ramPages ?? [];
+    for (const j of range(0, count)) {
+        const p = pageNew(st); pages.push(p);
+        gpu.writeBytes(pool, st.prefix.ram.pages.get(rKeys[j])!, p * size);
+    }
+    tabled(st, s, pages);
+    if (s < st.device.hiSink.length) {
+        st.device.hiSink[s] = keep === 0 ? KV2_SINK : 0;
+        st.device.hiBase[s] = keep;
+    }
+    st.queue.held[s] = y.tokens.slice(0, keep); st.lengths[s] = keep;
+    let fine = true;
+    if (mark >= 0) {
+        st.queue.marks[s] = y.marks.slice(0, mark + 1);
+        fine = stated(st, s, y.marks[mark]);
+    }
+    return restoreSwaToSlot(st, s, y, keep) && fine;
+}
+/** Restores Tier-1 host-RAM kept chat `found` back into GPU `W_POOL` (and SWA ring when active) without disk I/O. */
+function restoreFromRam(e: mut Engine, s: i64, found: Found): bool {
+    const entered = Task.nanos();
+    let x = e.prefix.kept[found.at];
+    x.used = e.queue.steps + 1;
+    e.prefix.kept[found.at] = x;
+    const id = x.id; const keep = found.keep;
+    const count = (keep + PAGE - 1) / PAGE;
+    if (!roomAll(e, count)) { return false; }
+    const roomed = Task.nanos();
+    const cur = keptOf(e, id);
+    if (cur < 0 || !inRam(e.prefix.kept[cur])) { return false; }
+    x = e.prefix.kept[cur];
+    const reps = replicaCount(e);
+    // Verify all needed RAM pages exist before mutating GPU pools.
+    for (const stage of range(0, 1 + reps)) {
+        const st = stage === 0 ? e : replicaGet(e, stage - 1);
+        const y = stage === 0 ? x : x.stages[stage - 1];
+        const rKeys = y.ramPages ?? [];
+        if (rKeys.length < count) { return false; }
+        for (const j of range(0, count)) {
+            if (!st.prefix.ram.pages.has(rKeys[j])) { return false; }
+        }
+    }
+    let fine = restoreFromRamStage(e, s, x, found.mark, keep, count);
+    for (const j of range(0, reps)) {
+        let sub = replicaGet(e, j); sub.model.gpu!.enter();
+        fine = restoreFromRamStage(sub, s, x.stages[j], found.mark, keep, count) && fine;
+        replicaSet(e, j, sub);
+    }
+    if (reps > 0) { e.model.gpu!.enter(); }
+    if (!fine) { return false; }
+    if (found.mark >= 0) { save(e, s); }
+    const finished = Task.nanos();
+    e.queue.restores += 1;
+    e.queue.restoreNs += finished - entered;
+    e.queue.restoreRoomNs += roomed - entered;
+    e.prefix.ram.restoresFromRam += 1;
+    setBlockBounds(e, s, keep, keep);
+    const last = found.mark >= 0 ? found.mark === x.marks.length - 1 : keep === x.tokens.length;
+    const idx = keptOf(e, id);
+    if (idx >= 0 && !x.common && last) { gone(e, idx); e.prefix.from[s] = -1; }
+    else { e.prefix.from[s] = -1; }
+    return true;
+}
 // ---- Kept chats -----------------------------------------------------------------------------------------------------
 /** `marks`, each one's pages with a holder more: a slot and a kept chat hold the same marks. */
 function heldToo(e: mut Engine, marks: Vec<Saved>): Vec<Saved> {
@@ -407,7 +826,7 @@ function left(e: mut Engine, k: Kept): void {
 function part(e: mut Engine, s: i64, tokens: Vec<i64>): Kept {
     const at = tokens.length;
     let k: Kept = {
-        id: -1, tokens: tokens, long: e.long[s], lora: e.lora.made[s], common: false, marks: [], pages: [], keys: [], values: [], means: [],
+        id: -1, tokens: tokens, long: e.long[s], lora: e.lora.made[s], common: false, marks: [], pages: [], ramPages: [], swa: [], keys: [], values: [], means: [],
         used: e.queue.steps, stages: [], file: ""
     };
     k.marks = heldToo(e, e.queue.marks[s].filter(m => m.at <= at));
@@ -417,6 +836,17 @@ function part(e: mut Engine, s: i64, tokens: Vec<i64>): Kept {
         if (slice.every(p => p >= 0)) {
             k.pages = slice;
             for (const p of k.pages) { pageHeld(e, p); }
+        }
+        if (e.device.swa.active && at > 0) {
+            let swas: Vec<SwaSnap> = [];
+            if (s < e.queue.swaMarks.length) {
+                for (const m of e.queue.swaMarks[s]) { if (m.end <= at) { swas.push(m); } }
+                e.queue.swaMarks[s] = [];
+            }
+            const extraBack = Math.minI64(512, Math.maxI64(0, (e.device.swa.ringPages - 1) * PAGE - e.device.swa.window));
+            const tail = captureSwaSnap(e, s, at, extraBack);
+            if (tail !== undefined) { swas.push(tail!); }
+            k.swa = swas;
         }
     } else if (e.model.gpu === undefined) {
         const layers = poolLayers(e);
@@ -443,6 +873,7 @@ function joined(e: mut Engine, s: i64, tokens: Vec<i64>, common: bool): i64 {
 function gone(e: mut Engine, i: i64): void {
     const k = e.prefix.kept[i];
     left(e, k);
+    ramReleaseChat(e, k);
     if (k.file !== "") {
         // A writer can still be publishing this record. Remove it after publication.
         written(k.file);
@@ -475,7 +906,7 @@ function keptSame(e: Engine, tokens: Vec<i64>, long: bool, lora: i64): i64 {
  * chat of 136,000 tokens read 125,000 again a second after its turn, when another request took its slot). Keys and
  * values made under a LoRA are that LoRA's (Kept.lora); those of a LoRA of before (STALE_LORA) are no one's. */
 export function vacate(e: mut Engine, s: i64): void {
-    const held = e.queue.held[s]; let ring: Ring = NO_RING;
+    const held = e.queue.held[s]; let ring: Ring = NO_RING; let swaRing: SwaRing = NO_SWA_RING;
     if (e.lora.made[s] !== STALE_LORA && stores(e) && held.length > 0 && held.length === e.lengths[s]) {
         const marks = e.queue.marks[s];
         const at = !stateful(e.model.arch) ? held.length : marks.length > 0 ? marks[marks.length - 1].at : 0;
@@ -490,11 +921,16 @@ export function vacate(e: mut Engine, s: i64): void {
             const id = joined(e, s, tokens, false);
             const blk = blockOf(e);
             if (blk !== undefined) { ring = { chat: id, from: blk!.from[s], high: blk!.high[s] }; }
+            if (e.device.swa.active) {
+                const ringSpan = (e.device.swa.ringPages - 1) * PAGE;
+                swaRing = { chat: id, from: Math.maxI64(0, at - ringSpan), end: at };
+            }
             fitHost(e);
         }
     }
     e.reset(s);
     e.prefix.rings[s] = ring;
+    if (s < e.prefix.swaRings.length) { e.prefix.swaRings[s] = swaRing; }
 }
 /** Slot s read a prompt's first `head` tokens (Engine.add; whole pages) or more: they become a common kept chat,
  * unless one holds the same. */
@@ -562,8 +998,12 @@ export function evict(e: mut Engine): bool {
     const i = leastUsed(e);
     if (i < 0) { return false; }
     const k = e.prefix.kept[i];
-    const files = pooled(e) && stores(e) && k.lora === NO_LORA && STATE_SHARE * k.tokens.length >= savedPages(e) * PAGE;
-    if (!(files && filed(e, i))) { gone(e, i); }
+    const keepable = pooled(e) && stores(e) && k.lora === NO_LORA && STATE_SHARE * k.tokens.length >= savedPages(e) * PAGE;
+    if (keepable) {
+        if (toRam(e, i)) { return true; }
+        if (filed(e, i)) { return true; }
+    }
+    gone(e, i);
     return true;
 }
 /** The pool of the engine and of each of its stages has `n` pages free beyond those the running step counted
@@ -584,6 +1024,12 @@ function roomAll(e: mut Engine, n: i64): bool {
 export function parked(e: mut Engine, until: i64): i64 {
     let n: i64 = 0;
     while (Task.nanos() < until && evict(e)) { n += 1; }
+    while (Task.nanos() < until) {
+        const r = leastUsedRam(e);
+        if (r < 0) { break; }
+        if (!demoteRamToDisk(e, r)) { break; }
+        n += 1;
+    }
     written("", true);
     return n;
 }
@@ -593,8 +1039,11 @@ export function forgotten(e: mut Engine, loras: bool = false): void {
     const kept = e.prefix.kept; e.prefix.kept = kept.filter(k => loras && k.lora === NO_LORA);
     // New weights in memory are not those that name the host's files.
     if (!loras && e.model.gpu === undefined) { e.prefix.folder = ""; }
-    for (const k of kept) { if (!loras || k.lora !== NO_LORA) { left(e, k); } }
-    for (const s of range(0, e.slots)) { e.prefix.from[s] = -1; }
+    for (const k of kept) { if (!loras || k.lora !== NO_LORA) { left(e, k); ramReleaseChat(e, k); } }
+    for (const s of range(0, e.slots)) {
+        e.prefix.from[s] = -1;
+        if (s < e.prefix.swaRings.length) { e.prefix.swaRings[s] = NO_SWA_RING; }
+    }
 }
 
 // ---- Files ----------------------------------------------------------------------------------------------------------
@@ -637,6 +1086,10 @@ function folderOf(e: mut Engine): string {
         if (!pooled(x)) { return ""; }
         key += `|${weightsFingerprint(x.model.folder)}|${pageBytes(x)}`;
         for (const f of x.kv.formats) { key += `,${f.keys},${f.values}`; }
+        if (x.device.swa.active) {
+            key += `|swa:${x.device.swa.window}:${x.device.swa.kv.bytes}`;
+            for (const f of x.device.swa.kv.formats) { key += `,${f.keys},${f.values}`; }
+        }
     }
     const folder = Cache.folder(`${Store.KV.folder}/${hexEncode(Crypto.sha256(utf8(key))).slice(0, 16)}/pages`);
     if (folder === "") { return ""; }
@@ -845,6 +1298,25 @@ function staged(name: string, stage: i64): string { return stage === 0 ? name : 
 type Filing = {
     left: Leaving; names: Vec<string>; ats: Vec<i64>; sizes: Vec<i64>; floats: Vec<string>; data: Vec<bytes>; there: Vec<string>;
 };
+/** Stages SWA snapshots of stage `stage` for filing onto disk (`filed`), updating `present`, `floats`, `data`, and `there`. */
+function stageSwaFiles(
+    tokens: Vec<i64>, long: bool, folder: string, stage: i64, swasIn: Vec<SwaSnap>,
+    present: mut Map<string, bool>, floats: mut Vec<string>, data: mut Vec<bytes>, there: mut Vec<string>
+): Vec<SwaSnap> {
+    let swas: Vec<SwaSnap> = [];
+    for (const sn0 of swasIn) {
+        let sn = sn0;
+        const sName = swaSnapFileName(tokens, long, sn.from, sn.end, stage);
+        if (sn.pages.length > 0 && present.get(sName) !== true) {
+            let blob: bytes = b"";
+            for (const pg of sn.pages) { blob = blob + pg; }
+            floats.push(sName); data.push(blob);
+            if (!present.has(sName)) { present.set(sName, false); }
+        } else if (sn.pages.length > 0 || sn.file !== "") { there.push(sName); }
+        sn.file = `${folder}/pages/${sName}`; sn.pages = []; swas.push(sn);
+    }
+    return swas;
+}
 /** Kept chat i, in the pool, goes to files (Kept.file) and stays kept: each page in `pages/NAME` (pageNames; a later
  * stage's `NAME-STAGE`), each mark's states in `pages/NAMEs` (the words of its pages), and its record FILE.start (its
  * tokens and its marks' places and PLE inputs). Only the pages and marks that no chat filed before leave the card
@@ -902,14 +1374,15 @@ function filed(e: mut Engine, i: i64): bool {
             if (states > 0) { m.file = `${folder}/pages/${name}`; m.conv = []; m.state = []; }
             m.pages = []; marks.push(m);
         }
+        const swas = stageSwaFiles(k.tokens, k.long, folder, stage, y.swa ?? [], present, floats, data, there);
         if (reps > 0) { gpu.enter(); }
         const left = gpu.leave(x.device.work[W_POOL], size, from);
         for (const n of sizes) { wrote += n; }
         for (const d of data) { wrote += d.length; }
         work.push({ left: left, names: names0, ats: ats0, sizes: sizes, floats: floats, data: data, there: there });
         gpus.push(gpu);
-        if (stage === 0) { q.marks = marks; q.pages = []; }
-        else { let z = q.stages[stage - 1]; z.marks = marks; z.pages = []; q.stages[stage - 1] = z; }
+        if (stage === 0) { q.marks = marks; q.pages = []; q.swa = swas; }
+        else { let z = q.stages[stage - 1]; z.marks = marks; z.pages = []; z.swa = swas; q.stages[stage - 1] = z; }
     }
     if (reps > 0) { e.model.gpu!.enter(); }
     q.file = file;
@@ -951,6 +1424,7 @@ function filed(e: mut Engine, i: i64): bool {
     Store.wrote(wrote);
     // The pool's pages and marks lose this holder; the kept chat is the filed one now.
     left(e, k);
+    ramReleaseChat(e, k);
     e.prefix.kept[i] = q;
     return true;
 }
@@ -965,6 +1439,7 @@ export function record(k: Kept): bytes {
     writeU64LE(head, k.long ? 1u : 0u);
     writeU64LE(head, u64(k.tokens.length)); for (const t of k.tokens) { writeU64LE(head, word(t)); }
     writeU64LE(head, u64(1 + k.stages.length));
+    let hasSwa = false;
     for (const x of [k].concat(k.stages)) {
         writeU64LE(head, u64(x.marks.length));
         for (const m of x.marks) {
@@ -972,6 +1447,18 @@ export function record(k: Kept): bytes {
             writeU64LE(head, u64(m.ple.length)); packF32s(head, m.ple);
             const ik = m.ik ?? [];
             writeU64LE(head, u64(ik.length)); packF32s(head, ik);
+        }
+        if ((x.swa ?? []).length > 0) { hasSwa = true; }
+    }
+    if (hasSwa) {
+        head = head + b"SWA1";
+        for (const x of [k].concat(k.stages)) {
+            const swas = x.swa ?? [];
+            writeU64LE(head, u64(swas.length));
+            for (const sn of swas) {
+                writeU64LE(head, u64(sn.from));
+                writeU64LE(head, u64(sn.end));
+            }
         }
     }
     return head;
@@ -1026,9 +1513,26 @@ export function recordOf(head: bytes, file: string): Option<Kept> {
             let m = marks[j]; m.file = `${folder}/pages/${staged(`${names.marks[j]}s`, stage)}`; marks[j] = m;
         }
         parts.push({
-            id: -1, tokens: tokens, long: long, lora: NO_LORA, common: false, marks: marks, pages: [], keys: [], values: [], means: [], used: 0,
+            id: -1, tokens: tokens, long: long, lora: NO_LORA, common: false, marks: marks, pages: [], ramPages: [], swa: [], keys: [], values: [], means: [], used: 0,
             stages: [], file: file
         });
+    }
+    if (at < head.length) {
+        if (head.length - at < 4 || head.slice(at, at + 4) !== b"SWA1") { return undefined; }
+        at += 4;
+        for (const stage of range(0, count)) {
+            if (head.length - at < 8) { return undefined; }
+            const sc = next();
+            if (sc < 0 || sc > (head.length - at) / 16) { return undefined; }
+            let swas: Vec<SwaSnap> = [];
+            for (const _ of range(0, sc)) {
+                const sFrom = next(); const sEnd = next();
+                if (sFrom < 0 || sEnd <= sFrom || sEnd > n) { return undefined; }
+                const sFile = `${folder}/pages/${swaSnapFileName(tokens, long, sFrom, sEnd, stage)}`;
+                swas.push({ from: sFrom, end: sEnd, pages: [], file: sFile });
+            }
+            let p = parts[stage]; p.swa = swas; parts[stage] = p;
+        }
     }
     if (parts.length === 0 || at !== head.length) { return undefined; }
     let k = parts[0]; k.stages = parts.slice(1, parts.length);
@@ -1209,22 +1713,26 @@ export function keptStart(e: mut Engine, prompt: Vec<i64>, long: bool, lora: i64
     if (!stores(e)) { return best; }
     if (pooled(e)) { folderOf(e); } else { hostFolder(e); }
     const recurrent = stateful(e.model.arch); const most = prompt.length - 1;
+    const swaOn = e.device.swa.active; const swaWin = e.device.swa.window;
+    const tierOf = (k: Kept): i64 => inPool(k) ? 2 : inRam(k) ? 1 : 0;
     for (const i of range(0, e.prefix.kept.length)) {
         const x = e.prefix.kept[i];
         if (x.long !== long || x.lora !== lora) { continue; }
-        const better = x.file === "" && best.at >= 0 && e.prefix.kept[best.at].file !== "";
+        const better = best.at >= 0 && tierOf(x) > tierOf(e.prefix.kept[best.at]);
         const tokens = x.tokens; let n: i64 = -1;
         if (!recurrent) {
             const end = Math.minI64(tokens.length, most);
             if (end < best.keep || (best.keep > 0 && tokens[best.keep - 1] !== prompt[best.keep - 1])) { continue; }
             n = 0; while (n < end && tokens[n] === prompt[n]) { n += 1; }
-            if (n > best.keep || (n === best.keep && n > 0 && better)) { best = { at: i, mark: -1, keep: n }; }
+            const keep = swaOn ? swaBestKeep(x.swa ?? [], n, swaWin) : n;
+            if (keep > best.keep || (keep === best.keep && keep > 0 && better)) { best = { at: i, mark: -1, keep: keep }; }
             continue;
         }
         for (let j = x.marks.length - 1; j >= 0; j -= 1) {
             const at = x.marks[j].at;
             if (at > most || (n >= 0 && at > n)) { continue; }
             if (at < best.keep || (at === best.keep && !better)) { break; }
+            if (swaOn && !(x.swa ?? []).some(sn => swaSnapCovers(sn, at, swaWin))) { continue; }
             if (n < 0) {
                 // A mark whose last token or middle one differs is not the prompt's: no scan for it.
                 if (tokens[at - 1] !== prompt[at - 1] || tokens[at / 2] !== prompt[at / 2]) { continue; }
@@ -1266,7 +1774,8 @@ export function sharedFrom(e: Engine, prompt: Vec<i64>, long: bool, lora: i64): 
     if (at < 0) { return ""; }
     const x = e.prefix.kept[at]; let marks: Vec<string> = [];
     for (const m of x.marks) { marks.push(`${m.at}`); }
-    return `${best} of a kept chat of ${x.tokens.length} (${x.file !== "" ? "in files" : "in the pool"}, marks at ${marks.join(" ")})`;
+    const loc = x.file !== "" ? "in files" : inRam(x) ? "in host RAM" : "in the pool";
+    return `${best} of a kept chat of ${x.tokens.length} (${loc}, marks at ${marks.join(" ")})`;
 }
 /** Slot s (empty) goes on from kept chat `found`: its first `keep` tokens, its pages of them and its marks up to
  * there. A chat in the pool is read in place (adopt); one in files comes back to the pool and leaves the kept ones
@@ -1287,7 +1796,7 @@ export function take(e: mut Engine, s: i64, found: Found): bool {
         }
         if (cov * 2 < Math.minI64(found.keep, d.window)) { return false; }
     }
-    const ok = x.file !== "" ? restore(e, s, found) : adopt(e, s, found);
+    const ok = inRam(x) ? restoreFromRam(e, s, found) : x.file !== "" ? restore(e, s, found) : adopt(e, s, found);
     if (!ok) { e.reset(s); return false; }
     // The slot's drafter holds the context of this chat's last positions (Ring): those kept stay.
     if (blockOf(e) !== undefined && ring.chat === x.id) {
@@ -1296,6 +1805,7 @@ export function take(e: mut Engine, s: i64, found: Found): bool {
         setBlockBounds(e, s, Math.minI64(first, high), high);
     }
     e.prefix.rings[s] = NO_RING;
+    if (s < e.prefix.swaRings.length) { e.prefix.swaRings[s] = NO_SWA_RING; }
     return true;
 }
 /** Slot s reads `pages` of the pool: in the engine's table and the card's. */
@@ -1316,6 +1826,7 @@ function adoptPart(e: mut Engine, s: i64, k: Kept, mark: i64, keep: i64): bool {
         for (const p of pages) { pageHeld(e, p); }
         tabled(e, s, pages);
         if (keep % PAGE !== 0 && !own(e, s, pages.length - 1)) { return false; }
+        if (!restoreSwaToSlot(e, s, k, keep)) { return false; }
     } else if (gpu === undefined) {
         const layers = poolLayers(e);
         for (const l of range(0, layers)) {
@@ -1339,8 +1850,8 @@ function adopt(e: mut Engine, s: i64, found: Found): bool {
     if (found.keep % PAGE !== 0 && !roomAll(e, 1)) { return false; }
     if (keptOf(e, id) < 0) { return false; }
     x = e.prefix.kept[keptOf(e, id)];
-    // The room took the chat itself to files: it is found again there.
-    if (x.file !== "") { return false; }
+    // The room took the chat itself to host RAM or files: it is found again there.
+    if (x.file !== "" || (pooled(e) && !inPool(x))) { return false; }
     let fine = adoptPart(e, s, x, found.mark, found.keep);
     const reps = replicaCount(e);
     for (const j of range(0, reps)) {
@@ -1538,12 +2049,18 @@ function restore(e: mut Engine, s: i64, found: Found): bool {
     }
     const began = Task.nanos();
     restorePart(e, s, x, found.mark, keep, files[0], states[0]);
+    let swaOk = restoreSwaToSlot(e, s, x, keep);
     for (const j of range(0, reps)) {
         let sub = replicaGet(e, j); sub.model.gpu!.enter();
         restorePart(sub, s, x.stages[j], found.mark, keep, files[j + 1], states[j + 1]);
+        swaOk = restoreSwaToSlot(sub, s, x.stages[j], keep) && swaOk;
         replicaSet(e, j, sub);
     }
     if (reps > 0) { e.model.gpu!.enter(); }
+    if (!swaOk) {
+        const idx = keptOf(e, id); if (idx >= 0) { gone(e, idx); }
+        return false;
+    }
     if (found.mark >= 0) { save(e, s); }
     const finished = Task.nanos();
     e.queue.restores += 1;

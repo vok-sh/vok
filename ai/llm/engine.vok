@@ -15,7 +15,7 @@ import {indices} from "vok/collections";
 import {Pinned} from "@vok/hw/gpu";
 import {F8, MX4, NV4, isK, roundUp, rotateBlocks, signs} from "../quant.vok";
 import * as Loras from "../lora.vok";
-import {Arch, HC_SINKHORN} from "./shape.vok";
+import {ATTENTION, Arch, HC_SINKHORN, HC_WIDE} from "./shape.vok";
 import {Tensor} from "../tensor/core.vok";
 import * as RowOps from "../netops/rows.vok";
 import * as G from "@vok/hw/gpu";
@@ -68,7 +68,7 @@ import {
     warmText
 } from "./generate.vok";
 import {readyIndex} from "./models/qwen4/indexer.vok";
-import {forgotten, nextStateMark, parked, pooled, readyCopies, restoreHost, save, saveHost, share, stateEvery} from "./kept.vok";
+import {forgotten, nextStateMark, parked, pooled, readyCopies, restoreHost, save, saveHost, saveSwaMark, share, stateEvery} from "./kept.vok";
 import {epExpertRange, tpQkvSlices} from "./parallel.vok";
 import {
     PREFILL_BUCKETS,
@@ -143,6 +143,7 @@ import {
     uniform
 } from "./sample.vok";
 import {
+    DEFAULT_KV_RAM_FLOOR,
     DRAFTS,
     DRAFT_SHARE,
     Engine,
@@ -157,6 +158,7 @@ import {
     Guess,
     LEVELS,
     Model,
+    NO_SWA_RING,
     ringPositions,
     PACE_CLASSES,
     Progress,
@@ -168,6 +170,7 @@ import {
     W_MAP,
     W_POOL,
     W_STATE,
+    W_SWA_POOL,
     W_TABLE,
     W_X,
     advanceBlockHigh,
@@ -186,8 +189,10 @@ import {
     looksUp,
     indexLayers,
     mtpOn,
+    newRamKvPool,
     newSamState,
     noFlash,
+    noSwa,
     noTurn,
     selfDrafting,
     pageBytes,
@@ -203,6 +208,7 @@ import {
     stateLayers,
     stateWords,
     stretches,
+    swaRingPages,
     wantedRows,
     draftBudget,
     verificationRows,
@@ -222,13 +228,98 @@ export {PAGE, kvPlanName} from "./kvformat.vok";
 // sequences, wanted rows) comes, recorded the second time and replayed from then on (Gpu.record): a token of a
 // 64-layer model is one replay instead of some 700 launches.
 
+type SwaSplit = {
+    eligible: bool;
+    maxWindow: i64;
+    globalWides: Vec<i64>;
+    swaWides: Vec<i64>;
+    globalPlace: Vec<i64>;
+    swaPlace: Vec<i64>;
+};
+function swaSplitOf(a: Arch, mtp: bool, wides: Vec<i64>, allow: bool, context: i64): SwaSplit {
+    let globalWides: Vec<i64> = []; let swaWides: Vec<i64> = [];
+    let globalPlace: Vec<i64> = new Array(wides.length).fill(-1);
+    let swaPlace: Vec<i64> = new Array(wides.length).fill(-1);
+    if (!allow || a.loop !== undefined || a.ixHeads > 0 || a.hcMode === HC_WIDE || a.kvLoraRank > 0 || a.oLoraRank > 0) {
+        return { eligible: false, maxWindow: 0, globalWides, swaWides, globalPlace, swaPlace };
+    }
+    let maxWindow: i64 = 0; let at: i64 = 0;
+    for (const i of range(0, a.layers)) {
+        if (a.kinds[i] !== ATTENTION) { continue; }
+        if (at >= wides.length) { break; }
+        if (a.windows[i] > 0) {
+            swaPlace[at] = swaWides.length;
+            swaWides.push(wides[at]);
+            if (a.windows[i] > maxWindow) { maxWindow = a.windows[i]; }
+        } else {
+            globalPlace[at] = globalWides.length;
+            globalWides.push(wides[at]);
+        }
+        at += 1;
+    }
+    if (mtp && at < wides.length) {
+        globalPlace[at] = globalWides.length;
+        globalWides.push(wides[at]);
+    }
+    const eligible = swaWides.length > 0 && globalWides.length > 0 && maxWindow > 0 && maxWindow < context;
+    return { eligible, maxWindow, globalWides, swaWides, globalPlace, swaPlace };
+}
+function splitFormats(split: SwaSplit, formats: Vec<KvFormat>): { global: Vec<KvFormat>; swa: Vec<KvFormat>; } {
+    let global: Vec<KvFormat> = []; let swa: Vec<KvFormat> = [];
+    for (const i of range(0, formats.length)) {
+        if (split.swaPlace[i] >= 0) { swa.push(formats[i]); }
+        else if (split.globalPlace[i] >= 0) { global.push(formats[i]); }
+    }
+    return { global, swa };
+}
+function deviceKvPlanFor(e: Engine, wides: Vec<i64>, formats: Vec<KvFormat>): KvPlan throws string {
+    const p = kvPlan(e.model.arch, wides, formats, kvIndexFp8(e.model.arch, e.exact, e.plan.fp8TensorCore, e.plan.mmaPack));
+    requireOn(
+        e.model.gpu,
+        p.formats.map(f => f.keys).concat(p.formats.map(f => f.values)),
+        "KV cache",
+        p.formats.some(f => f.unitless === true)
+    );
+    return p;
+}
+function chooseSwaStepCap(big: i64, minStep: i64, slots: i64, window: i64, swaPageBytes: i64, room: i64): i64 {
+    let cap = Math.maxI64(big, minStep);
+    if (slots * swaRingPages(window, cap) * swaPageBytes > room / 4) {
+        cap = Math.minI64(cap, Math.maxI64(1024, minStep));
+    }
+    if (slots * swaRingPages(window, cap) * swaPageBytes > room / 3) {
+        cap = Math.minI64(cap, Math.maxI64(512, minStep));
+    }
+    return cap;
+}
 /** Keeps the pool layers' keys and values in `formats` (one a pool layer, kvPlan) from now on: every slot starts
  * empty, the shared and stored starts go (in the old plan), the pool takes as many pages of the new plan as its memory
  * holds, and the recorded steps go (their kernels read the old plan's regions). */
 function Engine.replan(self: mut Engine, formats: Vec<KvFormat>): void throws string {
-    const p = deviceKvPlan(self, formats);
     self.forget();
     const gpu = self.model.gpu;
+    if (self.device.swa.active) {
+        const split = swaSplitOf(self.model.arch, mtpOn(self), poolShapes(self), true, self.context);
+        const sf = splitFormats(split, formats);
+        const gp = deviceKvPlanFor(self, split.globalWides, sf.global);
+        const sp = deviceKvPlanFor(self, split.swaWides, sf.swa);
+        const needSwa = self.slots * self.device.swa.ringPages * sp.bytes;
+        if (pooled(self)) {
+            if (needSwa > self.device.work[W_SWA_POOL].bytes) {
+                self.device.work[W_SWA_POOL] = gpu!.bytes(needSwa)!;
+            }
+            const pages = self.device.work[W_POOL].bytes / gp.bytes;
+            if (pages < 1) { throw `the KV pool holds no page of ${gp.bytes} bytes`; }
+            self.device.free = []; self.device.refs = new Array(pages).fill(0);
+            for (const i of range(0, pages)) { self.device.free.push(pages - 1 - i); }
+        }
+        releaseRecordings(self); self.device.seen = new Map<string, i64>();
+        self.device.hiOffsets = []; self.device.hiSink = []; self.device.hiBase = [];
+        self.kv = gp;
+        self.device.swa.kv = sp;
+        return;
+    }
+    const p = deviceKvPlan(self, formats);
     if (pooled(self)) {
         const pages = self.device.work[W_POOL].bytes / p.bytes;
         if (pages < 1) { throw `the KV pool holds no page of ${p.bytes} bytes`; }
@@ -934,6 +1025,14 @@ export function forward(
     if (wanted.some(w => w < 0 || w >= tokens.length)) { throw "a wanted row is not a row of the step"; }
     if (wanted.length > 0 && headOf(e).model.head < 0) {
         throw "the model was loaded without its head: use Engine.hidden";
+    }
+    for (const i of range(0, rows.segments.length / 3)) {
+        const segSlot = rows.segments[3 * i];
+        const segCount = rows.segments[3 * i + 2];
+        if (e.device.swa.active && segCount > e.device.swa.stepCap
+            && e.lengths[segSlot] + segCount > e.device.swa.ringPages * PAGE) {
+            throw `slot ${segSlot} step of ${segCount} rows exceeds sliding-window ring step cap (${e.device.swa.stepCap})`;
+        }
     }
     const maxDraft = activeTree ? e.draft.tree!.tokens.length - 1 : e.draft.depth;
     for (const i of range(0, rows.drafts.length)) {
@@ -2069,6 +2168,11 @@ export function Engine.advance(self: mut Engine): Vec<Progress> throws string {
         if (!decoding && every > 0 && (ended || self.lengths[s] % every === 0
             || self.lengths[s] === nextStateMark(every, p.before[s], t.request.prompt.length, self.rows))) {
             save(self, s);
+        }
+        if (!decoding && self.device.swa.active && self.lengths[s] === t.request.prompt.length
+            && self.lengths[s] > self.device.swa.window
+            && t.request.limit > (self.device.swa.ringPages - 1) * PAGE - self.device.swa.window) {
+            saveSwaMark(self, s);
         }
         if (!decoding && t.base > 0 && p.before[s] < t.base && self.lengths[s] >= t.base) { toShare.push([s, t.base]); }
         if (!decoding && t.head > 0 && p.before[s] < t.head && self.lengths[s] >= t.head) { toShare.push([s, t.head]); }
@@ -3304,8 +3408,14 @@ export type EngineOptions = {
     clusterNext?: string;
     /** Optional local TCP bind address `"HOST:PORT"` to serve this engine as a remote Pipeline-Parallel worker stage. */
     clusterListen?: string;
-    /** Optional host-RAM active KV spill budget in bytes (default: min(hostRoom/4, 32 GiB), or `VOK_KV_SPILL_GB`). */
+    /** Optional host-RAM active KV spill budget in bytes (default: min((hostRoom - floor)/2, 32 GiB), or `VOK_KV_SPILL_GB`). */
     kvSpillBytes?: i64;
+    /** Whether to split sliding-window attention layers into a fixed per-slot KV ring (`W_SWA_POOL`, default true on hybrid GPU models). */
+    swaRing?: bool;
+    /** Minimum host RAM to keep free before Tier-1 host-RAM KV cache spills to disk (default 8 GiB, or `VOK_KV_RAM_FLOOR_GB`). */
+    kvRamFloorBytes?: i64;
+    /** Optional hard cap on Tier-1 host-RAM KV cache bytes (0: uncapped up to floor, or `VOK_KV_RAM_GB`). */
+    kvRamMaxBytes?: i64;
 };
 /** Parses a `"HOST:PORT"` cluster stage endpoint (re-exported for CLI `serve --cluster-listen`). */
 export function parseClusterEndpoint(spec: string): DistInfer.RemoteEndpoint throws string {
@@ -3587,10 +3697,19 @@ function makeEngine(self: Model, o: EngineOptions, down: mut Lean): Option<Engin
     if (fit.cpuExpertRatio > 0.0) {
         execPlan.layers = layerPlansFor(a, execPlan.backend, o.exact ?? false, fit.cpuExpertRatio);
     }
+    const ramFloorEnv = sys.environment("VOK_KV_RAM_FLOOR_GB") ?? "";
+    const kvRamFloor = o.kvRamFloorBytes !== undefined
+        ? o.kvRamFloorBytes!
+        : (ramFloorEnv !== "" ? (parseByteSize(`${ramFloorEnv}G`) ?? DEFAULT_KV_RAM_FLOOR) : DEFAULT_KV_RAM_FLOOR);
+    const ramMaxEnv = sys.environment("VOK_KV_RAM_GB") ?? "";
+    const kvRamMax = o.kvRamMaxBytes !== undefined
+        ? o.kvRamMaxBytes!
+        : (ramMaxEnv !== "" ? (parseByteSize(`${ramMaxEnv}G`) ?? 0) : 0);
     const spillEnv = sys.environment("VOK_KV_SPILL_GB") ?? "";
+    const spillHeadroom = Math.maxI64(0, Store.hostRoom() - kvRamFloor);
     const defaultSpillBytes = o.kvSpillBytes !== undefined
         ? o.kvSpillBytes!
-        : (spillEnv !== "" ? (parseByteSize(`${spillEnv}G`) ?? 0) : (gpu !== undefined ? Math.minI64(Store.hostRoom() / 4, 34_359_738_368) : 67_108_864));
+        : (spillEnv !== "" ? (parseByteSize(`${spillEnv}G`) ?? 0) : (gpu !== undefined ? Math.minI64(spillHeadroom / 2, 34_359_738_368) : 67_108_864));
     const nextSpec = (o.clusterNext ?? sys.environment("VOK_CLUSTER_NEXT") ?? "").trim();
     const remoteNext: Option<DistInfer.RemoteEndpoint> = nextSpec !== "" ? DistInfer.parseEndpoint(nextSpec) : undefined;
     let e: Engine = {
@@ -3619,6 +3738,7 @@ function makeEngine(self: Model, o: EngineOptions, down: mut Lean): Option<Engin
             owed: 0,
             spill: KvSpill.newSpillPool(defaultSpillBytes),
             spilledPages: indices(slots).map((): Vec<i64> => []),
+            swa: noSwa(),
             maxPages: (context + PAGE - 1) / PAGE,
             seen: new Map<string, i64>(),
             recordings: [],
@@ -3660,6 +3780,7 @@ function makeEngine(self: Model, o: EngineOptions, down: mut Lean): Option<Engin
             guesses: [],
             held: [],
             marks: [],
+            swaMarks: [],
             grams6: [],
             chains6: [],
             cursor: new Array(slots).fill(0),
@@ -3683,7 +3804,12 @@ function makeEngine(self: Model, o: EngineOptions, down: mut Lean): Option<Engin
             promptSteps: 0, fullPrompts: 0, poolMarks: 0, hostMarks: 0, graphHits: 0,
             readTime: 0
         },
-        prefix: { kept: [], from: new Array(slots).fill(-1), rings: new Array(slots).fill(NO_RING), ids: 0, reuse: o.prefix ?? true, folder: "?" },
+        prefix: {
+            kept: [], from: new Array(slots).fill(-1), rings: new Array(slots).fill(NO_RING),
+            swaRings: new Array(slots).fill(NO_SWA_RING),
+            ram: newRamKvPool(kvRamFloor, kvRamMax),
+            ids: 0, reuse: o.prefix ?? true, folder: "?"
+        },
         vocabulary: { pieces: [], order: [] },
         flash: noFlash(),
         looped: [],
@@ -3702,6 +3828,7 @@ function makeEngine(self: Model, o: EngineOptions, down: mut Lean): Option<Engin
         e.queue.guesses.push([]);
         e.queue.held.push([]);
         e.queue.marks.push([]);
+        e.queue.swaMarks.push([]);
         e.queue.grams6.push(new Map<i64, i64>()); e.queue.chains6.push([]);
         e.queue.sam.push(newSamState());
     }
@@ -3800,7 +3927,8 @@ function makeEngine(self: Model, o: EngineOptions, down: mut Lean): Option<Engin
             ? Math.maxI64(1, (slots * attentionLayers(a) * e.device.csa2Cap * a.headDim + (e.device.csa2Fp8 ? 3 : 1)) / (e.device.csa2Fp8 ? 4 : 2))
             : a.kvLoraRank > 0 ? Math.maxI64(1, slots * attentionLayers(a) * context * a.mlaKvWidth()) : 1,
         1,
-        Math.maxI64(1, 3 * slots)];
+        Math.maxI64(1, 3 * slots),
+        1];
     const blockSizes = drafter !== undefined ? Block.blockSizes(drafter, slots, big, e.draft.depth) : [];
     const stageTapSlots = Block.stageTapIndices(e).length;
     const tapBufFloats: i64 = stageTapSlots > 0 ? stageTapSlots * big * a.dim
@@ -3838,10 +3966,21 @@ function makeEngine(self: Model, o: EngineOptions, down: mut Lean): Option<Engin
         const smallest = kvLeast(a, wides, costs, fine, fp8Ix);
         if (smallest.length > 0) { least = kvPlan(a, wides, smallest, fp8Ix); }
     }
+    const swaSplit = swaSplitOf(a, mtp, wides, o.swaRing !== false && o.prompt !== true, context);
     // A whole context's bytes in plan p: its pages and the lossless window of its 2-bit groups. The slots share one
     // context unless --whole asks one a slot.
     const wholePages = e.device.maxPages * (o.whole === true ? slots : 1);
-    const wholeBytes = (p: KvPlan): i64 => Math.minI64(g.maxBuffer() / p.bytes, wholePages) * p.bytes + kvHiSpace(p, slots).bytes;
+    const wholeBytes = (p: KvPlan): i64 => {
+        const unified = Math.minI64(g.maxBuffer() / p.bytes, wholePages) * p.bytes + kvHiSpace(p, slots).bytes;
+        if (!swaSplit.eligible || p.formats.length !== wides.length) { return unified; }
+        const sf = splitFormats(swaSplit, p.formats);
+        const gp = kvPlan(a, swaSplit.globalWides, sf.global, fp8Ix);
+        const sp = kvPlan(a, swaSplit.swaWides, sf.swa, fp8Ix);
+        const cap = chooseSwaStepCap(big, Math.maxI64(1, 1 + defaultDrafts), slots, swaSplit.maxWindow, sp.bytes, Math.maxI64(1, g.room()!));
+        const swaBytes = slots * swaRingPages(swaSplit.maxWindow, cap) * sp.bytes;
+        const splitTotal = Math.minI64(g.maxBuffer() / gp.bytes, wholePages) * gp.bytes + swaBytes + kvHiSpace(gp, slots).bytes;
+        return Math.minI64(unified, splitTotal);
+    };
     // A context that was asked takes its room before the room nobody asked (makeEngine). One engine on one card plans
     // so: a model in stages or with peers, a looped one and an engine of prompts hold what their room gives.
     const alone = !staged && self.firstLayer === 0 && self.head >= 0 && self.peers.length === 0 && self.tp <= 1 && self.ep <= 1
@@ -3992,17 +4131,49 @@ function makeEngine(self: Model, o: EngineOptions, down: mut Lean): Option<Engin
             }
             }
         }
+        let kvRoom = room;
+        // Split sliding-window attention layers into a dedicated fixed per-slot ring (`W_SWA_POOL`) so the shared long
+        // pool (`W_POOL`) stores only global attention layers (up to ~4x more global positions in the same VRAM).
+        if (swaSplit.eligible && e.kv.formats.length === wides.length) {
+            const sf = splitFormats(swaSplit, e.kv.formats);
+            const gp = deviceKvPlanFor(e, swaSplit.globalWides, sf.global);
+            const sp = deviceKvPlanFor(e, swaSplit.swaWides, sf.swa);
+            const stepCap = chooseSwaStepCap(big, Math.maxI64(1, 1 + defaultDrafts), slots, swaSplit.maxWindow, sp.bytes, kvRoom);
+            const ringPages = swaRingPages(swaSplit.maxWindow, stepCap);
+            const swaPoolBytes = slots * ringPages * sp.bytes;
+            const minGlobalKeep = (o.whole ?? false)
+                ? slots * e.device.maxPages * gp.bytes
+                : Math.maxI64(gp.bytes, kvRoom / 4);
+            const unifiedCap = kvRoom / e.kv.bytes;
+            const splitCap = kvRoom > swaPoolBytes ? (kvRoom - swaPoolBytes) / gp.bytes : 0;
+            const wholeSaves = (o.whole ?? false)
+                && slots * e.device.maxPages * gp.bytes + swaPoolBytes < slots * e.device.maxPages * e.kv.bytes;
+            if (swaPoolBytes > 0 && swaPoolBytes <= g.maxBuffer() && kvRoom - swaPoolBytes >= minGlobalKeep
+                && (splitCap > unifiedCap || wholeSaves)) {
+                e.device.work[W_SWA_POOL] = g.bytes(swaPoolBytes)!;
+                kvRoom -= swaPoolBytes;
+                e.kv = gp;
+                e.device.swa = {
+                    active: true,
+                    window: swaSplit.maxWindow,
+                    ringPages: ringPages,
+                    stepCap: stepCap,
+                    kv: sp,
+                    globalPlace: swaSplit.globalPlace,
+                    swaPlace: swaSplit.swaPlace
+                };
+            }
+        }
         // Allocate lossless F16 sink+recent buffer for 2-bit KV groups when room comfortably permits.
         const hi = kvHiSpace(e.kv, slots);
         const hiTotal = hi.bytes;
-        let kvRoom = room;
-        const minKeep = (o.whole ?? false) ? slots * e.device.maxPages * pageBytes(e) : Math.maxI64(pageBytes(e), room / 4);
-        if (hiTotal > 0 && room - hiTotal >= minKeep) {
+        const minKeep = (o.whole ?? false) ? slots * e.device.maxPages * pageBytes(e) : Math.maxI64(pageBytes(e), kvRoom / 4);
+        if (hiTotal > 0 && kvRoom - hiTotal >= minKeep) {
             e.device.work[W_KV_HI] = g.bytes(hiTotal)!;
             e.device.hiOffsets = hi.offsets;
             e.device.hiSink = new Array(slots).fill(KV2_SINK);
             e.device.hiBase = new Array(slots).fill(0);
-            kvRoom = room - hiTotal;
+            kvRoom -= hiTotal;
         }
         // An engine of prompts (EngineOptions.prompt) holds one page between them: each prompt takes its own
         // (Engine.pages). Also bound W_POOL by Gpu.maxBuffer() so Metal never requests a single MTLBuffer past its cap.
