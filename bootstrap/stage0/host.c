@@ -105,6 +105,95 @@ static SdkMod *g_sdk_mods = NULL;
 static int64_t g_sdk_count = 0;
 static Buf g_sdk_bundle = {0};
 
+typedef struct {
+    char *key;
+    int64_t key_len;
+    char *val;
+    int64_t val_len;
+} SdkTableRow;
+
+static uint8_t *g_sdk_table_raw = NULL;
+static int64_t g_sdk_table_raw_len = 0;
+static SdkTableRow *g_sdk_table = NULL;
+static int64_t g_sdk_table_count = 0;
+static const char *g_sdk_prefix = NULL;
+static int64_t g_sdk_prefix_len = 0;
+static Buf g_sdk_ns_buf = {0};
+
+static void parse_sdk_table(const uint8_t *data, int64_t len) {
+    free(g_sdk_table_raw);
+    g_sdk_table_raw = (uint8_t *)vok_xmalloc((size_t)(len > 0 ? len : 1));
+    if (len > 0) memcpy(g_sdk_table_raw, data, (size_t)len);
+    g_sdk_table_raw_len = len;
+    g_sdk_table_count = 0;
+    g_sdk_prefix = NULL;
+    g_sdk_prefix_len = 0;
+    int64_t cap = 0, pos = 0;
+    while (pos < len) {
+        int64_t end = pos;
+        while (end < len && data[end] != '\n') end++;
+        int64_t lend = end;
+        if (lend > pos && data[lend - 1] == '\r') lend--;
+        if (lend > pos && data[pos] != '#') {
+            int64_t eq = pos;
+            while (eq < lend && data[eq] != '=') eq++;
+            if (eq > pos && eq < lend) {
+                if (g_sdk_table_count == cap) {
+                    cap = cap ? cap * 2 : 64;
+                    g_sdk_table = (SdkTableRow *)vok_xrealloc(g_sdk_table, (size_t)cap * sizeof(SdkTableRow));
+                }
+                int64_t kl = eq - pos, vl = lend - eq - 1;
+                char *k = (char *)vok_xmalloc((size_t)kl + 1);
+                char *v = (char *)vok_xmalloc((size_t)vl + 1);
+                memcpy(k, data + pos, (size_t)kl); k[kl] = '\0';
+                memcpy(v, data + eq + 1, (size_t)vl); v[vl] = '\0';
+                g_sdk_table[g_sdk_table_count].key = k;
+                g_sdk_table[g_sdk_table_count].key_len = kl;
+                g_sdk_table[g_sdk_table_count].val = v;
+                g_sdk_table[g_sdk_table_count].val_len = vl;
+                if (!g_sdk_prefix && kl == 6 && memcmp(k, "prefix", 6) == 0) {
+                    g_sdk_prefix = v;
+                    g_sdk_prefix_len = vl;
+                }
+                g_sdk_table_count++;
+            }
+        }
+        pos = end + 1;
+    }
+}
+
+static bool ns_buf_has(const char *name, int64_t nlen) {
+    int64_t wlen = g_sdk_prefix_len + nlen;
+    int64_t at = 0;
+    while (at < g_sdk_ns_buf.len) {
+        int64_t end = at;
+        while (end < g_sdk_ns_buf.len && g_sdk_ns_buf.data[end] != ' ') end++;
+        if (end - at == wlen && memcmp(g_sdk_ns_buf.data + at + g_sdk_prefix_len, name, (size_t)nlen) == 0) return true;
+        at = end + 1;
+    }
+    return false;
+}
+
+static void build_sdk_namespaces(void) {
+    g_sdk_ns_buf.len = 0;
+    if (!g_sdk_prefix || g_sdk_prefix_len <= 0) return;
+    for (int64_t i = 0; i < g_sdk_count; i++) {
+        if (g_sdk_mods[i].name_len > 0 && !ns_buf_has(g_sdk_mods[i].name, g_sdk_mods[i].name_len)) {
+            buf_put(&g_sdk_ns_buf, g_sdk_prefix, g_sdk_prefix_len);
+            buf_put(&g_sdk_ns_buf, g_sdk_mods[i].name, g_sdk_mods[i].name_len);
+            buf_byte(&g_sdk_ns_buf, ' ');
+        }
+    }
+    for (int64_t i = 0; i < g_sdk_table_count; i++) {
+        if (g_sdk_table[i].key_len > 5 && memcmp(g_sdk_table[i].key, "role.", 5) == 0
+            && g_sdk_table[i].val_len > 0 && !ns_buf_has(g_sdk_table[i].val, g_sdk_table[i].val_len)) {
+            buf_put(&g_sdk_ns_buf, g_sdk_prefix, g_sdk_prefix_len);
+            buf_put(&g_sdk_ns_buf, g_sdk_table[i].val, g_sdk_table[i].val_len);
+            buf_byte(&g_sdk_ns_buf, ' ');
+        }
+    }
+}
+
 int64_t vok_sdk_module_count(void) { return g_sdk_count; }
 
 vok_bytes vok_sdk_module_name(int64_t index) {
@@ -122,6 +211,46 @@ int64_t vok_sdk_module_index(vok_bytes name, int64_t from, int64_t to) {
     }
     return -1;
 }
+
+vok_bytes vok_sdk_table(void) {
+    if (!g_sdk_table_raw || g_sdk_table_raw_len <= 0) return vb_empty();
+    return vb_copy_raw(g_sdk_table_raw, g_sdk_table_raw_len);
+}
+
+vok_bytes vok_sdk_entry(vok_bytes key) {
+    for (int64_t i = 0; i < g_sdk_table_count; i++) {
+        if (g_sdk_table[i].key_len == key.len && memcmp(g_sdk_table[i].key, key.data, (size_t)key.len) == 0) {
+            return vb_lit(g_sdk_table[i].val, g_sdk_table[i].val_len);
+        }
+    }
+    return vb_empty();
+}
+
+int64_t vok_sdk_is_namespace(vok_bytes text, int64_t from, int64_t to) {
+    if (!g_sdk_prefix || g_sdk_prefix_len <= 0 || from < 0 || to > text.len || to - from < g_sdk_prefix_len) return 0;
+    return memcmp(text.data + from, g_sdk_prefix, (size_t)g_sdk_prefix_len) == 0 ? 1 : 0;
+}
+
+int64_t vok_sdk_role_matches(vok_bytes role, vok_bytes text, int64_t from, int64_t to) {
+    if (!g_sdk_prefix || g_sdk_prefix_len <= 0 || from < 0 || to > text.len || to - from <= g_sdk_prefix_len) return 0;
+    if (memcmp(text.data + from, g_sdk_prefix, (size_t)g_sdk_prefix_len) != 0) return 0;
+    int64_t slen = to - from - g_sdk_prefix_len;
+    for (int64_t i = 0; i < g_sdk_table_count; i++) {
+        if (g_sdk_table[i].key_len == 5 + role.len && memcmp(g_sdk_table[i].key, "role.", 5) == 0
+            && memcmp(g_sdk_table[i].key + 5, role.data, (size_t)role.len) == 0) {
+            return (g_sdk_table[i].val_len == slen
+                && memcmp(text.data + from + g_sdk_prefix_len, g_sdk_table[i].val, (size_t)slen) == 0) ? 1 : 0;
+        }
+    }
+    return 0;
+}
+
+vok_bytes vok_sdk_namespaces_text(void) {
+    if (g_sdk_ns_buf.len <= 0) return vb_empty();
+    return vb_copy_raw(g_sdk_ns_buf.data, g_sdk_ns_buf.len);
+}
+
+int64_t vok_sdk_namespaces_len(void) { return g_sdk_ns_buf.len; }
 
 static void skip_ws(const char **p) {
     while (**p == ' ' || **p == '\t' || **p == '\r' || **p == '\n') (*p)++;
@@ -283,6 +412,22 @@ static void load_sdk_manifest(const char *path) {
         }
         free(k); skip_ws(&p); if (*p == ',') p++;
     }
+    char *tp = join_dup(dir, "compiler.table", 14);
+    FILE *tf = fopen(tp, "rb");
+    if (tf) {
+        fclose(tf);
+        int64_t tsz = 0;
+        uint8_t *td = read_file(tp, &tsz);
+        buf_put(&g_sdk_bundle, "@table\n", 7);
+        buf_num(&g_sdk_bundle, tsz);
+        buf_byte(&g_sdk_bundle, '\n');
+        buf_put(&g_sdk_bundle, td, tsz);
+        buf_byte(&g_sdk_bundle, '\n');
+        parse_sdk_table(td, tsz);
+        free(td);
+    }
+    free(tp);
+    build_sdk_namespaces();
     free(dir);
     free(raw);
 }
@@ -304,18 +449,23 @@ static void load_sdk_bundle(const char *path) {
         pos++;
         int64_t sz = read_dec(p, len, &pos);
         if (sz < 0 || pos + sz > len) vok_trap("sdk bundle: bad module length");
-        if (g_sdk_count == cap) {
-            cap = cap ? cap * 2 : 64;
-            g_sdk_mods = (SdkMod *)vok_xrealloc(g_sdk_mods, (size_t)cap * sizeof(SdkMod));
+        if (nl == 6 && memcmp(p + ns, "@table", 6) == 0) {
+            parse_sdk_table(p + pos, sz);
+        } else {
+            if (g_sdk_count == cap) {
+                cap = cap ? cap * 2 : 64;
+                g_sdk_mods = (SdkMod *)vok_xrealloc(g_sdk_mods, (size_t)cap * sizeof(SdkMod));
+            }
+            g_sdk_mods[g_sdk_count].name = (char *)vok_xmalloc((size_t)nl + 1);
+            memcpy(g_sdk_mods[g_sdk_count].name, p + ns, (size_t)nl);
+            g_sdk_mods[g_sdk_count].name[nl] = '\0';
+            g_sdk_mods[g_sdk_count].name_len = nl;
+            g_sdk_count++;
         }
-        g_sdk_mods[g_sdk_count].name = (char *)vok_xmalloc((size_t)nl + 1);
-        memcpy(g_sdk_mods[g_sdk_count].name, p + ns, (size_t)nl);
-        g_sdk_mods[g_sdk_count].name[nl] = '\0';
-        g_sdk_mods[g_sdk_count].name_len = nl;
-        g_sdk_count++;
         pos += sz;
         if (pos < len && p[pos] == '\n') pos++;
     }
+    build_sdk_namespaces();
 }
 
 static int64_t read_dec(const uint8_t *p, int64_t end, int64_t *pos) {

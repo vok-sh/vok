@@ -2097,10 +2097,17 @@ static int infer_expr(FnCtx *ctx, Node *e, int hint_tid) {
                     infer_expr(ctx, e->list.items[1], elem);
                     return e->tid = get_type(TY_VEC, elem);
                 }
-                if (strcmp(fn, "vok_sha256_blocks") == 0) return e->tid = T_BYTES;
-                if (strcmp(fn, "vok_sdk_module_count") == 0) return e->tid = T_I64;
-                if (strcmp(fn, "vok_sdk_module_name") == 0) return e->tid = T_BYTES;
-                if (strcmp(fn, "vok_sdk_module_index") == 0) return e->tid = T_I64;
+                if (strcmp(fn, "vok_sha256_blocks") == 0 || strcmp(fn, "vok_sdk_module_count") == 0
+                    || strcmp(fn, "vok_sdk_module_name") == 0 || strcmp(fn, "vok_sdk_module_index") == 0
+                    || strcmp(fn, "vok_sdk_table") == 0 || strcmp(fn, "vok_sdk_entry") == 0
+                    || strcmp(fn, "vok_sdk_is_namespace") == 0 || strcmp(fn, "vok_sdk_role_matches") == 0
+                    || strcmp(fn, "vok_sdk_namespaces_text") == 0 || strcmp(fn, "vok_sdk_namespaces_len") == 0) {
+                    for (int i = 0; i < e->list.count; i++) infer_expr(ctx, e->list.items[i], T_UNKNOWN);
+                    if (strcmp(fn, "vok_sdk_module_count") == 0 || strcmp(fn, "vok_sdk_module_index") == 0
+                        || strcmp(fn, "vok_sdk_is_namespace") == 0 || strcmp(fn, "vok_sdk_role_matches") == 0
+                        || strcmp(fn, "vok_sdk_namespaces_len") == 0) return e->tid = T_I64;
+                    return e->tid = T_BYTES;
+                }
                 int sid = find_struct_in_mod(ctx->mod_idx, fn);
                 if (sid >= 0) {
                     StructDef *sd = &g_structs[sid];
@@ -2626,7 +2633,10 @@ static void emit_expr(SB *out, FnCtx *ctx, Node *e, int want_tid) {
                     return;
                 }
                 if (strcmp(fn, "vok_sha256_blocks") == 0 || strcmp(fn, "vok_sdk_module_count") == 0
-                    || strcmp(fn, "vok_sdk_module_name") == 0 || strcmp(fn, "vok_sdk_module_index") == 0) {
+                    || strcmp(fn, "vok_sdk_module_name") == 0 || strcmp(fn, "vok_sdk_module_index") == 0
+                    || strcmp(fn, "vok_sdk_table") == 0 || strcmp(fn, "vok_sdk_entry") == 0
+                    || strcmp(fn, "vok_sdk_is_namespace") == 0 || strcmp(fn, "vok_sdk_role_matches") == 0
+                    || strcmp(fn, "vok_sdk_namespaces_text") == 0 || strcmp(fn, "vok_sdk_namespaces_len") == 0) {
                     sb_printf(out, "%s(", fn);
                     for (int i = 0; i < e->list.count; i++) {
                         if (i > 0) sb_puts(out, ", ");

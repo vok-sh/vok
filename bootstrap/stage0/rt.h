@@ -366,5 +366,11 @@ static inline vok_bytes vok_sha256_blocks(vok_bytes state_in, vok_bytes data, in
 extern int64_t vok_sdk_module_count(void);
 extern vok_bytes vok_sdk_module_name(int64_t index);
 extern int64_t vok_sdk_module_index(vok_bytes name, int64_t from, int64_t to);
+extern vok_bytes vok_sdk_table(void);
+extern vok_bytes vok_sdk_entry(vok_bytes key);
+extern int64_t vok_sdk_is_namespace(vok_bytes text, int64_t from, int64_t to);
+extern int64_t vok_sdk_role_matches(vok_bytes role, vok_bytes text, int64_t from, int64_t to);
+extern vok_bytes vok_sdk_namespaces_text(void);
+extern int64_t vok_sdk_namespaces_len(void);
 
 #endif
