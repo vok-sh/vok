@@ -10,7 +10,7 @@
 // the data files of a repository folder (a model's weights stay on disk: Hub.path).
 import * as Path from "vok/path";
 import {Option} from "vok/core";
-import {System, Dir, DirEntry, DIRENT_DIR, Stream, NOT_FOUND, READ, WRITE, CREATE, APPEND, TRUNCATE} from "vok/system";
+import {System, Dir, DirEntry, DIRENT_DIR, Stream, NOT_FOUND, NO_SPACE, READ, WRITE, CREATE, APPEND, TRUNCATE} from "vok/system";
 import {sha256, Sha256} from "vok/crypto";
 import {byteSize, hexEncode, parseI64} from "vok/text";
 import * as Http from "vok/http";
@@ -235,10 +235,76 @@ function readRange(u: Http.Url, headers: Vec<Http.Header>, lo: i64, hi: i64, siz
         return data;
     } finally { response.dispose(); }
 }
+/** User-facing refusal when a download would breach the shared disk free floor. */
+function hubDiskError(path: string, need: i64): string {
+    return need > 0
+        ? `${path}: disk below free floor; refusing download of ${byteSize(need)}`
+        : `${path}: disk below free floor; download stopped`;
+}
+/** True when `dir` holds a verified `conversion.json` and matching `model.safetensors` under it (recursively). */
+function hasVerifiedConversionIn(dir: string): bool {
+    if (!sys.exists(dir)) { return false; }
+    if (sys.exists(`${dir}/conversion.json`)) {
+        try {
+            const made = Json.parse(string(sys.readFile(`${dir}/conversion.json`)));
+            const found = made.field("key").text();
+            return found !== "" && sys.stat(`${dir}/model.safetensors`, true).size === made.field("bytes").integerOr(-1);
+        } catch { return false; }
+    }
+    try {
+        using d = sys.directory(dir);
+        for (const name of d.list("").valueOr([])) {
+            if (name !== "drafter" && hasVerifiedConversionIn(`${dir}/${name}`)) { return true; }
+        }
+    } catch { /* directory may not exist or be unreadable */ }
+    return false;
+}
+/** Removes redundant raw `.safetensors` (and `.safetensors.part`) source weights for `repo` once a verified converted
+ * copy exists under `.gizlang-llm`. Keeps metadata (`config.json`, `tokenizer.json`, `.pins`) intact. Returns bytes freed. */
+export function Hub.pruneSourceWeights(self: Hub, repo: string): i64 {
+    if (!validRepo(repo)) { return 0; }
+    if (!hasVerifiedConversionIn(`${self.path}/.gizlang-llm/${repo}`)) { return 0; }
+    const srcDir = `${self.path}/${repo}`;
+    if (!sys.exists(srcDir)) { return 0; }
+    let freed: i64 = 0;
+    try {
+        using d = sys.directory(srcDir);
+        for (const name of d.list("").valueOr([])) {
+            if (!name.endsWith(".safetensors") && !name.endsWith(".safetensors.part")) { continue; }
+            const p = `${srcDir}/${name}`;
+            try {
+                const sz = sys.stat(p, true).size;
+                sys.unlink(p);
+                freed += sz;
+            } catch { /* skip file that vanished or cannot be unlinked */ }
+        }
+    } catch { /* directory may not exist */ }
+    return freed;
+}
+/** Reclaims redundant raw `.safetensors` weights across all converted repositories in this hub. */
+export function Hub.pruneSources(self: Hub): { repos: i64; bytes: i64; } {
+    const root = `${self.path}/.gizlang-llm`;
+    let repos: i64 = 0; let bytesFreed: i64 = 0;
+    if (!sys.exists(root)) { return { repos, bytes: bytesFreed }; }
+    try {
+        using owners = sys.directory(root);
+        for (const owner of owners.list("").valueOr([])) {
+            const ownerDir = `${root}/${owner}`;
+            try {
+                using names = sys.directory(ownerDir);
+                for (const name of names.list("").valueOr([])) {
+                    const got = self.pruneSourceWeights(`${owner}/${name}`);
+                    if (got > 0) { repos += 1; bytesFreed += got; }
+                }
+            } catch { /* skip unreadable repo directory */ }
+        }
+    } catch { /* cache root may not exist */ }
+    return { repos, bytes: bytesFreed };
+}
 /** Refill each slot as its bytes reach disk. Only a contiguous prefix survives an interruption. */
 export function rangeWindow(
     u: Http.Url, headers: Vec<Http.Header>, size: i64, start: i64, chunk: i64, out: Stream,
-    work: Progress.Work = Progress.none(), lanes: i64 = 16
+    work: Progress.Work = Progress.none(), lanes: i64 = 16, root: string = ""
 ): i64 throws Http.HttpError {
     assert(start >= 0 && start < size && chunk > 0 && lanes > 0);
     let workers: Vec<Task.Thread<Piece>> = [];
@@ -260,7 +326,12 @@ export function rangeWindow(
             try { part = worker.join(); } catch (e) { throw ({ status: 0, code: 0, message: e.summary() } satisfies Http.HttpError); }
             if (part.error !== "") { throw ({ status: part.status, code: 0, message: part.error } satisfies Http.HttpError); }
             if (part.data.length === 0) { break; }
-            try { total += out.write(part.data); } catch (e) { throw ({ status: 0, code: e.code, message: e.message() } satisfies Http.HttpError); }
+            if (root !== "" && !sys.diskRoom(part.data.length, root)) {
+                throw ({ status: 507, code: NO_SPACE, message: "disk below free floor; download stopped" } satisfies Http.HttpError);
+            }
+            try { total += out.write(part.data); } catch (e) {
+                throw ({ status: e.code === NO_SPACE ? 507 : 0, code: e.code, message: e.message() } satisfies Http.HttpError);
+            }
             work.advance(total);
         }
     } finally {
@@ -277,23 +348,32 @@ export function rangeWindow(
  * call fetched: a resumed 20 GB file said "downloaded (20 GB) in 16 s" (2026-12-09). */
 function resumed(
     u: Http.Url, dir: Dir, path: string, headers: Vec<Http.Header>, size: i64, limit: i64, work: mut Progress.Work,
-    lanes: i64
+    lanes: i64, root: string
 ): i64 throws Http.HttpError {
     const part = `${path}.part`;
     let have: i64 = 0;
     try { have = dir.info(part).size; } catch {}
     if (size < 0 || have >= size) { have = 0; }
     const initial = have;
+    const need = size > have ? size - have : 0;
+    if (root !== "" && !sys.diskRoom(need, root)) {
+        throw ({ status: 507, code: NO_SPACE, message: hubDiskError(path, need) } satisfies Http.HttpError);
+    }
     // Use the shard budget from the first byte when every lane can take a full range.
     const chunk = 16_777_216;
     if (lanes > 1 && size - have >= lanes * chunk) {
         let stream: Stream;
         try { stream = dir.open(part, WRITE | CREATE | (have > 0 ? APPEND : TRUNCATE)); }
-        catch (e) { throw ({ status: 0, code: e.code, message: e.message() } satisfies Http.HttpError); }
+        catch (e) { throw ({ status: e.code === NO_SPACE ? 507 : 0, code: e.code, message: e.message() } satisfies Http.HttpError); }
         work.rebase(have);
         try {
-            have = rangeWindow(u, headers, size, have, chunk, stream, work, lanes);
-            try { stream.sync(); } catch (e) { throw ({ status: 0, code: e.code, message: e.message() } satisfies Http.HttpError); }
+            have = rangeWindow(u, headers, size, have, chunk, stream, work, lanes, root);
+            try { stream.sync(); } catch (e) {
+                throw ({ status: e.code === NO_SPACE ? 507 : 0, code: e.code, message: e.message() } satisfies Http.HttpError);
+            }
+        } catch (e) {
+            if (e.status === 507 || e.code === NO_SPACE) { try { dir.remove(part); } catch {} }
+            throw e;
         } finally { stream.dispose(); }
         if (have === size) { return have - initial; }
     }
@@ -316,10 +396,10 @@ function resumed(
     let file: Option<Stream> = undefined;
     try { file = dir.open(part, WRITE | CREATE | (have > 0 ? APPEND : TRUNCATE)); } catch (e) {
         incoming.dispose();
-        throw { status: 0, code: e.code, message: e.message() };
+        throw { status: e.code === NO_SPACE ? 507 : 0, code: e.code, message: e.message() };
     }
     const out = file!;
-    let total = have; let response = incoming; let ok = false;
+    let total = have; let checked = have; let response = incoming; let ok = false;
     try {
         while (true) {
             // The head was accepted: a body that fails is the link's (status 0, tried again), whatever status the
@@ -329,8 +409,16 @@ function resumed(
                 throw ({ status: 0, code: e.code, message: e.message } satisfies Http.HttpError);
             }
             if (piece === undefined) { break; }
+            if (root !== "" && (total === have || total - checked >= 65536 || piece.length >= 65536)) {
+                checked = total;
+                if (!sys.diskRoom(piece.length, root)) {
+                    try { dir.remove(part); } catch {}
+                    throw ({ status: 507, code: NO_SPACE, message: hubDiskError(path, piece.length) } satisfies Http.HttpError);
+                }
+            }
             try { total += out.write(piece); } catch (e) {
-                throw ({ status: 0, code: e.code, message: e.at("write to", part).message() } satisfies Http.HttpError);
+                if (e.code === NO_SPACE) { try { dir.remove(part); } catch {} }
+                throw ({ status: e.code === NO_SPACE ? 507 : 0, code: e.code, message: e.at("write to", part).message() } satisfies Http.HttpError);
             }
             if (limit > 0 && total > limit) {
                 try { dir.remove(part); } catch {}
@@ -342,7 +430,8 @@ function resumed(
     } finally {
         let syncErr: Option<Http.HttpError> = undefined;
         try { out.sync(); } catch (e) {
-            if (ok) { syncErr = { status: 0, code: e.code, message: e.message() }; }
+            if (e.code === NO_SPACE) { try { dir.remove(part); } catch {} }
+            if (ok) { syncErr = { status: e.code === NO_SPACE ? 507 : 0, code: e.code, message: e.message() }; }
         }
         out.dispose();
         incoming.dispose();
@@ -362,12 +451,12 @@ function redactedUrl(link: string): string {
 }
 /** Single attempt to resolve redirects and download FILE of REPO into DIR; throws on transient or permanent failure. */
 function fetchedOnce(
-    endpoint: string, dir: Dir, repo: string, revision: string, file: string, limit: i64,
+    self: Hub, dir: Dir, repo: string, revision: string, file: string,
     baseHeaders: Vec<Http.Header>, priorBytes: i64, runStarted: i64, lanes: i64
 ): { fetched: Fetched; retryable: bool; resumable: bool; error: string; } {
     const path = `${repo}/${file}`;
     let f: Fetched = { found: false, revision: revision, sha256: "" };
-    let link = `${endpoint}/${referenceOf(repo).name}/resolve/${revision}/${escaped(file)}`;
+    let link = `${self.endpoint}/${referenceOf(repo).name}/resolve/${revision}/${escaped(file)}`;
     const start = Http.url(link);
     if (start === undefined) { return { fetched: f, retryable: false, resumable: false, error: `not a URL: ${redactedUrl(link)}` }; }
     let u = start;
@@ -395,8 +484,8 @@ function fetchedOnce(
         incoming.dispose();
         // 401: no token; 403: the token's account has not accepted a gated repository's license.
         if (status === 401 || status === 403 || status === 404) { return { fetched: f, retryable: false, resumable: false, error: "" }; }
-        if (limit > 0 && size > limit) {
-            return { fetched: f, retryable: false, resumable: false, error: `${path} has ${size} bytes, more than the limit of ${limit}` };
+        if (self.limit > 0 && size > self.limit) {
+            return { fetched: f, retryable: false, resumable: false, error: `${path} has ${size} bytes, more than the limit of ${self.limit}` };
         }
         // A completed part can outlive the process that was hashing it. Verify it before any new GET.
         if (f.sha256 !== "" && size > 0 && size === priorBytes && status >= 200 && status < 400) {
@@ -416,6 +505,13 @@ function fetchedOnce(
             const transient = status === 408 || status === 429 || status >= 500;
             return { fetched: f, retryable: transient, resumable: false, error: `HEAD ${redactedUrl(link)}: status ${status}` };
         }
+        const need = size > priorBytes ? size - priorBytes : 0;
+        if (self.path !== "" && !sys.diskRoom(need, self.path)) {
+            void self.pruneSources();
+            if (!sys.diskRoom(need, self.path)) {
+                return { fetched: f, retryable: false, resumable: false, error: hubDiskError(path, need) };
+            }
+        }
         try { dir.makeDirectories(path.byteSlice(0, path.byteLastIndexOf("/"))); } catch (e) {
             return { fetched: f, retryable: false, resumable: false, error: `${path}: ${e.message()}` };
         }
@@ -424,7 +520,7 @@ function fetchedOnce(
         let work = large ? Progress.begin(`downloading ${path}`, size, "bytes") : Progress.none();
         try {
             let fetched = size;
-            fetched = resumed(u, dir, path, request.headers, size, limit, work, f.sha256 !== "" ? lanes : 1);
+            fetched = resumed(u, dir, path, request.headers, size, self.limit, work, f.sha256 !== "" ? lanes : 1, self.path);
             f.found = true;
             // Report only bytes carried over from an earlier invocation (not intra-run retries) and total run time.
             const earlier = large && priorBytes > 0 && priorBytes < size ? `; ${byteSize(priorBytes)} from an earlier run` : "";
@@ -435,10 +531,16 @@ function fetchedOnce(
             work.done(`downloaded ${path} (${byteSize(size)}${earlier}) in ${took}`);
             return { fetched: f, retryable: false, resumable: size > 0, error: "" };
         } catch (e) {
-            const transient = e.status === 0 || e.status === 408 || e.status === 416 || e.status === 429 || e.status >= 500;
+            const noSpace = e.status === 507 || e.code === NO_SPACE;
+            if (noSpace) { try { dir.remove(`${path}.part`); } catch {} }
+            const transient = !noSpace && (e.status === 0 || e.status === 408 || e.status === 416 || e.status === 429 || e.status >= 500);
             if (transient) { work.failed(); }
-            else { work.failed(`${path} was not downloaded from ${endpoint}; the next run goes on where this one stopped`); }
-            return { fetched: f, retryable: transient, resumable: size > 0, error: `GET ${redactedUrl(link)}: ${e.message}` };
+            else if (noSpace) { work.failed(e.message); }
+            else { work.failed(`${path} was not downloaded from ${self.endpoint}; the next run goes on where this one stopped`); }
+            return {
+                fetched: f, retryable: transient, resumable: !noSpace && size > 0,
+                error: noSpace ? e.message : `GET ${redactedUrl(link)}: ${e.message}`
+            };
         }
     }
     return { fetched: f, retryable: false, resumable: false, error: `too many redirects for ${path}` };
@@ -447,7 +549,7 @@ function fetchedOnce(
  * content store) are followed with HEAD requests, then the file is downloaded with automatic resumable retries on
  * transient CDN/TLS/network errors, at most `limit` bytes (0: any size). */
 function fetched(
-    endpoint: string, dir: Dir, lanes: i64, repo: string, revision: string, file: string, limit: i64
+    self: Hub, dir: Dir, lanes: i64, repo: string, revision: string, file: string
 ): Fetched throws string {
     let headers = [({ name: "User-Agent", value: "vok-hub (+https://vok.sh)" } satisfies Http.Header)];
     const t = sys.environment("HF_TOKEN");
@@ -460,7 +562,7 @@ function fetched(
     while (true) {
         const before = held();
         attempts += 1;
-        const res = fetchedOnce(endpoint, dir, repo, revision, file, limit, headers, initialPart, runStarted, lanes);
+        const res = fetchedOnce(self, dir, repo, revision, file, headers, initialPart, runStarted, lanes);
         if (res.error === "") { return res.fetched; }
         if (!res.retryable || attempts >= MAX_TOTAL_ATTEMPTS) { throw res.error; }
         // A try that brought more of the file is not a failed one: a link that cuts every connection still ends.
@@ -559,7 +661,7 @@ function Hub.verified(
 ): Fetched throws string {
     const path = `${repo}/${file}.part`;
     for (const attempt of range(0, 2)) {
-        const f = fetched(self.endpoint, dir, lanes, repo, revision, file, self.limit);
+        const f = fetched(self, dir, lanes, repo, revision, file);
         if (!f.found) { return f; }
         const got = fileSha256(dir, path);
         if ((f.sha256 === "" || f.sha256 === got) && (pinned === "" || pinned === got)) {
@@ -589,6 +691,11 @@ function Hub.downloadShards(self: Hub, dir: Dir, repo: string, files: Vec<string
     const pending = files.filter(file => !dir.exists(`${repo}/${file}`));
     if (pending.length === 0) { return; }
     const base = shardBytes(dir, repo, files);
+    const need = size > base ? size - base : 0;
+    if (self.path !== "" && !sys.diskRoom(need, self.path)) {
+        void self.pruneSources();
+        if (!sys.diskRoom(need, self.path)) { throw hubDiskError(repo, need); }
+    }
     const work = Progress.begin(`Downloading ${repo}`, size, "bytes", base);
     const updates = Task.spawn((): void => {
         let last = base;
