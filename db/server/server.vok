@@ -2336,22 +2336,55 @@ function showReady(s: mut Server, slot: i64, out: bytes): void {
 }
 /** The one writer of a client's answers: OUT is queued on its socket, never waited for (Stream.writeQueued). False when
  * the connection failed, which is then closed. */
-/** Delivers any ready NOTIFY/pg_notify messages from SLOT to all live listening sessions (wire message 'A'). */
+/** Delivers any ready NOTIFY/pg_notify messages from SLOT: self-notifications append to OUT (riding reply's
+ * durability gate), and broadcasts to other listeners wait in heldNotifies until the commit is durable. */
 function deliverNotifies(s: mut Server, slot: i64, out: mut bytes): void {
     const pending = s.clients[slot].conn.readyNotifies;
     if (pending.length === 0) { return; }
     s.clients[slot].conn.readyNotifies = [];
+    s.clients[slot].conn.readyNotifyBytes = 0;
     const b = s.clients[slot].backend;
     const pid = b !== undefined ? b.id : 1;
-    for (const entry of pending) {
-        const sep = entry.byteIndexOf("\u0000");
-        const channel = sep < 0 ? entry : entry.byteSlice(0, sep);
-        const payload = sep < 0 ? "" : entry.byteSlice(sep + 1, entry.byteLength);
+    for (const item of pending) {
+        if (s.clients[slot].conn.listening.has(item.channel)) {
+            let msg = b"";
+            notificationResponse(msg, pid, item.channel, item.payload);
+            out += msg;
+        }
+        s.clients[slot].heldNotifies.push(item);
+    }
+}
+/** Broadcasts durable NOTIFY messages from SLOT to other authenticated live PostgreSQL listeners.
+ * Disconnects slow listeners whose queued unsent bytes exceed the bounded per-listener cap. */
+function broadcastNotifies(s: mut Server, slot: i64): void {
+    const pending = s.clients[slot].heldNotifies;
+    if (pending.length === 0) { return; }
+    s.clients[slot].heldNotifies = [];
+    const b = s.clients[slot].backend;
+    const pid = b !== undefined ? b.id : 1;
+    let sendLimit = s.policy.memory / 16;
+    if (sendLimit > 1048576) { sendLimit = 1048576; }
+    if (sendLimit < 65536) { sendLimit = 65536; }
+    for (const item of pending) {
         let msg = b"";
-        notificationResponse(msg, pid, channel, payload);
+        notificationResponse(msg, pid, item.channel, item.payload);
         for (const i of range(0, s.clients.length)) {
-            if (!s.clients[i].live || !s.clients[i].conn.listening.has(channel)) { continue; }
-            if (i === slot) { out += msg; } else { send(s, i, msg); }
+            if (
+                i === slot
+                    || !s.clients[i].live
+                    || !s.clients[i].started
+                    || !s.clients[i].authed
+                    || s.clients[i].protocol !== POSTGRES
+                    || s.clients[i].copyInput !== undefined
+                    || !s.clients[i].conn.listening.has(item.channel)
+            ) {
+                continue;
+            }
+            if (s.clients[i].stream.unsent() + msg.length > sendLimit) {
+                disconnect(s, i);
+                continue;
+            }
+            send(s, i, msg);
         }
     }
 }
@@ -2391,7 +2424,8 @@ function reply(s: mut Server, slot: i64, out: bytes): void {
     if (!local && s.clients[slot].held.length === 0 && !remote) {
         viewForAnswer(s, slot);
         answered(s);
-        if (!send(s, slot, out)) { return; }
+        if (!send(s, slot, out)) { s.clients[slot].heldNotifies = []; return; }
+        broadcastNotifies(s, slot);
         s.clients[slot].awaitCommit = false; s.clients[slot].awaitRead = false;
         return;
     }
@@ -3170,7 +3204,8 @@ function receipts(s: mut Server): void {
         s.clients[slot].heldHistory = "";
         s.clients[slot].heldDeadline = 0;
         const written = send(s, slot, out);
-        if (written) { releaseHeld(s, slot); }
+        if (written) { releaseHeld(s, slot); broadcastNotifies(s, slot); }
+        else { s.clients[slot].heldNotifies = []; }
         if (s.clients[slot].live && s.clients[slot].protocol !== POSTGRES && s.clients[slot].buf.length > 0) {
             runClient(s, slot);
         }
@@ -3865,7 +3900,7 @@ function disconnect(s: mut Server, slot: i64): void {
         clean = false;
         console.log(`vokdb: portal cleanup failed: ${error.message}; its slot stays out of use`);
     }
-    s.clients[slot].held = b""; s.clients[slot].buf = b"";
+    s.clients[slot].held = b""; s.clients[slot].heldNotifies = []; s.clients[slot].buf = b"";
     try { closePgLease(s.transport, s.clients[slot].heldLease); } catch (error) {
         clean = false;
         console.log(`vokdb: held transport grant cleanup failed: ${error.message}; its slot stays out of use`);
@@ -3930,7 +3965,11 @@ function disconnect(s: mut Server, slot: i64): void {
     s.clients[slot].deadline = 0;
     s.clients[slot].lock = "";
     s.clients[slot].internal = 0;
-    s.clients[slot].held = b""; s.clients[slot].secure = false;
+    s.clients[slot].held = b""; s.clients[slot].heldNotifies = []; s.clients[slot].secure = false;
+    s.clients[slot].conn.listening = new Map<string, bool>();
+    s.clients[slot].conn.txListen = [];
+    s.clients[slot].conn.txNotifies = []; s.clients[slot].conn.txNotifyBytes = 0;
+    s.clients[slot].conn.readyNotifies = []; s.clients[slot].conn.readyNotifyBytes = 0;
     s.clients[slot].awaitCommit = false;
     s.clients[slot].awaitRead = false;
     s.clients[slot].heldLsn = 0;
@@ -5989,18 +6028,20 @@ function describeMessage(s: mut Server, slot: i64, body: bytes, out: mut bytes):
             if (n > 0 && p2.statements.length > 0) {
                 try { inferred = s.clients[slot].conn.describeParamOids(s.e, p2.statements[0], n, p2.types); } catch {}
             }
-            let resolved: Vec<i64> = [];
+            let persisted: Vec<i64> = [];
+            let anyPersisted = false;
             let d = b""; writeU16BE(d, unsigned(n, 16));
             for (const i of range(0, n)) {
-                let oid = TEXT_OID;
+                let oid: i64 = 0;
                 if (i < p2.types.length && p2.types[i] !== 0) { oid = p2.types[i]; }
                 else if (i < inferred.length && inferred[i] !== 0) { oid = inferred[i]; }
-                resolved.push(oid);
-                writeU32BE(d, unsigned(oid, 32));
+                persisted.push(oid);
+                if (oid !== 0) { anyPersisted = true; }
+                writeU32BE(d, unsigned(oid !== 0 ? oid : TEXT_OID, 32));
             }
-            if (resolved.length > 0) {
+            if (anyPersisted) {
                 let updated = p2;
-                updated.types = resolved;
+                updated.types = persisted;
                 s.clients[slot].prepared.set(name, updated);
             }
             writeMessage(out, PgWire.PARAMETER_DESCRIPTION, d);

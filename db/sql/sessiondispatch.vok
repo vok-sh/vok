@@ -36,7 +36,8 @@ import {
     BOOTSTRAP, denied
 } from "./catalog/acl.vok";
 import {StatementBacking} from "./exec/stored.vok";
-import {Conn, Cursor, Cached, noRows, indexOwner, relOptions, packageGone, ownedSequences} from "./conn.vok";
+import {Conn, Cursor, Cached, NotifyItem, noRows, indexOwner, relOptions, packageGone, ownedSequences} from "./conn.vok";
+import {decodeNames} from "@vok/model/core/names";
 import {routineOf, triggerOf} from "@vok/model/sql/catalog/routine";
 import {emptyCatalog} from "./catalog/pgcatalog.vok";
 import {join as joinText, parseI64, quoteIdentifier, quoteIdentifierPath} from "vok/text";
@@ -106,7 +107,9 @@ export function Conn.savepoint(self: mut Conn, e: mut Engine, s: Statement): Row
                 // The level's read-only mode comes back at RELEASE and ROLLBACK TO (PostgreSQL's subtransaction end).
                 readOnly: self.readOnly,
                 kept: self.kept(),
-                savedOps: undefined
+                savedOps: undefined,
+                txNotifies: self.txNotifies.length,
+                txListen: self.txListen.length
             }
         );
         return noRows();
@@ -133,6 +136,8 @@ export function Conn.savepoint(self: mut Conn, e: mut Engine, s: Statement): Row
     if (saved !== undefined) { e.restoreOps(self.tx, saved); } else { e.truncate(self.tx, sp.ops); }
     e.unlockFrom(self.tx, sp.locks);
     self.restore(sp.kept);
+    self.truncateTxNotifies(sp.txNotifies);
+    if (sp.txListen < self.txListen.length) { self.txListen = self.txListen.slice(0, sp.txListen); }
     self.savepoints = self.savepoints.slice(0, at + 1);
     self.aborted = false;
     self.stmtLocks = -1;
@@ -1144,6 +1149,8 @@ function Conn.dispatchSession(
             self.listCursors();
             self.gucs.delete("\u0001prepared");
             self.listening = new Map<string, bool>();
+            self.txListen = [];
+            self.txNotifies = []; self.txNotifyBytes = 0;
             const user = `${self.user}`; self.identify(user, user);
             self.restoreGucs(new Map<string, string>());
             self.timeout = self.timeoutDefault;
@@ -1152,19 +1159,44 @@ function Conn.dispatchSession(
         throw dbError(ErrorKind.sqlstate("0A000"), `${s.what} is not supported`);
     }
     if (op === "noop" && (s.what === "LISTEN" || s.what === "UNLISTEN" || s.what === "NOTIFY")) {
+        if (e.standby) {
+            throw dbError(ErrorKind.sqlstate("0A000"), `cannot execute ${s.what} during recovery`);
+        }
+        const channel = s.name === "*" ? "*" : decodeNames(s.name);
         if (s.what === "LISTEN") {
-            if (s.name === "" || s.name.byteLength >= 64) {
+            if (channel === "" || channel.byteLength >= 64 || channel.includes("\u0000")) {
                 throw dbError(ErrorKind.query(QueryErrorKind.invalid_parameter()), "invalid channel name");
             }
-            self.listening.set(s.name, true);
+            if (self.explicit) {
+                if (self.txListen.length >= MAX_LISTEN_CHANNELS) {
+                    throw dbError(ErrorKind.sqlstate("54000"), "too many LISTEN/UNLISTEN commands in one transaction");
+                }
+                self.txListen.push(`+${channel}`);
+            } else {
+                if (!self.listening.has(channel) && self.listening.size() >= MAX_LISTEN_CHANNELS) {
+                    throw dbError(ErrorKind.sqlstate("54000"), "too many LISTEN channels");
+                }
+                self.listening.set(channel, true);
+            }
             return noRows();
         }
         if (s.what === "UNLISTEN") {
-            if (s.name === "*") { self.listening = new Map<string, bool>(); }
-            else { self.listening.delete(s.name); }
+            if (channel !== "*" && (channel === "" || channel.byteLength >= 64 || channel.includes("\u0000"))) {
+                throw dbError(ErrorKind.query(QueryErrorKind.invalid_parameter()), "invalid channel name");
+            }
+            if (self.explicit) {
+                if (self.txListen.length >= MAX_LISTEN_CHANNELS) {
+                    throw dbError(ErrorKind.sqlstate("54000"), "too many LISTEN/UNLISTEN commands in one transaction");
+                }
+                self.txListen.push(channel === "*" ? "*" : `-${channel}`);
+            } else if (channel === "*") {
+                self.listening = new Map<string, bool>();
+            } else {
+                self.listening.delete(channel);
+            }
             return noRows();
         }
-        self.enqueueNotify(s.name, s.text);
+        self.enqueueNotify(e, channel, s.text);
         return noRows();
     }
     if (op === "noop" && s.what === "SECURITY LABEL") {
@@ -1605,17 +1637,56 @@ function Conn.readWriteFits(self: Conn, text: string): bool throws DbError {
     return true;
 }
 
+const MAX_LISTEN_CHANNELS: i64 = 4096;
+const MAX_NOTIFY_COUNT: i64 = 8192;
+const MAX_NOTIFY_BYTES: i64 = 8388608;
+
+/** Truncates uncommitted NOTIFY entries back to COUNT (savepoint or statement rollback) and recomputes byte charge. */
+export function Conn.truncateTxNotifies(self: mut Conn, count: i64): void {
+    if (count >= self.txNotifies.length) { return; }
+    self.txNotifies = self.txNotifies.slice(0, count);
+    let total: i64 = 0;
+    for (const item of self.txNotifies) { total += item.channel.byteLength + item.payload.byteLength + 32; }
+    self.txNotifyBytes = total;
+}
+/** Truncates ready NOTIFY entries back to COUNT (failed autocommit statement) and recomputes byte charge. */
+export function Conn.truncateReadyNotifies(self: mut Conn, count: i64): void {
+    if (count >= self.readyNotifies.length) { return; }
+    self.readyNotifies = self.readyNotifies.slice(0, count);
+    let total: i64 = 0;
+    for (const item of self.readyNotifies) { total += item.channel.byteLength + item.payload.byteLength + 32; }
+    self.readyNotifyBytes = total;
+}
 /** Validates and queues a PostgreSQL NOTIFY/pg_notify payload (delivered immediately outside explicit tx, else on COMMIT). */
-export function Conn.enqueueNotify(self: mut Conn, channel: string, payload: string): void throws DbError {
+export function Conn.enqueueNotify(self: mut Conn, e: Engine, channel: string, payload: string): void throws DbError {
+    if (e.standby) {
+        throw dbError(ErrorKind.sqlstate("0A000"), "cannot execute NOTIFY during recovery");
+    }
     if (channel === "") {
         throw dbError(ErrorKind.query(QueryErrorKind.invalid_parameter()), "channel name cannot be empty");
     }
     if (channel.byteLength >= 64) {
         throw dbError(ErrorKind.query(QueryErrorKind.invalid_parameter()), "channel name too long");
     }
+    if (channel.includes("\u0000") || payload.includes("\u0000")) {
+        throw dbError(ErrorKind.query(QueryErrorKind.invalid_parameter()), "invalid channel or payload");
+    }
     if (payload.byteLength >= 8000) {
         throw dbError(ErrorKind.query(QueryErrorKind.invalid_parameter()), "payload string too long");
     }
-    const item = `${channel}\u0000${payload}`;
-    if (self.explicit) { self.txNotifies.push(item); } else { self.readyNotifies.push(item); }
+    const cost = channel.byteLength + payload.byteLength + 32;
+    const item: NotifyItem = { channel, payload };
+    if (self.explicit) {
+        if (self.txNotifies.length >= MAX_NOTIFY_COUNT || self.txNotifyBytes + cost > MAX_NOTIFY_BYTES) {
+            throw dbError(ErrorKind.sqlstate("54000"), "asynchronous notification queue is full");
+        }
+        self.txNotifies.push(item);
+        self.txNotifyBytes += cost;
+    } else {
+        if (self.readyNotifies.length >= MAX_NOTIFY_COUNT || self.readyNotifyBytes + cost > MAX_NOTIFY_BYTES) {
+            throw dbError(ErrorKind.sqlstate("54000"), "asynchronous notification queue is full");
+        }
+        self.readyNotifies.push(item);
+        self.readyNotifyBytes += cost;
+    }
 }
