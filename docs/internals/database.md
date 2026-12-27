@@ -212,7 +212,7 @@ until it is opened again and has recovered from the log.
 
 ### Bounded raw replication chunks
 
-- `Log.chunk` and `chunkReaderWithResources` share the lookup of retained files and the
+- `Log.chunk` and `Log.frameReader` share the lookup of retained files and the
   canonical range Reader.
 - A request stays within its byte credit and one physical file, also inside a large frame.
 - The scoped sender keeps its Reader until the outgoing bytes are released.
