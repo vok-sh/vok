@@ -47,6 +47,22 @@ RELEASES
 say() { printf '%s\n' "$*"; }
 fail() { printf '@COMMAND@-install: %s\n' "$*" >&2; exit 1; }
 
+installed_kb() {
+	# Measure apparent file bytes rather than allocated blocks: du -sk can report delayed-allocation
+	# blocks as a few KB immediately after extraction on Linux ext4/XFS/Btrfs.
+	bytes=$(du -sb "$@" 2>/dev/null | awk '{s+=$1} END {print s+0}')
+	if [ "${bytes:-0}" -gt 0 ]; then
+		printf '%s\n' "$(( (bytes + 1023) / 1024 ))"
+		return
+	fi
+	bytes=$(find "$@" -type f -exec env LC_ALL=C ls -lni {} + 2>/dev/null | awk '!seen[$1]++ {s+=$6} END {print s+0}')
+	if [ "${bytes:-0}" -gt 0 ]; then
+		printf '%s\n' "$(( (bytes + 1023) / 1024 ))"
+		return
+	fi
+	du -sk "$@" 2>/dev/null | awk '{s+=$1} END {print s+0}'
+}
+
 detect_target() {
 	os=$(uname -s)
 	arch=$(uname -m)
@@ -340,7 +356,7 @@ main() {
 	fi
 	shown=$(shorten_home "$root")
 	# Measure only the installed version + bin (avoid scanning user data/models/apps inside $root).
-	kb=$(du -sk "$root/bin" "$root/versions/toolchain-$target-$version-"* 2>/dev/null | awk '{s+=$1} END {print s+0}')
+	kb=$(installed_kb "$root/bin" "$root/versions/toolchain-$target-$version-"*)
 	if [ "${kb:-0}" -ge 1024 ]; then
 		size_text="$(( (kb + 512) / 1024 )) MB"
 	else
