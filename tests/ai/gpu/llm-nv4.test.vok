@@ -3,7 +3,7 @@
 
 import {expect, relativeError, test} from "vok/test";
 import {indices} from "vok/collections";
-import {parseInt, writeU16LE} from "vok/text";
+import {parseInt, writeU16LE, writeU32LE} from "vok/text";
 import * as G from "@vok/hw/gpu";
 import * as K from "@vok/hw/kernel";
 import * as Q from "@vok/ai/quant";
@@ -592,4 +592,87 @@ test("sequences together warm fewer draft depths on unified memory only", () => 
     expect(Generate.warmedLevels(e, 2)).toEqual([0, 1, 3, 6]);
     e.close();
     dir.dispose();
+});
+
+test("NV4 packed MMA GEMV (rows=9..16) and pre-quantized FP8 GEMM (tiles/cols/splits/add/BF16) match exact reference", () => {
+    const g = G.open(); if (g === undefined || !K.hasMmaPack(g.kind, g.arch)) { return; }
+    const n: i64 = 512; const k: i64 = 512;
+    const codeWords = (n / 16) * (k / 64) * 32 * 4;
+    const scaleWords = (n / 16) * (k / 64) * 16;
+    const codes = g.buffer(codeWords); const scales = g.buffer(scaleWords); const book = g.buffer(n);
+    const w: State.DeviceLinear = {
+        n: n, k: k, format: Q.NV4, codes: codes, scales: scales, book: book, turned: false, maps: [], base: 0, id: -1
+    };
+    if (Gemm.fp4Products(g, w)) { return; }
+    let cb: bytes = b"";
+    for (const i of range(0, codeWords)) {
+        const b0 = u64(((i * 73 + 19) & 0x77) | ((i & 1) === 0 ? 0x00 : 0x88));
+        const b1 = u64((((i + 3) * 73 + 19) & 0x77) | ((i & 2) === 0 ? 0x00 : 0x88));
+        const b2 = u64((((i + 7) * 73 + 19) & 0x77) | ((i & 1) === 1 ? 0x00 : 0x88));
+        const b3 = u64((((i + 11) * 73 + 19) & 0x77) | ((i & 2) === 2 ? 0x00 : 0x88));
+        writeU32LE(cb, b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
+    }
+    g.writeBytes(codes, cb);
+    let sb: bytes = b"";
+    for (const i of range(0, scaleWords)) {
+        const s0 = u64(0x30 + (i % 24)); const s1 = u64(0x30 + ((i + 5) % 24));
+        const s2 = u64(0x30 + ((i + 11) % 24)); const s3 = u64(0x30 + ((i + 17) % 24));
+        writeU32LE(sb, s0 | (s1 << 8u) | (s2 << 16u) | (s3 << 24u));
+    }
+    g.writeBytes(scales, sb);
+    let bk: Vec<f32> = [];
+    for (const i of range(0, n)) { bk.push(0.01 * (1.0 + f64(i % 13) * 0.1)); }
+    g.write(book, bk);
+    for (const rows of [9, 16, 40, 128]) {
+        let xData: Vec<f32> = [];
+        let seed: i64 = 7331 + rows;
+        for (const i of range(0, rows * k)) {
+            seed = (seed * 1103515245 + 12345) % 2147483648;
+            let u = f64((seed / 65536) % 2001 - 1000) / 1000.0;
+            if (i % 197 === 0) { u *= 15.0; }
+            xData.push(u);
+        }
+        const x = g.upload(xData);
+        const xBf16 = g.buffer((rows * k + 1) / 2);
+        Gemm.castBf16(g, xBf16.address(), x.address(), rows * k);
+        const yRef = g.buffer(rows * n);
+        const yOut = g.buffer(rows * n);
+        const scratch = g.buffer(4 * rows * n);
+        const x8 = g.buffer(2 * rows * k + 4096);
+        Gemm.gemv(g, w, [w], x.address(), yRef.address(), rows, false, scratch.address(), 0u, 0, 0, 0, 0, 0u, true);
+        const ref = g.download(yRef, rows * n);
+        if (rows <= 16) {
+            Gemm.launchGemvMmaPack(g, w, x.address(), yOut.address(), rows, false, K.hasFp8Mma(g.kind, g.arch), false);
+            expect(far(g.download(yOut, rows * n), ref)).toBeLessThan(2.0e-3);
+            // Fused gate_up SwiGLU packed-MMA path (rows = 9..16) vs exact reference.
+            const ySwi = g.buffer(rows * (n / 2));
+            Gemm.launchGemvMmaPack(g, w, x.address(), ySwi.address(), rows, false, K.hasFp8Mma(g.kind, g.arch), false, false, false, true, false, false);
+            const gotSwi = g.download(ySwi, rows * (n / 2));
+            let refSwi: Vec<f32> = [];
+            for (const r of range(0, rows)) {
+                for (const c of range(0, n / 2)) {
+                    const gv = f64(ref[r * n + c]); const uv = f64(ref[r * n + n / 2 + c]);
+                    refSwi.push((gv / (1.0 + Math.exp(-gv))) * uv);
+                }
+            }
+            expect(far(gotSwi, refSwi)).toBeLessThan(5.0e-3);
+        }
+        const tList: Vec<i64> = rows <= 16 ? [1] : rows <= 64 ? [2] : [4, 8];
+        for (const tiles of tList) {
+            const maxCols: i64 = tiles <= 4 ? 2 : 1;
+            for (const cols of range(1, maxCols + 1)) {
+                for (const splits of [1, 2]) {
+                    Gemm.gemm(g, w, x.address(), yOut.address(), rows, tiles, splits, false, scratch.address(), x8.address(), rows, 0, 0, false, cols);
+                    expect(far(g.download(yOut, rows * n), ref)).toBeLessThan(0.06);
+                }
+            }
+        }
+        // Verify BF16 input (mode=1) and residual add=true path.
+        const bias: Vec<f32> = new Array(rows * n).fill(1.25);
+        g.write(yOut, bias);
+        Gemm.gemm(g, w, xBf16.address(), yOut.address(), rows, rows <= 16 ? 1 : 4, 1, true, scratch.address(), x8.address(), rows, 0, 1, false, 1);
+        let wantAdd: Vec<f32> = [];
+        for (const v of ref) { wantAdd.push(v + 1.25); }
+        expect(far(g.download(yOut, rows * n), wantAdd)).toBeLessThan(0.06);
+    }
 });
