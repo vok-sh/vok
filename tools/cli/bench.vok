@@ -12,8 +12,10 @@ import {setting} from "./settings.vok";
 import {tableLines as table} from "vok/cli";
 import * as Http from "vok/http";
 import {Json, parse} from "vok/json";
+import * as Local from "vok/local";
 import * as Path from "vok/path";
 import * as SignIn from "vok/signin";
+import * as Text from "vok/text";
 import * as TLS from "vok/tls";
 import {programOf} from "./run.vok";
 import {find, synopsis} from "./commands.vok";
@@ -59,15 +61,19 @@ function resolve(all: Vec<string>, arg: string): Option<Vec<string>> {
     if (best === "") { return undefined; }
     return [best, arg === best ? "" : arg.byteSlice(best.byteLength + 1, arg.byteLength)];
 }
-/** The label of the build that a run belongs to: the commit of a checkout, the toolchain id of a release. */
+/** The label of the build that a run belongs to: explicit VOK_BENCH_BUILD, else the commit of a checkout or toolchain id. */
 function build(env: Env, l: Layout): string {
+    const explicit = (setting("VOK_BENCH_BUILD") ?? "").trim();
+    if (explicit !== "") { return explicit; }
     if (!l.checkout) { return env.id; }
     return call("git", ["-C", env.root, "rev-parse", "--short", "HEAD"]).out.trim();
 }
 /** `clean` when the checkout has no uncommitted change to a tracked file outside bench/results, else
- * `changed-HASH`, HASH naming that change (the first 12 hex digits of the SHA-256 of its diff against HEAD); ""
- * outside a checkout. */
+ * `changed-HASH`, HASH naming that change (the first 12 hex digits of the SHA-256 of its diff against HEAD);
+ * respects explicit VOK_BENCH_TREE on hosts outside a checkout. */
 function treeState(env: Env, l: Layout): string {
+    const explicit = (setting("VOK_BENCH_TREE") ?? "").trim();
+    if (explicit !== "") { return explicit; }
     if (!l.checkout) { return ""; }
     const diff = call("git", ["-C", env.root, "diff", "--binary", "HEAD", "--", ".", ":!bench/results"]);
     if (diff.code !== 0) { return "changed"; }
@@ -223,6 +229,148 @@ function asked(site: Site, method: string, path: string, body: bytes): Json thro
     return said;
 }
 
+const MAX_QUEUE: i64 = 1000;
+/** Directory where unsent private runs wait until the benchmark site can be reached again. */
+export function queueDir(): string { const d = (setting("VOK_BENCH_QUEUE") ?? "").trim(); return d !== "" ? d : `${Path.dirname(account().file)}/queue`; }
+function ensureQueueDir(dir: string): void throws string { const o = Local.openPrivateDir(dir, "bench queue"); o.dir.dispose(); sys.changeMode(dir, Local.PRIVATE_DIR_MODE).maybe(); }
+function maybeSite(): Option<Site> {
+    const srv = account();
+    try { const c = SignIn.credentials(srv, ""); return c.token.trim() === "" ? undefined : { address: srv.base.withoutSuffix("/"), token: c.token.trim() }; } catch { return undefined; }
+}
+type PostPrivateResult = { ok: bool; retriable: bool; authFailed: bool; status: i64; id: string; suite: string; changed: bool; error: string; };
+function postPrivate(site: Site, docText: string): PostPrivateResult {
+    try {
+        const a = TLS.fetchUrl("POST", `${site.address}/api/v1/records?visibility=private`, [Http.Header("authorization", `Bearer ${site.token}`), Http.Header("content-type", "application/json"), Http.Header("vokbench-visibility", "private")], utf8(docText), 1048576);
+        const s = parse(string(a.body)).valueOr({ kind: "null" });
+        if (a.status >= 200 && a.status < 300) { return { ok: true, retriable: false, authFailed: false, status: a.status, id: s.field("id").text(), suite: s.field("suite").text(), changed: s.field("changed").booleanOr(a.status === 201), error: "" }; }
+        return { ok: false, retriable: a.status >= 500 || a.status === 429 || a.status === 408, authFailed: a.status === 401 || a.status === 403, status: a.status, id: "", suite: "", changed: false, error: s.field("error").text() !== "" ? s.field("error").text() : `HTTP ${a.status}` };
+    } catch (e: Error) { return { ok: false, retriable: true, authFailed: false, status: 0, id: "", suite: "", changed: false, error: e.message }; }
+}
+function quarantineQueueFile(dir: string, name: string, raw: string, reason: string): bool {
+    const rDir = `${dir}/refused`;
+    try { ensureQueueDir(rDir); Local.writePrivateFile(`${rDir}/${name}`, utf8(raw), true); Local.writePrivateFile(`${rDir}/${name}.reason`, utf8(reason), true); void(sys.removeTree(`${dir}/${name}`).maybe()); return true; } catch { return false; }
+}
+/** Writes DOC to the local offline queue atomically under the shared queue lock (0700 dir, 0600 file, diskRoom check, max 1,000 records). */
+export function enqueueDocument(dir: string, docText: string): string throws string {
+    ensureQueueDir(dir); const lockToken = Local.acquireDirLock(`${dir}/.flush`);
+    try {
+        const data = utf8(docText); const hash = digest(data).byteSlice(0, 16); const existing = entries(dir).filter(n => n.endsWith(".json"));
+        for (const name of existing) { if (name.endsWith(`-${hash}.json`)) { return `${dir}/${name}`; } }
+        if (existing.length >= MAX_QUEUE) { throw `queue full: at most ${MAX_QUEUE} records in ${dir}`; }
+        if (!sys.diskRoom(data.length, dir)) { throw `queue full: not enough disk room in ${dir}`; }
+        const path = `${dir}/${sys.time()}-${hash}.json`;
+        try { Local.writePrivateFile(path, data, true); } catch (e) { throw `cannot write queue file ${path}: ${e.message()}`; }
+        return path;
+    } finally { Local.releaseDirLock(`${dir}/.flush`, lockToken); }
+}
+/** Flushes queued private runs under the shared queue lock; validates JSON locally, 2xx deletes, 401/403/retriable stops without quarantining, other 4xx moves to `refused/`. */
+export function flushQueue(dir: string, site: Site): { sent: i64; left: i64; refused: i64; error: string; } {
+    if (!sys.exists(dir)) { return { sent: 0, left: 0, refused: 0, error: "" }; }
+    let lockToken = "";
+    try { lockToken = Local.acquireDirLock(`${dir}/.flush`); } catch (why) { return { sent: 0, left: entries(dir).filter(n => n.endsWith(".json")).length, refused: 0, error: why }; }
+    try {
+        let files = entries(dir).filter(n => n.endsWith(".json")); files.sort((a, b) => a < b);
+        let sent: i64 = 0; let left: i64 = 0; let refused: i64 = 0; let lastErr = ""; let stopped = false;
+        for (const name of files) {
+            if (stopped) { left += 1; continue; }
+            const path = `${dir}/${name}`; let raw = "";
+            try { raw = string(sys.readFile(path)); } catch (e) { left += 1; lastErr = `${name}: ${e.message()}`; continue; }
+            try { void(Bench.decode(raw)); } catch (why) { if (quarantineQueueFile(dir, name, raw, `local validation failed: ${why}\n`)) { refused += 1; } else { left += 1; } lastErr = `${name}: ${why}`; continue; }
+            const res = postPrivate(site, raw);
+            if (res.ok) { void(sys.removeTree(path).maybe()); sent += 1; continue; }
+            if (res.authFailed || res.retriable) { left += 1; stopped = true; lastErr = res.authFailed ? `HTTP ${res.status}: ${res.error} (run \`vok bench login\` then \`vok bench keep\`)` : res.error; continue; }
+            if (quarantineQueueFile(dir, name, raw, `HTTP ${res.status}: ${res.error}\n`)) { refused += 1; } else { left += 1; }
+            lastErr = `${name}: ${res.error}`;
+        }
+        return { sent, left, refused, error: lastErr };
+    } finally { Local.releaseDirLock(`${dir}/.flush`, lockToken); }
+}
+function queueLocally(dir: string, cleanDoc: string, why: string): i64 {
+    try { console.log(`queued locally (${enqueueDocument(dir, cleanDoc)}): ${why}`); return 0; } catch (err) { complain(`keep: ${err}`); return 1; }
+}
+function sendKeptDocument(cleanDoc: string, dir: string): i64 {
+    const site = maybeSite();
+    if (site === undefined) { return queueLocally(dir, cleanDoc, "not signed in (run `vok bench login` then `vok bench keep`)"); }
+    const res = postPrivate(site!, cleanDoc);
+    if (res.ok) {
+        console.log(`kept private: ${res.suite} (${res.id.byteLength > 12 ? res.id.byteSlice(0, 12) : res.id}${res.changed ? "" : ", already kept"})`);
+        const f = flushQueue(dir, site!); if (f.sent > 0) { console.log(`flushed ${f.sent} queued run(s)${f.left > 0 ? `, ${f.left} remaining` : ""}`); }
+        return 0;
+    }
+    if (res.authFailed || res.retriable) { return queueLocally(dir, cleanDoc, res.authFailed ? `HTTP ${res.status} ${res.error} (run \`vok bench login\` then \`vok bench keep\`)` : res.error); }
+    complain(`keep: ${site!.address} answered ${res.status}: ${res.error}`); return 1;
+}
+/** Filters DOC to the strict structural allow-list and sends it privately, queuing locally if offline, 401/403, or not signed in. */
+export function keepDocument(rawDoc: string, dir: string, note: string = "", host: string = ""): i64 {
+    let parsed: Bench.Published; try { parsed = Bench.decode(rawDoc); } catch (why) { complain(`keep: ${why}`); return 2; }
+    const kept = Bench.keepRecord(parsed, { host: host !== "" ? host : (setting("VOK_BENCH_HOST") ?? ""), note });
+    if (kept.omitted > 0) { console.log(`${kept.omitted} ${kept.omitted === 1 ? "field" : "fields"} not sent`); }
+    if (note !== "") { console.log("note sent as written"); }
+    if (kept.document.suite === "" || kept.document.rows.length === 0) { complain("keep: no valid suite or rows after allow-list filtering"); return 2; }
+    return sendKeptDocument(Bench.encode(kept.document), dir);
+}
+function takeNoteFlag(args: Vec<string>): { rest: Vec<string>; note: string; error: string; } {
+    let rest: Vec<string> = []; let note = ""; let i: i64 = 0;
+    while (i < args.length) {
+        const w = args[i]; i += 1;
+        if (w.startsWith("--note=")) { note = w.byteSlice(7, w.byteLength); }
+        else if (w === "--note") { if (i >= args.length) { return { rest: [], note: "", error: "--note needs a text value" }; } note = args[i]; i += 1; }
+        else { rest.push(w); }
+    }
+    return { rest, note, error: "" };
+}
+function cmdKeep(env: Env, l: Layout, all: Vec<string>, given: Vec<string>): i64 {
+    const dir = queueDir(); const taken = takeNoteFlag(given);
+    if (taken.error !== "") { complain(`keep: ${taken.error}`); return 2; }
+    const pos = taken.rest; const note = taken.note;
+    if (pos.length === 0) {
+        if (note !== "") { complain("keep: --note requires a file or suite"); return 2; }
+        const site = maybeSite(); if (site === undefined) { complain(`keep: not signed in (${sys.exists(dir) ? entries(dir).filter(n => n.endsWith(".json")).length : 0} queued in ${dir})`); return 2; }
+        const r = flushQueue(dir, site!); if (r.sent === 0 && r.left === 0 && r.refused === 0) { console.log("queue is empty"); return 0; }
+        console.log(`flushed ${r.sent} queued run(s), ${r.left} remaining${r.refused > 0 ? `, ${r.refused} refused` : ""}${r.error !== "" ? ` (${r.error})` : ""}`);
+        return r.left > 0 || r.refused > 0 ? 1 : 0;
+    }
+    const first = pos[0];
+    if (sys.exists(first) && kind(first) === "file") { try { return keepDocument(string(sys.readFile(first)), dir, note); } catch (e) { complain(`keep: ${e.message()}`); return 1; } }
+    const rep = setting("VOK_BENCH_REPORTED") ?? ""; if (rep === "") { complain(`keep: ${first} is not a file; pass a JSON file or set VOK_BENCH_REPORTED=FILE`); return 2; }
+    const pair = resolve(all, first); if (pair === undefined) { complain(`keep: ${first} is not a suite`); return 2; }
+    using tmpDir = sys.temporaryDir()!; const outPath = `${tmpDir.temporaryPath()!}/keep-${sys.time()}.json`;
+    const ownEnv = [`VOK_BENCH_RESULTS=${l.results}`, `VOK_BENCH_BUILD=${build(env, l)}`, `VOK_BENCH_TREE=${treeState(env, l)}`, `VOK_BENCH_REPORTED=${rep}`, `VOK_BENCH_KEEP_FILE=${outPath}`, `VOK_BENCH_HOST=${setting("VOK_BENCH_HOST") ?? ""}`, `VOK_BENCH_NOTE=${note}`, `VOK_BENCH_SUITES=${l.suites}`, `VOK_CLI=${env.root}/bin/vok`];
+    const code = attached(programOf(env, `${l.suites}/${pair[0]}/suite.vok`), pair[1] !== "" ? ["keep", pair[1]] : ["keep"], ownEnv);
+    if (code !== 0 || !sys.exists(outPath)) { return code !== 0 ? code : 1; }
+    try { const doc = string(sys.readFile(outPath)); void(sys.removeTree(outPath).maybe()); return sendKeptDocument(doc, dir); } catch (e) { complain(`keep: ${e.message()}`); return 1; }
+}
+type LogArgs = { suite: string; machine: string; model: string; since: string; visibility: string; limit: string; json: bool; error: string; };
+export function parseLogArgs(given: Vec<string>): LogArgs {
+    let out: LogArgs = { suite: "", machine: "", model: "", since: "", visibility: "", limit: "", json: false, error: "" }; let i: i64 = 0;
+    while (i < given.length) {
+        const w = given[i]; i += 1;
+        if (w === "--json") { out.json = true; continue; }
+        if (!w.startsWith("-")) { if (out.suite === "") { out.suite = w; } continue; }
+        const eq = w.byteIndexOf("="); const name = eq > 0 ? w.byteSlice(0, eq) : w;
+        const val = eq > 0 ? w.byteSlice(eq + 1, w.byteLength) : (i < given.length ? given[i] : "");
+        if (eq < 0 && i < given.length) { i += 1; }
+        if (name === "--machine") { out.machine = val; } else if (name === "--model") { out.model = val; } else if (name === "--since") { out.since = val; } else if (name === "--visibility") { out.visibility = val; } else if (name === "--limit") { out.limit = val; } else { out.error = `log: unknown option ${w}`; return out; }
+    }
+    return out;
+}
+function cmdLog(given: Vec<string>): i64 {
+    const p = parseLogArgs(given); if (p.error !== "") { complain(p.error); return 2; }
+    const site = maybeSite(); if (site === undefined) { complain("log: sign in first with `vok bench login` or set VOK_BENCH_TOKEN"); return 2; }
+    const dir = queueDir(); if (sys.exists(dir)) { void(flushQueue(dir, site!)); }
+    const params = [["suite", p.suite], ["machine", p.machine], ["model", p.model], ["since", p.since], ["visibility", p.visibility], ["limit", p.limit]].filter(kv => kv[1] !== "").map(kv => `${kv[0]}=${Http.encode(kv[1])}`);
+    let said: Json; try { said = asked(site!, "GET", `log${params.length > 0 ? `?${params.join("&")}` : ""}`, b""); } catch (why: string) { complain(`log: ${why}`); return 1; }
+    if (p.json) { console.log(JSON.stringify(said)); return 0; }
+    const list = said.field("entries").list(); if (list.length === 0) { console.log("no benchmark history matched"); return 0; }
+    let rows: Vec<Vec<string>> = [["DATE", "VIS", "BUILD", "SUITE/ITEM", "MACHINE", "VALUE", "VS PREV", "VS BEST"]];
+    for (const e of list) {
+        const b = e.field("build").text(); const mod = e.field("model").text(); const pv = e.field("d_prev_pct").numberOr(0.0); const comp = e.field("best_comp").text(); const vb = e.field("vs_best").numberOr(0.0);
+        rows.push([e.field("date").text(), e.field("vis").text() === "private" ? "priv" : "pub", b !== "" ? b : "—", `${e.field("suite").text()}/${e.field("item").text()}${mod !== "" ? ` (${mod})` : ""}`, e.field("machine").text(), `${e.field("subject").text()} ${Bench.format(e.field("val").numberOr(0.0), e.field("unit").text())}`, e.get("d_prev_pct") !== undefined ? `${pv > 0.0 ? "+" : ""}${Text.fixed(pv, 1)}%` : "—", comp !== "" && vb > 0.0 ? `${Text.fixed(vb, 2)}× ${comp}` : "—"]);
+    }
+    for (const line of table(rows, "")) { console.log(line); }
+    return 0;
+}
+
 /** The modules that the source TEXT imports or re-exports: the last words of an import, which can be of more lines. */
 function imported(text: string): Vec<string> {
     const lines = text.split("\n").filter(line => line.startsWith("import ") || line.startsWith("export ") || line.startsWith("} from "));
@@ -315,7 +463,9 @@ export function checkoutLayout(root: string): Layout {
     return { suites: `${root}/bench`, results: `${root}/bench/results`, checkout: true };
 }
 
-/** The words after the verb: ids name items or suites, and the flags, which all take a value, go to every suite as they are.
+const BOOL_FLAGS: Vec<string> = ["--keep", "--json"];
+
+/** The words after the verb: ids name items or suites, and the flags go to every suite as they are.
  * What follows `--` is a suite's own, and goes to it after the flags. */
 export function wordsOf(given: Vec<string>): { ids: Vec<string>; flags: Vec<string>; } {
     let ids: Vec<string> = [];
@@ -327,7 +477,7 @@ export function wordsOf(given: Vec<string>): { ids: Vec<string>; flags: Vec<stri
         index += 1;
         if (!word.startsWith("-")) { ids.push(word); continue; }
         flags.push(word);
-        if (!word.includes("=") && index < given.length) { flags.push(given[index]); index += 1; }
+        if (!word.includes("=") && !BOOL_FLAGS.includes(word) && index < given.length) { flags.push(given[index]); index += 1; }
     }
     return { ids, flags };
 }
@@ -351,6 +501,8 @@ export function benchCommand(env: Env, given: Vec<string>): i64 {
     if (verb === "login") { return login(); }
     if (verb === "logout") { return logout(); }
     if (verb === "publish") { return publish(env, given.slice(1, given.length)); }
+    if (verb === "keep") { return cmdKeep(env, l, all, given.slice(1, given.length)); }
+    if (verb === "log") { return cmdLog(given.slice(1, given.length)); }
     // A published row names the commit that reproduces it. Record merges a lines file only (Bench.headOf): the one a
     // benchmark host wrote (VOK_BENCH_REPORTED), or the one this run writes, whose head is this checkout.
     const reportedFile = setting("VOK_BENCH_REPORTED") ?? "";
@@ -372,8 +524,10 @@ export function benchCommand(env: Env, given: Vec<string>): i64 {
         const refused = reproducible(env, commit);
         if (refused !== "") { complain(`record: ${refused}`); return 2; }
     }
-    const words = wordsOf(given.slice(1, given.length));
-    const wanted = words.ids; const flags = words.flags;
+    const words = wordsOf(given.slice(1, given.length)); const wanted = words.ids; const doKeep = words.flags.includes("--keep");
+    const taken = takeNoteFlag(words.flags.filter(f => f !== "--keep"));
+    if (taken.error !== "" || (taken.note !== "" && !doKeep)) { complain(taken.error !== "" ? taken.error : "--note requires --keep"); return 2; }
+    const flags = taken.rest; const keepNote = taken.note;
     if (wanted.length === 0) { usage(line); }
     // Group the items by suite, in the order they were named.
     let order: Vec<string> = [];
@@ -411,6 +565,16 @@ export function benchCommand(env: Env, given: Vec<string>): i64 {
         if (verb === "record" && reportedFile === "" && l.checkout) {
             sys.makeDirectories(`${env.root}/build/bench`)!;
             own.push(`VOK_BENCH_LINES=${env.root}/build/bench/${order[i].replaceAll("/", "-")}.lines`);
+        }
+        if (doKeep && (verb === "run" || verb === "compare")) {
+            using keepDir = sys.temporaryDir()!;
+            const keepPath = `${keepDir.temporaryPath()!}/keep-${order[i].replaceAll("/", "-")}-${sys.time()}.json`;
+            own.push(`VOK_BENCH_KEEP_FILE=${keepPath}`); own.push(`VOK_BENCH_HOST=${setting("VOK_BENCH_HOST") ?? ""}`);
+            if (keepNote !== "") { own.push(`VOK_BENCH_NOTE=${keepNote}`); }
+            const code = attached(program, args, own);
+            if (sys.exists(keepPath)) { try { const kCode = sendKeptDocument(string(sys.readFile(keepPath)), queueDir()); if (kCode !== 0 && status === 0) { status = kCode; } } catch (e) { complain(`keep: ${e.message()}`); } }
+            if (code !== 0 && status === 0) { status = code; }
+            continue;
         }
         const code = attached(program, args, own);
         if (code !== 0 && status === 0) { status = code; }
