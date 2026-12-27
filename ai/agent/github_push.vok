@@ -1,0 +1,1712 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/agent/github_push: Host-side GitHub Smart-HTTP proxy and in-sandbox loopback bridge for
+// `vok agent mcp --github-push`. Keeps GitHub credentials strictly on the host (fetched via the host's
+// configured `git credential fill` helper from an isolated empty directory), restricts traffic to the four
+// Git Smart-HTTP endpoints (optionally scoped to the workspace's GitHub remotes), and enforces refusal of
+// pushes to `main`/`master`, ref deletions, non-branch refs, and force pushes (non-fast-forward) on the host.
+import * as Compress from "vok/compress";
+import * as Crypto from "vok/crypto";
+import * as Http from "vok/http";
+import * as Json from "vok/json";
+import * as Memory from "vok/memory";
+import * as Path from "vok/path";
+import * as Task from "vok/task";
+import * as Text from "vok/text";
+import * as Tls from "vok/tls";
+import {Listener, Stream, spawnOptions} from "vok/system";
+
+/** Maximum accepted `git-receive-pack` request body (raw or gunzipped): 32 MiB. */
+const MAX_RECEIVE_PACK_BYTES: i64 = 33554432;
+/** Maximum accepted `git-upload-pack` request body: 8 MiB. */
+const MAX_UPLOAD_PACK_REQ_BYTES: i64 = 8388608;
+/** Maximum accepted `info/refs` response body for `git-receive-pack` cap rewriting: 16 MiB. */
+const MAX_INFO_REFS_BYTES: i64 = 16777216;
+/** Maximum unpacked + delta-reconstructed bytes during PACK verification: 64 MiB. */
+const MAX_PACK_UNPACKED_BYTES: i64 = 67108864;
+/** Maximum objects allowed in a single pushed PACK. */
+const MAX_PACK_OBJECTS: i64 = 20000;
+/** Maximum delta chain depth during PACK verification. */
+const MAX_DELTA_DEPTH: i64 = 50;
+/** Maximum Git pkt-line length (Git `LARGE_PACKET_MAX`). */
+const MAX_PKT_LINE_BYTES: i64 = 65520;
+/** Maximum accepted refname byte length in receive-pack commands. */
+const MAX_REFNAME_BYTES: i64 = 1024;
+/** Maximum ref update commands in one `git-receive-pack` POST. */
+const MAX_PUSH_COMMANDS: i64 = 32;
+/** Per-POST budget for upstream compare API ancestry checks. */
+const MAX_COMPARE_CHECKS: i64 = 4;
+/** Maximum concurrent HTTP requests per workspace host proxy. */
+const MAX_CONCURRENT_REQUESTS: i64 = 4;
+/** Maximum concurrent HTTP requests per in-sandbox loopback bridge. */
+const MAX_BRIDGE_CONCURRENT: i64 = 4;
+/** Upstream Git Smart-HTTP stream read/write timeout (60 s). */
+const UPSTREAM_TIMEOUT_MS: i64 = 60000;
+/** Upstream GitHub Compare API stream timeout (30 s). */
+const COMPARE_TIMEOUT_MS: i64 = 30000;
+/** Short-TTL host credential cache duration (30 s, wiped on close or upstream 401). */
+const CRED_CACHE_TTL_MS: i64 = 30000;
+/** Maximum credential-helper stdout size. */
+const MAX_CRED_OUT_BYTES: i64 = 8192;
+/** Maximum GitHub REST API JSON response size (compare / repo metadata). */
+const MAX_COMPARE_BODY_BYTES: i64 = 1048576;
+/** Short-TTL cache duration for resolved repository default branches (60 s). */
+const DEFAULT_BRANCH_TTL_MS: i64 = 60000;
+
+const PROXY_HEADER = "x-vok-github-proxy";
+const WORKER_GITCONFIG = "/tmp/.vok-github.gitconfig";
+
+/** Options for opening one per-workspace host-side GitHub proxy. */
+export type ProxyOptions = {
+    /** Required lowercase `owner/repo` allowlist derived from the workspace's host git config; empty fails closed. */
+    allowedRepos?: Vec<string>;
+    /** Library-only test override for Git Smart-HTTP upstream origin (default `https://github.com`). */
+    upstream?: string;
+    /** Library-only test override for GitHub REST API origin (default `https://api.github.com`). */
+    apiUpstream?: string;
+    /** Library-only test override for host `GIT_CONFIG_GLOBAL` passed to `git credential fill`. */
+    gitConfigGlobal?: string;
+};
+
+/** Running host-side Unix-socket proxy handle. */
+export type Proxy = {
+    socketPath: string;
+    close: () => void;
+    closeAsync: () => void;
+};
+
+/** Running in-sandbox loopback bridge handle. */
+export type WorkerBridge = {
+    port: i64;
+    close: () => void;
+};
+
+/** Parsed and validated Git Smart-HTTP route. */
+export type GitRoute = {
+    kind: string; // "info-upload" | "info-receive" | "upload-pack" | "receive-pack"
+    owner: string;
+    repoRaw: string;
+    repoBase: string;
+    repoKey: string;
+    target: string;
+};
+
+/** One parsed ref-update command from a `git-receive-pack` POST. */
+export type PushCommand = {
+    oldOid: string;
+    newOid: string;
+    refname: string;
+};
+
+/** Parsed `git-receive-pack` command list and trailing PACK offset. */
+export type ParsedReceivePack = {
+    commands: Vec<PushCommand>;
+    caps: Vec<string>;
+    oidHexLen: i64;
+    packOffset: i64;
+};
+
+/** Verified commit graph extracted from a pushed PACK v2 stream. */
+export type PackGraph = {
+    commits: Map<string, Vec<string>>;
+    nonCommits: Vec<string>;
+};
+
+/** Validated GitHub remote extracted from a host git config. */
+export type GithubRemote = {
+    name: string;
+    url: string;
+    repoKey: string;
+};
+
+// ---- Route, Repo & Refname Validation ---------------------------------------------------------------------------
+
+function isAsciiAlphaNum(b: u8): bool {
+    return (b >= 48u && b <= 57u) || (b >= 65u && b <= 90u) || (b >= 97u && b <= 122u);
+}
+
+function isSafeSegment(seg: string, maxLen: i64): bool {
+    if (seg === "" || seg.byteLength > maxLen || seg === "." || seg === ".." || seg.startsWith("-")) { return false; }
+    for (let i: i64 = 0; i < seg.byteLength; i += 1) {
+        const b = seg.byteAt(i);
+        if (!isAsciiAlphaNum(b) && b !== 45u && b !== 46u && b !== 95u) { return false; }
+    }
+    return true;
+}
+
+/** Strips at most one trailing `.git` suffix from a repository segment. */
+export function stripSingleDotGit(repo: string): string {
+    return repo.endsWith(".git") && repo.byteLength > 4 ? repo.byteSlice(0, repo.byteLength - 4) : repo;
+}
+
+/** Validates and lowercases a single `owner/repo` allowlist key (returns `""` if invalid). */
+export function normalizeRepoKey(rawKey: string): string {
+    const clean = rawKey.trim();
+    const slash = clean.byteIndexOf("/");
+    if (slash <= 0 || clean.byteIndexOf("/", slash + 1) >= 0) { return ""; }
+    const owner = clean.byteSlice(0, slash);
+    const repoBase = stripSingleDotGit(clean.byteSlice(slash + 1, clean.byteLength));
+    if (!isSafeSegment(owner, 64) || !isSafeSegment(repoBase, 124)) { return ""; }
+    return `${owner.asciiLowerCase()}/${repoBase.asciiLowerCase()}`;
+}
+
+/** Parses and validates a GitHub HTTPS or SSH remote URL into canonical `https://github.com/<owner>/<repo>.git`
+ * (rejecting embedded credentials, non-GitHub hosts, query/fragment, or unsafe segments). */
+export function normalizeGithubRepoUrl(rawUrl: string): Option<{ url: string; repoKey: string; }> {
+    const clean = rawUrl.trim();
+    const lower = clean.asciiLowerCase();
+    let rest = "";
+    if (lower.startsWith("https://github.com/")) {
+        rest = clean.byteSlice(19, clean.byteLength);
+        if (rest.includes("@")) { return undefined; }
+    } else if (lower.startsWith("https://github.com:443/")) {
+        rest = clean.byteSlice(23, clean.byteLength);
+        if (rest.includes("@")) { return undefined; }
+    } else if (lower.startsWith("git@github.com:")) {
+        rest = clean.byteSlice(15, clean.byteLength);
+    } else if (lower.startsWith("ssh://git@github.com/")) {
+        rest = clean.byteSlice(21, clean.byteLength);
+    } else if (lower.startsWith("ssh://git@github.com:22/")) {
+        rest = clean.byteSlice(24, clean.byteLength);
+    } else {
+        return undefined;
+    }
+    if (rest.endsWith("/")) { rest = rest.byteSlice(0, rest.byteLength - 1); }
+    const slash = rest.byteIndexOf("/");
+    if (slash <= 0 || rest.byteIndexOf("/", slash + 1) >= 0) { return undefined; }
+    const owner = rest.byteSlice(0, slash);
+    const repoRaw = rest.byteSlice(slash + 1, rest.byteLength);
+    const repoBase = stripSingleDotGit(repoRaw);
+    if (!isSafeSegment(owner, 64) || !isSafeSegment(repoRaw, 128) || !isSafeSegment(repoBase, 124)) {
+        return undefined;
+    }
+    return {
+        url: `https://github.com/${owner}/${repoBase}.git`,
+        repoKey: `${owner.asciiLowerCase()}/${repoBase.asciiLowerCase()}`
+    };
+}
+
+/** Parses a git-config value, stripping unquoted inline `#`/`;` comments and unquoting `"..."` values. */
+function parseGitConfigValue(rawVal: string): string {
+    const s = rawVal.trim();
+    let out = b"";
+    let inQuotes = false;
+    let i: i64 = 0;
+    while (i < s.byteLength) {
+        const b = s.byteAt(i);
+        if (inQuotes) {
+            if (b === 92u && i + 1 < s.byteLength) {
+                const next = s.byteAt(i + 1);
+                out.push(next);
+                i += 2;
+                continue;
+            }
+            if (b === 34u) { inQuotes = false; i += 1; continue; }
+            out.push(b);
+            i += 1;
+        } else {
+            if (b === 35u || b === 59u) { break; }
+            if (b === 34u) { inQuotes = true; i += 1; continue; }
+            out.push(b);
+            i += 1;
+        }
+    }
+    return out.isUtf8(0, out.length) ? string(out).trim() : "";
+}
+
+/** Extracts validated credential-free GitHub remotes from a host git config text. */
+export function extractGithubRemotes(configText: string): Vec<GithubRemote> {
+    let out: Vec<GithubRemote> = [];
+    let seenNames: Vec<string> = [];
+    let currentRemote = "";
+    for (const rawLine of configText.split("\n")) {
+        const line = rawLine.trim();
+        if (line === "" || line.startsWith("#") || line.startsWith(";")) { continue; }
+        if (line.startsWith("[")) {
+            const closeBracket = line.byteIndexOf("]");
+            if (closeBracket <= 0) { continue; }
+            currentRemote = "";
+            const inner = line.byteSlice(1, closeBracket).trim();
+            const innerLower = inner.asciiLowerCase();
+            if (innerLower.startsWith("remote ") || innerLower.startsWith("remote\t")) {
+                const rest = inner.byteSlice(7, inner.byteLength).trim();
+                if (rest.startsWith("\"") && rest.endsWith("\"") && rest.byteLength > 2) {
+                    const name = rest.byteSlice(1, rest.byteLength - 1);
+                    if (isSafeSegment(name, 64)) { currentRemote = name; }
+                }
+            }
+            continue;
+        }
+        if (currentRemote === "") { continue; }
+        const eq = line.byteIndexOf("=");
+        if (eq <= 0) { continue; }
+        const key = line.byteSlice(0, eq).trim().asciiLowerCase();
+        if (key !== "url") { continue; }
+        if (seenNames.includes(currentRemote)) { continue; }
+        const val = parseGitConfigValue(line.byteSlice(eq + 1, line.byteLength));
+        const norm = normalizeGithubRepoUrl(val);
+        if (norm !== undefined) {
+            seenNames.push(currentRemote);
+            out.push({ name: currentRemote, url: norm!.url, repoKey: norm!.repoKey });
+        }
+    }
+    return out;
+}
+
+/** Validates an incoming HTTP method, target, and content-type against the strict 4-route Git Smart-HTTP allowlist
+ * (fails closed when ALLOWEDREPOS is empty). */
+export function parseGitRoute(
+    method: string, rawTarget: string, contentType: string, allowedRepos: Vec<string>
+): Option<GitRoute> {
+    if (allowedRepos.length === 0) { return undefined; }
+    if (!rawTarget.startsWith("/") || rawTarget.startsWith("//")) { return undefined; }
+    for (let i: i64 = 0; i < rawTarget.byteLength; i += 1) {
+        const b = rawTarget.byteAt(i);
+        if (b <= 32u || b === 127u || b === 37u || b === 92u || b === 35u) { return undefined; }
+    }
+    const qAt = rawTarget.byteIndexOf("?");
+    const pathPart = qAt >= 0 ? rawTarget.byteSlice(0, qAt) : rawTarget;
+    const queryPart = qAt >= 0 ? rawTarget.byteSlice(qAt + 1, rawTarget.byteLength) : "";
+    const parts = pathPart.withoutPrefix("/").split("/");
+    if (parts.length < 3 || parts.length > 4) { return undefined; }
+    const owner = parts[0];
+    const repoRaw = parts[1];
+    const repoBase = stripSingleDotGit(repoRaw);
+    if (!isSafeSegment(owner, 64) || !isSafeSegment(repoRaw, 128) || !isSafeSegment(repoBase, 124)) {
+        return undefined;
+    }
+    const repoKey = `${owner.asciiLowerCase()}/${repoBase.asciiLowerCase()}`;
+    if (!allowedRepos.includes(repoKey)) { return undefined; }
+    const ct = contentType.split(";")[0].trim().asciiLowerCase();
+    if (method === "GET") {
+        if (parts.length !== 4 || parts[2] !== "info" || parts[3] !== "refs") { return undefined; }
+        if (queryPart === "service=git-upload-pack") {
+            return { kind: "info-upload", owner, repoRaw, repoBase, repoKey, target: `/${owner}/${repoRaw}/info/refs?service=git-upload-pack` };
+        }
+        if (queryPart === "service=git-receive-pack") {
+            return { kind: "info-receive", owner, repoRaw, repoBase, repoKey, target: `/${owner}/${repoRaw}/info/refs?service=git-receive-pack` };
+        }
+        return undefined;
+    }
+    if (method === "POST") {
+        if (qAt >= 0 || parts.length !== 3) { return undefined; }
+        if (parts[2] === "git-upload-pack" && ct === "application/x-git-upload-pack-request") {
+            return { kind: "upload-pack", owner, repoRaw, repoBase, repoKey, target: `/${owner}/${repoRaw}/git-upload-pack` };
+        }
+        if (parts[2] === "git-receive-pack" && ct === "application/x-git-receive-pack-request") {
+            return { kind: "receive-pack", owner, repoRaw, repoBase, repoKey, target: `/${owner}/${repoRaw}/git-receive-pack` };
+        }
+        return undefined;
+    }
+    return undefined;
+}
+
+/** Validates a refname strictly as a branch under `refs/heads/` using `git check-ref-format` rules,
+ * refusing `main`, `master`, and any extra protected default branch names (lowercase). */
+export function validateBranchRef(refname: string, extraProtected: Vec<string> = []): string {
+    if (!refname.startsWith("refs/heads/")) {
+        return "only branch pushes under refs/heads/ are allowed";
+    }
+    const branch = refname.withoutPrefix("refs/heads/");
+    if (branch === "" || branch.byteLength > 256 || branch.endsWith("/") || branch.endsWith(".")) {
+        return "invalid branch name";
+    }
+    if (branch.includes("..") || branch.includes("//") || branch.includes("@{")) {
+        return "invalid branch name";
+    }
+    for (let i: i64 = 0; i < branch.byteLength; i += 1) {
+        const b = branch.byteAt(i);
+        if (b <= 32u || b === 127u || b === 126u || b === 94u || b === 58u || b === 63u
+            || b === 42u || b === 91u || b === 92u) {
+            return "invalid branch name";
+        }
+    }
+    for (const seg of branch.split("/")) {
+        if (seg === "" || seg.startsWith(".") || seg.endsWith(".") || seg.endsWith(".lock")) {
+            return "invalid branch name";
+        }
+    }
+    const lower = branch.asciiLowerCase();
+    if (lower === "main" || lower === "master" || extraProtected.includes(lower)) {
+        return `push to ${lower} is not allowed`;
+    }
+    return "";
+}
+
+function isLowerHex(s: string): bool {
+    if (s === "") { return false; }
+    for (let i: i64 = 0; i < s.byteLength; i += 1) {
+        const b = s.byteAt(i);
+        if (!((b >= 48u && b <= 57u) || (b >= 97u && b <= 102u))) { return false; }
+    }
+    return true;
+}
+
+function isAllZeros(s: string): bool {
+    for (let i: i64 = 0; i < s.byteLength; i += 1) {
+        if (s.byteAt(i) !== 48u) { return false; }
+    }
+    return s.byteLength > 0;
+}
+
+function parseHex4(data: bytes, at: i64): i64 {
+    if (at + 4 > data.length) { return -1; }
+    let v: i64 = 0;
+    for (let k: i64 = 0; k < 4; k += 1) {
+        const b = data[at + k];
+        let d: i64 = -1;
+        if (b >= 48u && b <= 57u) { d = i64(b - 48u); }
+        else if (b >= 97u && b <= 102u) { d = i64(b - 87u); }
+        else { return -1; }
+        v = (v << 4) | d;
+    }
+    return v;
+}
+
+function formatPktLine(payload: bytes): bytes {
+    const len = payload.length + 4;
+    const hex = Text.radix(u64(len), 16);
+    const pad = hex.byteLength < 4 ? "0".repeat(4 - hex.byteLength) : "";
+    return utf8(`${pad}${hex}`) + payload;
+}
+
+// ---- Smart-HTTP Pkt-Line Rewriting & Parsing --------------------------------------------------------------------
+
+/** Strips `thin-pack`, `push-options`, and `push-cert` capabilities from `GET /info/refs?service=git-receive-pack`
+ * responses, recalculating exact 4-hex pkt-line lengths. */
+export function stripReceivePackCaps(raw: bytes): bytes throws string {
+    let out = b"";
+    let at: i64 = 0;
+    let stripped = false;
+    while (at < raw.length) {
+        const n = parseHex4(raw, at);
+        if (n < 0) { throw "malformed info/refs pkt-line"; }
+        if (n === 0 || n === 1 || n === 2) {
+            out += raw.slice(at, at + 4);
+            at += 4;
+            continue;
+        }
+        if (n < 4 || n > MAX_PKT_LINE_BYTES || at + n > raw.length) { throw "truncated info/refs pkt-line"; }
+        const payload = raw.slice(at + 4, at + n);
+        at += n;
+        let nulAt: i64 = -1;
+        if (!stripped) {
+            for (let j: i64 = 0; j < payload.length; j += 1) {
+                if (payload[j] === 0u) { nulAt = j; break; }
+            }
+        }
+        if (nulAt >= 0) {
+            stripped = true;
+            const head = payload.slice(0, nulAt);
+            let tail = payload.slice(nulAt + 1, payload.length);
+            const hasNl = tail.length > 0 && tail[tail.length - 1] === 10u;
+            if (hasNl) { tail = tail.slice(0, tail.length - 1); }
+            if (!tail.isUtf8(0, tail.length)) { throw "invalid capability encoding"; }
+            let kept: Vec<string> = [];
+            for (const cap of string(tail).split(" ")) {
+                if (cap === "" || cap === "thin-pack" || cap === "push-options"
+                    || cap === "push-cert" || cap.startsWith("push-cert=")) { continue; }
+                kept.push(cap);
+            }
+            let rebuilt = head;
+            rebuilt.push(0u);
+            rebuilt += utf8(kept.join(" "));
+            if (hasNl) { rebuilt.push(10u); }
+            if (rebuilt.length + 4 > 65520) { throw "capability line too long"; }
+            out += formatPktLine(rebuilt);
+        } else {
+            out += formatPktLine(payload);
+        }
+    }
+    return out;
+}
+
+function isAllowedClientCap(cap: string): bool {
+    if (cap === "report-status" || cap === "report-status-v2" || cap === "side-band-64k"
+        || cap === "quiet" || cap === "atomic" || cap === "ofs-delta") { return true; }
+    if (cap === "object-format=sha1" || cap === "object-format=sha256") { return true; }
+    if (cap.startsWith("agent=") && cap.byteLength <= 128) {
+        for (let i: i64 = 6; i < cap.byteLength; i += 1) {
+            const b = cap.byteAt(i);
+            if (b <= 32u || b === 127u) { return false; }
+        }
+        return true;
+    }
+    return false;
+}
+
+/** Strictly parses `git-receive-pack` command pkt-lines up to the `0000` flush-pkt, rejecting unknown capabilities,
+ * `push-cert`, `push-options`, duplicate refs, and malformed lines. */
+export function parseReceivePackCommands(body: bytes): ParsedReceivePack throws string {
+    let commands: Vec<PushCommand> = [];
+    let seenRefs: Vec<string> = [];
+    let caps: Vec<string> = [];
+    let oidHexLen: i64 = 0;
+    let at: i64 = 0;
+    let sawFlush = false;
+    while (at < body.length) {
+        const n = parseHex4(body, at);
+        if (n < 0) { throw "malformed receive-pack pkt-line"; }
+        if (n === 0) {
+            at += 4;
+            sawFlush = true;
+            break;
+        }
+        if (n < 4 || n > MAX_PKT_LINE_BYTES || at + n > body.length) { throw "invalid receive-pack pkt-line length"; }
+        if (commands.length >= MAX_PUSH_COMMANDS) { throw "too many ref updates in one push"; }
+        let payload = body.slice(at + 4, at + n);
+        at += n;
+        let nulAt: i64 = -1;
+        for (let j: i64 = 0; j < payload.length; j += 1) {
+            if (payload[j] === 0u) { nulAt = j; break; }
+        }
+        let cmdBytes = payload;
+        if (nulAt >= 0) {
+            if (commands.length !== 0) { throw "unexpected capability list after first command"; }
+            cmdBytes = payload.slice(0, nulAt);
+            let capBytes = payload.slice(nulAt + 1, payload.length);
+            if (capBytes.length > 0 && capBytes[capBytes.length - 1] === 10u) {
+                capBytes = capBytes.slice(0, capBytes.length - 1);
+            }
+            if (!capBytes.isUtf8(0, capBytes.length)) { throw "invalid receive-pack capabilities"; }
+            for (const c of string(capBytes).split(" ")) {
+                if (c === "") { continue; }
+                if (!isAllowedClientCap(c)) { throw `unsupported receive-pack capability: ${c}`; }
+                if (!caps.includes(c)) { caps.push(c); }
+            }
+        } else if (cmdBytes.length > 0 && cmdBytes[cmdBytes.length - 1] === 10u) {
+            cmdBytes = cmdBytes.slice(0, cmdBytes.length - 1);
+        }
+        if (!cmdBytes.isUtf8(0, cmdBytes.length)) { throw "invalid receive-pack command encoding"; }
+        const line = string(cmdBytes);
+        const s1 = line.byteIndexOf(" ");
+        const s2 = s1 > 0 ? line.byteIndexOf(" ", s1 + 1) : -1;
+        if (s1 <= 0 || s2 <= s1 + 1 || s2 + 1 >= line.byteLength) {
+            throw "malformed receive-pack command";
+        }
+        const oldOid = line.byteSlice(0, s1);
+        const newOid = line.byteSlice(s1 + 1, s2);
+        const refname = line.byteSlice(s2 + 1, line.byteLength);
+        if (refname.byteLength > MAX_REFNAME_BYTES) { throw "refname too long"; }
+        if ((oldOid.byteLength !== 40 && oldOid.byteLength !== 64)
+            || newOid.byteLength !== oldOid.byteLength
+            || !isLowerHex(oldOid) || !isLowerHex(newOid)) {
+            throw "invalid object id in receive-pack command";
+        }
+        if (oidHexLen === 0) { oidHexLen = oldOid.byteLength; }
+        else if (oidHexLen !== oldOid.byteLength) { throw "inconsistent object id length"; }
+        if (seenRefs.includes(refname)) { throw "duplicate ref update in push"; }
+        seenRefs.push(refname);
+        commands.push({ oldOid, newOid, refname });
+    }
+    if (!sawFlush || commands.length === 0) { throw "empty or unterminated receive-pack command list"; }
+    if (caps.includes("object-format=sha256") && oidHexLen !== 64) { throw "object-format mismatch"; }
+    if (caps.includes("object-format=sha1") && oidHexLen !== 40) { throw "object-format mismatch"; }
+    return { commands, caps, oidHexLen, packOffset: at };
+}
+
+function truncateUtf8(s: string, maxBytes: i64): string {
+    if (s.byteLength <= maxBytes) { return s; }
+    let end = maxBytes;
+    while (end > 0 && (s.byteAt(end) & 192u) === 128u) { end -= 1; }
+    return s.byteSlice(0, end);
+}
+
+/** Builds a clean Git Smart-HTTP refusal (`200 OK` `report-status` / `side-band-64k` when negotiated, else `403`). */
+export function buildRefusalResponse(
+    commands: Vec<PushCommand>, caps: Vec<string>, reason: string
+): Http.Response {
+    const rawReason = reason.replaceAll("\r", " ").replaceAll("\n", " ").trim();
+    const cleanReason = truncateUtf8(rawReason, 512);
+    const wantsReport = caps.includes("report-status") || caps.includes("report-status-v2");
+    if (!wantsReport || commands.length === 0) {
+        return Http.text(Http.STATUS_FORBIDDEN, `refused: ${cleanReason}\n`);
+    }
+    let report = formatPktLine(utf8("unpack ok\n"));
+    for (const cmd of commands) {
+        const cleanRef = cmd.refname.replaceAll("\r", "").replaceAll("\n", "");
+        const safeRef = truncateUtf8(cleanRef, MAX_REFNAME_BYTES);
+        report += formatPktLine(utf8(`ng ${safeRef} ${cleanReason}\n`));
+    }
+    report += b"0000";
+    let body = report;
+    if (caps.includes("side-band-64k")) {
+        let sb = b"";
+        let msg = b"";
+        msg.push(2u);
+        msg += utf8(`refused: ${cleanReason}\n`);
+        sb += formatPktLine(msg);
+        let at: i64 = 0;
+        while (at < report.length) {
+            const end = Math.minI64(report.length, at + 65000);
+            let band1 = b"";
+            band1.push(1u);
+            band1 += report.slice(at, end);
+            sb += formatPktLine(band1);
+            at = end;
+        }
+        sb += b"0000";
+        body = sb;
+    }
+    return Http.Response(Http.STATUS_OK, [
+        Http.Header("content-type", "application/x-git-receive-pack-result"),
+        Http.Header("cache-control", "no-cache")
+    ], body);
+}
+
+// ---- Pure-Vok PACK v2 Verification & Canonical Commit Graph Extraction ------------------------------------------
+
+type RawPackEntry = {
+    offset: i64;
+    kind: i64; // 1=commit, 2=tree, 3=blob, 4=tag, 6=ofs_delta, 7=ref_delta
+    data: bytes;
+    baseOffset: i64;
+    baseOid: string;
+};
+
+type ResolvedObj = {
+    kind: i64;
+    data: bytes;
+    oid: string;
+    depth: i64;
+};
+
+function objectTypeName(kind: i64): string {
+    if (kind === 1) { return "commit"; }
+    if (kind === 2) { return "tree"; }
+    if (kind === 3) { return "blob"; }
+    if (kind === 4) { return "tag"; }
+    return "";
+}
+
+function hashGitObject(kind: i64, data: bytes, sha256: bool): string {
+    const header = utf8(`${objectTypeName(kind)} ${data.length}`);
+    let framed = header;
+    framed.push(0u);
+    framed += data;
+    return Text.hexEncode(sha256 ? Crypto.sha256(framed) : Crypto.sha1(framed));
+}
+
+function readDeltaVarint(delta: bytes, at: mut i64): i64 throws string {
+    let result: i64 = 0;
+    let shift: i64 = 0;
+    while (true) {
+        if (at >= delta.length || shift > 56) { throw "truncated delta varint"; }
+        const b = delta[at];
+        at += 1;
+        result |= i64(b & 127u) << shift;
+        if ((b & 128u) === 0u) { return result; }
+        shift += 7;
+    }
+}
+
+/** Applies a Git pack delta stream to BASE, strictly enforcing expected size and TOTALBUDGET. */
+function applyGitDelta(base: bytes, delta: bytes, remainingBudget: i64): bytes throws string {
+    let at: i64 = 0;
+    const expectedBase = readDeltaVarint(delta, at);
+    const expectedResult = readDeltaVarint(delta, at);
+    if (expectedBase !== base.length) { throw "delta base size mismatch"; }
+    if (expectedResult < 0 || expectedResult > remainingBudget) { throw "delta output exceeds budget"; }
+    let out = b"";
+    while (at < delta.length) {
+        const cmd = delta[at];
+        at += 1;
+        if ((cmd & 128u) !== 0u) {
+            let cpOff: i64 = 0;
+            let cpSize: i64 = 0;
+            if ((cmd & 1u) !== 0u) { if (at >= delta.length) { throw "truncated delta copy"; } cpOff |= i64(delta[at]); at += 1; }
+            if ((cmd & 2u) !== 0u) { if (at >= delta.length) { throw "truncated delta copy"; } cpOff |= i64(delta[at]) << 8; at += 1; }
+            if ((cmd & 4u) !== 0u) { if (at >= delta.length) { throw "truncated delta copy"; } cpOff |= i64(delta[at]) << 16; at += 1; }
+            if ((cmd & 8u) !== 0u) { if (at >= delta.length) { throw "truncated delta copy"; } cpOff |= i64(delta[at]) << 24; at += 1; }
+            if ((cmd & 16u) !== 0u) { if (at >= delta.length) { throw "truncated delta copy"; } cpSize |= i64(delta[at]); at += 1; }
+            if ((cmd & 32u) !== 0u) { if (at >= delta.length) { throw "truncated delta copy"; } cpSize |= i64(delta[at]) << 8; at += 1; }
+            if ((cmd & 64u) !== 0u) { if (at >= delta.length) { throw "truncated delta copy"; } cpSize |= i64(delta[at]) << 16; at += 1; }
+            if (cpSize === 0) { cpSize = 65536; }
+            if (cpOff < 0 || cpSize < 0 || cpOff + cpSize > base.length || out.length + cpSize > expectedResult) {
+                throw "delta copy out of bounds";
+            }
+            out += base.slice(cpOff, cpOff + cpSize);
+        } else if (cmd > 0u) {
+            const litLen = i64(cmd);
+            if (at + litLen > delta.length || out.length + litLen > expectedResult) { throw "delta insert out of bounds"; }
+            out += delta.slice(at, at + litLen);
+            at += litLen;
+        } else {
+            throw "reserved delta opcode 0";
+        }
+    }
+    if (out.length !== expectedResult) { throw "delta output length mismatch"; }
+    return out;
+}
+
+function bytesStartsWithAscii(data: bytes, from: i64, end: i64, prefix: string): bool {
+    if (end - from < prefix.byteLength) { return false; }
+    for (let i: i64 = 0; i < prefix.byteLength; i += 1) {
+        if (data[from + i] !== prefix.byteAt(i)) { return false; }
+    }
+    return true;
+}
+
+function bytesSliceLowerHex(data: bytes, from: i64, len: i64): string throws string {
+    if (from + len > data.length) { throw "truncated commit oid"; }
+    for (let i: i64 = 0; i < len; i += 1) {
+        const b = data[from + i];
+        if (!((b >= 48u && b <= 57u) || (b >= 97u && b <= 102u))) { throw "invalid commit oid"; }
+    }
+    return string(data.slice(from, from + len));
+}
+
+function nextNewline(data: bytes, from: i64): i64 {
+    for (let i: i64 = from; i < data.length; i += 1) {
+        if (data[i] === 10u) { return i; }
+    }
+    return data.length;
+}
+
+/** Parses Git commit header in strict canonical byte order (`tree <oid>\n`, zero or more contiguous `parent <oid>\n`,
+ * then `author `), supporting non-UTF-8 author/body encodings while preventing forged `parent` lines inside `gpgsig`,
+ * `mergetag`, or commit messages. */
+export function parseCanonicalCommitParents(commitBytes: bytes, oidHexLen: i64): Vec<string> throws string {
+    if (commitBytes.length < 5 + oidHexLen + 1) { throw "truncated commit header"; }
+    const nl0 = nextNewline(commitBytes, 0);
+    if (nl0 >= commitBytes.length || nl0 !== 5 + oidHexLen || !bytesStartsWithAscii(commitBytes, 0, nl0, "tree ")) {
+        throw "invalid commit tree header";
+    }
+    void bytesSliceLowerHex(commitBytes, 5, oidHexLen);
+    let parents: Vec<string> = [];
+    let pos = nl0 + 1;
+    while (pos < commitBytes.length) {
+        const nl = nextNewline(commitBytes, pos);
+        if (!bytesStartsWithAscii(commitBytes, pos, nl, "parent ")) { break; }
+        if (nl - pos !== 7 + oidHexLen) { throw "invalid commit parent length"; }
+        parents.push(bytesSliceLowerHex(commitBytes, pos + 7, oidHexLen));
+        if (nl >= commitBytes.length) { throw "truncated commit header"; }
+        pos = nl + 1;
+    }
+    if (pos >= commitBytes.length) { throw "missing commit author header"; }
+    const authorNl = nextNewline(commitBytes, pos);
+    if (!bytesStartsWithAscii(commitBytes, pos, authorNl, "author ")) {
+        throw "missing commit author header";
+    }
+    return parents;
+}
+
+/** Inflates one zlib-framed PACK entry starting at PACK[at] up to PAYLOADEND in bounded chunks using a reused Inflater
+ * (O(1) decode buffer allocation and O(entry) slice copies), returning the inflated bytes and exact consumed length. */
+function inflatePackEntry(
+    dec: mut Compress.Inflater, pack: bytes, at: i64, payloadEnd: i64, limit: i64
+): { data: bytes; consumed: i64; } throws string {
+    if (limit < 0) { throw "invalid pack entry size"; }
+    dec.reset(limit);
+    let pos = at;
+    let step: i64 = Math.maxI64(256, Math.minI64(65536, limit + 64));
+    let ended = false;
+    let out = b"";
+    while (!dec.done()) {
+        let chunk = b"";
+        try { chunk = dec.read(); } catch { throw "invalid pack zlib entry"; }
+        if (chunk.length > 0) {
+            if (out.length + chunk.length > limit) { throw "pack entry exceeds declared size"; }
+            out += chunk;
+            continue;
+        }
+        if (dec.done()) { break; }
+        if (pos < payloadEnd) {
+            const nextPos = Math.minI64(payloadEnd, pos + step);
+            dec.write(pack.slice(pos, nextPos));
+            pos = nextPos;
+            if (step < 65536) { step = Math.minI64(65536, step * 2); }
+        } else if (!ended) {
+            dec.dispose();
+            ended = true;
+        } else {
+            throw "truncated pack zlib entry";
+        }
+    }
+    const consumed = dec.consumed();
+    if (consumed <= 0 || at + consumed > payloadEnd) { throw "invalid pack zlib boundary"; }
+    return { data: out, consumed };
+}
+
+/** Verifies a PACK v2 stream (magic, version 2, trailing SHA-1/SHA-256 checksum, no trailing bytes, strict memory
+ * and delta-depth caps) and extracts the cryptographically verified commit parent graph and non-commit OIDs. */
+export function extractPackCommits(pack: bytes, oidHexLen: i64): PackGraph throws string {
+    const sha256 = oidHexLen === 64;
+    const hashLen: i64 = sha256 ? 32 : 20;
+    if (pack.length < 12 + hashLen) { throw "pack too small"; }
+    if (pack[0] !== 80u || pack[1] !== 65u || pack[2] !== 67u || pack[3] !== 75u) {
+        throw "missing PACK header";
+    }
+    const version = i64(pack.readU32BE(4));
+    if (version !== 2) { throw "only PACK v2 is supported"; }
+    const count = i64(pack.readU32BE(8));
+    if (count < 0 || count > MAX_PACK_OBJECTS) { throw "pack object count out of bounds"; }
+    const payloadEnd = pack.length - hashLen;
+    const expectedChecksum = sha256
+        ? Crypto.sha256(pack.slice(0, payloadEnd))
+        : Crypto.sha1(pack.slice(0, payloadEnd));
+    if (!Crypto.equal(expectedChecksum, pack.slice(payloadEnd, pack.length))) {
+        throw "pack checksum mismatch";
+    }
+    let entries: Vec<RawPackEntry> = [];
+    let inflater = Compress.newInflater(Compress.ZLIB, 0);
+    let at: i64 = 12;
+    let totalUnpacked: i64 = 0;
+    for (let i: i64 = 0; i < count; i += 1) {
+        if (at >= payloadEnd) { throw "truncated pack entry header"; }
+        const entryOffset = at;
+        let b = pack[at];
+        at += 1;
+        const kind = i64((b >> 4u) & 7u);
+        let declaredSize = i64(b & 15u);
+        let shift: i64 = 4;
+        while ((b & 128u) !== 0u) {
+            if (at >= payloadEnd || shift > 56) { throw "truncated pack entry size"; }
+            b = pack[at];
+            at += 1;
+            declaredSize |= i64(b & 127u) << shift;
+            shift += 7;
+        }
+        if (kind < 1 || kind === 5 || kind > 7) { throw "invalid pack object type"; }
+        if (declaredSize < 0 || totalUnpacked + declaredSize > MAX_PACK_UNPACKED_BYTES) {
+            throw "pack unpacked size exceeds limit";
+        }
+        let baseOffset: i64 = -1;
+        let baseOid = "";
+        if (kind === 6) {
+            if (at >= payloadEnd) { throw "truncated OFS_DELTA offset"; }
+            let ob = pack[at];
+            at += 1;
+            let rel = i64(ob & 127u);
+            while ((ob & 128u) !== 0u) {
+                if (at >= payloadEnd || rel > entryOffset) { throw "invalid OFS_DELTA offset"; }
+                ob = pack[at];
+                at += 1;
+                rel = ((rel + 1) << 7) | i64(ob & 127u);
+            }
+            if (rel <= 0 || rel > entryOffset) { throw "OFS_DELTA offset out of range"; }
+            baseOffset = entryOffset - rel;
+        } else if (kind === 7) {
+            if (at + hashLen > payloadEnd) { throw "truncated REF_DELTA base oid"; }
+            baseOid = Text.hexEncode(pack.slice(at, at + hashLen));
+            at += hashLen;
+        }
+        const inflated = inflatePackEntry(inflater, pack, at, payloadEnd, declaredSize);
+        if (inflated.data.length !== declaredSize) { throw "pack entry size mismatch"; }
+        at += inflated.consumed;
+        totalUnpacked += inflated.data.length;
+        entries.push({ offset: entryOffset, kind, data: inflated.data, baseOffset, baseOid });
+    }
+    if (at !== payloadEnd) { throw "trailing bytes before pack checksum"; }
+
+    let byOffset = new Map<i64, ResolvedObj>();
+    let byOid = new Map<string, ResolvedObj>();
+    let unresolved: Vec<RawPackEntry> = [];
+    for (const e of entries) {
+        if (e.kind >= 1 && e.kind <= 4) {
+            const oid = hashGitObject(e.kind, e.data, sha256);
+            const obj: ResolvedObj = { kind: e.kind, data: e.data, oid, depth: 0 };
+            byOffset.set(e.offset, obj);
+            byOid.set(oid, obj);
+        } else {
+            unresolved.push(e);
+        }
+    }
+    // Iteratively resolve OFS_DELTA and REF_DELTA up to MAX_DELTA_DEPTH (cycle-safe, handles forward REF_DELTA).
+    let round: i64 = 0;
+    while (unresolved.length > 0 && round < MAX_DELTA_DEPTH) {
+        round += 1;
+        let nextUnresolved: Vec<RawPackEntry> = [];
+        let progress = false;
+        for (const e of unresolved) {
+            const baseOpt = e.kind === 6 ? byOffset.get(e.baseOffset) : byOid.get(e.baseOid);
+            if (baseOpt === undefined) {
+                nextUnresolved.push(e);
+                continue;
+            }
+            const base = baseOpt!;
+            if (base.depth + 1 > MAX_DELTA_DEPTH) { throw "delta chain depth exceeds limit"; }
+            const rem = MAX_PACK_UNPACKED_BYTES - totalUnpacked;
+            const rebuilt = applyGitDelta(base.data, e.data, rem);
+            totalUnpacked += rebuilt.length;
+            const oid = hashGitObject(base.kind, rebuilt, sha256);
+            const obj: ResolvedObj = { kind: base.kind, data: rebuilt, oid, depth: base.depth + 1 };
+            byOffset.set(e.offset, obj);
+            byOid.set(oid, obj);
+            progress = true;
+        }
+        unresolved = nextUnresolved;
+        if (!progress) { break; }
+    }
+    if (unresolved.length > 0) { throw "pack contains unresolvable delta base"; }
+
+    let commits = new Map<string, Vec<string>>();
+    let nonCommits: Vec<string> = [];
+    for (const obj of byOid.values()) {
+        if (obj.kind === 1) {
+            commits.set(obj.oid, parseCanonicalCommitParents(obj.data, oidHexLen));
+        } else {
+            nonCommits.push(obj.oid);
+        }
+    }
+    return { commits, nonCommits };
+}
+
+/** Walks the in-pack commit graph from NEWOID. Returns `reachedOld: true` if OLDOID is proven to be an ancestor
+ * purely from cryptographically verified in-pack commits; otherwise returns the unique boundary OIDs not in pack. */
+export function walkPackAncestry(
+    graph: PackGraph, oldOid: string, newOid: string
+): { reachedOld: bool; nonCommit: bool; boundaries: Vec<string>; } {
+    if (graph.nonCommits.includes(newOid)) {
+        return { reachedOld: false, nonCommit: true, boundaries: [] };
+    }
+    let visited = new Map<string, bool>();
+    let stack: Vec<string> = [newOid];
+    let boundaries: Vec<string> = [];
+    while (stack.length > 0) {
+        const cur = stack.pop()!;
+        if (cur === oldOid) { return { reachedOld: true, nonCommit: false, boundaries: [] }; }
+        if (visited.get(cur) === true) { continue; }
+        visited.set(cur, true);
+        const parents = graph.commits.get(cur);
+        if (parents === undefined) {
+            if (!boundaries.includes(cur)) { boundaries.push(cur); }
+            continue;
+        }
+        for (const p of parents!) {
+            if (p === oldOid) { return { reachedOld: true, nonCommit: false, boundaries: [] }; }
+            if (visited.get(p) !== true) { stack.push(p); }
+        }
+    }
+    return { reachedOld: false, nonCommit: false, boundaries };
+}
+
+// ---- Host Credential Retrieval & Upstream Requests --------------------------------------------------------------
+
+type HostCredential = {
+    basicAuth: string;
+    password: string;
+};
+
+function sanitizeCredLine(val: string, allowColon: bool): Option<string> {
+    if (val === "") { return undefined; }
+    for (let i: i64 = 0; i < val.byteLength; i += 1) {
+        const b = val.byteAt(i);
+        if (b < 32u || b === 127u) { return undefined; }
+        if (!allowColon && b === 58u) { return undefined; }
+    }
+    return val;
+}
+
+/** Runs `/usr/bin/git credential fill` from an isolated empty host directory (preventing workspace `.git/config`
+ * discovery and host RCE) to obtain HTTPS credentials for `github.com/<owner>/<repoBase>.git`. */
+function fillGithubCredential(
+    isolatedDir: string, owner: string, repoBase: string, gitConfigGlobal: string = ""
+): HostCredential throws string {
+    let opts = spawnOptions();
+    opts.cwd = isolatedDir;
+    opts.inheritEnvironment = false;
+    let env: Vec<string> = [
+        "GIT_TERMINAL_PROMPT=0",
+        "GIT_ASKPASS=/bin/true",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM=0",
+        `GIT_CEILING_DIRECTORIES=${Path.dirname(isolatedDir)}`
+    ];
+    for (const key of [
+        "PATH", "HOME", "USER", "LOGNAME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
+        "GH_CONFIG_DIR", "GH_HOST", "GH_TOKEN", "GITHUB_TOKEN",
+        "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "DBUS_SESSION_BUS_ADDRESS", "GNOME_KEYRING_CONTROL"
+    ]) {
+        if (gitConfigGlobal !== "" && (key === "GIT_CONFIG_GLOBAL" || key === "GIT_CONFIG_NOSYSTEM")) { continue; }
+        const v = sys.environment(key);
+        if (v !== undefined) { env.push(`${key}=${v!}`); }
+    }
+    if (gitConfigGlobal !== "") {
+        env.push(`GIT_CONFIG_GLOBAL=${gitConfigGlobal}`);
+        env.push("GIT_CONFIG_NOSYSTEM=1");
+    }
+    if (!env.some(e => e.startsWith("PATH="))) { env.push("PATH=/usr/bin:/bin"); }
+    opts.environment = env;
+    const stdinPayload = utf8(`protocol=https\nhost=github.com\npath=${owner}/${repoBase}.git\n\n`);
+    let stdoutText = "";
+    let code: i64 = -1;
+    try {
+        const res = sys.runBounded(
+            "/usr/bin/git", ["credential", "fill"], opts, stdinPayload,
+            { milliseconds: 15000, outputBytes: MAX_CRED_OUT_BYTES }
+        ).output.ran();
+        code = res.code;
+        stdoutText = res.out;
+    } catch {
+        throw "host git credential helper failed";
+    }
+    if (code !== 0) { throw "host git credential helper failed"; }
+    let username = "";
+    let password = "";
+    for (const rawLine of stdoutText.split("\n")) {
+        const line = rawLine.endsWith("\r") ? rawLine.byteSlice(0, rawLine.byteLength - 1) : rawLine;
+        if (line === "") { break; }
+        const eq = line.byteIndexOf("=");
+        if (eq <= 0) { continue; }
+        const k = line.byteSlice(0, eq);
+        const v = line.byteSlice(eq + 1, line.byteLength);
+        if (k === "username") { username = v; }
+        else if (k === "password") { password = v; }
+    }
+    const cleanPass = sanitizeCredLine(password, true);
+    if (cleanPass === undefined) { throw "host git credential helper returned no password"; }
+    const cleanUser = username === "" ? "x-access-token" : (sanitizeCredLine(username, false) ?? "");
+    if (cleanUser === "") { throw "host git credential helper returned invalid username"; }
+    const b64 = Text.base64Encode(utf8(`${cleanUser}:${cleanPass!}`)).replaceAll("\r", "").replaceAll("\n", "");
+    return { basicAuth: `Basic ${b64}`, password: cleanPass! };
+}
+
+/** Opens an HTTP/HTTPS upstream request with an explicit stream timeout (and optional HTTPS_PROXY/ALL_PROXY support). */
+function openUpstreamWithTimeout(u: Http.Url, req: Http.Request, timeoutMs: i64): Http.Incoming throws Http.HttpError {
+    let stream: Stream;
+    const proxy = u.secure && u.host !== "127.0.0.1" && u.host !== "localhost"
+        ? ((sys.environment("HTTPS_PROXY") ?? sys.environment("https_proxy") ?? sys.environment("ALL_PROXY") ?? sys.environment("all_proxy") ?? "").trim())
+        : "";
+    if (proxy !== "") {
+        stream = Tls.connectThrough(proxy, u.host, u.port);
+    } else {
+        try {
+            stream = sys.connect(u.host, u.port);
+        } catch (e) {
+            throw { status: 0, code: e.code, message: e.message() };
+        }
+    }
+    try { void stream.timeout(timeoutMs); } catch { /* best-effort */ }
+    if (u.secure) {
+        try {
+            stream = Tls.client(stream, u.host);
+            try { void stream.timeout(timeoutMs); } catch { /* best-effort */ }
+        } catch (e) {
+            stream.dispose();
+            throw { status: 0, code: e.code, message: e.message() };
+        }
+    }
+    return Http.open(stream, u.origin().authority(), req);
+}
+
+/** Queries a GitHub REST API JSON endpoint under `state.apiOrigin` with Bearer auth, evicting cached creds on 401,
+ * and returns the text value of string FIELDNAME (or `undefined` on any error / non-200 / missing field). */
+function fetchGithubApiField(
+    state: ProxyState, route: GitRoute, apiPath: string, fieldName: string, cred: HostCredential
+): Option<string> {
+    const u = Http.url(`${state.apiOrigin}${apiPath}`);
+    if (u === undefined) { return undefined; }
+    const headers: Vec<Http.Header> = [
+        Http.Header("authorization", `Bearer ${cred.password}`),
+        Http.Header("user-agent", "vok-mcp"),
+        Http.Header("accept", "application/vnd.github+json")
+    ];
+    let incoming: Http.Incoming;
+    try {
+        incoming = openUpstreamWithTimeout(u!, Http.Request("GET", u!.target, headers, b""), COMPARE_TIMEOUT_MS);
+    } catch {
+        return undefined;
+    }
+    try {
+        if (incoming.status === Http.STATUS_UNAUTHORIZED) {
+            evictCachedCred(state, route.repoKey);
+            return undefined;
+        }
+        if (incoming.status !== Http.STATUS_OK) { return undefined; }
+        const body = incoming.restUpTo(MAX_COMPARE_BODY_BYTES);
+        return Json.parseBytes(body).field(fieldName).text();
+    } catch {
+        return undefined;
+    } finally {
+        incoming.dispose();
+    }
+}
+
+/** Queries GitHub Compare API to check if OLDOID is an ancestor of BOUNDARYOID (`status` is `ahead` or `identical`). */
+function compareBoundaryAncestor(
+    state: ProxyState, route: GitRoute, oldOid: string, boundaryOid: string, cred: HostCredential
+): bool {
+    const status = fetchGithubApiField(
+        state, route, `/repos/${route.owner}/${route.repoBase}/compare/${oldOid}...${boundaryOid}`, "status", cred
+    );
+    return status === "ahead" || status === "identical";
+}
+
+/** Proactively resolves and caches the authoritative `default_branch` of ROUTE via GitHub REST API
+ * (`GET /repos/<owner>/<repo>`), failing closed (`undefined`) if unreachable, unauthorized, or malformed. */
+function resolveDefaultBranch(state: ProxyState, route: GitRoute, cred: HostCredential): Option<string> {
+    const now = Task.now();
+    const cached = Memory.update(state.defaultBranches, (items: mut Vec<RepoDefaultBranch>): Option<string> => {
+        for (const item of items) {
+            if (item.repoKey === route.repoKey && item.expiresAt > now) { return item.branch; }
+        }
+        return undefined;
+    });
+    if (cached !== undefined) { return cached; }
+    const rawBranch = fetchGithubApiField(
+        state, route, `/repos/${route.owner}/${route.repoBase}`, "default_branch", cred
+    );
+    if (rawBranch === undefined) { return undefined; }
+    const branch = rawBranch!.trim().asciiLowerCase();
+    if (branch === "" || branch.byteLength > 256 || sanitizeCredLine(branch, true) === undefined) {
+        return undefined;
+    }
+    const storedAt = Task.now();
+    void Memory.update(state.defaultBranches, (items: mut Vec<RepoDefaultBranch>): bool => {
+        let next: Vec<RepoDefaultBranch> = [];
+        for (const item of items) {
+            if (item.repoKey !== route.repoKey && item.expiresAt > storedAt) { next.push(item); }
+        }
+        next.push({ repoKey: route.repoKey, branch, expiresAt: storedAt + DEFAULT_BRANCH_TTL_MS });
+        items = next;
+        return true;
+    });
+    return branch;
+}
+
+/** Inflates a gzipped `git-receive-pack` body strictly (enforcing cap and rejecting trailing bytes after gzip EOF). */
+function gunzipReceivePack(raw: bytes): bytes throws string {
+    let dec = Compress.newInflater(Compress.GZIP, MAX_RECEIVE_PACK_BYTES);
+    dec.write(raw);
+    dec.dispose();
+    let out = b"";
+    while (!dec.done()) {
+        let part = b"";
+        try { part = dec.read(); } catch { throw "invalid gzip receive-pack body"; }
+        if (part.length === 0 && !dec.done()) { throw "truncated gzip receive-pack body"; }
+        out += part;
+    }
+    if (dec.consumed() !== raw.length) { throw "trailing bytes after gzip receive-pack body"; }
+    return out;
+}
+
+function validateAndSanitizeRedirect(
+    rawLoc: string, upstreamOrigin: string, method: string, contentType: string, allowedRepos: Vec<string>
+): Option<string> {
+    const loc = rawLoc.trim();
+    if (loc === "") { return undefined; }
+    let rel = "";
+    if (loc.startsWith(`${upstreamOrigin}/`)) {
+        rel = loc.withoutPrefix(upstreamOrigin);
+    } else if (loc.startsWith("/") && !loc.startsWith("//")) {
+        rel = loc;
+    } else {
+        return undefined;
+    }
+    return parseGitRoute(method, rel, contentType, allowedRepos) !== undefined ? rel : undefined;
+}
+
+function isAllowedResponseHeader(lower: string): bool {
+    return lower === "content-type" || lower === "cache-control" || lower === "expires"
+        || lower === "pragma" || lower === "vary" || lower === "etag"
+        || lower === "last-modified" || lower === "date";
+}
+
+function filterUpstreamResponseHeaders(
+    headers: Vec<Http.Header>, status: i64, upstreamOrigin: string, method: string, contentType: string,
+    allowedRepos: Vec<string>
+): Option<Vec<Http.Header>> {
+    let out: Vec<Http.Header> = [];
+    let hasBadRedirect = false;
+    for (const h of headers) {
+        const lower = h.name.asciiLowerCase();
+        if (lower === "location") {
+            if (status >= 300 && status < 400) {
+                const safeLoc = validateAndSanitizeRedirect(h.value, upstreamOrigin, method, contentType, allowedRepos);
+                if (safeLoc === undefined) { hasBadRedirect = true; break; }
+                out.push(Http.Header("location", safeLoc!));
+            }
+            continue;
+        }
+        if (isAllowedResponseHeader(lower)) { out.push(h); }
+    }
+    if (hasBadRedirect) { return undefined; }
+    return out;
+}
+
+function sendStaticError(exchange: mut Http.Exchange, status: i64, msg: string): bool throws Http.HttpError {
+    const body = utf8(`${msg}\n`);
+    void exchange.respond(status, [Http.Header("content-type", "text/plain; charset=utf-8")], body.length);
+    void exchange.writeAll(body);
+    void exchange.finish();
+    return true;
+}
+
+function streamIncomingResponse(
+    exchange: mut Http.Exchange, incoming: mut Http.Incoming, headers: Vec<Http.Header>, started: mut bool
+): bool throws Http.HttpError {
+    started = true;
+    void exchange.respond(incoming.status, headers, Http.UNKNOWN_LENGTH);
+    while (true) {
+        const chunk = incoming.next();
+        if (chunk === undefined) { break; }
+        if (chunk!.length > 0) { void exchange.writeAll(chunk!); }
+    }
+    void exchange.finish();
+    return true;
+}
+
+function spawnStreamedServer(
+    listener: Listener, onExchange: Http.ExchangeHandler, onBeforeDrain: () => void, onClosed: () => void
+): { close: () => void; closeAsync: () => void; } {
+    const draining = Task.cell(false);
+    const closedOnce = Memory.create<bool>(false);
+    const serverTask = Task.spawn((): bool => {
+        try {
+            void Http.serveStreamed(
+                listener,
+                (_req: Http.Request): Http.Response => Http.text(Http.STATUS_FORBIDDEN, "forbidden\n"),
+                (_head: Http.Request): Option<Http.ExchangeHandler> => onExchange,
+                draining
+            );
+        } catch { /* listener closed on shutdown */ }
+        return true;
+    });
+    const beginClose = (): bool => {
+        const first = Memory.update(closedOnce, (done: mut bool): bool => {
+            if (done) { return false; }
+            done = true;
+            return true;
+        });
+        if (!first) { return false; }
+        onBeforeDrain();
+        void draining.store(true);
+        listener.dispose();
+        return true;
+    };
+    return {
+        close: (): void => {
+            if (!beginClose()) { return; }
+            void Task.join(serverTask);
+            onClosed();
+        },
+        closeAsync: (): void => {
+            if (!beginClose()) { return; }
+            void Task.spawn((): bool => {
+                void Task.join(serverTask);
+                onClosed();
+                return true;
+            });
+        }
+    };
+}
+
+function sendBufferedResponse(exchange: mut Http.Exchange, resp: Http.Response): bool throws Http.HttpError {
+    void exchange.respond(resp.status, resp.headers, resp.body.length);
+    if (resp.body.length > 0) { void exchange.writeAll(resp.body); }
+    void exchange.finish();
+    return true;
+}
+
+type CachedCred = {
+    repoKey: string;
+    cred: HostCredential;
+    expiresAt: i64;
+};
+
+type RepoDefaultBranch = {
+    repoKey: string;
+    branch: string;
+    expiresAt: i64;
+};
+
+type ProxyState = {
+    isolatedDir: string;
+    allowedRepos: Vec<string>;
+    upstreamOrigin: string;
+    apiOrigin: string;
+    gitConfigGlobal: string;
+    inFlight: Ref<i64>;
+    receivePackBusy: Ref<bool>;
+    credBusy: Ref<bool>;
+    credWake: Task.Cell<i64>;
+    credCache: Ref<Vec<CachedCred>>;
+    defaultBranches: Ref<Vec<RepoDefaultBranch>>;
+};
+
+function lookupCachedCred(state: ProxyState, repoKey: string, now: i64): Option<HostCredential> {
+    return Memory.update(state.credCache, (items: mut Vec<CachedCred>): Option<HostCredential> => {
+        for (const item of items) {
+            if (item.repoKey === repoKey && item.expiresAt > now) { return item.cred; }
+        }
+        return undefined;
+    });
+}
+
+function storeCachedCred(state: ProxyState, repoKey: string, cred: HostCredential, now: i64): void {
+    void Memory.update(state.credCache, (items: mut Vec<CachedCred>): bool => {
+        let next: Vec<CachedCred> = [];
+        for (const item of items) {
+            if (item.repoKey !== repoKey && item.expiresAt > now) { next.push(item); }
+        }
+        next.push({ repoKey, cred, expiresAt: now + CRED_CACHE_TTL_MS });
+        items = next;
+        return true;
+    });
+}
+
+function evictCachedCred(state: ProxyState, repoKey: string): void {
+    void Memory.update(state.credCache, (items: mut Vec<CachedCred>): bool => {
+        let next: Vec<CachedCred> = [];
+        for (const item of items) {
+            if (item.repoKey !== repoKey) { next.push(item); }
+        }
+        items = next;
+        return true;
+    });
+}
+
+function clearCachedCreds(state: ProxyState): void {
+    Memory.store(state.credCache, []);
+    Memory.store(state.defaultBranches, []);
+}
+
+/** Returns a short-TTL cached host credential for ROUTE, serializing `git credential fill` executions per proxy. */
+function getProxyCredential(state: ProxyState, route: GitRoute): HostCredential throws string {
+    const now = Task.now();
+    const cached = lookupCachedCred(state, route.repoKey, now);
+    if (cached !== undefined) { return cached!; }
+    // Serialize host `git credential fill` invocations so concurrent requests cannot fork-bomb the host.
+    while (true) {
+        const won = Memory.update(state.credBusy, (busy: mut bool): bool => {
+            if (busy) { return false; }
+            busy = true;
+            return true;
+        });
+        if (won) { break; }
+        const v = state.credWake.version();
+        if (Memory.load(state.credBusy)) { void state.credWake.wait(v, 500); }
+    }
+    try {
+        const afterWait = lookupCachedCred(state, route.repoKey, Task.now());
+        if (afterWait !== undefined) { return afterWait!; }
+        const fresh = fillGithubCredential(state.isolatedDir, route.owner, route.repoBase, state.gitConfigGlobal);
+        storeCachedCred(state, route.repoKey, fresh, Task.now());
+        return fresh;
+    } finally {
+        Memory.store(state.credBusy, false);
+        void state.credWake.store(state.credWake.load() + 1);
+    }
+}
+
+type ReceivePackVerdict = {
+    forwardBody: bytes;
+    refusal?: Http.Response;
+    errorStatus: i64;
+    errorMessage: string;
+};
+
+/** Validates an incoming `git-receive-pack` POST: gunzips if needed, parses pkt-lines, proactively resolves the
+ * repository's default branch (failing closed), blocks default branches/deletes/non-branches, verifies PACK v2 +
+ * non-commit refs + fast-forward ancestry (in-pack or via GitHub Compare API). */
+function validateReceivePackPush(
+    state: ProxyState, route: GitRoute, req: Http.Request, cred: HostCredential
+): ReceivePackVerdict {
+    let forwardBody = req.body;
+    const ce = (Http.header(req.headers, "content-encoding") ?? "").trim().asciiLowerCase();
+    if (ce === "gzip") {
+        try { forwardBody = gunzipReceivePack(req.body); } catch {
+            return { forwardBody: b"", errorStatus: Http.STATUS_BAD_REQUEST, errorMessage: "github proxy: invalid gzip receive-pack body" };
+        }
+    } else if (ce !== "" && ce !== "identity") {
+        return { forwardBody: b"", errorStatus: Http.STATUS_BAD_REQUEST, errorMessage: "github proxy: unsupported content-encoding" };
+    }
+    let parsed: ParsedReceivePack;
+    try {
+        parsed = parseReceivePackCommands(forwardBody);
+    } catch (why) {
+        return { forwardBody: b"", errorStatus: Http.STATUS_FORBIDDEN, errorMessage: `refused: ${why}` };
+    }
+    // Proactively resolve the repository's authoritative default branch before allowing any push (fail closed).
+    const defaultBranch = resolveDefaultBranch(state, route, cred);
+    if (defaultBranch === undefined) {
+        return {
+            forwardBody: b"",
+            refusal: buildRefusalResponse(parsed.commands, parsed.caps, "unable to verify repository default branch"),
+            errorStatus: 0, errorMessage: ""
+        };
+    }
+    const extraProtected: Vec<string> = [defaultBranch!];
+    // Rule 1 & 2: validate every branch ref (must be refs/heads/*, not main/master/default) and block deletions.
+    for (const cmd of parsed.commands) {
+        const refErr = validateBranchRef(cmd.refname, extraProtected);
+        if (refErr !== "") {
+            return { forwardBody: b"", refusal: buildRefusalResponse(parsed.commands, parsed.caps, refErr), errorStatus: 0, errorMessage: "" };
+        }
+        if (isAllZeros(cmd.newOid)) {
+            return {
+                forwardBody: b"",
+                refusal: buildRefusalResponse(parsed.commands, parsed.caps, "deleting remote branches is not allowed"),
+                errorStatus: 0, errorMessage: ""
+            };
+        }
+    }
+    // Rule 3 & 4: verify trailing PACK v2 (for all existing-branch updates and any push carrying a pack).
+    let needsCheck: Vec<PushCommand> = [];
+    for (const cmd of parsed.commands) {
+        if (!isAllZeros(cmd.oldOid) && cmd.oldOid !== cmd.newOid) { needsCheck.push(cmd); }
+    }
+    if (needsCheck.length > 0 || parsed.packOffset < forwardBody.length) {
+        let graph: PackGraph;
+        try {
+            graph = extractPackCommits(forwardBody.slice(parsed.packOffset, forwardBody.length), parsed.oidHexLen);
+        } catch (why) {
+            return {
+                forwardBody: b"",
+                refusal: buildRefusalResponse(parsed.commands, parsed.caps, `invalid packfile (${why})`),
+                errorStatus: 0, errorMessage: ""
+            };
+        }
+        for (const cmd of parsed.commands) {
+            if (graph.nonCommits.includes(cmd.newOid)) {
+                return {
+                    forwardBody: b"",
+                    refusal: buildRefusalResponse(parsed.commands, parsed.caps, "force push or non-commit branch update is not allowed"),
+                    errorStatus: 0, errorMessage: ""
+                };
+            }
+        }
+        let compareUsed: i64 = 0;
+        for (const cmd of needsCheck) {
+            const walk = walkPackAncestry(graph, cmd.oldOid, cmd.newOid);
+            if (walk.nonCommit) {
+                return {
+                    forwardBody: b"",
+                    refusal: buildRefusalResponse(parsed.commands, parsed.caps, "force push or non-commit branch update is not allowed"),
+                    errorStatus: 0, errorMessage: ""
+                };
+            }
+            if (walk.reachedOld) { continue; }
+            let proven = false;
+            for (const bOid of walk.boundaries) {
+                if (compareUsed >= MAX_COMPARE_CHECKS) { break; }
+                compareUsed += 1;
+                if (compareBoundaryAncestor(state, route, cmd.oldOid, bOid, cred)) {
+                    proven = true;
+                    break;
+                }
+            }
+            if (!proven) {
+                return {
+                    forwardBody: b"",
+                    refusal: buildRefusalResponse(parsed.commands, parsed.caps, "force push (non-fast-forward) is not allowed"),
+                    errorStatus: 0, errorMessage: ""
+                };
+            }
+        }
+    }
+    return { forwardBody, errorStatus: 0, errorMessage: "" };
+}
+
+function handleProxyExchange(exchange: mut Http.Exchange, state: ProxyState): bool throws Http.HttpError {
+    const acquired = Memory.update(state.inFlight, (n: mut i64): bool => {
+        if (n >= MAX_CONCURRENT_REQUESTS) { return false; }
+        n += 1;
+        return true;
+    });
+    if (!acquired) {
+        return sendStaticError(exchange, Http.STATUS_TOO_MANY_REQUESTS, "github proxy: too many concurrent requests");
+    }
+    let acquiredReceive = false;
+    try {
+        const reqHead = exchange.request;
+        if (Http.header(reqHead.headers, "content-length") !== undefined
+            && Http.header(reqHead.headers, "transfer-encoding") !== undefined) {
+            return sendStaticError(exchange, Http.STATUS_BAD_REQUEST, "github proxy: ambiguous request framing");
+        }
+        const rawContentType = Http.header(reqHead.headers, "content-type") ?? "";
+        const routeOpt = parseGitRoute(reqHead.method, reqHead.path, rawContentType, state.allowedRepos);
+        if (routeOpt === undefined) {
+            return sendStaticError(exchange, Http.STATUS_FORBIDDEN, "github proxy: only Git Smart-HTTP for allowed GitHub repositories is permitted");
+        }
+        const route = routeOpt!;
+        const isReceive = route.kind === "info-receive" || route.kind === "receive-pack";
+        if (route.kind === "receive-pack") {
+            acquiredReceive = Memory.update(state.receivePackBusy, (busy: mut bool): bool => {
+                if (busy) { return false; }
+                busy = true;
+                return true;
+            });
+            if (!acquiredReceive) {
+                return sendStaticError(exchange, Http.STATUS_TOO_MANY_REQUESTS, "github proxy: another push is already in progress");
+            }
+        }
+        const bodyLimit = reqHead.method === "GET" ? 1
+            : (route.kind === "receive-pack" ? MAX_RECEIVE_PACK_BYTES : MAX_UPLOAD_PACK_REQ_BYTES);
+        if (reqHead.method === "POST") { void exchange.acceptBody(); }
+        let req: Http.Request;
+        try {
+            req = exchange.whole(bodyLimit);
+        } catch {
+            return sendStaticError(
+                exchange,
+                reqHead.method === "GET" ? Http.STATUS_BAD_REQUEST : Http.STATUS_CONTENT_TOO_LARGE,
+                reqHead.method === "GET"
+                    ? "github proxy: GET request must not have a body"
+                    : "github proxy: request body too large"
+            );
+        }
+        if (reqHead.method === "GET" && req.body.length > 0) {
+            return sendStaticError(exchange, Http.STATUS_BAD_REQUEST, "github proxy: GET request must not have a body");
+        }
+
+        let forwardBody = req.body;
+        let cred: HostCredential;
+        try {
+            cred = getProxyCredential(state, route);
+        } catch {
+            return sendStaticError(exchange, Http.STATUS_BAD_GATEWAY, "github proxy: host git credential helper failed");
+        }
+
+        if (route.kind === "receive-pack") {
+            const verdict = validateReceivePackPush(state, route, req, cred);
+            if (verdict.refusal !== undefined) { return sendBufferedResponse(exchange, verdict.refusal!); }
+            if (verdict.errorStatus !== 0) { return sendStaticError(exchange, verdict.errorStatus, verdict.errorMessage); }
+            forwardBody = verdict.forwardBody;
+        }
+
+        // Build sanitized upstream request (canonical content-type, exact validated decompressed buffer for receive-pack).
+        const canonicalCt = route.kind === "receive-pack" ? "application/x-git-receive-pack-request"
+            : (route.kind === "upload-pack" ? "application/x-git-upload-pack-request" : "");
+        let upHeaders: Vec<Http.Header> = [
+            Http.Header("authorization", cred.basicAuth),
+            Http.Header("user-agent", "git/2.43.0 vok-mcp"),
+            Http.Header("connection", "close")
+        ];
+        if (canonicalCt !== "") { upHeaders.push(Http.Header("content-type", canonicalCt)); }
+        const acceptRaw = (Http.header(req.headers, "accept") ?? "").trim();
+        if (acceptRaw !== "" && acceptRaw.byteLength <= 256 && sanitizeCredLine(acceptRaw, true) !== undefined) {
+            upHeaders.push(Http.Header("accept", acceptRaw));
+        }
+        if (route.kind === "info-receive") {
+            upHeaders.push(Http.Header("accept-encoding", "identity"));
+        } else if (!isReceive) {
+            const gp = (Http.header(req.headers, "git-protocol") ?? "").trim();
+            if (gp === "version=2") { upHeaders.push(Http.Header("git-protocol", gp)); }
+            const ce = (Http.header(req.headers, "content-encoding") ?? "").trim().asciiLowerCase();
+            if (ce === "gzip" || ce === "identity") {
+                upHeaders.push(Http.Header("content-encoding", ce));
+            } else if (ce !== "") {
+                return sendStaticError(exchange, Http.STATUS_BAD_REQUEST, "github proxy: unsupported content-encoding");
+            }
+        }
+        const upUrl = Http.url(`${state.upstreamOrigin}${route.target}`);
+        if (upUrl === undefined) {
+            return sendStaticError(exchange, Http.STATUS_BAD_GATEWAY, "github proxy: invalid upstream origin");
+        }
+        let incoming: Http.Incoming;
+        try {
+            incoming = openUpstreamWithTimeout(upUrl!, Http.Request(req.method, upUrl!.target, upHeaders, forwardBody), UPSTREAM_TIMEOUT_MS);
+        } catch {
+            return sendStaticError(exchange, Http.STATUS_BAD_GATEWAY, "github proxy: upstream connection failed");
+        }
+        let started = false;
+        try {
+            if (incoming.status === Http.STATUS_UNAUTHORIZED) {
+                evictCachedCred(state, route.repoKey);
+                return sendStaticError(exchange, Http.STATUS_BAD_GATEWAY, "github proxy: upstream rejected host credential");
+            }
+            const safeHeadersOpt = filterUpstreamResponseHeaders(
+                incoming.headers, incoming.status, state.upstreamOrigin, req.method, canonicalCt, state.allowedRepos
+            );
+            if (safeHeadersOpt === undefined) {
+                return sendStaticError(exchange, Http.STATUS_BAD_GATEWAY, "github proxy: upstream redirect refused");
+            }
+            const safeHeaders = safeHeadersOpt!;
+            if (route.kind === "info-receive" && incoming.status === Http.STATUS_OK) {
+                const rawInfo = incoming.restUpTo(MAX_INFO_REFS_BYTES);
+                let rewritten = rawInfo;
+                try { rewritten = stripReceivePackCaps(rawInfo); } catch {
+                    return sendStaticError(exchange, Http.STATUS_BAD_GATEWAY, "github proxy: malformed upstream ref advertisement");
+                }
+                started = true;
+                return sendBufferedResponse(exchange, Http.Response(Http.STATUS_OK, safeHeaders, rewritten));
+            }
+            // Stream response directly (supports large git-upload-pack fetches/clones with bounded memory).
+            return streamIncomingResponse(exchange, incoming, safeHeaders, started);
+        } catch {
+            if (!started) {
+                return sendStaticError(exchange, Http.STATUS_BAD_GATEWAY, "github proxy: upstream transfer failed");
+            }
+            return false;
+        } finally {
+            incoming.dispose();
+        }
+    } finally {
+        if (acquiredReceive) { Memory.store(state.receivePackBusy, false); }
+        void Memory.update(state.inFlight, (n: mut i64): i64 => { n -= 1; return n; });
+    }
+}
+
+/** Creates a private `0700` temp directory with a short, colon-free path suitable for a Linux Unix domain socket
+ * (`< 96` bytes) and `GIT_CEILING_DIRECTORIES`. */
+function makeShortSocketDir(): string throws string {
+    const dir = sys.makeTempDir("vok-gh-").mapErr(e => `cannot make github proxy dir: ${e.message()}`);
+    const real = sys.realPath(dir).mapErr(e => `cannot resolve github proxy dir: ${e.message()}`);
+    try { void sys.changeMode(real, 448); } catch (e) {
+        try { sys.removeTree(real); } catch { /* ignore */ }
+        throw `cannot secure github proxy dir: ${e.message()}`;
+    }
+    if (`${real}/p.sock`.byteLength < 100 && !real.includes(":")) { return real; }
+    try { sys.removeTree(real); } catch { /* ignore */ }
+    const fallback = `/tmp/vok-gh-${Text.hexEncode(sys.randomBytes(8).mapErr(e => e.message()))}`;
+    try {
+        sys.makeDirectories(fallback);
+        void sys.changeMode(fallback, 448);
+    } catch (e) {
+        try { sys.removeTree(fallback); } catch { /* ignore */ }
+        throw `cannot make short github proxy dir: ${e.message()}`;
+    }
+    const fbReal = sys.realPath(fallback).mapErr(e => `cannot resolve github proxy dir: ${e.message()}`);
+    if (`${fbReal}/p.sock`.byteLength >= 100 || fbReal.includes(":")) {
+        try { sys.removeTree(fbReal); } catch { /* ignore */ }
+        throw "cannot allocate safe short github proxy dir";
+    }
+    return fbReal;
+}
+
+/** Starts a host-side GitHub Smart-HTTP proxy listening on a mode-0600 Unix domain socket inside a mode-0700 dir. */
+export function openProxy(options: ProxyOptions = {}): Proxy throws string {
+    const upstreamOrigin = (options.upstream ?? "https://github.com").trim().withoutSuffix("/");
+    const apiOrigin = (options.apiUpstream ?? "https://api.github.com").trim().withoutSuffix("/");
+    const gitConfigGlobal = (options.gitConfigGlobal ?? "").trim();
+    const allowedRepos = options.allowedRepos ?? [];
+    const sockDir = makeShortSocketDir();
+    const socketPath = `${sockDir}/p.sock`;
+    let listener: Listener;
+    try {
+        listener = sys.listenUnix(socketPath);
+        void sys.changeMode(socketPath, 384);
+    } catch (e) {
+        try { sys.removeTree(sockDir); } catch { /* ignore */ }
+        throw `cannot listen on github proxy socket: ${e.message()}`;
+    }
+    const state: ProxyState = {
+        isolatedDir: sockDir,
+        allowedRepos,
+        upstreamOrigin,
+        apiOrigin,
+        gitConfigGlobal,
+        inFlight: Memory.create<i64>(0),
+        receivePackBusy: Memory.create<bool>(false),
+        credBusy: Memory.create<bool>(false),
+        credWake: Task.cell(0),
+        credCache: Memory.create<Vec<CachedCred>>([]),
+        defaultBranches: Memory.create<Vec<RepoDefaultBranch>>([])
+    };
+    const controls = spawnStreamedServer(
+        listener,
+        (ex: mut Http.Exchange): bool throws Http.HttpError => handleProxyExchange(ex, state),
+        (): void => { clearCachedCreds(state); },
+        (): void => {
+            clearCachedCreds(state);
+            try { sys.removeTree(sockDir); } catch { /* best-effort cleanup */ }
+        }
+    );
+    return { socketPath, close: controls.close, closeAsync: controls.closeAsync };
+}
+
+// ---- In-Sandbox Loopback Bridge (used only inside `serveWorker` when `/run/vok-github.sock` is mounted) ----------
+
+function forwardBridgeExchange(
+    exchange: mut Http.Exchange, unixSockPath: string, expectedAuth: bytes, inFlight: Ref<i64>
+): bool throws Http.HttpError {
+    const givenAuth = Http.header(exchange.request.headers, PROXY_HEADER) ?? "";
+    if (!Crypto.equal(utf8(givenAuth), expectedAuth)) {
+        return sendStaticError(exchange, Http.STATUS_FORBIDDEN, "github proxy: unauthorized local caller");
+    }
+    const acquired = Memory.update(inFlight, (n: mut i64): bool => {
+        if (n >= MAX_BRIDGE_CONCURRENT) { return false; }
+        n += 1;
+        return true;
+    });
+    if (!acquired) {
+        return sendStaticError(exchange, Http.STATUS_TOO_MANY_REQUESTS, "github proxy: too many concurrent requests");
+    }
+    try {
+        if (exchange.request.method === "POST") { void exchange.acceptBody(); }
+        const req = exchange.whole(MAX_RECEIVE_PACK_BYTES);
+        let forwardHeaders: Vec<Http.Header> = [];
+        for (const h of req.headers) {
+            const lower = h.name.asciiLowerCase();
+            if (lower === PROXY_HEADER || lower === "host" || lower === "connection"
+                || lower === "transfer-encoding" || lower === "content-length" || lower === "expect") { continue; }
+            forwardHeaders.push(h);
+        }
+        forwardHeaders.push(Http.Header("connection", "close"));
+        let stream: Stream;
+        try {
+            stream = sys.connectUnix(unixSockPath);
+            try { void stream.timeout(UPSTREAM_TIMEOUT_MS); } catch { /* best-effort */ }
+        } catch {
+            return sendStaticError(exchange, Http.STATUS_BAD_GATEWAY, "github proxy: host socket unavailable");
+        }
+        let incoming: Http.Incoming;
+        try {
+            incoming = Http.open(stream, "localhost", Http.Request(req.method, req.path, forwardHeaders, req.body));
+        } catch {
+            return sendStaticError(exchange, Http.STATUS_BAD_GATEWAY, "github proxy: host request failed");
+        }
+        let started = false;
+        try {
+            let respHeaders: Vec<Http.Header> = [];
+            for (const h of incoming.headers) {
+                const lower = h.name.asciiLowerCase();
+                if (lower === "transfer-encoding" || lower === "content-length" || lower === "connection") { continue; }
+                respHeaders.push(h);
+            }
+            return streamIncomingResponse(exchange, incoming, respHeaders, started);
+        } catch {
+            if (!started) {
+                return sendStaticError(exchange, Http.STATUS_BAD_GATEWAY, "github proxy: host response failed");
+            }
+            return false;
+        } finally {
+            incoming.dispose();
+        }
+    } finally {
+        void Memory.update(inFlight, (n: mut i64): i64 => { n -= 1; return n; });
+    }
+}
+
+/** Starts the in-sandbox `127.0.0.1:0` -> `/run/vok-github.sock` authenticated bridge and writes
+ * `/tmp/.vok-github.gitconfig` (mode 0600) + `/tmp/home/.gitconfig` include so `git` rewrites `https://github.com/`
+ * transparently without placing any GitHub credential or extra env var in the sandbox. */
+export function startWorkerBridge(unixSockPath: string): WorkerBridge throws string {
+    const authNonce = Text.hexEncode(sys.randomBytes(24).mapErr(e => e.message()));
+    const expectedAuth = utf8(authNonce);
+    const listener = sys.listen("127.0.0.1", 0).mapErr(e => `cannot bind sandbox github bridge: ${e.message()}`);
+    const port = listener.port();
+    const gitCfg = `[url "http://127.0.0.1:${port}/"]\n`
+        + `\tinsteadOf = https://github.com/\n\tinsteadOf = https://github.com:443/\n`
+        + `\tinsteadOf = https://GitHub.com/\n\tinsteadOf = https://GitHub.com:443/\n`
+        + `\tinsteadOf = https://GITHUB.COM/\n\tinsteadOf = https://GITHUB.COM:443/\n`
+        + `\tinsteadOf = git@github.com:\n\tinsteadOf = git@GitHub.com:\n\tinsteadOf = git@GITHUB.COM:\n`
+        + `\tinsteadOf = ssh://git@github.com/\n\tinsteadOf = ssh://git@github.com:22/\n`
+        + `\tinsteadOf = ssh://git@GitHub.com/\n\tinsteadOf = ssh://git@GitHub.com:22/\n`
+        + `\tinsteadOf = ssh://git@GITHUB.COM/\n\tinsteadOf = ssh://git@GITHUB.COM:22/\n`
+        + `[http "http://127.0.0.1:${port}/"]\n\textraHeader = X-Vok-Github-Proxy: ${authNonce}\n`;
+    try {
+        sys.replaceFile(WORKER_GITCONFIG, utf8(gitCfg), false);
+        void sys.changeMode(WORKER_GITCONFIG, 384);
+        const homeCfg = "/tmp/home/.gitconfig";
+        const existing = sys.exists(homeCfg) ? sys.readText(homeCfg).valueOr("") : "";
+        if (!existing.includes(WORKER_GITCONFIG)) {
+            const includeBlock = `[include]\n\tpath = ${WORKER_GITCONFIG}\n`;
+            sys.replaceFile(homeCfg, utf8(`${existing}${existing === "" || existing.endsWith("\n") ? "" : "\n"}${includeBlock}`), false);
+        }
+    } catch (e) {
+        listener.dispose();
+        throw `cannot write sandbox gitconfig: ${e.message()}`;
+    }
+    const bridgeInFlight = Memory.create<i64>(0);
+    const controls = spawnStreamedServer(
+        listener,
+        (ex: mut Http.Exchange): bool throws Http.HttpError =>
+            forwardBridgeExchange(ex, unixSockPath, expectedAuth, bridgeInFlight),
+        (): void => {},
+        (): void => {}
+    );
+    return { port, close: controls.close };
+}

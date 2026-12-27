@@ -1,0 +1,738 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Unit and live sandbox E2E tests for `vok agent mcp --github-push`:
+// host-side GitHub Smart-HTTP proxy backed by the host's `git credential fill`, token secrecy,
+// refusal of push to main/master, ref deletions, non-branch refs, and force pushes (in-pack and via compare API),
+// per-workspace repository scoping, worktree support, and loopback bridge authentication.
+import {expect, test} from "vok/test";
+import * as Compress from "vok/compress";
+import * as Crypto from "vok/crypto";
+import * as Http from "vok/http";
+import * as Json from "vok/json";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import * as Text from "vok/text";
+import {spawnOptions} from "vok/system";
+import * as CodeServer from "@vok/ai/agent/code_server";
+import * as Sandbox from "@vok/ai/agent/sandbox";
+import * as GithubPush from "../../../ai/agent/github_push.vok";
+
+const SECRET_USER = "test-gh-bot";
+const SECRET_TOKEN = "gho_SUPER_SECRET_HOST_TOKEN_9876543210";
+const SECRET_B64 = Text.base64Encode(utf8(`${SECRET_USER}:${SECRET_TOKEN}`));
+const ZERO_SHA1 = "0000000000000000000000000000000000000000";
+
+function temporary(prefix: string): string {
+    const made = sys.realPath(sys.makeTempDir(prefix)!)!;
+    if (!made.startsWith("/dev/")) { return made; }
+    void sys.removeTree(made).maybe();
+    const alt = `/tmp/${prefix}${Text.hexEncode(sys.randomBytes(8)!)}`;
+    sys.makeDirectories(alt)!;
+    return sys.realPath(alt)!;
+}
+
+function quoted(text: string): string { return Json.stringify({ kind: "string", value: text }); }
+
+function runGit(cwd: string, args: Vec<string>, stdinData: Option<bytes> = undefined): { code: i64; out: string; err: string; } {
+    let opts = spawnOptions();
+    opts.cwd = cwd;
+    opts.inheritEnvironment = false;
+    opts.environment = [
+        "PATH=/usr/bin:/bin", "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_AUTHOR_NAME=tester", "GIT_AUTHOR_EMAIL=tester@example.test",
+        "GIT_COMMITTER_NAME=tester", "GIT_COMMITTER_EMAIL=tester@example.test"
+    ];
+    const ran = sys.runBounded(
+        "/usr/bin/git", args, opts, stdinData, { milliseconds: 20000, outputBytes: 16777216 }
+    )!.output.ran();
+    return { code: ran.code, out: ran.out, err: ran.err };
+}
+
+function runGitBytes(cwd: string, args: Vec<string>, stdinData: Option<bytes> = undefined): { code: i64; out: bytes; err: string; } {
+    let opts = spawnOptions();
+    opts.cwd = cwd;
+    opts.inheritEnvironment = false;
+    opts.environment = ["PATH=/usr/bin:/bin", "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1"];
+    if (stdinData !== undefined) { opts.stdin = { kind: "pipe" }; } else { opts.stdin = { kind: "ignore" }; }
+    opts.stdout = { kind: "pipe" };
+    opts.stderr = { kind: "pipe" };
+    const child = sys.spawn("/usr/bin/git", args, opts)!;
+    const outStream = child.stdout()!;
+    const errStream = child.stderr()!;
+    const outTask = Task.spawn((): bytes => {
+        let buf = b"";
+        while (true) {
+            const c = outStream.read(65536).valueOr(b"");
+            if (c.length === 0) { break; }
+            buf += c;
+        }
+        return buf;
+    });
+    const errTask = Task.spawn((): bytes => {
+        let buf = b"";
+        while (true) {
+            const c = errStream.read(65536).valueOr(b"");
+            if (c.length === 0) { break; }
+            buf += c;
+        }
+        return buf;
+    });
+    if (stdinData !== undefined) {
+        using sin = child.stdin()!;
+        if (stdinData!.length > 0) { void sin.write(stdinData!).maybe(); }
+    }
+    const status = child.wait()!;
+    const out = Task.join(outTask)!;
+    const err = string(Task.join(errTask)!);
+    return { code: status.exitCode(), out, err };
+}
+
+function pkt(payload: bytes): bytes {
+    const len = payload.length + 4;
+    const hex = Text.radix(u64(len), 16);
+    const pad = hex.byteLength < 4 ? "0".repeat(4 - hex.byteLength) : "";
+    return utf8(`${pad}${hex}`) + payload;
+}
+
+const workerExeRef = Memory.create<string>("");
+
+function buildAgentBin(): string {
+    const cached = Memory.load(workerExeRef);
+    if (cached !== "" && sys.exists(cached)) { return cached; }
+    const dir = temporary("vok-gh-bin-");
+    const bin = `${dir}/vok-agent`;
+    const cli = sys.environment("VOK_CLI") ?? "bin/vok";
+    const res = sys.ranBounded(
+        cli, ["build", "--fast", "-o", bin, "tools/agent/main.vok"],
+        spawnOptions(), undefined, { milliseconds: 120000, outputBytes: 1048576 }
+    )!;
+    expect(res.code).toBe(0);
+    Memory.store(workerExeRef, bin);
+    return bin;
+}
+
+// ---- Unit tests -------------------------------------------------------------------------------------------------
+
+test("github_push: route allowlist, repo normalization, and remote extraction", () => {
+    // Valid 4 routes (with and without .git).
+    expect(GithubPush.parseGitRoute("GET", "/acme/widget.git/info/refs?service=git-upload-pack", "", ["acme/widget"])!.kind).toBe("info-upload");
+    expect(GithubPush.parseGitRoute("GET", "/acme/widget/info/refs?service=git-receive-pack", "", ["acme/widget"])!.kind).toBe("info-receive");
+    expect(GithubPush.parseGitRoute("POST", "/acme/widget.git/git-upload-pack", "application/x-git-upload-pack-request", ["acme/widget"])!.kind).toBe("upload-pack");
+    expect(GithubPush.parseGitRoute("POST", "/acme/widget.git/git-receive-pack", "application/x-git-receive-pack-request", ["acme/widget"])!.kind).toBe("receive-pack");
+
+    // Rejects empty allowlist (fail closed!), wrong repo, leading '-', non-Smart-HTTP paths, traversal, percent-encoding, query on POST, wrong content-type.
+    expect(GithubPush.parseGitRoute("GET", "/acme/widget.git/info/refs?service=git-upload-pack", "", [])).toBeUndefined();
+    expect(GithubPush.parseGitRoute("GET", "/acme/other.git/info/refs?service=git-upload-pack", "", ["acme/widget"])).toBeUndefined();
+    expect(GithubPush.parseGitRoute("GET", "/-acme/widget.git/info/refs?service=git-upload-pack", "", ["-acme/widget"])).toBeUndefined();
+    expect(GithubPush.parseGitRoute("GET", "/repos/acme/widget/git/refs", "", ["acme/widget"])).toBeUndefined();
+    expect(GithubPush.parseGitRoute("GET", "/acme/widget.git/../../etc/passwd", "", ["acme/widget"])).toBeUndefined();
+    expect(GithubPush.parseGitRoute("GET", "/acme/widget%2fother/info/refs?service=git-upload-pack", "", ["acme/widget"])).toBeUndefined();
+    expect(GithubPush.parseGitRoute("POST", "/acme/widget.git/git-receive-pack?foo=1", "application/x-git-receive-pack-request", ["acme/widget"])).toBeUndefined();
+    expect(GithubPush.parseGitRoute("POST", "/acme/widget.git/git-receive-pack", "application/json", ["acme/widget"])).toBeUndefined();
+    expect(GithubPush.parseGitRoute("DELETE", "/acme/widget.git/git-receive-pack", "application/x-git-receive-pack-request", ["acme/widget"])).toBeUndefined();
+
+    // Remote URL normalization (case-insensitive host, :443/:22, quotes, tabs, inline comments) & embedded credential / leading '-' rejection.
+    expect(GithubPush.normalizeGithubRepoUrl("https://github.com/Acme/Widget.git")!.url).toBe("https://github.com/Acme/Widget.git");
+    expect(GithubPush.normalizeGithubRepoUrl("https://GITHUB.COM:443/Acme/Widget.git")!.repoKey).toBe("acme/widget");
+    expect(GithubPush.normalizeGithubRepoUrl("git@github.com:Acme/Widget.git")!.url).toBe("https://github.com/Acme/Widget.git");
+    expect(GithubPush.normalizeGithubRepoUrl("ssh://git@GITHUB.COM:22/Acme/Widget")!.repoKey).toBe("acme/widget");
+    expect(GithubPush.normalizeGithubRepoUrl("https://secret-tok@github.com/Acme/Widget.git")).toBeUndefined();
+    expect(GithubPush.normalizeGithubRepoUrl("https://github.com/-bad/Widget.git")).toBeUndefined();
+    expect(GithubPush.normalizeGithubRepoUrl("https://evil.example/Acme/Widget.git")).toBeUndefined();
+    expect(GithubPush.stripSingleDotGit("repo.git")).toBe("repo");
+    expect(GithubPush.stripSingleDotGit("repo.git.git")).toBe("repo.git");
+    expect(GithubPush.normalizeRepoKey("Acme/Widget.git")).toBe("acme/widget");
+    expect(GithubPush.normalizeRepoKey("-bad/Widget")).toBe("");
+    expect(GithubPush.normalizeRepoKey("acme/a/b")).toBe("");
+
+    const cfg =
+        "[core]\n\trepositoryformatversion = 0\n"
+        + "[remote\t\"origin\"]\n\turl = \"https://GITHUB.COM/Acme/Widget.git\" # inline comment\n\tpushurl = https://evil.example/x.git\n"
+        + "[remote \"leak\"]\n\turl = https://tok@github.com/Acme/Secret.git\n"
+        + "[remote \"ssh\"]\n\turl = git@github.com:Acme/Tools.git ; semicolon comment\n";
+    const remotes = GithubPush.extractGithubRemotes(cfg);
+    expect(remotes.length).toBe(2);
+    expect(remotes[0].name).toBe("origin");
+    expect(remotes[0].repoKey).toBe("acme/widget");
+    expect(remotes[1].name).toBe("ssh");
+    expect(remotes[1].url).toBe("https://github.com/Acme/Tools.git");
+});
+
+test("github_push: strict branch ref validation, capability stripping, and receive-pack command parsing", () => {
+    expect(GithubPush.validateBranchRef("refs/heads/feat/fix-1")).toBe("");
+    expect(GithubPush.validateBranchRef("refs/heads/work_2.0")).toBe("");
+    for (const bad of [
+        "refs/heads/main", "refs/heads/MAIN", "refs/heads/master", "refs/heads/Master",
+        "refs/tags/v1.0.0", "refs/replace/deadbeef", "refs/notes/commits", "HEAD",
+        "refs/heads/main ", "refs/heads/a..b", "refs/heads/a//b", "refs/heads/.hidden",
+        "refs/heads/feat.lock", "refs/heads/feat/", "refs/heads/feat.", "refs/heads/a@{0}",
+        "refs/heads/a~1", "refs/heads/a^2", "refs/heads/a:b", "refs/heads/a?b"
+    ]) {
+        expect(GithubPush.validateBranchRef(bad) !== "").toBe(true);
+    }
+
+    // Extra protected default branch (resolved authoritatively via GitHub REST API) + capability stripping.
+    expect(GithubPush.validateBranchRef("refs/heads/develop", ["develop"]) !== "").toBe(true);
+    const advWithCaps = utf8(`${ZERO_SHA1} capabilities^{}\u0000report-status thin-pack push-options push-cert=nonce123 side-band-64k ofs-delta\n`);
+    const advBody = pkt(utf8("# service=git-receive-pack\n")) + b"0000" + pkt(advWithCaps) + b"0000";
+    const stripped = string(GithubPush.stripReceivePackCaps(advBody)!);
+    expect(stripped.includes("thin-pack")).toBe(false);
+    expect(stripped.includes("push-options")).toBe(false);
+    expect(stripped.includes("push-cert")).toBe(false);
+    expect(stripped.includes("report-status side-band-64k ofs-delta")).toBe(true);
+
+    // `parseReceivePackCommands` accepts clean commands and rejects push-options/push-cert/duplicates/oversized refnames.
+    const oidA = "1111111111111111111111111111111111111111";
+    const oidB = "2222222222222222222222222222222222222222";
+    const goodCmd = pkt(utf8(`${oidA} ${oidB} refs/heads/feat\u0000report-status side-band-64k agent=git/2.43.0\n`)) + b"0000PACK";
+    const parsed = GithubPush.parseReceivePackCommands(goodCmd)!;
+    expect(parsed.commands.length).toBe(1);
+    expect(parsed.commands[0].refname).toBe("refs/heads/feat");
+    expect(parsed.packOffset).toBe(goodCmd.length - 4);
+
+    const longRef = `refs/heads/${"a".repeat(1200)}`;
+    for (const badPayload of [
+        pkt(utf8(`${oidA} ${oidB} refs/heads/feat\u0000report-status push-options\n`)) + b"0000",
+        pkt(utf8(`${oidA} ${oidB} refs/heads/feat\u0000report-status push-cert\n`)) + b"0000",
+        pkt(utf8(`${oidA} ${oidB} ${longRef}\n`)) + b"0000",
+        utf8(`ffff${"x".repeat(16)}`),
+        pkt(utf8(`${oidA} ${oidB} refs/heads/feat\n`)) + pkt(utf8(`${oidA} ${oidB} refs/heads/feat\n`)) + b"0000",
+        pkt(utf8(`${oidA} ${oidB} refs/heads/a\u0000report-status\n`)) + pkt(utf8(`${oidA} ${oidB} refs/heads/b\u0000quiet\n`)) + b"0000"
+    ]) {
+        let threw = false;
+        try { void GithubPush.parseReceivePackCommands(badPayload); } catch { threw = true; }
+        expect(threw).toBe(true);
+    }
+
+    // Strict canonical commit parent parsing rejects forged `parent` after `author`, and supports non-UTF-8 (Latin-1) commits.
+    const forgedCommit = utf8(
+        `tree ${oidA}\n`
+        + `author A <a@b> 1 +0000\n`
+        + `parent ${oidB}\n`
+        + `committer A <a@b> 1 +0000\n\n`
+        + `parent ${oidB}\n`
+    );
+    expect(GithubPush.parseCanonicalCommitParents(forgedCommit, 40)!).toEqual([]);
+    const validCommit = utf8(
+        `tree ${oidA}\nparent ${oidB}\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\nhi\n`
+    );
+    expect(GithubPush.parseCanonicalCommitParents(validCommit, 40)!).toEqual([oidB]);
+    let latin1Commit = utf8(`tree ${oidA}\nparent ${oidB}\nauthor Ren`);
+    latin1Commit.push(233u); // Latin-1 'é' (invalid UTF-8)
+    latin1Commit += utf8(" <r@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\nbody ");
+    latin1Commit.push(255u);
+    expect(GithubPush.parseCanonicalCommitParents(latin1Commit, 40)!).toEqual([oidB]);
+});
+
+test("github_push: Inflater.consumed and PACK v2 commit verification (including OFS_DELTA and tamper rejection)", () => {
+    const dir = temporary("vok-gh-pack-");
+    try {
+        // Test Inflater.consumed() on two concatenated zlib streams.
+        let enc1 = Compress.newDeflater(Compress.ZLIB, 6);
+        enc1.write(utf8("first-entry"));
+        enc1.flush(Compress.FINISH);
+        const z1 = enc1.read();
+        let enc2 = Compress.newDeflater(Compress.ZLIB, 6);
+        enc2.write(utf8("second-entry"));
+        enc2.flush(Compress.FINISH);
+        const z2 = enc2.read();
+        const joined = z1 + z2;
+        let dec = Compress.newInflater(Compress.ZLIB, 1024);
+        dec.write(joined);
+        dec.dispose();
+        const got1 = dec.read()!;
+        expect(string(got1)).toBe("first-entry");
+        expect(dec.done()).toBe(true);
+        expect(dec.consumed()).toBe(z1.length);
+
+        // Test Inflater.reset() reuses decoder cleanly on the second concatenated stream.
+        dec.reset(1024);
+        dec.write(joined.slice(z1.length, joined.length));
+        dec.dispose();
+        expect(string(dec.read()!)).toBe("second-entry");
+        expect(dec.done()).toBe(true);
+        expect(dec.consumed()).toBe(z2.length);
+
+        // Create a real git repo with 3 commits (and a large edited file to exercise OFS_DELTA) and pack them.
+        expect(runGit(dir, ["init", "-q", "-b", "main", "--template="]).code).toBe(0);
+        const baseText = "line-content-0123456789abcdef\n".repeat(120);
+        sys.replaceFile(`${dir}/big.txt`, utf8(baseText), false)!;
+        expect(runGit(dir, ["add", "big.txt"]).code).toBe(0);
+        expect(runGit(dir, ["commit", "-qm", "c1"]).code).toBe(0);
+        const c1 = runGit(dir, ["rev-parse", "HEAD"]).out.trim();
+
+        sys.replaceFile(`${dir}/big.txt`, utf8(`${baseText}change-2\n`), false)!;
+        expect(runGit(dir, ["commit", "-aqm", "c2"]).code).toBe(0);
+        const c2 = runGit(dir, ["rev-parse", "HEAD"]).out.trim();
+
+        sys.replaceFile(`${dir}/big.txt`, utf8(`${baseText}change-2\nchange-3\n`), false)!;
+        expect(runGit(dir, ["commit", "-aqm", "c3"]).code).toBe(0);
+        const c3 = runGit(dir, ["rev-parse", "HEAD"]).out.trim();
+        const tree3 = runGit(dir, ["rev-parse", "HEAD^{tree}"]).out.trim();
+
+        const revList = runGitBytes(dir, ["rev-list", "--objects", `${c1}..${c3}`]).out;
+        const packRes = runGitBytes(dir, ["pack-objects", "--stdout", "--delta-base-offset", "-q"], revList);
+        expect(packRes.code).toBe(0);
+        const pack = packRes.out;
+
+        const graph = GithubPush.extractPackCommits(pack, 40)!;
+        expect(GithubPush.walkPackAncestry(graph, c1, c3).reachedOld).toBe(true);
+        expect(GithubPush.walkPackAncestry(graph, c3, c2).reachedOld).toBe(false);
+        expect(GithubPush.walkPackAncestry(graph, c1, tree3).nonCommit).toBe(true);
+
+        // Reject tampered checksum, PACK v3, and trailing bytes.
+        let badSum = pack.slice(0, pack.length);
+        badSum[badSum.length - 1] = badSum[badSum.length - 1] ^ 1u;
+        let threw = false;
+        try { void GithubPush.extractPackCommits(badSum, 40); } catch { threw = true; }
+        expect(threw).toBe(true);
+
+        let extra = pack + b"x";
+        let threwExtra = false;
+        try { void GithubPush.extractPackCommits(extra, 40); } catch { threwExtra = true; }
+        expect(threwExtra).toBe(true);
+
+        // Verify `declaredSize === 0` (empty blob) succeeds, while `declaredSize === 0` with non-empty zlib output is rejected.
+        let emptyEnc = Compress.newDeflater(Compress.ZLIB, 6);
+        emptyEnc.flush(Compress.FINISH);
+        const emptyZ = emptyEnc.read();
+        let emptyPack = b"PACK\u0000\u0000\u0000\u0002\u0000\u0000\u0000\u0001";
+        emptyPack.push(48u); // type=3 (blob), declaredSize=0
+        emptyPack += emptyZ;
+        emptyPack += Crypto.sha1(emptyPack);
+        const emptyGraph = GithubPush.extractPackCommits(emptyPack, 40)!;
+        expect(emptyGraph.nonCommits.length).toBe(1);
+
+        let bombEnc = Compress.newDeflater(Compress.ZLIB, 6);
+        bombEnc.write(utf8("non-empty-payload"));
+        bombEnc.flush(Compress.FINISH);
+        const bombZ = bombEnc.read();
+        let badZeroPack = b"PACK\u0000\u0000\u0000\u0002\u0000\u0000\u0000\u0001";
+        badZeroPack.push(48u); // type=3 (blob), declaredSize=0 (mismatched!)
+        badZeroPack += bombZ;
+        badZeroPack += Crypto.sha1(badZeroPack);
+        let threwZero = false;
+        try { void GithubPush.extractPackCommits(badZeroPack, 40); } catch { threwZero = true; }
+        expect(threwZero).toBe(true);
+    } finally {
+        void sys.removeTree(dir).maybe();
+    }
+});
+
+// ---- Live Sandbox E2E Tests -------------------------------------------------------------------------------------
+
+type MockGithubServer = {
+    port: i64;
+    receivePackHits: Ref<i64>;
+    compareHits: Ref<i64>;
+    repoMetaHits: Ref<i64>;
+    failRepoMeta: Ref<bool>;
+    sawBasicAuth: Ref<bool>;
+    sawBearerAuth: Ref<bool>;
+    close: () => void;
+};
+
+/** Local Git Smart-HTTP + GitHub REST API mock backed by real bare git repositories (`git upload-pack` / `receive-pack`). */
+function startMockGithub(reposDir: string): MockGithubServer {
+    const listener = sys.listen("127.0.0.1", 0)!;
+    const port = listener.port();
+    const draining = Task.cell(false);
+    const receivePackHits = Memory.create<i64>(0);
+    const compareHits = Memory.create<i64>(0);
+    const repoMetaHits = Memory.create<i64>(0);
+    const failRepoMeta = Memory.create<bool>(false);
+    const sawBasicAuth = Memory.create<bool>(false);
+    const sawBearerAuth = Memory.create<bool>(false);
+    const expectedBasic = `Basic ${SECRET_B64}`;
+    const expectedBearer = `Bearer ${SECRET_TOKEN}`;
+
+    const handle = (req: Http.Request): Http.Response => {
+        const auth = Http.header(req.headers, "authorization") ?? "";
+        // GitHub REST API:
+        //   GET /repos/<owner>/<repo>                      -> {"default_branch":"<branch>"}
+        //   GET /repos/<owner>/<repo>/compare/<old>...<new> -> {"status":"ahead|identical|behind|diverged"}
+        if (req.method === "GET" && req.path.startsWith("/repos/")) {
+            if (auth !== expectedBearer || (Http.header(req.headers, "user-agent") ?? "") === "") {
+                return Http.text(Http.STATUS_UNAUTHORIZED, "unauthorized\n");
+            }
+            Memory.store(sawBearerAuth, true);
+            const parts = req.path.withoutPrefix("/repos/").split("/");
+            if (parts.length === 2) {
+                void Memory.update(repoMetaHits, (n: mut i64): i64 => { n += 1; return n; });
+                if (Memory.load(failRepoMeta)) { return Http.text(Http.STATUS_INTERNAL_ERROR, "api down\n"); }
+                const barePath = `${reposDir}/${parts[0]}/${parts[1]}.git`;
+                if (!sys.exists(barePath)) { return Http.text(Http.STATUS_NOT_FOUND, "no repo\n"); }
+                const head = runGit(barePath, ["symbolic-ref", "--short", "HEAD"]);
+                const branch = head.code === 0 && head.out.trim() !== "" ? head.out.trim() : "main";
+                return Http.text(Http.STATUS_OK, `{"default_branch":${quoted(branch)}}`);
+            }
+            void Memory.update(compareHits, (n: mut i64): i64 => { n += 1; return n; });
+            if (parts.length !== 4 || parts[2] !== "compare") { return Http.text(Http.STATUS_NOT_FOUND, "not found\n"); }
+            const dots = parts[3].byteIndexOf("...");
+            if (dots <= 0) { return Http.text(Http.STATUS_BAD_REQUEST, "bad compare\n"); }
+            const oldOid = parts[3].byteSlice(0, dots);
+            const newOid = parts[3].byteSlice(dots + 3, parts[3].byteLength);
+            const barePath = `${reposDir}/${parts[0]}/${parts[1]}.git`;
+            if (!sys.exists(barePath)) { return Http.text(Http.STATUS_NOT_FOUND, "no repo\n"); }
+            if (oldOid === newOid) { return Http.text(Http.STATUS_OK, "{\"status\":\"identical\"}"); }
+            const anc = runGit(barePath, ["merge-base", "--is-ancestor", oldOid, newOid]);
+            if (anc.code === 0) { return Http.text(Http.STATUS_OK, "{\"status\":\"ahead\"}"); }
+            const rev = runGit(barePath, ["merge-base", "--is-ancestor", newOid, oldOid]);
+            if (rev.code === 0) { return Http.text(Http.STATUS_OK, "{\"status\":\"behind\"}"); }
+            return Http.text(Http.STATUS_OK, "{\"status\":\"diverged\"}");
+        }
+        // Git Smart-HTTP endpoints require host Basic auth.
+        if (auth !== expectedBasic) {
+            return Http.Response(Http.STATUS_UNAUTHORIZED, [Http.Header("www-authenticate", "Basic realm=\"GitHub\"")], utf8("auth required\n"));
+        }
+        Memory.store(sawBasicAuth, true);
+        const qAt = req.path.byteIndexOf("?");
+        const pathPart = qAt >= 0 ? req.path.byteSlice(0, qAt) : req.path;
+        const queryPart = qAt >= 0 ? req.path.byteSlice(qAt + 1, req.path.byteLength) : "";
+        const segs = pathPart.withoutPrefix("/").split("/");
+        if (segs.length < 3) { return Http.text(Http.STATUS_NOT_FOUND, "not found\n"); }
+        const owner = segs[0];
+        const repoBase = GithubPush.stripSingleDotGit(segs[1]);
+        const barePath = `${reposDir}/${owner}/${repoBase}.git`;
+        if (!sys.exists(barePath)) { return Http.text(Http.STATUS_NOT_FOUND, "repo not found\n"); }
+        if (req.method === "GET" && segs.length === 4 && segs[2] === "info" && segs[3] === "refs") {
+            const svc = queryPart === "service=git-receive-pack" ? "receive-pack"
+                : (queryPart === "service=git-upload-pack" ? "upload-pack" : "");
+            if (svc === "") { return Http.text(Http.STATUS_FORBIDDEN, "bad service\n"); }
+            const res = runGitBytes(barePath, [svc, "--stateless-rpc", "--advertise-refs", "."]);
+            if (res.code !== 0) { return Http.text(Http.STATUS_INTERNAL_ERROR, "git advertise failed\n"); }
+            const body = pkt(utf8(`# service=git-${svc}\n`)) + b"0000" + res.out;
+            return Http.Response(Http.STATUS_OK, [
+                Http.Header("content-type", `application/x-git-${svc}-advertisement`),
+                Http.Header("cache-control", "no-cache"),
+                Http.Header("x-oauth-scopes", "repo, workflow")
+            ], body);
+        }
+        if (req.method === "POST" && segs.length === 3 && (segs[2] === "git-upload-pack" || segs[2] === "git-receive-pack")) {
+            const svc = segs[2] === "git-receive-pack" ? "receive-pack" : "upload-pack";
+            if (svc === "receive-pack") {
+                void Memory.update(receivePackHits, (n: mut i64): i64 => { n += 1; return n; });
+            }
+            const res = runGitBytes(barePath, [svc, "--stateless-rpc", "."], req.body);
+            if (res.code !== 0) { return Http.text(Http.STATUS_INTERNAL_ERROR, "git rpc failed\n"); }
+            return Http.Response(Http.STATUS_OK, [
+                Http.Header("content-type", `application/x-git-${svc}-result`),
+                Http.Header("cache-control", "no-cache")
+            ], res.out);
+        }
+        return Http.text(Http.STATUS_NOT_FOUND, "not found\n");
+    };
+
+    const srvTask = Task.spawn((): bool => {
+        try { void Http.serve(listener, handle, draining); } catch { /* closed */ }
+        return true;
+    });
+    return {
+        port, receivePackHits, compareHits, repoMetaHits, failRepoMeta, sawBasicAuth, sawBearerAuth,
+        close: (): void => {
+            void draining.store(true);
+            listener.dispose();
+            void Task.join(srvTask);
+        }
+    };
+}
+
+function makeHostCredConfig(dir: string): string {
+    const helper = `${dir}/host-cred-helper.sh`;
+    sys.replaceFile(
+        helper,
+        utf8(
+            "#!/bin/sh\n"
+            + "if [ \"$1\" != \"get\" ]; then exit 0; fi\n"
+            + "host=\"\"\n"
+            + "while IFS='=' read -r k v; do\n"
+            + "  if [ \"$k\" = \"host\" ]; then host=\"$v\"; fi\n"
+            + "done\n"
+            + "if [ \"$host\" = \"github.com\" ]; then\n"
+            + `  printf 'username=%s\\npassword=%s\\n' '${SECRET_USER}' '${SECRET_TOKEN}'\n`
+            + "fi\n"
+        ),
+        false
+    )!;
+    expect(sys.runBounded("/usr/bin/chmod", ["755", helper], spawnOptions(), undefined, { milliseconds: 5000, outputBytes: 100 })!.output.ran().code).toBe(0);
+    const cfg = `${dir}/host.gitconfig`;
+    sys.replaceFile(cfg, utf8(`[credential "https://github.com"]\n\thelper =\n\thelper = !${helper}\n`), false)!;
+    return cfg;
+}
+
+function seedBareRepo(bareDir: string, seedWorkDir: string, defaultBranch: string = "main"): string {
+    sys.makeDirectories(bareDir)!;
+    sys.makeDirectories(seedWorkDir)!;
+    expect(runGit(bareDir, ["init", "--bare", "-q", "-b", defaultBranch, "--template="]).code).toBe(0);
+    expect(runGit(bareDir, ["config", "http.receivepack", "true"]).code).toBe(0);
+    expect(runGit(seedWorkDir, ["init", "-q", "-b", defaultBranch, "--template="]).code).toBe(0);
+    sys.replaceFile(`${seedWorkDir}/README.md`, utf8("hello widget\n"), false)!;
+    expect(runGit(seedWorkDir, ["add", "README.md"]).code).toBe(0);
+    expect(runGit(seedWorkDir, ["commit", "-qm", `initial ${defaultBranch}`]).code).toBe(0);
+    const headSha = runGit(seedWorkDir, ["rev-parse", "HEAD"]).out.trim();
+    expect(runGit(seedWorkDir, ["remote", "add", "origin", bareDir]).code).toBe(0);
+    expect(runGit(seedWorkDir, ["push", "-q", "origin", defaultBranch]).code).toBe(0);
+    return headSha;
+}
+
+test("live E2E: --github-push authenticates via host credential helper, keeps token secret, blocks main & force push, scopes repos, works in worktrees", () => {
+    if (!Sandbox.hasBubblewrap()) { return; }
+    const workerExe = buildAgentBin();
+    const dir = temporary("vok-gh-e2e-");
+    const reposDir = `${dir}/repos`;
+    const widgetBare = `${reposDir}/acme/widget.git`;
+    const secretBare = `${reposDir}/acme/secret-other.git`;
+    const devBare = `${reposDir}/acme/devrepo.git`;
+    const hostCredCfg = makeHostCredConfig(dir);
+    const mock = startMockGithub(reposDir);
+    const mockUrl = `http://127.0.0.1:${mock.port}`;
+    try {
+        const initMainSha = seedBareRepo(widgetBare, `${dir}/seed-widget`);
+        void seedBareRepo(secretBare, `${dir}/seed-secret`);
+        const initDevSha = seedBareRepo(devBare, `${dir}/seed-dev`, "develop");
+
+        const root = `${dir}/root`;
+        const slotsDir = `${dir}/slots`;
+        sys.makeDirectories(root)!;
+        sys.makeDirectories(slotsDir)!;
+
+        // 1. Standalone clone workspace with origin set to https://github.com/acme/widget.git
+        const wsClone = `${root}/widget`;
+        expect(runGit(dir, ["clone", "-q", widgetBare, wsClone]).code).toBe(0);
+        expect(runGit(wsClone, ["remote", "set-url", "origin", "https://github.com/acme/widget.git"]).code).toBe(0);
+
+        // 2. Worktree workspace whose host repo has origin=https://github.com/acme/widget.git + secret non-GitHub remote.
+        const wtHost = `${dir}/host-wt-repo`;
+        expect(runGit(dir, ["clone", "-q", widgetBare, wtHost]).code).toBe(0);
+        expect(runGit(wtHost, ["remote", "set-url", "origin", "https://github.com/acme/widget.git"]).code).toBe(0);
+        expect(runGit(wtHost, ["remote", "add", "leak", "https://evil-embedded-secret@example.com/private.git"]).code).toBe(0);
+        expect(runGit(wtHost, ["worktree", "add", "-q", "-b", "feat/wt", `${root}/wt-ws`, "main"]).code).toBe(0);
+
+        // 3. Standalone workspace for a repo whose default branch is `develop` (not main/master).
+        const wsDev = `${root}/dev-ws`;
+        expect(runGit(dir, ["clone", "-q", devBare, wsDev]).code).toBe(0);
+        expect(runGit(wsDev, ["remote", "set-url", "origin", "https://github.com/acme/devrepo.git"]).code).toBe(0);
+
+        // 4. Standalone workspace with explicit `:443` GitHub HTTPS remote.
+        const wsPort443 = `${root}/port443`;
+        expect(runGit(dir, ["clone", "-q", widgetBare, wsPort443]).code).toBe(0);
+        expect(runGit(wsPort443, ["remote", "set-url", "origin", "https://github.com:443/acme/widget.git"]).code).toBe(0);
+
+        // Default OFF check: cannot push and no proxy socket exists when githubPush is omitted/false.
+        const hostOff = CodeServer.openHost({
+            root, program: workerExe, worker: ["mcp", "--code-worker"],
+            slotsDir, buildSlots: 4, githubUpstream: mockUrl, githubApiUpstream: mockUrl, githubCredentialConfig: hostCredCfg
+        })!;
+        try {
+            const runOff = hostOff.toolsFor("local").find(t => t.name === "run")!;
+            const offRes = runOff.run(`{"workspace":"widget","commands":["test -e /run/vok-github.sock && echo HAS_SOCK || echo NO_SOCK; git push origin HEAD:feat/off"]}`)!;
+            expect(offRes.includes("NO_SOCK")).toBe(true);
+            expect(offRes.includes("exit 0")).toBe(false);
+            expect(Memory.load(mock.receivePackHits)).toBe(0);
+        } finally {
+            hostOff.close();
+        }
+
+        // Enabled WITH --github-push (and WITHOUT --network: proves least privilege!).
+        const hostOn = CodeServer.openHost({
+            root, program: workerExe, worker: ["mcp", "--code-worker"],
+            slotsDir, buildSlots: 4, githubPush: true,
+            githubUpstream: mockUrl, githubApiUpstream: mockUrl, githubCredentialConfig: hostCredCfg
+        })!;
+        try {
+            const tools = hostOn.toolsFor("local");
+            const runTool = tools.find(t => t.name === "run")!;
+            const runWs = (ws: string, cmd: string): string =>
+                runTool.run(`{"workspace":${quoted(ws)},"commands":[${quoted(cmd)}]}`)!;
+
+            // A. Push a brand-new branch succeeds via host credential helper!
+            const push1 = runWs("widget", "git checkout -qb feat/one && echo one >> README.md && git commit -aqm 'feat one' && git push origin feat/one");
+            expect(push1.includes("exit 0")).toBe(true);
+            expect(Memory.load(mock.sawBasicAuth)).toBe(true);
+            expect(Memory.load(mock.receivePackHits)).toBe(1);
+            const feat1Sha = runGit(widgetBare, ["rev-parse", "refs/heads/feat/one"]).out.trim();
+            expect(feat1Sha.byteLength).toBe(40);
+            expect(feat1Sha !== initMainSha).toBe(true);
+
+            // Create a behind branch `feat/behind` at `initMainSha` on remote for compare-API fast-forward test later.
+            expect(runGit(widgetBare, ["branch", "feat/behind", initMainSha]).code).toBe(0);
+
+            // B. Fast-forward second commit on `feat/one` succeeds purely in-pack (zero compare API calls!).
+            const push2 = runWs("widget", "echo two >> README.md && git commit -aqm 'feat two' && git push origin feat/one");
+            expect(push2.includes("exit 0")).toBe(true);
+            expect(Memory.load(mock.receivePackHits)).toBe(2);
+            expect(Memory.load(mock.compareHits)).toBe(0);
+            const feat2Sha = runGit(widgetBare, ["rev-parse", "refs/heads/feat/one"]).out.trim();
+            expect(feat2Sha !== feat1Sha).toBe(true);
+
+            // C. Push to `main` and `master` are refused on the host (upstream receive-pack NOT called!).
+            for (const cmd of [
+                "git push origin HEAD:main",
+                "git push origin HEAD:refs/heads/main",
+                "git push origin HEAD:master",
+                "git push origin +HEAD:main"
+            ]) {
+                const r = runWs("widget", cmd);
+                expect(r.includes("exit 0")).toBe(false);
+                expect(r.includes("refused:") || r.includes("not allowed")).toBe(true);
+            }
+            expect(Memory.load(mock.receivePackHits)).toBe(2);
+            expect(runGit(widgetBare, ["rev-parse", "refs/heads/main"]).out.trim()).toBe(initMainSha);
+
+            // D. Force push variants, branch deletion, and tag creation are ALL refused on the host!
+            const amendForce = runWs("widget", "git commit --amend -qm 'rewritten' && git push --force origin feat/one");
+            expect(amendForce.includes("exit 0")).toBe(false);
+            expect(amendForce.includes("force push") || amendForce.includes("not allowed")).toBe(true);
+
+            const plusForce = runWs("widget", "git push origin +HEAD:feat/one");
+            expect(plusForce.includes("exit 0")).toBe(false);
+
+            const leaseForce = runWs("widget", "git push --force-with-lease origin feat/one");
+            expect(leaseForce.includes("exit 0")).toBe(false);
+
+            const deleteRef = runWs("widget", "git push origin --delete feat/one");
+            expect(deleteRef.includes("exit 0")).toBe(false);
+            expect(deleteRef.includes("deleting remote branches") || deleteRef.includes("not allowed")).toBe(true);
+
+            const colonDelete = runWs("widget", "git push origin :feat/one");
+            expect(colonDelete.includes("exit 0")).toBe(false);
+
+            const pushTag = runWs("widget", "git tag v9.9.9 && git push origin v9.9.9");
+            expect(pushTag.includes("exit 0")).toBe(false);
+            expect(pushTag.includes("refs/heads/")).toBe(true);
+
+            // Empty-pack rewind (`git reset --hard HEAD~1 && git push --force`) is refused via compare API (`behind`)!
+            const rewindForce = runWs("widget", `git reset --hard ${feat1Sha} && git push --force origin feat/one`);
+            expect(rewindForce.includes("exit 0")).toBe(false);
+            expect(Memory.load(mock.compareHits) >= 1).toBe(true);
+            expect(Memory.load(mock.sawBearerAuth)).toBe(true);
+            expect(Memory.load(mock.receivePackHits)).toBe(2);
+            expect(runGit(widgetBare, ["rev-parse", "refs/heads/feat/one"]).out.trim()).toBe(feat2Sha);
+
+            // E. Empty-pack fast-forward of an existing remote branch (`feat/behind` -> `feat1Sha`) succeeds via compare API (`ahead`)!
+            const ffExisting = runWs("widget", `git push origin ${feat1Sha}:refs/heads/feat/behind`);
+            expect(ffExisting.includes("exit 0")).toBe(true);
+            expect(Memory.load(mock.receivePackHits)).toBe(3);
+            expect(runGit(widgetBare, ["rev-parse", "refs/heads/feat/behind"]).out.trim()).toBe(feat1Sha);
+
+            // F. Per-workspace repo scoping (fail closed!):
+            // (1) `widget` workspace CANNOT access `acme/secret-other.git`;
+            // (2) Brand-new auto-created workspace (`scratch`) with no GitHub remote gets NO `/run/vok-github.sock`!
+            const crossRepo = runWs("widget", "git ls-remote https://github.com/acme/secret-other.git");
+            expect(crossRepo.includes("exit 0")).toBe(false);
+            const scratchCheck = runWs("scratch", "test -e /run/vok-github.sock && echo HAS_SOCK || echo NO_SOCK; git ls-remote https://github.com/acme/widget.git");
+            expect(scratchCheck.includes("NO_SOCK")).toBe(true);
+            expect(scratchCheck.includes("exit 0")).toBe(false);
+
+            // G. Token secrecy & proxy hardening: token (raw or base64) NEVER appears in env, /proc, gitconfig, files, or errors;
+            // unauthorized loopback connection without X-Vok-Github-Proxy header gets 403; non-Git path gets 403;
+            // response header allowlist strips `x-oauth-scopes`; GET with body gets 400.
+            const probe = runWs("widget",
+                "env; cat /proc/[0-9]*/environ 2>/dev/null | tr '\\0' '\\n'; "
+                + "git config --list --show-origin; cat /tmp/home/.gitconfig /tmp/.vok-github.gitconfig; "
+                + "port=$(grep -oE '127\\.0\\.0\\.1:[0-9]+' /tmp/.vok-github.gitconfig | head -n1 | cut -d: -f2); "
+                + "printf 'UNAUTH_CODE='; curl -s -o /dev/null -w '%{http_code}\\n' \"http://127.0.0.1:${port}/acme/widget.git/info/refs?service=git-upload-pack\"; "
+                + "printf 'API_CODE='; curl -s --unix-socket /run/vok-github.sock -o /dev/null -w '%{http_code}\\n' http://localhost/repos/acme/widget; "
+                + "printf 'GETBODY_CODE='; curl -s --unix-socket /run/vok-github.sock -X GET -d 'x' -o /dev/null -w '%{http_code}\\n' 'http://localhost/acme/widget.git/info/refs?service=git-upload-pack'; "
+                + "curl -sD - --unix-socket /run/vok-github.sock -o /dev/null 'http://localhost/acme/widget.git/info/refs?service=git-upload-pack'"
+            );
+            expect(probe.includes(SECRET_TOKEN)).toBe(false);
+            expect(probe.includes(SECRET_B64)).toBe(false);
+            expect(probe.includes("UNAUTH_CODE=403")).toBe(true);
+            expect(probe.includes("API_CODE=403")).toBe(true);
+            expect(probe.includes("GETBODY_CODE=400")).toBe(true);
+            expect(probe.asciiLowerCase().includes("x-oauth-scopes")).toBe(false);
+
+            // H. Worktree workspace preserves validated GitHub remote, hides embedded-secret remote, pushes branch, blocks main!
+            const wtCheck = runWs("wt-ws",
+                "git remote -v; echo wt >> README.md && git commit -aqm 'wt commit' && git push origin feat/wt"
+            );
+            expect(wtCheck.includes("exit 0")).toBe(true);
+            expect(wtCheck.includes("evil-embedded-secret")).toBe(false);
+            expect(wtCheck.includes("SECRET_TOKEN")).toBe(false);
+            expect(Memory.load(mock.receivePackHits)).toBe(4);
+            expect(runGit(widgetBare, ["rev-parse", "refs/heads/feat/wt"]).code).toBe(0);
+
+            const wtMain = runWs("wt-ws", "git push origin HEAD:main");
+            expect(wtMain.includes("exit 0")).toBe(false);
+            expect(Memory.load(mock.receivePackHits)).toBe(4);
+
+            // I. Non-main/master default branch (`develop`) is blocked BOTH on direct raw POST (skipping info/refs!)
+            // and normal `git push origin HEAD:develop`, while pushing a feature branch succeeds.
+            const directDevPost = runWs("dev-ws",
+                "echo dev1 >> README.md && git commit -aqm 'dev change'; "
+                + "newsha=$(git rev-parse HEAD); "
+                + `line="${initDevSha} \${newsha} refs/heads/develop"; `
+                + "pktlen=$(printf '%04x' $(( ${#line} + 5 ))); "
+                + "printf '%s%s\\n0000' \"$pktlen\" \"$line\" | "
+                + "curl -s -w '\\nHTTP=%{http_code}\\n' --unix-socket /run/vok-github.sock "
+                + "-H 'Content-Type: application/x-git-receive-pack-request' --data-binary @- "
+                + "http://localhost/acme/devrepo.git/git-receive-pack"
+            );
+            expect(directDevPost.includes("push to develop is not allowed") || directDevPost.includes("HTTP=403")).toBe(true);
+            expect(Memory.load(mock.receivePackHits)).toBe(4);
+            expect(runGit(devBare, ["rev-parse", "refs/heads/develop"]).out.trim()).toBe(initDevSha);
+
+            const gitPushDev = runWs("dev-ws", "git push origin HEAD:develop");
+            expect(gitPushDev.includes("exit 0")).toBe(false);
+            expect(gitPushDev.includes("develop")).toBe(true);
+            expect(Memory.load(mock.receivePackHits)).toBe(4);
+
+            const gitPushDevFeat = runWs("dev-ws", "git push origin HEAD:refs/heads/feat/dev-ok");
+            expect(gitPushDevFeat.includes("exit 0")).toBe(true);
+            expect(Memory.load(mock.receivePackHits)).toBe(5);
+            expect(runGit(devBare, ["rev-parse", "refs/heads/feat/dev-ok"]).code).toBe(0);
+
+            // J. Standalone `:443` remote routes cleanly through the worker loopback bridge.
+            const push443 = runWs("port443", "git checkout -qb feat/port443 && echo p443 >> README.md && git commit -aqm 'p443' && git push origin feat/port443");
+            expect(push443.includes("exit 0")).toBe(true);
+            expect(Memory.load(mock.receivePackHits)).toBe(6);
+
+            // K. Verify sandbox cannot mutate `.git/config` (ro-bind) AND that even if `.git/config` changes on disk,
+            // host-private `.ws-git/<name>/github-repos` pinning survives host restart/reconnect (defense in depth).
+            const tamperScratch = runWs("scratch", "git remote add origin https://github.com/acme/widget.git");
+            expect(tamperScratch.includes("exit 0")).toBe(false);
+            const tamperWidget = runWs("widget", "git remote add evil https://github.com/acme/secret-other.git");
+            expect(tamperWidget.includes("exit 0")).toBe(false);
+        } finally {
+            hostOn.close();
+        }
+
+        // Mutate standalone `.git/config` on disk after close, then reopen a brand-new host on the SAME `root`:
+        // pinned allowlists MUST survive restart (no repo-scoping escape!), and when GitHub repo metadata API fails
+        // (500), `receive-pack` MUST fail closed.
+        expect(runGit(`${root}/scratch`, ["remote", "add", "origin", "https://github.com/acme/widget.git"]).code).toBe(0);
+        expect(runGit(wsClone, ["remote", "add", "evil", "https://github.com/acme/secret-other.git"]).code).toBe(0);
+        Memory.store(mock.failRepoMeta, true);
+        const hostReopen = CodeServer.openHost({
+            root, program: workerExe, worker: ["mcp", "--code-worker"],
+            slotsDir, buildSlots: 4, githubPush: true,
+            githubUpstream: mockUrl, githubApiUpstream: mockUrl, githubCredentialConfig: hostCredCfg
+        })!;
+        try {
+            const runTool2 = hostReopen.toolsFor("local").find(t => t.name === "run")!;
+            const runWs2 = (ws: string, cmd: string): string =>
+                runTool2.run(`{"workspace":${quoted(ws)},"commands":[${quoted(cmd)}]}`)!;
+
+            // `scratch` STILL has NO proxy socket despite having added a GitHub remote before restart.
+            const scratchAfter = runWs2("scratch", "test -e /run/vok-github.sock && echo HAS_SOCK || echo NO_SOCK");
+            expect(scratchAfter.includes("NO_SOCK")).toBe(true);
+
+            // `widget` STILL cannot access `acme/secret-other.git` despite having added `evil` remote before restart.
+            const widgetAfter = runWs2("widget", "git ls-remote evil");
+            expect(widgetAfter.includes("exit 0")).toBe(false);
+
+            // With `/repos/...` failing (500) and no cached default branch, pushing even a feature branch fails closed!
+            const failClosedPush = runWs2("dev-ws", "echo fail >> README.md && git commit -aqm 'fail closed' && git push origin HEAD:refs/heads/feat/should-fail");
+            expect(failClosedPush.includes("exit 0")).toBe(false);
+            expect(failClosedPush.includes("default branch") || failClosedPush.includes("refused")).toBe(true);
+            expect(Memory.load(mock.receivePackHits)).toBe(6);
+        } finally {
+            hostReopen.close();
+        }
+    } finally {
+        mock.close();
+        void sys.removeTree(dir).maybe();
+    }
+});

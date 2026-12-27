@@ -12,6 +12,7 @@ import * as Text from "vok/text";
 import {CREATE, DirEntry, NOT_FOUND, READ, Stream, WRITE, spawnOptions} from "vok/system";
 import * as Agent from "../agent.vok";
 import * as CodeTools from "./code_tools.vok";
+import * as GithubPush from "./github_push.vok";
 import * as Jobs from "./jobs.vok";
 import * as Mcp from "./mcp.vok";
 
@@ -25,6 +26,15 @@ export type Options = {
     reads?: Vec<string>;
     /** Lets the commands of a workspace use the network of this computer, its local services too. Default: none. */
     network?: bool;
+    /** Gives git in a workspace HTTPS sign-in for GitHub via a host proxy backed by the host's git credential helper,
+     * refusing push to main/master and force push (token never enters the sandbox). Default: false. */
+    githubPush?: bool;
+    /** Library-only test override for GitHub Smart-HTTP upstream origin (defaults to `https://github.com`). */
+    githubUpstream?: string;
+    /** Library-only test override for GitHub REST API upstream origin (defaults to `https://api.github.com`). */
+    githubApiUpstream?: string;
+    /** Library-only test override for host `GIT_CONFIG_GLOBAL` used by `--github-push`. */
+    githubCredentialConfig?: string;
     jobs?: i64;
     memoryMb?: i64;
     processes?: i64;
@@ -62,6 +72,8 @@ const OVERLAY_CACHE_SUBDIRS: Vec<string> = [
 const TESTDATA_MOUNT: string = "/run/vok-testdata";
 /** Where the sandbox shows the worker program. */
 const WORKER: string = "/run/vok-worker";
+/** Where the sandbox mounts the host-side GitHub Smart-HTTP Unix socket when `--github-push` is enabled. */
+const GITHUB_PROXY_SOCK: string = "/run/vok-github.sock";
 /** The most of a job text handed over by `open`. */
 const MOST_JOB: i64 = 16384;
 /** Maximum filesystem entries walked per disk-usage scan (guards against directory bombs). */
@@ -81,10 +93,12 @@ export function serveWorker(): i64 throws string {
     const workDir = sys.currentDirectory().mapErr(e => `no current folder: ${e.message()}`);
     const jobLogs = (sys.environment("VOK_JOB_LOGS") ?? "").trim();
     const jobs = Jobs.open(jobLogs !== "" ? { cwd: workDir, tempDir: jobLogs } : { cwd: workDir });
+    const ghBridge = sys.exists(GITHUB_PROXY_SOCK) ? GithubPush.startWorkerBridge(GITHUB_PROXY_SOCK) : undefined;
     try {
         return Mcp.serveStdio(server(), CodeTools.tools(workDir, jobs));
     } finally {
         jobs.closeAll();
+        if (ghBridge !== undefined) { ghBridge!.close(); }
     }
 }
 
@@ -94,6 +108,10 @@ type Config = {
     root: string;
     reads: Vec<string>;
     network: bool;
+    githubPush: bool;
+    githubUpstream: string;
+    githubApiUpstream: string;
+    githubCredentialConfig: string;
     worker: Vec<string>;
     program: string;
     jobs: i64;
@@ -140,6 +158,7 @@ type Open = {
     used: i64;
     slot?: Stream;
     slotUntil: i64;
+    githubProxy?: GithubPush.Proxy;
 };
 type Answer = {
     gen: i64;
@@ -346,6 +365,7 @@ type Prepared = {
     privPackedRefs: string;
     privateObjects: string;
     overlays: Vec<OverlayMount>;
+    allowedGithubRepos: Vec<string>;
 };
 
 function isRealDir(path: string): bool {
@@ -442,30 +462,68 @@ function copyDirNoSymlink(src: string, dst: string, maxFiles: i64, maxBytes: i64
     }
 }
 
-/** Builds a minimal, hook/remote/credential-free git config preserving only repository format & safe extensions. */
-function buildSafeGitConfig(hostConfigPath: string): string {
+function readBoundedGitConfig(path: string): string {
+    if (!isRealFile(path)) { return ""; }
+    const raw = sys.readBounded(path, 65537).valueOr(b"");
+    if (raw.length === 0 || raw.length > 65536 || !raw.isUtf8(0, raw.length)) { return ""; }
+    return string(raw);
+}
+
+/** Pins a standalone workspace's allowed GitHub repositories in host-private `.ws-git/<name>/github-repos` on first
+ * prepare (empty for freshly auto-created workspaces) so sandbox edits to `.git/config` can never widen repo scope
+ * across worker reconnects or host restarts. */
+function loadOrPinGithubRepos(metaDir: string, gitConfigPath: string, freshRepo: bool): Vec<string> throws string {
+    const pinnedPath = `${metaDir}/github-repos`;
+    if (sys.exists(pinnedPath)) {
+        if (!isRealFile(pinnedPath)) { throw "invalid github repository allowlist."; }
+        const raw = sys.readBounded(pinnedPath, 16385).valueOr(b"");
+        if (raw.length > 16384 || (raw.length > 0 && !raw.isUtf8(0, raw.length))) {
+            throw "invalid github repository allowlist.";
+        }
+        let out: Vec<string> = [];
+        for (const rawLine of string(raw).split("\n")) {
+            const key = GithubPush.normalizeRepoKey(rawLine);
+            if (key !== "" && !out.includes(key)) { out.push(key); }
+        }
+        return out;
+    }
+    let repos: Vec<string> = [];
+    if (!freshRepo) {
+        const cfgText = readBoundedGitConfig(gitConfigPath);
+        if (cfgText !== "") {
+            for (const remote of GithubPush.extractGithubRemotes(cfgText)) {
+                if (!repos.includes(remote.repoKey)) { repos.push(remote.repoKey); }
+            }
+        }
+    }
+    const body = repos.length > 0 ? `${repos.join("\n")}\n` : "";
+    void ensureNoSymlinkFile(metaDir, "github-repos", utf8(body), true);
+    return repos;
+}
+
+/** Builds a minimal, hook/remote/credential-free git config preserving only repository format & safe extensions
+ * (and, when PRESERVEGITHUBREMOTES is true, validated credential-free GitHub remotes for `--github-push`). */
+function buildSafeGitConfig(hostConfigPath: string, preserveGithubRemotes: bool = false): { configText: string; repoKeys: Vec<string>; } {
     let formatVer = "0";
     let objFormat = "";
     let refStorage = "";
-    if (isRealFile(hostConfigPath)) {
-        const raw = sys.readBounded(hostConfigPath, 65536).valueOr(b"");
-        if (raw.length > 0 && raw.isUtf8(0, raw.length)) {
-            let section = "";
-            for (const rawLine of string(raw).split("\n")) {
-                const line = rawLine.trim();
-                if (line === "" || line.startsWith("#") || line.startsWith(";")) { continue; }
-                if (line.startsWith("[") && line.endsWith("]")) {
-                    section = line.byteSlice(1, line.byteLength - 1).trim().asciiLowerCase();
-                    continue;
-                }
-                const eq = line.byteIndexOf("=");
-                if (eq <= 0) { continue; }
-                const k = line.byteSlice(0, eq).trim().asciiLowerCase();
-                const v = line.byteSlice(eq + 1, line.byteLength).trim().asciiLowerCase();
-                if (section === "core" && k === "repositoryformatversion" && (v === "0" || v === "1")) { formatVer = v; }
-                else if (section === "extensions" && k === "objectformat" && (v === "sha1" || v === "sha256")) { objFormat = v; }
-                else if (section === "extensions" && k === "refstorage" && (v === "files" || v === "reftable")) { refStorage = v; }
+    const rawText = readBoundedGitConfig(hostConfigPath);
+    if (rawText !== "") {
+        let section = "";
+        for (const rawLine of rawText.split("\n")) {
+            const line = rawLine.trim();
+            if (line === "" || line.startsWith("#") || line.startsWith(";")) { continue; }
+            if (line.startsWith("[") && line.endsWith("]")) {
+                section = line.byteSlice(1, line.byteLength - 1).trim().asciiLowerCase();
+                continue;
             }
+            const eq = line.byteIndexOf("=");
+            if (eq <= 0) { continue; }
+            const k = line.byteSlice(0, eq).trim().asciiLowerCase();
+            const v = line.byteSlice(eq + 1, line.byteLength).trim().asciiLowerCase();
+            if (section === "core" && k === "repositoryformatversion" && (v === "0" || v === "1")) { formatVer = v; }
+            else if (section === "extensions" && k === "objectformat" && (v === "sha1" || v === "sha256")) { objFormat = v; }
+            else if (section === "extensions" && k === "refstorage" && (v === "files" || v === "reftable")) { refStorage = v; }
         }
     }
     let out = `[core]\n\trepositoryformatversion = ${formatVer}\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n`;
@@ -474,7 +532,14 @@ function buildSafeGitConfig(hostConfigPath: string): string {
         if (objFormat !== "") { out += `\tobjectFormat = ${objFormat}\n`; }
         if (refStorage !== "") { out += `\trefStorage = ${refStorage}\n`; }
     }
-    return out;
+    let repoKeys: Vec<string> = [];
+    if (preserveGithubRemotes && rawText !== "") {
+        for (const remote of GithubPush.extractGithubRemotes(rawText)) {
+            out += `[remote "${remote.name}"]\n\turl = ${remote.url}\n\tfetch = +refs/heads/*:refs/remotes/${remote.name}/*\n`;
+            if (!repoKeys.includes(remote.repoKey)) { repoKeys.push(remote.repoKey); }
+        }
+    }
+    return { configText: out, repoKeys };
 }
 
 function readOneLinePath(file: string): string throws string {
@@ -1064,7 +1129,8 @@ function prepareFolder(config: Config, name: string, useOverlay: bool): Prepared
         void ensureNoSymlinkDir(metaDir, ["mask", "worktrees", wt.wtBase]);
         void ensureNoSymlinkFile(maskDir, "config", b"", true);
         void ensureNoSymlinkFile(maskDir, "packed-refs", b"", true);
-        const safeConfig = ensureNoSymlinkFile(metaDir, "config", utf8(buildSafeGitConfig(`${wt.commonDir}/config`)), true);
+        const safeCfg = buildSafeGitConfig(`${wt.commonDir}/config`, config.githubPush);
+        const safeConfig = ensureNoSymlinkFile(metaDir, "config", utf8(safeCfg.configText), true);
         void ensureNoSymlinkFile(metaDir, "commondir", utf8("../..\n"), true);
         void ensureNoSymlinkFile(metaDir, "gitdir", utf8(`${git}\n`), true);
         void ensureNoSymlinkFile(metaDir, "empty-file", b"", true);
@@ -1078,10 +1144,12 @@ function prepareFolder(config: Config, name: string, useOverlay: bool): Prepared
         return {
             folder, worktree: wt, alternates: altState.alternates, altMaskDir,
             pinnedAlternatesFile: altState.pinnedFile, emptyMask, emptyFileMask, maskDir, safeConfig, metaDir,
-            privGitDir, privRefs, privCommonLogs, privPackedRefs, privateObjects, overlays
+            privGitDir, privRefs, privCommonLogs, privPackedRefs, privateObjects, overlays,
+            allowedGithubRepos: safeCfg.repoKeys
         };
     }
-    if (!sys.exists(git)) {
+    const freshRepo = !sys.exists(git);
+    if (freshRepo) {
         let options = spawnOptions();
         options.cwd = folder;
         options.inheritEnvironment = false;
@@ -1112,10 +1180,13 @@ function prepareFolder(config: Config, name: string, useOverlay: bool): Prepared
         altMaskDir = ensureNoSymlinkDir(config.root, [".ws-git", name, "alt-mask"]);
         void ensureNoSymlinkDir(config.root, [".ws-git", name, "alt-mask", "objects"]);
     }
+    const pinnedGithubRepos = loadOrPinGithubRepos(metaDir, `${git}/config`, freshRepo);
+    const allowedGithubRepos = config.githubPush ? pinnedGithubRepos : [];
     return {
         folder, alternates: altState.alternates, altMaskDir, pinnedAlternatesFile: altState.pinnedFile,
         emptyMask, emptyFileMask, maskDir: "", safeConfig: "", metaDir,
-        privGitDir: "", privRefs: "", privCommonLogs: "", privPackedRefs: "", privateObjects: "", overlays
+        privGitDir: "", privRefs: "", privCommonLogs: "", privPackedRefs: "", privateObjects: "", overlays,
+        allowedGithubRepos
     };
 }
 
@@ -1218,7 +1289,7 @@ function appendAlternateMounts(
 }
 
 /** The command that starts the worker of workspace NAME in PREPARED: its limits, then its sandbox. */
-function command(config: Config, name: string, prepared: Prepared, unit: string): Vec<string> {
+function command(config: Config, name: string, prepared: Prepared, unit: string, githubSock: string = ""): Vec<string> {
     const folder = prepared.folder;
     let words = limitPrefix(config, unit, config.memoryMb, config.processes);
     const seedRuntime = `${config.root}/.cache/vok/runtime`;
@@ -1251,6 +1322,9 @@ function command(config: Config, name: string, prepared: Prepared, unit: string)
         }
     }
     const paths = appendBaseBwrap(config, words, tmp, prepared.emptyMask, prepared.emptyFileMask);
+    if (githubSock !== "") {
+        words = words.concat(["--bind", githubSock, GITHUB_PROXY_SOCK]);
+    }
     const git = `${folder}/.git`;
     // Private writable cache per workspace; host-seeded runtime archive mounted read-only when runtime is not CoW-overlaid.
     let hasRuntimeOverlay = false;
@@ -1348,11 +1422,29 @@ function readerCommand(
 
 const UNIT_SEQ = Memory.create<i64>(0);
 
-function connect(config: Config, name: string, useOverlay: bool): { client: Mcp.StdioClient; cgroupProcs: string; wtCommonDir: string; alternates: Vec<string>; altMaskDir: string; } throws string {
+type Connected = {
+    client: Mcp.StdioClient;
+    cgroupProcs: string;
+    wtCommonDir: string;
+    alternates: Vec<string>;
+    altMaskDir: string;
+    githubProxy?: GithubPush.Proxy;
+};
+
+function connect(config: Config, name: string, useOverlay: bool): Connected throws string {
     const seq = Memory.update(UNIT_SEQ, (n: mut i64): i64 => { n += 1; return n; });
     const unit = `vok-code-${sys.processId()}-${seq}`;
     const prepared = prepareFolder(config, name, useOverlay);
-    const words = command(config, name, prepared, unit);
+    let githubProxy: Option<GithubPush.Proxy> = undefined;
+    if (config.githubPush && prepared.allowedGithubRepos.length > 0) {
+        githubProxy = GithubPush.openProxy({
+            allowedRepos: prepared.allowedGithubRepos,
+            upstream: config.githubUpstream !== "" ? config.githubUpstream : undefined,
+            apiUpstream: config.githubApiUpstream !== "" ? config.githubApiUpstream : undefined,
+            gitConfigGlobal: config.githubCredentialConfig !== "" ? config.githubCredentialConfig : undefined
+        });
+    }
+    const words = command(config, name, prepared, unit, githubProxy !== undefined ? githubProxy!.socketPath : "");
     const spec: Mcp.LocalServer = {
         id: name, name, command: words[0], args: words.slice(1), inheritEnv: false, rememberEra: false,
         env: config.runtimeDir !== "" ? [`XDG_RUNTIME_DIR=${config.runtimeDir}`] : [],
@@ -1362,13 +1454,18 @@ function connect(config: Config, name: string, useOverlay: bool): { client: Mcp.
         ? `${config.cgroupSlice}/${unit}.scope/cgroup.procs`
         : "";
     const wtCommonDir = prepared.worktree !== undefined ? prepared.worktree!.commonDir : "";
-    return {
-        client: Mcp.connectStdio(spec), cgroupProcs, wtCommonDir,
-        alternates: prepared.alternates, altMaskDir: prepared.altMaskDir
-    };
+    try {
+        return {
+            client: Mcp.connectStdio(spec), cgroupProcs, wtCommonDir,
+            alternates: prepared.alternates, altMaskDir: prepared.altMaskDir, githubProxy
+        };
+    } catch (why) {
+        if (githubProxy !== undefined) { githubProxy!.close(); }
+        throw why;
+    }
 }
 
-function connectWithFallback(config: Config, name: string): { client: Mcp.StdioClient; cgroupProcs: string; wtCommonDir: string; alternates: Vec<string>; altMaskDir: string; } throws string {
+function connectWithFallback(config: Config, name: string): Connected throws string {
     try {
         return connect(config, name, true);
     } catch (ovWhy) {
@@ -1469,6 +1566,7 @@ function closeOpen(root: string, one: Open): void {
         one.reader!.close();
     }
     if (one.slot !== undefined) { one.slot!.dispose(); }
+    if (one.githubProxy !== undefined) { one.githubProxy!.closeAsync(); }
     relaxOverlayWorkdirs(root, one.name);
     clearStaleJobLogs(`${root}/.ws-cache/${one.name}/job-logs`);
     // Evict cached size so the first post-close scan measures the true quiescent size (or charges cap if unreadable).
@@ -1651,7 +1749,8 @@ function takeOpen(
                 name, gen: nextGen, client: started.client, cgroupProcs: started.cgroupProcs,
                 readerCgroupProcs: "", readerBusy: 0, readerBroken: false, wtCommonDir: started.wtCommonDir,
                 alternates: started.alternates, altMaskDir: started.altMaskDir,
-                busy: 0, writeBusy: 0, runBusy: 0, changeBusy: 0, watchAt: 0, used: Task.now(), slotUntil: 0
+                busy: 0, writeBusy: 0, runBusy: 0, changeBusy: 0, watchAt: 0, used: Task.now(), slotUntil: 0,
+                githubProxy: started.githubProxy
             });
             found = open.length - 1;
         } catch (why) {
@@ -2093,6 +2192,10 @@ function configure(options: Options): Config throws string {
         memoryMb: Math.maxI64(256, options.memoryMb ?? 8192),
         processes: Math.maxI64(16, options.processes ?? 512),
         network: options.network ?? false,
+        githubPush: options.githubPush ?? false,
+        githubUpstream: (options.githubUpstream ?? "").trim(),
+        githubApiUpstream: (options.githubApiUpstream ?? "").trim(),
+        githubCredentialConfig: (options.githubCredentialConfig ?? "").trim(),
         fileMb,
         tmpMb: Math.maxI64(16, options.tmpMb ?? 2048),
         workspaceDiskMb,
