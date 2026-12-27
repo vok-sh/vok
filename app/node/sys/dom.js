@@ -596,8 +596,25 @@ export function start(make, staleHeader) {
     },
   );
   shadow(D);
+  const syncVisualViewport = () => {
+    const vv = window.visualViewport;
+    const lh = D.documentElement.clientHeight || window.innerHeight || 0;
+    const h = vv ? vv.height : lh;
+    const top = vv ? vv.offsetTop : 0;
+    const bottom = vv ? Math.max(0, lh - (vv.offsetTop + vv.height)) : 0;
+    const s = D.documentElement.style;
+    if (h > 0) s.setProperty("--vok-vv-h", Math.round(h) + "px");
+    s.setProperty("--vok-vv-top", Math.round(top) + "px");
+    s.setProperty("--vok-vv-bottom", Math.round(bottom) + "px");
+  };
+  syncVisualViewport();
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", syncVisualViewport, { passive: true });
+    window.visualViewport.addEventListener("scroll", syncVisualViewport, { passive: true });
+  }
   let resizeRaf = 0;
   addEventListener("resize", () => {
+    syncVisualViewport();
     if (resizeRaf) return;
     resizeRaf = requestAnimationFrame(() => {
       resizeRaf = 0;
