@@ -1123,6 +1123,7 @@ static char over_line[512];static int over_length,over_out=-1;
 /* The start of the running test and the compile time before it (ns): the limit leaves out the time the test waited on
  * kernel compiles (vok_function_compile_ns), so it measures the test, not the compiler. */
 static int64_t test_began_ns,test_compiled_ns,test_began_cpu_ns;
+static int64_t test_last_cpu_ns,test_last_progress_ns,test_handler_cpu_ns;
 /* VOK_TEST_SLOWER=N (1 to 20): this machine is N times slower than the ones that the limits are set for, so each limit is N
  * times longer. Read with getenv, not as an input: it changes no outcome of a test that ends. */
 static int64_t test_slower=1;
@@ -1131,19 +1132,27 @@ static void read_test_slower(void) {
 }
 /* Pointer to the main test thread's TLS vok_test_limit_ms so SIGALRM delivered to any worker thread still sees it. */
 static _Atomic(int64_t *) test_limit_slot;
-/* Each second: a test's own limit is set as it runs, and may be shorter than the default. A test is over when both its
- * time and its own CPU time pass the limit: by time alone, the tests of the other workers (a file's 30 tests on 16
- * cores) made a 6 s test of tests/db/core pass 10 s. A test that waits (a hang, a child process) is over at 6 times
- * the limit. */
+/* Each second: a test's own limit is set as it runs, and may be shorter than the default. A test is over when its own
+ * CPU time passes the limit (once wall time also passes it), or when it makes no CPU progress for 6 times the limit
+ * (a hang or endless sleep); not by the wall clock alone while it still works. */
 static void over(int signal_number) {
     (void)signal_number;
+    const int64_t cpu_now=process_cpu_ns();
     const int64_t compiled=vok_function_compile_ns()-test_compiled_ns;
     const int64_t spent=vok_clock_ns()-test_began_ns-compiled;
-    const int64_t worked=process_cpu_ns()-test_began_cpu_ns-compiled;
+    const int64_t worked=cpu_now-test_began_cpu_ns-compiled-test_handler_cpu_ns;
+    if(worked-test_last_cpu_ns>=1000000){
+        test_last_cpu_ns=worked;
+        test_last_progress_ns=spent>0?spent:0;
+    }
     int64_t *slot=atomic_load_explicit(&test_limit_slot,memory_order_acquire);
     const int64_t ms=slot?__atomic_load_n(slot,__ATOMIC_RELAXED):vok_test_limit_ms;
     const int64_t limit=test_slower*(ms>0?ms*1000000:(int64_t)TEST_MOST_SECONDS*1000000000);
-    if((spent<limit||worked<limit)&&spent<6*limit){alarm(1);return;}
+    const int64_t idle=spent-test_last_progress_ns;
+    if((spent<limit||worked<limit)&&idle<6*limit){
+        test_handler_cpu_ns+=process_cpu_ns()-cpu_now;
+        alarm(1);return;
+    }
     if(over_out>=0&&over_length>0){ssize_t wrote=write(over_out,over_line,(size_t)over_length);(void)wrote;}
     _exit(1);
 }
@@ -1198,6 +1207,7 @@ static int run_test(FILE *out,int caught,const Vok_Test *test) {
     /* OUT is never descriptor 1, which now writes to CAUGHT: each caller gives its own descriptor for the verdicts. */
     over_out=fileno(out);test_began_ns=vok_clock_ns();test_began_cpu_ns=process_cpu_ns();
     test_compiled_ns=vok_function_compile_ns();
+    test_last_cpu_ns=0;test_last_progress_ns=0;test_handler_cpu_ns=0;
     signal(SIGALRM,over);alarm(1);
 #endif
     const int64_t compiled_before=vok_function_compile_ns();
