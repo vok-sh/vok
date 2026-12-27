@@ -280,6 +280,7 @@ export function vok_system_exit(system, code) {
     if (code < 0 || code > 255) { return EINVAL; }
     process.exit(code);
 }
+export function processId() { return process.pid; }
 
 // A granted directory: the realpath at grant time, with the permissions the grant holds. Only the root of a directory()
 // grant is ambient; every path under it is confined by validPath and walk.
@@ -1125,7 +1126,7 @@ export const {
     vok_system_credentials, vok_system_user_id, vok_system_set_credential, vok_system_set_groups,
     vok_system_init_groups, vok_system_interfaces, vok_system_load, vok_system_priority,
     vok_system_set_priority, vok_system_parallelism, vok_system_parent, vok_system_environment_all,
-    statPath, statFile, statFileSystem, openFile, readFile, syncFile, truncateFile, processId, removeDirectory,
+    statPath, statFile, statFileSystem, openFile, readFile, syncFile, truncateFile, removeDirectory,
     makeTemporaryDir, renamePath, hardLink, readLink, realPathOf, changeMode, changeModeFile, changeOwnerPath,
     changeOwnerFile, setTimesPath, setTimesFile,
 } = stub("not yet on node");
