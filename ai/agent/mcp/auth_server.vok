@@ -1,0 +1,1733 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/agent/mcp/auth_server: General OAuth 2.1 + PKCE S256 + DCR + single-use/bound PIN
+// authorization server and Bearer token verifier for MCP Streamable HTTP servers.
+// Features: RFC 9728 Protected Resource Metadata, RFC 8414 / OIDC Discovery, RFC 9207 `iss`,
+// RFC 8707 `resource` validation, mode-0600 atomic `oauth-state.json` v2 persistence with
+// exclusive `flock` + verified `Dir` handle, SHA-256 token digests only, refresh rotation +
+// reuse/restart theft detection, person-bound ownership, and pluggable approval page rendering.
+import * as Crypto from "vok/crypto";
+import {escaped as escHtml} from "vok/html";
+import * as Http from "vok/http";
+import * as Json from "vok/json";
+import * as Memory from "vok/memory";
+import {CREATE, Dir, NOT_FOUND, READ, Stream, WRITE, windowsHost} from "vok/system";
+import * as Task from "vok/task";
+import * as Text from "vok/text";
+import * as AuthUtil from "./auth_util.vok";
+
+/** Pending PKCE authorization code awaiting `/oauth/token` redemption. */
+type PendingCode = {
+    code: string;
+    clientId: string;
+    clientName: string;
+    vendorSlug: string;
+    redirectUri: string;
+    challenge: string;
+    scope: string;
+    /** Canonical RFC 8707 resource requested at `/oauth/authorize` (empty if omitted). */
+    resource: string;
+    /** Server-bound identity of the person who approved the pairing PIN (empty = grant-scoped fallback). */
+    approver: string;
+    epoch: i64;
+    expiresAtMs: i64;
+};
+
+type SpentRefresh = { digest: string; at: i64; priorBoot?: bool; };
+
+/** Persisted OAuth 2.1 grant record (raw tokens are NEVER stored in memory or on disk). */
+export type AuthGrant = {
+    id: string;
+    /** SHA-256 hex digest of the access token. */
+    tokenHash: string;
+    /** SHA-256 hex digest of the refresh token. */
+    refreshHash: string;
+    scope: string;
+    /** Normalized audience / resource server bound to this grant (empty for unbound/local sessions). */
+    resource: string;
+    /** Person identity bound by the server at approval time (empty falls back to grant-scoped ownership). */
+    owner: string;
+    clientId: string;
+    clientName: string;
+    vendorSlug: string;
+    pairedAtMs: i64;
+    lastUsedAtMs: i64;
+    lastIp: string;
+    requestCount: i64;
+    expiresAtMs: i64;
+    refreshExpiresAtMs: i64;
+    /** Grant family ID shared across refresh-retry siblings; theft revokes the whole family. */
+    grant: string;
+    spent: Vec<SpentRefresh>;
+};
+
+/** Result of authenticating a Bearer Authorization header against a store or static token. */
+export type AuthMatch = {
+    authorized: bool;
+    clientName: string;
+    vendorSlug: string;
+    /** Stable owner identity for workspace ownership (`person:<owner>`, `grant:<id>`, or `static`). */
+    ownerId: string;
+    /** Prior grant-scoped owner ID (`grant:<id>`) when `ownerId` is person-bound, for one-way migration. */
+    legacyOwnerId: string;
+    /** Granted OAuth scope string (`""` for static token or unauthorized). */
+    scope: string;
+};
+
+type ClientEntry = {
+    client: AuthUtil.OAuthClient;
+    createdAtMs: i64;
+};
+
+/** Issued 8-character Crockford Base32 pairing code and its expiration timestamp. */
+export type PairCode = {
+    code: string;
+    expiresAtMs: i64;
+};
+
+type PairSlot = {
+    code: string;
+    approver: string;
+    expiresAtMs: i64;
+};
+
+type BoundPairCode = {
+    code: string;
+    clientId: string;
+    redirectUri: string;
+    approver: string;
+    expiresAtMs: i64;
+};
+
+/** Raw (unescaped) inputs passed to a pluggable approval/error page renderer.
+ * Renderers MUST escape all string fields and iterate `hiddenFields` blindly into `<input type="hidden">`. */
+export type AuthPageRequest = {
+    serviceName: string;
+    clientName: string;
+    vendorSlug: string;
+    clientId: string;
+    redirectUri: string;
+    redirectHost: string;
+    scope: string;
+    resource: string;
+    formAction: string;
+    hiddenFields: Vec<AuthUtil.HiddenField>;
+    errorMsg: string;
+    fatalError: string;
+    httpStatus: i64;
+};
+
+/** Rendered HTML document returned by a pluggable approval page renderer.
+ * Security headers (`Cache-Control: no-store`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
+ * `Referrer-Policy: no-referrer`, strict CSP) are ALWAYS enforced by `auth_server.vok`. */
+export type AuthPageResult = {
+    status: i64;
+    html: string;
+    /** Set true only if the custom UI requires an inline `<script>` (e.g. OTP box focus UX). */
+    allowInlineScript?: bool;
+};
+
+/** Pluggable approval & error page renderer. */
+export type AuthPageRenderer = (req: AuthPageRequest) => AuthPageResult;
+
+/** Configuration for an isolated OAuth 2.1 authorization server store. */
+export type AuthServerConfig = {
+    /** Service display/realm name (default: `"vok-mcp"`). */
+    serviceName?: string;
+    /** Default scope issued when omitted and advertised in metadata/WWW-Authenticate (default: `"mcp:tools"`). */
+    defaultScope?: string;
+    /** Allowed scope tokens (always includes `defaultScope`; callers may add legacy scopes for zero-downtime migration). */
+    acceptedScopes?: Vec<string>;
+    /** Prefix for dynamically registered client IDs (default: `"vmc_"`). */
+    clientIdPrefix?: string;
+    /** Dynamic client ID prefixes whose unknown IDs must be rejected at `/oauth/authorize` (always includes `clientIdPrefix`). */
+    knownClientPrefixes?: Vec<string>;
+    /** Short prefix for generated auth codes, tokens, and consent nonces (default: `"vm"` -> `vma_`/`vmt_`/`vmtr_`/`vmn_`). */
+    tokenPrefix?: string;
+    /** Optional custom approval/error HTML renderer (falls back to clean built-in JS-free HTML page). */
+    renderPage?: AuthPageRenderer;
+};
+
+type ResolvedAuthConfig = {
+    serviceName: string;
+    defaultScope: string;
+    acceptedScopes: Vec<string>;
+    clientIdPrefix: string;
+    knownClientPrefixes: Vec<string>;
+    tokenPrefix: string;
+    renderPage: Option<AuthPageRenderer>;
+};
+
+/** Isolated OAuth 2.1 server store (clients, codes, grants, PINs, persistence handles, rate limiters, nonce key). */
+export type AuthStore = {
+    config: ResolvedAuthConfig;
+    clients: Ref<Vec<ClientEntry>>;
+    codes: Ref<Vec<PendingCode>>;
+    tokens: Ref<Vec<AuthGrant>>;
+    pair: Ref<PairSlot>;
+    boundPairs: Ref<Vec<BoundPairCode>>;
+    storeDir: Ref<string>;
+    storeAudience: Ref<string>;
+    storeDirHandle: Ref<Option<Dir>>;
+    storeLock: Ref<Option<Stream>>;
+    storeDirty: Ref<bool>;
+    revokeEpoch: Ref<i64>;
+    bootMs: Ref<i64>;
+    stateGate: Ref<Option<Task.Channel<bool>>>;
+    nonceKey: Ref<bytes>;
+    wrongCodes: Http.Limiter;
+    registrations: Http.Limiter;
+    authorizeGets: Http.Limiter;
+};
+
+const OAUTH_STATE_FILE = "oauth-state.json";
+const OAUTH_LOCK_FILE = "oauth-state.lock";
+const MAX_STATE_BYTES: i64 = 1048576;
+const MAX_CLIENTS_BYTES: i64 = 131072;
+const MAX_REDIRECT_URIS: i64 = 8;
+const MAX_REDIRECT_URI_BYTES: i64 = 512;
+const DEFAULT_SERVICE_NAME = "vok-mcp";
+const DEFAULT_SCOPE = "mcp:tools";
+const DEFAULT_CLIENT_PREFIX = "vmc_";
+const CODE_TTL_MS: i64 = 300000;
+const PAIR_TTL_MS: i64 = 300000;
+const CLIENT_TTL_MS: i64 = 86400000;
+const CLIENT_WAIT_MS: i64 = 600000;
+const TOKEN_TTL_MS: i64 = 86400000;
+const REFRESH_TTL_MS: i64 = 2592000000;
+const MAX_CLIENTS: i64 = 64;
+const MAX_CODES: i64 = 64;
+const MAX_TOKENS: i64 = 128;
+/** Grace window (ms) for an honest client whose refresh response was lost in transit. */
+const REFRESH_RETRY_MS: i64 = 60000;
+const MOST_PAIRS: i64 = 4;
+const MOST_WRONG_CODES: i64 = 5;
+const MOST_REGISTRATIONS: i64 = 10;
+const MOST_SPENT: i64 = 64;
+
+function resolveAuthConfig(cfg?: AuthServerConfig): ResolvedAuthConfig {
+    const rawName = (cfg?.serviceName ?? "").trim();
+    const serviceName = rawName !== "" ? rawName : DEFAULT_SERVICE_NAME;
+    const rawDefaultScope = (cfg?.defaultScope ?? "").trim();
+    const defaultScope = rawDefaultScope !== "" ? rawDefaultScope : DEFAULT_SCOPE;
+    let acceptedScopes: Vec<string> = [defaultScope];
+    for (const sc of cfg?.acceptedScopes ?? []) {
+        const clean = sc.trim();
+        if (clean !== "" && !acceptedScopes.includes(clean)) { acceptedScopes.push(clean); }
+    }
+    const rawPrefix = (cfg?.clientIdPrefix ?? "").trim();
+    const clientIdPrefix = rawPrefix !== "" ? rawPrefix : DEFAULT_CLIENT_PREFIX;
+    let knownClientPrefixes: Vec<string> = [clientIdPrefix];
+    for (const p of cfg?.knownClientPrefixes ?? []) {
+        const clean = p.trim();
+        if (clean !== "" && !knownClientPrefixes.includes(clean)) { knownClientPrefixes.push(clean); }
+    }
+    const rawTokPrefix = (cfg?.tokenPrefix ?? "").trim();
+    const tokenPrefix = rawTokPrefix !== "" ? rawTokPrefix : "vm";
+    return {
+        serviceName,
+        defaultScope,
+        acceptedScopes,
+        clientIdPrefix,
+        knownClientPrefixes,
+        tokenPrefix,
+        renderPage: cfg?.renderPage
+    };
+}
+
+/** Creates a fresh, completely isolated OAuth 2.1 authorization server store. */
+export function createAuthStore(cfg?: AuthServerConfig): AuthStore {
+    return {
+        config: resolveAuthConfig(cfg),
+        clients: Memory.create<Vec<ClientEntry>>([]),
+        codes: Memory.create<Vec<PendingCode>>([]),
+        tokens: Memory.create<Vec<AuthGrant>>([]),
+        pair: Memory.create<PairSlot>({ code: "", approver: "", expiresAtMs: 0 }),
+        boundPairs: Memory.create<Vec<BoundPairCode>>([]),
+        storeDir: Memory.create<string>(""),
+        storeAudience: Memory.create<string>(""),
+        storeDirHandle: Memory.create<Option<Dir>>(undefined),
+        storeLock: Memory.create<Option<Stream>>(undefined),
+        storeDirty: Memory.create<bool>(false),
+        revokeEpoch: Memory.create<i64>(0),
+        bootMs: Memory.create<i64>(0),
+        stateGate: Memory.create<Option<Task.Channel<bool>>>(undefined),
+        nonceKey: Memory.create<bytes>(b""),
+        wrongCodes: Http.limiter(MOST_WRONG_CODES, 120000, []),
+        registrations: Http.limiter(MOST_REGISTRATIONS, 60000, []),
+        authorizeGets: Http.limiter(10, 60000, [])
+    };
+}
+
+function randHex(byteLen: i64): string throws string {
+    return Text.hexEncode(sys.randomBytes(byteLen).mapErr(e => `csprng failed: ${e.message()}`));
+}
+
+function tokenDigest(raw: string): string {
+    if (raw === "") { return ""; }
+    return Text.hexEncode(Crypto.sha256(utf8(raw)));
+}
+
+function isSha256Hex(s: string): bool {
+    if (s.byteLength !== 64) { return false; }
+    for (let i: i64 = 0; i < 64; i += 1) {
+        const b = s.byteAt(i);
+        const ok = (b >= 48u && b <= 57u) || (b >= 97u && b <= 102u);
+        if (!ok) { return false; }
+    }
+    return true;
+}
+
+/** Validates space-delimited requested scopes against CFG's `acceptedScopes`; empty defaults to `cfg.defaultScope`.
+ * Returns normalized space-joined scope string, or `""` if any token is unsupported. */
+function validateScopeFor(cfg: ResolvedAuthConfig, raw: string): string {
+    const clean = raw.trim();
+    if (clean === "") { return cfg.defaultScope; }
+    const tokens = AuthUtil.parseScopeTokens(clean);
+    if (tokens.length === 0) { return cfg.defaultScope; }
+    for (const tok of tokens) {
+        if (!cfg.acceptedScopes.includes(tok)) { return ""; }
+    }
+    return tokens.join(" ");
+}
+
+/** Checks that every scope token in STORED is allowed by CFG. */
+function isStoredScopeAllowed(cfg: ResolvedAuthConfig, stored: string): bool {
+    const tokens = AuthUtil.parseScopeTokens(stored);
+    if (tokens.length === 0) { return false; }
+    for (const tok of tokens) {
+        if (!cfg.acceptedScopes.includes(tok)) { return false; }
+    }
+    return true;
+}
+
+/** Validates refresh-token scope request against the grant's existing scope (allows empty or subset, never escalation). */
+function validateRefreshScope(cfg: ResolvedAuthConfig, reqRaw: string, grantScope: string): string {
+    if (!isStoredScopeAllowed(cfg, grantScope)) { return ""; }
+    const clean = reqRaw.trim();
+    if (clean === "") { return grantScope; }
+    const reqTokens = AuthUtil.parseScopeTokens(clean);
+    if (reqTokens.length === 0) { return grantScope; }
+    const granted = AuthUtil.parseScopeTokens(grantScope);
+    for (const tok of reqTokens) {
+        if (!cfg.acceptedScopes.includes(tok) || !granted.includes(tok)) { return ""; }
+    }
+    return reqTokens.join(" ");
+}
+
+function normalizeAudience(raw: string): string {
+    const trimmed = raw.trim();
+    if (trimmed === "") { return ""; }
+    const lower = trimmed.asciiLowerCase();
+    if (lower.startsWith("http://") || lower.startsWith("https://")) {
+        const norm = AuthUtil.normalizeResourceUri(trimmed);
+        if (norm !== "") { return norm; }
+    }
+    return lower.withoutSuffix("/");
+}
+
+/** Whether a persisted/expected audience matches WANT (accepts exact match, and origin vs origin/mcp equivalence
+ * so RFC 8707 `/mcp` resource indicators remain compatible with origin-bound v2 grants). */
+export function audienceMatches(grantAudience: string, wantAudience: string): bool {
+    const g = normalizeAudience(grantAudience);
+    const w = normalizeAudience(wantAudience);
+    if (w === "") { return g === ""; }
+    if (g === w) { return true; }
+    if (w.endsWith("/mcp") && g === w.withoutSuffix("/mcp")) { return true; }
+    if (g.endsWith("/mcp") && w === g.withoutSuffix("/mcp")) { return true; }
+    return false;
+}
+
+/** Checks whether an RFC 8707 `resource` parameter matches EFFECTIVEORIGIN (`""`, `origin`, or `origin/mcp`). */
+export function matchesServerResource(rawResource: string, effectiveOrigin: string): { ok: bool; canonical: string; } {
+    const trimmed = rawResource.trim();
+    if (trimmed === "") { return { ok: true, canonical: "" }; }
+    const normRes = AuthUtil.normalizeResourceUri(trimmed);
+    const normOrigRaw = AuthUtil.normalizeResourceUri(effectiveOrigin);
+    const normOrig = normOrigRaw.endsWith("/mcp") ? normOrigRaw.withoutSuffix("/mcp") : normOrigRaw;
+    if (normRes === "" || normOrig === "") { return { ok: false, canonical: "" }; }
+    if (normRes === normOrig || normRes === `${normOrig}/mcp`) {
+        return { ok: true, canonical: normRes };
+    }
+    return { ok: false, canonical: "" };
+}
+
+/** Validates a server-side approver/person identifier: 1..128 bytes of `[A-Za-z0-9._:@-]`, no slashes or whitespace. */
+export function isValidOwner(s: string): bool {
+    if (s.byteLength === 0 || s.byteLength > 128) { return false; }
+    for (let i: i64 = 0; i < s.byteLength; i += 1) {
+        const b = s.byteAt(i);
+        const ok = (b >= 48u && b <= 57u) || (b >= 65u && b <= 90u) || (b >= 97u && b <= 122u)
+            || b === 45u || b === 46u || b === 58u || b === 64u || b === 95u;
+        if (!ok) { return false; }
+    }
+    return true;
+}
+
+function sanitizeOwner(raw: string): string {
+    const clean = raw.trim();
+    return isValidOwner(clean) ? clean : "";
+}
+
+function isWindowsHost(): bool {
+    return windowsHost().valueOr(false);
+}
+
+function lockState(s: AuthStore): Task.Channel<bool> {
+    let gate = Memory.load(s.stateGate);
+    if (gate === undefined) {
+        const ch = Task.channel<bool>(1).lasting();
+        void Task.trySend(ch, true);
+        const won = Memory.update(s.stateGate, (cur: mut Option<Task.Channel<bool>>): bool => {
+            if (cur === undefined) { cur = Option.some(ch); return true; }
+            return false;
+        });
+        if (!won) { Task.close(ch); }
+        gate = Memory.load(s.stateGate);
+    }
+    const ch = gate!;
+    void Task.receive(ch);
+    return ch;
+}
+
+function unlockState(ch: Task.Channel<bool>): void {
+    void Task.trySend(ch, true);
+}
+
+function publishClientsLocked(s: AuthStore, next: Vec<ClientEntry>): void {
+    void Memory.update(s.clients, (cur: mut Vec<ClientEntry>): bool => { cur = next; return true; });
+}
+
+function publishTokensLocked(s: AuthStore, next: Vec<AuthGrant>): void {
+    void Memory.update(s.tokens, (cur: mut Vec<AuthGrant>): bool => { cur = next; return true; });
+}
+
+function buildClientNodes(clients: Vec<ClientEntry>): Vec<Json.Json> {
+    let clientNodes: Vec<Json.Json> = [];
+    for (const c of clients) {
+        clientNodes.push({
+            kind: "object",
+            keys: ["clientId", "clientName", "redirectUris", "createdAtMs"],
+            values: [
+                { kind: "string", value: c.client.clientId },
+                { kind: "string", value: c.client.clientName },
+                { kind: "array", items: c.client.redirectUris.map((u): Json.Json => ({ kind: "string", value: u })) },
+                Json.ofInteger(c.createdAtMs)
+            ]
+        });
+    }
+    return clientNodes;
+}
+
+function clientsJsonBytes(clients: Vec<ClientEntry>): i64 {
+    return Json.stringify({ kind: "array", items: buildClientNodes(clients) }).byteLength;
+}
+
+function serializeSnapshot(rawClients: Vec<ClientEntry>, rawTokens: Vec<AuthGrant>, now: i64): bytes {
+    const toks = rawTokens.filter(t => t.refreshExpiresAtMs >= now || t.expiresAtMs >= now);
+    const pairedIds = toks.map(t => t.clientId);
+    const clients = rawClients.filter(e =>
+        (now - e.createdAtMs < CLIENT_TTL_MS) || pairedIds.includes(e.client.clientId)
+    );
+    const clientNodes = buildClientNodes(clients);
+    let grantNodes: Vec<Json.Json> = [];
+    for (const g of toks) {
+        let spentNodes: Vec<Json.Json> = [];
+        for (const s of g.spent) {
+            spentNodes.push({
+                kind: "object",
+                keys: ["digest", "at"],
+                values: [{ kind: "string", value: s.digest }, Json.ofInteger(s.at)]
+            });
+        }
+        grantNodes.push({
+            kind: "object",
+            keys: [
+                "id", "tokenHash", "refreshHash", "scope", "resource", "owner", "clientId", "clientName", "vendorSlug",
+                "pairedAtMs", "lastUsedAtMs", "expiresAtMs", "refreshExpiresAtMs", "grant", "spent"
+            ],
+            values: [
+                { kind: "string", value: g.id },
+                { kind: "string", value: g.tokenHash },
+                { kind: "string", value: g.refreshHash },
+                { kind: "string", value: g.scope },
+                { kind: "string", value: g.resource },
+                { kind: "string", value: g.owner },
+                { kind: "string", value: g.clientId },
+                { kind: "string", value: g.clientName },
+                { kind: "string", value: g.vendorSlug },
+                Json.ofInteger(g.pairedAtMs),
+                Json.ofInteger(g.lastUsedAtMs),
+                Json.ofInteger(g.expiresAtMs),
+                Json.ofInteger(g.refreshExpiresAtMs),
+                { kind: "string", value: g.grant },
+                { kind: "array", items: spentNodes }
+            ]
+        });
+    }
+    const doc: Json.Json = {
+        kind: "object",
+        keys: ["version", "clients", "grants"],
+        values: [
+            Json.ofInteger(2),
+            { kind: "array", items: clientNodes },
+            { kind: "array", items: grantNodes }
+        ]
+    };
+    return utf8(`${Json.stringify(doc)}\n`);
+}
+
+function saveSnapshotWithDir(
+    s: AuthStore, d: Dir, dirPath: string, clients: Vec<ClientEntry>, tokens: Vec<AuthGrant>, now: i64
+): void throws string {
+    const payload = serializeSnapshot(clients, tokens, now);
+    if (payload.length > MAX_STATE_BYTES) {
+        throw `OAuth state payload (${payload.length} bytes) exceeds ${MAX_STATE_BYTES} byte safety cap.`;
+    }
+    try {
+        void d.replaceSecret(OAUTH_STATE_FILE, payload);
+        Memory.store(s.storeDirty, false);
+    } catch (e) {
+        throw `cannot persist OAuth state in ${dirPath}: ${e.message()}`;
+    }
+}
+
+function saveSnapshotLocked(s: AuthStore, clients: Vec<ClientEntry>, tokens: Vec<AuthGrant>, now: i64): void throws string {
+    const dOpt = Memory.load(s.storeDirHandle);
+    if (dOpt === undefined) { return; }
+    saveSnapshotWithDir(s, dOpt!, Memory.load(s.storeDir), clients, tokens, now);
+}
+
+function saveStateLocked(s: AuthStore, now: i64): void throws string {
+    saveSnapshotLocked(s, Memory.load(s.clients), Memory.load(s.tokens), now);
+}
+
+function parsePersistedClients(doc: Json.Json, now: i64, pairedIds: Vec<string>): { clients: Vec<ClientEntry>; pruned: bool; } {
+    let out: Vec<ClientEntry> = [];
+    let seen: Vec<string> = [];
+    let pruned = false;
+    for (const item of doc.field("clients").list()) {
+        if (out.length >= MAX_CLIENTS) { pruned = true; break; }
+        const cid = item.field("clientId").text().trim();
+        const cname = Text.clip(item.field("clientName").text().trim(), 64);
+        const createdAtMs = item.field("createdAtMs").integerOr(0);
+        let uris: Vec<string> = [];
+        for (const u of item.field("redirectUris").list()) {
+            if (uris.length >= MAX_REDIRECT_URIS) { pruned = true; break; }
+            const s = u.text().trim();
+            if (s !== "" && s.byteLength <= MAX_REDIRECT_URI_BYTES && AuthUtil.isAllowedRedirectUri(s, "", [], true)) {
+                uris.push(s);
+            }
+        }
+        if (cid === "" || cid.byteLength > 128 || uris.length === 0 || seen.includes(cid)) { pruned = true; continue; }
+        const alive = (createdAtMs > 0 && now - createdAtMs < CLIENT_TTL_MS) || pairedIds.includes(cid);
+        if (!alive) { pruned = true; continue; }
+        seen.push(cid);
+        out.push({ client: { clientId: cid, clientName: cname !== "" ? cname : "MCP Client", redirectUris: uris }, createdAtMs });
+    }
+    return { clients: out, pruned };
+}
+
+function parsePersistedGrants(
+    cfg: ResolvedAuthConfig, doc: Json.Json, now: i64, audience: string, version: i64, defaultOwner: string = ""
+): { grants: Vec<AuthGrant>; pruned: bool; } {
+    let out: Vec<AuthGrant> = [];
+    let seenTok: Vec<string> = [];
+    let seenRef: Vec<string> = [];
+    let pruned = version < 2;
+    for (const item of doc.field("grants").list()) {
+        if (out.length >= MAX_TOKENS) { pruned = true; break; }
+        const id = item.field("id").text().trim();
+        const tokenHash = item.field("tokenHash").text().trim();
+        const refreshHash = item.field("refreshHash").text().trim();
+        const scope = item.field("scope").text().trim();
+        const resource = normalizeAudience(item.field("resource").text());
+        const hasOwnerField = item.get("owner") !== undefined;
+        const rawOwner = hasOwnerField ? item.field("owner").text().trim() : "";
+        const clientId = item.field("clientId").text().trim();
+        const clientName = Text.clip(item.field("clientName").text().trim(), 64);
+        const vendorSlug = Text.clip(item.field("vendorSlug").text().trim(), 32);
+        const pairedAtMs = item.field("pairedAtMs").integerOr(0);
+        const lastUsedAtMs = item.field("lastUsedAtMs").integerOr(pairedAtMs);
+        const expiresAtMs = item.field("expiresAtMs").integerOr(0);
+        const refreshExpiresAtMs = item.field("refreshExpiresAtMs").integerOr(0);
+        const grant = item.field("grant").text().trim();
+        const spentNode = item.field("spent");
+        const scopeOk = isStoredScopeAllowed(cfg, scope);
+        const resourceOk = audienceMatches(resource, audience);
+        const ownerOk = rawOwner === "" || isValidOwner(rawOwner);
+        const hashesOk = isSha256Hex(tokenHash) && (refreshHash === "" || isSha256Hex(refreshHash));
+        const valid = id !== "" && grant !== "" && scopeOk && resourceOk && ownerOk && hashesOk
+            && spentNode.kind === "array"
+            && (refreshExpiresAtMs >= now || expiresAtMs >= now)
+            && !seenTok.includes(tokenHash) && (refreshHash === "" || !seenRef.includes(refreshHash));
+        if (!valid) { pruned = true; continue; }
+        // One-time migrate pre-owner schema v1 grants only; v2 grants with explicit "" remain unbound.
+        let owner = rawOwner;
+        if (version === 1 && !hasOwnerField && defaultOwner !== "") {
+            owner = defaultOwner;
+            pruned = true;
+        }
+        let spent: Vec<SpentRefresh> = [];
+        let spentBad = false;
+        for (const s of spentNode.list()) {
+            const digest = s.field("digest").text().trim();
+            const at = s.field("at").integerOr(0);
+            if (!s.isObject() || !isSha256Hex(digest) || at <= 0) { spentBad = true; break; }
+            spent.push({ digest, at, priorBoot: true });
+        }
+        if (spentBad) { pruned = true; continue; }
+        if (spent.length > MOST_SPENT) { spent = spent.slice(spent.length - MOST_SPENT, spent.length); pruned = true; }
+        seenTok.push(tokenHash);
+        if (refreshHash !== "") { seenRef.push(refreshHash); }
+        out.push({
+            id, tokenHash, refreshHash, scope, resource, owner, clientId,
+            clientName: clientName !== "" ? clientName : "MCP Client",
+            vendorSlug, pairedAtMs, lastUsedAtMs, lastIp: "", requestCount: 0,
+            expiresAtMs, refreshExpiresAtMs, grant, spent
+        });
+    }
+    return { grants: out, pruned };
+}
+
+function readBoundedStream(f: Stream, limit: i64): bytes throws string {
+    let out: bytes = b"";
+    while (true) {
+        const piece = f.read(65536).mapErr(e => `read failed: ${e.message()}`);
+        if (piece.length === 0) { break; }
+        if (out.length + piece.length > limit) { throw `OAuth state file exceeds ${limit} byte safety limit.`; }
+        out += piece;
+    }
+    return out;
+}
+
+function releaseStoreHandlesLocked(s: AuthStore): void {
+    const prevLock = Memory.load(s.storeLock);
+    if (prevLock !== undefined) {
+        Memory.store(s.storeLock, undefined);
+        prevLock!.dispose();
+    }
+    const prevDir = Memory.load(s.storeDirHandle);
+    if (prevDir !== undefined) {
+        Memory.store(s.storeDirHandle, undefined);
+        prevDir!.dispose();
+    }
+}
+
+/** Configures on-disk persistence for OAuth clients and grants in store S inside STATEDIR (`oauth-state.json`,
+ * mode 0600, SHA-256 digests only) and loads existing valid state on startup under a verified `Dir` handle and
+ * exclusive `flock` on `oauth-state.lock`. Pass `""` to disable persistence and release held handles. */
+export function configurePersistenceIn(
+    s: AuthStore, stateDir: string, audience: string = "", now: i64 = sys.time(), defaultOwner: string = ""
+): void throws string {
+    const trimmed = stateDir.trim();
+    const normAud = normalizeAudience(audience);
+    const normOwner = sanitizeOwner(defaultOwner);
+    const lock = lockState(s);
+    try {
+        releaseStoreHandlesLocked(s);
+        Memory.store(s.storeDir, "");
+        Memory.store(s.storeAudience, normAud);
+        Memory.store(s.clients, []);
+        Memory.store(s.tokens, []);
+        Memory.store(s.codes, []);
+        Memory.store(s.pair, { code: "", approver: "", expiresAtMs: 0 });
+        Memory.store(s.boundPairs, []);
+        Memory.store(s.storeDirty, false);
+        Memory.store(s.bootMs, now);
+        if (trimmed === "") { return; }
+
+        const win = isWindowsHost();
+        const euid = win ? -1 : sys.credentials().euid;
+        let preMode: i64 = -1;
+        try {
+            const pre = sys.stat(trimmed, false);
+            preMode = pre.mode;
+        } catch (e) {
+            if (e.code !== NOT_FOUND) { throw `cannot inspect OAuth state dir ${trimmed}: ${e.message()}`; }
+        }
+        if (preMode >= 0 && (preMode & 61440) !== 16384) {
+            throw `OAuth state dir ${trimmed} is a symlink or non-directory.`;
+        }
+        const existed = preMode >= 0;
+        try { sys.makeDirectories(trimmed); } catch (e) { throw `cannot create OAuth state dir ${trimmed}: ${e.message()}`; }
+        const realDir = sys.realPath(trimmed).mapErr(e => `cannot resolve OAuth state dir ${trimmed}: ${e.message()}`);
+        if (!existed && !win) { void sys.changeMode(realDir, 448); }
+        const dirSt = sys.stat(realDir, false).mapErr(e => `cannot inspect OAuth state dir ${realDir}: ${e.message()}`);
+        if ((dirSt.mode & 61440) !== 16384) { throw `OAuth state dir ${realDir} is not a real directory.`; }
+        if (!win && dirSt.uid !== euid) { throw `refusing OAuth state dir ${realDir}: owned by another user.`; }
+        if (!win && (dirSt.mode & 18) !== 0) { throw `refusing OAuth state dir ${realDir}: group/world-writable permissions.`; }
+
+        const d = sys.directory(realDir).mapErr(e => `cannot open OAuth state dir ${realDir}: ${e.message()}`);
+        let fLock: Option<Stream> = undefined;
+        try {
+            const openedLock = d.open(OAUTH_LOCK_FILE, READ | WRITE | CREATE).mapErr(e => `cannot open ${OAUTH_LOCK_FILE}: ${e.message()}`);
+            fLock = Option.some(openedLock);
+            let taken = false;
+            try { taken = openedLock.lock(); } catch (e) { throw `cannot lock ${realDir}: ${e.message()}`; }
+            if (!taken) { throw `OAuth state folder ${realDir} is already open by another process.`; }
+
+            const path = `${realDir}/${OAUTH_STATE_FILE}`;
+            let exists = false;
+            let lstatMode: i64 = 0;
+            let lstatUid: i64 = -1;
+            try {
+                const st = sys.stat(path, false);
+                exists = true;
+                lstatMode = st.mode;
+                lstatUid = st.uid;
+            } catch (e) {
+                if (e.code !== NOT_FOUND) { throw `cannot inspect ${path}: ${e.message()}`; }
+            }
+
+            let loadedClients: Vec<ClientEntry> = [];
+            let loadedGrants: Vec<AuthGrant> = [];
+            if (exists) {
+                if ((lstatMode & 61440) !== 32768 || sys.realPath(path).valueOr("") !== path) {
+                    throw `refusing OAuth state ${path}: not a regular file (symlink or special file).`;
+                }
+                if (!win && lstatUid !== euid) {
+                    throw `refusing OAuth state ${path}: owned by another user.`;
+                }
+                if (!win && (lstatMode & 63) !== 0) {
+                    throw `refusing OAuth state ${path}: insecure permissions (must be mode 0600).`;
+                }
+                using f = d.open(OAUTH_STATE_FILE, READ).mapErr(e => `cannot open ${path}: ${e.message()}`);
+                const fi = f.info().mapErr(e => `cannot stat opened ${path}: ${e.message()}`);
+                if (fi.kind !== "file") { throw `refusing OAuth state ${path}: not a regular file.`; }
+                if (!win && (fi.mode & 63) !== 0) { throw `refusing OAuth state ${path}: insecure permissions (must be mode 0600).`; }
+                if (fi.size > MAX_STATE_BYTES) { throw `OAuth state file ${path} exceeds ${MAX_STATE_BYTES} byte safety limit.`; }
+                const raw = readBoundedStream(f, MAX_STATE_BYTES);
+                if (!raw.isUtf8(0, raw.length)) {
+                    console.error(`MCP OAuth: ignoring non-UTF8 state file ${path} (fail-closed).`);
+                } else {
+                    const doc = Json.parse(string(raw)).valueOr({ kind: "null" });
+                    const ver = doc.isObject() ? doc.field("version").integerOr(0) : 0;
+                    if (!doc.isObject() || (ver !== 1 && ver !== 2)) {
+                        console.error(`MCP OAuth: ignoring corrupt or unknown-version state file ${path} (fail-closed).`);
+                    } else {
+                        const gRes = parsePersistedGrants(s.config, doc, now, normAud, ver, normOwner);
+                        const pairedIds = gRes.grants.map(g => g.clientId);
+                        const cRes = parsePersistedClients(doc, now, pairedIds);
+                        if (gRes.pruned || cRes.pruned) {
+                            saveSnapshotWithDir(s, d, realDir, cRes.clients, gRes.grants, now);
+                        }
+                        loadedClients = cRes.clients;
+                        loadedGrants = gRes.grants;
+                    }
+                }
+            }
+            void d.last();
+            void openedLock.last();
+            Memory.store(s.storeDirHandle, Option.some(d));
+            Memory.store(s.storeLock, Option.some(openedLock));
+            Memory.store(s.storeDir, realDir);
+            Memory.store(s.storeAudience, normAud);
+            publishClientsLocked(s, loadedClients);
+            publishTokensLocked(s, loadedGrants);
+        } catch (why) {
+            if (fLock !== undefined) { fLock!.dispose(); }
+            d.dispose();
+            throw why;
+        }
+    } finally {
+        unlockState(lock);
+    }
+}
+
+/** Lists active (non-expired) OAuth sessions in store S. */
+export function listSessionsIn(s: AuthStore): Vec<AuthGrant> {
+    if (Memory.load(s.storeDirty)) { return []; }
+    const now = sys.time();
+    return Memory.load(s.tokens).filter(t => t.expiresAtMs >= now);
+}
+
+/** Revokes all active OAuth sessions, pending codes and pairing codes in store S, and persists the revocation. */
+export function revokeAllSessionsIn(s: AuthStore): void {
+    const lock = lockState(s);
+    try {
+        void Memory.update(s.revokeEpoch, (ep: mut i64): i64 => { ep += 1; return ep; });
+        publishTokensLocked(s, []);
+        Memory.store(s.codes, []);
+        Memory.store(s.pair, { code: "", approver: "", expiresAtMs: 0 });
+        Memory.store(s.boundPairs, []);
+        try {
+            saveStateLocked(s, sys.time());
+        } catch (why) {
+            Memory.store(s.storeDirty, true);
+            console.error(`MCP OAuth: ${why}`);
+        }
+    } finally {
+        unlockState(lock);
+    }
+}
+
+function hasControlChars(s: string): bool {
+    for (let i: i64 = 0; i < s.byteLength; i += 1) {
+        const b = s.byteAt(i);
+        if (b < 32u || b === 127u) { return true; }
+    }
+    return false;
+}
+
+function consentNonceOf(
+    s: AuthStore, effectiveOrigin: string, clientId: string, challenge: string,
+    redirectUri: string, resource: string, scope: string, state: string, expires: i64
+): string {
+    const key = Memory.update(s.nonceKey, (k: mut bytes): bytes => {
+        if (k.length === 0) {
+            const fresh = sys.randomBytes(32).valueOr(b"");
+            if (fresh.length === 32) { k = fresh; }
+        }
+        return k;
+    });
+    if (key.length !== 32) { return ""; }
+    const msg = `${expires}\n${effectiveOrigin}\n${clientId}\n${challenge}\n${redirectUri}\n${resource}\n${scope}\n${state}`;
+    return `${s.config.tokenPrefix}n_${expires}_${Text.hexEncode(Crypto.hmacSha256(key, utf8(msg)))}`;
+}
+
+function issueConsentNonce(
+    s: AuthStore, effectiveOrigin: string, clientId: string, challenge: string,
+    redirectUri: string, resource: string, scope: string, state: string
+): string {
+    return consentNonceOf(s, effectiveOrigin, clientId, challenge, redirectUri, resource, scope, state, sys.time() + CODE_TTL_MS);
+}
+
+function consentNonceHolds(
+    s: AuthStore, nonce: string, effectiveOrigin: string, clientId: string, challenge: string,
+    redirectUri: string, resource: string, scope: string, state: string
+): bool {
+    const prefix = `${s.config.tokenPrefix}n_`;
+    if (!nonce.startsWith(prefix)) { return false; }
+    const rest = nonce.withoutPrefix(prefix);
+    const under = rest.indexOf("_");
+    if (under <= 0) { return false; }
+    const expires = Text.parseI64(rest.slice(0, under)).valueOr(0);
+    if (expires < sys.time()) { return false; }
+    const expected = consentNonceOf(s, effectiveOrigin, clientId, challenge, redirectUri, resource, scope, state, expires);
+    return expected !== "" && nonce.byteLength === expected.byteLength && Crypto.equal(utf8(nonce), utf8(expected));
+}
+
+function rotateCodeLocked(s: AuthStore, approver: string = ""): string {
+    let code = "";
+    try { code = AuthUtil.randomPairCode(); } catch { code = ""; }
+    if (code === "") {
+        Memory.store(s.pair, { code: "", approver: "", expiresAtMs: 0 });
+        return "";
+    }
+    const now = sys.time();
+    Memory.store(s.pair, { code, approver: sanitizeOwner(approver), expiresAtMs: now + PAIR_TTL_MS });
+    return AuthUtil.formatCode(code);
+}
+
+/** Returns the active single-use 8-character Crockford Base32 pairing code (`XXXX-XXXX`) in store S.
+ * Atomically binds APPROVER + code together under `lockState()`. */
+export function currentCodeIn(s: AuthStore, approver: string = ""): string {
+    const norm = sanitizeOwner(approver);
+    const lock = lockState(s);
+    try {
+        const cur = Memory.load(s.pair);
+        if (cur.code !== "" && cur.expiresAtMs > sys.time() && cur.approver === norm) {
+            return AuthUtil.formatCode(cur.code);
+        }
+        return rotateCodeLocked(s, norm);
+    } finally {
+        unlockState(lock);
+    }
+}
+
+/** Returns whether store S currently has an unexpired pairing code without rotating one. */
+export function hasActiveCodeIn(s: AuthStore): bool {
+    const cur = Memory.load(s.pair);
+    return cur.code !== "" && cur.expiresAtMs > sys.time();
+}
+
+/** Issues or returns a single-use 8-character PIN strictly bound to `(CLIENTID, REDIRECTURI, APPROVER)` in store S. */
+export function issueBoundPairingIn(s: AuthStore, clientId: string, redirectUri: string, approver: string = ""): PairCode {
+    const now = sys.time();
+    const normApprover = sanitizeOwner(approver);
+    const freshRaw = AuthUtil.randomPairCode().valueOr("");
+    return Memory.update(s.boundPairs, (list: mut Vec<BoundPairCode>): PairCode => {
+        list = list.filter(b => b.expiresAtMs > now);
+        const existing = list.find(b => b.clientId === clientId && b.redirectUri === redirectUri && b.approver === normApprover);
+        if (existing !== undefined) {
+            return { code: AuthUtil.formatCode(existing!.code), expiresAtMs: existing!.expiresAtMs };
+        }
+        if (freshRaw === "") { return { code: "", expiresAtMs: 0 }; }
+        if (list.length >= 8) { list = list.slice(list.length - 7, list.length); }
+        const exp = now + PAIR_TTL_MS;
+        list.push({ code: freshRaw, clientId, redirectUri, approver: normApprover, expiresAtMs: exp });
+        return { code: AuthUtil.formatCode(freshRaw), expiresAtMs: exp };
+    });
+}
+
+type BoundPinMatch = { matched: bool; approver: string; };
+
+function consumeBoundPin(s: AuthStore, rawPin: string, clientId: string, redirectUri: string, now: i64): BoundPinMatch {
+    if (rawPin === "") { return { matched: false, approver: "" }; }
+    return Memory.update(s.boundPairs, (list: mut Vec<BoundPairCode>): BoundPinMatch => {
+        list = list.filter(b => b.expiresAtMs > now);
+        for (const b of list) {
+            if (b.clientId === clientId && b.redirectUri === redirectUri) {
+                const expected = AuthUtil.normalizePairCode(b.code);
+                if (expected !== "" && rawPin.length === expected.length && Crypto.equal(utf8(rawPin), utf8(expected))) {
+                    const who = b.approver;
+                    list = [];
+                    return { matched: true, approver: who };
+                }
+            }
+        }
+        return { matched: false, approver: "" };
+    });
+}
+
+/** Returns the registered display name for CLIENTID in store S, or a resolved vendor label. */
+export function clientLabelOfIn(s: AuthStore, clientId: string, redirectUri: string): string {
+    let rawName = "";
+    for (const e of Memory.load(s.clients)) {
+        if (e.client.clientId === clientId) { rawName = e.client.clientName; break; }
+    }
+    return AuthUtil.resolveVendor(rawName, redirectUri).label;
+}
+
+/** Builds a JSON HTTP response with `no-store` / `no-cache` and optional CORS headers. */
+export function jsonReply(status: i64, body: string, cors: Vec<Http.Header>): Http.Response {
+    return {
+        status,
+        headers: [
+            { name: "content-type", value: "application/json; charset=utf-8" },
+            { name: "cache-control", value: "no-store" },
+            { name: "pragma", value: "no-cache" },
+            ...cors
+        ],
+        body: utf8(body)
+    };
+}
+
+/** Builds a 401 Unauthorized JSON-RPC + RFC 6750 / RFC 9728 Bearer challenge response. */
+export function bearerUnauthorized(realm: string, message: string, metadata: string = "", scope: string = ""): Http.Response {
+    const metaPart = metadata !== "" ? `, resource_metadata=${Json.quote(metadata)}` : "";
+    const scopePart = scope !== "" ? `, scope=${Json.quote(scope)}` : "";
+    return {
+        status: 401,
+        headers: [
+            { name: "content-type", value: "application/json" },
+            { name: "cache-control", value: "no-store" },
+            { name: "www-authenticate", value: `Bearer realm=${Json.quote(realm)}${metaPart}${scopePart}` }
+        ],
+        body: utf8(Json.stringify(Json.rpcError({ kind: "null" }, -32001, message)))
+    };
+}
+
+/** Returns the peer IP address (honoring `X-Forwarded-For` only from loopback reverse proxies), or `"tunnel"`. */
+export function resolveIp(request: Http.Request): string {
+    const ip = Http.clientOf(request, ["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+    return ip !== "" ? ip : "tunnel";
+}
+
+function askerOf(request: Http.Request): string {
+    const ip = resolveIp(request);
+    if (!ip.includes(":")) { return ip; }
+    if (ip.includes(".")) { return ip.split(":").at(-1) ?? ip; }
+    return `${ip.split("::")[0].split(":").slice(0, 4).join(":")}::/64`;
+}
+
+type ParsedHost = { valid: bool; host: string; authority: string; };
+
+function isValidPortString(s: string): bool {
+    if (s.byteLength === 0 || s.byteLength > 5) { return false; }
+    for (let i: i64 = 0; i < s.byteLength; i += 1) {
+        const b = s.byteAt(i);
+        if (b < 48u || b > 57u) { return false; }
+    }
+    const n = Text.parseI64(s).valueOr(0);
+    return n >= 1 && n <= 65535;
+}
+
+/** Strictly parses an HTTP `Host` header (`host` or `host:port` or `[ipv6]` / `[ipv6]:port`), rejecting `@`, `/`, `?`, `#`,
+ * whitespace, control bytes, and invalid ports to prevent Host-header injection into OAuth metadata and `iss`. */
+function parseValidatedHost(rawHost: string): ParsedHost {
+    const h = rawHost.trim().asciiLowerCase();
+    const bad: ParsedHost = { valid: false, host: "", authority: "" };
+    if (h === "" || h.byteLength > 255) { return bad; }
+    for (let i: i64 = 0; i < h.byteLength; i += 1) {
+        const b = h.byteAt(i);
+        if (b <= 32u || b >= 127u || b === 64u || b === 47u || b === 63u || b === 35u || b === 92u) { return bad; }
+    }
+    if (h.startsWith("[")) {
+        const close = h.byteIndexOf("]");
+        if (close <= 1) { return bad; }
+        const inner = h.byteSlice(1, close);
+        for (let i: i64 = 0; i < inner.byteLength; i += 1) {
+            const b = inner.byteAt(i);
+            const ok = (b >= 48u && b <= 57u) || (b >= 97u && b <= 102u) || b === 58u || b === 46u;
+            if (!ok) { return bad; }
+        }
+        const host = h.byteSlice(0, close + 1);
+        if (close + 1 === h.byteLength) { return { valid: true, host, authority: host }; }
+        if (h.byteAt(close + 1) !== 58u) { return bad; }
+        const portStr = h.byteSlice(close + 2, h.byteLength);
+        if (!isValidPortString(portStr)) { return bad; }
+        return { valid: true, host, authority: `${host}:${portStr}` };
+    }
+    const col = h.byteIndexOf(":");
+    const host = col >= 0 ? h.byteSlice(0, col) : h;
+    if (host === "") { return bad; }
+    for (let i: i64 = 0; i < host.byteLength; i += 1) {
+        const b = host.byteAt(i);
+        const ok = (b >= 48u && b <= 57u) || (b >= 97u && b <= 122u) || b === 45u || b === 46u;
+        if (!ok) { return bad; }
+    }
+    if (col < 0) { return { valid: true, host, authority: host }; }
+    const portStr = h.byteSlice(col + 1, h.byteLength);
+    if (!isValidPortString(portStr)) { return bad; }
+    return { valid: true, host, authority: `${host}:${portStr}` };
+}
+
+function isLoopbackPeer(request: Http.Request): bool {
+    const peer = (Http.header(request.headers, Http.PEER_HEADER) ?? "").trim();
+    if (peer === "") { return true; }
+    const parsed = parseValidatedHost(peer);
+    if (parsed.valid && (parsed.host === "127.0.0.1" || parsed.host === "[::1]" || parsed.host === "::1")) { return true; }
+    const lower = peer.asciiLowerCase();
+    return lower === "::1" || lower.startsWith("127.0.0.1:") || lower.startsWith("[::1]:")
+        || lower === "::ffff:127.0.0.1" || lower.startsWith("[::ffff:127.0.0.1]:") || lower.startsWith("::ffff:127.0.0.1:");
+}
+
+function isDirectIpHost(hostOnly: string): bool {
+    const clean = hostOnly.trim().asciiLowerCase();
+    if (clean === "127.0.0.1" || clean === "localhost" || clean === "[::1]") { return true; }
+    const parts = clean.split(".");
+    if (parts.length !== 4) { return false; }
+    for (const p of parts) {
+        if (p === "" || p.length > 3) { return false; }
+        const n = Text.parseI64(p).valueOr(-1);
+        if (n < 0 || n > 255) { return false; }
+    }
+    return true;
+}
+
+/** Validates HTTP `Host` header against loopback (from loopback peer), PUBLICORIGIN, or direct IPv4 when ALLOWDIRECTIP is true. */
+export function isAllowedHost(request: Http.Request, publicOrigin: string, allowDirectIp: bool = false): bool {
+    const rawHost = (Http.header(request.headers, "host") ?? "").trim();
+    const peer = (Http.header(request.headers, Http.PEER_HEADER) ?? "").trim();
+    if (rawHost === "") { return peer === ""; }
+    const parsed = parseValidatedHost(rawHost);
+    if (!parsed.valid) { return false; }
+    const hostOnly = parsed.host;
+    const expected = AuthUtil.urlHost(publicOrigin);
+    if (expected !== "" && hostOnly === expected) { return true; }
+    if (allowDirectIp && isDirectIpHost(hostOnly)) { return true; }
+    if ((hostOnly === "127.0.0.1" || hostOnly === "localhost" || hostOnly === "[::1]") && isLoopbackPeer(request)) {
+        return true;
+    }
+    return false;
+}
+
+/** Validates the browser `Origin` header per MCP Streamable HTTP: non-browser requests with no Origin header pass;
+ * browser requests must match the server's exact effective/public origin (scheme + host + port). */
+export function isAllowedOrigin(request: Http.Request, publicOrigin: string, allowDirectIp: bool = false): bool {
+    const rawOrigin = (Http.header(request.headers, "origin") ?? "").trim();
+    if (rawOrigin === "") { return true; }
+    if (rawOrigin.asciiLowerCase() === "null") { return false; }
+    const parsed = Http.url(rawOrigin);
+    if (parsed === undefined) { return false; }
+    const originNorm = `${parsed!.secure ? "https://" : "http://"}${parsed!.origin().authority().asciiLowerCase()}`;
+    const eff = resolveOrigin(request, publicOrigin, allowDirectIp).trim().withoutSuffix("/").asciiLowerCase();
+    const pub = publicOrigin.trim().withoutSuffix("/").asciiLowerCase();
+    return originNorm === eff || (pub !== "" && originNorm === pub);
+}
+
+/** Resolves the canonical effective origin for REQUEST given PUBLICORIGIN and ALLOWDIRECTIP. */
+export function resolveOrigin(request: Http.Request, publicOrigin: string, allowDirectIp: bool): string {
+    const cleanPub = publicOrigin.trim().withoutSuffix("/");
+    const rawHost = (Http.header(request.headers, "host") ?? "").trim();
+    if (rawHost === "") { return cleanPub; }
+    const parsed = parseValidatedHost(rawHost);
+    if (!parsed.valid) { return cleanPub; }
+    const hostOnly = parsed.host;
+    const expected = AuthUtil.urlHost(cleanPub);
+    if (expected !== "" && hostOnly === expected) { return cleanPub; }
+    const loopbackPeer = isLoopbackPeer(request);
+    if (allowDirectIp || (loopbackPeer && (hostOnly === "127.0.0.1" || hostOnly === "localhost" || hostOnly === "[::1]"))) {
+        const xfProto = loopbackPeer ? (Http.header(request.headers, "x-forwarded-proto") ?? "").trim().asciiLowerCase() : "";
+        const proto = xfProto === "https" ? "https" : "http";
+        return `${proto}://${parsed.authority}`;
+    }
+    return cleanPub;
+}
+
+/** Verifies an `Authorization: Bearer <token>` header against STATICTOKEN or store S's active hashed grants. */
+export function authorizeBearerIn(
+    s: AuthStore, auth: string, staticToken: string, ip: string, expectedAudience: string = "", effectiveOrigin: string = ""
+): AuthMatch {
+    const denied: AuthMatch = { authorized: false, clientName: "", vendorSlug: "", ownerId: "", legacyOwnerId: "", scope: "" };
+    if (!auth.startsWith("Bearer ") && !auth.startsWith("bearer ")) { return denied; }
+    const supplied = auth.slice(7, auth.length).trim();
+    if (supplied === "") { return denied; }
+    if (staticToken !== "" && supplied.length === staticToken.length && Crypto.equal(utf8(supplied), utf8(staticToken))) {
+        return { authorized: true, clientName: "Bearer Client", vendorSlug: "", ownerId: "static", legacyOwnerId: "", scope: s.config.defaultScope };
+    }
+    if (Memory.load(s.storeDirty)) { return denied; }
+    const now = sys.time();
+    const suppliedHash = tokenDigest(supplied);
+    const explicitAud = normalizeAudience(expectedAudience !== "" ? expectedAudience : Memory.load(s.storeAudience));
+    return Memory.update(s.tokens, (toks: mut Vec<AuthGrant>): AuthMatch => {
+        for (let i: i64 = 0; i < toks.length; i += 1) {
+            const rec = toks[i];
+            const audOk = explicitAud !== ""
+                ? audienceMatches(rec.resource, explicitAud)
+                : (rec.resource === "" || (effectiveOrigin !== "" && audienceMatches(rec.resource, effectiveOrigin)));
+            if (rec.expiresAtMs >= now && isStoredScopeAllowed(s.config, rec.scope) && audOk
+                && rec.tokenHash.byteLength === 64 && Crypto.equal(utf8(suppliedHash), utf8(rec.tokenHash))) {
+                toks[i] = { ...rec, lastUsedAtMs: now, lastIp: ip, requestCount: rec.requestCount + 1 };
+                const ownerId = rec.owner !== "" ? `person:${rec.owner}` : `grant:${rec.grant}`;
+                const legacyOwnerId = rec.owner !== "" ? `grant:${rec.grant}` : "";
+                return { authorized: true, clientName: rec.clientName, vendorSlug: rec.vendorSlug, ownerId, legacyOwnerId, scope: rec.scope };
+            }
+        }
+        return denied;
+    });
+}
+
+/** Built-in clean, JS-free HTML approval/error page renderer (used when no custom `renderPage` is configured). */
+export function defaultAuthPage(req: AuthPageRequest): AuthPageResult {
+    const title = req.fatalError !== "" ? `Authorization Error · ${req.serviceName}` : `Connect ${req.clientName} · ${req.serviceName}`;
+    let hiddenHtml = "";
+    for (const hf of req.hiddenFields) {
+        hiddenHtml += `<input type="hidden" name="${escHtml(hf.name)}" value="${escHtml(hf.value)}">`;
+    }
+    const errBlock = req.fatalError !== ""
+        ? `<div class="err" role="alert">${escHtml(req.fatalError)}</div>`
+        : (req.errorMsg !== "" ? `<div class="err" role="alert">${escHtml(req.errorMsg)}</div>` : "");
+    const metaRows = `<dl class="meta">`
+        + (req.redirectHost !== "" ? `<div><dt>Callback</dt><dd><code>${escHtml(req.redirectHost)}</code></dd></div>` : "")
+        + (req.scope !== "" ? `<div><dt>Scope</dt><dd><code>${escHtml(req.scope)}</code></dd></div>` : "")
+        + (req.resource !== "" ? `<div><dt>Resource</dt><dd><code>${escHtml(req.resource)}</code></dd></div>` : "")
+        + `</dl>`;
+    const formHtml = req.fatalError !== "" ? "" : (
+        `<form method="post" action="${escHtml(req.formAction)}" autocomplete="off">`
+        + hiddenHtml
+        + `<label for="pin">8-Character Pairing PIN</label>`
+        + `<input id="pin" name="pairing_code" type="text" inputmode="text" autocomplete="one-time-code" placeholder="XXXX-XXXX" maxlength="12" required autofocus>`
+        + `<button type="submit">Approve &amp; Connect</button>`
+        + `</form>`
+    );
+    const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">`
+        + `<title>${escHtml(title)}</title>`
+        + `<style>*{box-sizing:border-box}:root{color-scheme:light dark;--bg:#f6f7fb;--card:#fff;--sunken:#f4f4f8;--fg:#09090b;--muted:#52525b;--line:#e4e4e7;--accent:#2563eb;--err:#b91c1c;--err-bg:#fef2f2}`
+        + `@media(prefers-color-scheme:dark){:root{--bg:#09090b;--card:#111115;--sunken:#18181f;--fg:#fafafa;--muted:#a1a1aa;--line:#272730;--accent:#3b82f6;--err:#fca5a5;--err-bg:#2a1215}}`
+        + `body{margin:0;min-height:100dvh;display:grid;place-items:center;padding:20px;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,sans-serif}`
+        + `.box{width:100%;max-width:460px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:24px}`
+        + `h1{margin:0 0 8px;font-size:1.3rem}p{margin:0 0 14px;color:var(--muted);font-size:.92rem}`
+        + `.meta{margin:0 0 16px;padding:10px 12px;background:var(--sunken);border:1px solid var(--line);border-radius:10px;font-size:.82rem}`
+        + `.meta div{display:flex;justify-content:space-between;gap:8px;margin:4px 0}.meta dt{color:var(--muted);font-weight:600}.meta dd{margin:0;word-break:break-all}`
+        + `.err{padding:10px 12px;border-radius:10px;background:var(--err-bg);color:var(--err);margin-bottom:14px;font-size:.88rem;font-weight:600}`
+        + `label{display:block;font-size:.84rem;font-weight:600;margin-bottom:6px}`
+        + `input[type=text]{width:100%;height:46px;padding:0 12px;border-radius:10px;border:1.5px solid var(--line);background:var(--sunken);color:var(--fg);font:700 1.15rem ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.12em;text-transform:uppercase;margin-bottom:14px}`
+        + `button{width:100%;height:44px;border:0;border-radius:10px;background:var(--accent);color:#fff;font:700 .95rem system-ui,sans-serif;cursor:pointer}`
+        + `</style></head><body><main class="box">`
+        + `<h1>${req.fatalError !== "" ? escHtml(req.serviceName) : `Connect ${escHtml(req.clientName)}`}</h1>`
+        + (req.fatalError === "" ? `<p>Enter the single-use 8-character PIN from ${escHtml(req.serviceName)} to authorize access.</p>` : "")
+        + metaRows + errBlock + formHtml
+        + `</main></body></html>`;
+    const status = req.httpStatus > 0 ? req.httpStatus : (req.fatalError !== "" ? 400 : (req.errorMsg !== "" ? 401 : 200));
+    return { status, html, allowInlineScript: false };
+}
+
+function buildAuthPageResponse(
+    s: AuthStore, effectiveOrigin: string,
+    clientName: string, vendorSlug: string, clientId: string, redirectUri: string, state: string,
+    challenge: string, method: string, scope: string, resource: string,
+    errMsg: string, httpStatus: i64 = 0, fatalError: string = ""
+): Http.Response {
+    const consentNonce = fatalError !== ""
+        ? ""
+        : issueConsentNonce(s, effectiveOrigin, clientId, challenge, redirectUri, resource, scope, state);
+    let hiddenFields: Vec<AuthUtil.HiddenField> = [];
+    if (fatalError === "") {
+        hiddenFields = [
+            { name: "client_id", value: clientId },
+            { name: "redirect_uri", value: redirectUri },
+            { name: "state", value: state },
+            { name: "code_challenge", value: challenge },
+            { name: "code_challenge_method", value: method },
+            { name: "scope", value: scope },
+            { name: "consent_nonce", value: consentNonce }
+        ];
+        if (resource !== "") { hiddenFields.push({ name: "resource", value: resource }); }
+    }
+    const pageReq: AuthPageRequest = {
+        serviceName: s.config.serviceName,
+        clientName,
+        vendorSlug,
+        clientId,
+        redirectUri,
+        redirectHost: fatalError !== "" ? "" : AuthUtil.urlHost(redirectUri),
+        scope,
+        resource,
+        formAction: "/oauth/authorize",
+        hiddenFields,
+        errorMsg: errMsg,
+        fatalError,
+        httpStatus
+    };
+    const rendered = s.config.renderPage !== undefined ? s.config.renderPage!(pageReq) : defaultAuthPage(pageReq);
+    const csp = (rendered.allowInlineScript ?? false)
+        ? "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'"
+        : "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'";
+    return {
+        status: rendered.status > 0 ? rendered.status : (fatalError !== "" ? 400 : (errMsg !== "" ? 401 : 200)),
+        headers: [
+            { name: "content-type", value: "text/html; charset=utf-8" },
+            { name: "cache-control", value: "no-store" },
+            { name: "pragma", value: "no-cache" },
+            { name: "x-frame-options", value: "DENY" },
+            { name: "x-content-type-options", value: "nosniff" },
+            { name: "referrer-policy", value: "no-referrer" },
+            { name: "content-security-policy", value: csp }
+        ],
+        body: utf8(rendered.html)
+    };
+}
+
+/** Handles RFC 7591 Dynamic Client Registration (`POST /oauth/register`). */
+export function handleRegisterIn(s: AuthStore, request: Http.Request, cors: Vec<Http.Header>): Http.Response {
+    const now = sys.time();
+    const asker = askerOf(request);
+    let rateLimited = false;
+    {
+        const rlLock = lockState(s);
+        try {
+            if (s.registrations.used(asker) >= MOST_REGISTRATIONS) {
+                rateLimited = true;
+            } else {
+                void s.registrations.spend(asker, 1);
+            }
+        } finally {
+            unlockState(rlLock);
+        }
+    }
+    if (rateLimited) {
+        return jsonReply(429, `{"error":"too_many_requests"}`, cors);
+    }
+    if (request.body.length > 16384) {
+        return jsonReply(400, `{"error":"invalid_client_metadata"}`, cors);
+    }
+    let cname = "MCP Client";
+    let uris: Vec<string> = [];
+    try {
+        const j = Json.parse(string(request.body));
+        cname = j.field("client_name").text().trim();
+        for (const u of j.field("redirect_uris").list()) {
+            if (uris.length >= MAX_REDIRECT_URIS) { break; }
+            const sUri = u.text().trim();
+            if (sUri !== "" && sUri.byteLength <= MAX_REDIRECT_URI_BYTES && AuthUtil.isAllowedRedirectUri(sUri, "", [], true)) {
+                uris.push(sUri);
+            }
+        }
+    } catch { /* Invalid registration JSON leaves uris empty and returns 400 below. */ }
+    if (uris.length === 0) {
+        return jsonReply(400, `{"error":"invalid_client_metadata"}`, cors);
+    }
+    let cid = "";
+    try { cid = `${s.config.clientIdPrefix}${randHex(8)}`; } catch { return jsonReply(500, `{"error":"server_error"}`, cors); }
+    const resolvedName = cname !== "" ? Text.clip(cname, 64) : "MCP Client";
+    const newEntry: ClientEntry = { client: { clientId: cid, clientName: resolvedName, redirectUris: uris }, createdAtMs: now };
+    const lock = lockState(s);
+    let stored = false;
+    let persistErr = "";
+    try {
+        if (Memory.load(s.storeDirty)) {
+            persistErr = "OAuth state store is in fail-closed dirty state.";
+        } else {
+            const curToks = Memory.load(s.tokens).filter(t => t.refreshExpiresAtMs >= now || t.expiresAtMs >= now);
+            const liveCodes = Memory.load(s.codes).filter(c => c.expiresAtMs >= now);
+            const paired = [...curToks.map(t => t.clientId), ...liveCodes.map(c => c.clientId)];
+            let nextClients = Memory.load(s.clients).filter(e => now - e.createdAtMs < CLIENT_TTL_MS || paired.includes(e.client.clientId));
+            if (nextClients.length >= MAX_CLIENTS) {
+                nextClients = nextClients.filter(e => now - e.createdAtMs < CLIENT_WAIT_MS || paired.includes(e.client.clientId));
+            }
+            while (nextClients.length > 0 && (nextClients.length >= MAX_CLIENTS || clientsJsonBytes([...nextClients, newEntry]) > MAX_CLIENTS_BYTES)) {
+                const evictAt = nextClients.findIndex(e => !paired.includes(e.client.clientId));
+                if (evictAt < 0) { break; }
+                nextClients = [...nextClients.slice(0, evictAt), ...nextClients.slice(evictAt + 1, nextClients.length)];
+            }
+            if (nextClients.length < MAX_CLIENTS && clientsJsonBytes([...nextClients, newEntry]) <= MAX_CLIENTS_BYTES) {
+                nextClients.push(newEntry);
+                try {
+                    saveSnapshotLocked(s, nextClients, curToks, now);
+                    publishClientsLocked(s, nextClients);
+                    stored = true;
+                } catch (why) {
+                    persistErr = why;
+                }
+            }
+        }
+    } finally {
+        unlockState(lock);
+    }
+    if (persistErr !== "") {
+        console.error(`MCP OAuth: ${persistErr}`);
+        return jsonReply(500, `{"error":"server_error"}`, cors);
+    }
+    if (!stored) { return jsonReply(429, `{"error":"client_registry_full"}`, cors); }
+    return jsonReply(201, JSON.stringify({
+        client_id: cid, client_name: resolvedName, redirect_uris: uris,
+        grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none"
+    }), cors);
+}
+
+function isKnownDynamicPrefix(cfg: ResolvedAuthConfig, clientId: string): bool {
+    for (const p of cfg.knownClientPrefixes) {
+        if (p !== "" && clientId.startsWith(p)) { return true; }
+    }
+    return false;
+}
+
+/** Handles OAuth 2.1 authorization endpoint (`GET` & `POST /oauth/authorize`) with PKCE S256, RFC 9207 `iss`,
+ * RFC 8707 `resource`, signed `consent_nonce`, and single-use / client-bound PIN verification. */
+export function handleAuthorizeIn(s: AuthStore, request: Http.Request, publicOrigin: string): Http.Response {
+    const effectiveOrigin = publicOrigin.trim().withoutSuffix("/");
+    const parsed = request.method === "POST"
+        ? AuthUtil.parseParamsStrict(string(request.body))
+        : AuthUtil.parseQueryStrict(request);
+    if (parsed.duplicate) {
+        return buildAuthPageResponse(s, effectiveOrigin, "AI Client", "", "", "", "", "", "S256", "", "", "", 400, "Duplicate OAuth parameters are not allowed.");
+    }
+    const params = parsed.params;
+    const clientId = (params.get("client_id") ?? "").trim();
+    const redirectUri = (params.get("redirect_uri") ?? "").trim();
+    const state = (params.get("state") ?? "").trim();
+    const rawResponseType = (params.get("response_type") ?? "").trim();
+    const challenge = (params.get("code_challenge") ?? "").trim();
+    const rawMethod = params.get("code_challenge_method");
+    const method = rawMethod === undefined ? "S256" : rawMethod!.trim();
+    const rawScope = params.get("scope") ?? "";
+    const scope = validateScopeFor(s.config, rawScope);
+    const rawResource = (params.get("resource") ?? "").trim();
+    const resCheck = matchesServerResource(rawResource, effectiveOrigin);
+    const consentNonce = (params.get("consent_nonce") ?? "").trim();
+
+    const now0 = sys.time();
+    const livePaired = Memory.load(s.tokens).filter(t => t.refreshExpiresAtMs >= now0 || t.expiresAtMs >= now0).map(t => t.clientId);
+    const clients = Memory.load(s.clients)
+        .filter(e => now0 - e.createdAtMs < CLIENT_TTL_MS || livePaired.includes(e.client.clientId))
+        .map(e => e.client);
+    let rawName = "";
+    let foundClient = false;
+    for (const c of clients) { if (c.clientId === clientId) { rawName = c.clientName; foundClient = true; break; } }
+    const vendor = AuthUtil.resolveVendor(rawName, redirectUri);
+
+    if (clientId === "" || hasControlChars(clientId) || hasControlChars(state)) {
+        return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, method, scope, rawResource, "", 400, "Missing or invalid OAuth client_id or state.");
+    }
+    if (rawResponseType !== "" && rawResponseType !== "code") {
+        return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, method, scope, rawResource, "", 400, "Unsupported OAuth response_type (only 'code' is supported).");
+    }
+    if (scope === "") {
+        return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, method, rawScope, rawResource, "", 400, "Invalid or unsupported OAuth scope.");
+    }
+    if (!resCheck.ok) {
+        return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, method, scope, rawResource, "", 400, "Invalid or mismatched OAuth target resource.");
+    }
+    const canonicalResource = resCheck.canonical;
+    if (isKnownDynamicPrefix(s.config, clientId) && !foundClient) {
+        return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, method, scope, canonicalResource, "", 400, "Unknown or expired OAuth client.");
+    }
+    if (!AuthUtil.isAllowedRedirectUri(redirectUri, clientId, clients)) {
+        return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, method, scope, canonicalResource, "", 400, "Invalid or unregistered redirect_uri.");
+    }
+    if (!AuthUtil.isValidPkceChallenge(challenge) || method !== "S256") {
+        return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, method, scope, canonicalResource, "", 400, "Security requirement: PKCE S256 code_challenge is required.");
+    }
+    if (request.method === "GET") {
+        const getAsker = askerOf(request);
+        if (s.authorizeGets.used(getAsker) >= 10) {
+            return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, "S256", scope, canonicalResource, "Too many authorization page requests. Wait a minute.", 429);
+        }
+        void s.authorizeGets.spend(getAsker, 1);
+        return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, "S256", scope, canonicalResource, "");
+    }
+    if (!Http.sameOrigin({ ...request, origin: undefined }) && !Http.sameOrigin({ ...request, origin: effectiveOrigin })) {
+        return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, "S256", scope, canonicalResource, "Cross-origin authorization submission blocked.", 403);
+    }
+    const asker = askerOf(request);
+    const rawPin = AuthUtil.normalizePairCode((params.get("pairing_code") ?? "").trim() !== "" ? (params.get("pairing_code") ?? "") : (params.get("code") ?? ""));
+    let authCode = "";
+    try { authCode = `${s.config.tokenPrefix}a_${randHex(16)}`; } catch {
+        return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, "S256", scope, canonicalResource, "", 500, "Temporary cryptographic failure; try again.");
+    }
+    let failStatus: i64 = 0;
+    let failMsg = "";
+    const lock = lockState(s);
+    try {
+        const now = sys.time();
+        if (s.wrongCodes.used(asker) >= MOST_WRONG_CODES) {
+            failStatus = 429;
+            failMsg = "Too many authorization attempts. Wait 2 minutes before trying again.";
+        } else if (!consentNonceHolds(s, consentNonce, effectiveOrigin, clientId, challenge, redirectUri, canonicalResource, scope, state)) {
+            void s.wrongCodes.spend(asker, 1);
+            const locked = s.wrongCodes.used(asker) >= MOST_WRONG_CODES;
+            failStatus = 400;
+            failMsg = `Consent session expired. Review and try again.${locked ? " Too many failed attempts; wait 2 minutes." : ""}`;
+        } else {
+            const curPair = Memory.load(s.pair);
+            const expectedPin = curPair.expiresAtMs > now ? AuthUtil.normalizePairCode(curPair.code) : "";
+            const matchedUi = rawPin !== "" && expectedPin !== "" && Crypto.equal(utf8(rawPin), utf8(expectedPin));
+            const boundRes = matchedUi
+                ? { matched: false, approver: "" }
+                : consumeBoundPin(s, rawPin, clientId, redirectUri, now);
+            if (!matchedUi && !boundRes.matched) {
+                void s.wrongCodes.spend(asker, 1);
+                const locked = s.wrongCodes.used(asker) >= MOST_WRONG_CODES;
+                failStatus = 401;
+                failMsg = `Invalid 8-character PIN code. Check your approval prompt and try again.${locked ? " Too many failed attempts; wait 2 minutes." : ""}`;
+            } else {
+                const approver = matchedUi ? curPair.approver : boundRes.approver;
+                if (matchedUi) { Memory.store(s.pair, { code: "", approver: "", expiresAtMs: 0 }); }
+                Memory.store(s.boundPairs, []);
+                const epoch = Memory.load(s.revokeEpoch);
+                Memory.update(s.codes, (codes: mut Vec<PendingCode>): bool => {
+                    codes = codes.filter(c => c.expiresAtMs >= now);
+                    if (codes.length >= MAX_CODES) { codes = codes.slice(codes.length - (MAX_CODES - 1), codes.length); }
+                    codes.push({
+                        code: authCode, clientId, clientName: vendor.label, vendorSlug: vendor.slug,
+                        redirectUri, challenge, scope, resource: canonicalResource, approver, epoch, expiresAtMs: now + CODE_TTL_MS
+                    });
+                    return true;
+                });
+            }
+        }
+    } finally {
+        unlockState(lock);
+    }
+    if (failStatus !== 0) {
+        return buildAuthPageResponse(s, effectiveOrigin, vendor.label, vendor.slug, clientId, redirectUri, state, challenge, "S256", scope, canonicalResource, failMsg, failStatus);
+    }
+    const sep = redirectUri.includes("?") ? "&" : "?";
+    const stPart = state !== "" ? `&state=${Http.encode(state)}` : "";
+    const issPart = effectiveOrigin !== "" ? `&iss=${Http.encode(effectiveOrigin)}` : "";
+    return {
+        status: 302,
+        headers: [
+            { name: "location", value: `${redirectUri}${sep}code=${Http.encode(authCode)}${stPart}${issPart}` },
+            { name: "cache-control", value: "no-store" }
+        ],
+        body: b""
+    };
+}
+
+type TokenPair = { token: string; refreshToken: string; tokenHash: string; refreshHash: string; };
+type RefreshResult = { ok: bool; mutated: bool; scope: string; errorCode: string; };
+
+function refreshed(
+    cfg: ResolvedAuthConfig, toks: mut Vec<AuthGrant>, used: string, clientId: string, reqScope: string,
+    reqResource: string, next: TokenPair, ip: string, now: i64, bootMs: i64
+): RefreshResult {
+    const beforeLen = toks.length;
+    toks = toks.filter(t => t.refreshExpiresAtMs >= now || t.expiresAtMs >= now);
+    const pruned = toks.length !== beforeLen;
+    const mine = (t: AuthGrant): bool => t.clientId === "" || clientId === "" || t.clientId === clientId;
+    const renewed = (t: AuthGrant, newScope: string): AuthGrant => ({
+        ...t, scope: newScope, tokenHash: next.tokenHash, refreshHash: next.refreshHash,
+        lastUsedAtMs: now, lastIp: ip,
+        expiresAtMs: now + TOKEN_TTL_MS, refreshExpiresAtMs: now + REFRESH_TTL_MS
+    });
+    const digest = tokenDigest(used);
+    const at = toks.findIndex(t => t.refreshExpiresAtMs >= now && t.refreshHash.byteLength === 64 && Crypto.equal(utf8(t.refreshHash), utf8(digest)));
+    if (at >= 0) {
+        const t = toks[at];
+        if (!mine(t) || t.spent.length >= MOST_SPENT) {
+            return { ok: false, mutated: pruned, scope: "", errorCode: "invalid_grant" };
+        }
+        const effScope = validateRefreshScope(cfg, reqScope, t.scope);
+        if (effScope === "") {
+            return { ok: false, mutated: pruned, scope: "", errorCode: "invalid_scope" };
+        }
+        if (reqResource !== "" && t.resource !== "" && !audienceMatches(t.resource, reqResource)) {
+            return { ok: false, mutated: pruned, scope: "", errorCode: "invalid_target" };
+        }
+        toks = toks.map(o => o.grant === t.grant ? { ...o, spent: o.spent.concat([{ digest, at: now, priorBoot: false }]) } : o);
+        toks[at] = renewed(toks[at], effScope);
+        return { ok: true, mutated: true, scope: toks[at].scope, errorCode: "" };
+    }
+    const kept = toks.find(t => t.spent.some(s => Crypto.equal(utf8(s.digest), utf8(digest))));
+    if (kept === undefined || !mine(kept!)) { return { ok: false, mutated: pruned, scope: "", errorCode: "invalid_grant" }; }
+    const grant = kept!.grant;
+    const spent = kept!.spent.find(s => Crypto.equal(utf8(s.digest), utf8(digest)))!;
+    if ((spent.priorBoot ?? false) || spent.at < bootMs || now - spent.at > REFRESH_RETRY_MS) {
+        toks = toks.filter(t => t.grant !== grant);
+        return { ok: false, mutated: true, scope: "", errorCode: "invalid_grant" };
+    }
+    const effScope = validateRefreshScope(cfg, reqScope, kept!.scope);
+    if (effScope === "") {
+        return { ok: false, mutated: pruned, scope: "", errorCode: "invalid_scope" };
+    }
+    if (reqResource !== "" && kept!.resource !== "" && !audienceMatches(kept!.resource, reqResource)) {
+        return { ok: false, mutated: pruned, scope: "", errorCode: "invalid_target" };
+    }
+    if (kept!.refreshExpiresAtMs < now || toks.filter(t => t.grant === grant).length >= MOST_PAIRS || toks.length >= MAX_TOKENS) {
+        return { ok: false, mutated: pruned, scope: "", errorCode: "invalid_grant" };
+    }
+    const nextRec = renewed(kept!, effScope);
+    let siblingId = "";
+    try { siblingId = `ts_${randHex(8)}`; } catch { return { ok: false, mutated: pruned, scope: "", errorCode: "server_error" }; }
+    toks.push({ ...nextRec, id: siblingId, requestCount: 0 });
+    return { ok: true, mutated: true, scope: nextRec.scope, errorCode: "" };
+}
+
+/** Handles OAuth 2.1 token exchange and refresh rotation (`POST /oauth/token`). */
+export function handleTokenIn(
+    s: AuthStore, request: Http.Request, cors: Vec<Http.Header>, now: i64 = sys.time(), effectiveOrigin: string = "",
+    expectedAudience: string = ""
+): Http.Response {
+    const parsed = AuthUtil.parseParamsStrict(string(request.body));
+    if (parsed.duplicate) {
+        return jsonReply(400, `{"error":"invalid_request"}`, cors);
+    }
+    const f = parsed.params;
+    const grantType = (f.get("grant_type") ?? "").trim();
+    const clientIp = resolveIp(request);
+    let clientId = (f.get("client_id") ?? "").trim();
+    if (clientId === "") { clientId = AuthUtil.basicAuthClientId(request); }
+    const rawResource = (f.get("resource") ?? "").trim();
+    let canonicalResource = "";
+    const normEffOrig = normalizeAudience(effectiveOrigin);
+    const normExpAud = normalizeAudience(expectedAudience);
+    if (rawResource !== "") {
+        const effTarget = normEffOrig !== "" ? normEffOrig : (normExpAud !== "" ? normExpAud : Memory.load(s.storeAudience));
+        if (effTarget !== "" && (effTarget.startsWith("http://") || effTarget.startsWith("https://"))) {
+            const rc = matchesServerResource(rawResource, effTarget);
+            if (!rc.ok) { return jsonReply(400, `{"error":"invalid_target"}`, cors); }
+            canonicalResource = rc.canonical;
+        } else {
+            return jsonReply(400, `{"error":"invalid_target"}`, cors);
+        }
+    }
+
+    if (grantType === "refresh_token") {
+        const refreshTok = (f.get("refresh_token") ?? "").trim();
+        if (refreshTok === "") { return jsonReply(400, `{"error":"invalid_grant"}`, cors); }
+        const reqScope = (f.get("scope") ?? "").trim();
+        let nextAccess = "";
+        let nextRefresh = "";
+        try {
+            nextAccess = `${s.config.tokenPrefix}t_${randHex(24)}`;
+            nextRefresh = `${s.config.tokenPrefix}tr_${randHex(24)}`;
+        } catch {
+            return jsonReply(500, `{"error":"server_error"}`, cors);
+        }
+        const next: TokenPair = {
+            token: nextAccess, refreshToken: nextRefresh,
+            tokenHash: tokenDigest(nextAccess), refreshHash: tokenDigest(nextRefresh)
+        };
+        const lock = lockState(s);
+        let res: RefreshResult = { ok: false, mutated: false, scope: "", errorCode: "invalid_grant" };
+        let persistErr = "";
+        try {
+            if (Memory.load(s.storeDirty)) {
+                try { saveStateLocked(s, now); } catch (why) { persistErr = why; }
+            }
+            if (persistErr === "") {
+                const curClients = Memory.load(s.clients);
+                let nextToks = Memory.load(s.tokens);
+                res = refreshed(s.config, nextToks, refreshTok, clientId, reqScope, canonicalResource, next, clientIp, now, Memory.load(s.bootMs));
+                if (res.mutated) {
+                    try {
+                        saveSnapshotLocked(s, curClients, nextToks, now);
+                        publishTokensLocked(s, nextToks);
+                    } catch (why) {
+                        if (!res.ok) { publishTokensLocked(s, nextToks); }
+                        Memory.store(s.storeDirty, true);
+                        persistErr = why;
+                    }
+                }
+            }
+        } finally {
+            unlockState(lock);
+        }
+        if (persistErr !== "") {
+            console.error(`MCP OAuth: ${persistErr}`);
+            return jsonReply(500, `{"error":"server_error"}`, cors);
+        }
+        if (!res.ok) {
+            const errCode = res.errorCode !== "" ? res.errorCode : "invalid_grant";
+            return jsonReply(errCode === "server_error" ? 500 : 400, `{"error":"${errCode}"}`, cors);
+        }
+        return jsonReply(200, JSON.stringify({
+            access_token: next.token, refresh_token: next.refreshToken,
+            token_type: "Bearer", expires_in: TOKEN_TTL_MS / 1000, scope: res.scope
+        }), cors);
+    }
+
+    if (grantType !== "authorization_code") {
+        return jsonReply(400, `{"error":"unsupported_grant_type"}`, cors);
+    }
+    const code = (f.get("code") ?? "").trim();
+    const verifier = (f.get("code_verifier") ?? "").trim();
+    const redir = (f.get("redirect_uri") ?? "").trim();
+    let accessToken = "";
+    let refreshToken = "";
+    let tokId = "";
+    try {
+        accessToken = `${s.config.tokenPrefix}t_${randHex(24)}`;
+        refreshToken = `${s.config.tokenPrefix}tr_${randHex(24)}`;
+        tokId = `ts_${randHex(8)}`;
+    } catch {
+        return jsonReply(500, `{"error":"server_error"}`, cors);
+    }
+    const lock = lockState(s);
+    let failErr = "";
+    let issuedScope = s.config.defaultScope;
+    let persistErr = "";
+    try {
+        if (Memory.load(s.storeDirty)) {
+            try { saveStateLocked(s, now); } catch (why) { persistErr = why; }
+        }
+        if (persistErr === "") {
+            const curEpoch = Memory.load(s.revokeEpoch);
+            const matched = Memory.update(s.codes, (codes: mut Vec<PendingCode>): Option<PendingCode> => {
+                let found: Option<PendingCode> = undefined;
+                let rest: Vec<PendingCode> = [];
+                for (const c of codes) {
+                    if (found === undefined && c.code.length === code.length && code !== "" && Crypto.equal(utf8(c.code), utf8(code))) { found = c; }
+                    else if (c.expiresAtMs >= now) { rest.push(c); }
+                }
+                codes = rest;
+                return found;
+            });
+            if (matched === undefined || matched!.epoch !== curEpoch || matched!.expiresAtMs < now
+                || matched!.redirectUri !== redir || (matched!.clientId !== "" && matched!.clientId !== clientId)
+                || !isStoredScopeAllowed(s.config, matched!.scope)
+                || !AuthUtil.verifyPkceS256(verifier, matched!.challenge)) {
+                failErr = "invalid_grant";
+            } else if (matched!.resource !== "" && canonicalResource !== "" && !audienceMatches(matched!.resource, canonicalResource)) {
+                failErr = "invalid_target";
+            } else {
+                issuedScope = matched!.scope;
+                const cName = matched!.clientName !== "" ? matched!.clientName : "MCP Client";
+                const curClients = Memory.load(s.clients);
+                let nextToks = Memory.load(s.tokens).filter(t => t.refreshExpiresAtMs >= now || t.expiresAtMs >= now);
+                if (nextToks.length >= MAX_TOKENS) { nextToks = nextToks.slice(nextToks.length - (MAX_TOKENS - 1), nextToks.length); }
+                const storeAud = Memory.load(s.storeAudience);
+                const boundRes = storeAud !== ""
+                    ? storeAud
+                    : (normExpAud !== "" ? normExpAud : (canonicalResource !== "" ? canonicalResource : matched!.resource));
+                nextToks.push({
+                    id: tokId, tokenHash: tokenDigest(accessToken), refreshHash: tokenDigest(refreshToken), scope: issuedScope,
+                    resource: boundRes,
+                    owner: matched!.approver,
+                    clientId: matched!.clientId, clientName: cName,
+                    vendorSlug: matched!.vendorSlug, pairedAtMs: now, lastUsedAtMs: now, lastIp: clientIp,
+                    requestCount: 0, expiresAtMs: now + TOKEN_TTL_MS, refreshExpiresAtMs: now + REFRESH_TTL_MS, grant: tokId, spent: []
+                });
+                try {
+                    saveSnapshotLocked(s, curClients, nextToks, now);
+                    publishTokensLocked(s, nextToks);
+                } catch (why) {
+                    persistErr = why;
+                }
+            }
+        }
+    } finally {
+        unlockState(lock);
+    }
+    if (persistErr !== "") {
+        console.error(`MCP OAuth: ${persistErr}`);
+        return jsonReply(500, `{"error":"server_error"}`, cors);
+    }
+    if (failErr !== "") {
+        return jsonReply(400, `{"error":"${failErr}"}`, cors);
+    }
+    return jsonReply(200, JSON.stringify({
+        access_token: accessToken, refresh_token: refreshToken,
+        token_type: "Bearer", expires_in: TOKEN_TTL_MS / 1000, scope: issuedScope
+    }), cors);
+}
+
+/** Handles RFC 7009 token revocation (`POST /oauth/revoke`), revoking the entire grant family and persisting fail-closed. */
+export function handleRevokeIn(s: AuthStore, request: Http.Request, cors: Vec<Http.Header>): Http.Response {
+    const f = AuthUtil.parseFormOrJson(string(request.body));
+    const clean = (f.get("token") ?? "").trim();
+    const now = sys.time();
+    let persistErr = "";
+    if (clean !== "" || Memory.load(s.storeDirty)) {
+        const digest = tokenDigest(clean);
+        const lock = lockState(s);
+        try {
+            const curClients = Memory.load(s.clients);
+            const curToks = Memory.load(s.tokens);
+            const ends = clean === "" ? [] : curToks.filter(t =>
+                (t.tokenHash.byteLength === 64 && Crypto.equal(utf8(t.tokenHash), utf8(digest)))
+                || (t.refreshHash.byteLength === 64 && Crypto.equal(utf8(t.refreshHash), utf8(digest)))
+                || t.spent.some(sp => Crypto.equal(utf8(sp.digest), utf8(digest)))
+            ).map(t => t.grant);
+            const nextToks = ends.length > 0 ? curToks.filter(t => !ends.includes(t.grant)) : curToks;
+            const mustSave = ends.length > 0 || Memory.load(s.storeDirty);
+            if (mustSave) {
+                try {
+                    saveSnapshotLocked(s, curClients, nextToks, now);
+                    if (ends.length > 0) { publishTokensLocked(s, nextToks); }
+                } catch (why) {
+                    if (ends.length > 0) { publishTokensLocked(s, nextToks); }
+                    Memory.store(s.storeDirty, true);
+                    persistErr = why;
+                }
+            }
+        } finally {
+            unlockState(lock);
+        }
+    }
+    if (persistErr !== "") {
+        console.error(`MCP OAuth: ${persistErr}`);
+        return jsonReply(500, `{"error":"server_error"}`, cors);
+    }
+    return jsonReply(200, `{"revoked":true}`, cors);
+}
+
+/** Serves RFC 9728 Protected Resource Metadata and RFC 8414 / OIDC Discovery (with RFC 9207 `iss` advertised). */
+export function handleMetadataIn(s: AuthStore, path: string, effectiveOrigin: string, cors: Vec<Http.Header>): Option<Http.Response> {
+    const origin = effectiveOrigin.trim().withoutSuffix("/");
+    const scopeItem: Json.Json = { kind: "string", value: s.config.defaultScope };
+    if (path === "/.well-known/oauth-protected-resource/mcp" || path === "/.well-known/oauth-protected-resource") {
+        const meta = Json.stringify({
+            kind: "object",
+            keys: ["resource", "authorization_servers", "bearer_methods_supported", "scopes_supported"],
+            values: [
+                { kind: "string", value: `${origin}/mcp` },
+                { kind: "array", items: [{ kind: "string", value: origin }] },
+                { kind: "array", items: [{ kind: "string", value: "header" }] },
+                { kind: "array", items: [scopeItem] }
+            ]
+        });
+        return jsonReply(200, meta, cors);
+    }
+    if (path === "/.well-known/oauth-authorization-server" || path === "/.well-known/openid-configuration") {
+        const doc = Json.stringify({
+            kind: "object",
+            keys: [
+                "issuer", "authorization_endpoint", "token_endpoint", "registration_endpoint", "revocation_endpoint",
+                "response_types_supported", "grant_types_supported",
+                "token_endpoint_auth_methods_supported", "code_challenge_methods_supported", "scopes_supported",
+                "authorization_response_iss_parameter_supported"
+            ],
+            values: [
+                { kind: "string", value: origin },
+                { kind: "string", value: `${origin}/oauth/authorize` },
+                { kind: "string", value: `${origin}/oauth/token` },
+                { kind: "string", value: `${origin}/oauth/register` },
+                { kind: "string", value: `${origin}/oauth/revoke` },
+                { kind: "array", items: [{ kind: "string", value: "code" }] },
+                { kind: "array", items: [{ kind: "string", value: "authorization_code" }, { kind: "string", value: "refresh_token" }] },
+                { kind: "array", items: [{ kind: "string", value: "none" }, { kind: "string", value: "client_secret_post" }, { kind: "string", value: "client_secret_basic" }] },
+                { kind: "array", items: [{ kind: "string", value: "S256" }] },
+                { kind: "array", items: [scopeItem] },
+                { kind: "boolean", value: true }
+            ]
+        });
+        return jsonReply(200, doc, cors);
+    }
+    return undefined;
+}

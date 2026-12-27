@@ -1,0 +1,472 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/agent/mcp/http_server: General Streamable HTTP MCP server transport, OAuth 2.1 routing,
+// Host/Origin DNS-rebinding defense, mode-0600 loopback token & headless bound-PIN files, and
+// pluggable tool-set / guard / read-only / audit / lifecycle hooks (zero Desk dependencies).
+import * as Http from "vok/http";
+import * as Json from "vok/json";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import * as Text from "vok/text";
+import {INT, Listener, TERM, windowsHost} from "vok/system";
+import * as Agent from "../../agent.vok";
+import * as AuthUtil from "./auth_util.vok";
+import * as AuthServer from "./auth_server.vok";
+
+/** Structured audit metadata reported for each `tools/call` handled over HTTP. */
+export type HttpCallMeta = {
+    clientName: string;
+    vendorSlug: string;
+    ip: string;
+    tool: string;
+    rawArgs: string;
+    durationMs: i64;
+    status: string;
+};
+
+/** Callback that dispatches one authenticated JSON-RPC HTTP request against EFFECTIVE_TOOLS. */
+export type RpcDispatch = (request: Http.Request, effectiveTools: Vec<Agent.Tool>) => Http.Response;
+
+/** Options for handling one HTTP request on the Streamable HTTP MCP endpoint. */
+export type HttpRequestOptions = {
+    staticToken: string;
+    publicOrigin: string;
+    store: AuthServer.AuthStore;
+    /** Service identifier reported by `/health` and `WWW-Authenticate` realm (defaults to `store.config.serviceName`). */
+    serviceName?: string;
+    /** Expected OAuth token audience (defaults to `store`'s configured audience). */
+    expectedAudience?: string;
+    /** Allow direct LAN IPv4 Host/Origin headers in addition to loopback and `publicOrigin`. */
+    allowDirectIp?: bool;
+    /** Optional pre-dispatch request guard (may return an HTTP error response to block a tool call). */
+    guard?: (body: bytes) => Option<Http.Response>;
+    /** Optional per-call audit callback (invoked on ok, error, and guard-blocked `tools/call`). */
+    onCall?: (meta: HttpCallMeta) => void;
+    /** Optional dynamic read-only check; when true, non-read-only tools are wrapped to throw `readOnlyMessage`. */
+    readOnlyFn?: () => bool;
+    /** Error thrown when a blocked tool is invoked while `readOnlyFn()` is true. */
+    readOnlyMessage?: string;
+    /** Optional short description prefix prepended to blocked tools in `tools/list`. */
+    readOnlyNote?: string;
+    /** Optional predicate overriding which tools stay runnable in read-only mode (defaults to `t.readOnly`). */
+    readOnlyAllow?: (tool: Agent.Tool) => bool;
+    /** Optional per-owner tool factory receiving `(ownerId, legacyOwnerId)` from the authenticated grant. */
+    toolsForAuth?: (ownerId: string, legacyOwnerId: string) => Vec<Agent.Tool>;
+};
+
+/** Options for running a standalone Streamable HTTP MCP listener (`serveHttpWith`). */
+export type ServeHttpOptions = {
+    bind?: string;
+    port?: i64;
+    /** State directory for `oauth-state.json`, `oauth-state.lock`, `mcp-token`, and `oauth-pairing` (all mode 0600). */
+    stateDir: string;
+    /** Optional caller-supplied loopback static bearer token (generated via CSPRNG if empty; disabled when outside). */
+    staticToken?: string;
+    /** Optional explicit public origin (e.g. `https://mcp.example.com`); overridden by `onBound` if set. */
+    publicOrigin?: string;
+    /** Optional external relay URL (marks server as outside origin and passed to caller's lifecycle hooks). */
+    relayUrl?: string;
+    /** OAuth store to use (created with `authConfig` if omitted). */
+    store?: AuthServer.AuthStore;
+    /** OAuth server configuration when `store` is omitted. */
+    authConfig?: AuthServer.AuthServerConfig;
+    /** Service identifier for logs, `/health`, and Bearer realm (defaults to store's `serviceName`). */
+    serviceName?: string;
+    /** Explicit server-side owner identity for headless bound PINs & v1 migration (defaults to `defaultLocalOwner()`). */
+    localOwner?: string;
+    /** Base tool list (used for `/health` count and when `toolsForAuth` is omitted). */
+    tools: Vec<Agent.Tool>;
+    /** Optional per-owner tool factory. */
+    toolsForAuth?: (ownerId: string, legacyOwnerId: string) => Vec<Agent.Tool>;
+    /** Optional pre-dispatch guard. */
+    guard?: (body: bytes) => Option<Http.Response>;
+    /** Optional call audit hook. */
+    onCall?: (meta: HttpCallMeta) => void;
+    /** Optional read-only check + wording. */
+    readOnlyFn?: () => bool;
+    readOnlyMessage?: string;
+    readOnlyNote?: string;
+    readOnlyAllow?: (tool: Agent.Tool) => bool;
+    /** Invoked after TCP listen succeeds; may return a dynamic public origin (e.g. tunnel URL). */
+    onBound?: (boundPort: i64) => string throws string;
+    /** When true, spawns an OS-thread SIGTERM/SIGINT watchdog calling `sys.exit(0)` after 2 s if the main loop is blocked. */
+    forceExitOnSignal?: bool;
+    /** Optional cleanup callback invoked in `finally` after the listener stops and OAuth lock is released. */
+    onShutdown?: () => void;
+    /** Optional external draining flag (set to true by tests or callers to stop `serveHttpWith` cleanly). */
+    draining?: Task.Cell<bool>;
+    /** Optional callback notified with the actual bound TCP port and a clean `stop()` handle once listening. */
+    onReady?: (boundPort: i64, stop: () => void) => void;
+};
+
+/** Default error message returned when a mutating tool is invoked while read-only mode is active. */
+export const DEFAULT_READ_ONLY_MESSAGE = "This MCP server is currently in Read-Only mode, so this action is blocked.";
+
+/** Wraps non-read-only tools in TOOLS so their schemas note Read-Only mode and invoking them throws WHY. */
+export function readOnlyTools(
+    tools: Vec<Agent.Tool>, why: string, allowFn?: (tool: Agent.Tool) => bool, shortNote?: string
+): Vec<Agent.Tool> {
+    const prefix = shortNote ?? "[Read-Only mode] ";
+    return tools.map(t => {
+        const allowed = allowFn !== undefined ? allowFn!(t) : t.readOnly;
+        if (allowed) { return t; }
+        return {
+            ...t,
+            description: `${prefix}${t.description}`,
+            run: (_args: string): string throws string => { throw why; }
+        };
+    });
+}
+
+/** Whether BIND / PUBLICORIGIN / RELAYURL exposes this MCP server outside loopback (requiring OAuth 2.1 + PIN).
+ * Fails closed: any non-loopback bind, relay URL, or unparseable non-empty PUBLICORIGIN returns true. */
+export function isOutsideOrigin(bind: string, publicOrigin: string, relayUrl: string = ""): bool {
+    if (relayUrl.trim() !== "") { return true; }
+    const cleanBind = bind.trim().asciiLowerCase();
+    if (cleanBind !== "" && cleanBind !== "127.0.0.1" && cleanBind !== "localhost" && cleanBind !== "::1" && cleanBind !== "[::1]") {
+        return true;
+    }
+    const trimmed = publicOrigin.trim();
+    if (trimmed === "") { return false; }
+    const parsed = Http.url(trimmed);
+    if (parsed === undefined) { return true; }
+    const host = parsed!.host.asciiLowerCase();
+    return host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]";
+}
+
+/** Atomically writes the local static bearer TOKEN to `${stateDir}/mcp-token` with mode 0600 (never logged). */
+export function writeTokenFile0600(stateDir: string, token: string): string throws string {
+    try { sys.makeDirectories(stateDir); } catch (e) { throw `cannot create state dir ${stateDir}: ${e.message()}`; }
+    try {
+        using d = sys.directory(stateDir);
+        void d.replaceSecret("mcp-token", utf8(`${token}\n`));
+        return `${stateDir}/mcp-token`;
+    } catch (e) {
+        throw `cannot write bearer token file in ${stateDir}: ${e.message()}`;
+    }
+}
+
+function singleLineField(s: string): string {
+    let out = b"";
+    for (const b of utf8(s)) {
+        if (b >= 32u && b !== 127u) { out.push(b); }
+    }
+    return string(out).trim();
+}
+
+/** Atomically writes pending headless OAuth approval details and its client-bound PIN to `${stateDir}/oauth-pairing` (mode 0600). */
+export function writePairingFile0600(
+    stateDir: string, clientName: string, clientId: string, redirectUri: string, clientIp: string, pin: string
+): string throws string {
+    try { sys.makeDirectories(stateDir); } catch (e) { throw `cannot create state dir ${stateDir}: ${e.message()}`; }
+    const body = `client_name=${singleLineField(clientName)}\nclient_id=${singleLineField(clientId)}\nredirect_uri=${singleLineField(redirectUri)}\nclient_ip=${singleLineField(clientIp)}\npin=${singleLineField(pin)}\n`;
+    try {
+        using d = sys.directory(stateDir);
+        void d.replaceSecret("oauth-pairing", utf8(body));
+        return `${stateDir}/oauth-pairing`;
+    } catch (e) {
+        throw `cannot write pairing file in ${stateDir}: ${e.message()}`;
+    }
+}
+
+/** Removes the pending headless OAuth pairing file after approval or shutdown. */
+export function clearPairingFile(stateDir: string): void {
+    try { using d = sys.directory(stateDir); d.remove("oauth-pairing"); } catch { /* already absent */ }
+}
+
+/** Stable server-side identity of the single local person running a headless MCP HTTP server. */
+export function defaultLocalOwner(extraEnvKeys: Vec<string> = []): string {
+    const keys = [...extraEnvKeys, "VOK_MCP_OWNER", "USER", "USERNAME"];
+    for (const key of keys) {
+        const cand = (sys.environment(key) ?? "").trim();
+        if (cand !== "" && AuthServer.isValidOwner(cand)) { return cand; }
+    }
+    return windowsHost().valueOr(false) ? "owner" : `uid-${sys.credentials().uid}`;
+}
+
+function extractRpcCall(body: bytes): { tool: string; rawArgs: string } {
+    try {
+        const rpc = Json.parse(string(body));
+        if (rpc.field("method").text() === "tools/call") {
+            const p = rpc.field("params");
+            const tool = p.field("name").text().trim();
+            const argsVal = p.get("arguments");
+            const rawArgs = argsVal !== undefined ? Json.stringify(argsVal) : "{}";
+            return { tool, rawArgs };
+        }
+    } catch { /* ignore non-JSON or non-call payloads */ }
+    return { tool: "", rawArgs: "" };
+}
+
+function responseCallStatus(resp: Http.Response): string {
+    if (resp.status >= 400) { return "error"; }
+    try {
+        const j = Json.parse(string(resp.body));
+        if (j.field("error").isObject()) { return "error"; }
+        if (j.field("result").field("isError").booleanOr(false)) { return "error"; }
+    } catch { /* non-JSON body falls back to HTTP status */ }
+    return "ok";
+}
+
+/** Handles one HTTP request for a Streamable HTTP MCP endpoint (`/mcp`, `/health`, OAuth 2.1 + PKCE + metadata). */
+export function handleHttpRequestWith(
+    request: Http.Request, dispatchRpc: RpcDispatch, tools: Vec<Agent.Tool>, opts: HttpRequestOptions
+): Http.Response {
+    const allowDirectIp = opts.allowDirectIp ?? false;
+    if (!AuthServer.isAllowedHost(request, opts.publicOrigin, allowDirectIp)) {
+        return AuthServer.jsonReply(403, `{"error":"invalid_host"}`, []);
+    }
+    if (!AuthServer.isAllowedOrigin(request, opts.publicOrigin, allowDirectIp)) {
+        return AuthServer.jsonReply(403, `{"error":"invalid_origin"}`, []);
+    }
+    const effectiveOrigin = AuthServer.resolveOrigin(request, opts.publicOrigin, allowDirectIp);
+    const rawOrigin = (Http.header(request.headers, "origin") ?? "").trim();
+    let cors: Vec<Http.Header> = [
+        { name: "access-control-allow-headers", value: "authorization, content-type, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id" },
+        { name: "access-control-allow-methods", value: "GET, POST, DELETE, OPTIONS" },
+        { name: "access-control-expose-headers", value: "www-authenticate, mcp-session-id" },
+        { name: "vary", value: "Origin" }
+    ];
+    if (rawOrigin !== "") {
+        cors.push({ name: "access-control-allow-origin", value: rawOrigin });
+    }
+    const path = Http.pathOf(request);
+    if (request.method === "OPTIONS") {
+        if (path === "/oauth/authorize") { return { status: 403, headers: [], body: b"" }; }
+        return { status: 204, headers: cors, body: b"" };
+    }
+    const serviceName = (opts.serviceName ?? "").trim() !== "" ? opts.serviceName!.trim() : opts.store.config.serviceName;
+    const roMsg = opts.readOnlyMessage ?? DEFAULT_READ_ONLY_MESSAGE;
+    const activeTools = (opts.readOnlyFn !== undefined && opts.readOnlyFn!())
+        ? readOnlyTools(tools, roMsg, opts.readOnlyAllow, opts.readOnlyNote)
+        : tools;
+    if (path === "/health") {
+        return AuthServer.jsonReply(200, Json.stringify({
+            kind: "object",
+            keys: ["ok", "service", "tools"],
+            values: [
+                { kind: "boolean", value: true },
+                { kind: "string", value: serviceName },
+                Json.ofInteger(activeTools.length)
+            ]
+        }), []);
+    }
+    const metaResp = AuthServer.handleMetadataIn(opts.store, path, effectiveOrigin, cors);
+    if (metaResp !== undefined) { return metaResp!; }
+    if (path === "/oauth/register" && request.method === "POST") {
+        return AuthServer.handleRegisterIn(opts.store, request, cors);
+    }
+    if (path === "/oauth/authorize" && (request.method === "GET" || request.method === "POST")) {
+        return AuthServer.handleAuthorizeIn(opts.store, request, effectiveOrigin);
+    }
+    if (path === "/oauth/token" && request.method === "POST") {
+        return AuthServer.handleTokenIn(opts.store, request, cors, sys.time(), effectiveOrigin, opts.expectedAudience ?? "");
+    }
+    if (path === "/oauth/revoke" && request.method === "POST") {
+        return AuthServer.handleRevokeIn(opts.store, request, cors);
+    }
+    if (path !== "/mcp") {
+        return { status: 404, headers: [{ name: "content-type", value: "application/json" }, ...cors], body: utf8(`{"error":"not found"}`) };
+    }
+    if (request.method === "GET") {
+        return {
+            status: 405,
+            headers: [{ name: "allow", value: "POST, DELETE" }, { name: "content-type", value: "application/json" }, ...cors],
+            body: utf8(`{"error":"method_not_allowed","message":"Use POST /mcp for JSON-RPC requests."}`)
+        };
+    }
+    if (request.method === "DELETE") { return { status: 204, headers: cors, body: b"" }; }
+    const clientIp = AuthServer.resolveIp(request);
+    const auth = (Http.header(request.headers, "authorization") ?? "").trim();
+    const authMatch = AuthServer.authorizeBearerIn(
+        opts.store, auth, opts.staticToken, clientIp, opts.expectedAudience ?? "", effectiveOrigin
+    );
+    if (!authMatch.authorized) {
+        const challenge = AuthServer.bearerUnauthorized(
+            serviceName,
+            "Authorize via OAuth 2.1 or send Authorization: Bearer <token>.",
+            `${effectiveOrigin}/.well-known/oauth-protected-resource/mcp`,
+            opts.store.config.defaultScope
+        );
+        return { status: challenge.status, headers: [...challenge.headers, ...cors], body: challenge.body };
+    }
+    if (request.method !== "POST") {
+        return { status: 405, headers: [{ name: "content-type", value: "application/json" }, ...cors], body: utf8(`{"error":"use POST /mcp for JSON-RPC requests"}`) };
+    }
+    const callInfo = extractRpcCall(request.body);
+    const t0 = sys.time();
+    if (opts.guard !== undefined) {
+        const g = opts.guard!(request.body);
+        if (g !== undefined) {
+            if (opts.onCall !== undefined && callInfo.tool !== "") {
+                opts.onCall!({
+                    clientName: authMatch.clientName,
+                    vendorSlug: authMatch.vendorSlug,
+                    ip: clientIp,
+                    tool: callInfo.tool,
+                    rawArgs: callInfo.rawArgs,
+                    durationMs: sys.time() - t0,
+                    status: "blocked"
+                });
+            }
+            return { status: g!.status, headers: [...g!.headers, ...cors], body: g!.body };
+        }
+    }
+    const ownerTools = opts.toolsForAuth !== undefined
+        ? opts.toolsForAuth!(authMatch.ownerId, authMatch.legacyOwnerId)
+        : tools;
+    const effectiveTools = (opts.readOnlyFn !== undefined && opts.readOnlyFn!())
+        ? readOnlyTools(ownerTools, roMsg, opts.readOnlyAllow, opts.readOnlyNote)
+        : ownerTools;
+    const resp = dispatchRpc(request, effectiveTools);
+    if (opts.onCall !== undefined && callInfo.tool !== "") {
+        opts.onCall!({
+            clientName: authMatch.clientName,
+            vendorSlug: authMatch.vendorSlug,
+            ip: clientIp,
+            tool: callInfo.tool,
+            rawArgs: callInfo.rawArgs,
+            durationMs: sys.time() - t0,
+            status: responseCallStatus(resp)
+        });
+    }
+    return { status: resp.status, headers: [...resp.headers, ...cors], body: resp.body };
+}
+
+/** Runs a Streamable HTTP MCP server on `bind:port` with mode-0600 OAuth 2.1 persistence, headless client-bound PIN
+ * files on outside origins, loopback mode-0600 bearer token file, and clean SIGTERM/SIGINT draining. */
+export function serveHttpWith(dispatchRpc: RpcDispatch, opts: ServeHttpOptions): i64 throws string {
+    const token = (opts.staticToken ?? "").trim() !== ""
+        ? opts.staticToken!.trim()
+        : Text.hexEncode(sys.randomBytes(16).mapErr(e => `csprng failed: ${e.message()}`));
+    const hostBind = (opts.bind ?? "").trim() !== "" ? opts.bind!.trim() : "127.0.0.1";
+    const listenPort = (opts.port ?? 8765) >= 0 ? (opts.port ?? 8765) : 8765;
+    const store = opts.store ?? AuthServer.createAuthStore(opts.authConfig);
+    const serviceName = (opts.serviceName ?? "").trim() !== "" ? opts.serviceName!.trim() : store.config.serviceName;
+    const localOwner = (opts.localOwner ?? "").trim() !== "" ? opts.localOwner!.trim() : defaultLocalOwner();
+    const relayUrl = (opts.relayUrl ?? "").trim();
+
+    let listener: Listener;
+    try {
+        listener = sys.listen(hostBind, listenPort);
+    } catch (e) {
+        if (opts.onShutdown !== undefined) { opts.onShutdown!(); }
+        throw `cannot listen on ${hostBind}:${listenPort}: ${e.message()}`;
+    }
+    const actualPort = listener.port();
+    let publicOrigin = "";
+    let outside = false;
+    let staticToken = "";
+    try {
+        const boundPublic = opts.onBound !== undefined ? opts.onBound!(actualPort) : (opts.publicOrigin ?? "");
+        const defaultHost = (hostBind === "0.0.0.0" || hostBind === "::" || hostBind === "[::]")
+            ? "127.0.0.1"
+            : (hostBind.includes(":") && !hostBind.startsWith("[") ? `[${hostBind}]` : hostBind);
+        publicOrigin = boundPublic.trim() !== ""
+            ? boundPublic.trim().withoutSuffix("/")
+            : (relayUrl !== ""
+                ? relayUrl.withoutSuffix("/")
+                : `http://${defaultHost}:${actualPort}`);
+        AuthServer.configurePersistenceIn(store, opts.stateDir, publicOrigin, sys.time(), localOwner);
+        outside = isOutsideOrigin(hostBind, publicOrigin, relayUrl);
+        staticToken = outside ? "" : token;
+        if (!outside) {
+            const tokenFile = writeTokenFile0600(opts.stateDir, token);
+            console.error(`Local bearer token written to ${tokenFile} (mode 0600)`);
+        }
+    } catch (why) {
+        try { AuthServer.configurePersistenceIn(store, ""); } catch { /* best-effort lock release */ }
+        listener.dispose();
+        if (opts.onShutdown !== undefined) { opts.onShutdown!(); }
+        throw why;
+    }
+
+    console.error(`${serviceName} listening on http://${hostBind.includes(":") && !hostBind.startsWith("[") ? `[${hostBind}]` : hostBind}:${actualPort}/mcp (${opts.tools.length} tools)`);
+    if (outside) {
+        console.error(`Outside access (${publicOrigin}): OAuth 2.1 with single-person PIN approval required (static bearer token disabled).`);
+    }
+
+    const boundListener = listener;
+    const draining = opts.draining ?? Task.cell(false);
+    const closedListener = Memory.create<bool>(false);
+    const closeListenerOnce = (): void => {
+        const first = Memory.update(closedListener, (done: mut bool): bool => {
+            if (done) { return false; }
+            done = true;
+            return true;
+        });
+        if (first) { boundListener.dispose(); }
+    };
+    if (opts.forceExitOnSignal ?? false) {
+        Task.thread((): i64 => {
+            try {
+                using sigs = sys.signals([TERM, INT]);
+                void sigs.next();
+                Task.sleep(2000);
+                sys.exit(0);
+            } catch { /* signals unavailable */ }
+            return 0;
+        });
+    }
+    const shutdownWatch = Task.spawn((): bool => {
+        try {
+            using sigs = sys.signals([TERM, INT]);
+            void sigs.next();
+            draining.store(true);
+            closeListenerOnce();
+        } catch { /* server stopped before signal, or OS signals unavailable */ }
+        return true;
+    });
+    const stopServer = (): void => {
+        draining.store(true);
+        closeListenerOnce();
+    };
+    if (opts.onReady !== undefined) { opts.onReady!(actualPort, stopServer); }
+    try {
+        void(Http.serve(listener, (req: Http.Request): Http.ReplyPlan => {
+            const answer = handleHttpRequestWith(req, dispatchRpc, opts.tools, {
+                staticToken,
+                publicOrigin,
+                store,
+                serviceName,
+                guard: opts.guard,
+                onCall: opts.onCall,
+                readOnlyFn: opts.readOnlyFn,
+                readOnlyMessage: opts.readOnlyMessage,
+                readOnlyNote: opts.readOnlyNote,
+                readOnlyAllow: opts.readOnlyAllow,
+                toolsForAuth: opts.toolsForAuth
+            });
+            if (req.method === "GET" && Http.pathOf(req) === "/oauth/authorize" && answer.status === 200) {
+                const q = AuthUtil.parseQuery(req);
+                const cid = (q.get("client_id") ?? "").trim();
+                const redir = (q.get("redirect_uri") ?? "").trim();
+                const label = AuthServer.clientLabelOfIn(store, cid, redir);
+                const ip = AuthServer.resolveIp(req);
+                const bound = AuthServer.issueBoundPairingIn(store, cid, redir, localOwner);
+                if (bound.code !== "") {
+                    try {
+                        const pFile = writePairingFile0600(opts.stateDir, label, cid, redir, ip, bound.code);
+                        console.error(`OAuth pairing requested by "${label}" (redirect=${AuthUtil.urlHost(redir)}, ip=${ip}); inspect ${pFile} (mode 0600) to approve.`);
+                    } catch (why) {
+                        console.error(`OAuth pairing file unavailable: ${why}`);
+                    }
+                }
+            } else if (req.method === "POST" && Http.pathOf(req) === "/oauth/authorize" && answer.status === 302) {
+                clearPairingFile(opts.stateDir);
+            }
+            return answer.plan();
+        }, Option.some(draining)));
+    } catch (e) {
+        if (!draining.load()) { throw `MCP HTTP server stopped: ${e.message()}`; }
+    } finally {
+        Task.cancel(shutdownWatch);
+        Task.ended(shutdownWatch);
+        closeListenerOnce();
+        clearPairingFile(opts.stateDir);
+        try { AuthServer.configurePersistenceIn(store, ""); } catch { /* best-effort lock release */ }
+        if (opts.onShutdown !== undefined) { opts.onShutdown!(); }
+    }
+    return 0;
+}
