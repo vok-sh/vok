@@ -63,6 +63,6 @@ The table below is generated and verified by `bin/vok structure --doc` from `str
 | `Social engine` | `app/social/main.vok`, `app/social/model.vok`, `app/social/views.vok`, `app/social/widget.vok` | The one target-polymorphic social and SNS engine: profiles, comments, reactions, configurable view counts, spaces and follows | `TargetCount`, `ViewStat`, `ViewConfig`, `SpaceMember` |
 | `Raw memory` | `runtime/**`, `sdk/core/native.vok`, `sdk/core/linux-abi.vok`, `vm/heap.vok`, `vm/object.vok` | Memory by its address and machine operations: the floor below the bounds checks. Everything above works on bytes, or on the bounded views of vok/layout | `vok/target` |
 | `Turn undo` | `ai/agent/session.vok` | In-place per-turn workspace checkpoints (private temporary GIT_INDEX_FILE trees or bounded non-git blobs) and multi-turn files/talk rewind with strict user-edit refusal | `TurnUndo`, `TurnHandle`, `RewindScope`, `RewindResult` |
-| `Process` | `sdk/core/system.vok`, `sdk/sys/process.vok` | Process inspection, identity (pid + OS creation stamp), liveness, descendant trees, and identity-verified process-tree termination | `ProcessIdentity`, `ProcessInfo`, `StopProcessOptions`, `parseLinuxProcStat` |
+| `Process` | `sdk/core/system.vok`, `sdk/core/process.vok` | Process inspection, identity (pid + OS creation stamp), liveness, descendant trees, and identity-verified process-tree termination | `ProcessIdentity`, `ProcessInfo`, `StopProcessOptions`, `parseLinuxProcStat` |
 
 <!-- /structure:concepts -->
