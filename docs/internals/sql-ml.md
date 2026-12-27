@@ -314,7 +314,7 @@ the same code:
 
 - A model is its repository files in the models folder: `REPO/config.json`, `tokenizer.json`, `model.safetensors`
   and, for a sentence-transformers model, `modules.json`, `sentence_bert_config.json` and the pooling
-  `config.json`. The folder is `$VOKDB_MODELS`, else the models folder of @vok/ai/netops/hub (`$VOK_MODELS`, else `~/.local/share/vok/models`). `VOKDB_MODELS=none` turns models off.
+  `config.json`. The folder is the models folder of @vok/ai/netops/hub (`$VOK_MODELS`, else `~/.local/share/vok/models`). `VOK_MODELS=none` turns models off.
 - A missing file is downloaded from `https://huggingface.co/REPO/resolve/REVISION/FILE` (with `HF_TOKEN` when it
   is set) and written to its place at once. A repository that the hub does not have is PostgresML's OSError.
 - Pins: `.pins/REPO.pin` in the folder keeps the commit that the first download of the repository resolved

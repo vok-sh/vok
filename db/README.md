@@ -40,7 +40,7 @@ let c = connection("postgres");
 c.pgml = pgml(serverModels(modelsFolder()), undefined);
 ```
 
-- **Models & Environment**: Download local embedding/LLM models with `vok pull <repo>`. The models folder defaults to `$VOK_MODELS` (or the shared user models folder) and can be overridden or disabled via `$VOKDB_MODELS` (`VOKDB_MODELS=none` disables local models). Remote/local `pgml.transform` generation falls back to `$VOK_AI_MODEL` (or `$AI_MODEL` with `$AI_URL` / `$AI_API_KEY`).
+- **Models & Environment**: Download local embedding/LLM models with `vok pull <repo>`. The models folder defaults to `$VOK_MODELS` (or the shared user models folder) (`VOK_MODELS=none` disables local models). Remote/local `pgml.transform` generation falls back to `$VOK_AI_MODEL` (or `$AI_MODEL` with `$AI_URL` / `$AI_API_KEY`).
 - **Scope**: Classical ML (`pgml.train`, `predict`, `export_onnx`, `import_onnx`, `mlflow_model`), chunking, embeddings, ranking, and `pgml.transform` are implemented; `pgml.generate`, `pgml.tune`, and Hugging Face `pgml.load_dataset` sources are not yet available (built-in `load_dataset` supports `diabetes`, `digits`, `iris`, `linnerud`, `wine`, and `breast_cancer`).
 
 ## Documentation
