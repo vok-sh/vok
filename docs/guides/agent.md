@@ -6,8 +6,8 @@ description: "Use vok agent: a coding agent in the terminal or in your editor, w
 `vok agent` works on the code of a folder with a model that you choose. It reads, searches and changes files, runs
 commands, keeps a plan for longer work, and searches the web. It is a preview: its options can still change.
 
-This guide describes the version after 0.6.2. In 0.6.2 the agent has fewer options: `vok agent --help` lists those of your
-version.
+This guide describes the current `vok agent` on `main`. Earlier releases have fewer options: `vok agent --help` lists
+those of your installed binary.
 
 ## Choose a model
 
@@ -19,7 +19,7 @@ export AI_API_KEY=your-key
 export AI_MODEL=provider/model
 ```
 
-Or use a model that [`vok serve`](https://vok.sh/inference) runs on your computer. The agent looks for it at
+Or use a model that [`vok llm serve`](https://vok.sh/inference) runs on your computer. The agent looks for it at
 `http://127.0.0.1:8000/v1`; `--url` names another address:
 
 ```sh
@@ -61,7 +61,8 @@ mid-session, and `/clear` or `/new [TITLE]` to start a fresh conversation while 
 `--plain` (or `NO_COLOR=1`) for screen-reader output without ANSI escape sequences, and `--doctor` to check the model
 endpoint, sandbox, config, MCP servers, context, and session store.
 
-`vok agent --undo` takes back the file changes of the last turn. `vok agent --rewind N[:both|files|talk]` (or `/rewind`
+`vok agent --undo` takes back the file changes of the last turn (files only; the turn stays in `/rewind` so you can
+still run `/rewind N talk` to trim conversation history too). `vok agent --rewind N[:both|files|talk]` (or `/rewind`
 in a conversation) rewinds to before turn `N` across workspace files, conversation history, or both, while refusing to
 overwrite files you edited after the turn. It does not take back what a command did outside the workspace.
 
@@ -81,9 +82,11 @@ the count finishes or you press Ctrl-C. When the agent sets a watch with `job` (
 
 The agent reads `AGENTS.md` and `CLAUDE.md` from your folder up to the root of its Git repository. Write there what it
 must know about your project. It also loads skills (`SKILL.md` in `.vok/skills`, `.agents/skills`, `.claude/skills`, or
-your home folder) on demand via `load_skill`, and ships a built-in `review` skill for independent helper-based code
+your home folder) on demand via `load_skill`, custom prompt commands (`.md` files in `.vok/commands` or
+`~/.config/vok/commands`, invoked as `/<name> [args]`), and ships a built-in `review` skill for independent helper-based code
 review (find, prove, then report; override it anytime with your own `review` skill). For persistent cross-session notes, use `/memory` (`show`, `add NOTE`, `user NOTE`,
-`forget [--user|user] TEXT`, `clear [project|user|all]`, `path`): project notes live in `<repo>/.vok/memory.md` and user
+`forget [--user|user] TEXT`, `clear [project|user|all]`, `path`): project notes live in `<repo>/.vok/memory.md` (commit
+it to share with teammates or add `.vok/` to `.gitignore` to keep it local) and user
 preferences live in `~/.config/vok/memory.md` (`%APPDATA%\vok\memory.md` on Windows), loaded automatically on startup
 and updated live when changed.
 
@@ -211,4 +214,19 @@ Each helper call can validate structured output with `schema` and target a diffe
 `vok agent --acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com) on standard input and output. Name
 that command as a custom agent in an editor that supports the protocol.
 
-`vok agent --json "TASK"` prints one JSON event a line for scripts. `vok agent --help` lists every option.
+`vok agent --json "TASK"` prints one JSON event per line (NDJSON) for scripts. Key event `type` values are:
+- `session` (`id`, `cwd`, `model`) — emitted when the session opens.
+- `reasoning`, `text` (`text`) — streamed model output.
+- `call` (`id`, `name`, `arguments`), `result` / `failed` (`id`, `name`, `text`) — tool execution events.
+- `permission` (`action`, `decision`, `reason`) — permission or schema validation decisions.
+- `done` (`text`, optional `structured`, `tokens`, `input`, `cached`, `costNanos`) — final turn summary.
+
+With `--output-schema`, read the validated JSON value from the final `done` event's `structured` field (intermediate
+`text` events may still stream before the final `done` event):
+
+```sh
+vok agent --json --output-schema schema.json "List open TODOs" \
+  | jq -c 'select(.type=="done") | .structured'
+```
+
+`vok agent --help` lists every option.
