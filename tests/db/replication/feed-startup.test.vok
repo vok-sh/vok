@@ -1,0 +1,468 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Coalesced FEED, POKE, and TICKER bytes arriving in the same read() as the internal startup handshake must be
+// preserved and dispatched via dispatchInternal (db/server/server.vok readStream / run), never dropped by at = buf.length.
+import {IoError, READ, ready} from "vok/system";
+import {writeU32BE, writeU64BE, unsigned} from "vok/text";
+import * as Memory from "vok/memory";
+import * as Pg from "vok/sql/postgres";
+import * as Task from "vok/task";
+import {expect, test} from "vok/test";
+import {scratch} from "@vok/tools/harness";
+import {Disk, File, Entries} from "../../../storage/disk.vok";
+import {FEED} from "../../../db/pg/replica.vok";
+import {ENGINE, Shared, Server} from "../../../db/server/actor.vok";
+import {backends} from "../../../db/server/backends.vok";
+import {views} from "../../../db/access.vok";
+import {board} from "../../../db/core/activity.vok";
+import {connection} from "../../../db/sql/session.vok";
+import {engineIn} from "../stored.vok";
+import {
+    Options,
+    TICKER,
+    POKE,
+    defaultOptions,
+    openStore,
+    newServer,
+    closeServer,
+    readStream,
+    serveUntilStopped
+} from "../../../db/server/server.vok";
+
+const TOKEN: bytes = b"0123456789abcdef0123456789abcdef";
+const BAD_TOKEN: bytes = b"fedcba9876543210fedcba9876543210";
+
+function internalHello(code: i64, token: bytes): bytes {
+    let hello = b"";
+    writeU32BE(hello, unsigned(8 + token.length, 32));
+    writeU32BE(hello, unsigned(code, 32));
+    hello += token;
+    return hello;
+}
+
+function feedRecord(version: i64, lsn: i64, data: bytes): bytes {
+    let rec = b"";
+    writeU64BE(rec, u64(version));
+    writeU64BE(rec, u64(lsn));
+    writeU32BE(rec, unsigned(data.length, 32));
+    rec += data;
+    return rec;
+}
+
+function emptyShared(): Shared {
+    const shared: Shared = {
+        roles: Task.cell<Map<string, string>>(new Map<string, string>()),
+        kvAccess: Task.cell<Map<string, string>>(new Map<string, string>()),
+        kvBound: Task.cell<i64>(0),
+        sessions: Task.cell<i64>(0),
+        roleSessions: Task.cell<Map<string, i64>>(new Map<string, i64>()),
+        gate: Task.crossing<bool>(1),
+        views: views(),
+        durableAt: Task.atomic(0),
+        stop: Task.cell<i64>(0),
+        loops: [],
+        backends: backends(),
+        board: board(),
+        subscriptions: Task.cell<i64>(0),
+        resolving: Task.cell<i64>(0),
+        boot: 0
+    };
+    Task.send(shared.gate, true);
+    return shared;
+}
+
+function makeTestServer(options: Options): Server {
+    const opened = openStore(options)!;
+    const context = Memory.load(opened.storage);
+    const rset = ready(0)!;
+    let s = newServer(
+        options,
+        opened.policy,
+        opened.engine,
+        rset,
+        TOKEN,
+        [],
+        emptyShared(),
+        context.scope,
+        opened.storage,
+        opened.directory,
+        ENGINE,
+        0
+    );
+    s.archiveDirectory = opened.archiveDirectory;
+    s.applied = Task.cell<i64>(s.e.log.end);
+    return s;
+}
+
+test("readStream preserves coalesced FEED records, split startup hello, and partial trailing frames", () => {
+    const at = scratch();
+    at.dir.makeDir("primary")!;
+    at.dir.makeDir("standby")!;
+    let p = engineIn(at.dir.sub("primary")!)!;
+    let pc = connection("postgres");
+    p.run(pc, "CREATE TABLE t(id integer PRIMARY KEY, v integer)", [], 0, 0u)!;
+    p.run(pc, "INSERT INTO t VALUES (1, 7)", [], 0, 0u)!;
+    p.sync()!;
+    const lsn1 = p.e.log.end;
+    const frame1 = p.e.log.read(0, lsn1)!;
+    p.run(pc, "INSERT INTO t VALUES (2, 14)", [], 0, 0u)!;
+    p.sync()!;
+    const lsn2 = p.e.log.end;
+    const frame2 = p.e.log.read(lsn1, lsn2 - lsn1)!;
+    p.run(pc, "INSERT INTO t VALUES (3, 21)", [], 0, 0u)!;
+    p.sync()!;
+    const lsn3 = p.e.log.end;
+    const frame3 = p.e.log.read(lsn2, lsn3 - lsn2)!;
+    p.dispose()!;
+
+    let s = makeTestServer(defaultOptions(`${at.path}/standby`));
+    s.e.standby = true;
+    const p1 = sys.streamPair()!;
+    const p2 = sys.streamPair()!;
+    const p3 = sys.streamPair()!;
+    try {
+        // 1. Single read carrying the 40-byte FEED hello + first WAL record must apply immediately.
+        const upstreamVersion = Memory.load(s.election).hand.upstream.version();
+        const hello = internalHello(FEED, TOKEN);
+        p1.second.write(hello + feedRecord(upstreamVersion, 0, frame1))!;
+        readStream(s, p1.first);
+        const slot1 = s.byStream.get(p1.first.handle())!;
+        expect(s.clients[slot1].live).toBe(true);
+        expect(s.clients[slot1].internal).toBe(FEED);
+        expect(s.clients[slot1].buf.length).toBe(0);
+        expect(s.clients[slot1].outputGrant <= s.policy.pageBytes * 2).toBe(true);
+        expect(s.e.log.end).toBe(lsn1);
+        expect(s.applied.load()).toBe(lsn1);
+
+        // 2. Split startup hello: first chunk stays buffered, second chunk completes hello + applies record 2
+        //    + preserves trailing partial record 3 until the third read completes record 3.
+        const rec2 = feedRecord(upstreamVersion, lsn1, frame2);
+        const rec3 = feedRecord(upstreamVersion, lsn2, frame3);
+        p2.second.write(hello.slice(0, 16))!;
+        readStream(s, p2.first);
+        const slot2 = s.byStream.get(p2.first.handle())!;
+        expect(s.clients[slot2].live).toBe(true);
+        expect(s.clients[slot2].internal).toBe(0);
+        expect(s.clients[slot2].buf.length).toBe(16);
+        expect(s.e.log.end).toBe(lsn1);
+
+        p2.second.write(hello.slice(16, hello.length) + rec2 + rec3.slice(0, 12))!;
+        readStream(s, p2.first);
+        expect(s.clients[slot2].live).toBe(true);
+        expect(s.clients[slot2].internal).toBe(FEED);
+        expect(s.e.log.end).toBe(lsn2);
+        expect(s.applied.load()).toBe(lsn2);
+        expect(s.clients[slot2].buf.length).toBe(12);
+        expect(s.clients[slot2].outputGrant <= s.policy.pageBytes * 2).toBe(true);
+
+        p2.second.write(rec3.slice(12, rec3.length))!;
+        readStream(s, p2.first);
+        expect(s.e.log.end).toBe(lsn3);
+        expect(s.applied.load()).toBe(lsn3);
+        expect(s.clients[slot2].buf.length).toBe(0);
+
+        // 3. Invalid token with coalesced bytes disconnects immediately and releases grants.
+        p3.second.write(internalHello(FEED, BAD_TOKEN) + rec3)!;
+        readStream(s, p3.first);
+        expect(s.byStream.get(p3.first.handle())).toBeUndefined();
+        expect(s.clients[s.clients.length - 1].live).toBe(false);
+        expect(s.clients[s.clients.length - 1].internal).toBe(0);
+        expect(s.clients[s.clients.length - 1].inputLease).toBeUndefined();
+        expect(s.clients[s.clients.length - 1].outputLease).toBeUndefined();
+    } finally {
+        p1.second.dispose();
+        p2.second.dispose();
+        p3.second.dispose();
+        closeServer(s)!;
+        at.dir.dispose();
+    }
+});
+
+test("readStream dispatches coalesced POKE and TICKER wakes without firing on hello-only reads", () => {
+    const at = scratch();
+    at.dir.makeDir("db")!;
+    at.dir.makeDir("archive")!;
+    let s = makeTestServer({
+        ...defaultOptions(`${at.path}/db`),
+        archive: `${at.path}/archive`,
+        archiveEvery: 60000
+    });
+    const pokeHelloOnly = sys.streamPair()!;
+    const pokeCoalesced = sys.streamPair()!;
+    const tickHelloOnly = sys.streamPair()!;
+    const tickCoalesced = sys.streamPair()!;
+    try {
+        // POKE hello alone does not clear s.poked.
+        s.poked = true;
+        pokeHelloOnly.second.write(internalHello(POKE, TOKEN))!;
+        readStream(s, pokeHelloOnly.first);
+        const slotPH = s.byStream.get(pokeHelloOnly.first.handle())!;
+        expect(s.clients[slotPH].live).toBe(true);
+        expect(s.clients[slotPH].internal).toBe(POKE);
+        expect(s.clients[slotPH].buf.length).toBe(0);
+        expect(s.clients[slotPH].outputGrant <= s.policy.pageBytes * 2).toBe(true);
+        expect(s.poked).toBe(true);
+
+        // POKE hello + wake byte in one read dispatches POKE and clears s.poked immediately.
+        pokeCoalesced.second.write(internalHello(POKE, TOKEN) + b"p")!;
+        readStream(s, pokeCoalesced.first);
+        const slotPC = s.byStream.get(pokeCoalesced.first.handle())!;
+        expect(s.clients[slotPC].live).toBe(true);
+        expect(s.clients[slotPC].internal).toBe(POKE);
+        expect(s.clients[slotPC].buf.length).toBe(0);
+        expect(s.clients[slotPC].outputGrant <= s.policy.pageBytes * 2).toBe(true);
+        expect(s.poked).toBe(false);
+
+        // TICKER hello alone does not run timeouts() (archiving.at remains 0).
+        Memory.store(s.archiving, { at: 0, error: "" });
+        tickHelloOnly.second.write(internalHello(TICKER, TOKEN))!;
+        readStream(s, tickHelloOnly.first);
+        const slotTH = s.byStream.get(tickHelloOnly.first.handle())!;
+        expect(s.clients[slotTH].live).toBe(true);
+        expect(s.clients[slotTH].internal).toBe(TICKER);
+        expect(s.clients[slotTH].buf.length).toBe(0);
+        expect(s.clients[slotTH].outputGrant <= s.policy.pageBytes * 2).toBe(true);
+        expect(Memory.load(s.archiving).at).toBe(0);
+
+        // TICKER hello + tick byte in one read runs timeouts() immediately and advances archiving.at.
+        tickCoalesced.second.write(internalHello(TICKER, TOKEN) + b"t")!;
+        readStream(s, tickCoalesced.first);
+        const slotTC = s.byStream.get(tickCoalesced.first.handle())!;
+        expect(s.clients[slotTC].live).toBe(true);
+        expect(s.clients[slotTC].internal).toBe(TICKER);
+        expect(s.clients[slotTC].buf.length).toBe(0);
+        expect(s.clients[slotTC].outputGrant <= s.policy.pageBytes * 2).toBe(true);
+        expect(Memory.load(s.archiving).at > 0).toBe(true);
+    } finally {
+        pokeHelloOnly.second.dispose();
+        pokeCoalesced.second.dispose();
+        tickHelloOnly.second.dispose();
+        tickCoalesced.second.dispose();
+        closeServer(s)!;
+        at.dir.dispose();
+    }
+});
+
+/** Holds the standby's event loop inside archiveNowWithContext() on the exact timeouts() tick where rejoins() calls
+ * startElection() + startFollow(), until the test confirms follow() has written its first WAL batch behind its unread
+ * 40-byte FEED hello on feeds.first.
+ * State transitions of `armed`:
+ *   0 -> initial startup
+ *   1 -> hold archiveLogsIn() READ opens of closed log-* files so archivedTo stays 0 until rejoin
+ *   2 -> takeLeader() wrote REPLICATION_HISTORY; let openAgain() read logs cleanly
+ *   3 -> startElection() read REPLICATION_VOTE (right before startFollow()); pause the next log-* open in archiveLogsIn()
+ *   4 -> standby loop is paused between startFollow() and its first read() of feeds.first, waiting on `release`. */
+type DelayDisk = {
+    inner: Disk;
+    armed: Task.Cell<i64>;
+    closedSeen: Task.Cell<i64>;
+    paused: Task.Cell<i64>;
+    timedOut: Task.Cell<i64>;
+    release: Task.Cell<i64>;
+};
+type DelayLink = {
+    armed: Task.Cell<i64>;
+    closedSeen: Task.Cell<i64>;
+    paused: Task.Cell<i64>;
+    timedOut: Task.Cell<i64>;
+    release: Task.Cell<i64>;
+};
+function DelayLink.over(self: DelayLink, inner: Disk): Disk {
+    const d: DelayDisk = {
+        inner,
+        armed: self.armed,
+        closedSeen: self.closedSeen,
+        paused: self.paused,
+        timedOut: self.timedOut,
+        release: self.release
+    };
+    return d;
+}
+function DelayDisk.list(self: DelayDisk, path: string): Vec<string> throws IoError { return self.inner.list(path); }
+function DelayDisk.entries(self: DelayDisk, path: string): Entries throws IoError { return self.inner.entries(path); }
+function DelayDisk.open(self: DelayDisk, path: string, mode: i64): File throws IoError {
+    if (self.armed.load() === 1 && mode === READ && path.startsWith("log-")) {
+        self.closedSeen.store(1);
+        return self.inner.open(".__hold_archive_until_rejoin__", mode);
+    }
+    if (self.armed.load() === 3 && path.startsWith("log-")) {
+        self.paused.store(1);
+        self.armed.store(4);
+        let seen = self.release.version();
+        const deadline = Task.now() + 10000;
+        while (self.release.load() === 0 && Task.now() < deadline) { seen = self.release.wait(seen, 200); }
+        if (self.release.load() === 0) { self.timedOut.store(1); }
+        self.paused.store(0);
+    }
+    return self.inner.open(path, mode);
+}
+function DelayDisk.readFile(self: DelayDisk, path: string): bytes throws IoError {
+    if (self.armed.load() === 2 && path === "REPLICATION_VOTE") { self.armed.store(3); }
+    return self.inner.readFile(path);
+}
+function DelayDisk.replaceFile(self: DelayDisk, path: string, data: bytes): i64 throws IoError {
+    if (self.armed.load() === 1 && path === "REPLICATION_HISTORY") { self.armed.store(2); }
+    return self.inner.replaceFile(path, data);
+}
+function DelayDisk.replaceRange(
+    self: DelayDisk, path: string, source: File, start: i64, length: i64, windowBytes: i64
+): i64 throws IoError {
+    return self.inner.replaceRange(path, source, start, length, windowBytes);
+}
+function DelayDisk.remove(self: DelayDisk, path: string): bool throws IoError { return self.inner.remove(path); }
+function DelayDisk.link(self: DelayDisk, from: string, to: string): bool throws IoError {
+    return self.inner.link(from, to);
+}
+function DelayDisk.sync(self: DelayDisk): bool throws IoError { return self.inner.sync(); }
+
+function waitCellAtLeast(cell: Task.Cell<i64>, want: i64, timeoutMs: i64): i64 {
+    let seen = cell.version();
+    const deadline = Task.now() + timeoutMs;
+    while (cell.load() < want && Task.now() < deadline) { seen = cell.wait(seen, 200); }
+    return cell.load();
+}
+
+type Node = { port: i64; stop: Task.Cell<i64>; task: Task.Task<i64>; error: Task.Cell<string>; };
+function startNode(options: Options): Node {
+    const bound = Task.cell<i64>(0);
+    const stop = Task.cell<i64>(0);
+    const error = Task.cell<string>("");
+    const task = Task.spawn((): i64 => {
+        try { serveUntilStopped(options, undefined, bound, stop); } catch (m) {
+            error.store(m);
+            if (bound.load() === 0) { bound.store(-1); }
+        }
+        return 0;
+    });
+    let seen = bound.version();
+    const deadline = Task.now() + 10000;
+    while (bound.load() === 0 && Task.now() < deadline) { seen = bound.wait(seen, 200); }
+    const port = bound.load();
+    const err = error.load();
+    if (err !== "" || port <= 0) {
+        stop.store(1);
+        Task.join(task);
+    }
+    expect(err).toBe("");
+    expect(port > 0).toBe(true);
+    return { port, stop, task, error };
+}
+function stopNode(n: Node): void { n.stop.store(1); Task.join(n.task); }
+function connectPg(port: i64): Pg.Connection {
+    const opts: Pg.Options = { host: "127.0.0.1", port, user: "postgres", password: "", database: "postgres" };
+    for (const _ of range(0, 200)) {
+        try { return Pg.connect(opts); } catch { Task.sleep(10); }
+    }
+    return Pg.connect(opts)!;
+}
+function waitCount(c: Pg.Connection, want: i64, timeoutMs: i64): i64 {
+    const until = Task.now() + timeoutMs;
+    let got: i64 = -1;
+    while (Task.now() < until) {
+        try {
+            const rs = c.query("SELECT count(*) FROM t", []);
+            got = (rs.rows[0][0] ?? "").parseI64().valueOr(-1);
+            if (got === want) { return got; }
+        } catch { /* transient query failure during startup or rejoin; retry until deadline */ }
+        Task.sleep(25);
+    }
+    return got;
+}
+function waitFollowRequestedLsn(c: Pg.Connection, minLsn: i64, timeoutMs: i64): i64 {
+    const until = Task.now() + timeoutMs;
+    let best: i64 = -1;
+    while (Task.now() < until) {
+        try {
+            const rs = c.query("SELECT query FROM pg_stat_activity WHERE query LIKE 'REPLICATION LOG %'", []);
+            for (const row of rs.rows) {
+                const parts = (row[0] ?? "").split(" ");
+                if (parts.length >= 3) {
+                    const lsn = parts[2].parseI64().valueOr(-1);
+                    if (lsn > best) { best = lsn; }
+                }
+            }
+            if (best > minLsn) { return best; }
+        } catch { /* transient query failure during startup or rejoin; retry until deadline */ }
+        Task.sleep(10);
+    }
+    return best;
+}
+
+test("standby preserves coalesced FEED records on rejoin startup", () => {
+    const at = scratch();
+    at.dir.makeDir("primary")!;
+    at.dir.makeDir("standby")!;
+    at.dir.makeDir("archive")!;
+    let p: Option<Node> = undefined;
+    let s: Option<Node> = undefined;
+    const release = Task.cell<i64>(0);
+    try {
+        const pNode = startNode({ ...defaultOptions(`${at.path}/primary`), threads: 1 });
+        p = pNode;
+        using pc = connectPg(pNode.port);
+        pc.query("CREATE TABLE t(id integer PRIMARY KEY, v integer)", [])!;
+        pc.query("INSERT INTO t VALUES (1, 7)", [])!;
+
+        const armed = Task.cell<i64>(0);
+        const closedSeen = Task.cell<i64>(0);
+        const paused = Task.cell<i64>(0);
+        const timedOut = Task.cell<i64>(0);
+        const delay: DelayLink = { armed, closedSeen, paused, timedOut, release };
+        const sNode = startNode({
+            ...defaultOptions(`${at.path}/standby`),
+            threads: 1,
+            primary: `127.0.0.1:${pNode.port}`,
+            node: "127.0.0.1:29901",
+            peers: [`127.0.0.1:${pNode.port}`],
+            syncQuorum: 1,
+            archive: `${at.path}/archive`,
+            archiveEvery: 1,
+            disk: delay
+        });
+        s = sNode;
+        using sc = connectPg(sNode.port);
+        expect(waitCount(sc, 1, 5000)).toBe(1);
+
+        // Hold archiving of the closed log created after row 2 so archiveLogsIn() opens it on the rejoins() tick.
+        armed.store(1);
+        pc.query("INSERT INTO t VALUES (2, 14)", [])!;
+        expect(waitCount(sc, 2, 5000)).toBe(2);
+        expect(waitCellAtLeast(closedSeen, 1, 5000)).toBe(1);
+
+        // Record the standby's pre-rejoin LSN, then drop its slot and commit rows 3..20 so rejoins() restarts follow().
+        const slots = pc.query("REPLICATION SLOTS", [])!;
+        expect(slots.rows.length).toBe(1);
+        const slotId = slots.rows[0][0]!;
+        const preRejoinLsn = (slots.rows[0][1] ?? "").parseI64().valueOr(0);
+        expect(preRejoinLsn > 0).toBe(true);
+        pc.query(`REPLICATION DROP ${slotId}`, [])!;
+        for (const id of range(3, 21)) { pc.query(`INSERT INTO t VALUES (${id}, ${id * 7})`, [])!; }
+
+        // Wait until rejoins() has spawned follow() and archiveLogsIn() paused the standby loop before reading feeds.first.
+        expect(waitCellAtLeast(armed, 4, 10000)).toBe(4);
+
+        // Wait until follow() requests an LSN past preRejoinLsn while the standby loop is still paused (proving the
+        // rows 3..20 WAL batch is buffered in feeds.first behind the unread 40-byte FEED hello, far below READ_BYTES).
+        const afterLsn = waitFollowRequestedLsn(pc, preRejoinLsn, 5000);
+        expect(afterLsn > preRejoinLsn).toBe(true);
+        expect(paused.load()).toBe(1);
+        expect(timedOut.load()).toBe(0);
+
+        // Release the standby loop and verify rows 3..20 apply before any further primary commit or reconnect.
+        release.store(1);
+        expect(waitCount(sc, 20, 5000)).toBe(20);
+        expect(timedOut.load()).toBe(0);
+
+        // Commit row 21 to confirm live streaming continues with no LSN gap or replication error.
+        pc.query("INSERT INTO t VALUES (21, 147)", [])!;
+        expect(waitCount(sc, 21, 5000)).toBe(21);
+        const st = sc.query("REPLICATION STATUS", [])!;
+        expect(st.rows[0][4] ?? "").toBe("");
+    } finally {
+        release.store(1);
+        if (s !== undefined) { stopNode(s); }
+        if (p !== undefined) { stopNode(p); }
+        at.dir.dispose();
+    }
+});
