@@ -7,7 +7,7 @@ The Vok monorepo is organized into strictly layered packages defined in `structu
 
 ## Structural Enforcement Rules
 
-`bin/vok structure` verifies eleven invariants across the checkout without compiling whole programs:
+`bin/vok structure` verifies thirteen invariants across the checkout without compiling whole programs:
 
 | Rule | Invariant Enforced | Configuration Source |
 | --- | --- | --- |
@@ -20,6 +20,8 @@ The Vok monorepo is organized into strictly layered packages defined in `structu
 | `duplicate` | Functions (3+ statements) and string literal tables (6+ items) may not be duplicated across or within packages | Token SHA-256 digest |
 | `copied` | 8 or more equal normalized code lines may not appear in two non-overlapping places across production files | Normalized line window hash |
 | `long` | A production function has at most 150 statements (each `;` and each control keyword counts) | Token count |
+| `large` | A production `.vok` file has at most 3,000 lines; a baselined file holds its line limit, may not grow past it, and `--baseline-write` only lowers it | Source line count, `structure/baseline.txt` |
+| `unused` | Every non-exempt production function must be referenced elsewhere in the repository (or `--paired` tree); functions used only by tests are reported as such. Declared `public:` API, `@Export` / C-export runtime modules, and `main` / `dispose` are exempt | Identifier scan, `structure/packages`, `package.json` |
 | `script` | A script of another language (`.py`, `.sh`, `.bash`, `.ipynb`, `.pl`, `.rb`) may exist only as a declared source of its package: the Python a Vok engine runs, an installer, a file another system's format sets. A tool is a Vok program | `structure/packages` `sources` |
 | `data` & `unowned` | Test corpora under `tests/` and `bench/` must be pinned in `tests/data.lock`, and every path must match an `structure/owners` entry | `tests/data.lock`, `structure/owners` |
 
