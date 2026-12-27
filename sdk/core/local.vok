@@ -1,0 +1,456 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// vok/local: the single owner of local user state paths (home and XDG/platform folders),
+// atomic mode-0600 private files, verified private state directories, process-identity
+// owner leases with fail-closed dead-owner detection, advisory OS flock locks, and
+// owner-tokened directory locks with dead-owner + stale quarantine recovery.
+import * as Crypto from "vok/crypto";
+import * as Path from "vok/path";
+import {
+    CREATE, Dir, INVALID_ARGUMENT, IoError, NO_PROCESS, NOT_FOUND,
+    PROCESS_DEAD, PROCESS_ZOMBIE, READ, Stream, WRITE, isWindows, osName
+} from "vok/system";
+import * as Task from "vok/task";
+import * as Text from "vok/text";
+
+/** Owner-only directory (`0700`) and file (`0600`) permissions. */
+export const PRIVATE_DIR_MODE: i64 = 448;
+export const PRIVATE_FILE_MODE: i64 = 384;
+
+const MODE_TYPE_MASK: i64 = 61440;
+const MODE_DIR: i64 = 16384;
+const MODE_GROUP_WORLD_WRITE: i64 = 18;
+const MODE_GROUP_WORLD_ALL: i64 = 63;
+const LOCAL_FS_TYPES: Vec<string> = ["ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "tmpfs", "f2fs", "bcachefs", "jfs"];
+
+/** Standard per-user base directory category. */
+export type UserFolderKind = "config" | "state" | "data" | "cache";
+/** Base directory layout: `"native"` uses platform conventions (`%APPDATA%`/`Library/Application Support`); `"xdg"` always uses `$XDG_*` / `~/.config`. */
+export type UserFolderStyle = "native" | "xdg";
+/** Verified private state directory handle and its canonical resolved path. */
+export type PrivateDir = { realDir: string; dir: Dir; };
+/** Process-identity lease stamped with PID, OS start time, and (on Linux) boot ID, PID namespace, and machine ID. */
+export type OwnerLease = { pid: i64; start: i64; bootId: string; pidNs: string; machineId: string; };
+/** Options controlling owner-tokened directory lock acquisition and stale/dead-owner recovery. */
+export type DirLockOptions = { staleMs?: i64; maxAttempts?: i64; baseDelayMs?: i64; maxDelayMs?: i64; };
+
+function cleanDir(raw: string): string {
+    let s = raw.trim().replaceAll("\\", "/");
+    while (s.byteLength > 1 && s.endsWith("/") && !(s.byteLength === 3 && s.byteAt(1) === 58u)) {
+        s = s.byteSlice(0, s.byteLength - 1);
+    }
+    return s;
+}
+
+function firstEnv(keys: Vec<string>): string {
+    for (const k of keys) {
+        const v = cleanDir(sys.environment(k) ?? "");
+        if (v !== "") { return v; }
+    }
+    return "";
+}
+
+function joinDir(base: string, sub: string): string {
+    let s = cleanDir(sub);
+    while (s.startsWith("/")) { s = s.byteSlice(1, s.byteLength); }
+    if (s === "") { return base; }
+    return base.endsWith("/") ? `${base}${s}` : `${base}/${s}`;
+}
+
+function parentDir(path: string): string {
+    const dir = Path.dirname(path.replaceAll("\\", "/"));
+    if (dir === "" || dir === "." || dir === "/") { return ""; }
+    if (dir.byteLength === 2 && dir.byteAt(1) === 58u) { return ""; }
+    return dir;
+}
+
+/** Platform-native user home directory (`""` when unavailable; never falls back to `/tmp` or `.`). */
+export function userHome(overrideHome: string = ""): string {
+    const ov = cleanDir(overrideHome);
+    if (ov !== "") { return ov; }
+    const fromSys = cleanDir(sys.homeDirectory().valueOr(""));
+    return fromSys !== "" ? fromSys : firstEnv(["HOME", "USERPROFILE"]);
+}
+
+/** Per-user base folder for KIND (`config`, `state`, `data`, or `cache`), or `""` when unavailable.
+ * Always honors explicit `XDG_*` env vars when OVERRIDEHOME is empty; STYLE `"native"` falls back to platform-native
+ * roots (`%APPDATA%`/`%LOCALAPPDATA%`, macOS `Library/Application Support`), while `"xdg"` always uses `~/.config` etc. */
+export function userFolder(
+    kind: UserFolderKind, overrideHome: string = "", style: UserFolderStyle = "native"
+): string {
+    const os = osName();
+    if (overrideHome.trim() === "") {
+        const xdgKey = kind === "config" ? "XDG_CONFIG_HOME"
+            : kind === "state" ? "XDG_STATE_HOME"
+            : kind === "cache" ? "XDG_CACHE_HOME" : "XDG_DATA_HOME";
+        const xdg = firstEnv([xdgKey]);
+        if (xdg !== "") { return xdg; }
+        if (style === "native" && os === "Windows_NT") {
+            const win = firstEnv([kind === "config" ? "APPDATA" : "LOCALAPPDATA", "USERPROFILE"]);
+            if (win !== "") { return win; }
+        }
+    }
+    const home = userHome(overrideHome);
+    if (home === "") { return ""; }
+    if (kind === "state") { return joinDir(home, ".local/state"); }
+    if (kind === "cache") { return joinDir(home, ".cache"); }
+    if (kind === "data") { return joinDir(home, style === "native" && os === "Darwin" ? "Library/Application Support" : ".local/share"); }
+    return joinDir(home, ".config");
+}
+
+/** Per-user application subfolder (`${userFolder(kind, overrideHome, style)}/${app}`), or `""` if unavailable. */
+export function appFolder(
+    kind: UserFolderKind, app: string, overrideHome: string = "", style: UserFolderStyle = "native"
+): string {
+    const base = userFolder(kind, overrideHome, style);
+    return base !== "" ? joinDir(base, app) : "";
+}
+
+/** Atomically writes DATA to PATH with mode `0600` (temp-stage + fsync + rename), creating missing parent directories
+ * (with mode `0700` on the leaf parent when PRIVATEDIR is true). */
+export function writePrivateFile(path: string, data: bytes, privateDir: bool = false): void throws IoError {
+    const dir = parentDir(path);
+    if (dir !== "" && !sys.exists(dir)) {
+        sys.makeDirectories(dir);
+        if (privateDir) { sys.changeMode(dir, PRIVATE_DIR_MODE).maybe(); }
+    }
+    void sys.replaceSecret(path, data);
+}
+
+/** Opens and verifies a private directory at PATH: rejects symlinks/non-directories (even with trailing slashes),
+ * atomically creates a missing leaf with mode `0700` on Unix without chmod'ing symlink targets, verifies ownership
+ * (`euid`) and non-group/world-writable permissions on the opened `Dir` handle, and returns `{ realDir, dir }`. */
+export function openPrivateDir(path: string, label: string = "state dir"): PrivateDir throws string {
+    const cleaned = cleanDir(path);
+    if (cleaned === "") { throw `${label} path is empty.`; }
+    const win = isWindows();
+    const euid = win ? -1 : sys.credentials().euid;
+    let preMode: i64 = -1;
+    try { preMode = sys.stat(cleaned, false).mode; } catch (e) {
+        if (e.code !== NOT_FOUND) { throw `cannot inspect ${label} ${cleaned}: ${e.message()}`; }
+    }
+    if (preMode >= 0 && (preMode & MODE_TYPE_MASK) !== MODE_DIR) { throw `${label} ${cleaned} is a symlink or non-directory.`; }
+    if (preMode < 0) {
+        const parent = parentDir(cleaned);
+        if (parent !== "" && !sys.exists(parent)) {
+            try { sys.makeDirectories(parent); } catch (e) { throw `cannot create ${label} ${cleaned}: ${e.message()}`; }
+        }
+        try { sys.makeDir(cleaned, PRIVATE_DIR_MODE); } catch (e) {
+            if (!sys.exists(cleaned)) { throw `cannot create ${label} ${cleaned}: ${e.message()}`; }
+        }
+    }
+    const postSt = sys.stat(cleaned, false).mapErr(e => `cannot inspect ${label} ${cleaned}: ${e.message()}`);
+    if ((postSt.mode & MODE_TYPE_MASK) !== MODE_DIR) { throw `${label} ${cleaned} is a symlink or non-directory.`; }
+    const realDir = sys.realPath(cleaned).mapErr(e => `cannot resolve ${label} ${cleaned}: ${e.message()}`);
+    const dir = sys.directory(realDir).mapErr(e => `cannot open ${label} ${realDir}: ${e.message()}`);
+    try {
+        const openedInfo = dir.info("").mapErr(e => `cannot inspect ${label} ${realDir}: ${e.message()}`);
+        if (openedInfo.kind !== "directory") { throw `${label} ${realDir} is not a real directory.`; }
+        const dirSt = sys.stat(realDir, false).mapErr(e => `cannot inspect ${label} ${realDir}: ${e.message()}`);
+        if ((dirSt.mode & MODE_TYPE_MASK) !== MODE_DIR) { throw `${label} ${realDir} is not a real directory.`; }
+        if (!win && dirSt.uid !== euid) { throw `refusing ${label} ${realDir}: owned by another user.`; }
+        if (!win && ((openedInfo.mode & MODE_GROUP_WORLD_WRITE) !== 0 || (dirSt.mode & MODE_GROUP_WORLD_WRITE) !== 0)) {
+            throw `refusing ${label} ${realDir}: group/world-writable permissions.`;
+        }
+    } catch (why) {
+        dir.dispose();
+        throw why;
+    }
+    return { realDir, dir };
+}
+
+/** Reads a private mode-0600 regular file NAME anchored to a verified PrivateDir (DIR, REALDIR), bounded to MAXBYTES.
+ * Returns `undefined` when absent; throws on symlinks, wrong owner, permissions outside `0600`, or oversized files. */
+export function readPrivateFile(
+    dir: Dir, realDir: string, name: string, maxBytes: i64, label: string = "state file"
+): Option<bytes> throws string {
+    const win = isWindows();
+    const euid = win ? -1 : sys.credentials().euid;
+    const path = joinDir(realDir, name);
+    let entryInfoKind = ""; let entryMode: i64 = 0;
+    try {
+        const st = dir.info(name);
+        entryInfoKind = st.kind; entryMode = st.mode;
+    } catch (e) {
+        if (e.code === NOT_FOUND) { return undefined; }
+        throw `cannot inspect ${path}: ${e.message()}`;
+    }
+    if (entryInfoKind !== "file") { throw `refusing ${label} ${path}: not a regular file (symlink or special file).`; }
+    if (!win && (entryMode & MODE_GROUP_WORLD_ALL) !== 0) { throw `refusing ${label} ${path}: insecure permissions (must be mode 0600).`; }
+    if (!win) {
+        const st = sys.stat(path, false).mapErr(e => `cannot inspect ${path}: ${e.message()}`);
+        if (st.uid !== euid) { throw `refusing ${label} ${path}: owned by another user.`; }
+    }
+    using f = dir.open(name, READ).mapErr(e => `cannot open ${path}: ${e.message()}`);
+    const fi = f.info().mapErr(e => `cannot stat opened ${path}: ${e.message()}`);
+    if (fi.kind !== "file") { throw `refusing ${label} ${path}: not a regular file.`; }
+    if (!win && (fi.mode & MODE_GROUP_WORLD_ALL) !== 0) { throw `refusing ${label} ${path}: insecure permissions (must be mode 0600).`; }
+    if (fi.size > maxBytes) { throw `${label} ${path} exceeds ${maxBytes} byte safety limit.`; }
+    return f.readBounded(maxBytes).mapErr(e => e.code === INVALID_ARGUMENT
+        ? `${label} ${path} exceeds ${maxBytes} byte safety limit.` : `read failed: ${e.message()}`);
+}
+
+function parseStrictUint(s: string): i64 {
+    if (s.byteLength === 0 || s.byteLength > 18 || s.byteAt(0) === 45u) { return -1; }
+    const p = Text.parseI64(s);
+    return p.kind === "ok" ? p.value : -1;
+}
+
+function isValidBootId(s: string): bool {
+    if (s.byteLength < 8 || s.byteLength > 64) { return false; }
+    let hasHex = false;
+    for (const i of range(0, s.byteLength)) {
+        const b = s.byteAt(i);
+        const hex = (b >= 48u && b <= 57u) || (b >= 97u && b <= 102u) || (b >= 65u && b <= 70u);
+        if (hex) { hasHex = true; } else if (b !== 45u) { return false; }
+    }
+    return hasHex;
+}
+
+function isValidMachineId(s: string): bool { return s.byteLength === 32 && Text.hexDecode(s) !== undefined; }
+
+function isValidPidNs(s: string): bool {
+    return s.startsWith("pid:[") && s.endsWith("]") && s.byteLength >= 7 && s.byteLength <= 32
+        && parseStrictUint(s.byteSlice(5, s.byteLength - 1)) >= 0;
+}
+
+/** Captures the current process's owner lease identity (Linux kernel boot_id + PID ns + optional machine_id;
+ * fails closed to `undefined` on non-Linux or when kernel identity cannot be verified). */
+export function selfOwnerLease(): Option<OwnerLease> {
+    if (osName() !== "Linux") { return undefined; }
+    const pid = sys.processId();
+    if (pid <= 0) { return undefined; }
+    const st = sys.processInfo(0).maybe();
+    // Verify /proc belongs to our own PID namespace by matching /proc/self/stat's PID against sys.processId().
+    if (st === undefined || st!.pid !== pid || st!.start < 0) { return undefined; }
+    const bootId = sys.readText("/proc/sys/kernel/random/boot_id").valueOr("").trim();
+    if (!isValidBootId(bootId)) { return undefined; }
+    let pidNs = "";
+    try { using nsDir = sys.directory("/proc/self/ns"); pidNs = nsDir.readLink("pid").trim(); } catch { return undefined; }
+    if (!isValidPidNs(pidNs)) { return undefined; }
+    const rawMachine = sys.readText("/etc/machine-id").valueOr("").trim().asciiLowerCase();
+    return { pid, start: st!.start, bootId, pidNs, machineId: isValidMachineId(rawMachine) ? rawMachine : "" };
+}
+
+/** Serializes LEASE to its single-line wire format (`pid:start:bootId:pidNs[:machineId]`). */
+export function formatOwnerLease(lease: OwnerLease): string {
+    if (lease.bootId !== "" && lease.pidNs !== "") {
+        const base = `${lease.pid}:${lease.start}:${lease.bootId}:${lease.pidNs}`;
+        return lease.machineId !== "" ? `${base}:${lease.machineId}` : base;
+    }
+    return `${lease.pid}:${lease.start}`;
+}
+
+/** Strictly parses a serialized Linux OwnerLease (rejecting whitespace, control chars, NULs, or malformed fields). */
+export function parseOwnerLease(raw: string): Option<OwnerLease> {
+    if (raw.byteLength === 0 || raw.byteLength > 256) { return undefined; }
+    if (raw.includes("\n") || raw.includes("\r") || raw.includes("\u0000") || raw.includes(" ") || raw.includes("\t")) { return undefined; }
+    const c1 = raw.byteIndexOf(":");
+    if (c1 <= 0) { return undefined; }
+    const c2 = raw.byteIndexOf(":", c1 + 1);
+    if (c2 <= c1 + 1) { return undefined; }
+    const c3 = raw.byteIndexOf(":", c2 + 1);
+    if (c3 <= c2 + 1 || c3 + 1 >= raw.byteLength) { return undefined; }
+    const pid = parseStrictUint(raw.byteSlice(0, c1));
+    const start = parseStrictUint(raw.byteSlice(c1 + 1, c2));
+    const bootId = raw.byteSlice(c2 + 1, c3);
+    const tail = raw.byteSlice(c3 + 1, raw.byteLength);
+    const closeBr = tail.byteIndexOf("]");
+    if (closeBr < 0) { return undefined; }
+    const pidNs = tail.byteSlice(0, closeBr + 1);
+    let machineId = "";
+    if (closeBr + 1 < tail.byteLength) {
+        if (tail.byteAt(closeBr + 1) !== 58u) { return undefined; }
+        machineId = tail.byteSlice(closeBr + 2, tail.byteLength);
+        if (!isValidMachineId(machineId)) { return undefined; }
+    }
+    if (pid <= 0 || start < 0 || !isValidBootId(bootId) || !isValidPidNs(pidNs)) { return undefined; }
+    return { pid, start, bootId, pidNs, machineId };
+}
+
+/** Whether TARGETPATH resides on a confirmed local filesystem (Linux `/proc/self/mountinfo` longest-prefix check;
+ * fails closed to `false` on non-Linux or shared/network filesystems like NFS/virtiofs). */
+export function isLocalFilesystem(targetPath: string): bool {
+    if (osName() !== "Linux" || targetPath === "" || !targetPath.startsWith("/")) { return false; }
+    const text = sys.readText("/proc/self/mountinfo").valueOr("");
+    if (text === "") { return false; }
+    const clean = targetPath === "/" ? "/" : targetPath.withoutSuffix("/");
+    let bestLen: i64 = -1; let bestFs = "";
+    for (const line of text.split("\n")) {
+        const sep = line.byteIndexOf(" - ");
+        if (sep < 0) { continue; }
+        const left = line.byteSlice(0, sep).split(" ");
+        const right = line.byteSlice(sep + 3, line.byteLength).split(" ");
+        if (left.length < 5 || right.length < 1) { continue; }
+        const mp = left[4].replaceAll("\\040", " ").replaceAll("\\011", "\t").replaceAll("\\012", "\n").replaceAll("\\134", "\\");
+        const mpClean = mp === "/" ? "/" : mp.withoutSuffix("/");
+        if ((mpClean === "/" || clean === mpClean || clean.startsWith(`${mpClean}/`)) && mpClean.byteLength >= bestLen) {
+            bestLen = mpClean.byteLength; bestFs = right[0];
+        }
+    }
+    return bestFs !== "" && LOCAL_FS_TYPES.includes(bestFs);
+}
+
+/** Fail-closed check whether LEASE's owner process is confirmed dead relative to SELF and LOCALFS.
+ * Requires verified boot_id + pidNs (fails closed on non-Linux, missing identity, foreign PID namespaces,
+ * unverified cross-boot filesystems, own identity, or permission errors). */
+export function isOwnerLeaseDead(lease: OwnerLease, self: OwnerLease, localFs: bool): bool {
+    if (lease.pid <= 0 || self.pid <= 0) { return false; }
+    if (self.bootId === "" || self.pidNs === "" || lease.bootId === "" || lease.pidNs === "") { return false; }
+    if (lease.bootId !== self.bootId) { return localFs && lease.machineId !== "" && lease.machineId === self.machineId; }
+    if (lease.pidNs !== self.pidNs) { return false; }
+    if (lease.pid === self.pid && lease.start === self.start) { return false; }
+    try {
+        const st = sys.processInfo(lease.pid);
+        return st.start !== lease.start || st.state === PROCESS_DEAD || st.state === PROCESS_ZOMBIE;
+    } catch (e) { return e.code === NO_PROCESS || e.code === NOT_FOUND; }
+}
+
+function openLockFile(lockPath: string): Stream throws IoError {
+    const dir = parentDir(lockPath);
+    if (dir !== "" && !sys.exists(dir)) { sys.makeDirectories(dir); }
+    return sys.open(lockPath, WRITE | CREATE);
+}
+
+/** Opens LOCKPATH (creating parent folders) and blocks until an exclusive OS `flock` is acquired. */
+export function openLock(lockPath: string): Stream throws IoError {
+    const file = openLockFile(lockPath);
+    try { file.lockWait(); return file; } catch (e) { file.dispose(); throw e; }
+}
+
+/** Attempts a non-blocking exclusive OS `flock` on LOCKPATH; returns `undefined` if already held. */
+export function tryLock(lockPath: string): Option<Stream> throws IoError {
+    const file = openLockFile(lockPath);
+    try {
+        if (!file.lock()) { file.dispose(); return undefined; }
+        return Option.some(file);
+    } catch (e) { file.dispose(); throw e; }
+}
+
+/** Polls for an exclusive OS `flock` on LOCKPATH up to WAITMS (using monotonic `Task.now()`), returning `undefined` on timeout. */
+export function acquireLock(lockPath: string, waitMs: i64 = 5000, pollMs: i64 = 25): Option<Stream> throws IoError {
+    const file = openLockFile(lockPath);
+    const deadline = Task.now() + (waitMs > 0 ? waitMs : 0);
+    const step = pollMs > 0 ? pollMs : 25;
+    while (true) {
+        let got = false;
+        try { got = file.lock(); } catch (e) { file.dispose(); throw e; }
+        if (got) { return Option.some(file); }
+        const now = Task.now();
+        if (now >= deadline) { file.dispose(); return undefined; }
+        const rem = deadline - now;
+        Task.sleep(rem < step ? rem : step);
+    }
+}
+
+/** Runs FN while holding an exclusive OS `flock` on LOCKPATH. WAITMS < 0 blocks indefinitely; WAITMS >= 0 polls with a monotonic deadline. */
+export function withLock<T>(
+    lockPath: string, fn: () => T throws string, waitMs: i64 = -1, pollMs: i64 = 25
+): T throws string {
+    if (waitMs < 0) {
+        using _lock = openLock(lockPath).mapErr(e => `cannot acquire lock ${lockPath}: ${e.message()}`);
+        return fn();
+    }
+    const held = acquireLock(lockPath, waitMs, pollMs).mapErr(e => `cannot acquire lock ${lockPath}: ${e.message()}`);
+    if (held === undefined) { throw `timed out waiting for lock ${lockPath}`; }
+    using _lock = held!;
+    return fn();
+}
+
+function isDirLockOwnerDead(lock: string, ownerFile: string, selfLease: Option<OwnerLease>): bool {
+    if (selfLease === undefined || !sys.exists(ownerFile)) { return false; }
+    let raw = "";
+    try { raw = string(sys.readBounded(ownerFile, 512)); } catch { return false; }
+    const nl = raw.byteIndexOf("\n");
+    if (nl < 0) { return false; }
+    const rest = raw.byteSlice(nl + 1, raw.byteLength);
+    const nl2 = rest.byteIndexOf("\n");
+    const parsed = parseOwnerLease((nl2 >= 0 ? rest.byteSlice(0, nl2) : rest).trim());
+    if (parsed === undefined) { return false; }
+    const realLock = sys.realPath(lock).valueOr("");
+    return realLock !== "" && isOwnerLeaseDead(parsed!, selfLease!, isLocalFilesystem(realLock));
+}
+
+function isDirLockReclaimable(lock: string, ownerFile: string, selfLease: Option<OwnerLease>, staleMs: i64): bool {
+    if (isDirLockOwnerDead(lock, ownerFile, selfLease)) { return true; }
+    try { return sys.time() - sys.info(lock).modified > staleMs; } catch { return false; }
+}
+
+function createDirLockWithOwner(filePath: string, lock: string, ownerFile: string, ownerBody: string): bool throws string {
+    try { sys.makeDir(lock, PRIVATE_DIR_MODE); }
+    catch (e) {
+        if (!sys.exists(lock)) { throw `Could not lock ${filePath}: ${e.message()}`; }
+        return false;
+    }
+    try { void sys.replaceSecret(ownerFile, utf8(ownerBody)); } catch (e) {
+        try { sys.removeDir(lock); } catch {}
+        throw `Could not write lock owner for ${filePath}: ${e.message()}`;
+    }
+    return true;
+}
+
+/** Acquires an owner-tokened directory lock at `${filePath}.lock` (creating missing parent folders with mode `0700`).
+ * Records the caller's process identity lease for fast dead-owner reclaim and falls back to mtime staleness,
+ * serializing reclaim + replacement behind an atomic `.reclaim` gate so concurrent waiters cannot rename away each
+ * other's newly acquired lock. */
+export function acquireDirLock(filePath: string, options: DirLockOptions = {}): string throws string {
+    const staleMs = options.staleMs ?? 15000;
+    const maxAttempts = options.maxAttempts ?? 60;
+    const baseDelayMs = options.baseDelayMs ?? 50;
+    const maxDelayMs = options.maxDelayMs ?? 200;
+    const folder = parentDir(filePath);
+    if (folder !== "" && !sys.exists(folder)) {
+        try { sys.makeDirectories(folder); } catch (e) { throw `Could not create directory ${folder}: ${e.message()}`; }
+        sys.changeMode(folder, PRIVATE_DIR_MODE).maybe();
+    }
+    const lock = `${filePath}.lock`;
+    const ownerFile = `${lock}/owner`;
+    const reclaimGate = `${lock}.reclaim`;
+    const token = Text.hexEncode(Crypto.randomBytes(16));
+    const selfLease = selfOwnerLease();
+    const ownerBody = selfLease !== undefined ? `${token}\n${formatOwnerLease(selfLease!)}\n` : `${token}\n`;
+    for (let attempt: i64 = 0; attempt < maxAttempts; attempt += 1) {
+        if (createDirLockWithOwner(filePath, lock, ownerFile, ownerBody)) { return token; }
+        if (isDirLockReclaimable(lock, ownerFile, selfLease, staleMs)) {
+            let gated = false;
+            try { sys.makeDir(reclaimGate, PRIVATE_DIR_MODE); gated = true; } catch {
+                try { if (sys.time() - sys.info(reclaimGate).modified > (staleMs > 0 ? staleMs : 15000)) { sys.removeDir(reclaimGate); } } catch { /* best-effort stale gate cleanup */ }
+            }
+            if (gated) {
+                try {
+                    if (isDirLockReclaimable(lock, ownerFile, selfLease, staleMs)) {
+                        const staleDir = `${lock}.stale-${token}-${attempt}`;
+                        try {
+                            void sys.rename(lock, staleDir);
+                            try {
+                                using sd = sys.directory(staleDir);
+                                for (const entry of sd.list("").valueOr([])) { try { void sd.remove(entry); } catch {} }
+                            } catch { /* best-effort cleanup of quarantined stale lock */ }
+                            try { sys.removeDir(staleDir); } catch {}
+                        } catch { /* lock already moved or removed */ }
+                    }
+                    if (createDirLockWithOwner(filePath, lock, ownerFile, ownerBody)) { return token; }
+                } finally {
+                    try { sys.removeDir(reclaimGate); } catch {}
+                }
+            }
+        }
+        if (attempt + 1 < maxAttempts) { Task.sleep(attempt < 4 ? baseDelayMs * (attempt + 1) : maxDelayMs); }
+    }
+    throw `File is locked: ${lock}`;
+}
+
+/** Releases `${filePath}.lock` using an FD-anchored `Dir` handle so a delayed release never unlinks a successor's live lock. */
+export function releaseDirLock(filePath: string, token: string): void {
+    if (token === "") { return; }
+    const lock = `${filePath}.lock`;
+    try {
+        using d = sys.directory(lock);
+        const raw = string(d.readBounded("owner", 512));
+        const nl = raw.byteIndexOf("\n");
+        if ((nl >= 0 ? raw.byteSlice(0, nl) : raw).trim() !== token) { return; }
+        void d.remove("owner");
+    } catch { return; }
+    try { sys.removeDir(lock); } catch { /* if replaced by a new non-empty lock dir, rmdir fails with ENOTEMPTY */ }
+}
