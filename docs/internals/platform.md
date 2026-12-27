@@ -65,5 +65,6 @@ The table below is generated and verified by `bin/vok structure --doc` from `str
 | `Turn undo` | `ai/agent/session.vok` | In-place per-turn workspace checkpoints (private temporary GIT_INDEX_FILE trees or bounded non-git blobs) and multi-turn files/talk rewind with strict user-edit refusal | `TurnUndo`, `TurnHandle`, `RewindScope`, `RewindResult` |
 | `Process` | `sdk/core/system.vok`, `sdk/core/process.vok` | Process inspection, identity (pid + OS creation stamp), liveness, descendant trees, and identity-verified process-tree termination | `ProcessIdentity`, `ProcessInfo`, `StopProcessOptions`, `parseLinuxProcStat` |
 | `Git` | `sdk/core/git.vok` | Safe git command execution: scrubbed GIT_* environment, disabled hooks and prompts by default, optional private index, literal pathspecs, and bounded capture | `GitOptions`, `SCRUBBED_GIT_ENV`, `cleanGitEnvironment` |
+| `OAuth server` | `sdk/net/oauth.vok` | Shared OAuth 2.1 authorization server core: PKCE S256, secret digest checks, user codes, redirect validation, DCR, authorization code validation, and refresh rotation decisions | `AuthorizationCode`, `RefreshPolicy`, `validateAuthorizationCode`, `evaluateRefresh`, `evaluateSpentReplay` |
 
 <!-- /structure:concepts -->

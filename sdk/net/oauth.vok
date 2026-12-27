@@ -1,0 +1,624 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// vok/oauth: Shared OAuth 2.1 authorization server protocol core (RFC 6749, RFC 7009,
+// RFC 7591, RFC 7636 PKCE S256, RFC 8252, RFC 8628, RFC 8707, RFC 9207):
+// fail-closed secret verification, PKCE S256, ambiguity-free user codes, redirect URI
+// policies, dynamic client registration, HTTP param/Basic/Bearer parsing, authorization
+// code validation, and refresh rotation / theft-detection decisions.
+// Storage stays with each face (OIDC uses VokModel SQL tables; MCP uses a standalone
+// mode-0600 state file) so unrelated persistence layers do not leak into the SDK core.
+import * as Crypto from "vok/crypto";
+import * as Http from "vok/http";
+import * as Json from "vok/json";
+import * as Security from "vok/security";
+import * as Text from "vok/text";
+
+/** RFC 8628 device authorization grant type URN. */
+export const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
+/** 32-symbol ambiguity-free alphabet (omits 0, O, 1, I): 8 chars = 40 bits. */
+export const USER_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+export const USER_CODE_LEN: i64 = 8;
+
+/** Registered OAuth 2.1 client metadata. */
+export type OAuthClient = {
+    clientId: string;
+    clientName: string;
+    redirectUris: Vec<string>;
+};
+
+/** Parsed form/query map plus whether any parameter name appeared more than once (HTTP Parameter Pollution check). */
+export type ParsedParams = {
+    params: Map<string, string>;
+    duplicate: bool;
+};
+
+/** Policy governing acceptable OAuth 2.1 redirect URIs and loopback dynamic-port matching. */
+export type RedirectPolicy = {
+    allowNativeSchemes: bool;
+    nativeSchemes?: Vec<string>;
+    allowIpv6Loopback: bool;
+    allowBareLoopback: bool;
+    allowLoopbackDynamicPort: bool;
+};
+
+/** Policy governing RFC 7591 dynamic client registration validation. */
+export type RegistrationPolicy = {
+    maxRedirects: i64;
+    maxUriBytes: i64;
+    maxNameBytes: i64;
+    defaultName: string;
+    requirePublicAuthMethod: bool;
+    allowEmptyRedirectsIfDeviceGrant: bool;
+    rejectInvalidUri: bool;
+    redirectPolicy: RedirectPolicy;
+};
+
+/** Validated RFC 7591 dynamic client registration input. */
+export type ValidatedRegistration = {
+    clientName: string;
+    redirectUris: Vec<string>;
+    deviceOnly: bool;
+};
+
+/** Protocol-level PKCE authorization code fields validated on redemption. */
+export type AuthorizationCode = {
+    clientId: string;
+    redirectUri: string;
+    challenge: string;
+    scope: string;
+    resource: string;
+    epoch: i64;
+    expiresAtMs: i64;
+    usedAtMs: i64;
+};
+
+/** Recorded spent refresh token digest for OAuth 2.1 reuse/theft detection. */
+export type SpentRefresh = {
+    digest: string;
+    at: i64;
+    priorBoot?: bool;
+};
+
+/** Freshly minted access + refresh token pair and their SHA-256 hex digests. */
+export type TokenPair = {
+    token: string;
+    refreshToken: string;
+    tokenHash: string;
+    refreshHash: string;
+};
+
+/** Policy governing OAuth 2.1 spent-refresh replay grace window and client binding. */
+export type RefreshPolicy = {
+    retryGraceMs: i64;
+    /** Opt-in for public clients that omit `client_id` on refresh (default false: strict client binding). */
+    allowUnidentifiedRefresh?: bool;
+};
+
+// --- Crypto, Tokens, & PKCE S256 (RFC 7636) ---
+
+/** Whether S is a 64-byte lowercase hexadecimal SHA-256 digest. */
+export function isSha256Hex(s: string): bool {
+    if (s.byteLength !== 64) { return false; }
+    for (let i: i64 = 0; i < 64; i += 1) {
+        const b = s.byteAt(i);
+        if (!((b >= 48u && b <= 57u) || (b >= 97u && b <= 102u))) { return false; }
+    }
+    return true;
+}
+
+/** Constant-time equality check for two non-empty secret/token strings. */
+export function sameToken(a: string, b: string): bool {
+    return a !== "" && a.byteLength === b.byteLength && Security.sameToken(a, b);
+}
+
+/** Fail-closed constant-time SHA-256 verification of a client secret against SECRETDIGEST.
+ * An empty SECRETDIGEST matches nothing; public-client branching belongs in the caller. */
+export function verifySecretDigest(secret: string, secretDigest: string): bool {
+    return secretDigest !== "" && Security.sameToken(Crypto.sha256Hex(utf8(secret)), secretDigest);
+}
+
+/** Fallible CSPRNG hex generator (`throws string` unlike panicking `Crypto.randomHex`) so HTTP endpoints fail closed with 500. */
+export function randomHex(byteLen: i64): string throws string {
+    return Text.hexEncode(sys.randomBytes(byteLen).mapErr(e => `csprng failed: ${e.message()}`));
+}
+
+/** Mints a CSPRNG access/refresh token pair with PREFIX (`<prefix>t_` / `<prefix>tr_`) and their SHA-256 digests. */
+export function mintTokenPair(prefix: string): TokenPair throws string {
+    const token = `${prefix}t_${randomHex(24)}`;
+    const refreshToken = `${prefix}tr_${randomHex(24)}`;
+    return {
+        token,
+        refreshToken,
+        tokenHash: Crypto.sha256Hex(utf8(token)),
+        refreshHash: Crypto.sha256Hex(utf8(refreshToken))
+    };
+}
+
+/** Whether S contains ASCII C0 (0x00..0x1F) or DEL (0x7F) control bytes (and space 0x20 when REJECTSPACE is true). */
+export function hasControlBytes(s: string, rejectSpace: bool = false): bool {
+    const lo = rejectSpace ? 33u : 32u;
+    for (let i: i64 = 0; i < s.byteLength; i += 1) {
+        const b = s.byteAt(i);
+        if (b < lo || b === 127u) { return true; }
+    }
+    return false;
+}
+
+/** Strips ASCII C0/DEL control bytes from RAW, optionally replacing control runs with spaces and clipping to MAXBYTES (>0). */
+export function stripControlBytes(raw: string, replaceWithSpace: bool = false, maxBytes: i64 = 0): string {
+    let parts: Vec<string> = [];
+    let total: i64 = 0;
+    let start: i64 = 0;
+    const n = raw.byteLength;
+    for (let i: i64 = 0; i < n; i += 1) {
+        const b = raw.byteAt(i);
+        if (b < 32u || b === 127u) {
+            if (i > start) {
+                const chunk = raw.byteSlice(start, i);
+                parts.push(chunk);
+                total += chunk.byteLength;
+            }
+            start = i + 1;
+            if (maxBytes > 0 && total >= maxBytes) { break; }
+        }
+    }
+    if (start < n && (maxBytes <= 0 || total < maxBytes)) { parts.push(raw.byteSlice(start, n)); }
+    const joined = parts.join(replaceWithSpace ? " " : "").trim();
+    return maxBytes > 0 ? Text.clip(joined, maxBytes) : joined;
+}
+
+/** Computes the RFC 7636 PKCE S256 challenge (`BASE64URL(SHA256(verifier))`). */
+export function pkceS256(verifier: string): string {
+    return Text.base64UrlEncode(Crypto.sha256(utf8(verifier)));
+}
+
+function isValidPkceToken(s: string, allowUnreserved: bool): bool {
+    if (s.byteLength < 43 || s.byteLength > 128) { return false; }
+    for (let i: i64 = 0; i < s.byteLength; i += 1) {
+        const b = s.byteAt(i);
+        const ok = (b >= 48u && b <= 57u) || (b >= 65u && b <= 90u) || (b >= 97u && b <= 122u)
+            || b === 45u || b === 95u || (allowUnreserved && (b === 46u || b === 126u));
+        if (!ok) { return false; }
+    }
+    return true;
+}
+
+/** Validates that CHALLENGE is a well-formed base64url PKCE challenge string (43..128 base64url chars, RFC 7636). */
+export function isValidPkceChallenge(challenge: string): bool { return isValidPkceToken(challenge, false); }
+
+/** Validates that VERIFIER conforms strictly to RFC 7636 §4.1 (43..128 unreserved ASCII `[A-Za-z0-9._~-]`). */
+export function isValidPkceVerifier(verifier: string): bool { return isValidPkceToken(verifier, true); }
+
+/** Constant-time PKCE S256 verification (enforces MINLEN..128 printable bytes to reject low-entropy verifiers). */
+export function verifyPkceS256(verifier: string, challenge: string, minLen: i64 = 32): bool {
+    if (verifier.byteLength < minLen || verifier.byteLength > 128 || challenge === "" || hasControlBytes(verifier)) {
+        return false;
+    }
+    return sameToken(pkceS256(verifier), challenge);
+}
+
+// --- Ambiguity-Free User / Pairing Codes (RFC 8628 & PIN Pairing) ---
+
+/** Generates a CSPRNG LEN-character ambiguity-free user code; fails closed on CSPRNG error. */
+export function randomUserCode(len: i64 = USER_CODE_LEN): string throws string {
+    const b = sys.randomBytes(len).mapErr(e => `csprng failed: ${e.message()}`);
+    let out = "";
+    for (let i: i64 = 0; i < len; i += 1) {
+        const idx = i64(b[i]) & 31;
+        out += USER_CODE_ALPHABET.slice(idx, idx + 1);
+    }
+    return out;
+}
+
+/** Normalizes user-entered code to uppercase ambiguity-free alphabet chars, optionally capped at MAXLEN (>0). */
+export function normalizeUserCode(raw: string, maxLen: i64 = 0): string {
+    const up = raw.asciiUpperCase();
+    let out = "";
+    for (let i: i64 = 0; i < up.length; i += 1) {
+        const ch = up.slice(i, i + 1);
+        if (USER_CODE_ALPHABET.includes(ch)) {
+            out += ch;
+            if (maxLen > 0 && out.length >= maxLen) { break; }
+        }
+    }
+    return out;
+}
+
+/** Formats an 8-char code as `XXXX-XXXX` (or 6-char as `XXX-XXX`, otherwise passes through). */
+export function formatUserCode(code: string): string {
+    const clean = code.trim().asciiUpperCase();
+    if (clean.length === 8) { return `${clean.slice(0, 4)}-${clean.slice(4, 8)}`; }
+    if (clean.length === 6) { return `${clean.slice(0, 3)}-${clean.slice(3, 6)}`; }
+    return clean;
+}
+
+// --- Redirect URIs, Scopes, RFC 8707 Resource/Audience, & HTTP Param Parsing ---
+
+function minPositive(a: i64, b: i64): i64 {
+    if (a < 0) { return b; }
+    if (b < 0) { return a; }
+    return a < b ? a : b;
+}
+
+/** The host of an http(s) URI as `Http.url` reads it, or `""`. Rejects `\` and `#`. */
+export function urlHost(uri: string): string {
+    const u = uri.trim();
+    return u.includes("\\") || u.includes("#") ? "" : Http.url(u)?.host ?? "";
+}
+
+/** Strips variable port on HTTP loopback redirects while preserving full path and query (RFC 8252 §7.3). */
+export function stripLoopbackPort(u: string): string {
+    const host = urlHost(u);
+    if (!u.asciiLowerCase().startsWith("http://") || !Http.isLoopbackHost(host, false)) { return u; }
+    const rest = u.slice(7);
+    const end = minPositive(rest.indexOf("/"), rest.indexOf("?"));
+    return "http://" + host + (end < 0 ? "" : rest.slice(end));
+}
+
+function isValidHostLiteral(host: string): bool {
+    if (host.startsWith("[") && host.endsWith("]")) {
+        if (host.byteLength <= 2) { return false; }
+        for (let i: i64 = 1; i < host.byteLength - 1; i += 1) {
+            const b = host.byteAt(i);
+            if (!((b >= 48u && b <= 57u) || (b >= 97u && b <= 102u) || b === 58u || b === 46u)) { return false; }
+        }
+        return true;
+    }
+    for (let i: i64 = 0; i < host.byteLength; i += 1) {
+        const b = host.byteAt(i);
+        if (!((b >= 48u && b <= 57u) || (b >= 97u && b <= 122u) || b === 45u || b === 46u)) { return false; }
+    }
+    return host.byteLength > 0;
+}
+
+/** Validates URI against POLICY: rejects fragments, backslashes, control chars/spaces, authority `@`,
+ * and non-HTTPS schemes unless permitted loopback or allowed native scheme (including RFC 3986 empty-authority native URIs). */
+export function isValidRedirectUri(uri: string, policy: RedirectPolicy): bool {
+    const sep = uri.byteIndexOf("://");
+    if (sep <= 0 || sep + 3 >= uri.byteLength || uri.includes("#") || uri.includes("\\") || hasControlBytes(uri, true)) {
+        return false;
+    }
+    const scheme = uri.byteSlice(0, sep).asciiLowerCase();
+    const rest = uri.byteSlice(sep + 3, uri.byteLength);
+    const end = minPositive(rest.byteIndexOf("/"), rest.byteIndexOf("?"));
+    const authority = end >= 0 ? rest.byteSlice(0, end) : rest;
+    if (authority.includes("@")) { return false; }
+    if (policy.allowNativeSchemes && (policy.nativeSchemes ?? []).includes(scheme)) { return true; }
+    if (authority === "") { return false; }
+    const parsed = Http.url(uri);
+    if (parsed === undefined || parsed!.host === "" || !isValidHostLiteral(parsed!.host)) { return false; }
+    if (parsed!.secure) { return true; }
+    const host = parsed!.host;
+    if (!Http.isLoopbackHost(host, false)) { return false; }
+    if (host === "[::1]" && !policy.allowIpv6Loopback) { return false; }
+    if (!policy.allowBareLoopback) {
+        const afterHost = rest.byteSlice(host.byteLength, rest.byteLength);
+        if (!afterHost.startsWith(":") && !afterHost.startsWith("/")) { return false; }
+    }
+    return true;
+}
+
+/** Checks whether CANDIDATE matches a registered redirect URI under POLICY (exact match, or RFC 8252 loopback dynamic port when enabled). */
+export function redirectMatches(registered: Vec<string>, candidate: string, policy: RedirectPolicy): bool {
+    if (registered.includes(candidate)) { return true; }
+    if (!policy.allowLoopbackDynamicPort) { return false; }
+    const normCand = stripLoopbackPort(candidate);
+    for (const r of registered) {
+        if (stripLoopbackPort(r) === normCand && normCand !== candidate) { return true; }
+    }
+    return false;
+}
+
+/** Builds an OAuth 2.1 authorization redirect URL carrying `code`, optional `state`, and optional RFC 9207 `iss`. */
+export function buildAuthorizationRedirect(
+    redirectUri: string, code: string, state: string = "", issuer: string = ""
+): string {
+    const sep = redirectUri.includes("?") ? "&" : "?";
+    const stPart = state !== "" ? `&state=${Http.encode(state)}` : "";
+    const issPart = issuer !== "" ? `&iss=${Http.encode(issuer)}` : "";
+    return `${redirectUri}${sep}code=${Http.encode(code)}${stPart}${issPart}`;
+}
+
+/** Parses a space-delimited OAuth scope string into unique, non-empty tokens preserving order. */
+export function parseScopeTokens(raw: string): Vec<string> {
+    let out: Vec<string> = [];
+    for (const part of raw.trim().split(" ")) {
+        const tok = part.trim();
+        if (tok !== "" && !out.includes(tok)) { out.push(tok); }
+    }
+    return out;
+}
+
+/** Validates requested scopes against ACCEPTED; empty defaults to DEFAULTSCOPE. Returns `""` if any token is unsupported. */
+export function validateScope(raw: string, defaultScope: string, accepted: Vec<string>): string {
+    const clean = raw.trim();
+    if (clean === "") { return defaultScope; }
+    const tokens = parseScopeTokens(clean);
+    if (tokens.length === 0) { return defaultScope; }
+    for (const tok of tokens) {
+        if (!accepted.includes(tok)) { return ""; }
+    }
+    return tokens.join(" ");
+}
+
+/** Checks that every scope token in STORED is allowed by ACCEPTED. */
+export function isScopeAllowed(stored: string, accepted: Vec<string>): bool {
+    const tokens = parseScopeTokens(stored);
+    if (tokens.length === 0) { return false; }
+    for (const tok of tokens) {
+        if (!accepted.includes(tok)) { return false; }
+    }
+    return true;
+}
+
+/** Validates refresh-token scope request against GRANTSCOPE (allows empty or subset, never escalation). */
+export function validateRefreshScope(reqRaw: string, grantScope: string, accepted: Vec<string>): string {
+    if (!isScopeAllowed(grantScope, accepted)) { return ""; }
+    const clean = reqRaw.trim();
+    if (clean === "") { return grantScope; }
+    const reqTokens = parseScopeTokens(clean);
+    if (reqTokens.length === 0) { return grantScope; }
+    const granted = parseScopeTokens(grantScope);
+    for (const tok of reqTokens) {
+        if (!accepted.includes(tok) || !granted.includes(tok)) { return ""; }
+    }
+    return reqTokens.join(" ");
+}
+
+/** Normalizes an RFC 8707 `resource` URI (lowercase scheme & host, default port stripped, trailing `/` stripped).
+ * Rejects fragments, backslashes, userinfo, queries, control chars, or dot-segments (`""` on invalid). */
+export function normalizeResourceUri(raw: string): string {
+    const u = raw.trim();
+    if (u === "" || u.includes("#") || u.includes("\\") || u.includes("?") || u.includes("@") || hasControlBytes(u, true)) {
+        return "";
+    }
+    const parsed = Http.url(u);
+    if (parsed === undefined) { return ""; }
+    const scheme = parsed!.secure ? "https" : "http";
+    const host = parsed!.host.asciiLowerCase();
+    if (host === "") { return ""; }
+    const defaultPort: i64 = parsed!.secure ? 443 : 80;
+    const portPart = parsed!.port > 0 && parsed!.port !== defaultPort ? `:${parsed!.port}` : "";
+    let path = parsed!.target;
+    if (path.includes("/./") || path.includes("/../") || path.endsWith("/.") || path.endsWith("/..")) { return ""; }
+    while (path.endsWith("/") && path.length > 1) { path = path.slice(0, path.length - 1); }
+    if (path === "/") { path = ""; }
+    return `${scheme}://${host}${portPart}${path}`;
+}
+
+/** Normalizes an audience identifier (URI via `normalizeResourceUri`, else lowercase without trailing `/`). */
+export function normalizeAudience(raw: string): string {
+    const trimmed = raw.trim();
+    if (trimmed === "") { return ""; }
+    const lower = trimmed.asciiLowerCase();
+    if (lower.startsWith("http://") || lower.startsWith("https://")) {
+        const norm = normalizeResourceUri(trimmed);
+        if (norm !== "") { return norm; }
+    }
+    return lower.withoutSuffix("/");
+}
+
+/** Strict RFC 8707 normalized audience equality. */
+export function audienceMatches(grantAudience: string, wantAudience: string): bool {
+    const g = normalizeAudience(grantAudience);
+    const w = normalizeAudience(wantAudience);
+    return w === "" ? g === "" : g === w;
+}
+
+/** Validates a server-side owner/person identifier: 1..128 bytes of `[A-Za-z0-9._:@-]`, no slashes or whitespace. */
+export function isValidOwner(s: string): bool {
+    if (s.byteLength === 0 || s.byteLength > 128) { return false; }
+    for (let i: i64 = 0; i < s.byteLength; i += 1) {
+        const b = s.byteAt(i);
+        const ok = (b >= 48u && b <= 57u) || (b >= 65u && b <= 90u) || (b >= 97u && b <= 122u)
+            || b === 45u || b === 46u || b === 58u || b === 64u || b === 95u;
+        if (!ok) { return false; }
+    }
+    return true;
+}
+
+/** Trims RAW and returns it when `isValidOwner`, else `""`. */
+export function sanitizeOwner(raw: string): string {
+    const clean = raw.trim();
+    return isValidOwner(clean) ? clean : "";
+}
+
+/** Parses `application/x-www-form-urlencoded` or flat JSON object payloads, flagging duplicate keys. */
+export function parseParamsStrict(body: string): ParsedParams {
+    let out = new Map<string, string>();
+    let duplicate = false;
+    const tr = body.trim();
+    if (tr === "") { return { params: out, duplicate: false }; }
+    if (tr.startsWith("{")) {
+        try {
+            const j = Json.parseUnique(tr);
+            if (j.isObject()) {
+                for (const k of j.keys()) {
+                    const v = j.field(k);
+                    out.set(k, v.kind === "null" ? "" : (v.kind === "string" ? v.text() : v.toString()));
+                }
+                return { params: out, duplicate: false };
+            }
+        } catch {
+            try {
+                const j2 = Json.parse(tr);
+                if (j2.isObject()) { return { params: out, duplicate: true }; }
+            } catch { /* Non-JSON payload falls through to form-urlencoded parser. */ }
+        }
+    }
+    for (const part of tr.split("&")) {
+        if (part === "") { continue; }
+        const eq = part.indexOf("=");
+        if (eq <= 0) { continue; }
+        const rawK = part.slice(0, eq);
+        const rawV = part.slice(eq + 1, part.length);
+        const k = Http.decode(rawK, true) ?? rawK;
+        const v = Http.decode(rawV, true) ?? rawV;
+        if (out.has(k)) { duplicate = true; }
+        out.set(k, v);
+    }
+    return { params: out, duplicate };
+}
+
+/** Parses URL query parameters from REQUEST, flagging duplicate keys. */
+export function parseQueryStrict(request: Http.Request): ParsedParams {
+    const q = request.path.indexOf("?");
+    if (q < 0) { return { params: new Map<string, string>(), duplicate: false }; }
+    return parseParamsStrict(request.path.slice(q + 1, request.path.length));
+}
+
+/** Extracts `(id, secret)` from HTTP Basic auth header (RFC 6749 §2.3.1). */
+export function basicAuthCreds(request: Http.Request): { id: string; secret: string } {
+    const auth = (Http.header(request.headers, "authorization") ?? "").trim();
+    if (!auth.asciiLowerCase().startsWith("basic ")) { return { id: "", secret: "" }; }
+    const b64 = auth.slice(6).trim();
+    if (b64 === "") { return { id: "", secret: "" }; }
+    const decoded = Text.base64Decode(b64);
+    if (decoded === undefined) { return { id: "", secret: "" }; }
+    const raw = string(decoded!);
+    const colon = raw.indexOf(":");
+    const rId = (colon >= 0 ? raw.slice(0, colon) : raw).trim();
+    if (rId === "") { return { id: "", secret: "" }; }
+    const rSec = colon >= 0 ? raw.slice(colon + 1) : "";
+    return { id: Http.decode(rId, true) ?? rId, secret: Http.decode(rSec, true) ?? rSec };
+}
+
+/** Extracts the bearer credential from an HTTP `Authorization` header value (case-insensitive per RFC 7235), or `""`. */
+export function extractBearerToken(auth: string): string {
+    if (auth.byteLength <= 7 || auth.byteSlice(0, 7).asciiLowerCase() !== "bearer ") { return ""; }
+    return auth.byteSlice(7, auth.byteLength).trim();
+}
+
+// --- RFC 7591 DCR & Token Response ---
+
+/** Validates an RFC 7591 client registration JSON BODY against POLICY. */
+export function validateRegistration(body: Json.Json, policy: RegistrationPolicy): ValidatedRegistration throws string {
+    if (policy.requirePublicAuthMethod) {
+        const method = body.field("token_endpoint_auth_method").text();
+        if (method !== "" && method !== "none") {
+            throw "Only public clients register: token_endpoint_auth_method none, with PKCE.";
+        }
+    }
+    let uris: Vec<string> = [];
+    for (const u of body.field("redirect_uris").list()) {
+        const rawUri = u.text();
+        const sUri = policy.rejectInvalidUri ? rawUri : rawUri.trim();
+        const ok = sUri !== "" && sUri.byteLength <= policy.maxUriBytes && isValidRedirectUri(sUri, policy.redirectPolicy);
+        if (!ok) {
+            if (policy.rejectInvalidUri) { throw `The redirect address ${rawUri} is not HTTPS.`; }
+            continue;
+        }
+        if (uris.length < policy.maxRedirects) { uris.push(sUri); }
+        else if (policy.rejectInvalidUri) {
+            throw `A client registers 1 to ${policy.maxRedirects} redirect addresses.`;
+        }
+    }
+    const deviceGrant = policy.allowEmptyRedirectsIfDeviceGrant
+        && body.field("grant_types").list().some(g => g.text() === DEVICE_GRANT);
+    if ((uris.length === 0 && !deviceGrant) || uris.length > policy.maxRedirects) {
+        throw `A client registers 1 to ${policy.maxRedirects} redirect addresses.`;
+    }
+    const rawName = body.field("client_name").text();
+    const trimmedName = rawName.trim();
+    const clientName = trimmedName !== ""
+        ? Text.clip(policy.rejectInvalidUri ? rawName : trimmedName, policy.maxNameBytes)
+        : policy.defaultName;
+    return { clientName, redirectUris: uris, deviceOnly: uris.length === 0 };
+}
+
+/** Serializes an RFC 7591 public client registration response as JSON. */
+export function registrationResponseJson(
+    clientId: string, clientName: string, redirectUris: Vec<string>,
+    grantTypes: Vec<string>, responseTypes: Vec<string>, issuedAtSec: i64 = 0
+): string {
+    const issued: Option<i64> = issuedAtSec > 0 ? issuedAtSec : undefined;
+    return JSON.stringify({
+        client_id: clientId,
+        client_id_issued_at: issued,
+        client_name: clientName,
+        redirect_uris: redirectUris,
+        token_endpoint_auth_method: "none",
+        grant_types: grantTypes,
+        response_types: responseTypes
+    });
+}
+
+/** Serializes an RFC 6749 / OIDC Bearer token response as JSON, omitting empty optional fields. */
+export function tokenResponseJson(
+    accessToken: string, expiresInSec: i64, refreshToken: string = "", scope: string = "", idToken: string = ""
+): string {
+    const refOpt: Option<string> = refreshToken !== "" ? refreshToken : undefined;
+    const scopeOpt: Option<string> = scope !== "" ? scope : undefined;
+    const idOpt: Option<string> = idToken !== "" ? idToken : undefined;
+    return JSON.stringify({
+        access_token: accessToken,
+        token_type: "Bearer",
+        expires_in: expiresInSec,
+        refresh_token: refOpt,
+        scope: scopeOpt,
+        id_token: idOpt
+    });
+}
+
+// --- Authorization Code Validation & Unified Refresh Decision Engine ---
+
+/** Validates an `AuthorizationCode` against client, redirect URI, PKCE S256 verifier, epoch, expiry, scope, and resource.
+ * Fail-closed on empty `clientId` or `redirectUri`. Returns `""` when valid, else `"invalid_grant"` or `"invalid_target"`. */
+export function validateAuthorizationCode(
+    code: AuthorizationCode, reqClientId: string, reqRedirectUri: string, verifier: string,
+    now: i64, currentEpoch: i64 = 0, reqResource: string = "", acceptedScopes: Vec<string> = [],
+    minVerifierLen: i64 = 32
+): string {
+    if (code.usedAtMs !== 0 || code.epoch !== currentEpoch || code.expiresAtMs <= now
+        || code.clientId === "" || code.clientId !== reqClientId
+        || code.redirectUri === "" || code.redirectUri !== reqRedirectUri
+        || !verifyPkceS256(verifier, code.challenge, minVerifierLen)) {
+        return "invalid_grant";
+    }
+    if (acceptedScopes.length > 0 && !isScopeAllowed(code.scope, acceptedScopes)) {
+        return "invalid_grant";
+    }
+    if (code.resource !== "" && reqResource !== "" && !audienceMatches(code.resource, reqResource)) {
+        return "invalid_target";
+    }
+    return "";
+}
+
+/** Fail-closed client binding check for refresh tokens: empty GRANTCLIENTID never matches.
+ * Empty REQCLIENTID matches only when ALLOWUNIDENTIFIED is explicitly enabled for public clients. */
+export function clientBindingMatches(
+    grantClientId: string, reqClientId: string, allowUnidentified: bool = false
+): bool {
+    return grantClientId !== "" && (grantClientId === reqClientId || (allowUnidentified && reqClientId === ""));
+}
+
+/** Evaluates a refresh token grant under OAuth 2.1 rotation and theft detection.
+ * Returns `"rotate"`, `"revoke_family"` (when an already-used token is replayed by its bound client), or `"invalid_grant"`. */
+export function evaluateRefresh(
+    usedAtMs: i64, expiresAtMs: i64, grantClientId: string, reqClientId: string, now: i64,
+    allowUnidentified: bool = false
+): string {
+    const bound = clientBindingMatches(grantClientId, reqClientId, allowUnidentified);
+    if (usedAtMs !== 0 && bound) { return "revoke_family"; }
+    if (usedAtMs !== 0 || expiresAtMs <= now || !bound) { return "invalid_grant"; }
+    return "rotate";
+}
+
+/** Evaluates a replayed spent refresh token against POLICY's same-boot retry grace window.
+ * Fails closed (`"revoke_family"`) on prior-boot replay, backward clock jump (`now < spent.at`),
+ * disabled grace window (`retryGraceMs <= 0`), or replay beyond `retryGraceMs`. */
+export function evaluateSpentReplay(
+    spent: SpentRefresh, grantClientId: string, reqClientId: string, grantRefreshExpiresAtMs: i64,
+    now: i64, bootMs: i64, policy: RefreshPolicy
+): string {
+    if (!clientBindingMatches(grantClientId, reqClientId, policy.allowUnidentifiedRefresh ?? false)) {
+        return "invalid_grant";
+    }
+    if ((spent.priorBoot ?? false) || spent.at < bootMs || policy.retryGraceMs <= 0
+        || now < spent.at || now - spent.at > policy.retryGraceMs) {
+        return "revoke_family";
+    }
+    if (grantRefreshExpiresAtMs < now) { return "invalid_grant"; }
+    return "grace_sibling";
+}
