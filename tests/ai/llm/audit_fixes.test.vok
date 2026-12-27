@@ -3,7 +3,7 @@
 
 // Regression and unit tests for the 2026-12-14 inference audit fixes and modular serving components:
 // - Prometheus label escaping, multi-replica OpenMetrics merging, and OTLP JSON span encoding
-// - Active-request host-RAM KV spill pool (spill, LRU eviction, restore, slot drop)
+// - Unified KV store (Card -> RAM -> File offload, LRU eviction, prefix sharing/fork, cancel/reset, restart cleanup, two cards)
 // - Multi-node cluster topology planning and GIZPP1 activation frame wire roundtrip
 // - Bit-exact 128x128 block-scaled FP8 packing (f8Packed with per-block scales)
 // - FP8 MoE pack_mma threshold at C=16/C=32 and automatic drafter discovery
@@ -21,7 +21,6 @@ import * as Plan from "../../../ai/llm/plan.vok";
 import * as Catalog from "../../../ai/llm/catalog.vok";
 import * as Kept from "../../../ai/llm/kept.vok";
 import * as Telemetry from "../../../ai/llm/telemetry.vok";
-import * as KvSpill from "../../../ai/llm/kvspill.vok";
 import * as DistInfer from "../../../ai/llm/dist_infer.vok";
 import * as Arch from "../../../ai/llm/arch.vok";
 import * as State from "../../../ai/llm/state.vok";
@@ -69,21 +68,170 @@ test("telemetry escapes labels, merges multi-replica metrics contiguously, and e
     expect(otlp.includes("\"parentSpanId\":\"00f067aa0ba902b7\"")).toBe(true);
 });
 
-test("kvspill spills, evicts LRU within budget, restores, and drops slots", () => {
-    let pool = new KvSpill.SpillPool(12);
-    expect(KvSpill.spillPage(pool, 0, 0, b"aaaa")).toBe(true);
-    expect(KvSpill.spillPage(pool, 0, 1, b"bbbb")).toBe(true);
-    expect(KvSpill.spillPage(pool, 1, 0, b"cccc")).toBe(true);
-    expect(KvSpill.spillStats(pool).bytes).toBe(12);
-    // 4th page triggers LRU eviction of (0, 0)
-    expect(KvSpill.spillPage(pool, 1, 1, b"dddd")).toBe(true);
-    expect(KvSpill.hasSpilledPage(pool, 0, 0)).toBe(false);
-    expect(KvSpill.hasSpilledPage(pool, 0, 1)).toBe(true);
-    expect(KvSpill.spillStats(pool).evictionsTotal).toBe(1);
-    const got = KvSpill.takeSpilledPage(pool, 0, 1);
-    expect(got !== undefined && got === b"bbbb").toBe(true);
-    expect(KvSpill.dropSlotSpills(pool, 1)).toBe(8);
-    expect(KvSpill.spillStats(pool).pages).toBe(0);
+test("unified KV store offloads Card -> RAM -> File, deduplicates shared/forked prefixes, cleans on restart, and spans two cards", () => {
+    const tmp = sys.makeTempDir("vok-kv-unified-");
+    try {
+        const dir = converted(tmp, "llama", Q.BF16);
+        const m = Model.loadOnDevice(dir, "cpu");
+        const kvDir = `${tmp}/kv`;
+        sys.makeDirectories(`${kvDir}/pages`);
+
+        // 1. Eviction order + running chat larger than card AND RAM continues from files + slot reuse + cancel.
+        let e = m.engine({ slots: 2, context: 64, drafts: 0, kvRamFloorBytes: 0, kvRamMaxBytes: 1 })!;
+        e.prefix.folder = kvDir;
+        e.kv.bytes = 1; // 1-byte synthetic page size in CPU test so kvRamMaxBytes=1 holds exactly 1 page in RAM.
+        e.device.refs = [1, 1, 1];
+        e.device.free = [];
+        e.device.pages[0] = [0, 1, 2];
+        e.device.maxPages = 4;
+        e.device.table = [0.0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        e.queue.turns[0].id = 101;
+        // First offload fits in RAM.
+        expect(Generate.spillActiveSlotPage(e, 0)).toBe(true);
+        expect(e.device.offload[0].get(0)!.place).toBe("ram");
+        expect(e.prefix.ram.bytes).toBe(1);
+        expect(e.prefix.ram.activeSpills).toBe(1);
+        // Second offload exceeds 1-page RAM cap -> demotes LRU page 0 from RAM to File, keeps page 1 in RAM.
+        expect(Generate.spillActiveSlotPage(e, 0)).toBe(true);
+        expect(e.device.offload[0].get(0)!.place).toBe("file");
+        expect(sys.exists(e.device.offload[0].get(0)!.file)).toBe(true);
+        expect(e.device.offload[0].get(1)!.place).toBe("ram");
+        expect(e.prefix.ram.activeDemotes).toBe(1);
+        expect(e.prefix.ram.bytes).toBe(1);
+        // Restoring page 0 from File succeeds and frees its active temp file.
+        const file0 = e.device.offload[0].get(0)!.file;
+        expect(Generate.restoreActiveSlotPage(e, 0, 0)).toBe(true);
+        expect(e.device.pages[0][0] >= 0).toBe(true);
+        expect(e.device.offload[0].has(0)).toBe(false);
+        expect(sys.exists(file0)).toBe(false);
+        expect(e.prefix.ram.activeRestores).toBe(1);
+        // Cancel / reset drops remaining RAM/File offload and allows clean slot reuse.
+        e.reset(0);
+        expect(e.device.offload[0].size()).toBe(0);
+        expect(e.prefix.ram.activePages).toBe(0);
+        expect(e.prefix.ram.bytes).toBe(0);
+
+        // 1b. Direct Card -> File offload when RAM floor leaves no room, and kept-before-active eviction order.
+        e.prefix.ram.maxBytes = 1024;
+        e.prefix.ram.floorBytes = 1000;
+        e.device.refs = [1, 1];
+        e.device.free = [];
+        e.device.pages[0] = [0, 1];
+        expect(Kept.putActivePage(e, 0, 0, 0, 0, 500)).toBe(true);
+        expect(e.device.offload[0].get(0)!.place).toBe("file");
+        expect(Kept.takeActivePage(e, 0, 0, 0)).toBe(true);
+        e.prefix.ram.floorBytes = 0;
+        e.reset(0);
+
+        // 2. Prefix sharing & fork: two slots sharing the first PAGE tokens deduplicate to one RAM page.
+        let sharedTokens: Vec<i64> = [];
+        for (const i of range(0, 16)) { sharedTokens.push(10 + i); }
+        e.prefix.ram.maxBytes = 1024;
+        e.device.refs = [1, 1, 1, 1];
+        e.device.free = [];
+        e.device.pages[0] = [0, 1];
+        e.device.pages[1] = [2, 3];
+        e.queue.held[0] = sharedTokens;
+        e.queue.held[1] = sharedTokens;
+        expect(Generate.spillActiveSlotPage(e, 0)).toBe(true);
+        expect(Generate.spillActiveSlotPage(e, 1)).toBe(true);
+        const k0 = e.device.offload[0].get(0)!.key;
+        const k1 = e.device.offload[1].get(0)!.key;
+        expect(k0).toBe(k1);
+        expect(k0.startsWith("active-")).toBe(false);
+        expect(e.prefix.ram.refs.get(k0)).toBe(2);
+        expect(e.prefix.ram.bytes).toBe(1);
+        // Cancelling slot 0 keeps slot 1's shared RAM page intact until slot 1 restores it.
+        e.reset(0);
+        expect(e.prefix.ram.refs.get(k0)).toBe(1);
+        expect(Generate.restoreActiveSlotPage(e, 1, 0)).toBe(true);
+        expect(e.prefix.ram.bytes).toBe(0);
+        e.reset(1);
+
+        // 2b. LoRA isolation: a LoRA slot never aliases a base-model radix key in RAM or disk.
+        e.device.refs = [1, 1, 1, 1];
+        e.device.free = [];
+        e.device.pages[0] = [0, 1];
+        e.device.pages[1] = [2, 3];
+        e.queue.held[0] = sharedTokens;
+        e.queue.held[1] = sharedTokens;
+        e.lora.made[0] = State.NO_LORA;
+        e.lora.made[1] = 0; // active LoRA index 0
+        expect(Generate.spillActiveSlotPage(e, 0)).toBe(true);
+        expect(Generate.spillActiveSlotPage(e, 1)).toBe(true);
+        const baseKey = e.device.offload[0].get(0)!.key;
+        const loraKey = e.device.offload[1].get(0)!.key;
+        expect(baseKey !== loraKey).toBe(true);
+        expect(loraKey.startsWith("active-")).toBe(true);
+        e.lora.made[1] = State.NO_LORA;
+        e.reset(0);
+        e.reset(1);
+
+        // 2c. Store.trim never unlinks a pinned active-slot offloaded file, and kvSpillBytes=0 disables active offload.
+        const pinRoot = `${tmp}/trim-root`;
+        const pinKv = `${pinRoot}/kv/m0`;
+        sys.makeDirectories(`${pinKv}/pages`);
+        e.prefix.folder = pinKv;
+        e.prefix.ram.maxBytes = 1024;
+        e.prefix.ram.floorBytes = 1000;
+        e.device.refs = [1, 1]; e.device.free = []; e.device.pages[0] = [0, 1]; e.queue.held[0] = [];
+        expect(Kept.putActivePage(e, 0, 0, 0, 0, 500)).toBe(true);
+        const pinnedFile = e.device.offload[0].get(0)!.file;
+        expect(sys.exists(pinnedFile)).toBe(true);
+        void Store.trim(0, pinRoot);
+        expect(sys.exists(pinnedFile)).toBe(true);
+        e.reset(0);
+        expect(sys.exists(pinnedFile)).toBe(false);
+        e.prefix.folder = kvDir;
+        e.prefix.ram.floorBytes = 0;
+
+        let eOff = m.engine({ slots: 1, context: 64, drafts: 0, kvSpillBytes: 0 })!;
+        eOff.device.refs = [1, 1]; eOff.device.free = []; eOff.device.pages[0] = [0, 1];
+        expect(Generate.spillActiveSlotPage(eOff, 0)).toBe(false);
+        eOff.close();
+
+        // 3. Restart crash cleanup: first touch of a KV folder cleans stale active-<dead-pid>-* and same-PID different-RUN (PID 1 container) files while keeping current RUN.
+        const restartDir = `${tmp}/restart-kv`;
+        sys.makeDirectories(`${restartDir}/pages`);
+        const deadFile = `${restartDir}/pages/active-99999999-deadrun-0-0-0`;
+        const oldRunSamePid = `${restartDir}/pages/active-${sys.processId()}-oldrun000000-0-0-0`;
+        const liveFile = `${restartDir}/pages/active-${sys.processId()}-${State.RUN}-0-0-0`;
+        sys.replaceFile(deadFile, b"x");
+        sys.replaceFile(oldRunSamePid, b"z");
+        sys.replaceFile(liveFile, b"y");
+        e.prefix.folder = restartDir;
+        e.prefix.ram.floorBytes = 1000;
+        e.device.refs = [1, 1]; e.device.free = []; e.device.pages[0] = [0, 1]; e.queue.held[0] = sharedTokens;
+        expect(Kept.putActivePage(e, 0, 0, 0, 0, 500)).toBe(true);
+        expect(sys.exists(oldRunSamePid)).toBe(false);
+        expect(sys.exists(liveFile)).toBe(true);
+        if (sys.exists("/proc")) { expect(sys.exists(deadFile)).toBe(false); }
+        e.reset(0);
+        e.prefix.folder = kvDir;
+        e.prefix.ram.floorBytes = 0;
+        try { sys.unlink(liveFile); } catch {}
+        try { sys.unlink(deadFile); } catch {}
+
+        // 4. Two cards (pipeline stages): spill, restore, and reset stay synchronized across root and stage 1.
+        let e2 = m.engine({ slots: 2, context: 64, drafts: 0, kvRamFloorBytes: 0, kvRamMaxBytes: 1024 })!;
+        e2.prefix.folder = kvDir;
+        e2.kv.bytes = 1;
+        e.device.refs = [1, 1]; e.device.free = []; e.device.pages[0] = [0, 1]; e.queue.held[0] = sharedTokens;
+        e2.device.refs = [1, 1]; e2.device.free = []; e2.device.pages[0] = [0, 1]; e2.queue.held[0] = sharedTokens;
+        e.stages = [e2];
+        expect(Generate.spillActiveSlotPage(e, 0)).toBe(true);
+        expect(e.device.offload[0].has(0)).toBe(true);
+        expect(e.stages[0].device.offload[0].has(0)).toBe(true);
+        expect(e.stages[0].device.offload[0].get(0)!.key).toBe(`${e.device.offload[0].get(0)!.key}-1`);
+        expect(Generate.restoreActiveSlotPage(e, 0, 0)).toBe(true);
+        expect(e.device.offload[0].size()).toBe(0);
+        expect(e.stages[0].device.offload[0].size()).toBe(0);
+        e.stages = [];
+        e2.close();
+        e.close();
+    } finally {
+        try { sys.removeTree(tmp); } catch { /* cleanup temp fixture */ }
+    }
 });
 
 test("dist_infer plans multi-node topology and roundtrips GIZPP1 activation frames", () => {
@@ -215,7 +363,7 @@ test("active KV spill frees VRAM pages in makeRoom without length truncation and
     try {
         const dir = converted(tmp, "llama", Q.BF16);
         const m = Model.loadOnDevice(dir, "cpu");
-        let e = m.engine({ slots: 1, context: 64, kvSpillBytes: 1_048_576 })!;
+        let e = m.engine({ slots: 1, context: 64, kvRamFloorBytes: 0, kvRamMaxBytes: 1_048_576 })!;
         // Simulate a saturated 2-page GPU KV pool held by a single active slot (slot 0).
         e.device.refs = [1, 1];
         e.device.free = [];
@@ -225,24 +373,25 @@ test("active KV spill frees VRAM pages in makeRoom without length truncation and
         e.queue.turns[0].id = 101;
         let prog: Vec<State.Progress> = [];
         Generate.makeRoom(e, prog);
-        // Must spill logical page 0 to host RAM, mark device.table[0] = -1, and free physical page 0 instead of terminating with end="length".
+        // Must offload logical page 0 to host RAM, mark device.table[0] = -1, and free physical page 0 instead of terminating with end="length".
         expect(prog.length).toBe(0);
         expect(e.device.free.length).toBe(1);
         expect(e.device.pages[0][0]).toBe(-1);
         expect(e.device.table[0]).toBe(-1.0);
-        expect(e.device.spilledPages[0].length).toBe(1);
-        expect(KvSpill.spillStats(e.device.spill).spillsTotal).toBe(1);
+        expect(e.device.offload[0].size()).toBe(1);
+        expect(e.prefix.ram.activeSpills).toBe(1);
         // Restoring logical page 0 pops the free page back into device.pages[0][0] and updates device.table[0].
         expect(Generate.restoreActiveSlotPage(e, 0, 0)).toBe(true);
         expect(e.device.pages[0][0] >= 0).toBe(true);
         expect(e.device.table[0]).toBe(f64(e.device.pages[0][0]));
-        expect(e.device.spilledPages[0].length).toBe(0);
-        expect(KvSpill.spillStats(e.device.spill).restoresTotal).toBe(1);
-        // Spill again and verify Engine.reset(0) drops all spilled pages for slot 0.
+        expect(e.device.offload[0].size()).toBe(0);
+        expect(e.prefix.ram.activeRestores).toBe(1);
+        // Offload again and verify Engine.reset(0) drops all offloaded pages for slot 0.
         expect(Generate.spillActiveSlotPage(e, 0)).toBe(true);
-        expect(KvSpill.spillStats(e.device.spill).pages).toBe(1);
+        expect(e.prefix.ram.activePages).toBe(1);
         e.reset(0);
-        expect(KvSpill.spillStats(e.device.spill).pages).toBe(0);
+        expect(e.prefix.ram.activePages).toBe(0);
+        e.close();
     } finally {
         try { sys.removeTree(tmp); } catch { /* cleanup temp fixture */ }
     }

@@ -69,7 +69,7 @@ import {
     warmText
 } from "./generate.vok";
 import {readyIndex} from "./models/qwen4/indexer.vok";
-import {forgotten, nextStateMark, parked, pooled, readyCopies, restoreHost, save, saveHost, saveSwaMark, share, stateEvery} from "./kept.vok";
+import {forgotten, nextStateMark, parked, pooled, ramPoolFor, readyCopies, restoreHost, save, saveHost, saveSwaMark, share, stateEvery} from "./kept.vok";
 import {epExpertRange, tpQkvSlices} from "./parallel.vok";
 import {
     PREFILL_BUCKETS,
@@ -110,7 +110,6 @@ import {LIVE_CHANCE, cutDrafts, drawPicks, keepPicks, keepTopK, keepTops, readSe
 import * as DSpark from "./models/deepseek/dspark.vok";
 import {vocabularyOf} from "./grammar.vok";
 import * as Script from "./script.vok";
-import * as KvSpill from "./kvspill.vok";
 import * as DistInfer from "./dist_infer.vok";
 import {cpuLayers, cpuLogits, cpuNorm, cpuReplay, pleAccepted, pleSetup} from "./host.vok";
 import {
@@ -219,7 +218,7 @@ import {
     draftRows,
     widestInput,
     widestOutput
-    , Plan, Sent, RECORD_ROOM, WARM_ROOM, SPLIT_ROOM, STREAM_RESERVE, noLora, NO_RING, STALE_LORA, SETTLE_ROWS, Constraint } from "./state.vok";
+    , OffloadedPage, dropSlotOffloads, Plan, Sent, RECORD_ROOM, WARM_ROOM, SPLIT_ROOM, STREAM_RESERVE, noLora, NO_RING, STALE_LORA, SETTLE_ROWS, Constraint } from "./state.vok";
 import {PICTURE_SLACK} from "./vision.vok";
 import {visualPart} from "./vision.vok";
 export {PAGE, kvPlanName} from "./kvformat.vok";
@@ -390,6 +389,11 @@ export function Engine.close(self: mut Engine): void {
     self.flash.coldMoe = undefined;
     saveHeat(self);
     releaseRecordings(self); self.device.placed = -1;
+    for (const s of range(0, self.device.offload.length)) { dropSlotOffloads(self, s); }
+    if (self.device.activeTempDir !== "") {
+        try { sys.removeTree(self.device.activeTempDir); } catch { /* best-effort temp cleanup */ }
+        self.device.activeTempDir = "";
+    }
     csa2Close(self);
     // Flash's expert cache goes with the engine: the giver the card keeps (flashSetup) holds only the cell.
     const none: Vec<Buffer> = []; Memory.store(self.flash.chunks, none);
@@ -3471,15 +3475,16 @@ export type EngineOptions = {
     clusterNext?: string;
     /** Optional local TCP bind address `"HOST:PORT"` to serve this engine as a remote Pipeline-Parallel worker stage. */
     clusterListen?: string;
-    /** Optional host-RAM active KV spill budget in bytes (default: min((hostRoom - floor)/2, 32 GiB), or `VOK_KV_SPILL_GB`). */
+    /** Deprecated alias for `kvRamMaxBytes` (values <= 0 disable active-slot offload). */
     kvSpillBytes?: i64;
     /** Whether to split sliding-window attention layers into a fixed per-slot KV ring (`W_SWA_POOL`, default true on hybrid GPU models). */
     swaRing?: bool;
     /** Minimum host RAM to keep free before Tier-1 host-RAM KV cache spills to disk (default 8 GiB, or `VOK_KV_RAM_FLOOR_GB`). */
     kvRamFloorBytes?: i64;
-    /** Optional hard cap on Tier-1 host-RAM KV cache bytes (0: uncapped up to floor, or `VOK_KV_RAM_GB`). */
+    /** Optional hard cap on Tier-1 host-RAM KV cache bytes (0: uncapped up to floor, or `VOK_KV_RAM_GB`; `VOK_KV_SPILL_GB` is a deprecated alias). */
     kvRamMaxBytes?: i64;
 };
+const nextEngineId = Task.atomicGlobal("@vok/ai/llm engine_id");
 /** Parses a `"HOST:PORT"` cluster stage endpoint (re-exported for CLI `serve --cluster-listen`). */
 export function parseClusterEndpoint(spec: string): DistInfer.RemoteEndpoint throws string {
     return DistInfer.parseEndpoint(spec);
@@ -3760,19 +3765,7 @@ function makeEngine(self: Model, o: EngineOptions, down: mut Lean): Option<Engin
     if (fit.cpuExpertRatio > 0.0) {
         execPlan.layers = layerPlansFor(a, execPlan.backend, o.exact ?? false, fit.cpuExpertRatio);
     }
-    const ramFloorEnv = sys.environment("VOK_KV_RAM_FLOOR_GB") ?? "";
-    const kvRamFloor = o.kvRamFloorBytes !== undefined
-        ? o.kvRamFloorBytes!
-        : (ramFloorEnv !== "" ? (parseByteSize(`${ramFloorEnv}G`) ?? DEFAULT_KV_RAM_FLOOR) : DEFAULT_KV_RAM_FLOOR);
-    const ramMaxEnv = sys.environment("VOK_KV_RAM_GB") ?? "";
-    const kvRamMax = o.kvRamMaxBytes !== undefined
-        ? o.kvRamMaxBytes!
-        : (ramMaxEnv !== "" ? (parseByteSize(`${ramMaxEnv}G`) ?? 0) : 0);
-    const spillEnv = sys.environment("VOK_KV_SPILL_GB") ?? "";
-    const spillHeadroom = Math.maxI64(0, Store.hostRoom() - kvRamFloor);
-    const defaultSpillBytes = o.kvSpillBytes !== undefined
-        ? o.kvSpillBytes!
-        : (spillEnv !== "" ? (parseByteSize(`${spillEnv}G`) ?? 0) : (gpu !== undefined ? Math.minI64(spillHeadroom / 2, 34_359_738_368) : 67_108_864));
+    const ramPool = ramPoolFor(o.kvRamFloorBytes, o.kvRamMaxBytes, o.kvSpillBytes, parseByteSize);
     const nextSpec = (o.clusterNext ?? sys.environment("VOK_CLUSTER_NEXT") ?? "").trim();
     const remoteNext: Option<DistInfer.RemoteEndpoint> = nextSpec !== "" ? DistInfer.parseEndpoint(nextSpec) : undefined;
     let e: Engine = {
@@ -3799,8 +3792,9 @@ function makeEngine(self: Model, o: EngineOptions, down: mut Lean): Option<Engin
             csa2Fp8: a.oLoraRank > 0 && !(o.exact ?? false) && (kv !== "" ? kv !== "16" && kv !== "16/16" : context >= 65536),
             refs: [],
             owed: 0,
-            spill: KvSpill.newSpillPool(defaultSpillBytes),
-            spilledPages: indices(slots).map((): Vec<i64> => []),
+            engineId: nextEngineId.fetchAdd(1),
+            activeTempDir: "",
+            offload: indices(slots).map((): Map<i64, OffloadedPage> => new Map<i64, OffloadedPage>()),
             swa: noSwa(),
             maxPages: (context + PAGE - 1) / PAGE,
             seen: new Map<string, i64>(),
@@ -3870,7 +3864,7 @@ function makeEngine(self: Model, o: EngineOptions, down: mut Lean): Option<Engin
         prefix: {
             kept: [], from: new Array(slots).fill(-1), rings: new Array(slots).fill(NO_RING),
             swaRings: new Array(slots).fill(NO_SWA_RING),
-            ram: newRamKvPool(kvRamFloor, kvRamMax),
+            ram: ramPool,
             ids: 0, reuse: o.prefix ?? true, folder: "?"
         },
         vocabulary: { pieces: [], order: [] },

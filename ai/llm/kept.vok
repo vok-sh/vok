@@ -15,7 +15,7 @@ import * as Memory from "vok/memory";
 import * as Task from "vok/task";
 import {native} from "vok/native";
 import {IoError, NOT_FOUND} from "vok/system";
-import {hexEncode, packF32s, unpackF32s, writeU64LE} from "vok/text";
+import {hexEncode, packF32s, parseI64, unpackF32s, writeU64LE} from "vok/text";
 import {Gpu, FileRead, Leaving} from "@vok/hw/gpu";
 import * as K from "@vok/hw/kernel";
 import {pleRestored, pleSaved} from "./models/qwen4/ple.vok";
@@ -23,9 +23,11 @@ import {ikRestored, ikSaved} from "./models/qwen4/indexer.vok";
 import {KV2_SINK, PAGE} from "./kvformat.vok";
 import {DELTA_CHUNK, DELTA_COLUMNS} from "./delta.vok";
 import {
+    DEFAULT_KV_RAM_FLOOR,
     Engine,
     Kept,
     NO_SWA_RING,
+    RamKvPool,
     SWA_EXTRA_BACK,
     Saved,
     SwaRing,
@@ -42,7 +44,10 @@ import {
     hostWidth,
     NO_LORA,
     NO_RING,
+    OffloadedPage,
+    RUN,
     Ring,
+    newRamKvPool,
     ringPositions,
     setBlockBounds,
     STALE_LORA,
@@ -52,13 +57,15 @@ import {
     pageLeft,
     pageNew,
     poolLayers,
+    releaseRamKey,
     replicaCount,
     replicaGet,
     replicaSet,
     stateLayers,
     stateSlotOf,
     stateWords,
-    stateful
+    stateful,
+    totalRamBytes
 } from "./state.vok";
 
 /** Whether the engine keeps keys and values in a pool of KV pages on a GPU (standard attention; MLA/CSA2 use W_MLA_KV). */
@@ -508,26 +515,36 @@ function restoreSwaToSlot(e: mut Engine, s: i64, k: Kept, keep: i64): bool {
         return true;
     } catch { return false; } finally { try { sys.closeFd(fd); } catch {} }
 }
+const spillDeprecationNoted = Task.atomicGlobal("@vok/ai/llm kv_spill_deprecated");
+/** Resolves unified host-RAM KV pool settings from options and `VOK_KV_RAM_FLOOR_GB` / `VOK_KV_RAM_GB` (with deprecated `VOK_KV_SPILL_GB` alias). */
+export function ramPoolFor(
+    floorOpt: Option<i64>, maxOpt: Option<i64>, spillOpt: Option<i64>, parseSize: (s: string) => Option<i64>
+): RamKvPool {
+    const floorEnv = sys.environment("VOK_KV_RAM_FLOOR_GB") ?? "";
+    const floor = floorOpt !== undefined
+        ? floorOpt!
+        : (floorEnv !== "" ? (parseSize(`${floorEnv}G`) ?? DEFAULT_KV_RAM_FLOOR) : DEFAULT_KV_RAM_FLOOR);
+    const maxEnv = sys.environment("VOK_KV_RAM_GB") ?? "";
+    const spillEnv = sys.environment("VOK_KV_SPILL_GB") ?? "";
+    if (maxEnv === "" && spillEnv !== "" && spillDeprecationNoted.compareExchange(0, 1)) {
+        sys.printError("vok: VOK_KV_SPILL_GB is deprecated; use VOK_KV_RAM_GB");
+    }
+    const spillCap = maxOpt === undefined && spillOpt !== undefined ? spillOpt! : -1;
+    const spillEnvVal = maxEnv === "" && spillEnv !== "" ? (parseSize(`${spillEnv}G`) ?? 0) : -1;
+    const off = (maxOpt === undefined && spillOpt !== undefined && spillOpt! <= 0)
+        || (maxOpt === undefined && spillOpt === undefined && spillEnvVal === 0);
+    const cap = maxOpt !== undefined
+        ? maxOpt!
+        : (spillCap > 0 ? spillCap : (maxEnv !== "" ? (parseSize(`${maxEnv}G`) ?? 0) : Math.maxI64(0, spillEnvVal)));
+    return newRamKvPool(floor, cap, off);
+}
 /** Whether kept chat `k` holds its global KV pages in Tier-1 host RAM. */
 export function inRam(k: Kept): bool {
     return !inPool(k) && k.file === ""
         && ((k.ramPages ?? []).length > 0 || k.stages.some(y => (y.ramPages ?? []).length > 0));
 }
 function ramReleaseStage(e: mut Engine, k: Kept): void {
-    const keys = k.ramPages ?? [];
-    for (const key of keys) {
-        const cur = (e.prefix.ram.refs.get(key) ?? 0) - 1;
-        if (cur <= 0) {
-            e.prefix.ram.refs.delete(key);
-            const buf = e.prefix.ram.pages.get(key);
-            if (buf !== undefined) {
-                e.prefix.ram.bytes = Math.maxI64(0, e.prefix.ram.bytes - buf!.length);
-                e.prefix.ram.pages.delete(key);
-            }
-        } else {
-            e.prefix.ram.refs.set(key, cur);
-        }
-    }
+    for (const key of (k.ramPages ?? [])) { releaseRamKey(e.prefix.ram, key); }
     const swaB = swaSnapBytes(k.swa ?? []);
     if (swaB > 0) { e.prefix.ram.bytes = Math.maxI64(0, e.prefix.ram.bytes - swaB); }
 }
@@ -551,28 +568,304 @@ function leastUsedRam(e: Engine, excludeId: i64 = -1): i64 {
     }
     return at;
 }
-/** Ensures `needBytes` can be placed in Tier-1 host RAM without breaching `ram.maxBytes` or leaving less than
- * `ram.floorBytes` (default 8 GiB) of host RAM available; demotes LRU Tier-1 chats to Tier-2 disk first. */
+/** Ensures `needBytes` can be placed in Tier-1 host RAM across root and replicas without breaching `ram.maxBytes` or
+ * leaving less than `ram.floorBytes` (default 8 GiB) available; demotes LRU kept chats first, then active offloaded pages. */
 export function ensureRamRoom(
-    e: mut Engine, needBytes: i64, excludeId: i64 = -1, availOverride: i64 = -1
+    e: mut Engine, needBytes: i64, excludeId: i64 = -1, availOverride: i64 = -1,
+    protectKeys: Option<Map<string, bool>> = undefined
 ): bool {
     if (needBytes <= 0) { return true; }
     const ram = e.prefix.ram;
     if (ram.maxBytes > 0 && needBytes > ram.maxBytes) { return false; }
     const avail = availOverride >= 0 ? availOverride : Store.hostRoom();
     let freed: i64 = 0;
-    while ((ram.maxBytes > 0 && e.prefix.ram.bytes + needBytes > ram.maxBytes)
+    while ((ram.maxBytes > 0 && totalRamBytes(e) + needBytes > ram.maxBytes)
         || (avail + freed - needBytes < ram.floorBytes)) {
+        const before = totalRamBytes(e);
         const victim = leastUsedRam(e, excludeId);
-        if (victim < 0) { return false; }
-        const before = e.prefix.ram.bytes;
-        demoteRamToDisk(e, victim);
-        const delta = Math.maxI64(0, before - e.prefix.ram.bytes);
+        let moved = false;
+        if (victim >= 0) {
+            moved = demoteRamToDisk(e, victim);
+        } else {
+            moved = demoteActiveRamPage(e, protectKeys);
+        }
+        const delta = Math.maxI64(0, before - totalRamBytes(e));
         freed += delta;
-        if (delta === 0) { break; }
+        if (!moved) { break; }
     }
-    return (ram.maxBytes <= 0 || e.prefix.ram.bytes + needBytes <= ram.maxBytes)
+    return (ram.maxBytes <= 0 || totalRamBytes(e) + needBytes <= ram.maxBytes)
         && (avail + freed - needBytes >= ram.floorBytes);
+}
+/** Backing folder for active-slot offloaded KV page files: root's `Store.KV` model folder, or a per-engine temp folder when unpooled. */
+function activeFolder(e: mut Engine): string {
+    const f = folderOf(e);
+    if (f !== "") { return f; }
+    if (e.device.activeTempDir !== "") { return e.device.activeTempDir; }
+    const made = Cache.folder(`${Store.KV.folder}/active-${sys.processId()}-${RUN}-${e.device.engineId}/pages`);
+    if (made === "") { return ""; }
+    e.device.activeTempDir = made.slice(0, made.length - 6);
+    return e.device.activeTempDir;
+}
+/** Content-addressed radix page key for base-model (`NO_LORA`) complete 16-token pages, else a unique per-engine active key. */
+function activePageKey(root: Engine, slot: i64, logicalPage: i64, stage: i64 = 0): string {
+    const held = slot >= 0 && slot < root.queue.held.length ? root.queue.held[slot] : [];
+    const baseModel = slot >= 0 && slot < root.lora.made.length && root.lora.made[slot] === NO_LORA;
+    const base = baseModel && held.length >= (logicalPage + 1) * PAGE
+        ? pageNames(held, root.long[slot], logicalPage + 1)[logicalPage]
+        : `active-${sys.processId()}-${RUN}-${root.device.engineId}-${slot}-${logicalPage}`;
+    return staged(base, stage);
+}
+/** Publishes active KV page `blob` under root's `Store.KV` folder (reusing an existing radix file when present); returns path or `""`. */
+function publishActivePageFile(root: mut Engine, key: string, blob: bytes): string {
+    const folder = activeFolder(root);
+    if (folder === "") { return ""; }
+    if (!key.startsWith("active-")) {
+        const existing = Store.again(folder, key);
+        if (existing !== "") { return existing; }
+    }
+    const path = `${folder}/pages/${key}`;
+    if (!Cache.publish(path, (fd): void throws string => Cache.writeAll(fd, blob))) { return ""; }
+    if (!key.startsWith("active-")) {
+        let present = filedNames(folder);
+        present.set(key, true);
+    }
+    const count = Store.filedBy();
+    count.store(count.load() + blob.length);
+    Store.wrote(blob.length);
+    return path;
+}
+/** Demotes the least-recently-used active-slot KV page across root and replicas from Tier-1 RAM to Tier-2 disk files. */
+function demoteActiveRamPage(root: mut Engine, protectKeys: Option<Map<string, bool>> = undefined): bool {
+    let victimStage: i64 = -1; let victimSlot: i64 = -1; let victimLp: i64 = -1; let victimTick: i64 = 1 << 62;
+    let victim: Option<OffloadedPage> = undefined;
+    const reps = replicaCount(root);
+    for (const stage of range(0, 1 + reps)) {
+        const x = stage === 0 ? root : replicaGet(root, stage - 1);
+        for (const s of range(0, x.device.offload.length)) {
+            for (const [lp, entry] of x.device.offload[s]) {
+                if (entry.place !== "ram") { continue; }
+                if (protectKeys !== undefined && protectKeys!.has(entry.key)) { continue; }
+                const tick = x.prefix.ram.used.get(entry.key) ?? 0;
+                if (tick < victimTick) {
+                    victimTick = tick; victimStage = stage; victimSlot = s; victimLp = lp; victim = entry;
+                }
+            }
+        }
+    }
+    if (victim === undefined || victimSlot < 0 || victimStage < 0) { return false; }
+    const v = victim!;
+    const blob = victimStage === 0
+        ? root.prefix.ram.pages.get(v.key)
+        : replicaGet(root, victimStage - 1).prefix.ram.pages.get(v.key);
+    if (blob === undefined) { return false; }
+    Store.pinKv(v.key);
+    const path = publishActivePageFile(root, v.key, blob!);
+    if (path === "") { Store.unpinKv(v.key); return false; }
+    if (victimStage === 0) {
+        root.device.offload[victimSlot].set(victimLp, { place: "file", key: v.key, file: path, size: v.size });
+        releaseRamKey(root.prefix.ram, v.key);
+        root.prefix.ram.activeDemotes += 1;
+    } else {
+        let sub = replicaGet(root, victimStage - 1);
+        sub.device.offload[victimSlot].set(victimLp, { place: "file", key: v.key, file: path, size: v.size });
+        releaseRamKey(sub.prefix.ram, v.key);
+        sub.prefix.ram.activeDemotes += 1;
+        replicaSet(root, victimStage - 1, sub);
+    }
+    return true;
+}
+function releaseOffloadEntry(x: mut Engine, entry: OffloadedPage): void {
+    if (entry.place === "ram") {
+        releaseRamKey(x.prefix.ram, entry.key);
+    } else if (entry.place === "file") {
+        Store.unpinKv(entry.key);
+        if (entry.file !== "" && entry.key.startsWith("active-")) {
+            try { sys.unlink(entry.file); } catch { /* vanishing temp file */ }
+        }
+    }
+    x.prefix.ram.activePages = Math.maxI64(0, x.prefix.ram.activePages - 1);
+}
+/** Resolves an active offloaded file path safely across `taken/` and `pages/` even under concurrent `Store.again` renames. */
+function openActiveFile(folder: string, entry: OffloadedPage): i64 {
+    if (!entry.key.startsWith("active-") && folder !== "" && folder !== "?") {
+        for (const p of [`${folder}/taken/${entry.key}`, `${folder}/pages/${entry.key}`]) {
+            try {
+                const fd = sys.openFd(p, 0, 0);
+                Store.take(p);
+                return fd;
+            } catch { /* try next candidate path */ }
+        }
+        // Retry taken/ once in case a concurrent Store.again renamed pages/ -> taken/ between probes.
+        try {
+            const p = `${folder}/taken/${entry.key}`;
+            const fd = sys.openFd(p, 0, 0);
+            Store.take(p);
+            return fd;
+        } catch { /* fall through to entry.file */ }
+    }
+    if (entry.file === "") { return -1; }
+    try { return sys.openFd(entry.file, 0, 0); } catch { return -1; }
+}
+/** Moves active slot `slot`'s resident page `(logicalPage, physPage)` on stage `stage` (`0`: root, `1+`: replica) off
+ * the card into RAM, or directly to File when RAM is full. Uses root's shared budget, tokens, LoRA state, and folder. */
+export function putActivePage(
+    root: mut Engine, slot: i64, logicalPage: i64, physPage: i64, stage: i64 = 0, availOverride: i64 = -1
+): bool {
+    if (root.prefix.ram.offloadDisabled) { return false; }
+    const target = stage === 0 ? root : replicaGet(root, stage - 1);
+    if (slot < 0 || slot >= target.device.offload.length) { return false; }
+    const gpu = target.model.gpu;
+    const size = gpu !== undefined && target.device.work.length > W_POOL ? pageBytes(target) : Math.maxI64(1, pageBytes(target));
+    if (size <= 0) { return false; }
+    const blob = gpu !== undefined && target.device.work.length > W_POOL
+        ? gpu!.downloadBytes(target.device.work[W_POOL], size, physPage * size)
+        : new Array(size).fill(0u);
+    const key = activePageKey(root, slot, logicalPage, stage);
+    const alreadyInRam = target.prefix.ram.pages.has(key);
+    const need = alreadyInRam ? 0 : blob.length;
+    let placed: Option<OffloadedPage> = undefined;
+    if (ensureRamRoom(root, need, -1, availOverride)) {
+        if (stage === 0) {
+            if (!root.prefix.ram.pages.has(key)) {
+                root.prefix.ram.pages.set(key, blob);
+                root.prefix.ram.bytes += blob.length;
+            }
+            root.prefix.ram.refs.set(key, (root.prefix.ram.refs.get(key) ?? 0) + 1);
+            root.prefix.ram.clock += 1;
+            root.prefix.ram.used.set(key, root.prefix.ram.clock);
+            root.prefix.ram.activePages += 1;
+            root.prefix.ram.activeSpills += 1;
+        } else {
+            let sub = replicaGet(root, stage - 1);
+            if (!sub.prefix.ram.pages.has(key)) {
+                sub.prefix.ram.pages.set(key, blob);
+                sub.prefix.ram.bytes += blob.length;
+            }
+            sub.prefix.ram.refs.set(key, (sub.prefix.ram.refs.get(key) ?? 0) + 1);
+            sub.prefix.ram.clock += 1;
+            sub.prefix.ram.used.set(key, sub.prefix.ram.clock);
+            sub.prefix.ram.activePages += 1;
+            sub.prefix.ram.activeSpills += 1;
+            replicaSet(root, stage - 1, sub);
+        }
+        placed = { place: "ram", key: key, file: "", size: blob.length };
+    } else {
+        Store.pinKv(key);
+        const path = publishActivePageFile(root, key, blob);
+        if (path === "") { Store.unpinKv(key); return false; }
+        if (stage === 0) {
+            root.prefix.ram.activeDemotes += 1;
+            root.prefix.ram.activePages += 1;
+            root.prefix.ram.activeSpills += 1;
+        } else {
+            let sub = replicaGet(root, stage - 1);
+            sub.prefix.ram.activeDemotes += 1;
+            sub.prefix.ram.activePages += 1;
+            sub.prefix.ram.activeSpills += 1;
+            replicaSet(root, stage - 1, sub);
+        }
+        placed = { place: "file", key: key, file: path, size: blob.length };
+    }
+    if (stage === 0) {
+        const prev = root.device.offload[slot].get(logicalPage);
+        if (prev !== undefined) { releaseOffloadEntry(root, prev!); }
+        root.device.offload[slot].set(logicalPage, placed!);
+    } else {
+        let sub = replicaGet(root, stage - 1);
+        const prev = sub.device.offload[slot].get(logicalPage);
+        if (prev !== undefined) { releaseOffloadEntry(sub, prev!); }
+        sub.device.offload[slot].set(logicalPage, placed!);
+        replicaSet(root, stage - 1, sub);
+    }
+    return true;
+}
+/** Cancels a newly stored active offload entry on stage `stage` (used to roll back partial multi-GPU offloads). */
+export function discardActivePage(root: mut Engine, slot: i64, logicalPage: i64, stage: i64 = 0): void {
+    if (stage === 0) {
+        const prev = slot >= 0 && slot < root.device.offload.length ? root.device.offload[slot].get(logicalPage) : undefined;
+        if (prev !== undefined) {
+            releaseOffloadEntry(root, prev!);
+            root.device.offload[slot].delete(logicalPage);
+        }
+    } else {
+        let sub = replicaGet(root, stage - 1);
+        const prev = slot >= 0 && slot < sub.device.offload.length ? sub.device.offload[slot].get(logicalPage) : undefined;
+        if (prev !== undefined) {
+            releaseOffloadEntry(sub, prev!);
+            sub.device.offload[slot].delete(logicalPage);
+            replicaSet(root, stage - 1, sub);
+        }
+    }
+}
+/** Restores active slot `slot`'s offloaded `logicalPage` on stage `stage` from RAM or File back into `physPage`. */
+export function takeActivePage(root: mut Engine, slot: i64, logicalPage: i64, physPage: i64, stage: i64 = 0): bool {
+    const target = stage === 0 ? root : replicaGet(root, stage - 1);
+    if (slot < 0 || slot >= target.device.offload.length) { return false; }
+    const entry = target.device.offload[slot].get(logicalPage);
+    if (entry === undefined) { return false; }
+    const v = entry!;
+    const gpu = target.model.gpu;
+    const onGpu = gpu !== undefined && target.device.work.length > W_POOL;
+    const size = pageBytes(target);
+    if (v.place === "ram") {
+        const blob = target.prefix.ram.pages.get(v.key);
+        if (blob === undefined) { return false; }
+        if (onGpu) {
+            if (blob!.length !== size) { return false; }
+            gpu!.writeBytes(target.device.work[W_POOL], blob!, physPage * size);
+        }
+        if (stage === 0) {
+            releaseRamKey(root.prefix.ram, v.key);
+            root.prefix.ram.activeRestores += 1;
+            root.prefix.ram.activePages = Math.maxI64(0, root.prefix.ram.activePages - 1);
+            root.device.offload[slot].delete(logicalPage);
+        } else {
+            let sub = replicaGet(root, stage - 1);
+            releaseRamKey(sub.prefix.ram, v.key);
+            sub.prefix.ram.activeRestores += 1;
+            sub.prefix.ram.activePages = Math.maxI64(0, sub.prefix.ram.activePages - 1);
+            sub.device.offload[slot].delete(logicalPage);
+            replicaSet(root, stage - 1, sub);
+        }
+        return true;
+    }
+    if (v.place === "file") {
+        const folder = root.prefix.folder !== "?" && root.prefix.folder !== "" ? root.prefix.folder : root.device.activeTempDir;
+        const fd = openActiveFile(folder, v);
+        if (fd < 0) { return false; }
+        let ok = false;
+        try {
+            if (onGpu) {
+                if (sys.statFd(fd).size === size) {
+                    gpu!.readFiles([{ fd: fd, buffer: target.device.work[W_POOL], at: physPage * size, offset: 0, size: size }])!;
+                    gpu!.awaitCopies();
+                    Store.moved(Store.FROM_FILES, size);
+                    ok = true;
+                }
+            } else {
+                const data = sys.readFd(fd, v.size, 0);
+                ok = data.length === v.size;
+            }
+        } catch { ok = false; } finally { try { sys.closeFd(fd); } catch { /* closing read fd */ } }
+        if (!ok) { return false; }
+        Store.unpinKv(v.key);
+        if (v.key.startsWith("active-") && v.file !== "") { try { sys.unlink(v.file); } catch { /* already gone */ } }
+        if (stage === 0) {
+            root.queue.restores += 1;
+            root.prefix.ram.activeRestores += 1;
+            root.prefix.ram.activePages = Math.maxI64(0, root.prefix.ram.activePages - 1);
+            root.device.offload[slot].delete(logicalPage);
+        } else {
+            let sub = replicaGet(root, stage - 1);
+            sub.queue.restores += 1;
+            sub.prefix.ram.activeRestores += 1;
+            sub.prefix.ram.activePages = Math.maxI64(0, sub.prefix.ram.activePages - 1);
+            sub.device.offload[slot].delete(logicalPage);
+            replicaSet(root, stage - 1, sub);
+        }
+        return true;
+    }
+    return false;
 }
 function toRamStage(
     x: mut Engine, y: Kept, names: Names, stage: i64
@@ -600,6 +893,8 @@ function toRamStage(
     }
     for (const key of allKeys) {
         x.prefix.ram.refs.set(key, (x.prefix.ram.refs.get(key) ?? 0) + 1);
+        x.prefix.ram.clock += 1;
+        x.prefix.ram.used.set(key, x.prefix.ram.clock);
     }
     let marks: Vec<Saved> = [];
     for (const m0 of y.marks) {
@@ -624,8 +919,9 @@ export function toRam(e: mut Engine, i: i64, availOverride: i64 = -1): bool {
     const reps = replicaCount(e);
     let ats: Vec<i64> = []; for (const m of k0.marks) { ats.push(m.at); }
     const names = named(k0.tokens, k0.long, k0.pages.length, ats);
-    // Estimate exact net-new host-RAM bytes needed (deduping pages already resident in e.prefix.ram.pages).
+    // Estimate exact net-new host-RAM bytes needed (deduping pages already resident in e.prefix.ram.pages) and protect those keys from active eviction.
     let needBytes: i64 = 0;
+    let protect = new Map<string, bool>();
     for (const stage of range(0, 1 + reps)) {
         const x = stage === 0 ? e : replicaGet(e, stage - 1);
         const y = stage === 0 ? k0 : k0.stages[stage - 1];
@@ -633,7 +929,7 @@ export function toRam(e: mut Engine, i: i64, availOverride: i64 = -1): bool {
         const r = stateLayers(x.model.arch);
         for (const j of range(0, y.pages.length)) {
             const key = staged(names.pages[j], stage);
-            if (!x.prefix.ram.pages.has(key)) { needBytes += size; }
+            if (!x.prefix.ram.pages.has(key)) { needBytes += size; } else { protect.set(key, true); }
         }
         if (r > 0) {
             for (const m of y.marks) {
@@ -641,7 +937,7 @@ export function toRam(e: mut Engine, i: i64, availOverride: i64 = -1): bool {
             }
         }
     }
-    if (!ensureRamRoom(e, needBytes, id, availOverride)) { return false; }
+    if (!ensureRamRoom(e, needBytes, id, availOverride, protect)) { return false; }
     const cur = keptOf(e, id);
     if (cur < 0 || !inPool(e.prefix.kept[cur])) { return false; }
     const k = e.prefix.kept[cur];
@@ -830,14 +1126,13 @@ function part(e: mut Engine, s: i64, tokens: Vec<i64>, takeSwaMarks: bool = true
         id: -1, tokens: tokens, long: e.long[s], lora: e.lora.made[s], common: false, marks: [], pages: [], ramPages: [], swa: [], keys: [], values: [], means: [],
         used: e.queue.steps, stages: [], file: ""
     };
-    k.marks = heldToo(e, e.queue.marks[s].filter(m => m.at <= at));
     if (pooled(e)) {
         const slice = e.device.pages[s].slice(0, (at + PAGE - 1) / PAGE);
-        // Only retain resident pages in prefix cache; spilled (-1) slots cannot be shared in-place.
-        if (slice.every(p => p >= 0)) {
-            k.pages = slice;
-            for (const p of k.pages) { pageHeld(e, p); }
-        }
+        // Only retain resident pages in prefix cache; offloaded (-1) slots cannot be shared in-place.
+        if (!slice.every(p => p >= 0)) { return k; }
+        k.marks = heldToo(e, e.queue.marks[s].filter(m => m.at <= at));
+        k.pages = slice;
+        for (const p of k.pages) { pageHeld(e, p); }
         if (e.device.swa.active && at > 0) {
             let swas: Vec<SwaSnap> = [];
             if (takeSwaMarks && s < e.queue.swaMarks.length) {
@@ -849,13 +1144,16 @@ function part(e: mut Engine, s: i64, tokens: Vec<i64>, takeSwaMarks: bool = true
             if (tail !== undefined) { swas.push(tail!); }
             k.swa = swas;
         }
-    } else if (e.model.gpu === undefined) {
-        const layers = poolLayers(e);
-        for (const l of range(0, layers)) {
-            const width = hostWidth(e, l);
-            k.keys.push(e.host.keys[s * layers + l].slice(0, at * width));
-            k.values.push(e.host.values[s * layers + l].slice(0, at * width));
-            k.means.push(e.host.means[s * layers + l].slice(0, (at + PAGE - 1) / PAGE * 2 * width));
+    } else {
+        k.marks = heldToo(e, e.queue.marks[s].filter(m => m.at <= at));
+        if (e.model.gpu === undefined) {
+            const layers = poolLayers(e);
+            for (const l of range(0, layers)) {
+                const width = hostWidth(e, l);
+                k.keys.push(e.host.keys[s * layers + l].slice(0, at * width));
+                k.values.push(e.host.values[s * layers + l].slice(0, at * width));
+                k.means.push(e.host.means[s * layers + l].slice(0, (at + PAGE - 1) / PAGE * 2 * width));
+            }
         }
     }
     return k;
@@ -908,7 +1206,8 @@ function keptSame(e: Engine, tokens: Vec<i64>, long: bool, lora: i64): i64 {
  * values made under a LoRA are that LoRA's (Kept.lora); those of a LoRA of before (STALE_LORA) are no one's. */
 export function vacate(e: mut Engine, s: i64): void {
     const held = e.queue.held[s]; let ring: Ring = NO_RING; let swaRing: SwaRing = NO_SWA_RING;
-    if (e.lora.made[s] !== STALE_LORA && stores(e) && held.length > 0 && held.length === e.lengths[s]) {
+    const hasOffload = pooled(e) && s < e.device.offload.length && e.device.offload[s].size() > 0;
+    if (!hasOffload && e.lora.made[s] !== STALE_LORA && stores(e) && held.length > 0 && held.length === e.lengths[s]) {
         const marks = e.queue.marks[s];
         const at = !stateful(e.model.arch) ? held.length : marks.length > 0 ? marks[marks.length - 1].at : 0;
         const tokens = held.slice(0, at);
@@ -937,6 +1236,11 @@ export function vacate(e: mut Engine, s: i64): void {
  * unless one holds the same. */
 export function share(e: mut Engine, s: i64, head: i64): void {
     if (!stores(e) || e.lora.made[s] !== NO_LORA || e.queue.held[s].length !== e.lengths[s]) { return; }
+    if (pooled(e)) {
+        const need = (head + PAGE - 1) / PAGE;
+        if (s >= e.device.pages.length || e.device.pages[s].length < need) { return; }
+        for (const lp of range(0, need)) { if (e.device.pages[s][lp] < 0) { return; } }
+    }
     const tokens = e.queue.held[s].slice(0, head);
     if (keptSame(e, tokens, e.long[s], NO_LORA) >= 0) { return; }
     if (e.lengths[s] === head) { save(e, s); }
@@ -1009,7 +1313,7 @@ export function evict(e: mut Engine): bool {
 }
 /** The pool of the engine and of each of its stages has `n` pages free beyond those the running step counted
  * (DeviceState.owed), after kept chats left the pool for it (evict); false where one has not with none left. */
-function roomAll(e: mut Engine, n: i64): bool {
+export function roomAll(e: mut Engine, n: i64): bool {
     let short = true;
     while (short) {
         short = pooled(e) && e.device.free.length - e.device.owed < n;
@@ -1095,7 +1399,7 @@ function folderOf(e: mut Engine): string {
     const folder = Cache.folder(`${Store.KV.folder}/${hexEncode(Crypto.sha256(utf8(key))).slice(0, 16)}/pages`);
     if (folder === "") { return ""; }
     e.prefix.folder = folder.slice(0, folder.length - 6);
-    // The names of its page files, read here once: a server reads them before it serves.
+    // The names of its page files, read here once (and stale crash active-* files cleaned): a server reads them before it serves.
     filedNames(e.prefix.folder);
     let found: Vec<Kept> = []; let times: Vec<i64> = [];
     try {
@@ -1120,6 +1424,31 @@ function folderOf(e: mut Engine): string {
     for (const x of e.prefix.kept) { kept.push(x); }
     e.prefix.kept = kept;
     return e.prefix.folder;
+}
+/** Removes stale `active-<pid>-<run>-*` temp files left in `folder/pages` after a process crash (including PID-1 container restarts). */
+function cleanupDeadActiveFiles(folder: string): i64 {
+    if (folder === "") { return 0; }
+    const selfPid = sys.processId();
+    const hasProc = sys.exists("/proc");
+    let removed: i64 = 0;
+    try {
+        for (const entry of sys.readDir(`${folder}/pages`)) {
+            if (!entry.name.startsWith("active-")) { continue; }
+            const rest = entry.name.slice(7, entry.name.length);
+            const dash = rest.indexOf("-");
+            if (dash <= 0) { continue; }
+            const pid = parseI64(rest.slice(0, dash)).valueOr(-1);
+            if (pid <= 0) { continue; }
+            const afterPid = rest.slice(dash + 1, rest.length);
+            const dash2 = afterPid.indexOf("-");
+            const run = dash2 > 0 ? afterPid.slice(0, dash2) : afterPid;
+            const stale = pid === selfPid ? run !== RUN : (hasProc && !sys.exists(`/proc/${pid}`));
+            if (stale) {
+                try { sys.unlink(`${folder}/pages/${entry.name}`); removed += 1; } catch { /* vanishing temp file */ }
+            }
+        }
+    } catch { /* no pages subdir yet */ }
+    return removed;
 }
 /** The word of a token in a record: a picture's row key (rowKey, negative) has the top bit, the rest -1 - key. */
 function word(t: i64): u64 { return t >= 0 ? u64(t) : u64(-1 - t) | 0x8000000000000000u; }
@@ -1239,6 +1568,7 @@ function filedNames(folder: string): Map<string, bool> {
     try {
         const have = all.get(folder);
         if (have !== undefined) { return have!; }
+        cleanupDeadActiveFiles(folder);
         let names = new Map<string, bool>();
         for (const sub of ["pages", "taken"]) {
             try { for (const entry of sys.readDir(`${folder}/${sub}`)) { names.set(entry.name, true); } } catch { /* none yet */ }

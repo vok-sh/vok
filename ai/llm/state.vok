@@ -19,7 +19,6 @@ import {CallPlace, Recognizer, Vocabulary} from "./grammar.vok";
 import * as Script from "./script.vok";
 import {} from "./engine.vok";
 import {KV2_RECENT, KV2_SINK, KvGroup, KvPlan, PAGE, kvShapes} from "./kvformat.vok";
-import {SpillPool, dropSlotSpills} from "./kvspill.vok";
 
 /** Remote pipeline stage TCP endpoint (`host:port`). */
 export type RemoteEndpoint = { host: string; port: i64; };
@@ -28,6 +27,7 @@ import {Dist, Logprob, Request, Sampling, greedy} from "./sample.vok";
 import {ATTENTION, Arch, DraftShape, GLOBAL, LOCAL, RECURRENT} from "./shape.vok";
 import {Vision} from "./vision.vok";
 import {Stack} from "../parts/stack.vok";
+import {unpinKv} from "../parts/store.vok";
 
 /** This server's run, in every id it makes beside its request number: ids counted from 1 at each start repeated across
  * restarts (chatcmpl-1 twice), and a client that keys on them mixed two answers (2026-12-09). */
@@ -144,29 +144,88 @@ export function nextPow2(n: i64): i64 {
 export function swaMaxStepCap(window: i64, ringPages: i64): i64 {
     return Math.maxI64(1, (ringPages - 1) * PAGE - window + 2);
 }
-/** Content-addressed Tier-1 host-RAM KV cache pool for evicted kept chats (sits between GPU `W_POOL` and disk files). */
+/** One active slot's logical KV page currently offloaded to RAM or File in the unified KV store. */
+export type OffloadedPage = { place: string; key: string; file: string; size: i64; };
+/** Content-addressed Tier-1 host-RAM KV cache pool shared by kept chats and active slots (sits between GPU `W_POOL` and disk files). */
 export type RamKvPool = {
     pages: Map<string, bytes>;
     refs: Map<string, i64>;
+    used: Map<string, i64>;
+    clock: i64;
     bytes: i64;
     floorBytes: i64;
     maxBytes: i64;
+    /** Disables active-slot KV offload when explicitly turned off (deprecated `VOK_KV_SPILL_GB=0` or `kvSpillBytes <= 0`). */
+    offloadDisabled: bool;
     swapsToRam: i64;
     restoresFromRam: i64;
     demotesToDisk: i64;
+    activePages: i64;
+    activeSpills: i64;
+    activeRestores: i64;
+    activeDemotes: i64;
 };
 /** Creates an empty Tier-1 host-RAM KV pool with headroom floor `floorBytes` and optional hard cap `maxBytes` (`0`: uncapped up to floor). */
-export function newRamKvPool(floorBytes: i64 = DEFAULT_KV_RAM_FLOOR, maxBytes: i64 = 0): RamKvPool {
+export function newRamKvPool(floorBytes: i64 = DEFAULT_KV_RAM_FLOOR, maxBytes: i64 = 0, offloadDisabled: bool = false): RamKvPool {
     return {
         pages: new Map<string, bytes>(),
         refs: new Map<string, i64>(),
+        used: new Map<string, i64>(),
+        clock: 0,
         bytes: 0,
         floorBytes: Math.maxI64(0, floorBytes),
         maxBytes: Math.maxI64(0, maxBytes),
+        offloadDisabled: offloadDisabled,
         swapsToRam: 0,
         restoresFromRam: 0,
-        demotesToDisk: 0
+        demotesToDisk: 0,
+        activePages: 0,
+        activeSpills: 0,
+        activeRestores: 0,
+        activeDemotes: 0
     };
+}
+/** Total Tier-1 host-RAM KV bytes held across root and all subordinate replicas (stages and peers). */
+export function totalRamBytes(e: Engine): i64 {
+    let sum = e.prefix.ram.bytes;
+    for (const i of range(0, replicaCount(e))) { sum += replicaGet(e, i).prefix.ram.bytes; }
+    return sum;
+}
+/** Decrements the refcount of RAM page `key`, freeing its bytes when no holder remains. */
+export function releaseRamKey(ram: mut RamKvPool, key: string): void {
+    const cur = (ram.refs.get(key) ?? 0) - 1;
+    if (cur <= 0) {
+        ram.refs.delete(key);
+        ram.used.delete(key);
+        const buf = ram.pages.get(key);
+        if (buf !== undefined) {
+            ram.bytes = Math.maxI64(0, ram.bytes - buf!.length);
+            ram.pages.delete(key);
+        }
+    } else {
+        ram.refs.set(key, cur);
+    }
+}
+/** Drops all active offloaded KV pages held by `slot` (releasing RAM refs, unpinning active files, and unlinking active-only temp files). */
+export function dropSlotOffloads(e: mut Engine, slot: i64): i64 {
+    if (slot < 0 || slot >= e.device.offload.length) { return 0; }
+    const m = e.device.offload[slot];
+    if (m.size() === 0) { return 0; }
+    let freed: i64 = 0;
+    for (const entry of m.values()) {
+        freed += entry.size;
+        if (entry.place === "ram") {
+            releaseRamKey(e.prefix.ram, entry.key);
+        } else if (entry.place === "file") {
+            unpinKv(entry.key);
+            if (entry.file !== "" && entry.key.startsWith("active-")) {
+                try { sys.unlink(entry.file); } catch { /* already gone */ }
+            }
+        }
+        e.prefix.ram.activePages = Math.maxI64(0, e.prefix.ram.activePages - 1);
+    }
+    e.device.offload[slot] = new Map<i64, OffloadedPage>();
+    return freed;
 }
 // ---- Flash work buffers (Flash.bufs, f32 unless noted) --------------------------------------------------------------
 /** The hc residual streams (rows by hc by dim; BF16 when halfStreams). */
@@ -459,9 +518,11 @@ export type DeviceState = {
     /** The free pages the running step counted for its rows and drafts and did not take yet (needed, paged): a save
      * of states inside the step leaves them. */
     owed: i64;
-    /** Active-request host-RAM KV spill pool and per-slot list of logical page indices currently spilled to RAM. */
-    spill: SpillPool;
-    spilledPages: Vec<Vec<i64>>;
+    /** Per-engine unique id and optional fallback temp folder for unpooled active offload cleanup. */
+    engineId: i64;
+    activeTempDir: string;
+    /** Per-slot active logical KV pages currently offloaded to RAM or File in the unified KV store. */
+    offload: Vec<Map<i64, OffloadedPage>>;
     /** Dedicated sliding-window KV ring state (active on hybrid SWA+global GPU models). */
     swa: SwaState;
     seen: Map<string, i64>; recordings: Vec<G.Recording>; seeing: i64; slack: i64;
@@ -1467,8 +1528,7 @@ export function Engine.reset(self: mut Engine, slot: i64): void {
     for (const p of self.device.pages[slot]) { if (p >= 0) { pageLeft(self, p); } }
     self.device.pages[slot] = []; self.prefix.from[slot] = -1; self.prefix.rings[slot] = NO_RING;
     if (slot < self.prefix.swaRings.length) { self.prefix.swaRings[slot] = NO_SWA_RING; }
-    dropSlotSpills(self.device.spill, slot);
-    if (slot < self.device.spilledPages.length) { self.device.spilledPages[slot] = []; }
+    dropSlotOffloads(self, slot);
     if (slot < self.device.hiSink.length) { self.device.hiSink[slot] = KV2_SINK; self.device.hiBase[slot] = 0; }
     const gpu = self.model.gpu;
     if (gpu === undefined) {
