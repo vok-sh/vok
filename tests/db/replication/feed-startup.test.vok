@@ -11,8 +11,14 @@ import * as Task from "vok/task";
 import {expect, test} from "vok/test";
 import {scratch} from "@vok/tools/harness";
 import {Disk, File, Entries} from "../../../storage/disk.vok";
-import {FEED} from "../../../db/pg/replica.vok";
-import {ENGINE, Shared, Server} from "../../../db/server/actor.vok";
+import {FEED, Hand, Primary, follow} from "../../../db/pg/replica.vok";
+import {
+    ENGINE,
+    Shared,
+    Server,
+    resetFollowState,
+    clearRejoinError
+} from "../../../db/server/actor.vok";
 import {backends} from "../../../db/server/backends.vok";
 import {views} from "../../../db/access.vok";
 import {board} from "../../../db/core/activity.vok";
@@ -462,6 +468,310 @@ test("standby preserves coalesced FEED records on rejoin startup", () => {
     } finally {
         release.store(1);
         if (s !== undefined) { stopNode(s); }
+        if (p !== undefined) { stopNode(p); }
+        at.dir.dispose();
+    }
+});
+
+function makeHand(): Hand {
+    return {
+        contact: Task.cell<i64>(0),
+        term: Task.cell<i64>(1),
+        upstream: Task.cell<string>(""),
+        committed: Task.cell<i64>(0),
+        slotless: Task.cell<bool>(false)
+    };
+}
+function waitBoolCell(cell: Task.Cell<bool>, timeoutMs: i64): bool {
+    let seen = cell.version();
+    const until = Task.now() + timeoutMs;
+    while (!cell.load() && Task.now() < until) { seen = cell.wait(seen, 50); }
+    return cell.load();
+}
+function waitErrorMatch(cell: Task.Cell<string>, want: string, timeoutMs: i64): string {
+    let seen = cell.version();
+    const until = Task.now() + timeoutMs;
+    while (true) {
+        const cur = cell.load();
+        if (want === "" ? cur === "" : cur.includes(want)) { return cur; }
+        const left = until - Task.now();
+        if (left <= 0) { return cur; }
+        seen = cell.wait(seen, left < 50 ? left : 50);
+    }
+}
+function waitContactAfter(cell: Task.Cell<i64>, after: i64, timeoutMs: i64): i64 {
+    let seen = cell.version();
+    const until = Task.now() + timeoutMs;
+    while (true) {
+        const cur = cell.load();
+        if (cur > after) { return cur; }
+        const left = until - Task.now();
+        if (left <= 0) { return cur; }
+        seen = cell.wait(seen, left < 50 ? left : 50);
+    }
+}
+function pgStartupAndQuery(sql: string): bytes {
+    let body = b"";
+    writeU32BE(body, 196608u);
+    for (const part of ["user", "postgres", "database", "postgres", ""]) {
+        body += utf8(part);
+        body.push(0u);
+    }
+    let out = b"";
+    writeU32BE(out, unsigned(body.length + 4, 32));
+    out += body;
+    let q = utf8(sql);
+    q.push(0u);
+    out.push(81u);
+    writeU32BE(out, unsigned(q.length + 4, 32));
+    out += q;
+    return out;
+}
+function queryReplicationStatusRaw(s: mut Server): string {
+    const pair = sys.streamPair()!;
+    try {
+        pair.second.write(pgStartupAndQuery("REPLICATION STATUS"))!;
+        readStream(s, pair.first);
+        return string(pair.second.read(65536)!);
+    } finally {
+        pair.second.dispose();
+        const slot = s.byStream.get(pair.first.handle());
+        if (slot !== undefined) { readStream(s, pair.first); }
+    }
+}
+
+test("follow records feed closure on hello, active write, and idle poll", () => {
+    const at = scratch();
+    at.dir.makeDir("primary")!;
+    at.dir.makeDir("idlePrimary")!;
+    let p: Option<Node> = undefined;
+    let pIdle: Option<Node> = undefined;
+    try {
+        const pNode = startNode({ ...defaultOptions(`${at.path}/primary`), threads: 1 });
+        p = pNode;
+        using pc = connectPg(pNode.port);
+        pc.query("CREATE TABLE t(id integer PRIMARY KEY, v integer)", [])!;
+        pc.query("INSERT INTO t VALUES (1, 7)", [])!;
+        const idRows = pc.query("REPLICATION IDENTITY", [])!.rows;
+        const branch = idRows[0][0]!;
+        const baseRows = pc.query("REPLICATION BASE '127.0.0.1:29902'", [])!.rows;
+        const fromLsn = (baseRows[0][0] ?? "").parseI64().value();
+        const slotId = (baseRows[0][3] ?? "").parseI64().value();
+        pc.query("REPLICATION DONE", [])!;
+        const primary: Primary = {
+            host: "127.0.0.1",
+            port: pNode.port,
+            user: "postgres",
+            password: "",
+            slot: slotId,
+            history: branch,
+            node: "127.0.0.1:29902"
+        };
+
+        // 1. Hello write on an already-closed feed must record the feed closure instead of returning silently.
+        {
+            const pair = sys.streamPair()!;
+            pair.first.dispose();
+            const err = Task.cell<string>("");
+            follow(primary, pair.second, TOKEN, fromLsn, Task.cell<i64>(fromLsn), Task.cell<bool>(false), err, makeHand());
+            expect(err.load()).toContain("replication feed closed:");
+        }
+
+        // 2. When the feed stream closes before a WAL write, follow() must exit and record the closure.
+        {
+            const pair = sys.streamPair()!;
+            let firstOpen = true;
+            const stop = Task.cell<bool>(false);
+            const err = Task.cell<string>("");
+            const done = Task.cell<bool>(false);
+            const hand = makeHand();
+            const applied = Task.cell<i64>(fromLsn);
+            const feedEnd = pair.second;
+            const task = Task.spawn((): i64 => {
+                follow(primary, feedEnd, TOKEN, fromLsn, applied, stop, err, hand);
+                done.store(true);
+                return 0;
+            });
+            try {
+                const hello = pair.first.read(40)!;
+                expect(hello.length).toBe(40);
+                pair.first.dispose();
+                firstOpen = false;
+                pc.query("INSERT INTO t VALUES (2, 14)", [])!;
+                expect(waitBoolCell(done, 5000)).toBe(true);
+                expect(err.load()).toContain("replication feed closed:");
+            } finally {
+                stop.store(true);
+                hand.upstream.store(hand.upstream.load());
+                if (firstOpen) { pair.first.dispose(); }
+                Task.join(task);
+            }
+        }
+
+        // 3. When the feed stream closes while the primary is idle (commit-point-only replies, no further WAL writes),
+        // follow() must detect peer closure on the next poll and exit with an error instead of polling forever.
+        const idleNode = startNode({
+            ...defaultOptions(`${at.path}/idlePrimary`),
+            threads: 1,
+            peers: ["127.0.0.1:29904"],
+            syncQuorum: 1
+        });
+        pIdle = idleNode;
+        using ipc = connectPg(idleNode.port);
+        const idleBranch = ipc.query("REPLICATION IDENTITY", [])!.rows[0][0]!;
+        const idleBase = ipc.query("REPLICATION BASE '127.0.0.1:29904'", [])!.rows[0];
+        const idleLsn = (idleBase[0] ?? "").parseI64().value();
+        const idleSlot = (idleBase[3] ?? "").parseI64().value();
+        ipc.query("REPLICATION DONE", [])!;
+        const idlePrimary: Primary = {
+            host: "127.0.0.1",
+            port: idleNode.port,
+            user: "postgres",
+            password: "",
+            slot: idleSlot,
+            history: idleBranch,
+            node: "127.0.0.1:29904"
+        };
+        {
+            const pair = sys.streamPair()!;
+            let firstOpen = true;
+            const stop = Task.cell<bool>(false);
+            const err = Task.cell<string>("");
+            const done = Task.cell<bool>(false);
+            const hand = makeHand();
+            const applied = Task.cell<i64>(idleLsn);
+            const feedEnd = pair.second;
+            const task = Task.spawn((): i64 => {
+                follow(idlePrimary, feedEnd, TOKEN, idleLsn, applied, stop, err, hand);
+                done.store(true);
+                return 0;
+            });
+            try {
+                const hello = pair.first.read(40)!;
+                expect(hello.length).toBe(40);
+                expect(waitContactAfter(hand.contact, 0, 5000) > 0).toBe(true);
+                pair.first.dispose();
+                firstOpen = false;
+                // No further INSERTs on idleNode: follow() must still detect the closed feed and exit.
+                expect(waitBoolCell(done, 5000)).toBe(true);
+                expect(err.load()).toContain("replication feed closed:");
+            } finally {
+                stop.store(true);
+                hand.upstream.store(hand.upstream.load());
+                if (firstOpen) { pair.first.dispose(); }
+                Task.join(task);
+            }
+        }
+    } finally {
+        if (pIdle !== undefined) { stopNode(pIdle); }
+        if (p !== undefined) { stopNode(p); }
+        at.dir.dispose();
+    }
+});
+
+test("follow clears its own transient error and REPLICATION STATUS isolates server errors from followError", () => {
+    const at = scratch();
+    at.dir.makeDir("primary")!;
+    at.dir.makeDir("standby")!;
+    let p: Option<Node> = undefined;
+    try {
+        const pNode = startNode({
+            ...defaultOptions(`${at.path}/primary`),
+            threads: 1,
+            peers: ["127.0.0.1:29903"],
+            syncQuorum: 1
+        });
+        p = pNode;
+        using pc = connectPg(pNode.port);
+        const branch = pc.query("REPLICATION IDENTITY", [])!.rows[0][0]!;
+        const baseRows = pc.query("REPLICATION BASE '127.0.0.1:29903'", [])!.rows;
+        const fromLsn = (baseRows[0][0] ?? "").parseI64().value();
+        const slotId = (baseRows[0][3] ?? "").parseI64().value();
+        pc.query("REPLICATION DONE", [])!;
+        const badPrimary: Primary = {
+            host: "127.0.0.1",
+            port: pNode.port,
+            user: "postgres",
+            password: "",
+            slot: slotId,
+            history: "00000000000000000000000000000000",
+            node: "127.0.0.1:29903"
+        };
+
+        const pair = sys.streamPair()!;
+        let firstOpen = true;
+        const stop = Task.cell<bool>(false);
+        const err = Task.cell<string>("");
+        const hand = makeHand();
+        const applied = Task.cell<i64>(fromLsn);
+        const feedEnd = pair.second;
+        const task = Task.spawn((): i64 => {
+            follow(badPrimary, feedEnd, TOKEN, fromLsn, applied, stop, err, hand);
+            return 0;
+        });
+        try {
+            const hello = pair.first.read(40)!;
+            expect(hello.length).toBe(40);
+            expect(waitErrorMatch(err, "primary history differs", 5000)).toContain("primary history differs");
+
+            hand.upstream.store(`127.0.0.1:${pNode.port} ${branch}`);
+            expect(waitErrorMatch(err, "", 5000)).toBe("");
+            expect(waitContactAfter(hand.contact, 0, 5000) > 0).toBe(true);
+        } finally {
+            stop.store(true);
+            hand.upstream.store(hand.upstream.load());
+            if (firstOpen) { pair.first.dispose(); firstOpen = false; }
+            Task.join(task);
+        }
+
+        // Verify Server REPLICATION STATUS precedence and generation isolation directly.
+        let s = makeTestServer(defaultOptions(`${at.path}/standby`));
+        s.e.standby = true;
+        const feedPair = sys.streamPair()!;
+        try {
+            // Active standby surfaces followError when server replicationError is empty.
+            const oldFollowErr = Memory.load(s.election).followError;
+            oldFollowErr.store("connect to the primary failed");
+            expect(queryReplicationStatusRaw(s)).toContain("connect to the primary failed");
+
+            // A fatal feed() LSN-gap error sets server replicationError + feedFailed and disconnects feed.
+            // With BOTH errors populated, REPLICATION STATUS must surface the server feed error over followError.
+            const v = Memory.load(s.election).hand.upstream.version();
+            feedPair.second.write(internalHello(FEED, TOKEN) + feedRecord(v, 999999, b"abcd"))!;
+            readStream(s, feedPair.first);
+            expect(Memory.load(s.election).feedFailed).toBe(true);
+            expect(s.replicationError.load()).toContain("replication transport resumes at 0, not 999999");
+            const bothRaw = queryReplicationStatusRaw(s);
+            expect(bothRaw).toContain("replication transport resumes at 0, not 999999");
+            expect(bothRaw).not.toContain("connect to the primary failed");
+
+            // switchTo()'s clearRejoinError() must preserve a fatal feed error while feedFailed is true.
+            clearRejoinError(s);
+            expect(queryReplicationStatusRaw(s)).toContain("replication transport resumes at 0, not 999999");
+
+            // Rejoin starts a fresh follow generation via resetFollowState(): a late write to the old cell
+            // must not surface on the active replacement standby.
+            s.replicationError.store("");
+            const newFollowErr = resetFollowState(s);
+            expect(Memory.load(s.election).feedFailed).toBe(false);
+            oldFollowErr.store("late old-generation follow error");
+            expect(queryReplicationStatusRaw(s)).not.toContain("late old-generation follow error");
+
+            // When feedFailed is false, switchTo()'s clearRejoinError() retires a stale failed-rejoin error.
+            s.replicationError.store("join failed: this node takes no writes and follows no leader yet");
+            expect(queryReplicationStatusRaw(s)).toContain("follows no leader yet");
+            clearRejoinError(s);
+            expect(queryReplicationStatusRaw(s)).not.toContain("follows no leader yet");
+
+            // A stopped/promoted standby also ignores errors in the current followError cell.
+            newFollowErr.store("stale promoted follow error");
+            s.promoted.store(true);
+            expect(queryReplicationStatusRaw(s)).not.toContain("stale promoted follow error");
+        } finally {
+            feedPair.second.dispose();
+            closeServer(s)!;
+        }
+    } finally {
         if (p !== undefined) { stopNode(p); }
         at.dir.dispose();
     }
