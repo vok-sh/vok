@@ -26,13 +26,13 @@ async function save(k: number, ms: number): Promise<void> { await wait(ms); say(
 { const a = new Promise<number>((r) => setTimeout(() => r(1), 6)); const b = new Promise<number>((r) => setTimeout(() => r(2), 2)); say(`${await a} ${await b}`); show("two executors"); }
 
 // Promise.all is rejected by the first that fails, and the others run on.
-{ try { await Promise.all([fails("late", 12), fails("early", 3)]); } catch (e) { say(`caught ${(e as Error).message}`); } await wait(20); show("first rejection"); }
+{ try { await Promise.all([fails("late", 80), fails("early", 1)]); } catch (e) { say(`caught ${(e as Error).message}`); } await wait(120); show("first rejection"); }
 { try { await Promise.all([refuses(1), refuses(2), later(3, 4)]); } catch (e) { say(`caught ${(e as Error).message}`); } await wait(12); show("rejected already"); }
 { const a = refuses(1); const b = refuses(2); try { await b; } catch (e) { say((e as Error).message); } try { await a; } catch (e) { say((e as Error).message); } show("taken in the same turn"); }
 
 // A call that is not awaited runs on when its caller has ended.
-async function caller(): Promise<string> { save(1, 3); void save(2, 1); [3, 4].forEach(async (k) => { await wait(k); say(`e${k}`); }); return "ok"; }
-{ say(await caller()); await wait(12); show("not awaited"); }
+async function caller(): Promise<string> { save(1, 45); void save(2, 1); [3, 4].forEach(async (k) => { await wait(k * 30); say(`e${k}`); }); return "ok"; }
+{ say(await caller()); await wait(180); show("not awaited"); }
 const cache = new Map<string, Promise<number>>();
 async function request(k: number): Promise<string> { cache.set("a" + k, loads(k, 2)); if (k > 1) { await wait(5); } return "ok"; }
 { say(await request(1)); say(await request(2)); await wait(6); say(`${await cache.get("a1")!} ${await cache.get("a2")!}`); show("kept for a later await"); }
@@ -44,7 +44,7 @@ async function request(k: number): Promise<string> { cache.set("a" + k, loads(k,
 const never = new Promise<void>(() => {});
 async function waits(): Promise<void> { await never; console.log("never"); }
 void waits();
-async function last(): Promise<void> { await wait(4); console.log("last"); setTimeout(() => console.log("a timer of the last"), 1); }
+async function last(): Promise<void> { await wait(60); console.log("last"); setTimeout(() => console.log("a timer of the last"), 1); }
 void last();
 const id = setInterval(() => { console.log("interval"); clearInterval(id); }, 1);
 console.log("end of main");

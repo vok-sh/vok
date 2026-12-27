@@ -23,10 +23,10 @@ export async function main(): Promise<void> {
     { const p = d4("a"); say("main"); await p; show("depth 4"); }
     { const p = loop("x"); say("main"); await p; show("loop"); }
     { const p = loop("x"); const q = loop("y"); say("main"); await p; await q; show("two loops"); }
-    { const ps = [now(1), late(2, 5), now(3), late(4, 1)]; say("main"); const vs = await Promise.all(ps); say(vs.join(",")); show("all"); }
+    { const ps = [now(1), late(2, 60), now(3), late(4, 1)]; say("main"); const vs = await Promise.all(ps); say(vs.join(",")); show("all"); }
     { const p = now(7); say("main"); const v = await p; say(`v${v}`); show("settled"); }
     { const p = late(8, 3); const q = now(9); say("main"); say(`${await q}`); say(`${await p}`); show("pending and settled"); }
-    { setTimeout(() => say("t0"), 0); setTimeout(() => say("t3"), 3); const p = d2("a"); say("main"); await p; await wait(8); show("timers"); }
+    { setTimeout(() => say("t0"), 0); setTimeout(() => say("t3"), 15); const p = d2("a"); say("main"); await p; await wait(40); show("timers"); }
     { const p = chain(50); say("main"); say(`${await p}`); show("chain"); }
     { const p = guarded(1); say("main"); await p; show("throw first"); }
     { const p = guarded(0); const q = guarded(1); say("main"); await p; await q; show("throw and not"); }
