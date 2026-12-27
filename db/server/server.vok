@@ -59,7 +59,7 @@ import {spawn, sleep} from "vok/task";
 import * as Task from "vok/task";
 import * as Memory from "vok/memory";
 import {I64_MAX} from "vok/math";
-import {Value, keyValue} from "@vok/model/value";
+import {Value, Type, keyValue} from "@vok/model/value";
 import {
     Engine,
     Read,
@@ -3966,6 +3966,455 @@ function disconnect(s: mut Server, slot: i64): void {
     s.clients[slot].heldDeadline = 0;
     if (clean) { s.clients[slot].portals = new Map<string, Portal>(); s.clients[slot].retired = []; s.free.push(slot); }
 }
+/** Detaches a client stream and watches one end of a fresh stream pair for a relay task. */
+function relayStream(s: mut Server, slot: i64): Option<{ stream: Stream; peer: Stream; }> {
+    const st = detach(s, slot);
+    try {
+        const pair = sys.streamPair();
+        try {
+            s.set.watch(pair.first);
+        } catch {
+            pair.first.dispose();
+            pair.second.dispose();
+            st.dispose();
+            return undefined;
+        }
+        return { stream: st, peer: pair.second };
+    } catch {
+        st.dispose();
+        return undefined;
+    }
+}
+/** Applies an internal PROXY startup payload (token, backend id, dialect, role, settings, database). */
+function startupProxy(s: mut Server, slot: i64, body: bytes): bool {
+    if (body.length < s.token.length + BACKEND_PROXY_BYTES || slice(body, 0, s.token.length) !== s.token) {
+        return false;
+    }
+    const backendId = i64(body.readU32BE(s.token.length));
+    const backend: Backend = {id: backendId, secret: body.readU32BE(s.token.length + 4)};
+    if (backendId > 0 && !s.shared.backends.holds(backend)) { return false; }
+    s.clients[slot].started = true;
+    s.clients[slot].authed = true;
+    s.clients[slot].proxied = true;
+    // The client's dialect and user follow the token.
+    const rest = string(slice(body, s.token.length + BACKEND_PROXY_BYTES, body.length));
+    const z = rest.byteIndexOf("\u0000");
+    if (z < 0) {
+        s.clients[slot].conn = serverConn(s, s.clients[slot].stream, rest);
+    } else {
+        // dialect NUL role [NUL logon name [NUL startup settings [NUL database]]]: a role of "" is the bootstrap one; the TNS
+        // server names the Oracle logon.
+        const fields = rest.split("\u0000");
+        s.clients[slot].conn = serverConn(s, s.clients[slot].stream, fields[0]);
+        if (fields[1] !== "") { s.clients[slot].conn.login(fields[1]); }
+        if (fields.length > 2 && fields[2] !== "") { s.clients[slot].conn.logonName(fields[2]); }
+        if (fields.length > 3 && fields[3] !== "") {
+            for (const w of fields[3].split("\u0002")) { s.clients[slot].conn.setting(w); }
+        }
+        if (fields.length > 4) { s.clients[slot].conn.setDatabase(fields[4]); }
+    }
+    if (backendId > 0) { identify(s, slot, backend); }
+    return true;
+}
+/** Handles one unstarted client startup packet: returns new `at >= 0`, `-1` (wait for more bytes), `-2` (quit), or `-3` (handed off). */
+function runStartup(s: mut Server, slot: i64, buf: bytes, at: i64, out: mut bytes): i64 {
+    // An Oracle Net client begins with a TNS CONNECT packet: a 16-bit length, then type 1. A startup message begins with a 32-bit length, whose first two bytes are zero.
+    if (buf.length - at >= 5 && (buf[at] | buf[at + 1]) !== 0u && buf[at + 4] === 1u) {
+        // The relay's session is a client of this loop, over a stream pair: its statements stay on this thread
+        // (a session dialed on the port went to another loop, two thread wakes a statement).
+        const first = slice(buf, at, buf.length);
+        const linked = relayStream(s, slot);
+        if (linked !== undefined) {
+            const options = s.options;
+            const shared = s.shared;
+            const token = s.token;
+            const st = linked!.stream;
+            const peer = linked!.peer;
+            spawn(() => {
+                serveTns(st, first, peer, options, shared, token);
+                return 0;
+            });
+        }
+        return -3;
+    }
+    // The startup message has no tag: a length, then a code.
+    if (buf.length - at < 8) { return -1; }
+    const n = i64(buf.readU32BE(at));
+    if (n < 8 || n > MAX_STARTUP_BYTES) { return -2; }
+    if (buf.length - at < n) { return -1; }
+    const code = i64(buf.readU32BE(at + 4));
+    const body = slice(buf, at + 8, at + n);
+    const nextAt = at + n;
+    // SSLRequest: S and the relay takes the connection when the server has a certificate.
+    if (code === SSL_REQUEST && s.options.tlsCert !== "" && !s.clients[slot].secure) {
+        out.push(83u);
+        // The stream moves to another task next (handOff): its bytes are on the wire first, not queued here.
+        try {
+            s.clients[slot].stream.write(out);
+        } catch {
+            disconnect(s, slot);
+            return -3;
+        }
+        out = b"";
+        releasePgOutput(s, slot);
+        handOff(s, slot);
+        return -3;
+    }
+    if (code === SSL_REQUEST || code === GSS_REQUEST) { out.push(78u); return nextAt; } // SSL and GSS: not offered
+    if (code === TLSHELLO) {
+        if (body !== s.token) { return -2; }
+        s.clients[slot].secure = true;
+        return nextAt;
+    }
+    if (s.options.tlsRequire && !s.clients[slot].secure && code === PROTOCOL_VERSION) {
+        out += fatalMessage("28000", "this server accepts only TLS connections (sslmode=require)");
+        return -2;
+    }
+    if (code === CANCEL_REQUEST) {
+        if (body.length === BACKEND_PROXY_BYTES) {
+            s.shared.backends.cancel({id: i64(body.readU32BE(0)), secret: body.readU32BE(4)});
+        }
+        return -2;
+    }
+    if (code === TICKER || code === FEED || code === POKE) {
+        if (body !== s.token) { return -2; }
+        s.clients[slot].started = true;
+        s.clients[slot].internal = code;
+        return nextAt;
+    }
+    if (code === PROXY) {
+        return startupProxy(s, slot, body) ? nextAt : -2;
+    }
+    if (code === KAFKAHELLO) {
+        if (s.role !== ENGINE || s.options.kafkaPort < 0 || body !== s.token) { return -2; }
+        if (!countSession(s.shared, 1, s.options.maxConnections)) { return -2; }
+        s.clients[slot].counted = true;
+        s.clients[slot].started = true;
+        s.clients[slot].protocol = KAFKA;
+        s.clients[slot].buf = slice(buf, nextAt, buf.length);
+        runClient(s, slot);
+        return -3;
+    }
+    // A later minor version of protocol 3 is answered, not refused: this server speaks 3.0 and says so below
+    // (NegotiateProtocolVersion), with the protocol options it does not know, and the client goes on with 3.0.
+    if (code !== PROTOCOL_VERSION && (code >> 16 !== 3 || code < PROTOCOL_VERSION)) {
+        out += fatalMessage("08P01", "unsupported protocol version " + string(code));
+        return -2;
+    }
+    let fields = newMap<string, string>();
+    try {
+        fields = startupFields(body);
+    } catch (error) {
+        out += fatalMessage("08P01", error.message);
+        return -2;
+    }
+    // A replication connection (libpq's replication=database) is a walsender's: a task relays it to a session
+    // of this loop over a stream pair and runs its commands there (pg/logical.vok), so this loop holds no
+    // streaming state.
+    const replicates = (fields.get("replication") ?? "").asciiLowerCase();
+    if (replicates !== "" && replicates !== "false" && replicates !== "off" && replicates !== "0" && replicates !== "no") {
+        // The stream moves to a walsender task next (detach): its bytes are on the wire first, not queued here.
+        if (out.length > 0) {
+            try {
+                s.clients[slot].stream.write(out);
+            } catch {
+                disconnect(s, slot);
+                return -3;
+            }
+        }
+        releasePgOutput(s, slot);
+        let hello = b"";
+        if (s.clients[slot].secure) {
+            writeU32BE(hello, unsigned(8 + s.token.length, 32));
+            writeU32BE(hello, unsigned(TLSHELLO, 32));
+            hello += s.token;
+        }
+        const linked = relayStream(s, slot);
+        if (linked !== undefined) {
+            const st = linked!.stream;
+            const peer = linked!.peer;
+            spawn(() => {
+                serveWalsender(st, body, peer, hello);
+                return 0;
+            });
+        }
+        return -3;
+    }
+    // (A walsender's session gets the same startup message and answers this itself.)
+    let unknown: Vec<string> = [];
+    for (const name of fields.keys()) {
+        if (name.startsWith("_pq_.")) { unknown.push(name); }
+    }
+    if (code !== PROTOCOL_VERSION || unknown.length > 0) {
+        let m = b"";
+        writeU32BE(m, unsigned(PROTOCOL_VERSION, 32));
+        writeU32BE(m, unsigned(unknown.length, 32));
+        for (const name of unknown) {
+            m += utf8(name);
+            m.push(0u);
+        }
+        out.push(118u);
+        writeU32BE(out, unsigned(m.length + 4, 32));
+        out += m;
+    }
+    s.clients[slot].started = true;
+    if (!countSession(s.shared, 1, s.options.maxConnections)) {
+        out += fatalMessage("53300", "sorry, too many clients already");
+        return -2;
+    }
+    s.clients[slot].counted = true;
+    // `options=-c name=value` (libpq's PGOPTIONS) sets the session's settings; `-c sql_dialect=oracle` starts it in
+    // that dialect. The engine's loop gets them with the proxy's hello (forward).
+    let settings: Vec<string> = [];
+    for (const w of startupSettings(fields.get("options") ?? "")) {
+        if (w.startsWith("sql_dialect=")) {
+            s.clients[slot].conn = serverConn(s, s.clients[slot].stream, w.byteSlice(12, w.byteLength));
+        } else {
+            settings.push(w);
+        }
+    }
+    let refused = "";
+    for (const w of settings) {
+        try {
+            s.clients[slot].conn.settingFits(s.e, w);
+        } catch (error) {
+            refused = error.message;
+            break;
+        }
+        s.clients[slot].conn.setting(w);
+    }
+    if (refused !== "") {
+        out += fatalMessage("22023", refused);
+        return -2;
+    }
+    s.clients[slot].conn.gucs.set(STARTUP_SETTINGS, settings.join("\u0002"));
+    // libpq's database is the user's name when it names none.
+    const named = fields.get("database") ?? "";
+    s.clients[slot].conn.setDatabase(named !== "" ? named : fields.get("user") ?? "");
+    if (!startup(s, slot, fields.get("user") ?? "", out)) { return -2; }
+    if (s.clients[slot].authed && !welcome(s, slot, out, fields.get("application_name") ?? "")) { return -2; }
+    return nextAt;
+}
+/** Runs or forwards one complete wire unit on a FORWARD loop: returns `0` (continue), `1` (quit), or `2` (flush failed). */
+function runForwardUnit(s: mut Server, slot: i64, unit: bytes, lastInBuf: bool, out: mut bytes): i64 {
+    try {
+        wireUnit(unit);
+    } catch (error) {
+        out += fatalMessage("08P01", error.message);
+        return 1;
+    }
+    showUnit(s, slot, unit);
+    // A plain BEGIN of a read committed session, and the COMMIT of such a transaction that only read, answer here
+    // (Relay.deferred).
+    if (deferBegin(s, slot, unit, out) || endDeferred(s, slot, unit, out)) { return 0; }
+    // A read-only unit of an idle session runs here, on the engine's durable view; the rest goes to the engine.
+    if (localUnit(s, slot, unit) && runLocal(s, slot, unit, out)) {
+        keptUnnamed(s, slot, unit);
+        return 0;
+    }
+    // An autocommit write runs here too, and only its write set goes to the engine, which commits it (shipWrites).
+    // So does a statement of a transaction the engine holds: a read answers here, a write ships (txRun).
+    let sent = unit;
+    let shippedTx = false;
+    let opened = false;
+    // A mirrored transaction's unit the engine runs keeps the mirror when the engine acknowledges it (SHIP_MARK);
+    // `marking` holds before this unit is sent, since its ops start where `own` ends now.
+    const marking = s.clients[slot].relay.mirror
+        && s.clients[slot].relay.outstanding === 0
+        && s.clients[slot].relay.status === 84u;
+    const inTx = txUnit(s, slot, unit);
+    if (inTx > 0) {
+        const run = txRun(s, slot, unit, out, inTx === 2, false);
+        if (run.answered) {
+            if (!run.ahead) {
+                keptUnnamed(s, slot, unit);
+            } else if (!forwardAhead(s, slot, unit, run.sent, out, lastInBuf)) {
+                return 1;
+            }
+            return 0;
+        }
+        sent = run.sent;
+        shippedTx = run.shipped;
+    } else if (shipUnit(s, slot, unit)) {
+        const message = shipWrites(s, slot, unit, out);
+        if (message === undefined) {
+            keptUnnamed(s, slot, unit);
+            return 0;
+        }
+        sent = message;
+    } else {
+        const split = beginUnit(s, slot, unit);
+        if (split > 0) {
+            const run = beginRun(s, slot, unit, split, out);
+            if (run.answered && !run.ahead) {
+                keptUnnamed(s, slot, unit);
+                return 0;
+            }
+            if (run.ahead) {
+                return forwardAhead(s, slot, unit, run.sent, out, lastInBuf) ? 0 : 1;
+            }
+            sent = run.sent;
+            opened = run.shipped;
+        }
+    }
+    // A unit that cannot carry the mark (a Query: no Sync) is not parsed to see whether it may.
+    if (!shippedTx && !opened && marking) {
+        match (marked(unit, s.clients[slot].relay.own.length)) {
+            Option.none() => {}
+            Option.some(m) => {
+                if (markable(s, slot, unit)) {
+                    sent = m;
+                    shippedTx = true;
+                }
+            }
+        }
+    }
+    sent = withUnnamed(s, slot, unit, sent);
+    if (out.length > 0) {
+        try {
+            flushPgOutput(s, slot, out);
+        } catch {
+            return 2;
+        }
+    }
+    // The unit goes to the engine before this loop reads what it does (forwardedUnit parses it), which steers only
+    // the session's next units: the engine parses it meanwhile. Read first, a 1,000-row INSERT was parsed here, then
+    // there, one after the other.
+    if (!forward(s, slot, sent)) { return 1; }
+    const begins = !shippedTx
+        && s.clients[slot].relay.status === 73u
+        && s.clients[slot].relay.outstanding === 0
+        && plainBegin(s, slot, unit);
+    // The end of a mirrored transaction that wrote nothing commits nothing either.
+    const empty = s.clients[slot].relay.mirror
+        && s.clients[slot].relay.own.length === 0
+        && endsTransaction(s, slot, unit);
+    const wrote = s.clients[slot].relay.wrote;
+    forwardedUnit(s, slot, unit);
+    // A BEGIN or a statement of the transaction commits nothing: the view this loop reads need not hold it (its
+    // COMMIT marks the session's writes, Relay.fresh). Marked, the session's next read here would wait for a newer view.
+    if (shippedTx || opened || begins || empty) { s.clients[slot].relay.wrote = wrote; }
+    if (opened) { s.clients[slot].relay.mirror = true; }
+    if (shippedTx || opened) {
+        s.clients[slot].relay.shipping = true;
+    } else {
+        s.clients[slot].relay.mirror = false;
+        s.clients[slot].relay.begun = begins;
+    }
+    return 0;
+}
+/** Handles an internal shipped message on an ENGINE loop: returns new `at >= 0`, `-1` (parked), `-2` (quit), or `-3` (flush failed). */
+function runShipped(
+    s: mut Server, slot: i64, shipped: bool, tag: u64, body: bytes, mark: i64,
+    buf: mut bytes, start: i64, at: i64, out: mut bytes
+): i64 {
+    if (!shipped || (tag === AHEAD_END && s.clients[slot].again.length === 0)) {
+        out += fatalMessage("08P01", "unexpected message");
+        return -2;
+    }
+    // A forwarding loop's shipped write set: committed here, its answer is the one the loop made; else (a conflict, a
+    // lock, a stopped engine) its unit runs here in its place.
+    if (tag === SHIP_WRITES) {
+        const adopted = commitShipped(s, slot, body);
+        // A write by key waits for a row lock (db/server/forward.vok rebased): the message stays to run again.
+        if (s.clients[slot].parked) {
+            out = slice(out, 0, mark);
+            return -1;
+        }
+        s.e.metrics.shipped(adopted.isSome());
+        match (adopted) {
+            Option.some(answer) => {
+                out += answer;
+                return at;
+            }
+            Option.none() => {
+                match (shippedUnit(body)) {
+                    Option.none() => {
+                        out += fatalMessage("08P01", "malformed shipped writes");
+                        return -2;
+                    }
+                    Option.some(unit) => {
+                        buf = unit + slice(buf, at, buf.length);
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+    if (tag === SHIP_FAIL) {
+        s.clients[slot].conn.aborted = s.clients[slot].conn.explicit;
+        out += body;
+        return at;
+    }
+    if (tag === SHIP_MARK) {
+        shipMark(s, slot, body, out);
+        return at;
+    }
+    if (tag === AHEAD_END) {
+        aheadEnd(s, slot, body, out);
+        return at;
+    }
+    // A statement its loop answered early: taken, or run again here while its answer is held (shipAhead). A unit that
+    // begins with BEGIN runs the BEGIN here first; while a reply of the session waits, the whole unit runs again.
+    let again = Option.none<AheadRun>();
+    if (tag === SHIP_AHEAD) {
+        again = shipAhead(s, slot, body, out);
+    } else {
+        match (beginParts(body)) {
+            Option.none() => {
+                out += fatalMessage("08P01", "malformed shipped BEGIN");
+                return -2;
+            }
+            Option.some(p) => {
+                if (s.clients[slot].held.length > 0 || s.clients[slot].pending.isSome()
+                    || s.clients[slot].parked || s.clients[slot].conn.explicit) {
+                    again = beginAgain(p);
+                    if (!again.isSome()) {
+                        out += fatalMessage("08P01", "malformed shipped BEGIN");
+                        return -2;
+                    }
+                } else {
+                    if (p.head === plainBeginQuery()) {
+                        beginShipped(s, slot);
+                    } else {
+                        let said = b"";
+                        let k = 0;
+                        while (k + 5 <= p.head.length) {
+                            const m = i64(p.head.readU32BE(k + 1));
+                            handle(s, slot, p.head[k], slice(p.head, k + 5, k + 1 + m), said);
+                            k += m + 1;
+                        }
+                    }
+                    if (s.clients[slot].pending.isSome() || !s.clients[slot].conn.explicit) {
+                        out += fatalMessage("08P01", "shipped BEGIN did not begin");
+                        return -2;
+                    }
+                    again = shipAhead(s, slot, p.ahead, out);
+                    // The BEGIN ran: its statement waits for a row lock as a SHIP_AHEAD message.
+                    if (s.clients[slot].parked) {
+                        let wait = b"";
+                        wait.push(SHIP_AHEAD);
+                        writeU32BE(wait, unsigned(p.ahead.length + 4, 32));
+                        buf = slice(buf, 0, start) + wait + p.ahead + slice(buf, at, buf.length);
+                    }
+                }
+            }
+        }
+    }
+    if (s.clients[slot].parked) {
+        out = slice(out, 0, mark);
+        return -1;
+    }
+    match (again) {
+        Option.none() => { return at; }
+        Option.some(run) => {
+            try { flushPgOutput(s, slot, out); } catch { return -3; }
+            s.clients[slot].again = [run.answer];
+            buf = run.unit + slice(buf, at, buf.length);
+            return 0;
+        }
+    }
+}
 /** Answers every complete message in the client's buffer with one write. */
 function run(s: mut Server, slot: i64): void {
     let out = b"";
@@ -3977,186 +4426,18 @@ function run(s: mut Server, slot: i64): void {
     // In a forwarding loop: the end of the unit being answered here.
     while (!quit && s.clients[slot].live) {
         if (!s.clients[slot].started) {
-            // An Oracle Net client begins with a TNS CONNECT packet: a 16-bit length, then type 1. A startup message begins with a 32-bit length, whose first two bytes are zero.
-            if (buf.length - at >= 5 && (buf[at] | buf[at + 1]) !== 0u && buf[at + 4] === 1u) {
-                // The relay's session is a client of this loop, over a stream pair: its statements stay on this thread
-                // (a session dialed on the port went to another loop, two thread wakes a statement).
-                const first = slice(buf, at, buf.length); const st = detach(s, slot);
-                try {
-                    const pair = sys.streamPair();
-                    try {
-                        s.set.watch(pair.first);
-                    } catch {
-                        pair.first.dispose();
-                        pair.second.dispose();
-                        st.dispose();
-                        return;
-                    }
-                    const options = s.options; const shared = s.shared; const token = s.token;
-                    const peer = pair.second;
-                    spawn(() => { serveTns(st, first, peer, options, shared, token); return 0; });
-                } catch { st.dispose(); return; }
-                return;
-            }
-            // The startup message has no tag: a length, then a code.
-            if (buf.length - at < 8) { break; }
-            const n = i64(buf.readU32BE(at));
-            if (n < 8 || n > MAX_STARTUP_BYTES) { quit = true; break; }
-            if (buf.length - at < n) { break; }
-            const code = i64(buf.readU32BE(at + 4));
-            const body = slice(buf, at + 8, at + n);
-            at += n;
-            // SSLRequest: S and the relay takes the connection when the server has a certificate.
-            if (code === SSL_REQUEST && s.options.tlsCert !== "" && !s.clients[slot].secure) {
-                out.push(83u);
-                // The stream moves to another task next (handOff): its bytes are on the wire first, not queued here.
-                try { s.clients[slot].stream.write(out); } catch { disconnect(s, slot); return; }
-                out = b""; releasePgOutput(s, slot);
-                handOff(s, slot);
-                return;
-            }
-            if (code === SSL_REQUEST || code === GSS_REQUEST) { out.push(78u); continue; } // SSL and GSS: not offered
-            if (code === TLSHELLO) {
-                if (body !== s.token) { quit = true; break; }
-                s.clients[slot].secure = true;
-                continue;
-            }
-            if (s.options.tlsRequire && !s.clients[slot].secure && code === PROTOCOL_VERSION) {
-                out += fatalMessage("28000", "this server accepts only TLS connections (sslmode=require)");
-                quit = true;
-                break;
-            }
-            if (code === CANCEL_REQUEST) {
-                if (body.length === BACKEND_PROXY_BYTES) {
-                    s.shared.backends.cancel({id: i64(body.readU32BE(0)), secret: body.readU32BE(4)});
-                }
-                quit = true;
-                break;
-            }
-            if (code === TICKER || code === FEED || code === POKE) {
-                if (body !== s.token) { quit = true; break; }
-                s.clients[slot].started = true; s.clients[slot].internal = code;
-                break;
-            }
-            if (code === PROXY) {
-                if (body.length < s.token.length + BACKEND_PROXY_BYTES || slice(body, 0, s.token.length) !== s.token) {
-                    quit = true;
-                    break;
-                }
-                const backendId = i64(body.readU32BE(s.token.length));
-                const backend: Backend = {id: backendId, secret: body.readU32BE(s.token.length + 4)};
-                if (backendId > 0 && !s.shared.backends.holds(backend)) { quit = true; break; }
-                s.clients[slot].started = true; s.clients[slot].authed = true; s.clients[slot].proxied = true;
-                // The client's dialect and user follow the token.
-                const rest = string(slice(body, s.token.length + BACKEND_PROXY_BYTES, body.length));
-                const z = rest.byteIndexOf("\u0000");
-                if (z < 0) { s.clients[slot].conn = serverConn(s, s.clients[slot].stream, rest); }
-                else {
-                    // dialect NUL role [NUL logon name [NUL startup settings [NUL database]]]: a role of "" is the bootstrap one; the TNS
-                    // server names the Oracle logon.
-                    const fields = rest.split("\u0000");
-                    s.clients[slot].conn = serverConn(s, s.clients[slot].stream, fields[0]);
-                    if (fields[1] !== "") { s.clients[slot].conn.login(fields[1]); }
-                    if (fields.length > 2 && fields[2] !== "") { s.clients[slot].conn.logonName(fields[2]); }
-                    if (fields.length > 3 && fields[3] !== "") {
-                        for (const w of fields[3].split("\u0002")) { s.clients[slot].conn.setting(w); }
-                    }
-                    if (fields.length > 4) { s.clients[slot].conn.setDatabase(fields[4]); }
-                }
-                if (backendId > 0) { identify(s, slot, backend); }
-                continue;
-            }
-            if (code === KAFKAHELLO) {
-                if (s.role !== ENGINE || s.options.kafkaPort < 0 || body !== s.token) { quit = true; break; }
-                if (!countSession(s.shared, 1, s.options.maxConnections)) { quit = true; break; }
-                s.clients[slot].counted = true; s.clients[slot].started = true; s.clients[slot].protocol = KAFKA;
-                s.clients[slot].buf = slice(buf, at, buf.length); runClient(s, slot); return;
-            }
-            // A later minor version of protocol 3 is answered, not refused: this server speaks 3.0 and says so below
-            // (NegotiateProtocolVersion), with the protocol options it does not know, and the client goes on with 3.0.
-            if (code !== PROTOCOL_VERSION && (code >> 16 !== 3 || code < PROTOCOL_VERSION)) {
-                out += fatalMessage("08P01", "unsupported protocol version " + string(code));
-                quit = true;
-                break;
-            }
-            let fields = newMap<string, string>();
-            try {
-                fields = startupFields(body);
-            } catch (error) { out += fatalMessage("08P01", error.message); quit = true; break; }
-            // A replication connection (libpq's replication=database) is a walsender's: a task relays it to a session
-            // of this loop over a stream pair and runs its commands there (pg/logical.vok), so this loop holds no
-            // streaming state.
-            const replicates = (fields.get("replication") ?? "").asciiLowerCase();
-            if (replicates !== "" && replicates !== "false" && replicates !== "off" && replicates !== "0" && replicates !== "no") {
-                // The stream moves to a walsender task next (detach): its bytes are on the wire first, not queued here.
-                if (out.length > 0) { try { s.clients[slot].stream.write(out); } catch { disconnect(s, slot); return; } }
-                releasePgOutput(s, slot);
-                let hello = b"";
-                if (s.clients[slot].secure) {
-                    writeU32BE(hello, unsigned(8 + s.token.length, 32)); writeU32BE(hello, unsigned(TLSHELLO, 32));
-                    hello += s.token;
-                }
-                const st = detach(s, slot);
-                try {
-                    const pair = sys.streamPair();
-                    try { s.set.watch(pair.first); } catch {
-                        pair.first.dispose();
-                        pair.second.dispose();
-                        st.dispose();
-                        return;
-                    }
-                    const peer = pair.second;
-                    spawn(() => { serveWalsender(st, body, peer, hello); return 0; });
-                } catch { st.dispose(); return; }
-                return;
-            }
-            // (A walsender's session gets the same startup message and answers this itself.)
-            let unknown: Vec<string> = [];
-            for (const name of fields.keys()) { if (name.startsWith("_pq_.")) { unknown.push(name); } }
-            if (code !== PROTOCOL_VERSION || unknown.length > 0) {
-                let m = b""; writeU32BE(m, unsigned(PROTOCOL_VERSION, 32)); writeU32BE(m, unsigned(unknown.length, 32));
-                for (const name of unknown) { m += utf8(name); m.push(0u); }
-                out.push(118u); writeU32BE(out, unsigned(m.length + 4, 32)); out += m;
-            }
-            s.clients[slot].started = true;
-            if (!countSession(s.shared, 1, s.options.maxConnections)) {
-                out += fatalMessage("53300", "sorry, too many clients already");
-                quit = true;
-                break;
-            }
-            s.clients[slot].counted = true;
-            // `options=-c name=value` (libpq's PGOPTIONS) sets the session's settings; `-c sql_dialect=oracle` starts it in
-            // that dialect. The engine's loop gets them with the proxy's hello (forward).
-            let settings: Vec<string> = [];
-            for (const w of startupSettings(fields.get("options") ?? "")) {
-                if (w.startsWith("sql_dialect=")) {
-                    s.clients[slot].conn = serverConn(s, s.clients[slot].stream, w.byteSlice(12, w.byteLength));
-                } else { settings.push(w); }
-            }
-            let refused = "";
-            for (const w of settings) {
-                try { s.clients[slot].conn.settingFits(s.e, w); } catch (error) { refused = error.message; break; }
-                s.clients[slot].conn.setting(w);
-            }
-            if (refused !== "") { out += fatalMessage("22023", refused); quit = true; break; }
-            s.clients[slot].conn.gucs.set(STARTUP_SETTINGS, settings.join("\u0002"));
-            // libpq's database is the user's name when it names none.
-            const named = fields.get("database") ?? "";
-            s.clients[slot].conn.setDatabase(named !== "" ? named : fields.get("user") ?? "");
-            if (!startup(s, slot, fields.get("user") ?? "", out)) { quit = true; break; }
-            if (s.clients[slot].authed) {
-                if (!welcome(s, slot, out, fields.get("application_name") ?? "")) { quit = true; break; }
-            }
+            const next = runStartup(s, slot, buf, at, out);
+            if (next === -3) { return; }
+            if (next === -2) { quit = true; break; }
+            if (next < 0) { break; }
+            at = next;
+            if (s.clients[slot].internal !== 0) { break; }
             continue;
         }
         if (buf.length - at < 5) { break; }
         const tag = buf[at];
         const n = i64(buf.readU32BE(at + 1));
-        if (n < 4 || n > MAX_MESSAGE_BYTES) {
-            out += fatalMessage("08P01", "invalid message length");
-            quit = true;
-            break;
-        }
+        if (n < 4 || n > MAX_MESSAGE_BYTES) { out += fatalMessage("08P01", "invalid message length"); quit = true; break; }
         if (buf.length - at < n + 1) { break; }
         const fwdEnd = s.role === FORWARD && s.clients[slot].authed && tag !== PgWire.TERMINATE ? unitEnd(buf, at) : -1;
         // A unit this loop can run waits here for the answers before it, or for a newer view, and runs then (relayWaits).
@@ -4168,12 +4449,7 @@ function run(s: mut Server, slot: i64): void {
         if (s.role === FORWARD && tag === PgWire.BIND && s.clients[slot].authed) {
             if (fwdEnd >= 0 && pointUnit(s, slot, slice(buf, at, fwdEnd), out, "")) { at = fwdEnd; continue; }
         }
-        if (
-            s.role === ENGINE
-                && (tag === PgWire.BIND || tag === PgWire.PARSE)
-                && s.clients[slot].proxied
-                && s.clients[slot].authed
-        ) {
+        if (s.role === ENGINE && (tag === PgWire.BIND || tag === PgWire.PARSE) && s.clients[slot].proxied && s.clients[slot].authed) {
             const end = unitEnd(buf, at);
             if (end >= 0 && tag === PgWire.BIND) {
                 const taken = plainUnit(s, slot, slice(buf, at, end), out);
@@ -4194,13 +4470,10 @@ function run(s: mut Server, slot: i64): void {
         // (copyData), where each was checked, dispatched and appended alone.
         if (tag === PgWire.COPY_DATA && s.role !== FORWARD && s.clients[slot].authed) {
             const end = copyRunEnd(buf, at);
-            let spans: Vec<i64>= [];
-            let p = at;
+            let spans: Vec<i64>= []; let p = at;
             while (p < end) {
                 const m = i64(buf.readU32BE(p + 1));
-                spans.push(p + 5);
-                spans.push(p + 1 + m);
-                p += m + 1;
+                spans.push(p + 5); spans.push(p + 1 + m); p += m + 1;
             }
             try { admitPgOutput(s, slot, out, s.policy.pageBytes); } catch { refuse(s, slot, "an answer"); return; }
             copyData(s, slot, buf, spans, out); at = end; continue;
@@ -4210,243 +4483,44 @@ function run(s: mut Server, slot: i64): void {
         at += n + 1;
         if (tag === PgWire.TERMINATE) {
             try { wireEnd(body, 0); } catch (error) { out += fatalMessage("08P01", error.message); }
-            quit = true;
-            break;
+            quit = true; break;
         } // Terminate
         if (!s.clients[slot].authed) {
             if (tag === PgWire.PASSWORD && s.clients[slot].sasl.length === 1) {
-                try {
-                    saslInitial(body);
-                } catch (error) { out += fatalMessage("08P01", error.message); quit = true; break; }
+                try { saslInitial(body); } catch (error) { out += fatalMessage("08P01", error.message); quit = true; break; }
             }
             if (tag !== PgWire.PASSWORD || !saslStep(s, slot, body, out)) {
-                out += fatalMessage(
-                    "28P01", "password authentication failed for user \"" + s.clients[slot].user + "\""
-                );
-                quit = true;
-                break;
+                out += fatalMessage("28P01", "password authentication failed for user \"" + s.clients[slot].user + "\"");
+                quit = true; break;
             }
-            if (s.clients[slot].authed) { if (!welcome(s, slot, out, "")) { quit = true; break; } }
+            if (s.clients[slot].authed && !welcome(s, slot, out, "")) { quit = true; break; }
             continue;
         }
         // Only a forwarding loop's connection to the engine's loop sends shipped writes (SHIP_WRITES); from anyone else the tag
         // is refused here, as every unknown one.
-        const shipped = (
-            tag === SHIP_WRITES || tag === SHIP_MARK || tag === SHIP_AHEAD || tag === SHIP_BEGIN || tag === SHIP_FAIL || tag === AHEAD_END
-        )
-            && s.role === ENGINE
-            && s.clients[slot].proxied;
+        const isShipTag = tag === SHIP_WRITES || tag === SHIP_MARK || tag === SHIP_AHEAD
+            || tag === SHIP_BEGIN || tag === SHIP_FAIL || tag === AHEAD_END;
+        const shipped = isShipTag && s.role === ENGINE && s.clients[slot].proxied;
         if (!shipped) {
-            try {
-                wireMessage(tag, body);
-            } catch (error) { out += fatalMessage("08P01", error.message); quit = true; break; }
+            try { wireMessage(tag, body); } catch (error) { out += fatalMessage("08P01", error.message); quit = true; break; }
         }
         if (s.role === FORWARD) {
             // A unit is a Query, or extended messages through Sync or Flush; each is answered
             // here or forwarded whole.
-            const end = fwdEnd;
-            if (end < 0) { at = start; break; }
-            try {
-                wireUnit(slice(buf, start, end));
-            } catch (error) { out += fatalMessage("08P01", error.message); quit = true; break; }
-            const unit = slice(buf, start, end);
-            showUnit(s, slot, unit);
-            // A plain BEGIN of a read committed session, and the COMMIT of such a transaction that only read, answer here
-            // (Relay.deferred).
-            if (deferBegin(s, slot, unit, out) || endDeferred(s, slot, unit, out)) { at = end; continue; }
-            // A read-only unit of an idle session runs here, on the engine's durable view; the rest goes to the engine.
-            if (localUnit(s, slot, unit) && runLocal(s, slot, unit, out)) {
-                keptUnnamed(s, slot, unit);
-                at = end;
-                continue;
-            }
-            // An autocommit write runs here too, and only its write set goes to the engine, which commits it (shipWrites).
-            // So does a statement of a transaction the engine holds: a read answers here, a write ships (txRun).
-            let sent = unit; let shippedTx = false; let opened = false;
-            // A mirrored transaction's unit the engine runs keeps the mirror when the engine acknowledges it (SHIP_MARK);
-            // `marking` holds before this unit is sent, since its ops start where `own` ends now.
-            const marking = s.clients[slot].relay.mirror
-                && s.clients[slot].relay.outstanding === 0
-                && s.clients[slot].relay.status === 84u;
-            const inTx = txUnit(s, slot, unit);
-            if (inTx > 0) {
-                const run = txRun(s, slot, unit, out, inTx === 2, false);
-                if (run.answered) {
-                    if (!run.ahead) {
-                        keptUnnamed(s, slot, unit);
-                    } else if (!forwardAhead(s, slot, unit, run.sent, out, end === buf.length)) {
-                        quit = true;
-                        break;
-                    }
-                    at = end;
-                    continue;
-                }
-                sent = run.sent;
-                shippedTx = run.shipped;
-            }
-            else if (shipUnit(s, slot, unit)) {
-                const message = shipWrites(s, slot, unit, out);
-                if (message === undefined) { keptUnnamed(s, slot, unit); at = end; continue; }
-                sent = message;
-            }
-            else {
-                const split = beginUnit(s, slot, unit);
-                if (split > 0) {
-                    const run = beginRun(s, slot, unit, split, out);
-                    if (run.answered && !run.ahead) { keptUnnamed(s, slot, unit); at = end; continue; }
-                    if (run.ahead) {
-                        if (!forwardAhead(s, slot, unit, run.sent, out, end === buf.length)) { quit = true; break; }
-                        at = end;
-                        continue;
-                    }
-                    sent = run.sent;
-                    opened = run.shipped;
-                }
-            }
-            // A unit that cannot carry the mark (a Query: no Sync) is not parsed to see whether it may.
-            if (!shippedTx && !opened && marking) {
-                match (marked(unit, s.clients[slot].relay.own.length)) {
-                    Option.none() => {}
-                    Option.some(m) => { if (markable(s, slot, unit)) { sent = m; shippedTx = true; } }
-                }
-            }
-            sent = withUnnamed(s, slot, unit, sent);
-            if (out.length > 0) {
-                try { flushPgOutput(s, slot, out); } catch { return; }
-            }
-            // The unit goes to the engine before this loop reads what it does (forwardedUnit parses it), which steers only
-            // the session's next units: the engine parses it meanwhile. Read first, a 1,000-row INSERT was parsed here, then
-            // there, one after the other.
-            if (!forward(s, slot, sent)) { quit = true; break; }
-            const begins = !shippedTx
-                && s.clients[slot].relay.status === 73u
-                && s.clients[slot].relay.outstanding === 0
-                && plainBegin(s, slot, unit);
-            // The end of a mirrored transaction that wrote nothing commits nothing either.
-            const empty = s.clients[slot].relay.mirror
-                && s.clients[slot].relay.own.length === 0
-                && endsTransaction(s, slot, unit);
-            const wrote = s.clients[slot].relay.wrote; forwardedUnit(s, slot, unit);
-            // A BEGIN or a statement of the transaction commits nothing: the view this loop reads need not hold it (its
-            // COMMIT marks the session's writes, Relay.fresh). Marked, the session's next read here would wait for a newer view.
-            if (shippedTx || opened || begins || empty) { s.clients[slot].relay.wrote = wrote; }
-            if (opened) { s.clients[slot].relay.mirror = true; }
-            if (shippedTx || opened) {
-                s.clients[slot].relay.shipping = true;
-            } else {
-                s.clients[slot].relay.mirror = false;
-                s.clients[slot].relay.begun = begins;
-            }
-            at = end; continue;
+            if (fwdEnd < 0) { at = start; break; }
+            const r = runForwardUnit(s, slot, slice(buf, start, fwdEnd), fwdEnd === buf.length, out);
+            if (r === 2) { return; }
+            if (r === 1) { quit = true; break; }
+            at = fwdEnd; continue;
         }
         const mark = out.length;
         try { admitPgOutput(s, slot, out, s.policy.pageBytes); } catch { refuse(s, slot, "an answer"); return; }
-        // A forwarding loop's shipped write set: committed here, its answer is the one the loop made; else (a conflict, a
-        // lock, a stopped engine) its unit runs here in its place.
-        if (tag === SHIP_WRITES) {
-            if (!s.clients[slot].proxied || s.role !== ENGINE) {
-                out += fatalMessage("08P01", "unexpected message");
-                quit = true;
-                break;
-            }
-            const adopted = commitShipped(s, slot, body);
-            // A write by key waits for a row lock (db/server/forward.vok rebased): the message stays to run again.
-            if (s.clients[slot].parked) { out = slice(out, 0, mark); at = start; break; }
-            s.e.metrics.shipped(adopted.isSome());
-            match (adopted) {
-                Option.some(answer) => { out += answer; }
-                Option.none() => {
-                    match (shippedUnit(body)) {
-                        Option.none() => {
-                            out += fatalMessage("08P01", "malformed shipped writes");
-                            quit = true;
-                            break;
-                        }
-                        Option.some(unit) => { buf = unit + slice(buf, at, buf.length); at = 0; }
-                    }
-                }
-            }
-            continue;
-        }
-        if (tag === SHIP_FAIL) {
-            if (!shipped) { out += fatalMessage("08P01", "unexpected message"); quit = true; break; }
-            s.clients[slot].conn.aborted = s.clients[slot].conn.explicit; out += body; continue;
-        }
-        if (tag === SHIP_MARK) {
-            if (!shipped) { out += fatalMessage("08P01", "unexpected message"); quit = true; break; }
-            shipMark(s, slot, body, out);
-            continue;
-        }
-        // A statement its loop answered early: taken, or run again here while its answer is held (shipAhead). A unit that
-        // begins with BEGIN runs the BEGIN here first; while a reply of the session waits, the whole unit runs again.
-        if (tag === SHIP_AHEAD || tag === SHIP_BEGIN) {
-            if (!shipped) { out += fatalMessage("08P01", "unexpected message"); quit = true; break; }
-            let again = Option.none<AheadRun>();
-            if (tag === SHIP_AHEAD) { again = shipAhead(s, slot, body, out); }
-            else {
-                match (beginParts(body)) {
-                    Option.none() => { out += fatalMessage("08P01", "malformed shipped BEGIN"); quit = true; break; }
-                    Option.some(p) => {
-                        if (
-                            s.clients[slot].held.length > 0
-                                || s.clients[slot].pending.isSome()
-                                || s.clients[slot].parked
-                                || s.clients[slot].conn.explicit
-                        ) {
-                            again = beginAgain(p);
-                            if (!again.isSome()) {
-                                out += fatalMessage("08P01", "malformed shipped BEGIN");
-                                quit = true;
-                                break;
-                            }
-                        }
-                        else {
-                            if (p.head === plainBeginQuery()) { beginShipped(s, slot); } else {
-                                let said = b"";
-                                let k = 0;
-                                while (k + 5 <= p.head.length) {
-                                    const m = i64(p.head.readU32BE(k + 1));
-                                    handle(s, slot, p.head[k], slice(p.head, k + 5, k + 1 + m), said);
-                                    k += m + 1;
-                                }
-                            }
-                            if (s.clients[slot].pending.isSome() || !s.clients[slot].conn.explicit) {
-                                out += fatalMessage("08P01", "shipped BEGIN did not begin");
-                                quit = true;
-                                break;
-                            }
-                            again = shipAhead(s, slot, p.ahead, out);
-                            // The BEGIN ran: its statement waits for a row lock as a SHIP_AHEAD message.
-                            if (s.clients[slot].parked) {
-                                let wait = b"";
-                                wait.push(SHIP_AHEAD);
-                                writeU32BE(wait, unsigned(p.ahead.length + 4, 32));
-                                buf = slice(buf, 0, start) + wait + p.ahead + slice(buf, at, buf.length); at = start;
-                            }
-                        }
-                    }
-                }
-            }
-            if (s.clients[slot].parked) { out = slice(out, 0, mark); at = start; break; }
-            match (again) {
-                Option.none() => {}
-                Option.some(run) => {
-                    try { flushPgOutput(s, slot, out); } catch { return; }
-                    s.clients[slot].again = [run.answer];
-                    buf = run.unit + slice(buf, at, buf.length);
-                    at = 0;
-                }
-            }
-            continue;
-        }
-        if (tag === AHEAD_END) {
-            if (!shipped || s.clients[slot].again.length === 0) {
-                out += fatalMessage("08P01", "unexpected message");
-                quit = true;
-                break;
-            }
-            aheadEnd(s, slot, body, out);
-            continue;
+        if (isShipTag) {
+            const next = runShipped(s, slot, shipped, tag, body, mark, buf, start, at, out);
+            if (next === -3) { return; }
+            if (next === -2) { quit = true; break; }
+            if (next < 0) { at = start; break; }
+            at = next; continue;
         }
         handle(s, slot, tag, body, out);
         // A parked message stays unanswered in the buffer, to run again.
@@ -4460,12 +4534,8 @@ function run(s: mut Server, slot: i64): void {
         if (s.clients[slot].buf.length === 0) { s.clients[slot].buf = slice(buf, at, buf.length); }
         else { s.clients[slot].buf = slice(buf, at, buf.length) + s.clients[slot].buf; }
     }
-    if (s.clients[slot].live) {
-        try { flushPgOutput(s, slot, out); } catch {}
-    } else {
-        out = b"";
-        releasePgOutput(s, slot);
-    }
+    if (s.clients[slot].live) { try { flushPgOutput(s, slot, out); } catch {} }
+    else { out = b""; releasePgOutput(s, slot); }
     if (quit) { disconnect(s, slot); }
 }
 
@@ -4594,6 +4664,50 @@ function simpleQuery(s: mut Server, slot: i64, sql: string, out: mut bytes): voi
     s.clients[slot].pending = Memory.create(({ kind: "simple", unit } satisfies PgRequest));
     resumePg(s, slot, out, false);
 }
+/** Validates a COPY TO statement and returns its resolved output format. */
+function copyToSpec(s: mut Server, slot: i64, statement: Statement): CopyFormat throws DbError {
+    const format = copyFormat(statement.text);
+    format.direction(false);
+    if (statement.where.length > 0) { throw dbError({ kind: "syntax" }, "WHERE clause not allowed with COPY TO"); }
+    if (format.binary) {
+        throw dbError({ kind: "unsupported" }, "COPY TO does not write FORMAT binary; use FORMAT text or csv");
+    }
+    let chosen = format;
+    if (statement.name !== "") {
+        if (!s.clients[slot].conn.superuser(s.e)) {
+            throw dbError({ kind: "permission" }, "must be superuser to COPY to a file of the server");
+        }
+        if (s.e.files === undefined) {
+            throw dbError({ kind: "permission" }, "no files directory: start the server with --files DIR to COPY to a file");
+        }
+        chosen.target = statement.name;
+    }
+    return chosen;
+}
+/** Delivers one quantum of rows from `owned` into `out`; returns whether delivery is complete. */
+function deliverPgRows(
+    s: mut Server, slot: i64, unit: mut PgUnit, owned: mut StoredStatement, out: mut bytes
+): bool throws DbError {
+    if (owned.read !== undefined) {
+        const progress = deliverRead(s, slot, owned.read, [], columnWires(owned.rows.declared), 0, out, unit.copy);
+        unit.sent += progress.sent;
+        return progress.done;
+    }
+    let end = owned.rows.rows.length;
+    if (end - unit.sent > s.policy.queryRows) { end = unit.sent + s.policy.queryRows; }
+    if (unit.copy !== undefined && unit.copy!.parquet) {
+        copyRows(s, slot, owned.rows.rows.slice(unit.sent, end), unit.copy!, out);
+        unit.sent = end;
+    }
+    const wires = columnWires(owned.rows.declared);
+    for (const at of range(unit.sent, end)) {
+        if (unit.copy !== undefined) { copyRow(s, slot, owned.rows.rows[at], unit.copy!, out); }
+        else { pgRow(s, slot, owned.rows.rows[at], [], wires, out); }
+        unit.sent += 1;
+        if (s.clients[slot].held.length > 0 || backlogged(s, slot)) { break; }
+    }
+    return unit.sent >= owned.rows.rows.length;
+}
 function stepPgUnit(s: mut Server, slot: i64, unit: mut PgUnit, out: mut bytes): bool throws DbError {
     for (const quantum of range(0, PG_DELIVERY_STEPS)) {
         if (backlogged(s, slot)) { return false; }
@@ -4608,42 +4722,11 @@ function stepPgUnit(s: mut Server, slot: i64, unit: mut PgUnit, out: mut bytes):
                 flushPgOutput(s, slot, out);
                 continue;
             }
-            if (statement.op === "copy") {
-                const format = copyFormat(statement.text);
-                format.direction(false);
-                if (statement.where.length > 0) {
-                    throw dbError({ kind: "syntax" }, "WHERE clause not allowed with COPY TO");
-                }
-                if (format.binary) {
-                    throw dbError(
-                        { kind: "unsupported" },
-                        "COPY TO does not write FORMAT binary; use FORMAT text or csv"
-                    );
-                }
-                let chosen = format;
-                if (statement.name !== "") {
-                    if (!s.clients[slot].conn.superuser(s.e)) {
-                        throw dbError(
-                            { kind: "permission" }, "must be superuser to COPY to a file of the server"
-                        );
-                    }
-                    if (s.e.files === undefined) {
-                        throw dbError(
-                            { kind: "permission" },
-                            "no files directory: start the server with --files DIR to COPY to a file"
-                        );
-                    }
-                    chosen.target = statement.name;
-                }
-                unit.copy = chosen;
-            }
+            if (statement.op === "copy") { unit.copy = copyToSpec(s, slot, statement); }
             if (statement.op === "prepare" || statement.op === "deallocate") {
                 sqlPrepared(s, slot, statement, unit.sql);
-                commandComplete(
-                    out, commandTag(statement, {columns: [], types: [], rows: [], affected: 0, declared: []}, false, 0)
-                );
-                unit.at += 1;
-                continue;
+                commandComplete(out, commandTag(statement, emptyRows(), false, 0));
+                unit.at += 1; continue;
             }
             // EXECUTE name(args) runs the statement PREPARE named, else it calls a routine of that name.
             let params: Vec<Value>= []; let declared: Vec<string> = []; let executed = false; let executedAs = "";
@@ -4702,11 +4785,8 @@ function stepPgUnit(s: mut Server, slot: i64, unit: mut PgUnit, out: mut bytes):
             if (executed) { unit.executed = { params, declared, key: executedAs }; }
             unit.aborted = s.clients[slot].conn.aborted;
             let key = "";
-            if (unit.statements.length === 1 && !executed) {
-                key = unit.sql;
-            } else if (unit.statements.length === 1) {
-                key = executedAs;
-            }
+            if (unit.statements.length === 1 && !executed) { key = unit.sql; }
+            else if (unit.statements.length === 1) { key = executedAs; }
             let owned = runStatement(s, slot, unit.sql, key, statement, params, declared);
             if (park(s, slot, owned.rows, owned.changesFound())) {
                 closeStatement(s, owned);
@@ -4735,39 +4815,7 @@ function stepPgUnit(s: mut Server, slot: i64, unit: mut PgUnit, out: mut bytes):
         // A delivery failure is thrown after the unit's active part is stored back: the throw must follow that store.
         let failure: Option<DbError> = undefined;
         let done = true;
-        if (owned.read !== undefined) {
-            try {
-                const progress = deliverRead(s, slot, owned.read, [], columnWires(owned.rows.declared), 0, out, unit.copy);
-                unit.sent += progress.sent;
-                done = progress.done;
-            } catch (error) {
-                failure = error;
-            }
-        }
-        else {
-            let end = owned.rows.rows.length;
-            if (end - unit.sent > s.policy.queryRows) { end = unit.sent + s.policy.queryRows; }
-            if (unit.copy !== undefined && unit.copy!.parquet) {
-                try { copyRows(s, slot, owned.rows.rows.slice(unit.sent, end), unit.copy!, out); } catch (error) {
-                    failure = error;
-                }
-                if (failure === undefined) { unit.sent = end; }
-            }
-            const wires = columnWires(owned.rows.declared);
-            for (const at of range(unit.sent, end)) {
-                let wrote: Option<DbError> = undefined;
-                try {
-                    if (unit.copy !== undefined) {
-                        copyRow(s, slot, owned.rows.rows[at], unit.copy!, out);
-                    } else {
-                        pgRow(s, slot, owned.rows.rows[at], [], wires, out);
-                    }
-                } catch (wroteError) { wrote = wroteError; }
-                if (wrote !== undefined) { failure = wrote; } else { unit.sent += 1; }
-                if (failure !== undefined || s.clients[slot].held.length > 0 || backlogged(s, slot)) { break; }
-            }
-            if (failure === undefined) { done = unit.sent >= owned.rows.rows.length; }
-        }
+        try { done = deliverPgRows(s, slot, unit, owned, out); } catch (error) { failure = error; }
         unit.active = owned;
         if (failure !== undefined) { throw failure; }
         if (!done) { return false; }
@@ -4778,13 +4826,8 @@ function stepPgUnit(s: mut Server, slot: i64, unit: mut PgUnit, out: mut bytes):
             tag = `COPY ${unit.sent}`;
             if (unit.copy!.parquet) { copyFinish(s, slot, unit.copy!, out); }
         }
-        try {
-            closeStatement(s, owned);
-        } finally {
-            unit.active = owned;
-        }
-        unit.active = undefined;
-        unit.copy = undefined;
+        try { closeStatement(s, owned); } finally { unit.active = owned; }
+        unit.active = undefined; unit.copy = undefined;
         admitPgOutput(s, slot, out, s.policy.pageBytes);
         if (copied && copySpec!.target === "") { writeMessage(out, PgWire.COPY_DONE, b""); }
         commandComplete(out, tag);
@@ -5502,6 +5545,248 @@ function deliverRead(
         return {sent: sent, done: false};
     } throw dbError({ kind: "cancelled" }, "PostgreSQL transport closed during delivery");
 }
+function emptyRows(): Rows { return { columns: [], types: [], rows: [], affected: 0, declared: [] }; }
+function rowsOf(columns: Vec<string>, types: Vec<Type>, rows: Vec<Vec<Value>>): Rows { return { columns: columns, types: types, rows: rows, affected: 0, declared: [] }; }
+function slotForNode(s: Server, node: string): i64 {
+    for (const id of s.e.slots.keys()) { if (s.e.slots.get(id)!.node === node) { return id; } }
+    return -1;
+}
+// REPLICATION VOTE term last_term last_lsn 'candidate': this node's vote, synced before the answer (history.vok ballot).
+function replicationVote(s: mut Server, st: Statement): Option<Rows> throws DbError {
+    const p = st.text.trim().split(" ");
+    if (p.length !== 4 || p[3] === "") { return undefined; }
+    const b: Ballot = {
+        term: parseI64(p[0]).valueOr(-1),
+        lastTerm: parseI64(p[1]).valueOr(-1),
+        lastLsn: parseI64(p[2]).valueOr(-1),
+        candidate: p[3]
+    };
+    if (b.term < 1 || b.lastTerm < 0 || b.lastLsn < 0) { return undefined; }
+    const vote = readVote(s.e.dir).mapErr(m => dbError(ErrorKind.corrupt(), m));
+    let last: i64 = 0;
+    let entry: i64 = 0;
+    const saved = readHistory(s.e.dir).mapErr(m => dbError(ErrorKind.corrupt(), m));
+    if (saved !== undefined) {
+        last = saved.lastTerm();
+        entry = saved.entryTerm(s.e.syncedEnd);
+    }
+    const answer = ballot(vote, b, entry, s.e.syncedEnd);
+    if (answer.vote.term !== vote.term || answer.vote.votedFor !== vote.votedFor) {
+        let synced = false;
+        try {
+            synced = writeVote(s.e.dir, answer.vote);
+        } catch (e) {
+            throw dbError({ kind: "io" }, `write the vote: ${e.message()}`);
+        }
+        if (!synced) { throw dbError({ kind: "io" }, "the vote was not synced"); }
+    }
+    let el = Memory.take(s.election);
+    if (answer.vote.term > el.hand.term.load()) { el.hand.term.store(answer.vote.term); }
+    // A grant puts off this voter's next round: its candidate has the time to promote.
+    if (answer.granted) {
+        el.granted = Task.now();
+        el.due = el.granted + GRANTED_MS;
+    }
+    Memory.store(s.election, el);
+    if (!s.e.standby && peersOf(s).length > 0 && answer.vote.term > last) {
+        stepDown(s, answer.vote.term, `${b.candidate} runs for term ${answer.vote.term}`);
+    }
+    return rowsOf(
+        ["term", "granted"], [{ kind: "int" }, { kind: "boolean" }],
+        [[{ kind: "int", v: answer.vote.term }, { kind: "boolean", v: answer.granted }]]
+    );
+}
+// NOTE 'kind\tname' reads, and NOTE 'kind\tname\ttext' writes, what a subscription's worker keeps in the catalog
+// (subscription.vok ORIGIN and SETUP): its progress goes in the transaction of the rows it applies.
+function replicationNote(s: mut Server, slot: i64, st: Statement): Rows throws DbError {
+    const f = st.text.byteSlice(1, st.text.byteLength).split("\t");
+    if (f.length < 2 || f.length > 3 || !["origin", "setup", "commit"].includes(f[0])) {
+        throw dbError({ kind: "syntax" }, "expected REPLICATION NOTE 'origin|setup|commit<tab>name[<tab>text]'");
+    }
+    const kind = f[0] === "origin" ? ORIGIN : f[0] === "setup" ? SETUP : TWO_PHASE;
+    if (f.length === 3) {
+        if (s.clients[slot].conn.explicit) {
+            s.e.setObject(s.clients[slot].conn.tx, kind, f[1], f[2]);
+        } else {
+            let noted = s.e.begin();
+            noted.admitted = true;
+            s.e.setObject(noted, kind, f[1], f[2]);
+            commitRecords(s, noted);
+        }
+        return emptyRows();
+    }
+    let rows: Vec<Vec<Value>> = [];
+    const read = s.e.begin();
+    for (const n of s.e.objectNamesIn(read, kind)) {
+        if (f[1] !== "" && n !== f[1] && !n.startsWith(`${f[1]}\n`)) { continue; }
+        const text = s.e.objectIn(read, kind, n) ?? "";
+        if (text !== "") { rows.push([{ kind: "text", v: n }, { kind: "text", v: text }]); }
+    }
+    s.e.abandon(read);
+    return rowsOf(["name", "text"], [{ kind: "text" }, { kind: "text" }], rows);
+}
+/** Handles walsender SLOT and UNSLOT statements (logical replication slots). */
+function replicationSlot(s: mut Server, slot: i64, st: Statement): Rows throws DbError {
+    const lines = st.text.byteSlice(1, st.text.byteLength).split("\n");
+    const name = lines[0];
+    const held = slotForNode(s, slotNode(name));
+    if (st.name === "unslot") {
+        if (held < 0) {
+            throw dbError({ kind: "sqlstate", state: "42704" }, `replication slot "${name}" does not exist`);
+        }
+        let gone = s.e.begin();
+        gone.admitted = true;
+        try {
+            s.e.dropSlot(gone, held);
+        } catch (error) {
+            s.e.abandon(gone);
+            throw error;
+        }
+        commitRecords(s, gone);
+        return emptyRows();
+    }
+    if (!slotNamed(name)) {
+        throw dbError({ kind: "sqlstate", state: "42602" }, `replication slot name "${name}" contains invalid character`);
+    }
+    if (held >= 0) {
+        throw dbError({ kind: "sqlstate", state: "42710" }, `replication slot "${name}" already exists`);
+    }
+    // SNAPSHOT 'use': the slot begins where the snapshot of the session's transaction ends, so a copy of the
+    // tables in that transaction and the slot's changes together are each row once.
+    let lsn = s.e.log.end;
+    const exports = lines.includes("snapshot=export");
+    if (lines.includes("snapshot=use") || exports) {
+        if (!s.clients[slot].conn.explicit) {
+            throw dbError(
+                { kind: "sqlstate", state: "25P01" },
+                "CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use') must be called inside a transaction"
+            );
+        }
+        lsn = s.e.snapshotNow(s.clients[slot].conn.tx);
+        s.clients[slot].conn.currvals.set("\u0001queried", 1);
+    }
+    let made = s.e.begin();
+    made.admitted = true;
+    try {
+        s.e.createSlot(made, lsn, slotNode(name));
+    } catch (error) {
+        s.e.abandon(made);
+        throw error;
+    }
+    commitRecords(s, made);
+    return rowsOf(
+        ["slot_name", "consistent_point", "snapshot_name", "output_plugin"],
+        [{ kind: "text" }, { kind: "text" }, { kind: "text" }, { kind: "text" }],
+        [[
+            { kind: "text", v: name },
+            { kind: "text", v: lsnText(lsn) },
+            // The snapshot another session imports (SET TRANSACTION SNAPSHOT) while this transaction holds it.
+            exports ? { kind: "text", v: `${SNAPSHOT_NAME}${s.clients[slot].conn.tx.snapshot}` } : { kind: "null" },
+            { kind: "text", v: "pgoutput" }
+        ]]
+    );
+}
+/** Handles REPLICATION LOGICAL from flushed 'slot\noptions'. */
+function replicationLogical(s: mut Server, slot: i64, st: Statement): Rows throws DbError {
+    const a = st.text.byteIndexOf(" ");
+    let b: i64 = -1;
+    if (a > 0) {
+        const rest = st.text.byteSlice(a + 1, st.text.byteLength).byteIndexOf(" ");
+        if (rest > 0) { b = a + 1 + rest; }
+    }
+    if (b < 0) { throw dbError({ kind: "syntax" }, "expected REPLICATION LOGICAL from flushed 'slot'"); }
+    let from = parseI64(st.text.byteSlice(0, a)).valueOr(-1);
+    const flushed = parseI64(st.text.byteSlice(a + 1, b)).valueOr(-1);
+    const wanted = wantedOf(st.text.byteSlice(b + 1, st.text.byteLength));
+    const held = slotForNode(s, slotNode(wanted.slot));
+    if (held < 0) {
+        throw dbError({ kind: "sqlstate", state: "42704" }, `replication slot "${wanted.slot}" does not exist`);
+    }
+    if (from < 0 || from > s.e.log.end || flushed > s.e.log.end) {
+        throw dbError({ kind: "protocol" }, "invalid replication log position");
+    }
+    if (flushed > 0) { s.e.confirm(held, flushed); }
+    // A client that asks from before its slot gets the slot's position, as a PostgreSQL walsender starts it.
+    const asked = from;
+    if (from < s.e.slots.get(held)!.retained) { from = s.e.slots.get(held)!.retained; }
+    const read = s.e.begin();
+    let rows: Rows;
+    try {
+        rows = logicalRows(s.e, read, from, wanted);
+    } finally {
+        s.e.abandon(read);
+    }
+    if (rows.rows.length === 0) {
+        if (from > asked) {
+            rows.rows.push(
+                [{ kind: "text", v: "E" }, { kind: "text", v: "" }, { kind: "int", v: from }, { kind: "int", v: from }, { kind: "text", v: "" }]
+            );
+        } else {
+            s.clients[slot].conn.wait = LOGICAL_WAIT;
+            s.clients[slot].conn.waitTable = "";
+        }
+    }
+    return rows;
+}
+// REPLICATION LOG lsn durable slot term 'history': a standby of a later term is not this node's to serve; a primary
+// steps down for it, so no voter confirms a leader of a term it voted past.
+function replicationLog(s: mut Server, slot: i64, args: Vec<i64>, words: Vec<string>): Rows throws DbError {
+    const term = Memory.load(s.election).hand.term.load();
+    if (args[3] > term) {
+        if (!s.e.standby && peersOf(s).length > 0) {
+            stepDown(s, args[3], `a standby asks in term ${args[3]}`);
+        } else {
+            raiseTerm(s, args[3]);
+        }
+        throw dbError({ kind: "not_ready" }, `this node is in term ${term}, behind the standby's ${args[3]}`);
+    }
+    // A voter that stepped down serves no log: a standby still in the old term would take commits the new leader lacks.
+    if (s.e.standby && peersOf(s).length > 0) {
+        throw dbError({ kind: "not_ready" }, "this node does not lead: ask its peers who does");
+    }
+    if (words[4] !== s.history) {
+        throw dbError(
+            { kind: "not_ready" },
+            "primary history differs: preserve the old directory and rebase into an empty directory"
+        );
+    }
+    if (args[0] < 0 || args[0] > s.e.log.end || args[1] > args[0]) {
+        throw dbError({ kind: "protocol" }, "invalid replication log position");
+    }
+    s.e.confirm(args[2], args[1]);
+    // Only an active primary clears replicationError on peer confirmation; a stepped-down primary must preserve its
+    // status even if a lagging standby sends a final REPLICATION LOG from the old term.
+    if (!s.e.standby && peerSlot(s, args[2])) {
+        s.replicationError.store("");
+        receipts(s);
+        wakeRemote(s);
+    }
+    // Only the synced log goes to a standby: a written frame that a crash loses must not exist there.
+    let most = CHUNK;
+    if (s.e.syncedEnd - args[0] < most) { most = s.e.syncedEnd - args[0]; }
+    let data = b"";
+    if (most > 0) {
+        try {
+            data = s.e.log.chunk(args[0], most);
+        } catch (chunkError) {
+            throw dbError(
+                { kind: "missing_file" },
+                `the log at LSN ${args[0]} is gone: base the standby again from an empty directory`
+            );
+        }
+    }
+    // Nothing yet: the statement waits for a commit (park), then runs again.
+    if (data.length === 0) {
+        s.clients[slot].conn.wait = WAIT;
+        if (peerSlot(s, args[2])) { s.clients[slot].conn.wait = 50; }
+        s.clients[slot].conn.waitTable = "";
+    }
+    // The commit point goes with each answer, one with no data too: a follower checkpoints only below it.
+    return rowsOf(
+        ["lsn", "data", "committed"], [{ kind: "int" }, { kind: "text" }, { kind: "int" }],
+        [[{ kind: "int", v: args[0] }, { kind: "text", v: base64Encode(data) }, { kind: "int", v: commitPoint(s) }]]
+    );
+}
 /** A standby's REPLICATION statement (db/pg/replica.vok), a superuser's outside a transaction. */
 function replication(s: mut Server, slot: i64, st: Statement): Rows throws DbError {
     if (!s.clients[slot].conn.superuser(s.e)) {
@@ -5517,65 +5802,18 @@ function replication(s: mut Server, slot: i64, st: Statement): Rows throws DbErr
     if (st.name === "identity" && st.text.trim() === "") {
         const saved = readHistory(s.e.dir).mapErr(m => dbError(ErrorKind.corrupt(), m));
         let terms = ""; if (saved !== undefined) { terms = saved.termsText(); }
-        return {
-            columns: ["history", "terms", "primary", "term", "led"],
-            types: [{ kind: "text" }, { kind: "text" }, { kind: "boolean" }, { kind: "int" }, { kind: "boolean" }],
-            rows: [
-                [
-                    { kind: "text", v: s.history },
-                    { kind: "text", v: terms },
-                    { kind: "boolean", v: !s.e.standby },
-                    { kind: "int", v: Memory.load(s.election).hand.term.load() },
-                    { kind: "boolean", v: led(s) }
-                ]
-            ],
-            affected: 0,
-            declared: []
-        };
+        return rowsOf(
+            ["history", "terms", "primary", "term", "led"],
+            [{ kind: "text" }, { kind: "text" }, { kind: "boolean" }, { kind: "int" }, { kind: "boolean" }],
+            [[
+                { kind: "text", v: s.history }, { kind: "text", v: terms }, { kind: "boolean", v: !s.e.standby },
+                { kind: "int", v: Memory.load(s.election).hand.term.load() }, { kind: "boolean", v: led(s) }
+            ]]
+        );
     }
-    // REPLICATION VOTE term last_term last_lsn 'candidate': this node's vote, synced before the answer (history.vok ballot).
     if (st.name === "vote") {
-        const p = st.text.trim().split(" ");
-        if (p.length === 4 && p[3] !== "") {
-            const b: Ballot = {
-                term: parseI64(p[0]).valueOr(-1),
-                lastTerm: parseI64(p[1]).valueOr(-1),
-                lastLsn: parseI64(p[2]).valueOr(-1),
-                candidate: p[3]
-            };
-            if (b.term >= 1 && b.lastTerm >= 0 && b.lastLsn >= 0) {
-                const vote = readVote(s.e.dir).mapErr(m => dbError(ErrorKind.corrupt(), m));
-                let last: i64 = 0; let entry: i64 = 0;
-                const saved = readHistory(s.e.dir).mapErr(m => dbError(ErrorKind.corrupt(), m));
-                if (saved !== undefined) { last = saved.lastTerm(); entry = saved.entryTerm(s.e.syncedEnd); }
-                const answer = ballot(vote, b, entry, s.e.syncedEnd);
-                if (answer.vote.term !== vote.term || answer.vote.votedFor !== vote.votedFor) {
-                    let synced = false;
-                    try { synced = writeVote(s.e.dir, answer.vote); } catch (e) {
-                        throw dbError({ kind: "io" }, `write the vote: ${e.message()}`);
-                    }
-                    if (!synced) { throw dbError({ kind: "io" }, "the vote was not synced"); }
-                }
-                let el = Memory.take(s.election);
-                if (answer.vote.term > el.hand.term.load()) { el.hand.term.store(answer.vote.term); }
-                // A grant puts off this voter's next round: its candidate has the time to promote.
-                if (answer.granted) {
-                    el.granted = Task.now();
-                    el.due = el.granted + GRANTED_MS;
-                }
-                Memory.store(s.election, el);
-                if (!s.e.standby && peersOf(s).length > 0 && answer.vote.term > last) {
-                    stepDown(s, answer.vote.term, `${b.candidate} runs for term ${answer.vote.term}`);
-                }
-                return {
-                    columns: ["term", "granted"],
-                    types: [{ kind: "int" }, { kind: "boolean" }],
-                    rows: [[{ kind: "int", v: answer.vote.term }, { kind: "boolean", v: answer.granted }]],
-                    affected: 0,
-                    declared: []
-                };
-            }
-        }
+        const voted = replicationVote(s, st);
+        if (voted !== undefined) { return voted!; }
     }
     if (st.name === "status" && st.text.trim() === "") {
         const error = replicationStatusError(s);
@@ -5588,177 +5826,36 @@ function replication(s: mut Server, slot: i64, st: Statement): Rows throws DbErr
             const quorum = quorumConfirmed(s); if (quorum >= 0) { confirmed = { kind: "int", v: quorum }; }
             for (const i of s.holding) { if (s.clients[i].live && s.clients[i].awaitCommit) { waiting += 1; } }
         }
-        return {
-            columns: [
-                "history",
-                "durable_lsn",
-                "committed",
-                "recovery",
-                "error",
-                "sync_peers",
-                "confirmed_lsn",
-                "sync_waiters"
-            ],
-            types: [
-                { kind: "text" },
-                { kind: "int" },
-                { kind: "int" },
-                { kind: "boolean" },
-                { kind: "text" },
-                { kind: "text" },
-                { kind: "int" },
-                { kind: "int" }
-            ],
-            rows: [
-                [
-                    { kind: "text", v: s.history },
-                    durable,
-                    { kind: "int", v: s.e.committed },
-                    { kind: "boolean", v: s.e.standby },
-                    { kind: "text", v: error },
-                    selected,
-                    confirmed,
-                    { kind: "int", v: waiting }
-                ]
-            ],
-            affected: 0,
-            declared: []
-        };
+        return rowsOf(
+            ["history", "durable_lsn", "committed", "recovery", "error", "sync_peers", "confirmed_lsn", "sync_waiters"],
+            [{ kind: "text" }, { kind: "int" }, { kind: "int" }, { kind: "boolean" }, { kind: "text" }, { kind: "text" }, { kind: "int" }, { kind: "int" }],
+            [[
+                { kind: "text", v: s.history }, durable, { kind: "int", v: s.e.committed }, { kind: "boolean", v: s.e.standby },
+                { kind: "text", v: error }, selected, confirmed, { kind: "int", v: waiting }
+            ]]
+        );
     }
-    // NOTE 'kind\tname' reads, and NOTE 'kind\tname\ttext' writes, what a subscription's worker keeps in the catalog
-    // (subscription.vok ORIGIN and SETUP): its progress goes in the transaction of the rows it applies.
-    if (st.name === "note") {
-        const f = st.text.byteSlice(1, st.text.byteLength).split("\t");
-        if (f.length < 2 || f.length > 3 || !["origin", "setup", "commit"].includes(f[0])) {
-            throw dbError({ kind: "syntax" }, "expected REPLICATION NOTE 'origin|setup|commit<tab>name[<tab>text]'");
-        }
-        const kind = f[0] === "origin" ? ORIGIN : f[0] === "setup" ? SETUP : TWO_PHASE;
-        if (f.length === 3) {
-            if (s.clients[slot].conn.explicit) { s.e.setObject(s.clients[slot].conn.tx, kind, f[1], f[2]); }
-            else {
-                let noted = s.e.begin(); noted.admitted = true;
-                s.e.setObject(noted, kind, f[1], f[2]);
-                commitRecords(s, noted);
-            }
-            return { columns: [], types: [], rows: [], affected: 0, declared: [] };
-        }
-        let rows: Vec<Vec<Value>> = [];
-        const read = s.e.begin();
-        for (const n of s.e.objectNamesIn(read, kind)) {
-            if (f[1] !== "" && n !== f[1] && !n.startsWith(`${f[1]}\n`)) { continue; }
-            const text = s.e.objectIn(read, kind, n) ?? "";
-            if (text !== "") { rows.push([{ kind: "text", v: n }, { kind: "text", v: text }]); }
-        }
-        s.e.abandon(read);
-        return { columns: ["name", "text"], types: [{ kind: "text" }, { kind: "text" }], rows: rows, affected: 0, declared: [] };
-    }
+    if (st.name === "note") { return replicationNote(s, slot, st); }
     // The walsender's statements (pg/logical.vok): SYSTEM, SLOT 'name\noptions', UNSLOT 'name' and
     // LOGICAL from flushed 'slot\noptions'. A logical slot is the Engine slot of node slot:NAME.
     if (st.name === "system") {
-        return {
-            columns: ["systemid", "timeline", "xlogpos", "dbname"],
-            types: [{ kind: "text" }, { kind: "int" }, { kind: "text" }, { kind: "text" }],
-            rows: [
-                [
-                    { kind: "text", v: `${i64(s.history.byteSlice(0, 15).hash() >> 2u)}` },
-                    { kind: "int", v: 1 },
-                    { kind: "text", v: lsnText(s.e.syncedEnd) },
-                    { kind: "text", v: s.clients[slot].conn.databaseOf() }
-                ]
-            ],
-            affected: 0,
-            declared: []
-        };
+        return rowsOf(
+            ["systemid", "timeline", "xlogpos", "dbname"],
+            [{ kind: "text" }, { kind: "int" }, { kind: "text" }, { kind: "text" }],
+            [[
+                { kind: "text", v: `${i64(s.history.byteSlice(0, 15).hash() >> 2u)}` }, { kind: "int", v: 1 },
+                { kind: "text", v: lsnText(s.e.syncedEnd) }, { kind: "text", v: s.clients[slot].conn.databaseOf() }
+            ]]
+        );
     }
-    if (st.name === "slot" || st.name === "unslot") {
-        const lines = st.text.byteSlice(1, st.text.byteLength).split("\n");
-        const name = lines[0];
-        let held: i64 = -1;
-        for (const id of s.e.slots.keys()) { if (s.e.slots.get(id)!.node === slotNode(name)) { held = id; } }
-        if (st.name === "unslot") {
-            if (held < 0) {
-                throw dbError({ kind: "sqlstate", state: "42704" }, `replication slot "${name}" does not exist`);
-            }
-            let gone = s.e.begin(); gone.admitted = true;
-            try { s.e.dropSlot(gone, held); } catch (error) { s.e.abandon(gone); throw error; }
-            commitRecords(s, gone);
-            return { columns: [], types: [], rows: [], affected: 0, declared: [] };
-        }
-        if (!slotNamed(name)) {
-            throw dbError({ kind: "sqlstate", state: "42602" }, `replication slot name "${name}" contains invalid character`);
-        }
-        if (held >= 0) {
-            throw dbError({ kind: "sqlstate", state: "42710" }, `replication slot "${name}" already exists`);
-        }
-        // SNAPSHOT 'use': the slot begins where the snapshot of the session's transaction ends, so a copy of the
-        // tables in that transaction and the slot's changes together are each row once.
-        let lsn = s.e.log.end;
-        const exports = lines.includes("snapshot=export");
-        if (lines.includes("snapshot=use") || exports) {
-            if (!s.clients[slot].conn.explicit) {
-                throw dbError(
-                    { kind: "sqlstate", state: "25P01" },
-                    "CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use') must be called inside a transaction"
-                );
-            }
-            lsn = s.e.snapshotNow(s.clients[slot].conn.tx);
-            s.clients[slot].conn.currvals.set("\u0001queried", 1);
-        }
-        let made = s.e.begin(); made.admitted = true;
-        try { s.e.createSlot(made, lsn, slotNode(name)); } catch (error) { s.e.abandon(made); throw error; }
-        commitRecords(s, made);
-        return {
-            columns: ["slot_name", "consistent_point", "snapshot_name", "output_plugin"],
-            types: [{ kind: "text" }, { kind: "text" }, { kind: "text" }, { kind: "text" }],
-            rows: [
-                [
-                    { kind: "text", v: name }, { kind: "text", v: lsnText(lsn) },
-                    // The snapshot another session imports (SET TRANSACTION SNAPSHOT) while this transaction holds it.
-                    exports ? { kind: "text", v: `${SNAPSHOT_NAME}${s.clients[slot].conn.tx.snapshot}` } : { kind: "null" },
-                    { kind: "text", v: "pgoutput" }
-                ]
-            ],
-            affected: 0,
-            declared: []
-        };
-    }
-    if (st.name === "logical") {
-        const a = st.text.byteIndexOf(" "); let b: i64 = -1;
-        if (a > 0) { const rest = st.text.byteSlice(a + 1, st.text.byteLength).byteIndexOf(" "); if (rest > 0) { b = a + 1 + rest; } }
-        if (b < 0) { throw dbError({ kind: "syntax" }, "expected REPLICATION LOGICAL from flushed 'slot'"); }
-        let from = parseI64(st.text.byteSlice(0, a)).valueOr(-1);
-        const flushed = parseI64(st.text.byteSlice(a + 1, b)).valueOr(-1);
-        const wanted = wantedOf(st.text.byteSlice(b + 1, st.text.byteLength));
-        let held: i64 = -1;
-        for (const id of s.e.slots.keys()) { if (s.e.slots.get(id)!.node === slotNode(wanted.slot)) { held = id; } }
-        if (held < 0) {
-            throw dbError({ kind: "sqlstate", state: "42704" }, `replication slot "${wanted.slot}" does not exist`);
-        }
-        if (from < 0 || from > s.e.log.end || flushed > s.e.log.end) {
-            throw dbError({ kind: "protocol" }, "invalid replication log position");
-        }
-        if (flushed > 0) { s.e.confirm(held, flushed); }
-        // A client that asks from before its slot gets the slot's position, as a PostgreSQL walsender starts it.
-        const asked = from;
-        if (from < s.e.slots.get(held)!.retained) { from = s.e.slots.get(held)!.retained; }
-        const read = s.e.begin();
-        let rows: Rows;
-        try { rows = logicalRows(s.e, read, from, wanted); } finally { s.e.abandon(read); }
-        if (rows.rows.length === 0) {
-            if (from > asked) {
-                rows.rows.push(
-                    [{ kind: "text", v: "E" }, { kind: "text", v: "" }, { kind: "int", v: from }, { kind: "int", v: from }, { kind: "text", v: "" }]
-                );
-            } else { s.clients[slot].conn.wait = LOGICAL_WAIT; s.clients[slot].conn.waitTable = ""; }
-        }
-        return rows;
-    }
+    if (st.name === "slot" || st.name === "unslot") { return replicationSlot(s, slot, st); }
+    if (st.name === "logical") { return replicationLogical(s, slot, st); }
     const words = st.text.trim().split(" ");
     let args: Vec<i64> = [];
     for (const i of range(0, words.length)) {
         if (st.name === "log" && i >= 4) { break; }
         const matched2 = parseI64(words[i]).option();
-        if (matched2 !== undefined) { const n = matched2; args.push(n); }
+        if (matched2 !== undefined) { args.push(matched2); }
     }
     if (st.name === "base" && args.length === 0) {
         const base2 = s.clients[slot].base;
@@ -5777,61 +5874,34 @@ function replication(s: mut Server, slot: i64, st: Statement): Rows throws DbErr
             return {
                 columns: ["lsn", "label", "files", "slot"],
                 types: [{ kind: "int" }, { kind: "text" }, { kind: "text" }, { kind: "int" }],
-                rows: [
-                    [
-                        { kind: "int", v: b.lsn },
-                        { kind: "text", v: base64Encode(b.label) },
-                        { kind: "text", v: names },
-                        { kind: "int", v: b.slot }
-                    ]
-                ],
-                affected: 0,
-                declared: []
+                rows: [[{ kind: "int", v: b.lsn }, { kind: "text", v: base64Encode(b.label) }, { kind: "text", v: names }, { kind: "int", v: b.slot }]],
+                affected: 0, declared: []
             };
-        } finally {
-            Memory.store(s.storage!, storage);
-        }
+        } finally { Memory.store(s.storage!, storage); }
     }
     if (st.name === "file" && args.length === 2) {
-        if (s.clients[slot].base === undefined) {
-            throw dbError({ kind: "invalid" }, "no base backup in progress");
-        }
+        if (s.clients[slot].base === undefined) { throw dbError({ kind: "invalid" }, "no base backup in progress"); }
         const data = s.clients[slot].base!.chunk(args[0], args[1]);
-        return {
-            columns: ["data"],
-            types: [{ kind: "text" }],
-            rows: [[{ kind: "text", v: base64Encode(data) }]],
-            affected: 0,
-            declared: []
-        };
+        return { columns: ["data"], types: [{ kind: "text" }], rows: [[{ kind: "text", v: base64Encode(data) }]], affected: 0, declared: [] };
     }
     if (st.name === "done" && args.length === 0) {
         const base3 = s.clients[slot].base;
         if (base3 !== undefined) { base3.dispose(); }
         s.clients[slot].base = undefined;
-        return { columns: [], types: [], rows: [], affected: 0, declared: [] };
+        return emptyRows();
     }
     // REPLICATION JOIN lsn 'node': a slot of NODE that keeps this log from LSN, for a node that rejoins after a rewind
     // (replica.vok rejoin); the node's older slots go in the same commit.
     if (st.name === "join") {
         const p = st.text.trim().split(" ");
         const lsn = p.length === 2 ? parseI64(p[0]).valueOr(-1) : -1;
-        if (lsn < 0 || p[1] === "") {
-            throw dbError({ kind: "syntax" }, "expected REPLICATION JOIN lsn node");
-        }
-        if (s.e.standby) {
-            throw dbError({ kind: "not_ready" }, "a standby keeps no slot: join the primary");
-        }
-        if (lsn > s.e.log.end) {
-            throw dbError({ kind: "protocol" }, "the join position is past this log");
-        }
+        if (lsn < 0 || p[1] === "") { throw dbError({ kind: "syntax" }, "expected REPLICATION JOIN lsn node"); }
+        if (s.e.standby) { throw dbError({ kind: "not_ready" }, "a standby keeps no slot: join the primary"); }
+        if (lsn > s.e.log.end) { throw dbError({ kind: "protocol" }, "the join position is past this log"); }
         let gone = false;
         if (lsn < s.e.log.end) { try { s.e.log.chunk(lsn, 1); } catch { gone = true; } }
         if (gone) {
-            throw dbError(
-                { kind: "missing_file" },
-                `the log at LSN ${lsn} is gone: base the node again from an empty directory`
-            );
+            throw dbError({ kind: "missing_file" }, `the log at LSN ${lsn} is gone: base the node again from an empty directory`);
         }
         let tx = s.e.begin(); tx.admitted = true;
         for (const id of s.e.slots.keys()) {
@@ -5841,19 +5911,15 @@ function replication(s: mut Server, slot: i64, st: Statement): Rows throws DbErr
         try { joined = s.e.createSlot(tx, lsn, p[1]); } catch (error) { s.e.abandon(tx); throw error; }
         commitRecords(s, tx);
         console.log(`vokdb: ${p[1]} joins with slot ${joined} from LSN ${lsn}`);
-        return {
-            columns: ["slot"], types: [{ kind: "int" }], rows: [[{ kind: "int", v: joined }]], affected: 0, declared: []
-        };
+        return { columns: ["slot"], types: [{ kind: "int" }], rows: [[{ kind: "int", v: joined }]], affected: 0, declared: [] };
     }
     if (st.name === "add" || st.name === "remove") { return changeVoters(s, st.name === "add", st.text.trim()); }
     if (st.name === "drop" && args.length === 1) {
-        if (peerSlot(s, args[0])) {
-            throw dbError({ kind: "not_ready" }, "cannot drop a synchronous durability slot");
-        }
+        if (peerSlot(s, args[0])) { throw dbError({ kind: "not_ready" }, "cannot drop a synchronous durability slot"); }
         let tx = s.e.begin(); tx.admitted = true;
         try { s.e.dropSlot(tx, args[0]); } catch (error) { s.e.abandon(tx); throw error; }
         commitRecords(s, tx);
-        return { columns: [], types: [], rows: [], affected: 0, declared: [] };
+        return emptyRows();
     }
     if (st.name === "slots" && args.length === 0) {
         let rows: Vec<Vec<Value>> = [];
@@ -5861,76 +5927,9 @@ function replication(s: mut Server, slot: i64, st: Statement): Rows throws DbErr
             const r = s.e.slots.get(id)!;
             rows.push([{ kind: "int", v: id }, { kind: "int", v: r.retained }, { kind: "text", v: r.node }]);
         }
-        return {
-            columns: ["slot", "lsn", "node"],
-            types: [{ kind: "int" }, { kind: "int" }, { kind: "text" }],
-            rows: rows,
-            affected: 0,
-            declared: []
-        };
+        return { columns: ["slot", "lsn", "node"], types: [{ kind: "int" }, { kind: "int" }, { kind: "text" }], rows: rows, affected: 0, declared: [] };
     }
-    // REPLICATION LOG lsn durable slot term 'history': a standby of a later term is not this node's to serve; a primary
-    // steps down for it, so no voter confirms a leader of a term it voted past.
-    if (st.name === "log" && args.length === 4 && words.length === 5) {
-        const term = Memory.load(s.election).hand.term.load();
-        if (args[3] > term) {
-            if (!s.e.standby && peersOf(s).length > 0) {
-                stepDown(s, args[3], `a standby asks in term ${args[3]}`);
-            }
-            else { raiseTerm(s, args[3]); }
-            throw dbError({ kind: "not_ready" }, `this node is in term ${term}, behind the standby's ${args[3]}`);
-        }
-        // A voter that stepped down serves no log: a standby still in the old term would take commits the new leader lacks.
-        if (s.e.standby && peersOf(s).length > 0) {
-            throw dbError({ kind: "not_ready" }, "this node does not lead: ask its peers who does");
-        }
-        if (words[4] !== s.history) {
-            throw dbError(
-                { kind: "not_ready" },
-                "primary history differs: preserve the old directory and rebase into an empty directory"
-            );
-        }
-        if (args[0] < 0 || args[0] > s.e.log.end || args[1] > args[0]) {
-            throw dbError({ kind: "protocol" }, "invalid replication log position");
-        }
-        s.e.confirm(args[2], args[1]);
-        // Only an active primary clears replicationError on peer confirmation; a stepped-down primary must preserve its
-        // status even if a lagging standby sends a final REPLICATION LOG from the old term.
-        if (!s.e.standby && peerSlot(s, args[2])) { s.replicationError.store(""); receipts(s); wakeRemote(s); }
-        // Only the synced log goes to a standby: a written frame that a crash loses must not exist there.
-        let most = CHUNK; if (s.e.syncedEnd - args[0] < most) { most = s.e.syncedEnd - args[0]; }
-        let data = b"";
-        if (most > 0) {
-            try { data = s.e.log.chunk(args[0], most); } catch (chunkError) {
-                throw dbError(
-                    { kind: "missing_file" },
-                    `the log at LSN ${args[0]} is gone: base the standby again from an empty directory`
-                );
-            }
-        }
-        let rows: Vec<Vec<Value>> = [];
-        // Nothing yet: the statement waits for a commit (park), then runs again.
-        if (data.length === 0) {
-            s.clients[slot].conn.wait = WAIT;
-            if (peerSlot(s, args[2])) { s.clients[slot].conn.wait = 50; }
-            s.clients[slot].conn.waitTable = "";
-        }
-        // The commit point goes with each answer, one with no data too: a follower checkpoints only below it.
-        rows.push(
-            [
-                { kind: "int", v: args[0] },
-                { kind: "text", v: base64Encode(data) },
-                { kind: "int", v: commitPoint(s) }
-            ]
-        );
-        return {
-            columns: ["lsn", "data", "committed"],
-            types: [{ kind: "int" }, { kind: "text" }, { kind: "int" }],
-            rows: rows,
-            affected: 0,
-            declared: []
-        };
-    }
+    if (st.name === "log" && args.length === 4 && words.length === 5) { return replicationLog(s, slot, args, words); }
     throw dbError(
         { kind: "syntax" },
         "expected REPLICATION IDENTITY, BASE [node], FILE ordinal offset, DONE, LOG lsn durable slot term history, SLOTS, DROP slot, JOIN lsn node, ADD node, REMOVE node or VOTE term last_term last_lsn candidate"
