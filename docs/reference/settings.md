@@ -39,7 +39,6 @@ fails when the code reads a variable that the table does not have.
 | `VOK_NO_SEED` | 1 skips automatic execution of project `seed.vok` during `vok live` and `vok verify`. | live, verify |
 | `VOK_CHECK_URL` | Stateless multi-file remote check endpoint used when local native toolchain is unavailable (default: `https://vok.sh/v1/check`). | check |
 | `VOK_JOBS` | Maximum parallel compilation jobs for native payload builds. | build |
-| `VOK_CODE_CACHE` | Override host cache directory mounted read-only into `vok agent mcp serve` sandboxes. | agent |
 | `VOK_CACHE` | Store of compiled units, test passes and executables. Defaults to %LOCALAPPDATA%/vok/cache on Windows and $XDG_CACHE_HOME/vok or ~/.cache/vok elsewhere. An hourly pass prunes files unused for seven days. | build, check, run, test, live |
 | `VOK_CACHE_GB` | Size in GiB past which the hourly pass removes least recently used cache files; unset, it is 150, and never more than half the disk. | build, check, run, test, live |
 | `VOK_CACHE_MIN_FREE_MB` | Minimum free disk space in MiB the build cache leaves unused before pruning; unset, defaults to 15% of disk size (capped at 10 GiB). Lower this (e.g. 256) in small containers. | build, check, run, test, live |
@@ -90,7 +89,6 @@ fails when the code reads a variable that the table does not have.
 | `VOK_REMOTE_MAX_SEC` | Longest time in seconds that a remote shell command may run before its scope stops it; by default 14400, or 4 hours. | build, test |
 | `VOK_RUN_ROOT` | Tree that a slot runs with its own toolchain, under this checkout's slot admission; by default, this checkout. | build, test |
 | `VOK_SLOTS` | Number of local build slots, used when the slots file has no local line; by default 2. | build, test |
-| `VOK_LOCAL_SLOTS` | Number of local build slots as bin/vok reads them from the slots file; the CLI's run slots count the same. | build, test |
 | `VOK_SLOTS_REMOTE` | Use only the remote build hosts with at least this many slots, and one local slot for a capability that none of them has. | build, test |
 | `VOK_SLOTS_CONFIG` | File of build hosts and their slot counts, one line each; by default ~/.config/vok/slots. | build, test |
 | `VOK_ANSWER_SEC` | Seconds that a command asks again when no build host answers; by default 60. | build, test |
