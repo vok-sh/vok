@@ -51,11 +51,9 @@ export type Host = {
     close: () => void;
 };
 
-/** Hard per-call RPC ceiling: every tool call (`open`, `look`, `change`, `run`, `wait`) must finish within 8 s so
- * 10-12 s MCP clients never hang or drop; any wedged worker is killed by cgroup and recycled cleanly. */
-const CALL_MS: i64 = 8000;
-/** Maximum time `acquireBuildSlot` waits before asking the caller to retry (1.8 s + 5.5 s ANSWER_MS <= 7.3 s < 8 s). */
-const SLOT_WAIT_MS: i64 = 1800;
+/** Hard per-call RPC ceiling for a sandboxed worker: large enough that edits with bounded post-edit checks and
+ * `bash`/`job(op="wait")` never hit a false client timeout after mutating disk, while wedged workers still recycle. */
+const CALL_MS: i64 = 20000;
 /** Shared toolchain/SDK build-cache and testdata subdirectories of `~/.cache/vok` exposed read-only via kernel
  * Copy-on-Write overlayfs (strictly excludes host private state such as `kv` and project-derived caches such as
  * `libraries`/`units`). */
@@ -951,15 +949,15 @@ function benchLockHeld(slotsDir: string, timeoutMs: i64 = 1000): bool {
 }
 
 /** Acquires one host build slot (`slot-0..count-1` in SLOTSDIR, matching `bin/vok` local build slots).
- * Fails closed on `count === 0` or OS locking errors, and bounds wait time strictly to DEADLINE so 10-12 s MCP clients
- * receive a clear retryable answer instead of timing out. */
-function acquireBuildSlot(slotsDir: string, count: i64, deadline: i64): Stream throws string {
+ * Fails closed on `count === 0` or OS locking errors, and waits cleanly until a slot opens or the server closes
+ * (never refusing a command just because slots are momentarily busy). */
+function acquireBuildSlot(slotsDir: string, count: i64, closed: Task.Cell<bool>): Stream throws string {
     if (count < 1) { throw "no local build slots are configured on this host (local 0 build)."; }
     if (slotsDir === "") { throw "build slots folder is not configured."; }
     try { sys.makeDirectories(slotsDir, false); } catch (e) { throw `cannot prepare build slots in ${slotsDir}: ${e.message()}`; }
     while (true) {
-        const leftMs = deadline - Task.now();
-        if (!benchLockHeld(slotsDir, Math.minI64(500, Math.maxI64(100, leftMs)))) {
+        if (closed.load()) { throw "the server is closing."; }
+        if (!benchLockHeld(slotsDir, 500)) {
             using dir = sys.directory(slotsDir).mapErr(e => `cannot open build slots ${slotsDir}: ${e.message()}`);
             for (const i of range(0, count)) {
                 const lock = dir.open(`slot-${i}`, READ | WRITE | CREATE).mapErr(e => `cannot open slot-${i}: ${e.message()}`);
@@ -972,11 +970,9 @@ function acquireBuildSlot(slotsDir: string, count: i64, deadline: i64): Stream t
                 lock.dispose();
             }
         }
-        const rem = deadline - Task.now();
-        if (rem <= 0) {
-            throw "all build slots are busy; retry in a few seconds.";
-        }
-        Task.sleep(Math.minI64(WATCH_MS, rem));
+        const seen = closed.version();
+        if (closed.load()) { throw "the server is closing."; }
+        void closed.wait(seen, WATCH_MS);
     }
 }
 
@@ -1498,6 +1494,16 @@ function pidsOfOpen(ws: Open): Vec<i64> {
         : mainPids;
 }
 
+/** Whether any PID in PIDS is a live job process spawned by `Jobs.Table` (`VOK_JOB_TOKEN=` at start of environ). */
+function hasRunningJobProc(pids: Vec<i64>): bool {
+    for (const pid of pids) {
+        if (pid <= 1) { continue; }
+        const env = sys.readBounded(`/proc/${pid}/environ`, 256).valueOr(b"");
+        if (env.length > 0 && string(env).includes("VOK_JOB_TOKEN=")) { return true; }
+    }
+    return false;
+}
+
 function sweepOpen(config: Config, open: mut Vec<Open>): void {
     if (open.length === 0) { return; }
     const now = Task.now();
@@ -1506,12 +1512,19 @@ function sweepOpen(config: Config, open: mut Vec<Open>): void {
     while (i < open.length) {
         const ws = open[i];
         const wsPids = pidsOfOpen(ws);
-        const slotExpired = ws.slot !== undefined && (ws.slotUntil <= 0 || now >= ws.slotUntil);
         // Only defer per-workspace `wsOver` while a FRESH `watchTask` (`ws.writeBusy > 0` within last 10 s)
         // is actively enforcing disk limits every 150 ms; stale grants (e.g. cancelled tasks) never suppress sweep.
         const freshWatch = ws.writeBusy > 0 && (now - ws.watchAt) < 10000;
         const procScan = scanProcDisk(config.root, ws.name, wsPids, ws.wtCommonDir);
-        if (freshWatch && !slotExpired) {
+        const hasBgJob = ws.slot !== undefined && ws.runBusy === 0 && hasRunningJobProc(wsPids);
+        if (ws.slot !== undefined && ws.runBusy === 0 && !hasBgJob) {
+            // Release the host build slot once background job processes exit (never killing the worker or releasing
+            // early while a >60 s background job is still running under VOK_SLOT=sandbox).
+            open[i].slot!.dispose();
+            open[i].slot = undefined;
+            open[i].slotUntil = 0;
+        }
+        if (freshWatch) {
             if (procScan.bytes > 0) { totalProcBytes += procScan.bytes; }
             i += 1;
             continue;
@@ -1519,7 +1532,7 @@ function sweepOpen(config: Config, open: mut Vec<Open>): void {
         const wsScan = workspaceBytes(config.root, ws.name, config.workspaceDiskBytes);
         const wsOver = procScan.error !== "" || wsScan.error !== ""
             || (wsScan.bytes + procScan.bytes) > config.workspaceDiskBytes;
-        if (wsOver || slotExpired) {
+        if (wsOver) {
             closeOpen(config.root, ws);
             open.splice(i, 1);
             continue;
@@ -1653,7 +1666,7 @@ function takeOpen(
     if (found < 0 && open.length >= config.jobs) {
         let idle: i64 = -1;
         for (let i: i64 = 0; i < open.length; i++) {
-            if (open[i].busy > 0 || open[i].readerBusy > 0 || Task.now() - open[i].used < config.idleMs) { continue; }
+            if (open[i].busy > 0 || open[i].readerBusy > 0 || open[i].slot !== undefined || Task.now() - open[i].used < config.idleMs) { continue; }
             if (idle < 0 || open[i].used < open[idle].used) { idle = i; }
         }
         if (idle < 0) {
@@ -1781,22 +1794,23 @@ function stripWorkspaceArg(input: Json.Json, raw: string): string {
 /** Sends one call to the worker of its workspace, enforcing ownership FIRST (preventing existence/size oracles),
  * then per-workspace & total disk limits and host build slots. */
 function forward(
-    config: Config, requests: Task.Channel<Request>, owner: string, legacyOwner: string, tool: string, arguments: string
+    config: Config, requests: Task.Channel<Request>, closed: Task.Cell<bool>, owner: string, legacyOwner: string,
+    tool: string, arguments: string
 ): string throws string {
     const input = Json.parse(arguments).valueOr({ kind: "null" });
     const name = resolveWorkspaceName(config.root, input.field("workspace").text());
     const workerArgs = stripWorkspaceArg(input, arguments);
-    const callStart = Task.now();
     const isWriteCall = tool === "bash" || tool === "write" || tool === "edit"
         || (tool === "patch" && !isDeleteOnlyPatch(input));
     const jobOp = tool === "job" ? input.field("op").text().trim().asciiLowerCase() : "";
     const isRun = tool === "bash" || tool === "job";
     const isChange = tool === "write" || tool === "edit" || tool === "patch";
-    // Enforce live 150 ms disk watching on `bash`, non-delete edits/writes, and `job(op="wait")` (never blocking
-    // `job(op="cancel")` on an over-limit workspace so runaway jobs can always be stopped).
-    const needsWatch = isWriteCall || (tool === "job" && jobOp === "wait");
-    // File edits run post-edit checks under VOK_SLOT=sandbox, so both `bash` and file mutations queue on build slots.
-    const needsSlot = isWriteCall;
+    // Enforce live 150 ms disk watching on `bash` and `job(op="wait")` (never on edits, which already passed the
+    // pre-write disk check with `pendingWriteBytes`, so a committed file edit can never fail mid-post-edit).
+    const needsWatch = tool === "bash" || (tool === "job" && jobOp === "wait");
+    const needsPreDiskCheck = isWriteCall || needsWatch;
+    // Edits never take a build slot; only shell commands (`bash`) queue on host build slots.
+    const needsSlot = tool === "bash";
     // Only `bash` and `job(op="wait"|"cancel")` emit the authoritative background-job footer and may transition a
     // background build-slot lease; `write`/`edit`/`patch`/`job(op="read"|"list")` preserve any active background lease.
     const isBgLifecycle = tool === "bash" || (tool === "job" && (jobOp === "wait" || jobOp === "cancel"));
@@ -1828,14 +1842,13 @@ function forward(
     const usingReader = answer.usingReader;
     let watchTask: Option<Task.Task<bool>> = undefined;
     try {
-        if (needsWatch) {
+        if (needsPreDiskCheck) {
             const extra = pendingWriteBytes(tool, input);
             const diskErr = checkDiskLimits(config, name, extra, cgroupProcs, wtCommonDir, client.pid());
             if (diskErr !== "") { throw diskErr; }
         }
         if (needsSlot && !answer.hasSlot) {
-            const slotDeadline = Math.minI64(Task.now() + SLOT_WAIT_MS, callStart + Math.maxI64(500, CALL_MS - 6200));
-            acquiredSlot = acquireBuildSlot(config.slotsDir, config.buildSlots, slotDeadline);
+            acquiredSlot = acquireBuildSlot(config.slotsDir, config.buildSlots, closed);
         }
         if (needsWatch) {
             watchTask = Task.spawn((): bool => {
@@ -2178,6 +2191,7 @@ type DirectWorkspace = {
     tools: Map<string, Agent.Tool>;
     used: i64;
     busy: i64;
+    bashBusy: i64;
 };
 
 type DirectAnswer = {
@@ -2186,9 +2200,126 @@ type DirectAnswer = {
 };
 
 type DirectRequest =
-    | { kind: "take"; name: string; owner: string; legacyOwner: string; reply: Task.Channel<DirectAnswer>; }
-    | { kind: "give"; name: string; }
+    | { kind: "take"; name: string; owner: string; legacyOwner: string; isWork: bool; reply: Task.Channel<DirectAnswer>; }
+    | { kind: "give"; name: string; isWork: bool; }
     | { kind: "close"; };
+
+/** Host-owned persistent plan store per workspace (stored in dedicated `.plans/`, serialized under `lock`,
+ * surviving across MCP sessions, worker recycles, and restarts). */
+type HostPlans = {
+    root: string;
+    closed: Task.Cell<bool>;
+    lock: Task.Lock;
+    tools: Ref<Map<string, Agent.Tool>>;
+};
+
+const MAX_PLAN_FILE_BYTES: i64 = 524288;
+
+function savePlanSnapshot(root: string, name: string, snap: Coding.PlanSnapshot): void {
+    const plansDir = `${root}/.plans`;
+    try {
+        sys.makeDirectories(plansDir);
+        if (sys.realPath(plansDir).valueOr("") !== plansDir) { return; }
+        const fileName = `${name}.json`;
+        const full = `${plansDir}/${fileName}`;
+        if (sys.exists(full) && sys.realPath(full).valueOr("") !== full) { return; }
+        if (snap.goal === "" && snap.steps.length === 0) {
+            if (sys.exists(full)) { void sys.unlink(full); }
+            return;
+        }
+        let stepValues: Vec<Json.Json> = [];
+        for (const st of snap.steps) {
+            let keys: Vec<string> = ["id", "title", "status"];
+            let vals: Vec<Json.Json> = [
+                { kind: "string", value: st.id },
+                { kind: "string", value: st.title },
+                { kind: "string", value: st.status }
+            ];
+            if (st.note !== undefined && st.note! !== "") {
+                keys.push("note");
+                vals.push({ kind: "string", value: st.note! });
+            }
+            stepValues.push({ kind: "object", keys, values: vals });
+        }
+        const payload: Json.Json = {
+            kind: "object",
+            keys: ["goal", "steps"],
+            values: [
+                { kind: "string", value: snap.goal },
+                { kind: "array", items: stepValues }
+            ]
+        };
+        const encoded = utf8(`${Json.stringify(payload)}\n`);
+        if (encoded.length > MAX_PLAN_FILE_BYTES) { return; }
+        using d = sys.directory(plansDir);
+        void d.replaceSecret(fileName, encoded);
+    } catch { /* best-effort persistence; in-memory PlanState remains authoritative */ }
+}
+
+function loadPlanSnapshot(root: string, name: string, plan: Coding.PlanState): void {
+    const plansDir = `${root}/.plans`;
+    const full = `${plansDir}/${name}.json`;
+    if (!sys.exists(full)) { return; }
+    if (sys.realPath(plansDir).valueOr("") !== plansDir || sys.realPath(full).valueOr("") !== full) { return; }
+    try {
+        const raw = sys.readBounded(full, MAX_PLAN_FILE_BYTES);
+        if (raw.length === 0 || !raw.isUtf8(0, raw.length)) { return; }
+        const parsed = Json.parse(string(raw));
+        const goal = parsed.field("goal").text();
+        let steps: Vec<Coding.PlanStep> = [];
+        for (const item of parsed.field("steps").list()) {
+            const title = item.field("title").text();
+            if (title.trim() === "") { continue; }
+            const noteText = item.field("note").text();
+            steps.push({
+                id: item.field("id").text(),
+                title,
+                status: item.field("status").text() !== "" ? item.field("status").text() : "pending",
+                note: noteText !== "" ? noteText : undefined
+            });
+        }
+        if (goal !== "" || steps.length > 0) {
+            void plan.setSteps(goal, steps);
+        }
+    } catch (_e: Error) { /* ignore unreadable/corrupt plan file */ }
+}
+
+function openHostPlans(root: string, closed: Task.Cell<bool>): HostPlans {
+    return { root, closed, lock: Task.lock(), tools: Memory.create<Map<string, Agent.Tool>>(new Map<string, Agent.Tool>()) };
+}
+
+function runHostPlan(plans: HostPlans, owner: string, legacyOwner: string, arguments: string): string throws string {
+    if (plans.closed.load()) { throw "the server is closing."; }
+    const input = Json.parse(arguments).valueOr({ kind: "null" });
+    const name = resolveWorkspaceName(plans.root, input.field("workspace").text());
+    const workerArgs = stripWorkspaceArg(input, arguments);
+    plans.lock.acquire();
+    try {
+        if (plans.closed.load()) { throw "the server is closing."; }
+        const ownerErr = claimOwner(plans.root, name, owner, legacyOwner);
+        if (ownerErr !== "") { throw ownerErr; }
+        let tool = Memory.load(plans.tools).get(name);
+        if (tool === undefined) {
+            const persistReady = Task.atomic(0);
+            const state = Coding.createPlan({
+                onChange: (snap: Coding.PlanSnapshot): void => {
+                    if (persistReady.load() !== 0 && !plans.closed.load()) { savePlanSnapshot(plans.root, name, snap); }
+                }
+            });
+            loadPlanSnapshot(plans.root, name, state);
+            void persistReady.store(1);
+            const made = state.tool();
+            Memory.update(plans.tools, (m: mut Map<string, Agent.Tool>): bool => {
+                m.set(name, made);
+                return true;
+            });
+            tool = made;
+        }
+        return tool!.run(workerArgs);
+    } finally {
+        plans.lock.release();
+    }
+}
 
 function wrapToolsForOwner(
     root: string,
@@ -2224,8 +2355,8 @@ function wrapToolsForOwner(
 }
 
 /** Long-lived owner of open-mode workspaces so each workspace's `Jobs.Table` coordinator task lives for the host's
- * lifetime rather than an ephemeral HTTP request task, and shuts down every process tree cleanly on close. */
-function keepDirect(root: string, maxJobs: i64, idleMs: i64, requests: Task.Channel<DirectRequest>): void {
+ * lifetime across all MCP sessions (never evicting job IDs while the server runs) and shuts down cleanly on close. */
+function keepDirect(root: string, maxJobs: i64, requests: Task.Channel<DirectRequest>): void {
     let open: Vec<DirectWorkspace> = [];
     while (true) {
         const got = Task.receive(requests);
@@ -2234,6 +2365,7 @@ function keepDirect(root: string, maxJobs: i64, idleMs: i64, requests: Task.Chan
             for (let i: i64 = 0; i < open.length; i += 1) {
                 if (open[i].name !== got.name) { continue; }
                 if (open[i].busy > 0) { open[i].busy -= 1; }
+                if (got.isWork && open[i].bashBusy > 0) { open[i].bashBusy -= 1; }
                 open[i].used = Task.now();
                 break;
             }
@@ -2248,19 +2380,16 @@ function keepDirect(root: string, maxJobs: i64, idleMs: i64, requests: Task.Chan
         for (let i: i64 = 0; i < open.length; i += 1) {
             if (open[i].name === got.name) { found = i; break; }
         }
-        if (found < 0 && maxJobs > 0 && open.length >= maxJobs) {
-            const now = Task.now();
-            let idle: i64 = -1;
+        if (maxJobs > 0 && got.isWork) {
+            let activeOthers: i64 = 0;
             for (let i: i64 = 0; i < open.length; i += 1) {
-                if (open[i].busy > 0 || now - open[i].used < idleMs) { continue; }
-                if (idle < 0 || open[i].used < open[idle].used) { idle = i; }
+                if (i === found) { continue; }
+                if (open[i].bashBusy > 0 || open[i].jobs.activeCount() > 0) { activeOthers += 1; }
             }
-            if (idle < 0) {
+            if (activeOthers >= maxJobs) {
                 void Task.send(got.reply, { error: `${maxJobs} workspaces are busy; try again in a few minutes.` });
                 continue;
             }
-            open[idle].jobs.closeAll();
-            open.splice(idle, 1);
         }
         if (found < 0) {
             const folder = `${root}/${got.name}`;
@@ -2277,7 +2406,9 @@ function keepDirect(root: string, maxJobs: i64, idleMs: i64, requests: Task.Chan
                     toolList = Coding.codingTools(
                         jobs,
                         { root: folder, restrictToRoot: false, requireReadBeforePatch: false, postEdit: vokCheckerPostEdit(folder, jobs, false) },
-                        { root: folder, restrictToRoot: false, maxWaitMs: 5500 }
+                        { root: folder, restrictToRoot: false, maxWaitMs: 5500 },
+                        undefined,
+                        false
                     );
                 } catch (why) {
                     jobs.closeAll();
@@ -2285,7 +2416,7 @@ function keepDirect(root: string, maxJobs: i64, idleMs: i64, requests: Task.Chan
                 }
                 let toolMap = new Map<string, Agent.Tool>();
                 for (const t of toolList) { toolMap.set(t.name, t); }
-                open.push({ name: got.name, folder, jobs, tools: toolMap, used: Task.now(), busy: 0 });
+                open.push({ name: got.name, folder, jobs, tools: toolMap, used: Task.now(), busy: 0, bashBusy: 0 });
                 found = open.length - 1;
             } catch (why) {
                 void Task.send(got.reply, { error: `cannot open the workspace: ${why}` });
@@ -2293,6 +2424,7 @@ function keepDirect(root: string, maxJobs: i64, idleMs: i64, requests: Task.Chan
             }
         }
         open[found].busy += 1;
+        if (got.isWork) { open[found].bashBusy += 1; }
         open[found].used = Task.now();
         void Task.send(got.reply, { ws: open[found], error: "" });
     }
@@ -2305,6 +2437,22 @@ function keepDirect(root: string, maxJobs: i64, idleMs: i64, requests: Task.Chan
         }
     }
     for (const ws of open) { ws.jobs.closeAll(); }
+}
+
+function closeHostOnce(
+    closedOnce: Ref<bool>, closed: Task.Cell<bool>, plans: HostPlans, hostLock: Stream, finish: () => void
+): void {
+    const first = Memory.update(closedOnce, (c: mut bool): bool => {
+        if (c) { return false; }
+        c = true;
+        return true;
+    });
+    if (!first) { return; }
+    void closed.store(true);
+    plans.lock.acquire();
+    plans.lock.release();
+    finish();
+    hostLock.dispose();
 }
 
 /** Open-mode host (the default): runs commands and file tools directly in-process as the current user with full
@@ -2324,21 +2472,24 @@ function openDirectHost(options: Options): Host throws string {
     }
     const hostLock = acquireHostLock(root);
     const maxJobs = options.jobs !== undefined ? Math.maxI64(1, options.jobs!) : 0;
-    const idleMs = Math.maxI64(0, options.idleSeconds ?? 600) * 1000;
     const requests = Task.channel<DirectRequest>(64);
+    const closed = Task.cell(false);
     const closedOnce = Memory.create<bool>(false);
-    const keepTask = Task.spawn((): bool => { keepDirect(root, maxJobs, idleMs, requests); return true; });
+    const keepTask = Task.spawn((): bool => { keepDirect(root, maxJobs, requests); return true; });
+    const plans = openHostPlans(root, closed);
     const templates = Coding.codingToolTemplates();
     const shownJobs = Memory.create<Vec<string>>([]);
     return {
         toolsFor: (owner: string, legacyOwner?: string): Vec<Agent.Tool> => {
             const legacy = legacyOwner ?? "";
             return wrapToolsForOwner(root, templates, shownJobs, owner, true, (toolName: string, arguments: string): string throws string => {
+                if (toolName === "plan") { return runHostPlan(plans, owner, legacy, arguments); }
                 const input = Json.parse(arguments).valueOr({ kind: "null" });
                 const name = resolveWorkspaceName(root, input.field("workspace").text());
                 const workerArgs = stripWorkspaceArg(input, arguments);
+                const isWork = toolName === "bash";
                 const reply = Task.channel<DirectAnswer>(1);
-                if (!Task.send(requests, { kind: "take", name, owner, legacyOwner: legacy, reply })) {
+                if (!Task.send(requests, { kind: "take", name, owner, legacyOwner: legacy, isWork, reply })) {
                     throw "the server is closing.";
                 }
                 const ans = Task.receive(reply) ?? { error: "the server is closing." };
@@ -2348,20 +2499,15 @@ function openDirectHost(options: Options): Host throws string {
                     if (tool === undefined) { throw `unknown tool "${toolName}".`; }
                     return tool!.run(workerArgs);
                 } finally {
-                    void Task.send(requests, { kind: "give", name });
+                    void Task.send(requests, { kind: "give", name, isWork });
                 }
             });
         },
         close: (): void => {
-            const first = Memory.update(closedOnce, (c: mut bool): bool => {
-                if (c) { return false; }
-                c = true;
-                return true;
+            closeHostOnce(closedOnce, closed, plans, hostLock, (): void => {
+                void Task.send(requests, { kind: "close" });
+                void Task.join(keepTask);
             });
-            if (!first) { return; }
-            void Task.send(requests, { kind: "close" });
-            void Task.join(keepTask);
-            hostLock.dispose();
         }
     };
 }
@@ -2399,27 +2545,23 @@ export function openHost(options: Options): Host throws string {
         }
         return true;
     });
+    const plans = openHostPlans(config.root, closed);
     const templates = Coding.codingToolTemplates();
     const shownJobs = Memory.create<Vec<string>>([]);
     return {
         toolsFor: (owner: string, legacyOwner?: string): Vec<Agent.Tool> => {
             const legacy = legacyOwner ?? "";
             return wrapToolsForOwner(config.root, templates, shownJobs, owner, false, (name: string, arguments: string): string throws string => {
-                return forward(config, requests, owner, legacy, name, arguments);
+                if (name === "plan") { return runHostPlan(plans, owner, legacy, arguments); }
+                return forward(config, requests, closed, owner, legacy, name, arguments);
             });
         },
         close: (): void => {
-            const first = Memory.update(closedOnce, (c: mut bool): bool => {
-                if (c) { return false; }
-                c = true;
-                return true;
+            closeHostOnce(closedOnce, closed, plans, hostLock, (): void => {
+                void Task.join(sweeper);
+                void Task.send(requests, { kind: "close" });
+                void Task.join(keepTask);
             });
-            if (!first) { return; }
-            void closed.store(true);
-            void Task.join(sweeper);
-            void Task.send(requests, { kind: "close" });
-            void Task.join(keepTask);
-            hostLock.dispose();
         }
     };
 }

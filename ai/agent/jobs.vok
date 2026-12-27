@@ -35,8 +35,10 @@ export const MAX_LOG_BYTES_LIMIT: i64 = 268435456;
 export const DEFAULT_READ_BYTES: i64 = 32768;
 /** Maximum byte count returned by one read call (64 KiB). */
 export const MAX_READ_BYTES: i64 = 65536;
-/** Maximum finished job entries retained in the table before oldest logs are evicted. */
+/** Maximum finished job entries whose in-memory tail preview is retained (IDs live until closeAll). */
 const MAX_FINISHED_JOBS: i64 = 64;
+/** Maximum finished job log files kept on disk before oldest finished logs are unlinked (IDs still stay in table). */
+const MAX_FINISHED_LOGS: i64 = 512;
 /** Maximum bytes previewed in a completion steer notice. */
 const NOTICE_TAIL_BYTES: i64 = 2048;
 /** Default foreground timeout in seconds. */
@@ -221,6 +223,7 @@ type Entry = {
     /** OS start-time stamp recorded right after spawn (Linux starttime ticks, macOS start usec, Windows FILETIME). */
     startStamp: Task.Atomic;
     reaped: Task.Atomic;
+    logKept: Task.Atomic;
 };
 
 type StartedHandle = {
@@ -286,6 +289,7 @@ export type Table = {
     _requests: Task.Channel<Request>;
     _closed: Task.Atomic;
     _closeDone: Task.Cell<i64>;
+    _running: Task.Atomic;
     _bus: WatchBus;
 };
 
@@ -319,6 +323,7 @@ export function open(options: Options = {}): Table throws string {
     const requests = Task.channel<Request>(64);
     const closed = Task.atomic(0);
     const closeDone = Task.cell<i64>(0);
+    const running = Task.atomic(0);
     const emptyMsgs: Vec<Agent.Message> = [];
     const emptyEvs: Vec<WatchEvent> = [];
     const bus: WatchBus = {
@@ -342,8 +347,8 @@ export function open(options: Options = {}): Table throws string {
         maxLogBytes,
         tempDir
     };
-    Task.spawn(() => { serveTable(cfg, requests, closed, closeDone, bus); });
-    return { _session: session, _requests: requests, _closed: closed, _closeDone: closeDone, _bus: bus };
+    Task.spawn(() => { serveTable(cfg, requests, closed, closeDone, running, bus); });
+    return { _session: session, _requests: requests, _closed: closed, _closeDone: closeDone, _running: running, _bus: bus };
 }
 
 /** The session id that owns every job in this table. */
@@ -351,16 +356,10 @@ export function Table.session(self: Table): string {
     return self._session;
 }
 
-/** Number of jobs currently running in this session table (0 once closed). */
+/** Number of jobs currently running in this session table (O(1), 0 once closed). */
 export function Table.activeCount(self: Table): i64 {
     if (self._closed.load() !== 0) { return 0; }
-    try {
-        let count: i64 = 0;
-        for (const info of self.list()) {
-            if (info.status === "running") { count += 1; }
-        }
-        return count;
-    } catch { return 0; }
+    return Math.maxI64(0, self._running.load());
 }
 
 /** Plain-language warning to show the person before closing a terminal/session that still has running jobs,
@@ -810,7 +809,8 @@ function rpc<T>(table: Table, make: (reply: Task.Reply<T, string>) => Request): 
 
 /** Coordinator task loop owning all active job entries, watches, and their cleanup. */
 function serveTable(
-    cfg: Config, requests: Task.Channel<Request>, closed: Task.Atomic, closeDone: Task.Cell<i64>, bus: WatchBus
+    cfg: Config, requests: Task.Channel<Request>, closed: Task.Atomic, closeDone: Task.Cell<i64>,
+    runningCount: Task.Atomic, bus: WatchBus
 ): void {
     let entries: Vec<Entry> = [];
     let watches: Vec<WatchEntry> = [];
@@ -825,7 +825,7 @@ function serveTable(
             const req = maybeReq!;
             switch (req.kind) {
                 case "start": {
-                    handleStart(cfg, entries, seq, myPid, bus, req.opts, req.reply, (nextSeq): void => { seq = nextSeq; });
+                    handleStart(cfg, entries, seq, myPid, runningCount, bus, req.opts, req.reply, (nextSeq): void => { seq = nextSeq; });
                     break;
                 }
                 case "get": {
@@ -952,6 +952,7 @@ function handleStart(
     entries: mut Vec<Entry>,
     seq: i64,
     myPid: i64,
+    runningCount: Task.Atomic,
     bus: WatchBus,
     opts: StartOptions,
     reply: Task.Reply<StartedHandle, string>,
@@ -1012,11 +1013,13 @@ function handleStart(
         winJob: Task.atomic(0),
         pidRef: Task.atomic(0),
         startStamp: Task.atomic(0),
-        reaped: Task.atomic(0)
+        reaped: Task.atomic(0),
+        logKept: Task.atomic(1)
     };
 
     const startedCh = Task.reply<i64, string>();
-    Task.spawn(() => { runJobTask(cfg, entry, opts, myPid, bus, startedCh); });
+    void(runningCount.fetchAdd(1));
+    Task.spawn(() => { runJobTask(cfg, entry, opts, myPid, runningCount, bus, startedCh); });
     try {
         const pid = startedCh.wait(-1);
         if (pid === undefined) {
@@ -1034,6 +1037,22 @@ function handleStart(
 
 /** Owns one spawned Child process, its pipe readers, bounded memory tail and size-capped private log file. */
 function runJobTask(
+    cfg: Config,
+    entry: Entry,
+    opts: StartOptions,
+    myPid: i64,
+    runningCount: Task.Atomic,
+    bus: WatchBus,
+    started: Task.Reply<i64, string>
+): void {
+    try {
+        runJobTaskBody(cfg, entry, opts, myPid, bus, started);
+    } finally {
+        void(runningCount.fetchAdd(-1));
+    }
+}
+
+function runJobTaskBody(
     cfg: Config,
     entry: Entry,
     opts: StartOptions,
@@ -1467,34 +1486,61 @@ function buildInfo(base: JobInfo, snap: Snapshot): JobInfo {
     };
 }
 
+/** Bounds memory and disk for finished jobs without removing job IDs from the table (IDs live until `closeAll`). */
 function evictOldFinished(entries: mut Vec<Entry>): void {
-    let finished: i64 = 0;
+    let withTail: i64 = 0;
+    let withLog: i64 = 0;
     for (const e of entries) {
-        if (e.cell.load().status !== "running") { finished += 1; }
+        const snap = e.cell.load();
+        if (snap.status === "running") { continue; }
+        if (snap.tail !== "") { withTail += 1; }
+        if (e.logKept.load() !== 0) { withLog += 1; }
     }
-    while (finished >= MAX_FINISHED_JOBS) {
+    while (withTail >= MAX_FINISHED_JOBS) {
         let dropIdx: i64 = -1;
-        // Prefer evicting already-notified, foreground, or cancelled finished jobs first.
         for (const i of range(0, entries.length)) {
             const e = entries[i];
-            if (e.cell.load().status !== "running" && (e.notified.load() !== 0 || e.background.load() === 0 || e.cancelledByCaller.load() !== 0)) {
+            const snap = e.cell.load();
+            if (snap.status !== "running" && snap.tail !== "" && (e.notified.load() !== 0 || e.background.load() === 0 || e.cancelledByCaller.load() !== 0)) {
                 dropIdx = i;
                 break;
             }
         }
-        // Hard cap: if all finished jobs are unnotified, still evict the oldest finished entry so memory/disk stay bounded.
         if (dropIdx < 0) {
             for (const i of range(0, entries.length)) {
-                if (entries[i].cell.load().status !== "running") { dropIdx = i; break; }
+                const snap = entries[i].cell.load();
+                if (snap.status !== "running" && snap.tail !== "") { dropIdx = i; break; }
             }
         }
         if (dropIdx < 0) { break; }
         const victim = entries[dropIdx];
         const snap = victim.cell.load();
         void(victim.cell.store({ ...snap, tail: "" }));
+        withTail -= 1;
+    }
+    while (withLog >= MAX_FINISHED_LOGS) {
+        let dropIdx: i64 = -1;
+        for (const i of range(0, entries.length)) {
+            const e = entries[i];
+            const snap = e.cell.load();
+            if (snap.status !== "running" && e.logKept.load() !== 0 && (e.notified.load() !== 0 || e.background.load() === 0 || e.cancelledByCaller.load() !== 0)) {
+                dropIdx = i;
+                break;
+            }
+        }
+        if (dropIdx < 0) {
+            for (const i of range(0, entries.length)) {
+                const e = entries[i];
+                if (e.cell.load().status !== "running" && e.logKept.load() !== 0) { dropIdx = i; break; }
+            }
+        }
+        if (dropIdx < 0) { break; }
+        const victim = entries[dropIdx];
+        const snap = victim.cell.load();
+        void(victim.logKept.store(0));
+        void(victim.cell.store({ ...snap, tail: "", logBytes: 0, logTruncated: true }));
         try { void(sys.unlink(victim.logPath)); } catch {}
-        entries.splice(dropIdx, 1);
-        finished -= 1;
+        withLog -= 1;
     }
 }
 
