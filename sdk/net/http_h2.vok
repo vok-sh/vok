@@ -13,7 +13,7 @@ import * as Memory from "vok/memory";
 import {Map} from "vok/collections";
 import * as Profile from "vok/profile";
 import {
-    STATUS_OK, STATUS_BAD_REQUEST, STATUS_REQUEST_TIMEOUT, STATUS_INTERNAL_ERROR, MAX_RESPONSE_STATUS, Header, Request, Response, HttpError, MOST_HEAD, MOST_BODY, IDLE_MS, Intake, bodyRefusal, MOST_HELD, Connection, header, traceOf, traceparent, field, ends, at, sameName, text, failure, fill, numberValue, Framing, piece, peerOf, OK_LINE, noBody, fieldsMarked, fieldsBefore, fieldsAfter
+    STATUS_OK, validToken, hasCtl, STATUS_BAD_GATEWAY, ioFailure, STATUS_BAD_REQUEST, STATUS_REQUEST_TIMEOUT, STATUS_INTERNAL_ERROR, MAX_RESPONSE_STATUS, Header, Request, Response, HttpError, MOST_HEAD, MOST_BODY, IDLE_MS, Intake, bodyRefusal, MOST_HELD, Connection, header, traceOf, traceparent, field, ends, at, sameName, text, failure, fill, numberValue, Framing, piece, peerOf, OK_LINE, noBody, fieldsMarked, fieldsBefore, fieldsAfter
 } from "vok/http_wire";
 import {
     ExchangeHandler, ReplyPlan, progressive, whole, RequestHead, Mux, Exchange
@@ -1441,3 +1441,456 @@ function h2Linger(stream: Stream): void {
         if (piece.length === 0) { break; }
     }
 }
+
+/** Refuses a request whose line or head would break apart on the wire: a method or a header's name that is no token
+ * (RFC 9110 5.6.2), an empty path, a space, CR, LF or NUL in the path or the host, a CR, LF or NUL in a header's value. */
+export function wireChecked(method: string, host: string, path: string, headers: Vec<Header>): void throws HttpError {
+    if (!validToken(method) || path.byteLength === 0 || utf8(`${path}${host}`).indexOfAny(b" \r\n\u0000", 0) >= 0) {
+        throw failure(STATUS_BAD_REQUEST, "invalid HTTP request line");
+    }
+    for (const h of headers) {
+        if (!validToken(h.name) || hasCtl(h.value)) { throw failure(STATUS_BAD_REQUEST, "invalid HTTP header"); }
+    }
+}
+const H2_CLIENT_WINDOW: i64 = 16777216;
+/** The most calls open at once until the server's SETTINGS_MAX_CONCURRENT_STREAMS says otherwise (RFC 9113 section 6.5.2). */
+const H2_CLIENT_CALLS: i64 = 100;
+const H2_CANCEL: i64 = 8;
+
+/** The state of one call. The reader changes it; read and write waiters sleep on separate channels to avoid full-duplex deadlock. */
+export class H2Stream {
+    id: i64;
+    pieces: Vec<bytes>;
+    pendingWindow: i64;
+    window: i64;
+    ended: bool;
+    failed: string;
+    status: i64;
+    headers: Vec<Header>;
+    trailers: Vec<Header>;
+    readWake: Task.Channel<bool>;
+    writeWake: Task.Channel<bool>;
+    /** The call `id`, which may send `window` bytes of body. */
+    constructor(id: i64, window: i64) {
+        this.id = id;
+        this.pieces = [];
+        this.pendingWindow = 0;
+        this.window = window;
+        this.ended = false;
+        this.failed = "";
+        this.status = 0;
+        this.headers = [];
+        this.trailers = [];
+        this.readWake = Task.channel<bool>(1);
+        this.writeWake = Task.channel<bool>(1);
+    }
+}
+/** An HTTP/2 connection as a client. */
+export class H2Client {
+    _c: Connection;
+    _hp: Hpack;
+    _host: string;
+    _secure: bool;
+    /** Wakes the writer task when frames are queued. */
+    _outs: Task.Channel<bool>;
+    /** The frames to send, in order: only the writer task writes the socket. */
+    _pending: bytes;
+    /** Wakes the tasks that wait for a free call slot. */
+    _freed: Task.Channel<bool>;
+    /** The calls not yet ended, by stream id. */
+    _streams: Map<i64, H2Stream>;
+    _last: i64;
+    _window: i64;
+    _initial: i64;
+    _frame: i64;
+    _limit: i64;
+    /** Why no call starts; empty while calls may start. */
+    _failed: string;
+    /** The connection failed: the reader and the writer stop. */
+    _dead: bool;
+    /** The client of connection `c` for `host`. */
+    constructor(c: Connection, host: string, secure: bool, statics: Vec<Header>) {
+        this._c = c;
+        this._hp = hpack(statics);
+        this._host = host;
+        this._secure = secure;
+        this._outs = Task.channel<bool>(1);
+        this._pending = b"";
+        this._freed = Task.channel<bool>(1);
+        this._streams = new Map<i64, H2Stream>();
+        this._last = -1;
+        this._window = H2_INITIAL_WINDOW;
+        this._initial = H2_INITIAL_WINDOW;
+        this._frame = H2_FRAME;
+        this._limit = H2_CLIENT_CALLS;
+        this._failed = "";
+        this._dead = false;
+    }
+}
+/** One call on an HTTP/2 connection: its state is shared with the reader. */
+export type H2Call = { _client: H2Client; _stream: H2Stream; };
+// Functions, not methods of the class: a browser script that imports this module drops them, and with them the socket.
+/** Opens a call: the request head, ending the stream when `end` says it has no body. A `host` field of `headers` is the
+ * call's :authority (the connection's host without one). It waits while the server's limit of open calls is reached. */
+export function openH2Call(
+    client: H2Client, method: string, path: string, headers: Vec<Header>, end: bool
+): H2Call throws HttpError {
+    wireChecked(method, client._host, path, headers);
+    while (client._failed === "" && client._streams.size >= client._limit) {
+        if (Task.receive(client._freed) === undefined) { throw failure(STATUS_BAD_GATEWAY, "The HTTP/2 connection is closed"); }
+    }
+    if (client._failed !== "") { throw failure(STATUS_BAD_GATEWAY, client._failed); }
+    if (client._last > 2147483645) {
+        failAll(client, "HTTP/2 stream identifiers exhausted");
+        throw failure(STATUS_BAD_GATEWAY, "HTTP/2 stream identifiers exhausted");
+    }
+    // Nothing waits from here to the queue: ids go out in order, each with its frames.
+    const id = client._last + 2;
+    client._last = id;
+    const s = new H2Stream(id, client._initial);
+    client._streams.set(id, s);
+    let authority = client._host;
+    for (const h of headers) { if (sameName(h.name, "host")) { authority = h.value; } }
+    let block = b"";
+    hpackField(block, ":method", method);
+    hpackField(block, ":scheme", client._secure ? "https" : "http");
+    hpackField(block, ":path", path);
+    hpackField(block, ":authority", authority);
+    for (const h of headers) {
+        if (!sameName(h.name, "host")) { hpackField(block, h.name, h.value); }
+    }
+    queueBytes(client, h2HeaderFrames(client._frame, id, end, block));
+    // The next task that waits for a slot checks again: one wake serves one waiter.
+    if (client._streams.size < client._limit) { Task.respond(client._freed, true); }
+    return { _client: client, _stream: s };
+}
+
+/** Closes the connection: calls fail, GOAWAY goes out, and the writer closes the socket. */
+export function closeH2(client: H2Client): void {
+    let bye = b""; h2U32(bye, 0); h2U32(bye, H2_NO_ERROR);
+    queue(client, H2_GOAWAY, 0, 0, bye);
+    failAll(client, "The HTTP/2 connection is closed");
+}
+
+/** Starts HTTP/2 on `stream` for `host` (the :authority); `secure` says the scheme is https. The calling task owns the
+ * connection: its reader, its writer and its channels end with that task. */
+export function openH2(stream: Stream, host: string, secure: bool): H2Client throws HttpError {
+    const client = startH2(stream, host, secure);
+    Task.spawn((): bool => { readLoop(client); return true; });
+    return client;
+}
+/** openH2 without the reader: the caller runs readLoop itself (a pool's connection task is the reader). */
+/** Starts an HTTP/2 client session on STREAM. */
+export function startH2(stream: Stream, host: string, secure: bool): H2Client throws HttpError {
+    let hello = utf8(H2_PREFACE);
+    let settings = b"";
+    for (const pair of [[2, 0], [4, H2_CLIENT_WINDOW]]) {
+        settings.push(0u);
+        settings.push(u64(pair[0]));
+        h2U32(settings, pair[1]);
+    }
+    h2Frame(hello, H2_SETTINGS, 0, 0, settings);
+    let grow = b""; h2U32(grow, H2_CLIENT_WINDOW - H2_INITIAL_WINDOW); h2Frame(hello, H2_WINDOW, 0, 0, grow);
+    // The preface goes out here, before the writer exists: a stream that takes no byte fails the open.
+    try { stream.write(hello); } catch (error) { throw ioFailure(error); }
+    const c: Connection = { stream, buffer: b"", at: 0, closing: false, waits: true, http10: false, date: b"", since: 0, got: 0 };
+    const client = new H2Client(c, host, secure, HPACK_STATIC_TABLE);
+    Task.spawn((): bool => { writerLoop(client); return true; });
+    return client;
+}
+/** Queues frames for the writer task, in the order of the calls to this. It never waits. */
+function queueBytes(client: H2Client, out: bytes): void {
+    client._pending += out;
+    Task.respond(client._outs, true);
+}
+/** Queues one frame. */
+function queue(client: H2Client, kind: i64, flags: i64, id: i64, payload: bytes): void {
+    let out = b""; h2Frame(out, kind, flags, id, payload);
+    queueBytes(client, out);
+}
+/** The calls open now, as a list: ending one removes it from the table, so the table is not walked while it changes. */
+function openCalls(client: H2Client): Vec<H2Stream> {
+    let all: Vec<H2Stream> = [];
+    for (const s of client._streams.values()) { all.push(s); }
+    return all;
+}
+/** Wakes a call's read or write waiters so that they check the call again. */
+function wakeRead(s: H2Stream): void { Task.respond(s.readWake, true); }
+function wakeWrite(s: H2Stream): void { Task.respond(s.writeWake, true); }
+/** Sleeps until READY holds on the read or write channel. */
+function awaitRead(s: H2Stream, ready: () => bool): void {
+    while (!ready()) { if (Task.receive(s.readWake) === undefined) { break; } }
+}
+/** Ends a call: its state is final, it leaves the table, and its waiters and the callers that wait for a slot wake. */
+function endStream(client: H2Client, s: H2Stream): void {
+    s.ended = true;
+    client._streams.delete(s.id);
+    Task.close(s.readWake);
+    Task.close(s.writeWake);
+    Task.respond(client._freed, true);
+}
+/** Fails one call with WHY, unless it has ended. */
+function failStream(client: H2Client, s: H2Stream, why: string): void {
+    if (s.ended) { return; }
+    s.failed = why;
+    endStream(client, s);
+}
+/** Fails the connection: every call on it fails, no call starts, and the reader and the writer stop. */
+function failAll(client: H2Client, why: string): void {
+    if (client._dead) { return; }
+    client._dead = true;
+    client._failed = why;
+    for (const s of openCalls(client)) { failStream(client, s, why); }
+    Task.respond(client._outs, true);
+    Task.close(client._freed);
+}
+/** The connection's next frame, none at its end. The connection's read cursor is copied out and stored back. */
+function nextFrame(client: H2Client): Option<H2Frame> throws HttpError {
+    let c = client._c;
+    const found = h2Read(c);
+    client._c = c;
+    return found;
+}
+/** A SETTINGS frame from the server: its limits apply to every call, then it is acknowledged (queued). */
+function settingsFrame(client: H2Client, f: H2Frame): void throws HttpError {
+    if ((f.flags & H2_ACK) !== 0) { return; }
+    if (f.payload.length % 6 !== 0) { throw failure(STATUS_BAD_GATEWAY, "HTTP/2 SETTINGS length is not a multiple of 6"); }
+    for (const setting of h2SettingsRange(f.payload, 0, f.payload.length)) {
+        if (setting.name === 3) { client._limit = setting.value; }
+        if (setting.name === 4) {
+            if (setting.value > H2_MOST_WINDOW) { throw failure(STATUS_BAD_GATEWAY, "HTTP/2 initial window is too large"); }
+            const delta = setting.value - client._initial;
+            client._initial = setting.value;
+            for (const s of openCalls(client)) { s.window += delta; wakeWrite(s); }
+        }
+        if (setting.name === 5) {
+            if (setting.value < H2_FRAME || setting.value > 16777215) {
+                throw failure(STATUS_BAD_GATEWAY, "HTTP/2 max frame size is out of range");
+            }
+            client._frame = setting.value;
+        }
+    }
+    queue(client, H2_SETTINGS, H2_ACK, 0, b"");
+}
+/** A HEADERS frame (with its CONTINUATION frames): the head of its call, or its trailers. */
+function headersFrame(client: H2Client, f: H2Frame): void throws HttpError {
+    const first = h2Unpadded(f);
+    if (first === undefined) { throw failure(STATUS_BAD_GATEWAY, "HTTP/2 padding is invalid"); }
+    let block = first;
+    if (block.length > MOST_HEAD) { throw failure(STATUS_BAD_GATEWAY, "HTTP/2 header block exceeds limit"); }
+    let more = (f.flags & H2_END_HEADERS) === 0;
+    let conts: i64 = 0;
+    while (more) {
+        const next = nextFrame(client);
+        if (next === undefined || next!.kind !== H2_CONTINUATION || next.id !== f.id) {
+            throw failure(STATUS_BAD_GATEWAY, "HTTP/2 header block is cut");
+        }
+        conts += 1;
+        block += next.payload;
+        if (conts > 16 || block.length > MOST_HEAD) {
+            throw failure(STATUS_BAD_GATEWAY, "HTTP/2 CONTINUATION exceeds limit");
+        }
+        more = (next.flags & H2_END_HEADERS) === 0;
+    }
+    // The table decodes every block, also one of a call that ended: its dynamic entries belong to the connection.
+    let fields: Vec<Header>;
+    let hp = client._hp;
+    try { fields = hp.decode(block); } catch (e) { throw failure(STATUS_BAD_GATEWAY, e); }
+    client._hp = hp;
+    const found = client._streams.get(f.id);
+    if (found === undefined) { return; }
+    const s = found;
+    if (s.status === 0) {
+        for (const h of fields) {
+            if (h.name === ":status") { s.status = Text.parseI64(h.value).valueOr(s.status); }
+            else { s.headers.push(h); }
+        }
+        // An informational reply (1xx) is not the head: the final one follows it.
+        if (s.status < 200) { s.status = 0; s.headers = []; }
+    } else {
+        s.trailers = fields;
+    }
+    wakeRead(s);
+    if ((f.flags & H2_END_STREAM) !== 0) { endStream(client, s); }
+}
+/** Applies one frame from the server. A frame of the wrong length or a broken block throws, and the reader fails the connection. */
+function readFrame(client: H2Client, f: H2Frame): void throws HttpError {
+    if (f.kind === H2_SETTINGS) { settingsFrame(client, f); }
+    else if (f.kind === H2_PING) {
+        if (f.payload.length !== 8) { throw failure(STATUS_BAD_GATEWAY, "HTTP/2 PING length is not 8"); }
+        if ((f.flags & H2_ACK) === 0) { queue(client, H2_PING, H2_ACK, 0, f.payload); }
+    }
+    else if (f.kind === H2_WINDOW) {
+        if (f.payload.length !== 4) { throw failure(STATUS_BAD_GATEWAY, "HTTP/2 WINDOW_UPDATE length is not 4"); }
+        const n = h2Read32(f.payload, 0);
+        if (n === 0) { throw failure(STATUS_BAD_GATEWAY, "HTTP/2 WINDOW_UPDATE increment is 0"); }
+        if (f.id === 0) {
+            if (client._window > H2_MOST_WINDOW - n) {
+                throw failure(STATUS_BAD_GATEWAY, "HTTP/2 connection flow-control window overflow");
+            }
+            client._window += n;
+            for (const s of openCalls(client)) { wakeWrite(s); }
+        } else {
+            const found = client._streams.get(f.id);
+            if (found !== undefined) {
+                const live = found;
+                if (live.window > H2_MOST_WINDOW - n) {
+                    let code = b""; h2U32(code, H2_FLOW_ERROR);
+                    queue(client, H2_RST, 0, f.id, code);
+                    failStream(client, live, "HTTP/2 stream flow-control window overflow");
+                } else {
+                    live.window += n;
+                    wakeWrite(live);
+                }
+            }
+        }
+    }
+    else if (f.kind === H2_GOAWAY) {
+        if (f.payload.length < 8) { throw failure(STATUS_BAD_GATEWAY, "HTTP/2 GOAWAY is shorter than 8 bytes"); }
+        // Calls up to the last stream the server handled go on; the rest fail, and no call starts.
+        const why = "The HTTP/2 server is going away";
+        client._failed = why;
+        const last = h2Read32(f.payload, 0);
+        for (const s of openCalls(client)) { if (s.id > last) { failStream(client, s, why); } }
+        Task.close(client._freed);
+    }
+    else if (f.kind === H2_RST) {
+        if (f.payload.length !== 4) { throw failure(STATUS_BAD_GATEWAY, "HTTP/2 RST_STREAM length is not 4"); }
+        const found = client._streams.get(f.id);
+        if (found !== undefined) { failStream(client, found, `The HTTP/2 stream was reset (${h2Read32(f.payload, 0)})`); }
+    }
+    else if (f.kind === H2_DATA) {
+        const body = h2Unpadded(f);
+        if (body === undefined) { throw failure(STATUS_BAD_GATEWAY, "HTTP/2 padding is invalid"); }
+        // The connection's window grows as the data arrives; a call's window grows when its consumer takes the bytes, so a
+        // call that no task reads any more (its task was cancelled) holds at most its window until the server ends it.
+        if (f.payload.length > 0) {
+            let n = b""; h2U32(n, f.payload.length);
+            queue(client, H2_WINDOW, 0, 0, n);
+        }
+        const found = client._streams.get(f.id);
+        if (found !== undefined) {
+            const s = found;
+            if (body.length > 0) {
+                s.pieces.push(body);
+                s.pendingWindow += f.payload.length;
+            } else if (f.payload.length > 0 && (f.flags & H2_END_STREAM) === 0) {
+                // Padding-only DATA frame still consumed stream flow-control window (RFC 9113 6.9).
+                let n = b""; h2U32(n, f.payload.length);
+                queue(client, H2_WINDOW, 0, s.id, n);
+            }
+            wakeRead(s);
+            if ((f.flags & H2_END_STREAM) !== 0) { endStream(client, s); }
+        }
+    }
+    else if (f.kind === H2_HEADERS) { headersFrame(client, f); }
+    // PRIORITY, PUSH_PROMISE and unknown frames change nothing a client needs.
+}
+/** The reader: the only task that reads the socket, until the connection ends. A failure fails every call on it. */
+/** Runs the HTTP/2 client frame reader loop. */
+export function readLoop(client: H2Client): void {
+    while (!client._dead) {
+        try {
+            const next = nextFrame(client);
+            if (next === undefined) { failAll(client, "The HTTP/2 connection ended"); }
+            else { readFrame(client, next); }
+        } catch (e) { failAll(client, e.message); }
+    }
+}
+/** The writer: the only task that writes the socket. It sends the queued frames in order, and closes the socket once the
+ * connection failed and the queue is empty (the reader's read then ends). */
+function writerLoop(client: H2Client): void {
+    while (true) {
+        if (client._pending.length > 0) {
+            const out = client._pending;
+            client._pending = b"";
+            try { client._c.stream!.write(out); } catch (error) { failAll(client, ioFailure(error).message); }
+        } else if (client._dead) {
+            client._c.stream!.dispose();
+            return;
+        } else { Task.receive(client._outs); }
+    }
+}
+/** The body received so far, all of it in one piece; none when none came and the call ended, or fails when it failed. The
+ * stream's window grows by what the consumer takes (including any padding bytes on those DATA frames). */
+function takePieces(client: H2Client, s: H2Stream): Option<bytes> throws HttpError {
+    if (s.pieces.length === 0) {
+        if (s.failed !== "") { throw failure(STATUS_BAD_GATEWAY, s.failed); }
+        return undefined;
+    }
+    let piece = b"";
+    for (const p of s.pieces) { piece += p; }
+    s.pieces = [];
+    const credit = s.pendingWindow;
+    s.pendingWindow = 0;
+    if (!s.ended && credit > 0) {
+        let n = b""; h2U32(n, credit);
+        queue(client, H2_WINDOW, 0, s.id, n);
+    }
+    return piece;
+}
+
+/** The reply's status, 0 until its head arrived. */
+export function H2Call.status(self: H2Call): i64 { return self._stream.status; }
+/** The reply's head fields, without the pseudo-header :status. */
+export function H2Call.headers(self: H2Call): Vec<Header> { return self._stream.headers; }
+/** The fields after the reply body (gRPC's status). */
+export function H2Call.trailers(self: H2Call): Vec<Header> { return self._stream.trailers; }
+
+/** Waits until the reply head arrived; false when the reply had none. */
+export function H2Call.head(self: H2Call): bool throws HttpError {
+    const s = self._stream;
+    awaitRead(s, (): bool => { return s.status !== 0 || s.ended || s.failed !== ""; });
+    if (s.status === 0 && s.failed !== "") { throw failure(STATUS_BAD_GATEWAY, s.failed); }
+    return s.status !== 0;
+}
+/** The next piece of the reply body; none when the reply ended (its trailers are in `trailers`). */
+export function H2Call.receive(self: H2Call): Option<bytes> throws HttpError {
+    const s = self._stream;
+    awaitRead(s, (): bool => { return s.pieces.length > 0 || s.ended || s.failed !== ""; });
+    return takePieces(self._client, s);
+}
+/** The bytes of a body the call may send now: the frame size and both windows allow them. */
+function sendRoom(client: H2Client, s: H2Stream, left: i64): i64 {
+    return minI64(minI64(left, client._frame), minI64(client._window, s.window));
+}
+/** The request body: `data` within the flow-control windows (it waits for WINDOW_UPDATE frames), the last piece with `end`.
+ * When the reply ends before the body is all sent, the rest is not sent and the result is false: the reply is what the caller
+ * reads next. A failed call throws. */
+export function H2Call.send(self: H2Call, data: bytes, end: bool): bool throws HttpError {
+    const client = self._client;
+    const s = self._stream;
+    if (data.length === 0) {
+        if (end) { queue(client, H2_DATA, H2_END_STREAM, s.id, b""); }
+        return true;
+    }
+    let at: i64 = 0;
+    while (at < data.length) {
+        if (s.failed !== "") { throw failure(STATUS_BAD_GATEWAY, s.failed); }
+        if (s.ended) { return false; }
+        const left = data.length - at;
+        const room = sendRoom(client, s, left);
+        if (room > 0) {
+            // The windows are taken with the queueing, so another call's send sees them at once.
+            client._window -= room;
+            s.window -= room;
+            queue(client, H2_DATA, end && room === left ? H2_END_STREAM : 0, s.id, data.slice(at, at + room));
+            at += room;
+        } else {
+            while (!(s.ended || s.failed !== "" || sendRoom(client, s, left) > 0)) {
+                if (Task.receive(s.writeWake) === undefined) { break; }
+            }
+        }
+    }
+    return true;
+}
+/** Cancels the call before its reply ends: RST_STREAM CANCEL, and it leaves the table. */
+export function H2Call.dispose(self: H2Call): void {
+    const client = self._client;
+    const s = self._stream;
+    if (s.ended) { return; }
+    let code = b""; h2U32(code, H2_CANCEL);
+    queue(client, H2_RST, 0, s.id, code);
+    failStream(client, s, "The call was cancelled");
+}
+
