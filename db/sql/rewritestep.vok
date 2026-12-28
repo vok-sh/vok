@@ -4,9 +4,11 @@
 // Chunked rewrite stepping: one state machine shared by synchronous bulkRewrite and the server loop.
 import * as Memory from "vok/memory";
 import * as Task from "vok/task";
+import {Stream, peerClosed} from "vok/system";
 import {BULK_LOADS} from "../core/metrics.vok";
 import {Value} from "@vok/model/value";
-import {Engine, StorageContext, Op, Ops, ChunkedTx, operationBatch, operationWireSize} from "../core/engine.vok";
+import {Engine, StorageContext, Op, Ops, ChunkedTx, operationBatch, operationWireSize, joinedColumns} from "../core/engine.vok";
+import {PendingSeal} from "../core/enginechunked.vok";
 import {DbError, dbError, ErrorKind, hasReason, withCleanup, CHUNKED_KEY_TWICE} from "@vok/model/error";
 import {From, Expr, Statement, columnRef, lit, select} from "@vok/model/sql/ast";
 import {truth, assign} from "@vok/model/sql/types/types";
@@ -26,11 +28,13 @@ import {hasGenerated, generatedRow} from "./write.vok";
 export const FEW_REWRITTEN: i64 = 1000;
 export const CHUNK_ROWS: i64 = 131072;
 const STEP_SLICE_MS: i64 = 1;
+const STAGE_LOC_SLICE: i64 = 32768;
+const STAGE_COL_SLICE: i64 = 65536;
 
 type StageState = {
-    phase: i64; drained: bool; locs: Vec<i64>; toCols: Vec<Column>; fromCols: Vec<Column>;
+    phase: i64; at: i64; drained: bool; locs: Vec<i64>; toParts: Vec<Vec<Column>>; fromParts: Vec<Vec<Column>>;
 };
-function emptyStage(): StageState { return { phase: 0, drained: false, locs: [], toCols: [], fromCols: [] }; }
+function emptyStage(): StageState { return { phase: 0, at: 0, drained: false, locs: [], toParts: [], fromParts: [] }; }
 
 export type RewriteStep = {
     t: Table; command: string; cols: Vec<i64>; checks: Vec<X>; ctx: Ctx;
@@ -39,7 +43,8 @@ export type RewriteStep = {
     olds: Vec<Vec<Value>>; puts: Vec<Vec<Value>>; keys: Vec<Value>; held: i64;
     count: i64; first: Data; batch: i64; page: Vec<Vec<Value>>; rowAt: i64;
     streamed: Option<SourceStream>; group: ChunkedTx; deadlineAt: i64;
-    construction: Option<Ref<StoredConstruction>>; staging: StageState; done: bool; ended: bool;
+    construction: Option<Ref<StoredConstruction>>; staging: StageState;
+    sealing: Option<PendingSeal>; done: bool; ended: bool;
 };
 
 export type OpenedRewrite = { step: Option<RewriteStep>; few: Option<Rows>; };
@@ -149,44 +154,82 @@ export function Conn.openRewriteStep(
                 generates: hasGenerated(checks), needed, wal: 0, ops: operationBatch(),
                 olds: [], puts: [], keys: [], held: 0, count: 0, first, batch: 0,
                 page: [], rowAt: 0, streamed, group, deadlineAt: self.deadline.at,
-                construction: undefined, staging: emptyStage(), done: false, ended: false
+                construction: undefined, staging: emptyStage(), sealing: undefined, done: false, ended: false
             };
             return { step: Option.some(step), few: undefined };
         }
     }
 }
 
-/** Runs one sub-step of staging a full UPDATE chunk so the server loop yields between sort, locate, column build, and WAL write. */
-function advanceStage(e: mut Engine, step: mut RewriteStep, storage: mut StorageContext): void throws DbError {
+/** Runs one sub-step of staging or sealing a chunked rewrite so the server loop yields between short CPU slices and off-loop WAL I/O. */
+function advanceStage(
+    e: mut Engine, step: mut RewriteStep, storage: mut StorageContext, poke: Option<Stream>
+): void throws DbError {
     if (step.staging.phase === 1) {
         const sorted = keySort(step.t.schema, step.keys);
         let from: Vec<Vec<Value>> = []; let to: Vec<Vec<Value>> = []; let at: Vec<Value> = [];
         for (const r of sorted.order) { from.push(step.olds[r]); to.push(step.puts[r]); at.push(step.keys[r]); }
-        step.olds = from; step.puts = to; step.keys = at; step.staging.phase = 2;
+        step.olds = from; step.puts = to; step.keys = at; step.staging.phase = 2; step.staging.at = 0;
     } else if (step.staging.phase === 2) {
-        const keys = step.keys;
-        step.staging.locs = e.chunkedLocationsWithContext(step.group, keys, storage);
-        step.staging.phase = 3;
+        const start = step.staging.at;
+        const end = start + STAGE_LOC_SLICE < step.keys.length ? start + STAGE_LOC_SLICE : step.keys.length;
+        const sub = e.chunkedLocationsWithContext(step.group, step.keys.slice(start, end), storage);
+        for (const loc of sub) { step.staging.locs.push(loc); }
+        step.staging.at = end;
+        if (end >= step.keys.length) { step.staging.phase = 3; step.staging.at = 0; }
     } else if (step.staging.phase === 3) {
-        step.staging.toCols = rowColumns(step.t.schema, step.puts); step.puts = []; step.staging.phase = 4;
+        const start = step.staging.at;
+        const end = start + STAGE_COL_SLICE < step.puts.length ? start + STAGE_COL_SLICE : step.puts.length;
+        step.staging.toParts.push(rowColumns(step.t.schema, step.puts.slice(start, end)));
+        step.staging.at = end;
+        if (end >= step.puts.length) { step.puts = []; step.staging.phase = 4; step.staging.at = 0; }
     } else if (step.staging.phase === 4) {
-        step.staging.fromCols = rowColumns(step.t.schema, step.olds); step.olds = []; step.staging.phase = 5;
-    } else {
-        const toCols = step.staging.toCols; const fromCols = step.staging.fromCols;
+        const start = step.staging.at;
+        const end = start + STAGE_COL_SLICE < step.olds.length ? start + STAGE_COL_SLICE : step.olds.length;
+        step.staging.fromParts.push(rowColumns(step.t.schema, step.olds.slice(start, end)));
+        step.staging.at = end;
+        if (end >= step.olds.length) { step.olds = []; step.staging.phase = 5; step.staging.at = 0; }
+    } else if (step.staging.phase === 5) {
+        if (step.group.building.length >= 2) {
+            e.attachOneBuild(step.group);
+            return;
+        }
+        const toCols = joinedColumns(step.staging.toParts, step.t.schema);
+        const fromCols = joinedColumns(step.staging.fromParts, step.t.schema);
         const locs = step.staging.locs; const keys = step.keys; const drained = step.staging.drained;
         step.keys = []; step.held = 0; step.staging = emptyStage(); step.staging.drained = drained;
         e.stageChunkedFreshWithContext(step.group, [toCols], [], keys, locs, fromCols, storage);
+        if (drained && step.count > 0 && !step.group.deferred && poke !== undefined) {
+            step.staging.phase = 6;
+        }
+    } else if (step.staging.phase === 6) {
+        if (e.attachOneBuild(step.group)) { return; }
+        step.staging.phase = 7;
+    } else if (step.staging.phase === 7) {
+        step.sealing = Option.some(e.startCommitSeal(step.group, storage, poke!));
+        step.staging.phase = 8;
+    } else if (step.staging.phase === 8) {
+        const pending = step.sealing;
+        if (pending === undefined || pending.done.load() === 0) { return; }
+        step.sealing = undefined;
+        e.finishCommitSeal(step.group, pending);
+        step.staging.phase = 0;
     }
 }
 
-/** Runs at most one STEP_SLICE_MS time slice or one staging phase of a durable chunk; returns true when all rows are staged. */
+/** Runs at most one STEP_SLICE_MS time slice or one staging/sealing phase of a durable chunk; returns true when ready to publish. */
 export function stepRewriteChunk(
-    self: mut Conn, e: mut Engine, step: mut RewriteStep, storage: mut StorageContext
+    self: mut Conn, e: mut Engine, step: mut RewriteStep, storage: mut StorageContext, poke: Option<Stream> = undefined
 ): bool throws DbError {
     if (step.deadlineAt > 0) { self.deadline.at = step.deadlineAt; }
     if (step.staging.phase > 0) {
-        overdue(self.deadline);
-        advanceStage(e, step, storage);
+        if (step.staging.phase !== 8 && step.sealing === undefined && !step.group.writer.sealed) {
+            overdue(self.deadline);
+            if (step.staging.phase === 7 && self.deadline.client >= 0 && peerClosed(self.deadline.client)) {
+                throw dbError({ kind: "cancelled" }, "canceling statement: its client closed the connection");
+            }
+        }
+        advanceStage(e, step, storage, poke);
         if (step.staging.phase === 0 && step.staging.drained) { step.done = true; return true; }
         return false;
     }
@@ -233,7 +276,7 @@ export function stepRewriteChunk(
                 const size = operationWireSize(Op.put(name, upd), step.chunkBytes) ?? step.chunkBytes;
                 if (step.keys.length > 0 && (step.keys.length >= step.chunkRows || step.held + size > step.chunkBytes)) {
                     step.staging.phase = 1;
-                    advanceStage(e, step, storage);
+                    advanceStage(e, step, storage, poke);
                     return false;
                 }
                 step.olds.push(slice(row, 0, width)); step.puts.push(upd);
@@ -258,12 +301,17 @@ export function stepRewriteChunk(
     if (step.keys.length > 0) {
         step.staging.drained = true;
         step.staging.phase = 1;
-        advanceStage(e, step, storage);
+        advanceStage(e, step, storage, poke);
         return false;
     }
     if (step.ops.length > 0) {
         e.stageChunkedWithContext(step.group, step.ops, storage);
         step.ops = operationBatch(); step.wal = 0;
+    }
+    if (step.count > 0 && !step.group.deferred && poke !== undefined) {
+        step.staging.drained = true;
+        step.staging.phase = 6;
+        return false;
     }
     step.done = true;
     return true;
@@ -291,7 +339,20 @@ export function endRewriteStep(
     }
     let outcome = noRows();
     try {
+        if (step.sealing !== undefined) {
+            const pending = step.sealing!; step.sealing = undefined;
+            try {
+                e.finishCommitSeal(step.group, pending);
+                if (commit && err === undefined && step.staging.drained) { step.done = true; }
+            } catch (sealErr) {
+                err = err === undefined ? sealErr : withCleanup(err, sealErr.message);
+            }
+        }
         if (err !== undefined || !commit || !step.done) {
+            if (step.group.writer.sealed && e.failed === "") {
+                e.stop("chunked commit was interrupted after WAL seal; reopen required");
+                step.group.failed = e.failed;
+            }
             try {
                 if (e.failed === "") { e.abortChunkedWithContext(step.group, storage); }
                 else { e.releaseStoppedChunkedWithContext(step.group, storage); }

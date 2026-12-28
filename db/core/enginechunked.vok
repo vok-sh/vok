@@ -3,13 +3,13 @@
 
 // The engine: chunked and staged loads over persisted tables.
 import {finishValidatedOps} from "./engineopen.vok";
-import {IoError, osError, WRITE, CREATE, TRUNCATE, IO_FAILURE, NO_SPACE} from "vok/system";
+import {IoError, osError, Stream, WRITE, CREATE, TRUNCATE, IO_FAILURE, NO_SPACE} from "vok/system";
 import {sort} from "vok/collections";
 import * as Memory from "vok/memory";
 import {writeU32LE, writeU64LE} from "vok/text";
 import {Value, Schema, schemaWireSize, encodeTuple, keyValue} from "@vok/model/value";
 import {Reader, reader, checksumAppend, ReadResources} from "@vok/storage/codec";
-import {RecoveryCursor, CommitRange, GROUP_HEADER_BYTES, GROUP_CHUNK_BYTES, stagedHead, ChunkFile} from "./log.vok";
+import {GroupSealPlan, GroupSealIo, runGroupSealIo, RecoveryCursor, CommitRange, GROUP_HEADER_BYTES, GROUP_CHUNK_BYTES, stagedHead, ChunkFile} from "./log.vok";
 import {Sha256} from "vok/crypto";
 import {ResourcePolicy, resourcePolicy, resources, ResourceContext, ResourceLease} from "@vok/storage/disk";
 import {Table, WatchColumn, StoredRow, INF, columnRun, runBounds, keyAt, runKey, keySort} from "./table.vok";
@@ -1008,6 +1008,112 @@ export function Engine.twice(self: Engine, hashes: KeyHashes): Map<u64, bool> th
     }
     return twice;
 }
+export type SealOutcome = {
+    io: GroupSealIo;
+    errKind: string;
+    errMsg: string;
+};
+export type PendingSeal = {
+    plan: GroupSealPlan;
+    done: Task.Cell<i64>;
+    task: Task.Task<SealOutcome>;
+};
+/** Attaches at most one completed build of GROUP so stepped rewrites yield between builds. */
+export function Engine.attachOneBuild(self: mut Engine, group: mut ChunkedTx): bool throws DbError {
+    if (group.building.length === 0) { return false; }
+    self.attachBuilt(group);
+    return group.building.length > 0;
+}
+function adoptingFiles(group: ChunkedTx): Vec<ChunkFile> {
+    let files: Vec<ChunkFile> = [];
+    for (const run of group.adopting) {
+        files.push({
+            name: segmentName(run.id),
+            operations: run.rows,
+            prefix: segmentChunkPrefix(
+                run.table, run.data, run.images, run.rows, group.writer.sequence, group.writer.wall
+            ),
+            rest: run.rest,
+            crc: run.crc,
+            digest: run.digest
+        });
+    }
+    return files;
+}
+/** Validates GROUP and starts run-sync, WAL chunk adoption, and WAL group seal on a background thread. */
+export function Engine.startCommitSeal(
+    self: mut Engine, group: mut ChunkedTx, storage: mut StorageContext, poke: Stream
+): PendingSeal throws DbError {
+    group.enter(storage);
+    if (group.failed !== "" || group.operations() < 1) {
+        throw dbError({ kind: "conflict" }, "chunked transaction has no successful outcome; rollback is required");
+    }
+    self.requireChunkedSource(group);
+    if (self.failed !== "" || self.standby) {
+        throw dbError({ kind: "stopped" }, "chunked publication requires a healthy local primary");
+    }
+    self.validate(group.tx);
+    self.attachBuilds(group);
+    self.chunkedDistinct(group);
+    const files = adoptingFiles(group);
+    let plan: GroupSealPlan;
+    try { plan = self.log.prepareGroupSeal(group.writer, files); } catch (error) {
+        self.stop(`chunked WAL prepare failed: ${error.message()}`);
+        group.failed = self.failed;
+        throw dbError({ kind: "stopped" }, self.failed);
+    }
+    const sealPlan = plan;
+    const syncing0 = group.syncing; group.syncing = [];
+    group.adopting = [];
+    const done = Task.lasting<i64>(0);
+    const task = Task.spawn((): SealOutcome => {
+        let syncs = syncing0;
+        let errKind = "";
+        let errMsg = "";
+        try {
+            waitRuns(syncs, 0);
+        } catch (error) {
+            errKind = "io";
+            errMsg = `chunked run sync failed: ${error.message()}`;
+        }
+        let io: GroupSealIo = { nextFile: undefined, allocated: 0, errMsg: "" };
+        if (errKind === "") {
+            io = runGroupSealIo(sealPlan);
+            if (io.errMsg !== "") {
+                errKind = "stopped";
+                errMsg = `chunked commit durability is uncertain; reopen required: ${io.errMsg}`;
+            }
+        }
+        done.store(1);
+        try { poke.write(b"p"); } catch {}
+        return { io, errKind, errMsg };
+    });
+    return { plan: sealPlan, done, task };
+}
+/** Joins PENDING from startCommitSeal, installs the updated WAL state, and propagates any durability error. */
+export function Engine.finishCommitSeal(
+    self: mut Engine, group: mut ChunkedTx, pending: PendingSeal
+): void throws DbError {
+    let out: SealOutcome | undefined = undefined;
+    try { out = Task.join(pending.task); } catch (fault) {
+        self.stop(`chunked commit seal task faulted: ${fault.summary()}`);
+        group.failed = self.failed;
+        throw dbError({ kind: "stopped" }, self.failed);
+    }
+    const res = out!;
+    if (res.errKind === "io") { throw dbError({ kind: "io" }, res.errMsg); }
+    if (res.errKind === "stopped") {
+        group.writer.poisoned = true;
+        self.stop(res.errMsg);
+        group.failed = self.failed;
+        throw dbError({ kind: "stopped" }, self.failed);
+    }
+    try { self.log.applyGroupSeal(group.writer, pending.plan, res.io); } catch (error) {
+        self.stop(`chunked commit durability is uncertain; reopen required: ${error.message()}`);
+        group.failed = self.failed;
+        throw dbError({ kind: "stopped" }, self.failed);
+    }
+}
 export function Engine.commitChunkedWithContext(
     self: mut Engine, group: mut ChunkedTx, storage: mut StorageContext
 ): i64 throws DbError {
@@ -1021,22 +1127,24 @@ export function Engine.commitChunkedWithContext(
     if (self.failed !== "" || self.standby) {
         throw dbError({ kind: "stopped" }, "chunked publication requires a healthy local primary");
     }
-    self.validate(group.tx);
-    self.attachBuilds(group);
-    self.chunkedDistinct(group);
-    let syncing = group.syncing;
-    try { waitRuns(syncing, 0); } catch (error) {
+    if (!group.writer.sealed) {
+        self.validate(group.tx);
+        self.attachBuilds(group);
+        self.chunkedDistinct(group);
+        let syncing = group.syncing;
+        try { waitRuns(syncing, 0); } catch (error) {
+            group.syncing = syncing;
+            throw dbError({ kind: "io" }, `chunked run sync failed: ${error.message()}`);
+        }
         group.syncing = syncing;
-        throw dbError({ kind: "io" }, `chunked run sync failed: ${error.message()}`);
-    }
-    group.syncing = syncing;
-    self.adoptRuns(group);
-    try {
-        self.log.sealGroup(group.writer);
-    } catch (error) {
-        self.stop(`chunked commit durability is uncertain; reopen required: ${error.message()}`);
-        group.failed = self.failed;
-        throw dbError({ kind: "stopped" }, self.failed);
+        self.adoptRuns(group);
+        try {
+            self.log.sealGroup(group.writer);
+        } catch (error) {
+            self.stop(`chunked commit durability is uncertain; reopen required: ${error.message()}`);
+            group.failed = self.failed;
+            throw dbError({ kind: "stopped" }, self.failed);
+        }
     }
     const sequence = group.writer.sequence;
     // The index entries the group's runs kept back go into their trees before its tables are the engine's.
@@ -1102,21 +1210,7 @@ function Engine.adoptRuns(self: mut Engine, group: mut ChunkedTx): bool throws D
         throw dbError({ kind: "io" }, `chunked run sync failed: ${error.message()}`);
     }
     group.syncing = syncing;
-    let files: Vec<ChunkFile> = [];
-    for (const run of group.adopting) {
-        files.push(
-            {
-                name: segmentName(run.id),
-                operations: run.rows,
-                prefix: segmentChunkPrefix(
-                    run.table, run.data, run.images, run.rows, group.writer.sequence, group.writer.wall
-                ),
-                rest: run.rest,
-                crc: run.crc,
-                digest: run.digest
-            }
-        );
-    }
+    const files = adoptingFiles(group);
     try {
         self.log.adoptGroupChunks(group.writer, files);
     } catch (error) {
