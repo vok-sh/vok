@@ -1695,6 +1695,175 @@ function nvCopies(
         k.end();
     }
 }
+/** Computes flashNvKernel's FP4 `Q * K^T` score tiles for stage `st` at key block `kb`, loads the key/value step
+ * scales (`vStep`), and masks out-of-window or out-of-range keys into `held`. */
+function nvScoreKeys(
+    k: mut Kernel, a: Arch, g: TileArgs, rows: i64, qs: i64, kq: i64, sr: i64, q4: Fp4Queries,
+    st: i64, kb: i64, start: i64, end: i64, pos0: i64, t: i64, rk: i64,
+    rowKey: i64, rowPage: i64, scaleKey: i64, scalePage: i64, row: Vec<i64>,
+    held: mut Vec<i64>, vStep: mut Vec<i64>
+): void {
+    const hd = a.headDim; const pages = NV_KEYS / PAGE; const sw = hd / 64; const least = -1.0e30;
+    const kAt = k.mul(st, k.long(nvStageBytes(a)));
+    // The products with the keys: score tile T (16 columns) a k-step of 64 dims at a time.
+    let accs: Vec<i64> = [];
+    for (const tt of range(0, 4)) {
+        const key = k.add(rowKey, k.long(4 * tt));
+        const rowAt = k.add(k.add(kAt, rowPage), k.mul(key, k.long(hd / 2)));
+        const swz = k.and(key, k.long(hd / 32 - 1));
+        const sAt = k.mul(
+            k.add(k.mul(k.add(k.mul(st, k.long(pages)), scalePage), k.long(PAGE)), k.add(scaleKey, k.long(4 * tt))),
+            k.long(sw)
+        );
+        const scales = k.sload4(kq, sAt);
+        let acc = k.mmaZero();
+        for (const c of range(0, sw)) {
+            const chunk = k.xor(k.add(k.long(2 * c), rk), swz);
+            const b = k.mmaLoadRows(qs, k.add(rowAt, k.mul(chunk, k.long(16))), K.E_E2M1X4);
+            const col = k.shl(k.to(K.I64, k.lane(scales, c)), k.long(32));
+            acc = k.mmaScaled(q4.tiles[c], b, acc, k.or(q4.words[c], col));
+        }
+        accs.push(acc);
+    }
+    // The steps of the lane's 16 keys (page t): the keys' scales, and the values' (0 past the keys).
+    let kStep: Vec<i64> = [];
+    for (const i of range(0, 2)) {
+        const at = k.mul(k.add(k.mul(k.add(k.mul(st, k.long(2)), k.long(i)), k.long(pages)), t), k.long(2 * PAGE));
+        for (const j of range(0, PAGE / 2)) {
+            const pair = k.sload4(sr, k.add(at, k.long(4 * j)));
+            for (const e of range(0, 2)) {
+                const x = k.lane(pair, 2 * e);
+                if (i === 0) { kStep.push(x); continue; }
+                const key = k.add(kb, k.add(k.mul(t, k.long(PAGE)), k.long(2 * j + e)));
+                vStep.push(k.select(k.lt(key, end), x, k.float(0.0)));
+            }
+        }
+    }
+    // own[16 sl + i]: row g + 8 sl's score of the lane's key i (tile i / 4, element 4 ((i / 2) % 2) + i % 2 + 2 sl).
+    let own: Vec<i64> = [];
+    for (const sl of range(0, 2)) {
+        for (const i of range(0, PAGE)) {
+            const r = 4 * ((i / 2) % 2) + i % 2 + 2 * sl;
+            own.push(k.mul(k.mul(q4.scale[sl], kStep[i]), k.mmaGet(accs[i / 4], r)));
+        }
+    }
+    // A turn every row sees whole takes no mask (flashKernel's).
+    const tail = k.add(kb, k.long(NV_KEYS - 1));
+    const whole = k.both(
+        k.both(k.le(start, kb), k.lt(tail, end)),
+        k.both(k.le(tail, pos0), k.lt(k.sub(k.add(pos0, k.long(rows - 1)), kb), g.window))
+    );
+    for (const _ of range(0, own.length)) { held.push(k.variable(k.float(least))); }
+    k.when(whole);
+    for (const i of range(0, held.length)) { k.set(held[i], own[i]); }
+    k.otherwise();
+    for (const i of range(0, held.length)) {
+        const key = k.add(kb, k.add(k.mul(t, k.long(PAGE)), k.long(i % PAGE)));
+        const last = k.add(pos0, row[i / PAGE]);
+        const mine = k.both(k.le(start, key), k.both(k.lt(key, end), k.le(key, last)));
+        k.set(held[i], k.select(k.both(mine, k.lt(k.sub(last, key), g.window)), own[i], k.float(least)));
+    }
+    k.end();
+}
+/** Updates flashNvKernel's online softmax state (`m`, `l`, `units`), rescales `o` when a row's reference or unit moves,
+ * quantizes the weighted value factors into FP4 + E4M3 block scales, and accumulates the `P * V` matrix products into `o`. */
+function nvAccumulateValues(
+    k: mut Kernel, a: Arch, qs: i64, vAt: i64, t: i64, gq: i64,
+    held: Vec<i64>, vStep: Vec<i64>, m: Vec<i64>, l: Vec<i64>, units: Vec<i64>, o: Vec<i64>
+): void {
+    const hd = a.headDim; const pb = nvPageBytes(a); const least = -1.0e30;
+    const slotOf: Vec<i64> = [0, 0, 1, 1, 0, 0, 1, 1];
+    // The products with the values add to the rows' sums on the matrix cores, as FA4 keeps them: a row's reference
+    // max moves only when a score passes it by 2^8 (its weights stay at most 2^8), and its R only when the
+    // reference moves or its greatest weight times R passes E2M1 times E4M3's greatest (6 times 448). Scaling the
+    // sums each turn took 256 instructions of a lane's 900 a turn.
+    const big = 6.0 * 448.0;
+    let factor: Vec<i64> = []; let words: Vec<i64> = []; let rowWords: Vec<i64> = []; let weighed: Vec<i64> = [];
+    let shifted: Vec<i64> = [];
+    for (const sl of range(0, 2)) {
+        let score: Vec<i64> = [];
+        for (const i of range(0, PAGE)) { score.push(k.get(held[PAGE * sl + i])); }
+        let x = score[0];
+        for (const i of range(1, PAGE)) { x = k.max(x, score[i]); }
+        for (const mask of [1, 2]) { x = k.max(x, k.shuffleXor(x, mask)); }
+        const was = k.get(m[sl]);
+        const ref = k.select(k.gt(k.mul(k.sub(x, was), k.float(LOG2E)), k.float(8.0)), x, was);
+        // A row that has seen no key yet (max still `least`) weighs its masked keys 0, not 2^0.
+        const top = k.mul(k.max(ref, k.float(0.5 * least)), k.float(-LOG2E));
+        const alpha = softExp(k, k.sub(was, ref));
+        k.set(m[sl], ref);
+        let sum = k.float(0.0); let most = k.float(0.0); let p: Vec<i64> = [];
+        for (const i of range(0, PAGE)) {
+            const w = k.exp2(k.fma(score[i], k.float(LOG2E), top));
+            sum = k.add(sum, w);
+            p.push(k.mul(w, vStep[i])); most = k.max(most, k.abs(p[i]));
+        }
+        k.set(l[sl], k.fma(k.get(l[sl]), alpha, sum));
+        for (const mask of [1, 2]) { most = k.max(most, k.shuffleXor(most, mask)); }
+        // The new R: the power of 2 at or below big / most (the exponent bits alone), at most 2^99.
+        const before = k.get(units[sl]);
+        const fit = k.min(k.mul(k.float(big), fastRcp(k, most)), k.float(6.3e29));
+        const fresh = k.bits(K.F32, k.and(k.bits(K.I32, fit), k.int(0x7f800000)));
+        const moves = k.both(
+            k.gt(most, k.float(0.0)), k.or(k.ne(ref, was), k.gt(k.mul(most, before), k.float(big)))
+        );
+        const after = k.select(moves, fresh, before);
+        k.set(units[sl], after);
+        const turned = k.or(k.ne(ref, was), moves); shifted.push(k.to(K.I32, turned));
+        factor.push(k.select(turned, k.mul(alpha, k.mul(after, fastRcp(k, before))), k.float(1.0)));
+        for (const i of range(0, PAGE)) { weighed.push(k.mul(p[i], after)); }
+        rowWords.push(k.int(0));
+    }
+    // The sums take the factors where a row's moved (all rows of the warp together, rarely after the first turns).
+    const moved = k.asm(
+        "{ .reg .pred %zp; or.b32 $0, $1, $2; setp.ne.s32 %zp, $0, 0; vote.sync.any.pred %zp, %zp, -1; " +
+            "selp.s32 $0, 1, 0, %zp; }",
+        K.I32, shifted
+    );
+    k.when(k.ne(moved, k.int(0)));
+    for (const c of range(0, hd / 16)) {
+        let text = "";
+        for (const e of range(0, 8)) { text = `${text}mul.f32 $0.${e}, $1.${e}, $${2 + slotOf[e]}; `; }
+        const args = [k.get(o[c]), factor[0], factor[1]];
+        k.set(o[c], k.asm(text, K.ACC, args));
+    }
+    k.end();
+    // Register j: row g + 8 (j % 2), keys 8 (j / 2) to 8 (j / 2) + 7 of page t, block 2 (j / 2) + t / 2 of its row
+    // (the lanes t and t ^ 1 share it).
+    for (const j of range(0, 4)) {
+        const sl = j % 2; const v = weighed.slice(PAGE * sl + 8 * (j / 2), PAGE * sl + 8 * (j / 2) + 8);
+        let block = k.abs(v[0]);
+        for (const e of range(1, 8)) { block = k.max(block, k.abs(v[e])); }
+        block = k.max(block, k.shuffleXor(block, 1));
+        const unit = k.roundTo(K.E_E4M3, k.mul(block, k.float(1.0 / 6.0)));
+        const over = k.select(k.gt(unit, k.float(0.0)), fastRcp(k, unit), k.float(0.0));
+        let coded: Vec<i64> = [];
+        for (const e of range(0, 8)) { coded.push(k.mul(v[e], over)); }
+        words.push(e2Word(k, coded));
+        const byte = k.add(k.ushr(t, k.long(1)), k.long(2 * (j / 2)));
+        rowWords[sl] = k.or(rowWords[sl], k.shl(k.e4m3(unit), k.to(K.I32, k.mul(byte, k.long(8)))));
+    }
+    for (const sl of range(0, 2)) { rowWords[sl] = k.or(rowWords[sl], k.shuffleXor(rowWords[sl], 2)); }
+    const odd = k.eq(k.and(t, k.long(1)), k.long(1));
+    // The A scale word (row g + 8 (t % 2)) beside the values' B scales, all 1 (E4M3 0x38).
+    const both = k.or(
+        k.and(k.to(K.I64, k.select(odd, rowWords[1], rowWords[0])), k.long(4294967295)),
+        k.shl(k.long(0x38383838), k.long(32))
+    );
+    const pa = k.mmaWords(words, K.E_E2M1X4);
+    // The products with the values: dims 16 c to 16 c + 15, B register 2 h + r the word r of dim 16 c + 8 h + g of
+    // page t.
+    for (const c of range(0, hd / 16)) {
+        let b: Vec<i64> = [];
+        for (const h of range(0, 2)) {
+            const dim = k.add(gq, k.long(16 * c + 8 * h));
+            for (const x of sharedPair(k, qs, k.add(k.add(vAt, k.mul(t, k.long(pb))), k.mul(dim, k.long(8))))) {
+                b.push(x);
+            }
+        }
+        k.set(o[c], k.mmaScaled(pa, k.mmaWords(b, K.E_E2M1X4), k.get(o[c]), both));
+    }
+}
 /** flashKernel for NV4 keys and values (KvPart.columns; sm_120/sm_121, heads of 256 dims): the products of the queries with the
  * keys and of the weights with the values both on the FP4 matrix cores, from the copy engine's stages as they are: no
  * warp decodes, where the decoding warps of flashKernel's `wide` took as long as the products (128K keys). A turn takes
@@ -1790,156 +1959,12 @@ function flashNvKernel(
         const tn = k.get(turn); const st = k.urem(tn, k.long(NV_STAGES));
         k.mbarrierWait(bars, st, k.and(k.udiv(tn, k.long(NV_STAGES)), k.long(1)));
         const kAt = k.mul(st, k.long(nvStageBytes(a))); const vAt = k.add(kAt, k.long(pages * pb));
-        // The products with the keys: score tile T (16 columns) a k-step of 64 dims at a time.
-        let accs: Vec<i64> = [];
-        for (const tt of range(0, 4)) {
-            const key = k.add(rowKey, k.long(4 * tt));
-            const rowAt = k.add(k.add(kAt, rowPage), k.mul(key, k.long(hd / 2)));
-            const swz = k.and(key, k.long(hd / 32 - 1));
-            const sAt = k.mul(
-                k.add(k.mul(k.add(k.mul(st, k.long(pages)), scalePage), k.long(PAGE)), k.add(scaleKey, k.long(4 * tt))),
-                k.long(sw)
-            );
-            const scales = k.sload4(kq, sAt);
-            let acc = k.mmaZero();
-            for (const c of range(0, sw)) {
-                const chunk = k.xor(k.add(k.long(2 * c), rk), swz);
-                const b = k.mmaLoadRows(qs, k.add(rowAt, k.mul(chunk, k.long(16))), K.E_E2M1X4);
-                const col = k.shl(k.to(K.I64, k.lane(scales, c)), k.long(32));
-                acc = k.mmaScaled(q4.tiles[c], b, acc, k.or(q4.words[c], col));
-            }
-            accs.push(acc);
-        }
-        // The steps of the lane's 16 keys (page t): the keys' scales, and the values' (0 past the keys).
-        let kStep: Vec<i64> = []; let vStep: Vec<i64> = [];
-        for (const i of range(0, 2)) {
-            const at = k.mul(k.add(k.mul(k.add(k.mul(st, k.long(2)), k.long(i)), k.long(pages)), t), k.long(2 * PAGE));
-            for (const j of range(0, PAGE / 2)) {
-                const pair = k.sload4(sr, k.add(at, k.long(4 * j)));
-                for (const e of range(0, 2)) {
-                    const x = k.lane(pair, 2 * e);
-                    if (i === 0) { kStep.push(x); continue; }
-                    const key = k.add(kb, k.add(k.mul(t, k.long(PAGE)), k.long(2 * j + e)));
-                    vStep.push(k.select(k.lt(key, end), x, k.float(0.0)));
-                }
-            }
-        }
-        // own[16 sl + i]: row g + 8 sl's score of the lane's key i (tile i / 4, element 4 ((i / 2) % 2) + i % 2 + 2 sl).
-        let own: Vec<i64> = [];
-        for (const sl of range(0, 2)) {
-            for (const i of range(0, PAGE)) {
-                const r = 4 * ((i / 2) % 2) + i % 2 + 2 * sl;
-                own.push(k.mul(k.mul(q4.scale[sl], kStep[i]), k.mmaGet(accs[i / 4], r)));
-            }
-        }
-        // A turn every row sees whole takes no mask (flashKernel's).
-        const tail = k.add(kb, k.long(NV_KEYS - 1));
-        const whole = k.both(
-            k.both(k.le(start, kb), k.lt(tail, end)),
-            k.both(k.le(tail, pos0), k.lt(k.sub(k.add(pos0, k.long(rows - 1)), kb), g.window))
+        let held: Vec<i64> = []; let vStep: Vec<i64> = [];
+        nvScoreKeys(
+            k, a, g, rows, qs, kq, sr, q4, st, kb, start, end, pos0, t, rk,
+            rowKey, rowPage, scaleKey, scalePage, row, held, vStep
         );
-        let held: Vec<i64> = [];
-        for (const _ of range(0, own.length)) { held.push(k.variable(k.float(least))); }
-        k.when(whole);
-        for (const i of range(0, held.length)) { k.set(held[i], own[i]); }
-        k.otherwise();
-        for (const i of range(0, held.length)) {
-            const key = k.add(kb, k.add(k.mul(t, k.long(PAGE)), k.long(i % PAGE)));
-            const last = k.add(pos0, row[i / PAGE]);
-            const mine = k.both(k.le(start, key), k.both(k.lt(key, end), k.le(key, last)));
-            k.set(held[i], k.select(k.both(mine, k.lt(k.sub(last, key), g.window)), own[i], k.float(least)));
-        }
-        k.end();
-        // The products with the values add to the rows' sums on the matrix cores, as FA4 keeps them: a row's reference
-        // max moves only when a score passes it by 2^8 (its weights stay at most 2^8), and its R only when the
-        // reference moves or its greatest weight times R passes E2M1 times E4M3's greatest (6 times 448). Scaling the
-        // sums each turn took 256 instructions of a lane's 900 a turn.
-        const big = 6.0 * 448.0;
-        let factor: Vec<i64> = []; let words: Vec<i64> = []; let rowWords: Vec<i64> = []; let weighed: Vec<i64> = [];
-        let shifted: Vec<i64> = [];
-        for (const sl of range(0, 2)) {
-            let score: Vec<i64> = [];
-            for (const i of range(0, PAGE)) { score.push(k.get(held[PAGE * sl + i])); }
-            let x = score[0];
-            for (const i of range(1, PAGE)) { x = k.max(x, score[i]); }
-            for (const mask of [1, 2]) { x = k.max(x, k.shuffleXor(x, mask)); }
-            const was = k.get(m[sl]);
-            const ref = k.select(k.gt(k.mul(k.sub(x, was), k.float(LOG2E)), k.float(8.0)), x, was);
-            // A row that has seen no key yet (max still `least`) weighs its masked keys 0, not 2^0.
-            const top = k.mul(k.max(ref, k.float(0.5 * least)), k.float(-LOG2E));
-            const alpha = softExp(k, k.sub(was, ref));
-            k.set(m[sl], ref);
-            let sum = k.float(0.0); let most = k.float(0.0); let p: Vec<i64> = [];
-            for (const i of range(0, PAGE)) {
-                const w = k.exp2(k.fma(score[i], k.float(LOG2E), top));
-                sum = k.add(sum, w);
-                p.push(k.mul(w, vStep[i])); most = k.max(most, k.abs(p[i]));
-            }
-            k.set(l[sl], k.fma(k.get(l[sl]), alpha, sum));
-            for (const mask of [1, 2]) { most = k.max(most, k.shuffleXor(most, mask)); }
-            // The new R: the power of 2 at or below big / most (the exponent bits alone), at most 2^99.
-            const before = k.get(units[sl]);
-            const fit = k.min(k.mul(k.float(big), fastRcp(k, most)), k.float(6.3e29));
-            const fresh = k.bits(K.F32, k.and(k.bits(K.I32, fit), k.int(0x7f800000)));
-            const moves = k.both(
-                k.gt(most, k.float(0.0)), k.or(k.ne(ref, was), k.gt(k.mul(most, before), k.float(big)))
-            );
-            const after = k.select(moves, fresh, before);
-            k.set(units[sl], after);
-            const turned = k.or(k.ne(ref, was), moves); shifted.push(k.to(K.I32, turned));
-            factor.push(k.select(turned, k.mul(alpha, k.mul(after, fastRcp(k, before))), k.float(1.0)));
-            for (const i of range(0, PAGE)) { weighed.push(k.mul(p[i], after)); }
-            rowWords.push(k.int(0));
-        }
-        // The sums take the factors where a row's moved (all rows of the warp together, rarely after the first turns).
-        const moved = k.asm(
-            "{ .reg .pred %zp; or.b32 $0, $1, $2; setp.ne.s32 %zp, $0, 0; vote.sync.any.pred %zp, %zp, -1; " +
-                "selp.s32 $0, 1, 0, %zp; }",
-            K.I32, shifted
-        );
-        k.when(k.ne(moved, k.int(0)));
-        for (const c of range(0, hd / 16)) {
-            let text = "";
-            for (const e of range(0, 8)) { text = `${text}mul.f32 $0.${e}, $1.${e}, $${2 + slotOf[e]}; `; }
-            const args = [k.get(o[c]), factor[0], factor[1]];
-            k.set(o[c], k.asm(text, K.ACC, args));
-        }
-        k.end();
-        // Register j: row g + 8 (j % 2), keys 8 (j / 2) to 8 (j / 2) + 7 of page t, block 2 (j / 2) + t / 2 of its row
-        // (the lanes t and t ^ 1 share it).
-        for (const j of range(0, 4)) {
-            const sl = j % 2; const v = weighed.slice(PAGE * sl + 8 * (j / 2), PAGE * sl + 8 * (j / 2) + 8);
-            let block = k.abs(v[0]);
-            for (const e of range(1, 8)) { block = k.max(block, k.abs(v[e])); }
-            block = k.max(block, k.shuffleXor(block, 1));
-            const unit = k.roundTo(K.E_E4M3, k.mul(block, k.float(1.0 / 6.0)));
-            const over = k.select(k.gt(unit, k.float(0.0)), fastRcp(k, unit), k.float(0.0));
-            let coded: Vec<i64> = [];
-            for (const e of range(0, 8)) { coded.push(k.mul(v[e], over)); }
-            words.push(e2Word(k, coded));
-            const byte = k.add(k.ushr(t, k.long(1)), k.long(2 * (j / 2)));
-            rowWords[sl] = k.or(rowWords[sl], k.shl(k.e4m3(unit), k.to(K.I32, k.mul(byte, k.long(8)))));
-        }
-        for (const sl of range(0, 2)) { rowWords[sl] = k.or(rowWords[sl], k.shuffleXor(rowWords[sl], 2)); }
-        const odd = k.eq(k.and(t, k.long(1)), k.long(1));
-        // The A scale word (row g + 8 (t % 2)) beside the values' B scales, all 1 (E4M3 0x38).
-        const both = k.or(
-            k.and(k.to(K.I64, k.select(odd, rowWords[1], rowWords[0])), k.long(4294967295)),
-            k.shl(k.long(0x38383838), k.long(32))
-        );
-        const pa = k.mmaWords(words, K.E_E2M1X4);
-        // The products with the values: dims 16 c to 16 c + 15, B register 2 h + r the word r of dim 16 c + 8 h + g of
-        // page t.
-        for (const c of range(0, hd / 16)) {
-            let b: Vec<i64> = [];
-            for (const h of range(0, 2)) {
-                const dim = k.add(gq, k.long(16 * c + 8 * h));
-                for (const x of sharedPair(k, qs, k.add(k.add(vAt, k.mul(t, k.long(pb))), k.mul(dim, k.long(8))))) {
-                    b.push(x);
-                }
-            }
-            k.set(o[c], k.mmaScaled(pa, k.mmaWords(b, K.E_E2M1X4), k.get(o[c]), both));
-        }
+        nvAccumulateValues(k, a, qs, vAt, t, gq, held, vStep, m, l, units, o);
         k.mbarrierArrive(bars, k.add(st, k.long(NV_STAGES)));
         k.set(turn, k.add(tn, k.long(1)));
         k.next();
