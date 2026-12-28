@@ -43,8 +43,11 @@ let laters = []; globalThis.log = (...a) => { if (out.length < 200) out.push(a.m
 process.on("unhandledRejection", () => {});
 // When import() tells of a failure is the host's choice: the other modules of the graph end first.
 const settled = async () => { for (let k = 0; k < 20; k++) await new Promise((ok) => setImmediate(ok)); };
-// V8's SourceTextModule::FetchStarExports drops ambiguous star exports from a module's export table instead of propagating
-// "ambiguous" to callers that `export *` from it alongside a concrete exporter (ECMA-262 §16.2.1.6.3 / §16.2.1.12).
+// V8's SourceTextModule::FetchStarExports diverges from ECMA-262 §16.2.1.6.3 / §16.2.1.12 in two ways:
+// 1. It drops ambiguous star exports from a module's export table instead of propagating "ambiguous" to callers
+//    that `export *` from it alongside a concrete exporter.
+// 2. Each `export * as ns from ...` creates its own cell, so star-reexporting two declarations for the same
+//    target module namespace falsely reports "ambiguous" instead of matching `{ [[Module]], [[BindingName]]: namespace }`.
 function v8StarAmbiguityBug(files) {
   const local = [], indirect = [], stars = [], allNames = new Set();
   for (let m = 0; m < files.length; m++) {
@@ -59,17 +62,21 @@ function v8StarAmbiguityBug(files) {
     }
     local.push(loc); indirect.push(ind); stars.push(st);
   }
-  const resolve = (m, name, seen) => {
+  const resolve = (m, name, seen, perDeclNamespace = false) => {
     if (name === "*") return `${m}:*`;
     const key = `${m}:${name}`;
     if (seen.has(key)) return null;
     seen.add(key);
     if (local[m].has(name)) return local[m].get(name);
-    if (indirect[m].has(name)) { const [k, n] = indirect[m].get(name); return resolve(k, n, seen); }
+    if (indirect[m].has(name)) {
+      const [k, n] = indirect[m].get(name);
+      if (n === "*") return perDeclNamespace ? `${m}:${name}:*` : `${k}:*`;
+      return resolve(k, n, seen, perDeclNamespace);
+    }
     if (name === "default") return null;
     let found = null;
     for (const k of stars[m]) {
-      const r = resolve(k, name, seen);
+      const r = resolve(k, name, seen, perDeclNamespace);
       if (r === "ambiguous") return "ambiguous";
       if (r !== null) {
         if (found !== null && found !== r) return "ambiguous";
@@ -82,10 +89,14 @@ function v8StarAmbiguityBug(files) {
     if (!stars[m].length) continue;
     for (const name of allNames) {
       if (name === "default" || local[m].has(name) || indirect[m].has(name)) continue;
-      if (resolve(m, name, new Set()) !== "ambiguous") continue;
+      const spec = resolve(m, name, new Set(), false);
+      if (spec !== "ambiguous") {
+        if (spec !== null && resolve(m, name, new Set(), true) === "ambiguous") return true;
+        continue;
+      }
       let hasAmb = false; const concrete = new Set();
       for (const k of stars[m]) {
-        const r = resolve(k, name, new Set());
+        const r = resolve(k, name, new Set(), false);
         if (r === "ambiguous") hasAmb = true;
         else if (r !== null) concrete.add(r);
       }
