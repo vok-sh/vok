@@ -193,8 +193,8 @@ matrices of a moment of a looping clip. A `Texture` is decoded mip levels:
 a batch on the process's threads, as `vok/gltf` does for a scene's maps), and
 `uploadTexture` is the one upload of a map. A Stage uploads a texture once per name, so a model's parts share their
 images. A `Sight` is a frame's camera and `Lighting` (`sky`, `fog`, `lights`) on the GPU, set once a frame, with a `ShadowMap`; a `Mesh` takes its sight
-at construction, and a frame that places its instances as the last one did sends none of them again. Its generators make unit geometry: `box`, `sphere`, `plane`, `cylinder` (a cone with top 0),
-`heightfield` (with texture coordinates that repeat a tiled material), and `faceted` for flat-shaded low-poly art.
+at construction, and a frame that places its instances as the last one did sends none of them again. Its generators make unit geometry: `box`, `sphere`, `plane`, `cylinder` (a cone with top 0), and
+`heightfield` (with texture coordinates that repeat a tiled material).
 `ground` declares a terrain of three material layers (sand, grass, rock) that its `Ground` rules blend per pixel by
 height and slope, with no seams between materials. `simplify` collapses edges by their quadric error toward a triangle
 count for a far level of detail, with open edges and UV seams held.
