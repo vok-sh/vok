@@ -1,0 +1,1492 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// db/server/pg.vok: PostgreSQL wire startup, authentication, extended query portals, fast-path point reads,
+// and message handling.
+import {DbError, dbError, ErrorKind, withCleanup} from "@vok/model/error";
+import {Backend, backends} from "./backends.vok";
+import {
+    Prepared, Portal, parseMessage, parsedText, wireText, startupFields, readyFor, status, ColumnWire,
+    columnWires, rowDescription, returnsRows, commandTag, errorResponse
+} from "../pg/wire.vok";
+import * as PgWire from "vok/sql/postgres";
+import {
+    PROTOCOL_VERSION, SSL_REQUEST, GSS_REQUEST, CANCEL_REQUEST, MAX_STARTUP_BYTES, TEXT_OID, writeMessage,
+    commandComplete, fatalMessage
+} from "vok/sql/postgres";
+import {newMap} from "vok/collections";
+import {Stream, ready} from "vok/system";
+import {spawn} from "vok/task";
+import * as Memory from "vok/memory";
+import {Value, keyValue} from "@vok/model/value";
+import {Engine, ShippedWrites, ownsRow, rowLock, JOIN_WAIT} from "../core/engine.vok";
+import {ResourceLease, ResourceContext} from "@vok/storage/disk";
+import {sqlstate} from "@vok/model/sql/errors";
+import {Statement} from "@vok/model/sql/ast";
+import {select, statement, exprOf} from "@vok/model/sql/ast";
+import {syntaxError} from "@vok/model/sql/parse";
+import {comparedLiterals} from "@vok/model/sql/lex";
+import {connection} from "../sql/session.vok";
+import {StoredStatement, StoredRead} from "../sql/exec/stored.vok";
+import {cell} from "@vok/model/sql/batch";
+import {kept} from "@vok/model/sql/types/types";
+import {aclOf} from "../sql/catalog/acl.vok";
+import {writeU16BE, writeU32BE, signed, unsigned} from "vok/text";
+import {KEY_READS, LOCAL_READS, LOCKED_POINTS, PLAIN_UNITS} from "../core/metrics.vok";
+import {CopyFormat, copyFormat} from "../sql/copy.vok";
+import {executionBudget} from "../sql/exec/execenv.vok";
+import {follow, FEED} from "../pg/replica.vok";
+import {follows} from "../core/history.vok";
+import {
+    BACKEND_PROXY_BYTES, CHECKPOINT_WAIT, ENGINE, FORWARD, KAFKA, PG_DELIVERY_STEPS, PG_SYNTAX_WORK_BYTES,
+    PG_UNIT_BASE_BYTES, POSTGRES, PROXY, PgRequest, PgUnit, Server, TLSHELLO, admitPgOutput, closeFailure,
+    pgHeader, pgNotices, releasePgOutput, serverConn, identify
+} from "./actor.vok";
+import {
+    AHEAD_END, AheadRun, SHIP_AHEAD, SHIP_FAIL, aheadEnd, beginAgain, plainBeginQuery, beginParts, shipAhead,
+    SHIP_MARK, SHIP_WRITES, commitShipped, marked, shippedUnit, adopted, shipMark, viewFresh
+} from "./forward.vok";
+import {
+    countSession, resetPgCancellation, requirePgActive, backlogged, awaitSent, deliverNotifies, answered,
+    closePgState, park, disconnect, reply, flushPgOutput, pgRow, flush
+} from "./durability.vok";
+import {linked, emptyRows, replication} from "./replication.vok";
+import {KAFKAHELLO} from "./kafka.vok";
+import {executedKey, runStatement} from "./statement.vok";
+import {copyRows, copyFinish, copyHeader, copyRow, copyFrom, copyMessage} from "./copy.vok";
+import {serveTns} from "../ora/server.vok";
+import {serve as serveWalsender} from "../pg/logical.vok";
+import {REMOTE_WAIT} from "../sql/catalog/foreigndata.vok";
+import {
+    PgReadProgress, SMALL_TABLE_ROWS, bindPortal, boundUnit, ownsKey, closePortal, closePortals, closeRead,
+    closeStatement, countPlan, parameterTypes, describeRows, finishPortal, forgetPoint, unnamedBind, detach,
+    handOff, startupSettings, READ_LOCKED, pointKey, pointValues, pointPortal, pollRead, sqlPrepared, startup,
+    told, welcome
+} from "../pg/session.vok";
+
+/** The ticker's startup code (no PostgreSQL client sends it). */
+export const TICKER: i64 = 1195989588;
+/** The poke connection's startup code. */
+export const POKE: i64 = 1195989584;
+/** The setting that keeps a session's startup settings (`-c name=value`), joined by \u0002, for the engine's loop. */
+export const STARTUP_SETTINGS = "\u0001startup";
+export function resumePgClients(s: mut Server): void {
+    for (const slot of range(0, s.clients.length)) {
+        if (s.clients[slot].live && s.clients[slot].protocol === POSTGRES && s.clients[slot].pending !== undefined) {
+            const dispatch = s.dispatch; dispatch(s, slot);
+        }
+    }
+}
+export function schedulePg(s: mut Server): void {
+    if (!s.poked) {
+        const poke2 = s.poke;
+        if (poke2 !== undefined) {
+            s.poked = true;
+            try { poke2.write(b"p"); } catch { s.poked = false; }
+        }
+    }
+}
+export function stepPgRequest(s: mut Server, slot: i64, request: mut PgRequest, out: mut bytes): bool throws DbError {
+    requirePgActive(s, slot);
+    match (request) {
+        PgRequest.simple(unit) => {
+            let state = unit;
+            const result = stepPgUnit(s, slot, state, out);
+            request = PgRequest.simple(state);
+            return result;
+        }
+        PgRequest.execute(name, left, limited) => {
+            const found = s.clients[slot].portals.get(name);
+            if (!found.isSome()) {
+                throw dbError(ErrorKind.missing_portal(), "portal \"" + name + "\" does not exist");
+            }
+            let portal = found!;
+            s.clients[slot].portals.delete(name);
+            try { runPortal(s, slot, portal); } finally { s.clients[slot].portals.set(name, portal); }
+            if (s.clients[slot].parked) { return false; }
+            s.clients[slot].portals.delete(name);
+            let polled: Option<PgReadProgress> = undefined;
+            try {
+                polled = executePortal(s, slot, portal, left, out);
+            } finally {
+                s.clients[slot].portals.set(name, portal);
+            }
+            const progress = polled!;
+            let remaining = left;
+            if (limited) { remaining -= progress.sent; }
+            request = PgRequest.execute(name, remaining, limited);
+            if (progress.done || (limited && remaining === 0)) {
+                s.clients[slot].portals.delete(name);
+                try {
+                    finishPortal(s, slot, portal, progress.done, out);
+                } finally {
+                    s.clients[slot].portals.set(name, portal);
+                }
+                return true;
+            }
+            return false;
+        }
+    }
+}
+/** Runs a client's pending request. ANSWER: its answer is written here; else (Execute, read from the client's buffer)
+ * the message loop writes it with the messages after it, so an Execute and its Sync leave in one write, not two (a
+ * forwarding loop relays each write: pgbench TPC-B took 33 sends a transaction). */
+export function resumePg(s: mut Server, slot: i64, out: mut bytes, answer: bool): void {
+    if (s.clients[slot].pending === undefined || s.clients[slot].held.length > 0) { return; }
+    // A client that does not read its answers holds its statement until they are sent (awaitSent), not the loop.
+    if (backlogged(s, slot)) { awaitSent(s, slot); return; }
+    if (s.clients[slot].parked) {
+        let active = false;
+        try { requirePgActive(s, slot); active = true; } catch { /* not active: active stays false */ }
+        if (active) { return; }
+        s.clients[slot].parked = false;
+        s.clients[slot].lock = "";
+    }
+    if (s.role !== FORWARD && s.e.unsynced()) {
+        flush(s);
+        if (!s.clients[slot].live || s.clients[slot].held.length > 0) { return; }
+    }
+    let request = Memory.load(s.clients[slot].pending!);
+    s.clients[slot].pending = undefined;
+    let simple = false;
+    switch (request.kind) {
+        case "simple": { const unit = request.unit; simple = !unit.extended; break; }
+        case "execute": { break; }
+    }
+    let done = false;
+    let failure: Option<DbError> = undefined;
+    try { done = stepPgRequest(s, slot, request, out); } catch (stepError) { failure = stepError; }
+    if (failure !== undefined) {
+        const error = failure;
+        if (s.clients[slot].conn.blocked.startsWith(CHECKPOINT_WAIT)) { s.clients[slot].conn.blocked = ""; }
+        if (error.code.kind === "cancelled") { resetPgCancellation(s, slot); }
+        try {
+            closePgState(s, slot, request, true);
+        } catch (cleanup) {
+            s.clients[slot].pending = Option.some(Memory.create(request));
+            s.clients[slot].conn.leak("PostgreSQL request cleanup failed: " + cleanup.message);
+        }
+        if (s.clients[slot].conn.explicit && s.clients[slot].conn.dialect.abortsOnError) {
+            s.clients[slot].conn.aborted = true;
+        }
+        if (s.clients[slot].live) {
+            errorResponse(out, s.clients[slot].conn.dialect, error);
+            if (simple) { readyFor(out, status(s.clients[slot].conn)); } else { s.clients[slot].skipping = true; }
+        }
+    } else if (done) {
+        try {
+            closePgState(s, slot, request, false);
+        } catch (error) {
+            s.clients[slot].pending = Option.some(Memory.create(request));
+            s.clients[slot].conn.leak("PostgreSQL request cleanup failed: " + error.message);
+            errorResponse(out, s.clients[slot].conn.dialect, error);
+        }
+        if (simple && s.clients[slot].copying.length === 0) { readyFor(out, status(s.clients[slot].conn)); }
+    } else { s.clients[slot].pending = Option.some(Memory.create(request)); }
+    if (!s.clients[slot].live) {
+        out = b"";
+        releasePgOutput(s, slot);
+    } else if (answer) {
+        try { flushPgOutput(s, slot, out); } catch {}
+    }
+    if (s.e.failed !== "" && s.clients[slot].pending !== undefined) {
+        disconnect(s, slot);
+    } else if (s.clients[slot].live
+            && s.clients[slot].pending !== undefined
+            && !s.clients[slot].parked
+            && s.clients[slot].held.length === 0) {
+                // Its next step comes when its answers are sent, not at once: it would only find them unsent again.
+                if (backlogged(s, slot)) { awaitSent(s, slot); } else { schedulePg(s); }
+            }
+}
+/** Detaches a client stream and watches one end of a fresh stream pair for a relay task. */
+export function relayStream(s: mut Server, slot: i64): Option<{ stream: Stream; peer: Stream; }> {
+    const st = detach(s, slot);
+    try {
+        const pair = sys.streamPair();
+        try {
+            s.set.watch(pair.first);
+        } catch {
+            pair.first.dispose();
+            pair.second.dispose();
+            st.dispose();
+            return undefined;
+        }
+        return { stream: st, peer: pair.second };
+    } catch {
+        st.dispose();
+        return undefined;
+    }
+}
+/** Applies an internal PROXY startup payload (token, backend id, dialect, role, settings, database). */
+export function startupProxy(s: mut Server, slot: i64, body: bytes): bool {
+    if (body.length < s.token.length + BACKEND_PROXY_BYTES || slice(body, 0, s.token.length) !== s.token) {
+        return false;
+    }
+    const backendId = i64(body.readU32BE(s.token.length));
+    const backend: Backend = {id: backendId, secret: body.readU32BE(s.token.length + 4)};
+    if (backendId > 0 && !s.shared.backends.holds(backend)) { return false; }
+    s.clients[slot].started = true;
+    s.clients[slot].authed = true;
+    s.clients[slot].proxied = true;
+    // The client's dialect and user follow the token.
+    const rest = string(slice(body, s.token.length + BACKEND_PROXY_BYTES, body.length));
+    const z = rest.byteIndexOf("\u0000");
+    if (z < 0) {
+        s.clients[slot].conn = serverConn(s, s.clients[slot].stream, rest);
+    } else {
+        // dialect NUL role [NUL logon name [NUL startup settings [NUL database]]]: a role of "" is the bootstrap one; the TNS
+        // server names the Oracle logon.
+        const fields = rest.split("\u0000");
+        s.clients[slot].conn = serverConn(s, s.clients[slot].stream, fields[0]);
+        if (fields[1] !== "") { s.clients[slot].conn.login(fields[1]); }
+        if (fields.length > 2 && fields[2] !== "") { s.clients[slot].conn.logonName(fields[2]); }
+        if (fields.length > 3 && fields[3] !== "") {
+            for (const w of fields[3].split("\u0002")) { s.clients[slot].conn.setting(w); }
+        }
+        if (fields.length > 4) { s.clients[slot].conn.setDatabase(fields[4]); }
+    }
+    if (backendId > 0) { identify(s, slot, backend); }
+    return true;
+}
+/** Handles one unstarted client startup packet: returns new `at >= 0`, `-1` (wait for more bytes), `-2` (quit), or `-3` (handed off). */
+export function runStartup(s: mut Server, slot: i64, buf: bytes, at: i64, out: mut bytes): i64 {
+    // An Oracle Net client begins with a TNS CONNECT packet: a 16-bit length, then type 1. A startup message begins with a 32-bit length, whose first two bytes are zero.
+    if (buf.length - at >= 5 && (buf[at] | buf[at + 1]) !== 0u && buf[at + 4] === 1u) {
+        // The relay's session is a client of this loop, over a stream pair: its statements stay on this thread
+        // (a session dialed on the port went to another loop, two thread wakes a statement).
+        const first = slice(buf, at, buf.length);
+        const linked = relayStream(s, slot);
+        if (linked !== undefined) {
+            const options = s.options;
+            const shared = s.shared;
+            const token = s.token;
+            const st = linked!.stream;
+            const peer = linked!.peer;
+            spawn(() => {
+                serveTns(st, first, peer, options, shared, token);
+                return 0;
+            });
+        }
+        return -3;
+    }
+    // The startup message has no tag: a length, then a code.
+    if (buf.length - at < 8) { return -1; }
+    const n = i64(buf.readU32BE(at));
+    if (n < 8 || n > MAX_STARTUP_BYTES) { return -2; }
+    if (buf.length - at < n) { return -1; }
+    const code = i64(buf.readU32BE(at + 4));
+    const body = slice(buf, at + 8, at + n);
+    const nextAt = at + n;
+    // SSLRequest: S and the relay takes the connection when the server has a certificate.
+    if (code === SSL_REQUEST && s.options.tlsCert !== "" && !s.clients[slot].secure) {
+        out.push(83u);
+        // The stream moves to another task next (handOff): its bytes are on the wire first, not queued here.
+        try {
+            s.clients[slot].stream.write(out);
+        } catch {
+            disconnect(s, slot);
+            return -3;
+        }
+        out = b"";
+        releasePgOutput(s, slot);
+        handOff(s, slot);
+        return -3;
+    }
+    if (code === SSL_REQUEST || code === GSS_REQUEST) { out.push(78u); return nextAt; } // SSL and GSS: not offered
+    if (code === TLSHELLO) {
+        if (body !== s.token) { return -2; }
+        s.clients[slot].secure = true;
+        return nextAt;
+    }
+    if (s.options.tlsRequire && !s.clients[slot].secure && code === PROTOCOL_VERSION) {
+        out += fatalMessage("28000", "this server accepts only TLS connections (sslmode=require)");
+        return -2;
+    }
+    if (code === CANCEL_REQUEST) {
+        if (body.length === BACKEND_PROXY_BYTES) {
+            s.shared.backends.cancel({id: i64(body.readU32BE(0)), secret: body.readU32BE(4)});
+        }
+        return -2;
+    }
+    if (code === TICKER || code === FEED || code === POKE) {
+        if (body !== s.token) { return -2; }
+        s.clients[slot].started = true;
+        s.clients[slot].internal = code;
+        return nextAt;
+    }
+    if (code === PROXY) {
+        return startupProxy(s, slot, body) ? nextAt : -2;
+    }
+    if (code === KAFKAHELLO) {
+        if (s.role !== ENGINE || s.options.kafkaPort < 0 || body !== s.token) { return -2; }
+        if (!countSession(s.shared, 1, s.options.maxConnections)) { return -2; }
+        s.clients[slot].counted = true;
+        s.clients[slot].started = true;
+        s.clients[slot].protocol = KAFKA;
+        s.clients[slot].buf = slice(buf, nextAt, buf.length);
+        const dispatch = s.dispatch; dispatch(s, slot);
+        return -3;
+    }
+    // A later minor version of protocol 3 is answered, not refused: this server speaks 3.0 and says so below
+    // (NegotiateProtocolVersion), with the protocol options it does not know, and the client goes on with 3.0.
+    if (code !== PROTOCOL_VERSION && (code >> 16 !== 3 || code < PROTOCOL_VERSION)) {
+        out += fatalMessage("08P01", "unsupported protocol version " + string(code));
+        return -2;
+    }
+    let fields = newMap<string, string>();
+    try {
+        fields = startupFields(body);
+    } catch (error) {
+        out += fatalMessage("08P01", error.message);
+        return -2;
+    }
+    // A replication connection (libpq's replication=database) is a walsender's: a task relays it to a session
+    // of this loop over a stream pair and runs its commands there (pg/logical.vok), so this loop holds no
+    // streaming state.
+    const replicates = (fields.get("replication") ?? "").asciiLowerCase();
+    if (replicates !== "" && replicates !== "false" && replicates !== "off" && replicates !== "0" && replicates !== "no") {
+        // The stream moves to a walsender task next (detach): its bytes are on the wire first, not queued here.
+        if (out.length > 0) {
+            try {
+                s.clients[slot].stream.write(out);
+            } catch {
+                disconnect(s, slot);
+                return -3;
+            }
+        }
+        releasePgOutput(s, slot);
+        let hello = b"";
+        if (s.clients[slot].secure) {
+            writeU32BE(hello, unsigned(8 + s.token.length, 32));
+            writeU32BE(hello, unsigned(TLSHELLO, 32));
+            hello += s.token;
+        }
+        const linked = relayStream(s, slot);
+        if (linked !== undefined) {
+            const st = linked!.stream;
+            const peer = linked!.peer;
+            spawn(() => {
+                serveWalsender(st, body, peer, hello);
+                return 0;
+            });
+        }
+        return -3;
+    }
+    // (A walsender's session gets the same startup message and answers this itself.)
+    let unknown: Vec<string> = [];
+    for (const name of fields.keys()) {
+        if (name.startsWith("_pq_.")) { unknown.push(name); }
+    }
+    if (code !== PROTOCOL_VERSION || unknown.length > 0) {
+        let m = b"";
+        writeU32BE(m, unsigned(PROTOCOL_VERSION, 32));
+        writeU32BE(m, unsigned(unknown.length, 32));
+        for (const name of unknown) {
+            m += utf8(name);
+            m.push(0u);
+        }
+        out.push(118u);
+        writeU32BE(out, unsigned(m.length + 4, 32));
+        out += m;
+    }
+    s.clients[slot].started = true;
+    if (!countSession(s.shared, 1, s.options.maxConnections)) {
+        out += fatalMessage("53300", "sorry, too many clients already");
+        return -2;
+    }
+    s.clients[slot].counted = true;
+    // `options=-c name=value` (libpq's PGOPTIONS) sets the session's settings; `-c sql_dialect=oracle` starts it in
+    // that dialect. The engine's loop gets them with the proxy's hello (forward).
+    let settings: Vec<string> = [];
+    for (const w of startupSettings(fields.get("options") ?? "")) {
+        if (w.startsWith("sql_dialect=")) {
+            s.clients[slot].conn = serverConn(s, s.clients[slot].stream, w.byteSlice(12, w.byteLength));
+        } else {
+            settings.push(w);
+        }
+    }
+    let refused = "";
+    for (const w of settings) {
+        try {
+            s.clients[slot].conn.settingFits(s.e, w);
+        } catch (error) {
+            refused = error.message;
+            break;
+        }
+        s.clients[slot].conn.setting(w);
+    }
+    if (refused !== "") {
+        out += fatalMessage("22023", refused);
+        return -2;
+    }
+    s.clients[slot].conn.gucs.set(STARTUP_SETTINGS, settings.join("\u0002"));
+    // libpq's database is the user's name when it names none.
+    const named = fields.get("database") ?? "";
+    s.clients[slot].conn.setDatabase(named !== "" ? named : fields.get("user") ?? "");
+    if (!startup(s, slot, fields.get("user") ?? "", out)) { return -2; }
+    if (s.clients[slot].authed && !welcome(s, slot, out, fields.get("application_name") ?? "")) { return -2; }
+    return nextAt;
+}
+/** Handles an internal shipped message on an ENGINE loop: returns new `at >= 0`, `-1` (parked), `-2` (quit), or `-3` (flush failed). */
+export function runShipped(
+    s: mut Server, slot: i64, shipped: bool, tag: u64, body: bytes, mark: i64,
+    buf: mut bytes, start: i64, at: i64, out: mut bytes
+): i64 {
+    if (!shipped || (tag === AHEAD_END && s.clients[slot].again.length === 0)) {
+        out += fatalMessage("08P01", "unexpected message");
+        return -2;
+    }
+    // A forwarding loop's shipped write set: committed here, its answer is the one the loop made; else (a conflict, a
+    // lock, a stopped engine) its unit runs here in its place.
+    if (tag === SHIP_WRITES) {
+        const adopted = commitShipped(s, slot, body);
+        // A write by key waits for a row lock (db/server/forward.vok rebased): the message stays to run again.
+        if (s.clients[slot].parked) {
+            out = slice(out, 0, mark);
+            return -1;
+        }
+        s.e.metrics.shipped(adopted.isSome());
+        match (adopted) {
+            Option.some(answer) => {
+                out += answer;
+                return at;
+            }
+            Option.none() => {
+                match (shippedUnit(body)) {
+                    Option.none() => {
+                        out += fatalMessage("08P01", "malformed shipped writes");
+                        return -2;
+                    }
+                    Option.some(unit) => {
+                        buf = unit + slice(buf, at, buf.length);
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+    if (tag === SHIP_FAIL) {
+        s.clients[slot].conn.aborted = s.clients[slot].conn.explicit;
+        out += body;
+        return at;
+    }
+    if (tag === SHIP_MARK) {
+        shipMark(s, slot, body, out);
+        return at;
+    }
+    if (tag === AHEAD_END) {
+        aheadEnd(s, slot, body, out);
+        return at;
+    }
+    // A statement its loop answered early: taken, or run again here while its answer is held (shipAhead). A unit that
+    // begins with BEGIN runs the BEGIN here first; while a reply of the session waits, the whole unit runs again.
+    let again = Option.none<AheadRun>();
+    if (tag === SHIP_AHEAD) {
+        again = shipAhead(s, slot, body, out);
+    } else {
+        match (beginParts(body)) {
+            Option.none() => {
+                out += fatalMessage("08P01", "malformed shipped BEGIN");
+                return -2;
+            }
+            Option.some(p) => {
+                if (s.clients[slot].held.length > 0 || s.clients[slot].pending.isSome()
+                    || s.clients[slot].parked || s.clients[slot].conn.explicit) {
+                    again = beginAgain(p);
+                    if (!again.isSome()) {
+                        out += fatalMessage("08P01", "malformed shipped BEGIN");
+                        return -2;
+                    }
+                } else {
+                    if (p.head === plainBeginQuery()) {
+                        beginShipped(s, slot);
+                    } else {
+                        let said = b"";
+                        let k = 0;
+                        while (k + 5 <= p.head.length) {
+                            const m = i64(p.head.readU32BE(k + 1));
+                            handle(s, slot, p.head[k], slice(p.head, k + 5, k + 1 + m), said);
+                            k += m + 1;
+                        }
+                    }
+                    if (s.clients[slot].pending.isSome() || !s.clients[slot].conn.explicit) {
+                        out += fatalMessage("08P01", "shipped BEGIN did not begin");
+                        return -2;
+                    }
+                    again = shipAhead(s, slot, p.ahead, out);
+                    // The BEGIN ran: its statement waits for a row lock as a SHIP_AHEAD message.
+                    if (s.clients[slot].parked) {
+                        let wait = b"";
+                        wait.push(SHIP_AHEAD);
+                        writeU32BE(wait, unsigned(p.ahead.length + 4, 32));
+                        buf = slice(buf, 0, start) + wait + p.ahead + slice(buf, at, buf.length);
+                    }
+                }
+            }
+        }
+    }
+    if (s.clients[slot].parked) {
+        out = slice(out, 0, mark);
+        return -1;
+    }
+    match (again) {
+        Option.none() => { return at; }
+        Option.some(run) => {
+            try { flushPgOutput(s, slot, out); } catch { return -3; }
+            s.clients[slot].again = [run.answer];
+            buf = run.unit + slice(buf, at, buf.length);
+            return 0;
+        }
+    }
+}
+export function handle(s: mut Server, slot: i64, tag: u64, body: bytes, out: mut bytes): void {
+    if (tag === PgWire.QUERY) { // Query
+        s.clients[slot].skipping = false;
+        simpleQuery(s, slot, wireText(body, 0)!.value, out);
+        // COPY FROM STDIN answers when its data has come.
+        return;
+    }
+    if (tag === PgWire.COPY_DATA || tag === PgWire.COPY_DONE || tag === PgWire.COPY_FAIL) {
+        copyMessage(s, slot, tag, body, out);
+        return;
+    }
+    if (tag === PgWire.SYNC) { // Sync
+        s.clients[slot].skipping = false;
+        if (!s.clients[slot].conn.explicit) {
+            try { closePortals(s, slot, false); } catch (error) {
+                errorResponse(out, s.clients[slot].conn.dialect, error);
+                s.clients[slot].conn.leak(`portal cleanup failed: ${error.message}`);
+            }
+        }
+        // An implicit transaction of the extended protocol has already committed per statement.
+        readyFor(out, status(s.clients[slot].conn));
+        return;
+    }
+    if (tag === PgWire.FLUSH) { return; } // Flush: every reply goes out at the end of the batch anyway
+    if (s.clients[slot].skipping) { return; }
+    // A failed message is answered with its error, and the session skips the rest of the batch.
+    try {
+        if (tag === PgWire.PARSE) {
+            parseMessage(s.clients[slot].prepared, s.parsed, s.clients[slot].conn.dialect.name, body, out);
+            forgetPoint(s, slot, wireText(body, 0)!.value, false);
+        }
+        else if (tag === PgWire.BIND) { bindPortal(s, slot, body, out); }
+        else if (tag === PgWire.DESCRIBE) { describeMessage(s, slot, body, out); }
+        else if (tag === PgWire.EXECUTE) { executeMessage(s, slot, body, out); }
+        else if (tag === PgWire.CLOSE) {
+            const name = wireText(body, 1)!.value;
+            if (body[0] === PgWire.TARGET_STATEMENT) {
+                s.clients[slot].prepared.delete(name);
+                forgetPoint(s, slot, name, true);
+            } else {
+                const found = s.clients[slot].portals.get(name);
+                if (found !== undefined) {
+                    let portal = found;
+                    s.clients[slot].portals.delete(name);
+                    try { closePortal(s, portal); } catch (closeError) {
+                        s.clients[slot].portals.set(name, portal);
+                        throw closeError;
+                    }
+                }
+            }
+            writeMessage(out, PgWire.CLOSE_COMPLETE, b"");
+        }
+        else { throw dbError({ kind: "protocol" }, `unsupported message ${tag}`); }
+    } catch (err) {
+        errorResponse(out, s.clients[slot].conn.dialect, err);
+        s.clients[slot].skipping = true;
+    }
+}
+/* Every statement of `sql` in turn; the first error ends the rest. */
+/** The plain BEGIN a forwarding loop sends with a statement it answered (plainBeginQuery), begun on the session as
+ * runStatement begins it, but not as a Query: parsing, a unit, its lease and its answer were a fifth of the engine's
+ * work on a transaction of one INSERT (16 us). A BEGIN that fails leaves the session outside a transaction, which the
+ * caller reports. */
+export function beginShipped(s: mut Server, slot: i64): void {
+    resetPgCancellation(s, slot);
+    s.clients[slot].conn.sql = "BEGIN";
+    s.clients[slot].conn.cacheKey = "";
+    if (s.storage === undefined) { return; }
+    // BEGIN is a short statement (Conn.shortStatement): it takes no fence, as the plain statement it replaced.
+    let storage = Memory.take(s.storage!);
+    // A failed BEGIN leaves the session as it was; the box is stored either way.
+    try {
+        let begun = s.clients[slot].conn.statementStored(
+            s.e, statement("begin"), [], storage, s.policy, executionBudget(s.policy)
+        );
+        try { begun.close(storage); } catch {}
+    } catch { /* no transaction begun: the storage goes back all the same */ } finally {
+        Memory.store(s.storage!, storage);
+    }
+}
+export function simpleQuery(s: mut Server, slot: i64, sql: string, out: mut bytes): void {
+    resetPgCancellation(s, slot);
+    if (sql.byteLength > (s.policy.memory - PG_UNIT_BASE_BYTES) / PG_SYNTAX_WORK_BYTES) {
+        errorResponse(
+            out,
+            s.clients[slot].conn.dialect,
+            dbError({ kind: "limit" }, "SQL syntax exceeds its admitted request credit")
+        );
+        readyFor(out, status(s.clients[slot].conn));
+        return;
+    }
+    let lease: ResourceLease | undefined = undefined;
+    try {
+        lease = (
+            { kind: "scoped", scope: s.transport } satisfies ResourceContext
+        ).reserve(PG_UNIT_BASE_BYTES + sql.byteLength * PG_SYNTAX_WORK_BYTES, 0);
+    } catch (error) {
+        errorResponse(out, s.clients[slot].conn.dialect, dbError({ kind: "limit" }, error.message()));
+        readyFor(out, status(s.clients[slot].conn));
+        return;
+    }
+    let statements: Vec<Statement> = [];
+    try { statements = parsedText(s.parsed, sql, s.clients[slot].conn.dialect.name); } catch (message) {
+        try { ({ kind: "scoped", scope: s.transport } satisfies ResourceContext).release(lease!); } catch {}
+        errorResponse(out, s.clients[slot].conn.dialect, syntaxError(message));
+        readyFor(out, status(s.clients[slot].conn));
+        return;
+    }
+    if (statements.length === 0) { writeMessage(out, PgWire.EMPTY_QUERY_RESPONSE, b""); }
+    const unit: PgUnit = {
+        sql: sql,
+        statements: statements,
+        at: 0,
+        active: undefined,
+        executed: undefined,
+        sent: 0,
+        aborted: false,
+        lease: lease!,
+        copy: undefined,
+        extended: false
+    };
+    s.clients[slot].pending = Memory.create(({ kind: "simple", unit } satisfies PgRequest));
+    resumePg(s, slot, out, false);
+}
+/** Validates a COPY TO statement and returns its resolved output format. */
+export function copyToSpec(s: mut Server, slot: i64, statement: Statement): CopyFormat throws DbError {
+    const format = copyFormat(statement.text);
+    format.direction(false);
+    if (statement.where.length > 0) { throw dbError({ kind: "syntax" }, "WHERE clause not allowed with COPY TO"); }
+    if (format.binary) {
+        throw dbError({ kind: "unsupported" }, "COPY TO does not write FORMAT binary; use FORMAT text or csv");
+    }
+    let chosen = format;
+    if (statement.name !== "") {
+        if (!s.clients[slot].conn.superuser(s.e)) {
+            throw dbError({ kind: "permission" }, "must be superuser to COPY to a file of the server");
+        }
+        if (s.e.files === undefined) {
+            throw dbError({ kind: "permission" }, "no files directory: start the server with --files DIR to COPY to a file");
+        }
+        chosen.target = statement.name;
+    }
+    return chosen;
+}
+/** Delivers one quantum of rows from `owned` into `out`; returns whether delivery is complete. */
+export function deliverPgRows(
+    s: mut Server, slot: i64, unit: mut PgUnit, owned: mut StoredStatement, out: mut bytes
+): bool throws DbError {
+    if (owned.read !== undefined) {
+        const progress = deliverRead(s, slot, owned.read, [], columnWires(owned.rows.declared), 0, out, unit.copy);
+        unit.sent += progress.sent;
+        return progress.done;
+    }
+    let end = owned.rows.rows.length;
+    if (end - unit.sent > s.policy.queryRows) { end = unit.sent + s.policy.queryRows; }
+    if (unit.copy !== undefined && unit.copy!.parquet) {
+        copyRows(s, slot, owned.rows.rows.slice(unit.sent, end), unit.copy!, out);
+        unit.sent = end;
+    }
+    const wires = columnWires(owned.rows.declared);
+    for (const at of range(unit.sent, end)) {
+        if (unit.copy !== undefined) { copyRow(s, slot, owned.rows.rows[at], unit.copy!, out); }
+        else { pgRow(s, slot, owned.rows.rows[at], [], wires, out); }
+        unit.sent += 1;
+        if (s.clients[slot].held.length > 0 || backlogged(s, slot)) { break; }
+    }
+    return unit.sent >= owned.rows.rows.length;
+}
+export function stepPgUnit(s: mut Server, slot: i64, unit: mut PgUnit, out: mut bytes): bool throws DbError {
+    for (const quantum of range(0, PG_DELIVERY_STEPS)) {
+        if (backlogged(s, slot)) { return false; }
+        requirePgActive(s, slot);
+        if (unit.at >= unit.statements.length) { return true; }
+        let statement = unit.statements[unit.at];
+        if (unit.active === undefined) {
+            if (statement.op === "copy" && statement.what === "from") {
+                const sent = copyFrom(s, slot, unit.sql, statement, out);
+                unit.at += 1;
+                if (!sent) { return true; }
+                flushPgOutput(s, slot, out);
+                continue;
+            }
+            if (statement.op === "copy") { unit.copy = copyToSpec(s, slot, statement); }
+            if (statement.op === "prepare" || statement.op === "deallocate") {
+                sqlPrepared(s, slot, statement, unit.sql);
+                commandComplete(out, commandTag(statement, emptyRows(), false, 0));
+                unit.at += 1; continue;
+            }
+            // EXECUTE name(args) runs the statement PREPARE named, else it calls a routine of that name.
+            let params: Vec<Value>= []; let declared: Vec<string> = []; let executed = false; let executedAs = "";
+            const before = unit.executed;
+            if (before !== undefined) {
+                params = before.params; declared = before.declared; executedAs = before.key; executed = true;
+            } else if (statement.op === "call") {
+                const p2 = s.clients[slot].prepared.get(statement.name.asciiLowerCase());
+                if (p2 !== undefined) {
+                    params = executeArguments(s, slot, statement, p2);
+                    declared = parameterTypes(p2);
+                    executedAs = executedKey(p2);
+                    countPlan(s, slot, statement.name.asciiLowerCase(), p2);
+                    statement = p2.statements[0];
+                    unit.statements[unit.at] = statement;
+                    executed = true;
+                }
+            }
+            // CREATE TABLE ... AS EXECUTE name(args) stores the rows of the prepared query.
+            if (before === undefined && statement.op === "create_table" && statement.inner.length === 1 && statement.inner[0].op === "call") {
+                const name = statement.inner[0].name.asciiLowerCase();
+                const p3 = s.clients[slot].prepared.get(name);
+                if (p3 !== undefined) {
+                    params = executeArguments(s, slot, statement.inner[0], p3);
+                    declared = parameterTypes(p3);
+                    countPlan(s, slot, name, p3);
+                    if (p3.statements[0].op !== "select") {
+                        throw dbError({ kind: "sqlstate", state: "42809" }, "prepared statement is not a SELECT");
+                    }
+                    let x = statement;
+                    let q = p3.statements[0].query[0];
+                    if (x.query[0].limit.length > 0) { q.limit = x.query[0].limit; q.offset = []; }
+                    x.query = [q];
+                    x.inner = [];
+                    statement = x;
+                    unit.statements[unit.at] = statement;
+                    executed = true;
+                } else {
+                    throw dbError({ kind: "missing_statement" }, `prepared statement "${name}" does not exist`);
+                }
+            }
+            // EXPLAIN EXECUTE name(args) explains the prepared statement with those arguments.
+            if (before === undefined && statement.op === "explain" && statement.inner.length === 1 && statement.inner[0].op === "call") {
+                const p4 = s.clients[slot].prepared.get(statement.inner[0].name.asciiLowerCase());
+                if (p4 !== undefined) {
+                    params = executeArguments(s, slot, statement.inner[0], p4);
+                    declared = parameterTypes(p4);
+                    countPlan(s, slot, statement.inner[0].name.asciiLowerCase(), p4);
+                    let x = statement;
+                    x.inner = [p4.statements[0]];
+                    statement = x;
+                    unit.statements[unit.at] = statement;
+                    executed = true;
+                }
+            }
+            if (executed) { unit.executed = { params, declared, key: executedAs }; }
+            unit.aborted = s.clients[slot].conn.aborted;
+            let key = "";
+            if (unit.statements.length === 1 && !executed) { key = unit.sql; }
+            else if (unit.statements.length === 1) { key = executedAs; }
+            let owned = runStatement(s, slot, unit.sql, key, statement, params, declared);
+            if (park(s, slot, owned.rows, owned.changesFound())) {
+                closeStatement(s, owned);
+                if (unit.statements.length > 1 && s.clients[slot].conn.blocked !== "" && s.clients[slot].conn.blocked !== REMOTE_WAIT
+                    && !s.clients[slot].conn.blocked.startsWith(JOIN_WAIT)
+                    && !s.clients[slot].conn.blocked.startsWith(CHECKPOINT_WAIT)) {
+                    s.clients[slot].parked = false;
+                    s.e.abandon(s.clients[slot].conn.tx);
+                    s.clients[slot].conn.blocked = "";
+                    if (s.clients[slot].conn.explicit) { s.clients[slot].conn.aborted = true; }
+                    throw dbError({ kind: "lock" }, "could not obtain lock: another transaction holds it");
+                }
+                return false;
+            }
+            unit.active = owned; unit.sent = 0; pgNotices(s, slot, out); deliverNotifies(s, slot, out);
+            if (unit.copy !== undefined) {
+                let format = unit.copy!;
+                copyHeader(s, slot, owned.rows, format, out);
+                unit.copy = format;
+            } else if (returnsRows(statement) && (statement.op !== "call" || owned.rows.columns.length > 0)) {
+                pgHeader(s, slot, owned.rows, [], out);
+            }
+        }
+        let owned = unit.active!;
+        unit.active = undefined;
+        // A delivery failure is thrown after the unit's active part is stored back: the throw must follow that store.
+        let failure: Option<DbError> = undefined;
+        let done = true;
+        try { done = deliverPgRows(s, slot, unit, owned, out); } catch (error) { failure = error; }
+        unit.active = owned;
+        if (failure !== undefined) { throw failure; }
+        if (!done) { return false; }
+        let tag = commandTag(statement, owned.rows, unit.aborted, unit.sent);
+        const copied = unit.copy !== undefined;
+        const copySpec = unit.copy;
+        if (copied) {
+            tag = `COPY ${unit.sent}`;
+            if (unit.copy!.parquet) { copyFinish(s, slot, unit.copy!, out); }
+        }
+        try { closeStatement(s, owned); } finally { unit.active = owned; }
+        unit.active = undefined; unit.copy = undefined;
+        admitPgOutput(s, slot, out, s.policy.pageBytes);
+        if (copied && copySpec!.target === "") { writeMessage(out, PgWire.COPY_DONE, b""); }
+        commandComplete(out, tag);
+        unit.executed = undefined;
+        unit.at += 1;
+        // The last completion leaves with its ReadyForQuery in one reply: a sync landing between them would release a
+        // COMMIT's completion alone, and a failed write after it would end the session with no ReadyForQuery.
+        if (unit.at < unit.statements.length) { flushPgOutput(s, slot, out); }
+        if (s.e.unsynced()) { flush(s); }
+        if (!s.clients[slot].live) {
+            throw dbError({ kind: "cancelled" }, "PostgreSQL transport closed during request");
+        }
+        if (s.clients[slot].held.length > 0) { return false; }
+    } return unit.at >= unit.statements.length;
+}
+export function executeArguments(s: mut Server, slot: i64, st: Statement, p: Prepared): Vec<Value> throws DbError {
+    if (p.statements.length !== 1) {
+        throw dbError(
+            { kind: "invalid" },
+            `prepared statement "${st.name}" holds ${p.statements.length} statements`
+        );
+    }
+    if (p.declared.length > 0 && st.value.length !== p.declared.length) {
+        throw dbError(
+            { kind: "invalid" },
+            `wrong number of parameters for prepared statement "${st.name}": expected ${p.declared.length}, got ${st.value.length}`
+        );
+    }
+    if (st.value.length === 0) { return []; }
+    let one = select();
+    for (const i of range(0, st.value.length)) {
+        let x = st.value[i];
+        if (i < p.declared.length) { let c = exprOf("cast", [x]); c.ty = p.declared[i]; x = c; }
+        one.items.push({expr: x, alias: "", text: "", quoted: false});
+    }
+    let q = statement("select"); q.query.push(one);
+    let owned = runStatement(s, slot, "", "", q, [], []);
+    const rows = owned.rows.rows; closeStatement(s, owned);
+    if (rows.length !== 1) {
+        throw dbError({ kind: "internal" }, "EXECUTE arguments did not compute one row");
+    }
+    return rows[0];
+}
+/** Batches leave their source issuer only after the output owner has admitted and copied them. */
+export function deliverRead(
+    s: mut Server,
+    slot: i64,
+    read: mut Option<Ref<StoredRead>>,
+    formats: Vec<i64>,
+    wires: Vec<ColumnWire>,
+    limit: i64,
+    out: mut bytes,
+    copy: Option<CopyFormat>
+): PgReadProgress throws DbError {
+    let sent: i64 = 0; let bytes = s.policy.pageBytes; let polls: i64 = 0;
+    while (s.clients[slot].live && polls < PG_DELIVERY_STEPS && !backlogged(s, slot)) {
+        requirePgActive(s, slot);
+        polls += 1;
+        let rows = s.policy.queryRows;
+        if (limit > 0) {
+            if (sent >= limit) { return {sent: sent, done: false}; }
+            if (rows > limit - sent) { rows = limit - sent; }
+        }
+        const status = pollRead(s, slot, read, rows, bytes);
+        switch (status.kind) {
+            case "yield": { break; } case "done": {
+                closeRead(s, read); return {sent: sent, done: true};
+            } case "blocked": {
+                const count = status.rows; const size = status.bytes;
+                if (count > rows || size <= bytes || size > s.policy.queryBytes) {
+                    throw dbError({ kind: "limit" }, "stored result batch exceeds its delivery credit");
+                }
+                bytes = size; break;
+            } case "batch": {
+                const value = status.delivery;
+                let delivery = value; let failure: DbError | undefined = undefined; let held: Vec<Vec<Value>>= [];
+                for (const row of range(0, delivery.batch.n)) {
+                    let values: Vec<Value>= [];
+                    for (const column of range(0, delivery.batch.cols.length)) {
+                        values.push(cell(delivery.batch, column, row));
+                    }
+                    let wrote: Option<DbError> = undefined;
+                    try {
+                        if (copy !== undefined && copy.parquet) {
+                            held.push(values);
+                        } else if (copy !== undefined) {
+                            copyRow(s, slot, values, copy, out);
+                        } else {
+                            pgRow(s, slot, values, formats, wires, out);
+                        }
+                    } catch (wroteError) { wrote = wroteError; }
+                    if (wrote !== undefined) { failure = wrote; }
+                    else { sent += 1; s.e.metrics.rows(1, s.clients[slot].conn.indexScanned()); }
+                    values = [];
+                    if (failure !== undefined) { break; }
+                }
+                if (failure === undefined && held.length > 0) {
+                    try { copyRows(s, slot, held, copy!, out); } catch (error) { failure = error; }
+                }
+                const reference = read!;
+                let scope = Memory.take(reference);
+                let storage = Memory.take(s.storage!);
+                let closeFailure: Option<DbError> = undefined;
+                try {
+                    scope.closeDelivery(delivery, storage);
+                } catch (closeError) { closeFailure = closeError; } finally {
+                    Memory.store(reference, scope);
+                    Memory.store(s.storage!, storage);
+                }
+                if (failure !== undefined) {
+                    const original = failure;
+                    if (closeFailure !== undefined) { throw withCleanup(original, closeFailure.message); }
+                    throw original;
+                }
+                if (closeFailure !== undefined) { throw closeFailure; }
+                bytes = s.policy.pageBytes; break;
+            }
+        }
+    } if (s.clients[slot].live) {
+        return {sent: sent, done: false};
+    } throw dbError({ kind: "cancelled" }, "PostgreSQL transport closed during delivery");
+}
+export function describeMessage(s: mut Server, slot: i64, body: bytes, out: mut bytes): bool throws DbError {
+    const name = wireText(body, 1)!.value;
+    if (body[0] === PgWire.TARGET_STATEMENT) {
+        const p2 = s.clients[slot].prepared.get(name);
+        if (p2 !== undefined) {
+            // The parameters: the types the client named, unknown (0 is "unspecified") otherwise.
+            const n = p2.params;
+            if (n < 0 || n > s.policy.queryBytes / 64) {
+                throw dbError({ kind: "limit" }, "parameter description exceeds its admitted metadata credit");
+            }
+            admitPgOutput(s, slot, out, 128 + n * 64);
+            let inferred: Vec<i64> = [];
+            if (n > 0 && p2.statements.length > 0) {
+                try { inferred = s.clients[slot].conn.describeParamOids(s.e, p2.statements[0], n, p2.types); } catch {}
+            }
+            let persisted: Vec<i64> = [];
+            let anyPersisted = false;
+            let d = b""; writeU16BE(d, unsigned(n, 16));
+            for (const i of range(0, n)) {
+                let oid: i64 = 0;
+                if (i < p2.types.length && p2.types[i] !== 0) { oid = p2.types[i]; }
+                else if (i < inferred.length && inferred[i] !== 0) { oid = inferred[i]; }
+                persisted.push(oid);
+                if (oid !== 0) { anyPersisted = true; }
+                writeU32BE(d, unsigned(oid !== 0 ? oid : TEXT_OID, 32));
+            }
+            if (anyPersisted) {
+                let updated = p2;
+                updated.types = persisted;
+                s.clients[slot].prepared.set(name, updated);
+            }
+            writeMessage(out, PgWire.PARAMETER_DESCRIPTION, d);
+            // A CALL's OUT parameters are known once it runs: its portal describes them.
+            if (p2.statements.length === 0 || !returnsRows(p2.statements[0]) || p2.statements[0].op === "call") {
+                writeMessage(out, PgWire.NO_DATA, b"");
+                return true;
+            }
+            // The result columns come from planning the statement with NULL parameters.
+            let nulls: Vec<Value> = [];
+            for (const i of range(0, n)) { nulls.push({ kind: "null" }); }
+            const rows = describeRows(s, slot, p2, nulls);
+            pgHeader(s, slot, rows, [], out);
+            told(s, slot, name, rows.columns);
+            return true;
+        } else {
+            throw dbError({ kind: "missing_statement" }, `prepared statement "${name}" does not exist`);
+        }
+    }
+    const p3 = s.clients[slot].portals.get(name);
+    if (p3 !== undefined) {
+        if (p3.prepared.statements.length === 0 || !returnsRows(p3.prepared.statements[0])) {
+            writeMessage(out, PgWire.NO_DATA, b"");
+            return true;
+        }
+        // Describing a portal runs it: its rows wait for Execute, so the columns are exact.
+        let q = p3;
+        runPortal(s, slot, q);
+        if (s.clients[slot].parked) { return true; }
+        s.clients[slot].portals.set(name, q);
+        pgNotices(s, slot, out); deliverNotifies(s, slot, out);
+        if (q.result.columns.length === 0) { writeMessage(out, PgWire.NO_DATA, b""); return true; }
+        pgHeader(s, slot, q.result, q.formats, out);
+        told(s, slot, q.statement, q.result.columns);
+        return true;
+    } else {
+        throw dbError({ kind: "missing_portal" }, `portal "${name}" does not exist`);
+    }
+}
+export function runPortal(s: mut Server, slot: i64, p: mut Portal): bool throws DbError {
+    if (p.ran) { return true; }
+    if (p.prepared.statements.length === 0) { p.ran = true; p.tag = ""; return true; }
+    const st = p.prepared.statements[0];
+    const aborted = s.clients[slot].conn.aborted;
+    if (pointPortal(s, slot, p, st, aborted)) { return true; }
+    // PREPARE and DEALLOCATE change the connection's statements, as in a simple query.
+    if (st.op === "prepare" || st.op === "deallocate") {
+        sqlPrepared(s, slot, st, p.prepared.sql);
+        p.result = { columns: [], types: [], rows: [], affected: 0, declared: [] }; p.ran = true; p.sent = 0;
+        p.tag = commandTag(st, p.result, aborted, 0);
+        return true;
+    }
+    let key = ""; if (p.prepared.statements.length === 1) { key = executedKey(p.prepared); }
+    // EXECUTE name(args) runs the statement PREPARE named.
+    let sql = p.prepared.sql; let run = st; let params = p.params; let declared = parameterTypes(p.prepared);
+    if (st.op === "call") {
+        const named = s.clients[slot].prepared.get(st.name.asciiLowerCase());
+        if (named !== undefined) {
+            params = executeArguments(s, slot, st, named); countPlan(s, slot, st.name.asciiLowerCase(), named);
+            sql = named.sql; run = named.statements[0]; key = executedKey(named);
+            declared = parameterTypes(named);
+        }
+    }
+    let owned = runStatement(s, slot, sql, key, run, params, declared);
+    if (park(s, slot, owned.rows, owned.changesFound())) { closeStatement(s, owned); return true; }
+    const st0 = s.clients[slot].prepared.get(p.statement);
+    if (st0 !== undefined) {
+        if (
+            st0.told
+                // A FETCH gives the columns of the cursor it names then, as PostgreSQL runs a prepared FETCH.
+                && run.op !== "fetch"
+                && st0.sql === p.prepared.sql
+                && st0.dialect === s.clients[slot].conn.dialect.name
+                && st0.columns !== owned.rows.columns
+        ) {
+            try { closeStatement(s, owned); } catch {}
+            throw dbError({ kind: "unsupported" }, "cached plan must not change result type");
+        }
+    }
+    p.result = owned.rows; p.ran = true; p.sent = 0; p.explicit = s.clients[slot].conn.explicit;
+    p.tag = commandTag(run, owned.rows, aborted, owned.rows.rows.length);
+    p.read = owned.readHandle();
+    owned.rows = {columns: [], types: [], rows: [], affected: 0, declared: [] };
+    p.resultOwner = Memory.create(owned);
+    return true;
+}
+/** A prepared whole-table SELECT (a shape with param -1) answered from this view's resident rows, as a point read is: no
+ * plan, graph or credits per execution (they were most of TechEmpower's fortunes). False, and the unit goes the
+ * message-by-message way, when a segment is on disk, the table holds more than SMALL_TABLE_ROWS versions, or a row does
+ * not fit the output credit. */
+export function scanAnswer(s: mut Server, slot: i64, i: i64, described: bool, out: mut bytes): bool {
+    const table = s.clients[slot].relay.shapes[i].table;
+    const locs = s.e.tables[table].visibleLocs(s.e.clock, SMALL_TABLE_ROWS);
+    if (locs === undefined) {
+        return false;
+    } else {
+        return rowsAnswer(s, slot, i, locs, described, [], status(s.clients[slot].conn), out);
+    }
+}
+/** A read of shape I by a leading part of its key (PRIMARY_PREFIX: TPC-C's order lines of an order) answered with the
+ * keys of that part (Table.prefixKeys), as a point read is. In a transaction (INTX), only one of read committed that wrote
+ * nothing here: it sees the newest view, and no write of its own. */
+export function prefixAnswer(
+    s: mut Server, slot: i64, i: i64, params: Vec<Value>, described: bool, formats: Vec<i64>, inTx: bool, out: mut bytes
+): bool {
+    if (inTx && (s.clients[slot].relay.own.length > 0 || s.clients[slot].conn.isolation !== "committed")) {
+        return false;
+    }
+    const prefix = pointValues(s.clients[slot].relay.shapes[i], params);
+    if (prefix === undefined) { return false; } else {
+        const table = s.clients[slot].relay.shapes[i].table;
+        let locs: Vec<i64> = [];
+        for (const k of s.e.tables[table].prefixKeys(prefix, undefined, undefined)) {
+            const loc = s.e.tables[table].find(keyValue(k), s.e.clock);
+            if (loc >= 0) { locs.push(loc); }
+        }
+        let ready = status(s.clients[slot].conn); if (inTx) { ready = "T"; }
+        if (!rowsAnswer(s, slot, i, locs, described, formats, ready, out)) { return false; }
+        s.e.metrics.add(LOCAL_READS, 1); s.e.metrics.add(KEY_READS, 1); return true;
+    }
+}
+/** The answer of shape I with the rows at LOCS, in FORMATS, and ReadyForQuery READY; false, with nothing written, when a
+ * row does not fit the output credit. */
+export function rowsAnswer(
+    s: mut Server, slot: i64, i: i64, locs: Vec<i64>, described: bool, formats: Vec<i64>, ready: string, out: mut bytes
+): bool {
+    const mark = out.length;
+    out += s.clients[slot].relay.shapes[i].bound;
+    if (described) { rowDescription(out, s.clients[slot].relay.shapes[i].header, formats); }
+    const selected = s.clients[slot].relay.shapes[i].selected;
+    const wires = s.clients[slot].relay.shapes[i].wires;
+    s.clients[slot].capture = true; let written = true;
+    for (const loc of locs) {
+        const row = s.e.tables[s.clients[slot].relay.shapes[i].table].valuesAt(loc, selected);
+        try { pgRow(s, slot, row, formats, wires, out); } catch { written = false; break; }
+    }
+    s.clients[slot].capture = false; if (!written) { out = out.slice(0, mark); return false; }
+    commandComplete(out, `SELECT ${locs.length}`);
+    readyFor(out, ready);
+    return true;
+}
+/** A unit that parses the unnamed statement and is then a point read of it (Parse, then pointUnit's messages), as a
+ * driver's extended query sends each one: answered as pointUnit does, with the shape kept under the statement's text.
+ * A Parse that differs from the last one run here is run first, so a later Bind of the unnamed statement finds it. */
+export function pointParsed(s: mut Server, slot: i64, unit: bytes, out: mut bytes): bool {
+    if (
+        s.role !== FORWARD
+            || s.storage === undefined
+            || s.clients[slot].relay.pinned
+            || s.clients[slot].relay.outstanding > 0
+            || (
+                s.clients[slot].relay.status !== 73u
+                    && !(s.clients[slot].relay.status === 84u && s.clients[slot].relay.mirror)
+            )
+            || s.clients[slot].pending !== undefined
+            || s.clients[slot].parked
+    ) {
+        return false;
+    }
+    const u = unnamedBind(s, slot, unit);
+    if (u === undefined) { return false; } else {
+        const mark = out.length; writeMessage(out, PgWire.PARSE_COMPLETE, b"");
+        if (pointUnit(s, slot, u.bind, out, u.shape)) { return true; }
+        out = out.slice(0, mark); return false;
+    }
+}
+/** A simple Query (its body BODY) whose comparisons take literals, run as the unnamed Parse and Bind of its text with
+ * them as parameters (comparedLiterals): a point read of it answers as pointParsed does, under the one shape of the
+ * text, without the Parse and Bind completions. psql's and psycopg2's key reads parsed and planned each text (250 us).
+ * Only a SELECT: its Parse replaces the unnamed statement, as a simple Query does in PostgreSQL, but a SET with a literal
+ * must not. False leaves the Query to the message-by-message path, which runs the text as it came. */
+export function pointQuery(s: mut Server, slot: i64, body: bytes, out: mut bytes): bool {
+    if (s.clients[slot].conn.dialect.name !== "postgres") { return false; }
+    let sql: PgWire.CString;
+    try { sql = wireText(body, 0); } catch { return false; }
+    const head = sql.value.trimStart();
+    if (head.byteLength < 7 || head.byteSlice(0, 6).asciiLowerCase() !== "select") { return false; }
+    const l = comparedLiterals(sql.value);
+    if (l === undefined) { return false; } else {
+        let unit = b"";
+        let p = b"";
+        PgWire.writeCString(p, "");
+        PgWire.writeCString(p, l.text);
+        writeU16BE(p, u64(l.types.length));
+        for (const t of l.types) { writeU32BE(p, u64(t)); }
+        writeMessage(unit, PgWire.PARSE, p);
+        let b = b"";
+        PgWire.writeCString(b, "");
+        PgWire.writeCString(b, "");
+        writeU16BE(b, 0u);
+        writeU16BE(b, u64(l.values.length));
+        for (const v of l.values) { const t = utf8(v); writeU32BE(b, u64(t.length)); b += t; }
+        writeU16BE(b, 0u);
+        writeMessage(unit, PgWire.BIND, b);
+        let d = b""; d.push(80u); PgWire.writeCString(d, ""); writeMessage(unit, PgWire.DESCRIBE, d);
+        let e = b""; PgWire.writeCString(e, ""); writeU32BE(e, 0u); writeMessage(unit, PgWire.EXECUTE, e);
+        writeMessage(unit, PgWire.SYNC, b"");
+        let answer = b"";
+        if (!pointParsed(s, slot, unit, answer)) { return false; }
+        let at: i64 = 0;
+        while (
+            at < answer.length && (answer[at] === PgWire.PARSE_COMPLETE || answer[at] === PgWire.BIND_COMPLETE)
+        ) {
+            at += 1 + i64(answer.readU32BE(at + 1));
+        }
+        out += answer.slice(at, answer.length);
+        return true;
+    }
+}
+/** A whole unit that is one point read — Bind, a Describe of its portal or none, an Execute of all its rows, Sync, as
+ * pgbench -S -M prepared sends per query — answered at once on the read view, without the portal, its leases and the
+ * pending request the message-by-message path keeps for each of them. The messages are read in place, and the answer
+ * is the shape's encoded parts around the one DataRow. False leaves the unit to that path. SHAPE: as boundUnit. */
+export function pointUnit(s: mut Server, slot: i64, unit: bytes, out: mut bytes, shape: string): bool {
+    // A point read of a mirrored transaction (Relay.mirror) answers here too, on a fresh view, when the transaction wrote
+    // nothing to its row (ownsKey): pgjdbc's reads inside a transaction were 243 us each on the engine's loop.
+    const inTx = s.clients[slot].relay.status === 84u && s.clients[slot].relay.mirror;
+    if (
+        s.role !== FORWARD
+            || s.storage === undefined
+            || s.clients[slot].relay.pinned
+            || s.clients[slot].relay.outstanding > 0
+            || (s.clients[slot].relay.status !== 73u && !inTx)
+            || s.clients[slot].pending !== undefined
+            || s.clients[slot].parked
+            || s.clients[slot].skipping
+            || s.clients[slot].conn.explicit
+            || s.clients[slot].conn.aborted
+    ) {
+        return false;
+    }
+    let i: i64 = -1;
+    let params: Vec<Value>= [];
+    let described = false;
+    let formats: Vec<i64>= [];
+    const u = boundUnit(s, slot, unit, shape);
+    if (u === undefined) { return false; } else {
+        if (u.limited) { return false; }
+        i = u.i;
+        params = u.params;
+        described = u.described;
+        formats = u.formats;
+    }
+    if (inTx && !viewFresh(s)) { s.shared.views.wanted.store(1); return false; }
+    if (s.clients[slot].relay.shapes[i].kind !== 0) { return false; }
+    if (s.clients[slot].relay.shapes[i].keys.length === 0) {
+        for (const f of formats) { if (f !== 0) { return false; } }
+        if (inTx) { return false; }
+        return scanAnswer(s, slot, i, described, out);
+    }
+    if (s.clients[slot].relay.shapes[i].keys.length < s.clients[slot].relay.shapes[i].keyTypes.length) {
+        return prefixAnswer(s, slot, i, params, described, formats, inTx, out);
+    }
+    let one = s.clients[slot].relay.shapes[i].one; let none = s.clients[slot].relay.shapes[i].none;
+    if (inTx) {
+        one = one.slice(0, one.length - 1);
+        one.push(84u);
+        none = none.slice(0, none.length - 1);
+        none.push(84u);
+    }
+    const key = pointKey(s.clients[slot].relay.shapes[i], params);
+    if (key === undefined) { return false; } else {
+        const table = s.clients[slot].relay.shapes[i].table;
+        if (inTx && ownsKey(s.clients[slot].relay.own, s.e.tables[table].schema, key)) { return false; }
+        const loc = s.e.tables[table].find(key, s.e.clock);
+        const mark = out.length;
+        out += s.clients[slot].relay.shapes[i].bound;
+        if (described) { rowDescription(out, s.clients[slot].relay.shapes[i].header, formats); }
+        // No row: the answer is fixed bytes, still counted against the connection's output credit as a row is (pgRow).
+        if (loc < 0) {
+            out += none;
+            try { admitPgOutput(s, slot, out, 0); } catch { out = out.slice(0, mark); return false; }
+            s.e.metrics.add(LOCAL_READS, 1); s.e.metrics.add(KEY_READS, 1);
+            return true;
+        }
+        // Captured: a row's own flush (pgRow past a page) must not overtake the answers before it in `out`; a failed
+        // row is cut back off `out` and the unit goes the message-by-message way.
+        const row = s.e.tables[table].valuesAt(loc, s.clients[slot].relay.shapes[i].selected);
+        const wires = s.clients[slot].relay.shapes[i].wires;
+        s.clients[slot].capture = true;
+        let written = true;
+        try { pgRow(s, slot, row, formats, wires, out); } catch { written = false; }
+        s.clients[slot].capture = false;
+        if (!written) { out = out.slice(0, mark); return false; }
+        out += one; s.e.metrics.add(LOCAL_READS, 1); s.e.metrics.add(KEY_READS, 1); return true;
+    }
+}
+/** On the engine's loop, a unit of a transaction that is one SELECT ... FOR UPDATE of a row by its whole key (Bind, a
+ * Describe or none, Execute, SHIP_MARK or none, Sync; a Parse of the unnamed statement first, as pointParsed), as TPC-C's
+ * new order reads its district: the row's lock is taken
+ * (Engine.lock; a wait parks the client with the unit unread, as the statement path waits) and the row's newest version
+ * is answered, as a rebased write is made on it (db/server/forward.vok). The statement path took 77 us. False leaves the unit
+ * to that path. */
+export function lockedPoint(s: mut Server, slot: i64, unit: bytes, out: mut bytes): bool {
+    const c = s.clients[slot].conn;
+    if (
+        s.storage === undefined
+            || !c.explicit
+            || c.aborted
+            || c.readOnly
+            || c.depth !== 0
+            || c.blocked !== ""
+            || c.tx.catalog || c.staged.length > 0
+            || c.tx.isolation !== "committed"
+            || s.clients[slot].pending !== undefined
+            || s.clients[slot].skipping
+    ) {
+        return false;
+    }
+    // A mirrored transaction's unit has SHIP_MARK before its Sync (marked).
+    let bare = unit; let mark = b"";
+    const p = unit.length - 14;
+    if (p > 0 && unit[p] === SHIP_MARK && unit.readU32BE(p + 1) === 8u) {
+        bare = unit.slice(0, p) + unit.slice(p + 9, unit.length); mark = unit.slice(p + 5, p + 9);
+    }
+    let shape = ""; let parsed = b"";
+    if (bare[0] === PgWire.PARSE) {
+        const b = unnamedBind(s, slot, bare);
+        if (b === undefined) { return false; } else {
+            bare = b.bind; shape = b.shape; writeMessage(parsed, PgWire.PARSE_COMPLETE, b"");
+        }
+    }
+    const u = boundUnit(s, slot, bare, shape);
+    if (u === undefined) { return false; } else {
+        const sh = s.clients[slot].relay.shapes[u.i];
+        if (u.limited || sh.kind !== READ_LOCKED || sh.keys.length < sh.keyTypes.length) { return false; }
+        const key = pointKey(sh, u.params);
+        if (key === undefined) { return false; } else {
+            const t = s.e.tables[sh.table]; const name = t.schema.name;
+            if (ownsRow(c.tx, name, key)) { return false; }
+            // Locking a row needs UPDATE on some column of its table (Conn.lockedQuery).
+            if (c.roles.length > 0) {
+                const acl = aclOf(s.e, c.tx, name);
+                if (!acl.allows(c.roles, "w") && !acl.anyColumn(c.roles, "w")) { return false; }
+            }
+            const loc = t.find(key, s.e.clock);
+            if (loc >= 0) {
+                const lock = rowLock(name, key);
+                let held = false;
+                try { held = s.e.lock(s.clients[slot].conn.tx, lock); } catch { return false; }
+                if (!held) { s.clients[slot].parked = true; s.clients[slot].lock = lock; return true; }
+            }
+            const newest: ShippedWrites = {
+                snapshot: s.e.clock, isolation: "committed", ops: [], reads: [], checks: [], patch: [], before: [],
+                answer: b"", row: true, prior: -1
+            };
+            if (!adopted(s, slot, newest)) { return false; }
+            const begin = out.length;
+            out += parsed + sh.bound;
+            if (u.described) { rowDescription(out, sh.header, u.formats); }
+            let n: i64 = 0;
+            if (loc >= 0) {
+                s.clients[slot].capture = true;
+                let written = false;
+                try {
+                    pgRow(s, slot, t.valuesAt(loc, sh.selected), u.formats, sh.wires, out);
+                    written = true;
+                } catch { /* the row is not written: written stays false */ }
+                s.clients[slot].capture = false;
+                if (!written) { out = out.slice(0, begin); return false; }
+                n = 1;
+            }
+            commandComplete(out, `SELECT ${n}`);
+            if (mark.length > 0) { shipMark(s, slot, mark, out); }
+            readyFor(out, "T");
+            s.e.metrics.add(LOCKED_POINTS, 1);
+            return true;
+        }
+    }
+}
+/** On the engine's loop, a prepared BEGIN or COMMIT at the head of UNIT (Bind of it with no parameters to the unnamed
+ * portal, Execute; for a COMMIT, then the unit's Sync), as pgjdbc sends each: run as its Execute would (runStatement),
+ * without the portal and the pending request of the message-by-message path. These were a tenth of the engine's loop at
+ * 64 TPC-C clients. A BEGIN's unit goes on with the statement after it (new order's SELECT ... FOR UPDATE: lockedPoint).
+ * The bytes of UNIT it took; 0 leaves the unit to that path. */
+export function plainUnit(s: mut Server, slot: i64, unit: bytes, out: mut bytes): i64 {
+    const c = s.clients[slot].conn;
+    if (
+        s.storage === undefined
+            || c.aborted
+            || c.depth !== 0
+            || c.blocked !== ""
+            || s.clients[slot].pending !== undefined
+            || s.clients[slot].skipping
+            || s.clients[slot].parked
+        // Deferred foreign keys and ON COMMIT tables run statements at the commit, which may wait for a lock.
+            || c.gucs.has("\u0001fkcheck")
+            || c.gucs.has("\u0001ondrop")
+            || c.gucs.has("\u0001ondelete")
+    ) {
+        return 0;
+    }
+    // Bind: portal "", the statement's name, no formats, no parameters, no result formats; then Execute of "".
+    const bindEnd = 1 + i64(unit.readU32BE(1));
+    if (bindEnd < 11 || bindEnd + 10 > unit.length || unit[5] !== 0u) { return 0; }
+    let at: i64 = 6; while (at < bindEnd && unit[at] !== 0u) { at += 1; }
+    if (
+        at + 7 !== bindEnd
+            || unit.readU16BE(at + 1) !== 0u
+            || unit.readU16BE(at + 3) !== 0u
+            || unit.readU16BE(at + 5) !== 0u
+    ) {
+        return 0;
+    }
+    const name = string(unit.slice(6, at));
+    if (unit[bindEnd] !== PgWire.EXECUTE || unit.readU32BE(bindEnd + 1) !== 9u || unit[bindEnd + 5] !== 0u) {
+        return 0;
+    }
+    // The unit's Sync right after the Execute.
+    const synced = bindEnd + 15 === unit.length;
+    const p = s.clients[slot].prepared.get(name);
+    if (p === undefined) { return 0; } else {
+        if (p.statements.length !== 1) { return 0; }
+        const st = p.statements[0];
+        const commit = st.op === "commit" && st.text !== "chain" && c.explicit && synced;
+        if (!commit && !(st.op === "begin" && !c.explicit)) { return 0; }
+        resetPgCancellation(s, slot);
+        writeMessage(out, PgWire.BIND_COMPLETE, b"");
+        let failed = false;
+        let ran: Option<StoredStatement> = undefined;
+        try { ran = runStatement(s, slot, p.sql, executedKey(p), st, [], parameterTypes(p)); } catch (error) {
+            errorResponse(out, s.clients[slot].conn.dialect, error); failed = true;
+        }
+        if (ran !== undefined) {
+            let owned = ran;
+            commandComplete(out, commandTag(st, owned.rows, false, 0));
+            try { closeStatement(s, owned); } catch (error) {
+                s.clients[slot].conn.leak("statement cleanup failed: " + error.message);
+            }
+        }
+        // The transaction ended: its portals close, as at the Sync that follows a commit's Execute.
+        if (commit) {
+            try { closePortals(s, slot, false); } catch (error) { errorResponse(out, s.clients[slot].conn.dialect, error);
+                    s.clients[slot].conn.leak("portal cleanup failed: " + error.message); }
+        }
+        s.e.metrics.add(PLAIN_UNITS, 1);
+        if (synced) { readyFor(out, status(s.clients[slot].conn)); return unit.length; }
+        // After an error the messages up to the Sync are skipped, as after a failed Execute.
+        if (failed) { s.clients[slot].skipping = true; }
+        return bindEnd + 10;
+    }
+}
+export function executeMessage(s: mut Server, slot: i64, body: bytes, out: mut bytes): bool throws DbError {
+    resetPgCancellation(s, slot);
+    const name = wireText(body, 0)!.value;
+    const limit = signed(body.readU32BE(utf8(name).length + 1), 32);
+    const p = s.clients[slot].portals.get(name);
+    if (p !== undefined) {
+        if (p.prepared.statements.length === 0) {
+            writeMessage(out, PgWire.EMPTY_QUERY_RESPONSE, b"");
+            return true;
+        }
+        // COPY ... TO answers as in a simple Query (CopyOutResponse, CopyData, CopyDone): its rows as DataRows, with no
+        // RowDescription, broke the client's read and its connection.
+        const first = p.prepared.statements[0];
+        if (first.op === "copy" && first.what !== "from") {
+            let lease: Option<ResourceLease> = undefined;
+            try {
+                lease = ResourceContext.scoped(s.transport).reserve(
+                    PG_UNIT_BASE_BYTES + p.prepared.sql.byteLength * PG_SYNTAX_WORK_BYTES, 0
+                );
+            } catch (error) { throw dbError(ErrorKind.limit(), error.message()); }
+            const unit: PgUnit = {
+                sql: p.prepared.sql,
+                statements: [first],
+                at: 0,
+                active: Option.none(),
+                executed: undefined,
+                sent: 0,
+                aborted: false,
+                lease: lease!,
+                copy: Option.none(),
+                extended: true
+            };
+            s.clients[slot].pending = Option.some(Memory.create(PgRequest.simple(unit)));
+            resumePg(s, slot, out, false);
+            return true;
+        }
+        s.clients[slot].pending = Option.some(Memory.create(PgRequest.execute(name, limit, limit > 0)));
+        resumePg(s, slot, out, false);
+        return true;
+    } else {
+        throw dbError(ErrorKind.missing_portal(), "portal \"" + name + "\" does not exist");
+    }
+}
+export function executePortal(
+    s: mut Server, slot: i64, q: mut Portal, limit: i64, out: mut bytes
+): PgReadProgress throws DbError {
+    pgNotices(s, slot, out); deliverNotifies(s, slot, out); let done = true; let sent: i64 = 0;
+    if (q.read !== undefined) {
+        const delivered = deliverRead(s, slot, q.read, q.formats, columnWires(q.result.declared), limit, out, undefined);
+        q.sent += delivered.sent;
+        sent = delivered.sent;
+        done = delivered.done;
+        if (done) { q.tag = commandTag(q.prepared.statements[0], q.result, false, q.sent); }
+    } else if (q.sent < q.result.rows.length) {
+        let end = q.result.rows.length;
+        if (end - q.sent > s.policy.queryRows) { end = q.sent + s.policy.queryRows; }
+        if (limit > 0 && limit < end - q.sent) { end = q.sent + limit; }
+        const start = q.sent;
+        const wires = columnWires(q.result.declared);
+        for (const row of range(start, end)) {
+            pgRow(s, slot, q.result.rows[row], q.formats, wires, out);
+            q.sent += 1;
+            sent += 1;
+            if (s.clients[slot].held.length > 0 || backlogged(s, slot)) { break; }
+        }
+        done = q.sent === q.result.rows.length;
+    }
+    return {sent: sent, done: done};
+}
