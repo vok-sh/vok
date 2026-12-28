@@ -368,6 +368,7 @@ function Binder.checkPgTypeExists(self: mut Binder, target: string): bool {
             )
             && self.engine.objectIn(self.session.tx, "domain", typeName) === undefined
             && self.engine.objectIn(self.session.tx, "pg type", typeName) === undefined
+            && self.engine.objectIn(self.session.tx, "enum", typeName) === undefined
             && self.engine.objectIn(self.session.tx, "view", typeName) === undefined
             && self.rowType(typeName).length === 0
     ) {
@@ -506,12 +507,8 @@ function Binder.castExpr(self: mut Binder, e: Expr, scope: Vec<Out>): X {
     }
     const comp = self.compositeCast(e, target, scope); if (comp !== undefined) { return comp; }
     const pgc = self.pgSpecialCast(e, target, scope); if (pgc !== undefined) { return pgc; }
-    const labels = self.enumOf(target);
-    if (labels !== undefined) {
-        const inner = self.expr(e.args[0], scope);
-        if (pgDeclared(inner, scope).asciiLowerCase() === target) { return inner; }
-        return self.enumCall("\u0001enum_in", target, labels, inner);
-    }
+    const enumX = self.enumCast(target, e.args[0], scope);
+    if (enumX !== undefined) { return enumX; }
     // A bit string: B'..' is BIT(*) of any length, a bare BIT is BIT(1); an integer gives its low bits.
     if (self.session.dialect.name === "postgres" && (bitDeclared(target) > 0 || target === "b")) {
         const inner = self.expr(e.args[0], scope);
@@ -532,9 +529,13 @@ function Binder.castExpr(self: mut Binder, e: Expr, scope: Vec<Out>): X {
     let x = node(CAST, [operand]);
     x.s = e.ty;
     if (self.session.dialect.dateIsTimestamp) { x.s = oracleStamp(x.s); }
-    // A domain casts to its base type.
+    // A domain casts to its base type (including enum / enum[] validation).
     const text3 = self.engine.objectIn(self.session.tx, "domain", target);
-    if (text3 !== undefined) { if (text3 !== "") { x.s = domainRecord(target, text3).base; } }
+    if (text3 !== undefined && text3 !== "") {
+        const domBase = domainRecord(target, text3).base;
+        const domEnum = self.enumCast(domBase.asciiLowerCase(), e.args[0], scope);
+        if (domEnum !== undefined) { x = domEnum; } else { x.s = domBase; }
+    }
     x.ty = storageType(x.s, self.session.dialect.affinity, self.session.dialect.dateIsTimestamp);
     if (e.negated) { x.b = 1; }
     // A cast to integer or smallint from a wider integer checks the range on the batch path too.
@@ -1472,45 +1473,85 @@ function Binder.inExpr(self: mut Binder, e: Expr, scope: Vec<Out>): X {
     if (e.negated) { x.b = 1; }
     return x;
 }
+function caseBool(cond: Expr, wantTrue: bool): Expr {
+    let e = exprOf("distinctfrom", [cond, lit({ kind: "boolean", v: true })]);
+    e.negated = wantTrue;
+    return e;
+}
+function Binder.guardCaseCalls(self: mut Binder, from: i64, prior: Vec<Expr>, whenExpr: Option<Expr>): void {
+    for (const i of range(from, self.calls.length)) {
+        if (self.calls[i].fn < 0) { continue; }
+        for (const p of prior) { self.calls[i].guard.push(caseBool(p, false)); }
+        if (whenExpr !== undefined) { self.calls[i].guard.push(caseBool(whenExpr, true)); }
+    }
+}
+/** Unwraps PostgreSQL type-declaration wrappers so constant expressions can fold at bind time. */
+function stripDeclared(x: X): X {
+    if (x.op === CALL && x.s === "\u0001declared" && x.kids.length === 2) { return stripDeclared(x.kids[0]); }
+    if (x.kids.length === 0) { return x; }
+    let r = x; r.kids = x.kids.map(k => stripDeclared(k)); return r;
+}
+function Binder.caseBranch(self: mut Binder, branch: Expr, scope: Vec<Out>): X {
+    self.caseDepth += 1; const x = self.expr(branch, scope); self.caseDepth -= 1; return x;
+}
+/** Binds a statically unreachable CASE branch for type/name checks without keeping runtime side effects. */
+function Binder.bindDeadBranch(self: mut Binder, branch: Expr, scope: Vec<Out>): X {
+    const calls = self.calls.length; const seqs = self.seqs.length; const subs = self.subs.length; const fns = self.fns.length;
+    const prev = self.caseDead; self.caseDead = true;
+    const x = self.expr(branch, scope);
+    self.caseDead = prev;
+    if (self.calls.length > calls) { self.calls = self.calls.slice(0, calls); }
+    if (self.seqs.length > seqs) { self.seqs = self.seqs.slice(0, seqs); }
+    if (self.subs.length > subs) { self.subs = self.subs.slice(0, subs); }
+    if (self.fns.length > fns) { self.fns = self.fns.slice(0, fns); self.fnNames = self.fnNames.slice(0, fns); }
+    return x;
+}
 function Binder.caseExpr(self: mut Binder, e: Expr, scope: Vec<Out>): X {
     let kids: Vec<X> = [];
     // A searched CASE drops a branch whose condition is a constant false or NULL, and ends at one that is
     // a constant true, before it binds the branch: a recursive SQL function's base case then ends its recursion. Outside a
-    // routine a dropped branch is still bound, so its checks and effects (pg_promote) count.
+    // routine a dropped branch is still bound for type checks, without registering side-effect calls or sequence draws.
     if (!e.negated) {
         const pairs = (e.args.length - (e.distinct ? 1 : 0)) / 2;
         const dialect = self.session.dialect;
         const ctx: Ctx = emptyCtx(dialect);
         // A dropped literal branch still types the NULL that remains: CASE WHEN false THEN 3 END is an integer.
         let dropped: Vec<X> = [];
+        let prior: Vec<Expr> = [];
         for (const p of range(0, pairs)) {
             const condition = self.expr(e.args[2 * p], scope);
             let known: i64 = -1;
-            if (rowFree(condition, false) && rowExpressionIn(condition, -1)) {
-                try { known = truth(evalRow(condition, [], ctx)) === 1 ? 1 : 0; } catch {}
+            const cond = stripDeclared(condition);
+            if (rowFree(cond, false) && rowExpressionIn(cond, -1)) {
+                try { known = truth(evalRow(cond, [], ctx)) === 1 ? 1 : 0; } catch {}
             }
             if (known === 0) {
                 const t0 = e.args[2 * p + 1];
                 const literal = t0.op === "lit"
                     || (t0.op === "cast" && t0.args.length === 1 && t0.args[0].op === "lit");
-                if (dropped.length === 0 && literal) {
-                    dropped.push(self.expr(t0, scope));
-                } else if (self.session.depth === 0) {
-                    self.expr(t0, scope);
-                }
+                if (dropped.length === 0 && literal) { dropped.push(self.bindDeadBranch(t0, scope)); }
+                else if (self.session.depth === 0) { self.bindDeadBranch(t0, scope); }
                 continue;
             }
-            const then = self.expr(e.args[2 * p + 1], scope);
+            const before = self.calls.length;
+            const then = self.caseBranch(e.args[2 * p + 1], scope);
             if (known === 1) {
+                if (prior.length > 0) { self.guardCaseCalls(before, prior, undefined); }
                 if (kids.length === 0) { return then; }
                 kids.push(constX({ kind: "boolean", v: true }));
                 kids.push(then);
                 return self.unified(node(CASE, kids), scope);
             }
+            self.guardCaseCalls(before, prior, e.args[2 * p]);
+            prior.push(e.args[2 * p]);
             kids.push(condition); kids.push(then);
         }
         let otherwise = constX({ kind: "null" });
-        if (e.distinct) { otherwise = self.expr(e.args[e.args.length - 1], scope); }
+        if (e.distinct) {
+            const before = self.calls.length;
+            otherwise = self.caseBranch(e.args[e.args.length - 1], scope);
+            if (prior.length > 0) { self.guardCaseCalls(before, prior, undefined); }
+        }
         if (kids.length === 0 && !e.distinct && dropped.length > 0) {
             otherwise.ty = dropped[0].ty; const d = pgDeclared(dropped[0], scope);
             if (d === "") { return otherwise; }
@@ -1523,7 +1564,37 @@ function Binder.caseExpr(self: mut Binder, e: Expr, scope: Vec<Out>): X {
         let x = node(CASE, kids); x.a = 1;
         return self.unified(x, scope);
     }
-    for (const a of e.args) { kids.push(self.expr(a, scope)); }
+    const subject = self.expr(e.args[0], scope); kids.push(subject);
+    const sctx: Ctx = emptyCtx(self.session.dialect);
+    const sub = stripDeclared(subject); const subConst = rowFree(sub, false) && rowExpressionIn(sub, -1);
+    let prior: Vec<Expr> = [];
+    let idx: i64 = 1;
+    while (idx + 1 < e.args.length) {
+        const whenX = self.expr(e.args[idx], scope);
+        let known: i64 = -1;
+        const wx = stripDeclared(whenX);
+        if (subConst && rowFree(wx, false) && rowExpressionIn(wx, -1)) {
+            try { known = truth(evalRow(node(EQ, [sub, wx]), [], sctx)) === 1 ? 1 : 0; } catch {}
+        }
+        if (known === 0) {
+            if (self.session.depth === 0) { self.bindDeadBranch(e.args[idx + 1], scope); }
+            idx += 2; continue;
+        }
+        kids.push(whenX);
+        const eq = exprOf("=", [e.args[0], e.args[idx]]);
+        const before = self.calls.length;
+        kids.push(self.caseBranch(e.args[idx + 1], scope));
+        self.guardCaseCalls(before, prior, eq);
+        prior.push(eq);
+        idx += 2;
+    }
+    if (idx < e.args.length) {
+        const before = self.calls.length;
+        const el = self.caseBranch(e.args[idx], scope);
+        if (kids.length === 1) { return el; }
+        kids.push(el);
+        if (prior.length > 0) { self.guardCaseCalls(before, prior, undefined); }
+    } else if (kids.length === 1) { return constX({ kind: "null" }); }
     // CASE x WHEN y compares x with each y (bindcompare.vok).
     if (e.negated) {
         let at: Vec<i64> = [0]; let i: i64 = 1; while (i + 1 < kids.length) { at.push(i); i += 2; }
@@ -1612,6 +1683,7 @@ function Binder.sequence(self: mut Binder, op: string, name0: string, kids: Vec<
     // A read-only transaction draws only from a temporary sequence, refused before the draw moves it (25006).
     if (
         op === "nextval"
+            && !self.caseDead
             && self.session.dialect.name === "postgres"
             && self.session.readOnly
             && !self.session.tempSeqs.includes(name)
