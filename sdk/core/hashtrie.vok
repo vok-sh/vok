@@ -1,0 +1,261 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// A persistent hash trie from a 64-bit hash to a location (an i64): a copy shares it as a value, and a write after that
+// copies only the nodes on the hash's path. A put is a few hundred nanoseconds where a persistent B+tree takes microseconds,
+// and a get one walk of at most 13 small nodes. Level L takes bits 63-5L down (5 bits a level, the last level 4), so a
+// walk in slot order visits hashes in ascending order (HashTrie.ceiling). Two keys of one hash cannot share an entry:
+// the caller keeps them apart and puts HASH_COLLIDED (db/core/table.vok Table.collided, fs/catalog.vok).
+import {Option} from "vok/core";
+
+/** The location of a hash whose keys the caller keeps apart. */
+export const HASH_COLLIDED: i64 = -2;
+/** A node: `bitmap` marks the slots that hold an entry, `kids` those that hold a child node (in slot order). A slot holds
+ * one or the other. `entries` holds each entry's hash and then its location (wordOf), in slot order: a get reads one
+ * cache line for both, where a vector of hashes and one of locations were two misses a KV key (2026-10-31). */
+export type HashTrieNode = { bitmap: u64; kids: u64; entries: Vec<u64>; children: Vec<HashTrieNode>; };
+/** A map from 64-bit hashes to locations: a trie of 32-way nodes, five hash bits a level. `revision` changes with each
+ * put, remove and relocate: a caller that kept it knows the entries did not change since (db/core/table.vok HotRead),
+ * where a second walk of the same path was a tenth of a KV SET. ROOT is at level `level`: every hash in the trie has
+ * the top 5 * level bits of `prefix` (the rest of it zero). A KV store's hashes start with their database's 16 bits
+ * (db/core/table.vok keyHash), and a walk from level 0 passed three nodes of one child each (2026-11-01). */
+export type HashTrie = { root: HashTrieNode; count: i64; revision: i64; level: i64; prefix: u64; };
+/** A hash and its location. */
+export type HashEntry = { hash: u64; loc: i64; };
+
+function emptyHashNode(): HashTrieNode {
+    const e: Vec<u64> = [];
+    const c: Vec<HashTrieNode> = [];
+    return { bitmap: 0u, kids: 0u, entries: e, children: c };
+}
+/** An empty hash trie. */
+export function newHashTrie(): HashTrie {
+    return { root: emptyHashNode(), count: 0, revision: 0, level: 0, prefix: 0u };
+}
+/** The levels a trie's first hash skips: the 16 bits of a KV database cover three levels. */
+const HASH_SKIP: i64 = 3;
+/** The top 5 * LEVEL bits of HASH, the rest zero. */
+function hashPrefix(hash: u64, level: i64): u64 {
+    if (level === 0) { return 0u; }
+    return hash & ~(18446744073709551615u >> u64(5 * level));
+}
+/** The levels HASH and the trie share from level 0, at most its own. */
+function sharedLevels(self: HashTrie, hash: u64): i64 {
+    let level: i64 = 0;
+    while (level < self.level && hashSlotAt(hash, level) === hashSlotAt(self.prefix, level)) { level += 1; }
+    return level;
+}
+/** The trie with its root at level LEVEL, at most its own, so that HASH is under it: a node for each level it gives up. */
+function hashRaised(self: mut HashTrie, hash: u64): void {
+    if (self.root.bitmap === 0u && self.root.kids === 0u) {
+        self.level = HASH_SKIP; self.prefix = hashPrefix(hash, HASH_SKIP); return;
+    }
+    const level = sharedLevels(self, hash);
+    while (self.level > level) {
+        self.level -= 1;
+        let up = emptyHashNode(); up.kids = 1u << hashSlotAt(self.prefix, self.level);
+        up.children.push(self.root); self.root = up;
+    }
+    self.prefix = hashPrefix(self.prefix, level);
+}
+
+/** LOC as the word an entry keeps: its two's complement (HASH_COLLIDED is negative). */
+function wordOf(loc: i64): u64 { if (loc >= 0) { return u64(loc); } return ~u64(-(loc + 1)); }
+/** The location an entry's WORD keeps (wordOf). */
+function locOf(word: u64): i64 { if (word < 9223372036854775808u) { return i64(word); } return -i64(~word) - 1; }
+/** The slot of HASH at LEVEL: bits 63-5L down, five a level and four at the last. */
+function hashSlotAt(hash: u64, level: i64): u64 {
+    if (level < 12) { return (hash >> u64(59 - 5 * level)) & 31u; }
+    return hash & 15u;
+}
+function hashBelow(bits: u64, bit: u64): i64 { return i64((bits & (bit - 1u)).countOnes()); }
+function hashInserted<T>(v: mut Vec<T>, at: i64, x: T): void {
+    v.push(x);
+    let i = v.length - 1;
+    while (i > at) { v[i] = v[i - 1]; i -= 1; }
+    v[at] = x;
+}
+/** Puts HASH and WORD as entry AT of ENTRIES (HashTrieNode.entries), the later ones a place up. */
+function entryInserted(entries: mut Vec<u64>, at: i64, hash: u64, word: u64): void {
+    entries.push(hash); entries.push(word);
+    let i = entries.length - 2;
+    while (i > 2 * at) { entries[i] = entries[i - 2]; entries[i + 1] = entries[i - 1]; i -= 2; }
+    entries[2 * at] = hash; entries[2 * at + 1] = word;
+}
+/** ENTRIES without entry AT. */
+function entryRemoved(entries: Vec<u64>, at: i64): Vec<u64> {
+    let out: Vec<u64> = entries.slice(0, 2 * at);
+    for (const i of range(2 * at + 2, entries.length)) { out.push(entries[i]); }
+    return out;
+}
+function childRemoved(children: Vec<HashTrieNode>, at: i64): Vec<HashTrieNode> {
+    let out: Vec<HashTrieNode> = children.slice(0, at);
+    for (const i of range(at + 1, children.length)) { out.push(children[i]); }
+    return out;
+}
+
+/** The location of HASH, or none. */
+export function HashTrie.get(self: HashTrie, hash: u64): Option<i64> {
+    if (hashPrefix(hash, self.level) !== self.prefix) { return undefined; }
+    return hashNodeGet(self.root, hash, self.level);
+}
+// A walk by parameters borrows each node: a local copy of a node counted a reference on it, and read views on every
+// thread share the nodes, so each copy wrote a count the other threads read (a GET spent a quarter of its time there).
+function hashNodeGet(n: HashTrieNode, hash: u64, level: i64): Option<i64> {
+    const bit = 1u << hashSlotAt(hash, level);
+    if ((n.bitmap & bit) !== 0u) {
+        const at = 2 * hashBelow(n.bitmap, bit);
+        if (n.entries[at] === hash) { return locOf(n.entries[at + 1]); }
+        return undefined;
+    }
+    if ((n.kids & bit) === 0u) { return undefined; }
+    return hashNodeGet(n.children[hashBelow(n.kids, bit)], hash, level + 1);
+}
+/** Puts HASH at LOC; the location it had, or none. */
+export function HashTrie.put(self: mut HashTrie, hash: u64, loc: i64): Option<i64> {
+    self.revision += 1;
+    if (self.count === 0 || hashPrefix(hash, self.level) !== self.prefix) { hashRaised(self, hash); }
+    const old = hashNodePut(self.root, hash, loc, self.level);
+    if (old === undefined) { self.count += 1; }
+    return old;
+}
+function hashNodePut(node: mut HashTrieNode, hash: u64, loc: i64, level: i64): Option<i64> {
+    const bit = 1u << hashSlotAt(hash, level);
+    if ((node.kids & bit) !== 0u) {
+        // The child leaves the node while it changes, so it is the one owner and changes in place.
+        const at = hashBelow(node.kids, bit); let child = node.children[at]; node.children[at] = emptyHashNode();
+        const old = hashNodePut(child, hash, loc, level + 1); node.children[at] = child; return old;
+    }
+    const at = hashBelow(node.bitmap, bit);
+    if ((node.bitmap & bit) === 0u) {
+        entryInserted(node.entries, at, hash, wordOf(loc));
+        node.bitmap = node.bitmap | bit;
+        return undefined;
+    }
+    if (node.entries[2 * at] === hash) {
+        const old = locOf(node.entries[2 * at + 1]); node.entries[2 * at + 1] = wordOf(loc); return old;
+    }
+    // Two hashes in one slot: both go down to a new child.
+    let child = emptyHashNode();
+    hashNodePut(child, node.entries[2 * at], locOf(node.entries[2 * at + 1]), level + 1);
+    hashNodePut(child, hash, loc, level + 1);
+    node.entries = entryRemoved(node.entries, at); node.bitmap = node.bitmap & ~bit;
+    hashInserted(node.children, hashBelow(node.kids, bit), child); node.kids = node.kids | bit; return undefined;
+}
+/** Removes HASH; whether it was there. A child left empty goes. */
+export function HashTrie.remove(self: mut HashTrie, hash: u64): bool {
+    self.revision += 1; if (hashPrefix(hash, self.level) !== self.prefix) { return false; }
+    const gone = hashNodeRemove(self.root, hash, self.level); if (gone) { self.count -= 1; } return gone;
+}
+function hashNodeRemove(node: mut HashTrieNode, hash: u64, level: i64): bool {
+    const bit = 1u << hashSlotAt(hash, level);
+    if ((node.bitmap & bit) !== 0u) {
+        const at = hashBelow(node.bitmap, bit); if (node.entries[2 * at] !== hash) { return false; }
+        node.entries = entryRemoved(node.entries, at);
+        node.bitmap = node.bitmap & ~bit;
+        return true;
+    }
+    if ((node.kids & bit) === 0u) { return false; }
+    const at = hashBelow(node.kids, bit); let child = node.children[at]; node.children[at] = emptyHashNode();
+    const gone = hashNodeRemove(child, hash, level + 1);
+    if (child.bitmap === 0u && child.kids === 0u) {
+        node.children = childRemoved(node.children, at);
+        node.kids = node.kids & ~bit;
+    } else {
+        node.children[at] = child;
+    }
+    return gone;
+}
+/** The entry of the least hash at or above HASH, or none. */
+export function HashTrie.ceiling(self: HashTrie, hash: u64): Option<HashEntry> {
+    // The trie's hashes are those with its prefix: a bound below them gives the least, one above gives none.
+    const top = hashPrefix(hash, self.level);
+    if (top > self.prefix) { return undefined; }
+    return hashNodeCeiling(self.root, hash, self.level, top === self.prefix);
+}
+/** The least entry of NODE at or above HASH (BOUNDED), or its least entry. */
+function hashNodeCeiling(node: HashTrieNode, hash: u64, level: i64, bounded: bool): Option<HashEntry> {
+    let slot = 0u; if (bounded) { slot = hashSlotAt(hash, level); }
+    const last = level < 12 ? 31u : 15u;
+    while (slot <= last) {
+        const bit = 1u << slot; const tight = bounded && slot === hashSlotAt(hash, level);
+        if ((node.bitmap & bit) !== 0u) {
+            const at = 2 * hashBelow(node.bitmap, bit);
+            if (!tight || node.entries[at] >= hash) {
+                return { hash: node.entries[at], loc: locOf(node.entries[at + 1]) };
+            }
+        } else if ((node.kids & bit) !== 0u) {
+            const found = hashNodeCeiling(node.children[hashBelow(node.kids, bit)], hash, level + 1, tight);
+            if (found !== undefined) { return found; }
+        }
+        slot += 1u;
+    }
+    return undefined;
+}
+/** Every entry, in hash order. */
+export function HashTrie.entries(self: HashTrie): Vec<HashEntry> {
+    let out: Vec<HashEntry> = [];
+    hashNodeEntries(self.root, out);
+    return out;
+}
+function hashNodeEntries(node: HashTrieNode, out: mut Vec<HashEntry>): void {
+    let e: i64 = 0; let k: i64 = 0;
+    for (const slot of range(0, 32)) {
+        const bit = 1u << u64(slot);
+        if ((node.bitmap & bit) !== 0u) {
+            out.push({ hash: node.entries[e], loc: locOf(node.entries[e + 1]) }); e += 2;
+        }
+        else if ((node.kids & bit) !== 0u) { hashNodeEntries(node.children[k], out); k += 1; }
+    }
+}
+/** Gives each entry the location MOVED gives its own, in place, in one walk; the hashes it gave -1, whose entries stay for
+ * the caller to remove. MOVED runs once an entry and must not change the trie. A checkpoint moves its rows' entries so:
+ * a lookup and a put a row hashed each row's key again. */
+export function HashTrie.relocate(self: mut HashTrie, moved: (loc: i64) => i64): Vec<u64> {
+    self.revision += 1; let gone: Vec<u64> = []; hashNodeRelocate(self.root, moved, gone); return gone;
+}
+function hashNodeRelocate(node: mut HashTrieNode, moved: (loc: i64) => i64, gone: mut Vec<u64>): void {
+    let i: i64 = 0;
+    while (i < node.entries.length) {
+        const loc = locOf(node.entries[i + 1]); const to = moved(loc);
+        if (to === -1) { gone.push(node.entries[i]); } else if (to !== loc) { node.entries[i + 1] = wordOf(to); }
+        i += 2;
+    }
+    for (const k of range(0, node.children.length)) {
+        // The child leaves the node while it changes, so it is the one owner and changes in place (hashNodePut).
+        let child = node.children[k]; node.children[k] = emptyHashNode();
+        hashNodeRelocate(child, moved, gone); node.children[k] = child;
+    }
+}
+/** The bytes the trie holds, counted from its entries (a node a few entries): for the memory budget. */
+export function HashTrie.residentBytes(self: HashTrie): i64 { return self.count * 40; }
+/** The trie of HASHES (ascending, none twice) and their LOCS, built at once: a node is made with its entries, as a
+ * restart rebuilds a table's hash primary (db/core/table.vok Table.reindexHashed); a put a key copied and shifted node vectors. */
+export function hashTrieOfSorted(hashes: Vec<u64>, locs: Vec<i64>): HashTrie {
+    let level: i64 = 0;
+    if (hashes.length > 0) {
+        const first = hashes[0]; const last = hashes[hashes.length - 1];
+        while (level < HASH_SKIP && hashSlotAt(first, level) === hashSlotAt(last, level)) { level += 1; }
+    }
+    return {
+        root: builtHashNode(hashes, locs, 0, hashes.length, level),
+        count: hashes.length,
+        revision: 0,
+        level: level,
+        prefix: hashes.length > 0 ? hashPrefix(hashes[0], level) : 0u
+    };
+}
+function builtHashNode(hashes: Vec<u64>, locs: Vec<i64>, from: i64, to: i64, level: i64): HashTrieNode {
+    let n = emptyHashNode(); let i = from;
+    // Ascending hashes take ascending slots: a slot's entries are adjacent, and they are pushed in slot order.
+    while (i < to) {
+        const slot = hashSlotAt(hashes[i], level);
+        let j = i + 1;
+        while (j < to && hashSlotAt(hashes[j], level) === slot) { j += 1; }
+        const bit = 1u << slot;
+        if (j - i === 1) { n.entries.push(hashes[i]); n.entries.push(wordOf(locs[i])); n.bitmap = n.bitmap | bit; }
+        else { n.children.push(builtHashNode(hashes, locs, i, j, level + 1)); n.kids = n.kids | bit; }
+        i = j;
+    }
+    return n;
+}
