@@ -57,6 +57,7 @@ export function vok_task_retire_shared(id) { return runtime.taskRetireShared(id)
 export function vok_task_fail(text) { throw new runtime.Fault("R004", text); }
 // A cell lives while the program does: nothing frees it early here.
 export function vok_channel_last(id) { return 0; }
+export function vok_channel_permanent(id) { return 0; }
 export function vok_cell_version(id) {
     const c = runtime.channelOf(id); if (c === undefined) { throw new runtime.Fault("R014", "used after it ended or closed"); }
     return c.version;

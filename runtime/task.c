@@ -2597,6 +2597,17 @@ int64_t vok_channel_last(int32_t *status, Vok_Context *context, int64_t id) {
     unlock_channel(channel);
     return lasting;
 }
+/* vok/task permanent: crossing channel ID is released by no task and no thread, only by the process's end. The registry of
+ * Atomics waiters belonged to the first thread that ran a VM; once that thread ended every other VM's close faulted (R014). */
+int64_t vok_channel_permanent(int32_t *status, Vok_Context *context, int64_t id) {
+    (void)status;
+    Channel *channel = channel_of(id, NULL, 0);
+    if (!channel || channel == &released) return 0;
+    int kept = channel->crossing && channel->owner_scheduler == of(context);
+    if (kept) vok_task_undefer(&channel->defer);
+    unlock_channel(channel);
+    return kept;
+}
 /* Task.Cell.version: the stores of cell ID so far (its initial value is the first). */
 int64_t vok_cell_version(int32_t *status, Vok_Context *context, int64_t id) {
     (void)context; Channel *channel = channel_of(id, NULL, 0);
