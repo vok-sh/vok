@@ -71,4 +71,5 @@ No other file names a model: `vok ai models`, `pull`, `image`, `serve`, and `wor
   See [machine learning](https://vok.sh/docs/platform/ml) and `examples/ai/train.vok`.
 - `vok ai worker video-processing --state DIR` serves `enhance-video` and `interpolate-video` on an NVIDIA GPU.
   The service allocates device buffers when a job runs.
+- `vok serve` accepts `image_url: {url: "https://..."}` across `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` when `--image-hosts=a.example,b.example` lists allowed exact hostnames (off by default). Only `https://` URLs on port 443 resolving to public IPs are fetched (connecting directly to the checked address, refusing cross-origin redirects, capped at 20 MB and 10 s with a content-hash vision cache); fetch failures return HTTP 400 with `code: "image_fetch_failed"`.
 - Docs: [language models](https://vok.sh/docs/platform/llm), [Hugging Face model cards](model-cards/README.md). Library rules: [PACKAGES](../structure/packages).
