@@ -57,7 +57,8 @@ import {
     pageLeft,
     pageNew,
     poolLayers,
-    releaseRamKey,
+    registerOffloadDrain,
+    releaseOffloadEntry,
     replicaCount,
     replicaGet,
     replicaSet,
@@ -565,30 +566,31 @@ function ramReleaseChat(e: mut Engine, k: Kept): void {
     }
 }
 /** Whether `needBytes` fit in host RAM across root and replicas within `ram.maxBytes` and with `ram.floorBytes`
- * (default 8 GiB) left free, after pages of running chats there went to files for it. */
+ * (default 8 GiB) left free. */
 export function ensureRamRoom(
     e: mut Engine, needBytes: i64, availOverride: i64 = -1
 ): bool {
     if (needBytes <= 0) { return true; }
     const ram = e.prefix.ram;
-    if (ram.maxBytes > 0 && needBytes > ram.maxBytes) { return false; }
+    if (ram.maxBytes > 0 && totalRamBytes(e) + needBytes > ram.maxBytes) { return false; }
     const avail = availOverride >= 0 ? availOverride : Store.hostRoom();
-    let freed: i64 = 0;
-    while ((ram.maxBytes > 0 && totalRamBytes(e) + needBytes > ram.maxBytes)
-        || (avail + freed - needBytes < ram.floorBytes)) {
-        const before = totalRamBytes(e);
-        const moved = demoteActiveRamPage(e);
-        const delta = Math.maxI64(0, before - totalRamBytes(e));
-        freed += delta;
-        if (!moved) { break; }
-    }
-    return (ram.maxBytes <= 0 || totalRamBytes(e) + needBytes <= ram.maxBytes)
-        && (avail + freed - needBytes >= ram.floorBytes);
+    return avail - needBytes >= ram.floorBytes;
 }
 /** Backing folder for active-slot offloaded KV page files: root's `Store.KV` model folder, or a per-engine temp folder when unpooled. */
 function activeFolder(e: mut Engine): string {
     const f = folderOf(e);
-    if (f !== "") { void filedNames(f); return f; }
+    if (f !== "") {
+        let all = Memory.take(known);
+        const cached = all.has(f);
+        Memory.store(known, all);
+        if (!cached) {
+            let ok = false;
+            try { ok = sys.info(`${f}/pages`).kind === "directory"; } catch { ok = false; }
+            if (!ok) { return ""; }
+            void filedNames(f);
+        }
+        return f;
+    }
     if (e.device.activeTempDir !== "") { return e.device.activeTempDir; }
     Store.sweepDeadTemps(Store.folder(Store.KV));
     const made = Cache.folder(`${Store.KV.folder}/active-${sys.processId()}-${RUN}-${e.device.engineId}/pages`);
@@ -596,254 +598,185 @@ function activeFolder(e: mut Engine): string {
     e.device.activeTempDir = made.slice(0, made.length - 6);
     return e.device.activeTempDir;
 }
-/** Allocates a strictly monotonic active-only key (never a shared radix key) so cross-process `Store.trim` spares it and rewrites never alias `EEXIST`. */
-function nextActiveKey(root: mut Engine, slot: i64, logicalPage: i64, stage: i64 = 0): string {
-    if (stage === 0 || root.prefix.ram.seq === 0) { root.prefix.ram.seq += 1; }
-    return staged(`active-${sys.processId()}-${RUN}-${root.device.engineId}-${slot}-${logicalPage}-${root.prefix.ram.seq}`, stage);
+/** Formats an active-only key (never a shared radix key) for `(slot, logicalPage, seq, stage)`. */
+function activeKey(root: Engine, slot: i64, logicalPage: i64, seq: i64, stage: i64 = 0): string {
+    return staged(`active-${sys.processId()}-${RUN}-${root.device.engineId}-${slot}-${logicalPage}-${seq}`, stage);
 }
-/** Publishes active KV page `blob` under root's `Store.KV` folder; returns path or `""`. */
-function publishActivePageFile(root: mut Engine, key: string, blob: bytes): string {
-    const folder = activeFolder(root);
-    if (folder === "") { return ""; }
-    const path = `${folder}/pages/${key}`;
-    if (!Cache.publish(path, (fd): void throws string => Cache.writeAll(fd, blob), blob.length)) { return ""; }
+/** One active KV page written by a shared background spill writer. */
+type ActiveWrite = {
+    engineId: i64; slot: i64; lp: i64; key: string; path: string; size: i64; stage: i64; at: i64;
+};
+const activeErrors = Memory.create<Map<string, string>>(new Map<string, string>());
+function slotErrKey(engineId: i64, slot: i64): string { return `slot:${engineId}:${slot}`; }
+/** Reaps finished writers and returns the first recorded active-write error for `slot` across root and replicas, or `""`. */
+export function activeWriteError(e: Engine, slot: i64): string {
+    written();
+    const errs = Memory.load(activeErrors);
+    const rootErr = errs.get(slotErrKey(e.device.engineId, slot)) ?? "";
+    if (rootErr !== "") { return rootErr; }
+    for (const i of range(0, replicaCount(e))) {
+        const subErr = errs.get(slotErrKey(replicaGet(e, i).device.engineId, slot)) ?? "";
+        if (subErr !== "") { return subErr; }
+    }
+    return "";
+}
+/** Clears any recorded active-write error for `slot` across root and replicas. */
+export function clearActiveWriteError(e: Engine, slot: i64): void {
+    let errs = Memory.take(activeErrors);
+    errs.delete(slotErrKey(e.device.engineId, slot));
+    for (const i of range(0, replicaCount(e))) { errs.delete(slotErrKey(replicaGet(e, i).device.engineId, slot)); }
+    Memory.store(activeErrors, errs);
+}
+function spawnActiveWriter(folder: string, lefts: Vec<Leaving>, gpus: Vec<Gpu>, items: Vec<ActiveWrite>): void {
+    // A page that its request gives up needs its error no more.
+    registerOffloadDrain((f: string): void => {
+        written(f);
+        let errs = Memory.take(activeErrors); errs.delete(f); Memory.store(activeErrors, errs);
+    });
     const count = Store.filedBy();
-    count.store(count.load() + blob.length);
-    Store.wrote(blob.length);
-    return path;
+    let idle = Memory.take(flags);
+    const ended = idle.length > 0 ? idle.pop()! : Task.atomic(0);
+    Memory.store(flags, idle);
+    const thread = Task.thread((): Vec<string> => {
+        let gone: Vec<string> = [];
+        try {
+            for (const l of lefts) { l.wait(); }
+            for (const item of items) {
+                let ok = false;
+                if (lefts.length > 0) {
+                    const at = lefts[item.stage].address + u64(item.at);
+                    ok = Cache.publish(item.path, (fd): void throws string => Cache.writeNative(fd, at, item.size), item.size);
+                } else {
+                    const blob: bytes = new Array(item.size).fill(0u);
+                    ok = Cache.publish(item.path, (fd): void throws string => Cache.writeAll(fd, blob), item.size);
+                }
+                if (ok) { count.store(count.load() + item.size); } else { gone.push(item.path); }
+            }
+            return gone;
+        } finally { ended.store(1); }
+    });
+    writes({ file: "", folder: folder, thread: thread, ended: ended, lefts: lefts, gpus: gpus, names: [], active: items });
 }
-/** Demotes the least-recently-used active-slot KV page across root and replicas from host RAM to files. */
-function demoteActiveRamPage(root: mut Engine): bool {
-    let victimStage: i64 = -1; let victimSlot: i64 = -1; let victimLp: i64 = -1; let victimTick: i64 = 1 << 62;
-    let victim: Option<OffloadedPage> = undefined;
+function recordOffloaded(x: mut Engine, slot: i64, lp: i64, key: string, path: string, size: i64): void {
+    const prev = x.device.offload[slot].get(lp);
+    if (prev !== undefined) {
+        if (prev!.file !== "") { written(prev!.file); }
+        releaseOffloadEntry(x, prev!);
+    }
+    x.device.offload[slot].set(lp, { key: key, file: path, size: size });
+    x.prefix.ram.activePages += 1;
+    x.prefix.ram.activeBytes += size;
+    x.prefix.ram.activeSpills += 1;
+}
+/** Moves active slot `slot`'s `victims` logical pages across root and all replicas off the card in ONE shared writer
+ * (one `Gpu.leave` per stage, coalescing contiguous pages). Returns `true` only after D2H copies are queued. */
+export function putActivePages(root: mut Engine, slot: i64, victims: Vec<i64>): bool {
+    if (root.prefix.ram.offloadDisabled || victims.length === 0) { return false; }
+    const folder = activeFolder(root);
+    if (folder === "") { return false; }
     const reps = replicaCount(root);
     for (const stage of range(0, 1 + reps)) {
         const x = stage === 0 ? root : replicaGet(root, stage - 1);
-        for (const s of range(0, x.device.offload.length)) {
-            for (const [lp, entry] of x.device.offload[s]) {
-                if (entry.place !== "ram") { continue; }
-                const tick = x.prefix.ram.used.get(entry.key) ?? 0;
-                if (tick < victimTick) {
-                    victimTick = tick; victimStage = stage; victimSlot = s; victimLp = lp; victim = entry;
-                }
-            }
+        const onGpu = x.model.gpu !== undefined && x.device.work.length > W_POOL;
+        if (slot < 0 || slot >= x.device.offload.length || (onGpu ? pageBytes(x) : Math.maxI64(1, pageBytes(x))) <= 0) { return false; }
+    }
+    written();
+    let seqByLp = new Map<i64, i64>();
+    for (const lp of victims) { root.prefix.ram.seq += 1; seqByLp.set(lp, root.prefix.ram.seq); }
+    let lefts: Vec<Leaving> = []; let gpus: Vec<Gpu> = []; let items: Vec<ActiveWrite> = [];
+    for (const stage of range(0, 1 + reps)) {
+        const x = stage === 0 ? root : replicaGet(root, stage - 1);
+        const gpu = x.model.gpu;
+        const onGpu = gpu !== undefined && x.device.work.length > W_POOL;
+        const size = onGpu ? pageBytes(x) : Math.maxI64(1, pageBytes(x));
+        const pages = x.device.pages[slot];
+        let ordered = victims.slice(0, victims.length);
+        ordered.sort((a, b) => pages[a] < pages[b]);
+        let from: Vec<i64> = [];
+        for (const k of range(0, ordered.length)) {
+            const lp = ordered[k];
+            const key = activeKey(root, slot, lp, seqByLp.get(lp)!, stage);
+            Store.pinKv(key);
+            if (onGpu) { from.push(pages[lp] * size); }
+            items.push({ engineId: x.device.engineId, slot: slot, lp: lp, key: key, path: `${folder}/pages/${key}`, size: size, stage: stage, at: k * size });
+        }
+        if (onGpu) {
+            if (reps > 0) { gpu!.enter(); }
+            lefts.push(gpu!.leave(x.device.work[W_POOL], size, from));
+            gpus.push(gpu!);
         }
     }
-    if (victim === undefined || victimSlot < 0 || victimStage < 0) { return false; }
-    const v = victim!;
-    const blob = victimStage === 0
-        ? root.prefix.ram.pages.get(v.key)
-        : replicaGet(root, victimStage - 1).prefix.ram.pages.get(v.key);
-    if (blob === undefined) { return false; }
-    Store.pinKv(v.key);
-    const path = publishActivePageFile(root, v.key, blob!);
-    if (path === "") { Store.unpinKv(v.key); return false; }
-    if (victimStage === 0) {
-        root.device.offload[victimSlot].set(victimLp, { place: "file", key: v.key, file: path, size: v.size });
-        releaseRamKey(root.prefix.ram, v.key);
-        root.prefix.ram.activeDemotes += 1;
-    } else {
-        let sub = replicaGet(root, victimStage - 1);
-        sub.device.offload[victimSlot].set(victimLp, { place: "file", key: v.key, file: path, size: v.size });
-        releaseRamKey(sub.prefix.ram, v.key);
-        sub.prefix.ram.activeDemotes += 1;
-        replicaSet(root, victimStage - 1, sub);
+    if (reps > 0 && root.model.gpu !== undefined) { root.model.gpu!.enter(); }
+    spawnActiveWriter(folder, lefts, gpus, items);
+    for (const item of items) {
+        if (item.stage === 0) { recordOffloaded(root, slot, item.lp, item.key, item.path, item.size); }
+        else { let sub = replicaGet(root, item.stage - 1); recordOffloaded(sub, slot, item.lp, item.key, item.path, item.size); replicaSet(root, item.stage - 1, sub); }
     }
     return true;
-}
-function releaseOffloadEntry(x: mut Engine, entry: OffloadedPage): void {
-    if (entry.place === "ram") {
-        releaseRamKey(x.prefix.ram, entry.key);
-    } else if (entry.place === "file") {
-        Store.unpinKv(entry.key);
-        if (entry.file !== "" && entry.key.startsWith("active-")) {
-            try { sys.unlink(entry.file); } catch { /* vanishing temp file */ }
-        }
-    }
-    x.prefix.ram.activePages = Math.maxI64(0, x.prefix.ram.activePages - 1);
-}
-/** Resolves an active offloaded file path safely across `taken/` and `pages/` even under concurrent `Store.again` renames. */
-function openActiveFile(folder: string, entry: OffloadedPage): i64 {
-    if (!entry.key.startsWith("active-") && folder !== "" && folder !== "?") {
-        for (const p of [`${folder}/taken/${entry.key}`, `${folder}/pages/${entry.key}`]) {
-            try {
-                const fd = sys.openFd(p, 0, 0);
-                Store.take(p);
-                return fd;
-            } catch { /* try next candidate path */ }
-        }
-        // Retry taken/ once in case a concurrent Store.again renamed pages/ -> taken/ between probes.
-        try {
-            const p = `${folder}/taken/${entry.key}`;
-            const fd = sys.openFd(p, 0, 0);
-            Store.take(p);
-            return fd;
-        } catch { /* fall through to entry.file */ }
-    }
-    if (entry.file === "") { return -1; }
-    try { return sys.openFd(entry.file, 0, 0); } catch { return -1; }
 }
 /** Moves active slot `slot`'s resident page `(logicalPage, physPage)` on stage `stage` (`0`: root, `1+`: replica) off
- * the card into RAM, or directly to File when RAM is full. Uses root's shared budget, tokens, LoRA state, and folder. */
-export function putActivePage(
-    root: mut Engine, slot: i64, logicalPage: i64, physPage: i64, stage: i64 = 0, availOverride: i64 = -1
-): bool {
+ * the card to a file via `Gpu.leave` and the background writer thread. */
+export function putActivePage(root: mut Engine, slot: i64, logicalPage: i64, physPage: i64, stage: i64 = 0): bool {
     if (root.prefix.ram.offloadDisabled) { return false; }
-    const target = stage === 0 ? root : replicaGet(root, stage - 1);
-    if (slot < 0 || slot >= target.device.offload.length) { return false; }
-    const gpu = target.model.gpu;
-    const size = gpu !== undefined && target.device.work.length > W_POOL ? pageBytes(target) : Math.maxI64(1, pageBytes(target));
-    if (size <= 0) { return false; }
-    const blob = gpu !== undefined && target.device.work.length > W_POOL
-        ? gpu!.downloadBytes(target.device.work[W_POOL], size, physPage * size)
-        : new Array(size).fill(0u);
-    const key = nextActiveKey(root, slot, logicalPage, stage);
-    const alreadyInRam = target.prefix.ram.pages.has(key);
-    const need = alreadyInRam ? 0 : blob.length;
-    let placed: Option<OffloadedPage> = undefined;
-    if (ensureRamRoom(root, need, availOverride)) {
-        if (stage === 0) {
-            if (!root.prefix.ram.pages.has(key)) {
-                root.prefix.ram.pages.set(key, blob);
-                root.prefix.ram.bytes += blob.length;
-            }
-            root.prefix.ram.refs.set(key, (root.prefix.ram.refs.get(key) ?? 0) + 1);
-            root.prefix.ram.clock += 1;
-            root.prefix.ram.used.set(key, root.prefix.ram.clock);
-            root.prefix.ram.activePages += 1;
-            root.prefix.ram.activeSpills += 1;
-        } else {
-            let sub = replicaGet(root, stage - 1);
-            if (!sub.prefix.ram.pages.has(key)) {
-                sub.prefix.ram.pages.set(key, blob);
-                sub.prefix.ram.bytes += blob.length;
-            }
-            sub.prefix.ram.refs.set(key, (sub.prefix.ram.refs.get(key) ?? 0) + 1);
-            sub.prefix.ram.clock += 1;
-            sub.prefix.ram.used.set(key, sub.prefix.ram.clock);
-            sub.prefix.ram.activePages += 1;
-            sub.prefix.ram.activeSpills += 1;
-            replicaSet(root, stage - 1, sub);
-        }
-        placed = { place: "ram", key: key, file: "", size: blob.length };
-    } else {
-        Store.pinKv(key);
-        const path = publishActivePageFile(root, key, blob);
-        if (path === "") { Store.unpinKv(key); return false; }
-        if (stage === 0) {
-            root.prefix.ram.activeDemotes += 1;
-            root.prefix.ram.activePages += 1;
-            root.prefix.ram.activeSpills += 1;
-        } else {
-            let sub = replicaGet(root, stage - 1);
-            sub.prefix.ram.activeDemotes += 1;
-            sub.prefix.ram.activePages += 1;
-            sub.prefix.ram.activeSpills += 1;
-            replicaSet(root, stage - 1, sub);
-        }
-        placed = { place: "file", key: key, file: path, size: blob.length };
-    }
-    if (stage === 0) {
-        const prev = root.device.offload[slot].get(logicalPage);
-        if (prev !== undefined) { releaseOffloadEntry(root, prev!); }
-        root.device.offload[slot].set(logicalPage, placed!);
-    } else {
-        let sub = replicaGet(root, stage - 1);
-        const prev = sub.device.offload[slot].get(logicalPage);
-        if (prev !== undefined) { releaseOffloadEntry(sub, prev!); }
-        sub.device.offload[slot].set(logicalPage, placed!);
-        replicaSet(root, stage - 1, sub);
-    }
+    const folder = activeFolder(root);
+    if (folder === "") { return false; }
+    const x = stage === 0 ? root : replicaGet(root, stage - 1);
+    const gpu = x.model.gpu;
+    const onGpu = gpu !== undefined && x.device.work.length > W_POOL;
+    const size = onGpu ? pageBytes(x) : Math.maxI64(1, pageBytes(x));
+    if (slot < 0 || slot >= x.device.offload.length || size <= 0) { return false; }
+    if (written() && onGpu) { gpu!.enter(); }
+    if (stage === 0 || root.prefix.ram.seq === 0) { root.prefix.ram.seq += 1; }
+    const key = activeKey(root, slot, logicalPage, root.prefix.ram.seq, stage);
+    const path = `${folder}/pages/${key}`;
+    Store.pinKv(key);
+    spawnActiveWriter(folder, onGpu ? [gpu!.leave(x.device.work[W_POOL], size, [physPage * size])] : [], onGpu ? [gpu!] : [],
+        [{ engineId: x.device.engineId, slot: slot, lp: logicalPage, key: key, path: path, size: size, stage: 0, at: 0 }]);
+    if (stage === 0) { recordOffloaded(root, slot, logicalPage, key, path, size); }
+    else { let sub = replicaGet(root, stage - 1); recordOffloaded(sub, slot, logicalPage, key, path, size); replicaSet(root, stage - 1, sub); }
     return true;
 }
-/** Cancels a newly stored active offload entry on stage `stage` (used to roll back partial multi-GPU offloads). */
-export function discardActivePage(root: mut Engine, slot: i64, logicalPage: i64, stage: i64 = 0): void {
-    if (stage === 0) {
-        const prev = slot >= 0 && slot < root.device.offload.length ? root.device.offload[slot].get(logicalPage) : undefined;
-        if (prev !== undefined) {
-            releaseOffloadEntry(root, prev!);
-            root.device.offload[slot].delete(logicalPage);
-        }
-    } else {
-        let sub = replicaGet(root, stage - 1);
-        const prev = slot >= 0 && slot < sub.device.offload.length ? sub.device.offload[slot].get(logicalPage) : undefined;
-        if (prev !== undefined) {
-            releaseOffloadEntry(sub, prev!);
-            sub.device.offload[slot].delete(logicalPage);
-            replicaSet(root, stage - 1, sub);
-        }
-    }
-}
-/** Restores active slot `slot`'s offloaded `logicalPage` on stage `stage` from RAM or File back into `physPage`. */
-export function takeActivePage(root: mut Engine, slot: i64, logicalPage: i64, physPage: i64, stage: i64 = 0): bool {
-    const target = stage === 0 ? root : replicaGet(root, stage - 1);
-    if (slot < 0 || slot >= target.device.offload.length) { return false; }
-    const entry = target.device.offload[slot].get(logicalPage);
+/** Restores active slot `slot`'s offloaded `logicalPage` on one stage `x` from its file back into `physPage`. */
+export function takeActivePage(x: mut Engine, slot: i64, logicalPage: i64, physPage: i64): bool {
+    if (slot < 0 || slot >= x.device.offload.length) { return false; }
+    const entry = x.device.offload[slot].get(logicalPage);
     if (entry === undefined) { return false; }
     const v = entry!;
-    const gpu = target.model.gpu;
-    const onGpu = gpu !== undefined && target.device.work.length > W_POOL;
-    const size = pageBytes(target);
-    if (v.place === "ram") {
-        const blob = target.prefix.ram.pages.get(v.key);
-        if (blob === undefined) { return false; }
-        if (onGpu) {
-            if (blob!.length !== size) { return false; }
-            gpu!.writeBytes(target.device.work[W_POOL], blob!, physPage * size);
-        }
-        if (stage === 0) {
-            releaseRamKey(root.prefix.ram, v.key);
-            root.prefix.ram.activeRestores += 1;
-            root.prefix.ram.activePages = Math.maxI64(0, root.prefix.ram.activePages - 1);
-            root.device.offload[slot].delete(logicalPage);
-        } else {
-            let sub = replicaGet(root, stage - 1);
-            releaseRamKey(sub.prefix.ram, v.key);
-            sub.prefix.ram.activeRestores += 1;
-            sub.prefix.ram.activePages = Math.maxI64(0, sub.prefix.ram.activePages - 1);
-            sub.device.offload[slot].delete(logicalPage);
-            replicaSet(root, stage - 1, sub);
-        }
-        return true;
+    if (v.file === "") { return false; }
+    const gpu = x.model.gpu;
+    const onGpu = gpu !== undefined && x.device.work.length > W_POOL;
+    if (written(v.file) && onGpu) { gpu!.enter(); }
+    if (Memory.load(activeErrors).has(v.file)) {
+        let errs = Memory.take(activeErrors); errs.delete(v.file); Memory.store(activeErrors, errs);
+        x.device.offload[slot].delete(logicalPage);
+        x.prefix.ram.activePages = Math.maxI64(0, x.prefix.ram.activePages - 1);
+        x.prefix.ram.activeBytes = Math.maxI64(0, x.prefix.ram.activeBytes - v.size);
+        return false;
     }
-    if (v.place === "file") {
-        const folder = root.prefix.folder !== "?" && root.prefix.folder !== "" ? root.prefix.folder : root.device.activeTempDir;
-        const fd = openActiveFile(folder, v);
-        if (fd < 0) { return false; }
-        let ok = false;
-        try {
-            const expectSize = onGpu ? size : v.size;
-            if (sys.statFd(fd).size === expectSize) {
-                if (onGpu) {
-                    gpu!.readFiles([{ fd: fd, buffer: target.device.work[W_POOL], at: physPage * size, offset: 0, size: size }])!;
-                    gpu!.awaitCopies();
-                    Store.moved(Store.FROM_FILES, size);
-                    ok = true;
-                } else {
-                    const data = sys.readFd(fd, expectSize, 0);
-                    ok = data.length === expectSize;
-                }
+    const size = pageBytes(x);
+    let fd: i64 = -1;
+    try { fd = sys.openFd(v.file, 0, 0); } catch { return false; }
+    let ok = false;
+    try {
+        const expectSize = onGpu ? size : v.size;
+        if (sys.statFd(fd).size === expectSize) {
+            if (onGpu) {
+                gpu!.readFiles([{ fd: fd, buffer: x.device.work[W_POOL], at: physPage * size, offset: 0, size: size }])!;
+                gpu!.awaitCopies();
+                Store.moved(Store.FROM_FILES, size);
+                ok = true;
+            } else {
+                const data = sys.readFd(fd, expectSize, 0);
+                ok = data.length === expectSize;
             }
-        } catch { ok = false; } finally { try { sys.closeFd(fd); } catch { /* closing read fd */ } }
-        if (!ok) { return false; }
-        Store.unpinKv(v.key);
-        if (v.key.startsWith("active-") && v.file !== "") { try { sys.unlink(v.file); } catch { /* already gone */ } }
-        if (stage === 0) {
-            root.queue.restores += 1;
-            root.prefix.ram.activeRestores += 1;
-            root.prefix.ram.activePages = Math.maxI64(0, root.prefix.ram.activePages - 1);
-            root.device.offload[slot].delete(logicalPage);
-        } else {
-            let sub = replicaGet(root, stage - 1);
-            sub.queue.restores += 1;
-            sub.prefix.ram.activeRestores += 1;
-            sub.prefix.ram.activePages = Math.maxI64(0, sub.prefix.ram.activePages - 1);
-            sub.device.offload[slot].delete(logicalPage);
-            replicaSet(root, stage - 1, sub);
         }
-        return true;
-    }
-    return false;
+    } catch { ok = false; } finally { try { sys.closeFd(fd); } catch { /* closing read fd */ } }
+    if (!ok) { return false; }
+    releaseOffloadEntry(x, v);
+    x.queue.restores += 1;
+    x.prefix.ram.activeRestores += 1;
+    x.device.offload[slot].delete(logicalPage);
+    return true;
 }
 // ---- Kept chats -----------------------------------------------------------------------------------------------------
 /** `marks`, each one's pages with a holder more: a slot and a kept chat hold the same marks. */
@@ -1074,6 +1007,7 @@ export function parked(e: mut Engine, until: i64): i64 {
 /** Every kept chat goes (Engine.forget), or with `loras` each that a LoRA made (Engine.adapt), and no slot started
  * from one. */
 export function forgotten(e: mut Engine, loras: bool = false): void {
+    if (!loras) { settled(); }
     const kept = e.prefix.kept; e.prefix.kept = kept.filter(k => loras && k.lora === NO_LORA);
     // New weights in memory are not those that name the host's files.
     if (!loras && e.model.gpu === undefined) { e.prefix.folder = ""; }
@@ -1202,7 +1136,7 @@ function named(tokens: Vec<i64>, long: bool, count: i64, ats: Vec<i64>): Names {
  * the card that it reads, each with its GPU (Gpu.leave). */
 type Writer = {
     file: string; folder: string; thread: Task.Thread<Vec<string>>; ended: Task.Atomic; lefts: Vec<Leaving>; gpus: Vec<Gpu>;
-    names: Vec<string>;
+    names: Vec<string>; active: Vec<ActiveWrite>;
 };
 /** The chats on their way to files now (the last WRITERS of them: the stepping thread waits for an older one). A slot
  * that takes a chat back waits for its thread first (written): a chat that came back while its files were still
@@ -1298,31 +1232,55 @@ function filedNames(folder: string): Map<string, bool> {
 /** Writer w is done: its copies' memory goes back to their GPUs, and the names it found gone leave the known ones. */
 function reaped(w: Writer): void {
     let gone: Vec<string> = [];
-    try { gone = w.thread.join(); } catch { /* a write that failed leaves no chat: take finds none */ }
-    for (const j of range(0, w.lefts.length)) {
-        if (w.gpus.length > 1) { w.gpus[j].enter(); }
-        w.gpus[j].left(w.lefts[j]);
+    try { gone = w.thread.join(); } catch { for (const a of w.active) { gone.push(a.path); } }
+    for (const j of range(0, w.lefts.length)) { w.gpus[j].left(w.lefts[j]); }
+    if (w.active.length > 0) {
+        let failed = new Set<string>();
+        for (const p of gone) { failed.add(p); }
+        let okBytes: i64 = 0;
+        let errs = Memory.take(activeErrors);
+        for (const a of w.active) {
+            if (failed.has(a.path)) {
+                Store.unpinKv(a.key);
+                try { sys.unlink(a.path); } catch { /* already gone */ }
+                const msg = `active KV offload write failed for slot ${a.slot} page ${a.lp}`;
+                errs.set(a.path, msg);
+                errs.set(slotErrKey(a.engineId, a.slot), msg);
+            } else {
+                okBytes += a.size;
+            }
+        }
+        Memory.store(activeErrors, errs);
+        if (okBytes > 0) { Store.wrote(okBytes); }
+    } else {
+        // Its files are there now; after a write that failed, those no writer before it made are not known any more.
+        let names = filedNames(w.folder);
+        for (const name of w.names) {
+            if (gone.length === 0) { names.set(name, true); } else if (names.get(name) === false) { names.delete(name); }
+        }
+        for (const name of gone) { names.delete(name); }
     }
-    if (w.gpus.length > 1) { w.gpus[0].enter(); }
-    // Its files are there now; after a write that failed, those no writer before it made are not known any more.
-    let names = filedNames(w.folder);
-    for (const name of w.names) {
-        if (gone.length === 0) { names.set(name, true); } else if (names.get(name) === false) { names.delete(name); }
-    }
-    for (const name of gone) { names.delete(name); }
     w.ended.store(0);
     let idle = Memory.take(flags); idle.push(w.ended); Memory.store(flags, idle);
 }
-/** The writers that are done leave (reaped); with `file`, the one of that chat first ends (the wait of a slot that
- * takes the chat back), and with `all` every one. */
-function written(file: string = "", all: bool = false): void {
+function writerHasFile(w: Writer, file: string): bool {
+    for (const a of w.active) { if (a.path === file) { return true; } }
+    return false;
+}
+/** The writers that are done leave (reaped); with `file`, the one of that chat or active page first ends, and with
+ * `all` every one. Returns whether any writer was reaped (so multi-GPU callers can restore their active context). */
+function written(file: string = "", all: bool = false): bool {
     let still: Vec<Writer> = []; let done: Vec<Writer> = [];
     for (const w of Memory.take(writers)) {
-        if (all || w.file === file || w.ended.load() === 1) { done.push(w); } else { still.push(w); }
+        // A writer of active pages has no chat file: a call without one must not wait for it.
+        const named = file !== "" && (w.file === file || writerHasFile(w, file));
+        if (all || named || w.ended.load() === 1) { done.push(w); }
+        else { still.push(w); }
     }
     // The list is back before a join, which can fault: a list that stayed taken failed each later answer.
     Memory.store(writers, still);
     for (const w of done) { reaped(w); }
+    return done.length > 0;
 }
 /** Every chat on its way to files is there, and no thread reads one ahead (near). A thread ends with the task that started it, so a task that ends before its
  * engine does calls this last (chat.vok reply). */
@@ -1469,7 +1427,7 @@ function filed(e: mut Engine, i: i64): bool {
     });
     let lefts: Vec<Leaving> = []; let own: Vec<string> = [];
     for (const f of work) { lefts.push(f.left); for (const name of f.names.concat(f.floats)) { own.push(name); } }
-    writes({ file: file, folder: folder, thread: thread, ended: ended, lefts: lefts, gpus: gpus, names: own });
+    writes({ file: file, folder: folder, thread: thread, ended: ended, lefts: lefts, gpus: gpus, names: own, active: [] });
     Store.wrote(wrote);
     // The pool's pages and marks lose this holder; the kept chat is the filed one now.
     left(e, k);

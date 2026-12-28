@@ -106,8 +106,8 @@ fails when the code reads a variable that the table does not have.
 | `VOK_COLD_MOE_THREADS` | CPU threads that compute the experts of a mixture-of-experts model that lie in host memory; 0 or unset computes them on the GPU. | serve |
 | `VOK_DRAFT_TREE` | 0 turns off the draft of several continuations at once in speculative decoding. | serve |
 | `VOK_ALLOW_LOCAL_PATHS` | 1 lets a request to a server that listens beyond this computer name a model by a local path. A server on the loopback address always takes one. | serve |
-| `VOK_KV_RAM_GB` | Most host RAM, in GiB, for KV cache pages that leave the GPU (0: up to the RAM floor). | serve |
-| `VOK_KV_RAM_FLOOR_GB` | Minimum host RAM, in GiB, kept free before offloaded KV pages move from host RAM to disk files (default 8). | serve |
+| `VOK_KV_RAM_GB` | Most host RAM, in GiB, for host-RAM KV sliding-window snapshots (0: up to the RAM floor; active KV pages offload to files). | serve |
+| `VOK_KV_RAM_FLOOR_GB` | Minimum host RAM, in GiB, kept free for host-RAM KV snapshots (default 8; active KV pages offload to files). | serve |
 | `VOK_KV_SPILL_GB` | Deprecated alias for VOK_KV_RAM_GB. | serve |
 | `VOK_CLUSTER_NEXT` | Next peer address (`host:port`) in a multi-node pipeline-parallel inference ring. | serve |
 | `VOK_AGENT_COMPACT_AT` | Token threshold at which `vok agent` compacts conversation history automatically. | agent |

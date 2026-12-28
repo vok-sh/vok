@@ -77,7 +77,7 @@ import {
     kv2PackKernel,
     kv2FlushKernel
 } from "./kv.vok";
-import {discardActivePage, pooled, putActivePage, roomAll, takeActivePage} from "./kept.vok";
+import {activeWriteError, clearActiveWriteError, pooled, putActivePage, putActivePages, roomAll, takeActivePage} from "./kept.vok";
 import {PAGE, kvLayout, kvName} from "./kvformat.vok";
 import {Dist, deviceDist, draw, uniform} from "./sample.vok";
 import {ATTENTION, Arch, GELU, GELU_ERF, GLOBAL, HC_SINKHORN, HC_WIDE, LOCAL, NOPE, SILU, shapeKey} from "./shape.vok";
@@ -154,6 +154,7 @@ import {
     replicaCount,
     replicaGet,
     replicaSet,
+    dropSlotOffloads,
     stateLayers,
     stateSlotOf,
     ropeTable,
@@ -2279,17 +2280,20 @@ export function activeSlidingWindow(e: Engine): i64 {
     for (const st of e.stages) { if (!scan(st.model.layers)) { return 0; } }
     return maxWin;
 }
-function pickSpillVictim(e: Engine, slot: i64, allowFullAttn: bool): i64 {
-    if (slot < 0 || slot >= e.device.pages.length) { return -1; }
+function pickSpillVictims(e: Engine, slot: i64, allowFullAttn: bool, maxPages: i64): Vec<i64> {
+    if (slot < 0 || slot >= e.device.pages.length || maxPages <= 0) { return []; }
     const pages = e.device.pages[slot];
     let residentCount: i64 = 0;
     for (const p of pages) { if (p >= 0) { residentCount += 1; } }
-    if (residentCount <= 1) { return -1; }
+    const budget = Math.minI64(maxPages, residentCount - 1);
+    if (budget <= 0) { return []; }
     const gpu = e.model.gpu;
     const win = gpu !== undefined && !allowFullAttn ? activeSlidingWindow(e) : 0;
-    if (gpu !== undefined && !allowFullAttn && win <= 0) { return -1; }
+    if (gpu !== undefined && !allowFullAttn && win <= 0) { return []; }
     const reps = replicaCount(e);
+    let victims: Vec<i64> = [];
     for (const lp of range(0, pages.length)) {
+        if (victims.length >= budget) { break; }
         const phys = pages[lp];
         if (phys < 0 || phys >= e.device.refs.length || e.device.refs[phys] !== 1) { continue; }
         if (gpu !== undefined && !allowFullAttn && (lp + 1) * PAGE > e.lengths[slot] - win) { continue; }
@@ -2299,9 +2303,9 @@ function pickSpillVictim(e: Engine, slot: i64, allowFullAttn: bool): i64 {
             const sp = slot < sub.device.pages.length && lp < sub.device.pages[slot].length ? sub.device.pages[slot][lp] : -1;
             if (sp < 0 || sp >= sub.device.refs.length || sub.device.refs[sp] !== 1) { allReady = false; break; }
         }
-        if (allReady) { return lp; }
+        if (allReady) { victims.push(lp); }
     }
-    return -1;
+    return victims;
 }
 function detachSpilledPage(x: mut Engine, slot: i64, logicalPage: i64): void {
     const phys = x.device.pages[slot][logicalPage];
@@ -2325,37 +2329,31 @@ function attachRestoredPage(x: mut Engine, slot: i64, logicalPage: i64, phys: i6
         }
     }
 }
-/** Moves the oldest unshared resident KV page of `slot` into the unified KV store (RAM, then File) atomically across
- * root, stages, and peers. On GPU, only offloads pages strictly outside the active sliding window unless `allowFullAttn`. */
-export function spillActiveSlotPage(e: mut Engine, slot: i64, allowFullAttn: bool = false): bool {
+/** Moves up to `maxPages` oldest unshared resident KV pages of `slot` to files in the KV store in one shared writer
+ * atomically across root, stages, and peers. On GPU, only offloads pages strictly outside the active sliding window unless `allowFullAttn`. */
+export function spillActiveSlotPage(e: mut Engine, slot: i64, allowFullAttn: bool = false, maxPages: i64 = 1): bool {
     if (e.prefix.ram.offloadDisabled) { return false; }
-    const victimLp = pickSpillVictim(e, slot, allowFullAttn);
-    if (victimLp < 0) { return false; }
+    const victims = pickSpillVictims(e, slot, allowFullAttn, maxPages);
+    if (victims.length === 0) { return false; }
+    if (!putActivePages(e, slot, victims)) { return false; }
     const reps = replicaCount(e);
-    let stored: i64 = 0;
-    for (const stage of range(0, 1 + reps)) {
-        const x = stage === 0 ? e : replicaGet(e, stage - 1);
-        if (stage > 0 && x.model.gpu !== undefined) { x.model.gpu!.enter(); }
-        const phys = x.device.pages[slot][victimLp];
-        if (!putActivePage(e, slot, victimLp, phys, stage)) {
-            for (const j of range(0, stored)) { discardActivePage(e, slot, victimLp, j); }
-            if (reps > 0 && e.model.gpu !== undefined) { e.model.gpu!.enter(); }
-            return false;
-        }
-        stored += 1;
-    }
-    if (reps > 0 && e.model.gpu !== undefined) { e.model.gpu!.enter(); }
-    detachSpilledPage(e, slot, victimLp);
+    for (const lp of victims) { detachSpilledPage(e, slot, lp); }
     for (const i of range(0, reps)) {
         let sub = replicaGet(e, i);
         if (sub.model.gpu !== undefined) { sub.model.gpu!.enter(); }
-        detachSpilledPage(sub, slot, victimLp);
+        for (const lp of victims) { detachSpilledPage(sub, slot, lp); }
         replicaSet(e, i, sub);
     }
     if (reps > 0 && e.model.gpu !== undefined) { e.model.gpu!.enter(); }
     return true;
 }
-/** Restores an offloaded logical KV page `logicalPage` of `slot` from RAM or File back into a free physical page
+function restoreStagePage(x: mut Engine, slot: i64, logicalPage: i64): i64 {
+    const phys = pageNew(x);
+    if (!takeActivePage(x, slot, logicalPage, phys)) { pageLeft(x, phys); return -1; }
+    attachRestoredPage(x, slot, logicalPage, phys);
+    return phys;
+}
+/** Restores an offloaded logical KV page `logicalPage` of `slot` from its file back into a free physical page
  * atomically across root, stages, and peers. */
 export function restoreActiveSlotPage(e: mut Engine, slot: i64, logicalPage: i64): bool {
     if (slot < 0 || slot >= e.device.pages.length || logicalPage < 0 || logicalPage >= e.device.pages[slot].length) {
@@ -2376,32 +2374,21 @@ export function restoreActiveSlotPage(e: mut Engine, slot: i64, logicalPage: i64
         if (x.device.free.length === 0) { return false; }
     }
     let allocated: Vec<i64> = [];
-    let ok = true;
     for (const stage of range(0, 1 + reps)) {
         let phys: i64 = -1;
         if (stage === 0) {
-            phys = pageNew(e);
-            if (!takeActivePage(e, slot, logicalPage, phys, 0)) { pageLeft(e, phys); ok = false; break; }
-            attachRestoredPage(e, slot, logicalPage, phys);
+            phys = restoreStagePage(e, slot, logicalPage);
         } else {
             let sub = replicaGet(e, stage - 1);
             if (sub.model.gpu !== undefined) { sub.model.gpu!.enter(); }
-            phys = pageNew(sub);
+            phys = restoreStagePage(sub, slot, logicalPage);
             replicaSet(e, stage - 1, sub);
-            if (!takeActivePage(e, slot, logicalPage, phys, stage)) {
-                let sub2 = replicaGet(e, stage - 1);
-                pageLeft(sub2, phys);
-                replicaSet(e, stage - 1, sub2);
-                ok = false; break;
-            }
-            let sub3 = replicaGet(e, stage - 1);
-            attachRestoredPage(sub3, slot, logicalPage, phys);
-            replicaSet(e, stage - 1, sub3);
         }
+        if (phys < 0) { break; }
         allocated.push(phys);
     }
     if (reps > 0 && e.model.gpu !== undefined) { e.model.gpu!.enter(); }
-    if (!ok) {
+    if (allocated.length < 1 + reps) {
         // Re-offload any stages that already attached so no stage is left desynchronized.
         for (const j of range(0, allocated.length)) {
             const x = j === 0 ? e : replicaGet(e, j - 1);
@@ -2422,6 +2409,12 @@ export function paged(e: mut Engine, g: Gpu, slots: Vec<i64>, counts: Vec<i64>):
     const win = activeSlidingWindow(e);
     for (const i of range(0, slots.length)) {
         const slot = slots[i];
+        const writeErr = activeWriteError(e, slot);
+        if (writeErr !== "") {
+            clearActiveWriteError(e, slot);
+            dropSlotOffloads(e, slot);
+            throw writeErr;
+        }
         if (slot < e.device.offload.length && e.device.offload[slot].size() > 0) {
             let offloaded: Vec<i64> = [];
             for (const lp of e.device.offload[slot].keys()) { offloaded.push(lp); }
@@ -2429,6 +2422,8 @@ export function paged(e: mut Engine, g: Gpu, slots: Vec<i64>, counts: Vec<i64>):
             for (const lp of offloaded) {
                 if (win > 0 && (lp + 1) * PAGE <= e.lengths[slot] - win) { continue; }
                 if (!restoreActiveSlotPage(e, slot, lp)) {
+                    const err = activeWriteError(e, slot);
+                    if (err !== "") { clearActiveWriteError(e, slot); dropSlotOffloads(e, slot); throw err; }
                     throw `the KV cache is full: cannot restore offloaded page ${lp} for active slot ${slot}`;
                 }
             }
