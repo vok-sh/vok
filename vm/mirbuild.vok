@@ -1,0 +1,1400 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Bytecode-to-MIR frame building, dispatch, call lowering, and inlining.
+import {
+    V_EMPTY, V_NULL, V_TRUE, V_UNDEFINED, K_STRING, K_NATIVE, N_ID, K_ARRAY, K_FUNCTION, K_ITER, O_MAP, M_PROTO,
+    T_INSTANCE, K_OBJECT, M_KIND, O_ELEMENTS, A_LENGTH, D_USED, F_INFO, F_DEFAULTS, K_TYPE, T_COUNT, R_BUILTINS,
+    R_TYPE_INT, R_ARRAY_INLINE, R_TYPE_RANGE, R_KW_NAMES, S_EPOCH, M_INLINE, M_START, R_ATOM_PROTOTYPE, isInt, isDouble,
+    isPointer, intOf, fromInt, kindOf, st, ld, ldInt, MF_FROZEN_ELEMENTS, MF_SPARSE, MF_FIXED, MF_PROTOTYPE,
+    MF_LENGTH_READONLY, R_ARRAY_PROTO, M_FLAGS, FB_BYTES, FB_WORDS, R_NOT_IMPLEMENTED, INT_TAG, DOUBLE_OFFSET,
+    S_TRACE_JIT, stInt
+} from "./core.vok";
+import {
+    mapOf, mapProto, getOwn, atom, mapLookup, arrayGet, tupleLength, ITER_ARRAY, ITER_RANGE, ITER_TUPLE,
+    textOf as vmText
+} from "./object.vok";
+import {plainMap, lookupMro} from "./values.vok";
+import {dunderName} from "./ops.vok";
+import {typeAtom, arrayIndexedPrototypeSafe} from "./classes.vok";
+import {errText} from "./heap.vok";
+import {baseConstructor, plainInit} from "./interp.vok";
+import {
+    plainList, isObjectInit, P_ABS, P_MATH_SQRT, P_LIST_APPEND, P_LIST_POP, P_MIN, P_MAX, P_REVERSED
+} from "./pytypes.vok";
+import {nativeIntrinsic, arrayInlineIndex} from "./builtins.vok";
+import * as B from "./bytecode.vok";
+import {isLive, nextPc} from "./flow.vok";
+import {
+    T_VOID, T_VALUE, T_INT, T_F64, T_BOOL, T_OBJ, T_WORD, M_PARAM, M_LOADREG, M_THIS, M_CALLEE, M_PHI, M_GUARD_IS,
+    M_GUARD_INFO, M_DEOPT, M_IADD, M_ISUB, M_IMUL, M_IMOD, M_IDIV, M_IAND, M_FADD, M_FSUB, M_FMUL, M_FDIV, M_FNEG,
+    M_FSQRT, M_FPOW, M_FMOD, M_ICMP, M_FCMP, M_NOT, M_LOAD_ELEM, M_STORE_ELEM, M_HELPER, M_CALL, M_VITER, M_NEW_OBJ,
+    H_GET_PROP, H_SET_PROP, H_SET_ELEM, H_UNARY, H_NEW_ARRAY, H_NEW_TUPLE, H_NEW_SET, H_NEW_DICT, H_LIST_TUPLE, H_LEN,
+    H_RANGE, H_CLOSURE, H_THROW, H_NATIVE, H_BINARY_REST, H_NEW_INSTANCE, H_INIT_RESULT, H_ISINSTANCE, H_LIST_POP,
+    H_INT, H_SET_PROP_STRICT, H_SET_ELEM_STRICT, H_RANGE_REVERSED, H_RAISE, H_NEW_SET_16, Graph, INLINE_DEPTH, noRoom,
+    SITE_GENERIC, SITE_COLD, newBlock, newIns, place, link, tyOf, isConst, constObject, Ctx, freshIter, adoptIter,
+    constValue, constInt, constF64, constWord, emit, stateAt, guarded, guardInt, entryBound, guardRange, guardF64,
+    guardObj, guardMap, guardKind, guardEpoch, guardTrue, load, fixedLoad, store, append, boxed, helper, reg, regValue,
+    feedback, siteFlags, constant, computeBlocks, outsideLoops, startBlock, joinTy, coerceAtEnd, positiveConst, jumpTo,
+    arithOp, translateFlow, translateCollection, slowOp, typeOf, veq, truth, MODE_INT, MODE_F64, MODE_GENERIC,
+    arithMode, stringAdd, arrayAdd, arrayMul, binaryGeneric, pointerOr, arithMethod, notNotImplemented, f64Operand,
+    numberArith, enterFloatPair, tagAtLeast, refine, bitwise, unary, comparison, icLoad, polyOf, polyAt, polyWord,
+    split, jumpBlock, deoptAt, getPropPoly, icReady, coldExit, cachedGet, strict, cachedSet, keyedCache, getGlobal,
+    setGlobal, checkedIndex, getElem, elemReceiver, intKey, arrayItem, loadMethodPoly, loadSuper, inlinable,
+    withDefaults, returnsThisOnly, getIter, forIter, copyRegs, patternItems, unpack
+} from "./mir.vok";
+
+/** The frames a function inlines into its own chain at most: each level doubles a recursive body (fib at 6 levels
+ * was 41 KB of code and 1.6x slower than at 3). */
+const RECURSIVE_DEPTH: i64 = 3;
+/** Under --jit-trace, why the call at PC of X's function compiles as it does (inlined, a call frame, the generic
+ * call): two traces diff to the decision that changed. */
+function callNote(g: Graph, x: Ctx, pc: i64, what: string): void {
+    if (stInt(g.vm, S_TRACE_JIT) === 0) { return; }
+    errText(g.vm, `jit: ${infoName(x.info)} call at ${pc}: ${what}\n`);
+}
+function infoName(info: u64): string { const name = vmText(B.fi(info, B.FI_NAME)); return name === "" ? "(top)" : name; }
+/** Whether X has room to inline a frame of INFO: the depth (less for a function already on its chain) and the budget. */
+function roomToInline(g: Graph, x: Ctx, info: u64): bool {
+    if (g.budget <= 0 || x.depth >= INLINE_DEPTH) { return false; }
+    let f = x.frame;
+    while (f >= 0) {
+        if (g.frames[f].info === info) { return x.depth < RECURSIVE_DEPTH; }
+        f = g.frames[f].parent;
+    }
+    return true;
+}
+/** Builds the graph of function INFO: from its entry, or (OSR_PC >= 0) from the loop header OSR_PC of the running
+ * frame FP. HINTS are the phi widenings of earlier tries. */
+export function build(vm: u64, info: u64, osrPc: i64, fp: u64, hints: Vec<i64>, stress: bool, budget: i64): Graph {
+    const py = (B.fiInt(info, B.FI_FLAGS) & B.FI_PYTHON) !== 0;
+    let g = new Graph(vm, py);
+    g.hints = hints;
+    g.budget = budget;
+    g.osrPc = osrPc;
+    if (osrPc >= 0) { g.fp = fp; }
+    g.stress = stress;
+    const entry = newBlock(g, 0);
+    g.frames.push({ info, parent: -1, callerState: -1, slot: 0, callee: -1, depth: 0 });
+    const callee = newIns(g, M_CALLEE, T_OBJ, -1, -1, -1);
+    place(g, entry, callee);
+    const self = newIns(g, M_THIS, T_VALUE, -1, -1, -1);
+    place(g, entry, self);
+    g.frames[0].callee = callee;
+    let x = new Ctx(g, 0, self);
+    x.cur = entry;
+    const empty = constValue(g, V_EMPTY);
+    for (let r: i64 = 0; r < x.nregs; r++) { x.regs.push(empty); }
+    if (osrPc < 0) {
+        const params = B.fiInt(info, B.FI_PARAMS);
+        const extra = (
+            B.fiInt(info, B.FI_REST) >= 0 ? 1 : 0
+        ) + (
+            B.fiInt(info, B.FI_KWARGS) >= 0 ? 1 : 0
+        ) + B.fiInt(
+            info, B.FI_KWONLY
+        );
+        for (let r: i64 = 0; r < params + extra && r < x.nregs; r++) {
+            const p = newIns(g, M_PARAM, T_VALUE, -1, -1, -1);
+            g.ins[p].imm2 = r;
+            place(g, entry, p);
+            x.regs[r] = p;
+        }
+        // The state of the entry: an exit there runs the whole call in the interpreter.
+        g.entryState = stateAt(g, x, 0);
+        x.stPc = -1;
+        x.st = -1;
+        buildFrame(g, x, 0);
+    } else {
+        // The registers live at the loop header, from the frame, typed by the values they hold now.
+        x.stPc = -1;
+        for (let r: i64 = 0; r < x.nregs; r++) {
+            if (!isLive(x.live, osrPc, r)) { continue; }
+            const p = newIns(g, M_LOADREG, T_VALUE, -1, -1, -1);
+            g.ins[p].imm2 = r;
+            place(g, entry, p);
+            x.regs[r] = p;
+        }
+        for (let r: i64 = 0; r < x.nregs; r++) {
+            if (!isLive(x.live, osrPc, r)) { continue; }
+            const v = _mem_load(fp, r * 8);
+            if (isInt(v)) {
+                x.regs[r] = guardRange(g, x, osrPc, guardInt(g, x, osrPc, x.regs[r]), entryBound(intOf(v)));
+            }
+            else if (isDouble(v)) { x.regs[r] = guardF64(g, x, osrPc, x.regs[r], false); }
+            else if (isPointer(v) && kindOf(v) === K_ITER) {
+                const kind = ldInt(v, 40);
+                if ((kind === ITER_ARRAY || kind === ITER_RANGE || kind === ITER_TUPLE) && freshIter(x, osrPc, r)) {
+                    x.regs[r] = adoptIter(g, x, osrPc, x.regs[r], kind, v);
+                }
+            }
+        }
+        buildFrame(g, x, osrPc);
+    }
+    return g;
+}
+function buildFrame(g: mut Graph, x: mut Ctx, entryPc: i64): void {
+    computeBlocks(g, x, entryPc);
+    // The block before the entry jumps in.
+    const pre = x.cur;
+    jumpTo(g, x, entryPc);
+    for (const pc0 of x.rpo) {
+        if (g.err !== "") { return; }
+        startBlock(g, x, pc0);
+        if (x.dead) { continue; }
+        if (outsideLoops(x, pc0)) {
+            // Past the loops: the interpreter runs on from here (no site learns from this exit).
+            deoptAt(g, x, pc0);
+            g.ins[g.blocks[x.cur].ins[g.blocks[x.cur].ins.length - 1]].imm2 = 2;
+            x.dead = true;
+            continue;
+        }
+        let pc = pc0;
+        while (true) {
+            const w = _mem_load(x.code, pc * 8);
+            x.stPc = -1;
+            x.st = -1;
+            translate(g, x, pc, w);
+            if (g.err !== "") { return; }
+            if (x.dead) { break; }
+            const next = nextPc(pc, w);
+            if (next >= x.n) { g.err = "falls off the end"; return; }
+            if (x.leader[next]) { jumpTo(g, x, next); break; }
+            pc = next;
+        }
+    }
+    if (pre < 0) { g.err = "no entry"; }
+}
+function translate(g: mut Graph, x: mut Ctx, pc: i64, w: u64): void {
+    const o = arithOp(w);
+    const a = B.aOf(w);
+    const b = B.bOf(w);
+    const c = B.cOf(w);
+    if (translateFlow(g, x, pc, w, o, a, b, c)) { return; }
+    if (o === B.OP_ADD || o === B.OP_SUB || o === B.OP_MUL || o === B.OP_IADD || o === B.OP_ADDI || o === B.OP_INC || o === B.OP_DEC) {
+        arith(g, x, pc, w);
+        return;
+    }
+    if (o === B.OP_MOD || o === B.OP_DIV || o === B.OP_FLOORDIV || o === B.OP_POW) { divide(g, x, pc, w); return; }
+    if (o === B.OP_BAND || o === B.OP_BOR || o === B.OP_BXOR || o === B.OP_SHL || o === B.OP_SHR || o === B.OP_USHR) {
+        bitwise(g, x, pc, w);
+        return;
+    }
+    if (o === B.OP_LT || o === B.OP_LE || o === B.OP_GT || o === B.OP_GE || o === B.OP_EQ || o === B.OP_NE || o === B.OP_SEQ || o === B.OP_SNE || o === B.OP_IS || o === B.OP_ISNOT) {
+        comparison(g, x, pc, w);
+        return;
+    }
+    if (o === B.OP_NOT) {
+        x.regs[a] = emit(g, x, M_NOT, T_BOOL, truth(g, x, pc, b), -1, -1);
+        return;
+    }
+    if (o === B.OP_NEG || o === B.OP_PLUS) { unary(g, x, pc, w); return; }
+    if (o === B.OP_GETPROP) { getProp(g, x, pc, a, b, c); return; }
+    if (o === B.OP_SETPROP) { setProp(g, x, pc, a, b, c); return; }
+    if (o === B.OP_GETGLOBAL) { getGlobal(g, x, pc, a, b); return; }
+    if (o === B.OP_SETGLOBAL) { setGlobal(g, x, pc, a, b); return; }
+    if (o === B.OP_GETELEM) { getElem(g, x, pc, a, b, c); return; }
+    if (o === B.OP_SETELEM) { setElem(g, x, pc, a, b, c); return; }
+    if (o === B.OP_LOADMETHOD) { loadMethod(g, x, pc, a, b, c); return; }
+    if (o === B.OP_LOADSUPER) { loadSuper(g, x, pc, a); return; }
+    if (o === B.OP_CALL || o === B.OP_CALLM) { call(g, x, pc, w); return; }
+    if (o === B.OP_CALLKW) { callKeywords(g, x, pc, a, b, c); return; }
+    if (o === B.OP_IN || o === B.OP_NOTIN || o === B.OP_INSTANCEOF) {
+        x.regs[a] = binaryGeneric(g, x, pc, w, reg(g, x, b), reg(g, x, c));
+        return;
+    }
+    if (o === B.OP_GETAWAIT || o === B.OP_GETEXC || o === B.OP_GETARGS) {
+        const operand = o === B.OP_GETAWAIT ? regValue(g, x, b) : constValue(g, V_EMPTY);
+        const hargs: Vec<i64> = [constWord(g, w), operand];
+        x.regs[a] = helper(g, x, pc, H_UNARY, hargs, true);
+        return;
+    }
+    if (o === B.OP_NEW) { construct(g, x, pc, w); return; }
+    if (o === B.OP_SUPERCALL) { superCall(g, x, pc, w); return; }
+    if (o === B.OP_CALLEX || o === B.OP_NEWEX || o === B.OP_SUPERCALLEX) { spreadCall(g, x, pc, w); return; }
+    if (o === B.OP_TYPEOF || o === B.OP_BITNOT || o === B.OP_TONUMERIC || o === B.OP_TOSTRING) {
+        const v = reg(g, x, b);
+        // ToNumeric of a number is the number; typeof of one is "number".
+        const number = tyOf(g, v) === T_INT || tyOf(g, v) === T_F64;
+        if ((o === B.OP_TONUMERIC || (o === B.OP_TOSTRING && c === 1)) && number) { x.regs[a] = v; return; }
+        if (o === B.OP_TYPEOF && number) { x.regs[a] = constValue(g, typeAtom(g.vm, fromInt(0))); return; }
+        if (o === B.OP_TYPEOF && typeOf(g, x, pc, a, v)) { return; }
+        const hargs: Vec<i64> = [constWord(g, w), regValue(g, x, b)];
+        x.regs[a] = helper(g, x, pc, H_UNARY, hargs, true);
+        return;
+    }
+    if (o === B.OP_THROW || o === B.OP_RAISE || o === B.OP_ASSERT) {
+        if (o === B.OP_THROW) {
+            const msg = c === 1 ? constValue(g, constant(x, b)) : constValue(g, V_EMPTY);
+            const hargs: Vec<i64> = [c === 1 ? constValue(g, V_UNDEFINED) : regValue(g, x, a), msg];
+            helper(g, x, pc, H_THROW, hargs, true);
+        } else if (o === B.OP_RAISE) {
+            const hargs: Vec<i64> = [regValue(g, x, a), c === 1 ? regValue(g, x, b) : constValue(g, V_EMPTY)];
+            helper(g, x, pc, H_RAISE, hargs, true);
+        }
+        // The helper always throws: the code after it is not reached.
+        const d = emit(g, x, M_DEOPT, T_VOID, -1, -1, -1);
+        g.ins[d].fs = stateAt(g, x, pc);
+        x.dead = true;
+        return;
+    }
+    if (translateCollection(g, x, pc, w, o, a, b, c)) { return; }
+    if (o === B.OP_GETITER) { getIter(g, x, pc, a, b); return; }
+    if (o === B.OP_FORITER) { forIter(g, x, pc, w); return; }
+    if (o === B.OP_UNPACK) { unpack(g, x, pc, w); return; }
+    if (o === B.OP_ITEMS) { patternItems(g, x, pc, w); return; }
+    if (o === B.OP_TOBOOL) { x.regs[a] = truth(g, x, pc, b); return; }
+    slowOp(g, x, pc, w);
+}
+/** Python's A OP B at site PC whose left operands were instances of one or two classes (interp noteOperand): each
+ * class's method is called as a known function, through a frame past this frame's registers; its NotImplemented goes
+ * on as pyArith does after the left method. Two classes branch on the map (Vector - Point and Point - Vector in one
+ * site), and any other left operand takes the generic helper. False when the feedback names no such method. */
+function objectArith(g: mut Graph, x: mut Ctx, pc: i64, w: u64, va: i64, vb: i64): bool {
+    const map = feedback(x, pc, 1);
+    const m = feedback(x, pc, 2);
+    const epoch = feedback(x, pc, 3);
+    const map2 = feedback(x, pc, 4);
+    if (!x.py || !isPointer(map) || !arithMethod(m) || epoch !== st(g.vm, S_EPOCH)) { return false; }
+    const a = B.aOf(w);
+    if (!isPointer(map2)) {
+        const o = guardMap(g, x, pc, guardObj(g, x, pc, va), map);
+        guardEpoch(g, x, pc, epoch);
+        const r = methodArith(g, x, pc, w, o, boxed(g, x, vb), m);
+        if (r >= 0) { x.regs[a] = r; }
+        return true;
+    }
+    const m2 = lookupMro(g.vm, mapProto(map2), dunderName(g.vm, B.opOf(w), 0));
+    if (!arithMethod(m2)) { return false; }
+    guardEpoch(g, x, pc, epoch);
+    const v = boxed(g, x, va);
+    const b = boxed(g, x, vb);
+    const join = newBlock(g, x.frame);
+    const phi = newIns(g, M_PHI, T_VALUE, -1, -1, -1);
+    const generic = newBlock(g, x.frame);
+    const o = pointerOr(g, x, pc, v, generic);
+    const mw = load(g, x, o, O_MAP, T_WORD);
+    const maps: Vec<u64> = [map, map2];
+    const ms: Vec<u64> = [m, m2];
+    for (let k: i64 = 0; k < 2; k++) {
+        const s = split(g, x, veq(g, x, mw, constWord(g, maps[k]), false));
+        x.cur = s[0];
+        const r = methodArith(g, x, pc, w, o, b, ms[k]);
+        if (r >= 0) {
+            g.ins[phi].args.push(r);
+            jumpBlock(g, x, join);
+        }
+        x.dead = false;
+        x.cur = s[1];
+    }
+    jumpBlock(g, x, generic);
+    x.cur = generic;
+    g.ins[phi].args.push(binaryGeneric(g, x, pc, w, v, b));
+    jumpBlock(g, x, join);
+    x.cur = join;
+    place(g, join, phi);
+    x.regs[a] = phi;
+    return true;
+}
+/** isinstance(V, T): true at once when V's class is T, else the helper (a tuple, a subclass, __instancecheck__). */
+function isInstanceOf(g: mut Graph, x: mut Ctx, pc: i64, v: i64, t: i64): i64 {
+    const join = newBlock(g, x.frame);
+    const phi = newIns(g, M_PHI, T_VALUE, -1, -1, -1);
+    const slow = newBlock(g, x.frame);
+    const o = pointerOr(g, x, pc, v, slow);
+    const c = load(g, x, load(g, x, o, O_MAP, T_WORD), M_PROTO, T_VALUE);
+    const s = split(g, x, veq(g, x, c, t, false));
+    x.cur = s[0];
+    g.ins[phi].args.push(constValue(g, V_TRUE));
+    jumpBlock(g, x, join);
+    x.cur = s[1];
+    jumpBlock(g, x, slow);
+    x.cur = slow;
+    const hargs: Vec<i64> = [v, t];
+    g.ins[phi].args.push(helper(g, x, pc, H_ISINSTANCE, hargs, true));
+    jumpBlock(g, x, join);
+    x.cur = join;
+    place(g, join, phi);
+    return phi;
+}
+/** O OP B by method M of O's class, inlined (else called) with its frame past this frame's registers; its
+ * NotImplemented goes on as pyArith does after the left method. -1 when M always raises (the block exits). */
+function methodArith(g: mut Graph, x: mut Ctx, pc: i64, w: u64, o: i64, b: i64, m: u64): i64 {
+    const info = ld(m, F_INFO);
+    // The callee, its this and its two arguments in four registers past the frame's own, for this call only.
+    const base = x.nregs;
+    x.regs.push(-1);
+    x.regs.push(-1);
+    x.regs.push(o);
+    x.regs.push(b);
+    let r: i64 = -1;
+    const flags = B.fiInt(info, B.FI_FLAGS);
+    if (
+        roomToInline(g, x, info)
+            && (flags & B.FI_SIMPLE) !== 0
+            && B.fiInt(info, B.FI_PARAMS) === 2
+            && inlinable(info, true, false)
+    ) {
+        // The operands stay in this frame's state: an exit's return of NotImplemented tries the reflected method
+        // there (interp frameResult). A stays as the other branch of a polymorphic site reads it.
+        const a = B.aOf(w);
+        const before = x.regs[a];
+        inlineCall(g, x, pc, w, base, 2, constValue(g, m), info, -1, [B.bOf(w), B.cOf(w)]);
+        r = x.regs[a];
+        x.regs[a] = before;
+        if (x.dead) {
+            x.regs = x.regs.slice(0, base);
+            return -1;
+        }
+    } else {
+        r = callFrame(g, x, pc, base, 2, constValue(g, m), info);
+    }
+    x.regs = x.regs.slice(0, base);
+    // A result that cannot be NotImplemented (a new object, a number) needs no test, so what reads it next (its
+    // slots, its map) still sees the object in this block.
+    if (notNotImplemented(g, r)) { return tyOf(g, r) === T_VALUE || tyOf(g, r) === T_OBJ ? r : boxed(g, x, r); }
+    const s = split(g, x, veq(g, x, r, constValue(g, st(g.vm, R_NOT_IMPLEMENTED)), false));
+    const join = newBlock(g, x.frame);
+    const phi = newIns(g, M_PHI, T_VALUE, -1, -1, -1);
+    x.cur = s[0];
+    const rest: Vec<i64> = [constWord(g, w), o, b];
+    g.ins[phi].args.push(helper(g, x, pc, H_BINARY_REST, rest, true));
+    jumpBlock(g, x, join);
+    x.cur = s[1];
+    g.ins[phi].args.push(r);
+    jumpBlock(g, x, join);
+    x.cur = join;
+    place(g, join, phi);
+    return phi;
+}
+function arith(g: mut Graph, x: mut Ctx, pc: i64, w: u64): void {
+    const o = arithOp(w);
+    const a = B.aOf(w);
+    let va = reg(g, x, B.bOf(w));
+    let vb: i64 = -1;
+    let op = o;
+    if (o === B.OP_ADDI) { vb = constInt(g, B.cSigned(w)); op = B.OP_ADD; }
+    else if (o === B.OP_INC || o === B.OP_DEC) { vb = constInt(g, 1); op = o === B.OP_INC ? B.OP_ADD : B.OP_SUB; }
+    else { vb = reg(g, x, B.cOf(w)); }
+    if (o === B.OP_IADD) { op = B.OP_ADD; }
+    const unaryForm = o === B.OP_INC || o === B.OP_DEC || o === B.OP_ADDI;
+    if (op === B.OP_ADD && !unaryForm && stringAdd(g, x, pc, w, va, vb)) { return; }
+    if (op === B.OP_ADD && !unaryForm && arrayAdd(g, x, pc, w, va, vb)) { return; }
+    if (op === B.OP_MUL && !unaryForm && arrayMul(g, x, pc, w, va, vb)) { return; }
+    const mode = arithMode(g, x, pc, va, vb, true);
+    if (mode !== MODE_INT && numberArith(g, x, pc, w, op, va, vb, mode, unaryForm)) { return; }
+    if (mode === MODE_GENERIC) {
+        if (unaryForm) {
+            const hargs: Vec<i64> = [constWord(g, w), regValue(g, x, B.bOf(w))];
+            x.regs[a] = helper(g, x, pc, H_UNARY, hargs, true);
+        } else if (!objectArith(g, x, pc, w, va, vb)) { x.regs[a] = binaryGeneric(g, x, pc, w, va, vb); }
+        return;
+    }
+    if (mode === MODE_INT) {
+        const ia = guardInt(g, x, pc, va);
+        refine(x, B.bOf(w), va, ia);
+        const ib = guardInt(g, x, pc, vb);
+        if (!unaryForm) { refine(x, B.cOf(w), vb, ib); }
+        let im = M_IADD;
+        if (op === B.OP_SUB) { im = M_ISUB; } else if (op === B.OP_MUL) { im = M_IMUL; }
+        const i = guarded(g, x, pc, emit(g, x, im, T_INT, ia, ib, -1));
+        // JavaScript: a zero product with a negative factor is -0, which a positive constant factor rules out.
+        const minusZero = im === M_IMUL && !x.py && !positiveConst(g, ia) && !positiveConst(g, ib);
+        g.ins[i].imm2 = minusZero ? 2 : 1;
+        x.regs[a] = i;
+        return;
+    }
+    const fb2 = f64Operand(g, x, pc, vb, B.SEEN_INT_RIGHT);
+    const fa = f64Operand(g, x, pc, va, B.SEEN_INT_LEFT);
+    let fm = M_FADD;
+    if (op === B.OP_SUB) { fm = M_FSUB; } else if (op === B.OP_MUL) { fm = M_FMUL; }
+    x.regs[a] = emit(g, x, fm, T_F64, fa, fb2, -1);
+}
+function divide(g: mut Graph, x: mut Ctx, pc: i64, w: u64): void {
+    const o = arithOp(w);
+    const a = B.aOf(w);
+    const va = reg(g, x, B.bOf(w));
+    const vb = reg(g, x, B.cOf(w));
+    const intOk = o === B.OP_MOD || (o === B.OP_FLOORDIV && x.py);
+    let mode = arithMode(g, x, pc, va, vb, intOk);
+    if (o === B.OP_POW && mode === MODE_INT) { mode = MODE_GENERIC; }
+    if (o === B.OP_FLOORDIV && mode === MODE_F64) { mode = MODE_GENERIC; }
+    if (x.py && o === B.OP_MOD && mode === MODE_F64) { mode = MODE_GENERIC; }
+    if (o === B.OP_DIV && mode !== MODE_INT && numberArith(g, x, pc, w, o, va, vb, mode, false)) { return; }
+    if (mode === MODE_GENERIC) {
+        if (!objectArith(g, x, pc, w, va, vb)) { x.regs[a] = binaryGeneric(g, x, pc, w, va, vb); }
+        return;
+    }
+    if (mode === MODE_INT) {
+        const ia = guardInt(g, x, pc, va);
+        const ib = guardInt(g, x, pc, vb);
+        const i = guarded(g, x, pc, emit(g, x, o === B.OP_MOD ? M_IMOD : M_IDIV, T_INT, ia, ib, -1));
+        g.ins[i].imm2 = x.py ? 1 : 0;
+        x.regs[a] = i;
+        return;
+    }
+    const fa = f64Operand(g, x, pc, va, B.SEEN_INT_LEFT);
+    const fb2 = f64Operand(g, x, pc, vb, B.SEEN_INT_RIGHT);
+    if (o === B.OP_DIV) {
+        if (x.py) {
+            // Python: dividing by zero raises.
+            const z = emit(g, x, M_FCMP, T_BOOL, fb2, constF64(g, 0), -1);
+            g.ins[z].imm2 = 4;
+            guardTrue(g, x, pc, z, false);
+        }
+        x.regs[a] = emit(g, x, M_FDIV, T_F64, fa, fb2, -1);
+        return;
+    }
+    if (o === B.OP_POW) {
+        if (x.py) {
+            // Python raises for 0 ** negative and makes a complex for negative ** fraction: only a positive base here.
+            const pos = emit(g, x, M_FCMP, T_BOOL, fa, constF64(g, 0), -1);
+            g.ins[pos].imm2 = 7;
+            guardTrue(g, x, pc, pos, true);
+        }
+        x.regs[a] = emit(g, x, M_FPOW, T_F64, fa, fb2, -1);
+        return;
+    }
+    if (x.py) {
+        // Python: modulo by zero raises ZeroDivisionError (deopt to interpreter).
+        const z = emit(g, x, M_FCMP, T_BOOL, fb2, constF64(g, 0), -1);
+        g.ins[z].imm2 = 4;
+        guardTrue(g, x, pc, z, false);
+    }
+    const m = emit(g, x, M_FMOD, T_F64, fa, fb2, -1);
+    g.ins[m].imm2 = x.py ? 1 : 0;
+    x.regs[a] = m;
+}
+function getProp(g: mut Graph, x: mut Ctx, pc: i64, a: i64, b: i64, c: i64): void {
+    const ic = x.fb + u64(pc * FB_BYTES);
+    const hargs: Vec<i64> = [regValue(g, x, b), constValue(g, constant(x, c)), constWord(g, ic)];
+    if (cachedGet(g, x, pc, a, b, ic, H_GET_PROP, hargs)) { return; }
+    if (cold(x, pc, ic)) { return coldExit(g, x, pc); }
+    x.regs[a] = helper(g, x, pc, H_GET_PROP, hargs, true);
+}
+/** Whether the access at PC has not run since its cache IC was made: code there would only call the helper, which
+ * learns nothing for the next compile. */
+function cold(x: Ctx, pc: i64, ic: u64): bool {
+    return _mem_load(ic, 0) === 0u && polyAt(ic) === 0u && (siteFlags(x, pc) & u64(SITE_GENERIC | SITE_COLD)) === 0u;
+}
+function setProp(g: mut Graph, x: mut Ctx, pc: i64, a: i64, b: i64, c: i64): void {
+    const ic = x.fb + u64(pc * FB_BYTES);
+    const h = strict(x) ? H_SET_PROP_STRICT : H_SET_PROP;
+    const hargs: Vec<i64> = [regValue(g, x, a), constValue(g, constant(x, b)), regValue(g, x, c), constWord(g, ic)];
+    if (cachedSet(g, x, pc, a, c, ic, h, hargs)) { return; }
+    if (cold(x, pc, ic)) { return coldExit(g, x, pc); }
+    helper(g, x, pc, h, hargs, true);
+}
+function setElem(g: mut Graph, x: mut Ctx, pc: i64, a: i64, b: i64, c: i64): void {
+    if (arrayItem(g, x, pc, a, b, c) >= 0) { return; }
+    const recv = elemReceiver(x, pc);
+    const vk = reg(g, x, b);
+    const keyInt = intKey(g, x, pc, vk);
+    if ((siteFlags(x, pc) & u64(SITE_GENERIC)) === 0u && keyInt && recv === u64(B.SEEN_ARRAY)) {
+        const v = regValue(g, x, c);
+        const o = guardKind(g, x, pc, guardObj(g, x, pc, regValue(g, x, a)), K_ARRAY);
+        // A frozen array refuses the store: its map says so.
+        const flags = load(g, x, load(g, x, o, O_MAP, T_WORD), M_FLAGS, T_INT);
+        const frozen = emit(g, x, M_IAND, T_INT, flags, constInt(g, MF_FROZEN_ELEMENTS | MF_SPARSE), -1);
+        g.ins[frozen].imm2 = 2;
+        const open = emit(g, x, M_ICMP, T_BOOL, frozen, constInt(g, 0), -1);
+        g.ins[open].imm2 = 4;
+        guardTrue(g, x, pc, open, true);
+        const i = guardInt(g, x, pc, vk);
+        const len = load(g, x, o, A_LENGTH, T_INT);
+        if (!x.py && arrayIndexedPrototypeSafe(g.vm)) {
+            // The shared prototype proof permits creating dense indices; epoch and prototype guards preserve it.
+            guardEpoch(g, x, pc, st(g.vm, S_EPOCH));
+            const proto = load(g, x, load(g, x, o, O_MAP, T_WORD), M_PROTO, T_VALUE);
+            guardTrue(g, x, pc, veq(g, x, proto, constValue(g, st(g.vm, R_ARRAY_PROTO)), false), true);
+            const fixed = emit(g, x, M_IAND, T_INT, flags, constInt(g, MF_FIXED | MF_PROTOTYPE), -1);
+            g.ins[fixed].imm2 = 2;
+            guardTrue(g, x, pc, veq(g, x, fixed, constInt(g, 0), false), true);
+            const inside = emit(g, x, M_ICMP, T_BOOL, i, len, -1);
+            g.ins[inside].imm2 = 2;
+            const paths = split(g, x, inside);
+            const join = newBlock(g, x.frame);
+            x.cur = paths[0];
+            const idx = checkedIndex(g, x, pc, i, len);
+            const write = emit(g, x, M_STORE_ELEM, T_VOID, load(g, x, o, O_ELEMENTS, T_WORD), idx, v);
+            g.ins[write].imm2 = 0;
+            jumpBlock(g, x, join);
+            x.cur = paths[1];
+            guardTrue(g, x, pc, veq(g, x, i, len, false), true);
+            const full = emit(g, x, M_IAND, T_INT, flags, constInt(g, MF_LENGTH_READONLY), -1);
+            g.ins[full].imm2 = 2;
+            guardTrue(g, x, pc, veq(g, x, full, constInt(g, 0), false), true);
+            const fits = emit(g, x, M_ICMP, T_BOOL, len, constInt(g, 4294967295), -1);
+            g.ins[fits].imm2 = 12;
+            guardTrue(g, x, pc, fits, true);
+            append(g, x, pc, o, v);
+            jumpBlock(g, x, join);
+            x.cur = join;
+            return;
+        }
+        const idx = checkedIndex(g, x, pc, i, len);
+        if (!x.py) {
+            // Creating an own index can call a prototype setter; only overwrite an existing element here.
+            const old = emit(g, x, M_LOAD_ELEM, T_VALUE, load(g, x, o, O_ELEMENTS, T_WORD), idx, -1);
+            const present = emit(g, x, M_ICMP, T_BOOL, old, constValue(g, V_EMPTY), -1);
+            g.ins[present].imm2 = 5;
+            guardTrue(g, x, pc, present, true);
+        }
+        const st2 = emit(g, x, M_STORE_ELEM, T_VOID, load(g, x, o, O_ELEMENTS, T_WORD), idx, v);
+        g.ins[st2].imm2 = 0;
+        return;
+    }
+    const kic = keyedCache(g, x, pc, b);
+    const h = strict(x) ? H_SET_ELEM_STRICT : H_SET_ELEM;
+    const hargs: Vec<i64> = [regValue(g, x, a), regValue(g, x, b), regValue(g, x, c)];
+    if (kic !== 0u && cachedSet(g, x, pc, a, c, kic, h, hargs)) { return; }
+    helper(g, x, pc, h, hargs, true);
+}
+/** Python's method load: with a filled cache (a method of the class), the function is a constant and self stays. */
+function loadMethod(g: mut Graph, x: mut Ctx, pc: i64, a: i64, b: i64, c: i64): void {
+    const ic = x.fb + u64(pc * FB_BYTES);
+    if (cold(x, pc, ic)) { return coldExit(g, x, pc); }
+    const p = polyOf(x, pc);
+    if (p !== 0u && polyWord(p, 0, 1) !== 0u && getPropPoly(g, x, pc, a + 1, b, p, -1, [])) {
+        x.regs[a] = constValue(g, V_EMPTY);
+        return;
+    }
+    if (p !== 0u && loadMethodPoly(g, x, pc, a, b, p)) { return; }
+    // An own attribute (a module's function, math.sqrt): the attribute form, read as GETPROP reads it.
+    if (icReady(x, pc) && feedback(x, pc, 1) !== 0u && polyAt(ic) === 0u && cachedGet(g, x, pc, a + 1, b, ic, -1, [])) {
+        x.regs[a] = constValue(g, V_EMPTY);
+        return;
+    }
+    if (icReady(x, pc) && feedback(x, pc, 1) === 0x100u) {
+        const v = regValue(g, x, b);
+        const seen = feedback(x, pc, 0);
+        const o = guarded(g, x, pc, emit(g, x, M_GUARD_IS, T_OBJ, v, -1, -1));
+        g.ins[o].imm = seen;
+        guardEpoch(g, x, pc, feedback(x, pc, 3));
+        refine(x, b, v, o);
+        x.regs[a] = constValue(g, V_EMPTY);
+        x.regs[a + 1] = constValue(g, feedback(x, pc, 2));
+        return;
+    }
+    if (icReady(x, pc) && feedback(x, pc, 1) === 0u) {
+        const v = regValue(g, x, b);
+        const seen = feedback(x, pc, 0);
+        // A classmethod of a class: the class itself is the key.
+        let o: i64 = -1;
+        if (seen === INT_TAG) {
+            // An int's method (interp loadMethodSlow): an int guard, and the receiver stays the value.
+            guardInt(g, x, pc, v);
+            guardEpoch(g, x, pc, feedback(x, pc, 3));
+            x.regs[a] = constValue(g, feedback(x, pc, 2));
+            x.regs[a + 1] = constValue(g, V_UNDEFINED);
+            x.regs[a + 2] = v;
+            return;
+        }
+        if (kindOf(seen) === K_TYPE) {
+            o = guarded(g, x, pc, emit(g, x, M_GUARD_IS, T_OBJ, v, -1, -1));
+            g.ins[o].imm = seen;
+        } else { o = guardMap(g, x, pc, guardObj(g, x, pc, v), seen); }
+        guardEpoch(g, x, pc, feedback(x, pc, 3));
+        refine(x, b, v, o);
+        x.regs[a] = constValue(g, feedback(x, pc, 2));
+        x.regs[a + 1] = constValue(g, V_UNDEFINED);
+        x.regs[a + 2] = o;
+        return;
+    }
+    slowOp(g, x, pc, _mem_load(x.code, pc * 8));
+}
+function call(g: mut Graph, x: mut Ctx, pc: i64, w: u64): void {
+    const o = B.opOf(w);
+    const a = B.aOf(w);
+    let base = a;
+    let argc = B.bOf(w);
+    if (o === B.OP_CALLM) {
+        const f = reg(g, x, a);
+        if (isConst(g, f) && g.ins[f].imm === V_EMPTY) { base = a + 1; }
+        else if (isConst(g, f)) { argc = argc + 1; }
+        else if (functionChoice(g, f)) {
+            polyCall(g, x, pc, w, base, argc + 1, f);
+            return;
+        } else {
+            // The method form is not known: the generic call runs CALLM's own choice.
+            slowCall(g, x, pc, w);
+            return;
+        }
+    }
+    let callee = regValue(g, x, base);
+    // The callee the interpreter saw: one function (word 0), or one FuncInfo (word 1).
+    const seen = feedback(x, pc, 0);
+    const seenInfo = feedback(x, pc, 1);
+    let known = 0u;
+    let knownInfo = 0u;
+    if (constObject(g, callee) !== 0u) { known = constObject(g, callee); }
+    else if (madeClosure(g, callee)) { knownInfo = closureInfo(g, callee); }
+    // Different closure identities can still share the same recorded function bodies.
+    else if ((siteFlags(x, pc) & u64(SITE_GENERIC)) === 0u || (seen === 1u && isPointer(seenInfo))) {
+        if (isPointer(seen)) {
+            known = seen;
+            const gd = guarded(g, x, pc, emit(g, x, M_GUARD_IS, T_OBJ, callee, -1, -1));
+            g.ins[gd].imm = seen;
+            callee = gd;
+        } else if (isPointer(seenInfo) && isPointer(feedback(x, pc, 2))) {
+            infoCall(g, x, pc, w, base, argc, callee);
+            return;
+        } else if (isPointer(seenInfo)) {
+            knownInfo = seenInfo;
+            const gd = guarded(g, x, pc, emit(g, x, M_GUARD_INFO, T_OBJ, guardObj(g, x, pc, callee), -1, -1));
+            g.ins[gd].imm = seenInfo;
+            callee = gd;
+        }
+    }
+    callKnown(g, x, pc, w, base, argc, callee, known, knownInfo);
+}
+/** Whether V is a closure this code makes (OP_CLOSURE): its FuncInfo is known with no guard, and a call of it can be
+ * inlined, as a callback passed to an inlined function is. */
+function madeClosure(g: Graph, v: i64): bool { return closureInfo(g, v) !== 0u; }
+/** The FuncInfo of the function V made here (closure), or 0. */
+function closureInfo(g: Graph, v: i64): u64 {
+    const i = g.ins[v];
+    if (i.op === M_HELPER && i.imm2 === H_CLOSURE) { return g.ins[i.args[0]].imm; }
+    if (i.op === M_NEW_OBJ) { return i.imm; }
+    return 0u;
+}
+/** A call of an array method with a callback (builtins arrayInlineIndex) on an array: the method's JavaScript form
+ * (jseval arrayInline) inlined in its place, so its loop and the callback are compiled here. False when the form is
+ * not made yet, the site saw another receiver or there is no room to inline. */
+function arrayInlined(g: mut Graph, x: mut Ctx, pc: i64, w: u64, base: i64, argc: i64, known: u64): bool {
+    const k = arrayInlineIndex(ldInt(known, N_ID), argc);
+    const forms = st(g.vm, R_ARRAY_INLINE);
+    // The form and its callback are two more frames.
+    if (
+        k < 0
+            || forms === 0u
+            || x.depth + 2 > INLINE_DEPTH
+            || g.budget <= 0
+            || (siteFlags(x, pc) & u64(SITE_GENERIC)) !== 0u
+    ) {
+        return false;
+    }
+    const f = arrayGet(forms, k);
+    const info = ld(f, F_INFO);
+    if (!inlinable(info, false, false)) { return false; }
+    x.regs[base + 1] = guardKind(g, x, pc, guardObj(g, x, pc, regValue(g, x, base + 1)), K_ARRAY);
+    inlineCall(g, x, pc, w, base, argc, constValue(g, f), info, -1, []);
+    return true;
+}
+/** A call whose callees were functions of two to four FuncInfos (interp noteCall, words 1 to 4): a branch per
+ * FuncInfo into its compiled code, and the generic call for any other callee. */
+function infoCall(g: mut Graph, x: mut Ctx, pc: i64, w: u64, base: i64, argc: i64, callee: i64): void {
+    let infos: Vec<u64> = [];
+    for (let k: i64 = 1; k < FB_WORDS; k++) { if (isPointer(feedback(x, pc, k))) { infos.push(feedback(x, pc, k)); } }
+    const o = guardKind(g, x, pc, guardObj(g, x, pc, callee), K_FUNCTION);
+    const info = load(g, x, o, F_INFO, T_WORD);
+    const a = B.aOf(w);
+    const saved = copyRegs(x.regs);
+    let ends: Vec<i64> = [];
+    let vals: Vec<i64> = [];
+    // One branch per FuncInfo, then the generic call for any other function.
+    for (let k: i64 = 0; k <= infos.length; k++) {
+        let next: i64 = -1;
+        if (k < infos.length) {
+            const s = split(g, x, veq(g, x, info, constWord(g, infos[k]), false));
+            x.cur = s[0];
+            next = s[1];
+        }
+        x.regs = copyRegs(saved);
+        x.stPc = -1;
+        x.st = -1;
+        if (k < infos.length) { callKnown(g, x, pc, w, base, argc, o, 0u, infos[k]); }
+        else { x.regs[a] = callFrame(g, x, pc, base, argc, o, 0u); }
+        if (!x.dead) {
+            ends.push(x.cur);
+            vals.push(x.regs[a]);
+        }
+        x.dead = false;
+        if (next >= 0) { x.cur = next; }
+    }
+    x.regs = saved;
+    joinCalls(g, x, pc, a, base, ends, vals);
+}
+/** A call of CALLEE, which is the function KNOWN or one of FuncInfo KNOWN_INFO when they are not 0: inlined when it
+ * can be, else through the frame. */
+function callKnown(
+    g: mut Graph, x: mut Ctx, pc: i64, w: u64, base: i64, argc: i64, callee: i64, known: u64, knownInfo: u64
+): void {
+    const a = B.aOf(w);
+    if (known !== 0u && !x.py && kindOf(known) === K_NATIVE && arrayInlined(g, x, pc, w, base, argc, known)) { return; }
+    // A frequent native (builtins.vok nativeIntrinsic): its helper, with no frame.
+    if (
+        known !== 0u
+            && argc <= 3
+            && kindOf(known) === K_NATIVE
+            && nativeIntrinsic(ldInt(known, N_ID))
+    ) {
+        // An inlined frame has no link of its own (gen.vok emitCall).
+        const site = x.frame === 0 ? u64(pc + 1) << 32u : 0u;
+        let args: Vec<i64> = [constValue(g, known), constWord(g, u64(argc) | site)];
+        args.push(x.regs[base + 1] < 0 ? constValue(g, V_UNDEFINED) : regValue(g, x, base + 1));
+        for (let i: i64 = 0; i < 3; i++) {
+            args.push(i < argc ? regValue(g, x, base + 2 + i) : constValue(g, V_UNDEFINED));
+        }
+        x.regs[a] = helper(g, x, pc, H_NATIVE, args, true);
+        return;
+    }
+    // len() of the builtins and range(...): their helpers, with no native call.
+    if (
+        known !== 0u
+            && x.py
+            && B.opOf(w) === B.OP_CALL
+            && argc === 1
+            && known === getOwn(st(g.vm, R_BUILTINS), atom(g.vm, "len"))
+    ) {
+        const v = reg(g, x, base + 2);
+        if (g.ins[v].ty === T_OBJ && g.ins[v].op === M_HELPER) {
+            const h = g.ins[v].imm2;
+            if (h === H_NEW_SET || h === H_NEW_SET_16) {
+                x.regs[a] = load(g, x, v, D_USED, T_INT);
+                return;
+            }
+            if (h === H_NEW_ARRAY) {
+                x.regs[a] = load(g, x, v, A_LENGTH, T_INT);
+                return;
+            }
+            if (h === H_NEW_TUPLE || h === H_LIST_TUPLE) {
+                x.regs[a] = fixedLoad(g, x, v, T_COUNT, T_INT);
+                return;
+            }
+            if (h === H_NEW_DICT) {
+                x.regs[a] = load(g, x, v, D_USED, T_INT);
+                return;
+            }
+        }
+        const iv: Vec<i64> = [regValue(g, x, base + 2)];
+        x.regs[a] = helper(g, x, pc, H_LEN, iv, true);
+        return;
+    }
+    // isinstance(x, t) of the builtins: its helper, with no native call.
+    if (
+        known !== 0u
+            && x.py
+            && B.opOf(w) === B.OP_CALL
+            && argc === 2
+            && known === getOwn(st(g.vm, R_BUILTINS), atom(g.vm, "isinstance"))
+    ) {
+        // An object of exactly class T is its instance before any other test, whatever T is (a class read from a
+        // global too): one compare, else the helper.
+        x.regs[a] = isInstanceOf(g, x, pc, regValue(g, x, base + 2), regValue(g, x, base + 3));
+        return;
+    }
+    // int(x) of the builtins: an int itself, else its helper, with no class call.
+    if (known !== 0u && x.py && B.opOf(w) === B.OP_CALL && argc === 1 && known === st(g.vm, R_TYPE_INT)) {
+        const v = reg(g, x, base + 2);
+        if (tyOf(g, v) === T_INT) { x.regs[a] = v; return; }
+        const iv: Vec<i64> = [regValue(g, x, base + 2)];
+        x.regs[a] = helper(g, x, pc, H_INT, iv, true);
+        return;
+    }
+    if (known !== 0u && x.py && B.opOf(w) === B.OP_CALL && argc >= 1 && argc <= 3 && known === st(g.vm, R_TYPE_RANGE)) {
+        let args: Vec<i64> = [constValue(g, fromInt(argc))];
+        for (let i: i64 = 1; i <= 3; i++) {
+            const v = i <= argc ? regValue(g, x, base + 1 + i) : constValue(g, V_EMPTY);
+            args.push(v);
+        }
+        const r = helper(g, x, pc, H_RANGE, args, true);
+        g.ins[r].ty = T_OBJ;
+        x.regs[a] = r;
+        return;
+    }
+    if (known !== 0u && x.py && B.opOf(w) === B.OP_CALL && newCall(g, x, pc, w, base, argc, known)) { return; }
+    // object.__init__(self) does nothing: super().__init__() at the root of a class tree.
+    if (known !== 0u && x.py && B.opOf(w) === B.OP_CALLM && argc === 1 && isObjectInit(g.vm, known)) {
+        x.regs[a] = constValue(g, V_NULL);
+        return;
+    }
+    if (known !== 0u && x.py && kindOf(known) === K_NATIVE && pyIntrinsic(g, x, pc, w, base, argc, known)) { return; }
+    let info = knownInfo;
+    if (known !== 0u && kindOf(known) === K_FUNCTION) { info = ld(known, F_INFO); }
+    if (info !== 0u) {
+        const flags = B.fiInt(info, B.FI_FLAGS);
+        // A known Python function's missing arguments are its defaults.
+        const n = x.py
+            && known !== 0u
+            && kindOf(known) === K_FUNCTION ? withDefaults(g, x, pc, base, argc, known) : argc;
+        // JavaScript passes a missing argument as undefined and drops an extra one (a simple function has no
+        // `arguments`): inlineCall and callFrame fit the count to the parameters.
+        const fits = B.fiInt(info, B.FI_PARAMS) === n || (!x.py && (flags & B.FI_PYTHON) === 0);
+        const simple = (flags & B.FI_SIMPLE) !== 0 && (flags & B.FI_CTOR) === 0 && fits;
+        if (
+            simple
+            // A branch of a polymorphic call guards the FuncInfo (infoCall): its function inlines too.
+                && (known !== 0u || madeClosure(g, callee) || knownInfo !== 0u)
+                && roomToInline(g, x, info)
+                && inlinable(info, x.py, false)
+        ) {
+            callNote(g, x, pc, `inlined ${infoName(info)}`);
+            inlineCall(g, x, pc, w, base, n, callee, info, -1, []);
+            x.regs = x.regs.slice(0, x.nregs);
+            return;
+        }
+        if (stInt(g.vm, S_TRACE_JIT) !== 0) {
+            let why = "not inlinable (its body)";
+            if ((flags & B.FI_SIMPLE) === 0) { why = "not simple (arguments, a generator or an unusual frame)"; }
+            else if ((flags & B.FI_CTOR) !== 0) { why = "a constructor"; }
+            else if (!fits) { why = `${n} arguments for ${B.fiInt(info, B.FI_PARAMS)} parameters`; }
+            else if (!(known !== 0u || madeClosure(g, callee) || knownInfo !== 0u)) { why = "callee not known"; }
+            else if (!roomToInline(g, x, info)) { why = noRoom(g, x, info); }
+            callNote(g, x, pc, `${simple ? "call frame" : "generic call"} of ${infoName(info)}: ${why}`);
+        }
+        if (simple) {
+            x.regs[a] = callFrame(g, x, pc, base, n, callee, info);
+            x.regs = x.regs.slice(0, x.nregs);
+            return;
+        }
+        x.regs = x.regs.slice(0, x.nregs);
+    }
+    if (info === 0u && stInt(g.vm, S_TRACE_JIT) !== 0) {
+        const kinds = ["?", "values", "raw", "cell", "map", "string", "object", "array", "function", "native", "tuple",
+            "dict", "class", "bound method", "range", "iterator", "bigint", "property"];
+        let why = "more than one callee seen";
+        if (known !== 0u) {
+            const kind = kindOf(known);
+            why = `the callee is a ${kind >= 0 && kind < kinds.length ? kinds[kind] : "value"}`;
+        } else if ((siteFlags(x, pc) & u64(SITE_GENERIC)) !== 0u) { why = "a guard failed here before (generic site)"; }
+        else if (feedback(x, pc, 0) === 0u && feedback(x, pc, 1) === 0u) { why = "no callee seen by the interpreter"; }
+        callNote(g, x, pc, `generic call: ${why}`);
+    }
+    x.regs[a] = callFrame(g, x, pc, base, argc, callee, 0u);
+    // A known native (mark 3): the generic call goes to callNative with no callValue (jit.vok jitCall).
+    if (known !== 0u && kindOf(known) === K_NATIVE) { g.ins[x.regs[a]].mark = 3; }
+}
+/** A hot Python native F with no native call: math.sqrt of a number that is not negative, abs of a number, min and max of two ints,
+ * list.append(v) and list.pop() or pop(i) of a list (or a list subclass's instance: its items are the list's). False for any other. */
+function pyIntrinsic(g: mut Graph, x: mut Ctx, pc: i64, w: u64, base: i64, argc: i64, f: u64): bool {
+    if ((siteFlags(x, pc) & u64(SITE_GENERIC)) !== 0u) { return false; }
+    const a = B.aOf(w);
+    const id = ldInt(f, N_ID);
+    if (id === P_MATH_SQRT && argc === 1) {
+        const v = guardF64(g, x, pc, regValue(g, x, base + 2), true);
+        // A negative number raises (the interpreter's ValueError); so does NaN fail the guard, rarely.
+        const ge = emit(g, x, M_FCMP, T_BOOL, v, constF64(g, 0), -1);
+        g.ins[ge].imm2 = 3;
+        guardTrue(g, x, pc, ge, true);
+        x.regs[a] = emit(g, x, M_FSQRT, T_F64, v, -1, -1);
+        return true;
+    }
+    // reversed(range(...)) that only a for loop iterates: the range backward, which the loop iterates in registers.
+    // Its register must die at the GETITER: the program never sees the range in place of the iterator.
+    if (id === P_REVERSED && argc === 1 && B.opOf(w) === B.OP_CALL && pc + 2 < x.n) {
+        const r = reg(g, x, base + 2);
+        const next = _mem_load(x.code, (pc + 1) * 8);
+        if (
+            g.ins[r].op === M_HELPER
+                && g.ins[r].imm2 === H_RANGE
+                && B.opOf(next) === B.OP_GETITER
+                && B.bOf(next) === a
+                && (B.aOf(next) === a || !isLive(x.live, pc + 2, a))
+        ) {
+            const rv: Vec<i64> = [r];
+            const rr = helper(g, x, pc, H_RANGE_REVERSED, rv, true);
+            g.ins[rr].ty = T_OBJ;
+            x.regs[a] = rr;
+            return true;
+        }
+    }
+    if (id === P_ABS && argc === 1 && B.opOf(w) === B.OP_CALL) {
+        x.regs[a] = numberAbs(g, x, pc, base, f);
+        return true;
+    }
+    // min(a, b) and max(a, b) of two ints: a compare and a phi (the first wins a tie, as in the native).
+    if ((id === P_MIN || id === P_MAX) && argc === 2 && B.opOf(w) === B.OP_CALL) {
+        const va = reg(g, x, base + 2);
+        const vb = reg(g, x, base + 3);
+        if (tyOf(g, va) !== T_INT || tyOf(g, vb) !== T_INT) {
+            x.regs[a] = numberMinMax(g, x, pc, base, f, id === P_MAX);
+            return true;
+        }
+        const lt = emit(g, x, M_ICMP, T_BOOL, vb, va, -1);
+        g.ins[lt].imm2 = id === P_MIN ? 12 : 15;
+        const s = split(g, x, lt);
+        const join = newBlock(g, x.frame);
+        const phi = newIns(g, M_PHI, T_INT, -1, -1, -1);
+        x.cur = s[0];
+        g.ins[phi].args.push(vb);
+        jumpBlock(g, x, join);
+        x.cur = s[1];
+        g.ins[phi].args.push(va);
+        jumpBlock(g, x, join);
+        x.cur = join;
+        place(g, join, phi);
+        x.regs[a] = phi;
+        return true;
+    }
+    if (B.opOf(w) !== B.OP_CALLM || (id !== P_LIST_APPEND && id !== P_LIST_POP)) { return false; }
+    const l = guardKind(g, x, pc, guardObj(g, x, pc, regValue(g, x, base + 2)), K_ARRAY);
+    if (id === P_LIST_APPEND && argc === 2) {
+        append(g, x, pc, l, regValue(g, x, base + 3));
+        x.regs[a] = constValue(g, V_NULL);
+        return true;
+    }
+    // pop() or pop(i) of an int i.
+    if (id === P_LIST_POP && (argc === 1 || (argc === 2 && tyOf(g, reg(g, x, base + 3)) === T_INT))) {
+        const pv: Vec<i64> = [l, argc === 1 ? constValue(g, V_EMPTY) : regValue(g, x, base + 3)];
+        x.regs[a] = helper(g, x, pc, H_LIST_POP, pv, true);
+        return true;
+    }
+    return false;
+}
+/** min(a, b) or max(a, b) (MAX) by native F of the arguments at BASE + 2: two ints compare as ints, two numbers as
+ * doubles, and either argument comes back as it is (min(1, 2.0) is 1); anything else calls F. A tie keeps the first,
+ * and a NaN compares false, as the native's < does. */
+function numberMinMax(g: mut Graph, x: mut Ctx, pc: i64, base: i64, f: u64, max: bool): i64 {
+    const va = regValue(g, x, base + 2);
+    const vb = regValue(g, x, base + 3);
+    const join = newBlock(g, x.frame);
+    const phi = newIns(g, M_PHI, T_VALUE, -1, -1, -1);
+    const real = newBlock(g, x.frame);
+    const other = newBlock(g, x.frame);
+    const sa = split(g, x, tagAtLeast(g, x, va, INT_TAG));
+    x.cur = sa[0];
+    const sb = split(g, x, tagAtLeast(g, x, vb, INT_TAG));
+    x.cur = sb[0];
+    const lt = emit(g, x, M_ICMP, T_BOOL, guardInt(g, x, pc, vb), guardInt(g, x, pc, va), -1);
+    g.ins[lt].imm2 = max ? 15 : 12;
+    pick(g, x, lt, va, vb, phi, join);
+    x.cur = sb[1];
+    jumpBlock(g, x, real);
+    x.cur = sa[1];
+    jumpBlock(g, x, real);
+    const fp = enterFloatPair(g, x, pc, va, vb, real, other);
+    // B < A (min) or B > A (max) as FCMP's unsigned conditions on (A, B): false when unordered.
+    const c = emit(g, x, M_FCMP, T_BOOL, fp.fa, fp.fb, -1);
+    g.ins[c].imm2 = max ? 2 : 7;
+    pick(g, x, c, va, vb, phi, join);
+    x.cur = other;
+    const r = callFrame(g, x, pc, base, 2, constValue(g, f), 0u);
+    // A known native (mark 3): callNative with no callValue (jit.vok jitCall).
+    g.ins[r].mark = 3;
+    g.ins[phi].args.push(r);
+    x.regs = x.regs.slice(0, x.nregs);
+    jumpBlock(g, x, join);
+    x.cur = join;
+    place(g, join, phi);
+    return phi;
+}
+/** abs(a) by native F of the argument at BASE + 2: an int as an int (the negation of the least int48 exits), a double
+ * as a double (abs(-0.0) is 0.0, from -0.0 + 0.0), and anything else calls F. */
+function numberAbs(g: mut Graph, x: mut Ctx, pc: i64, base: i64, f: u64): i64 {
+    const v = regValue(g, x, base + 2);
+    const join = newBlock(g, x.frame);
+    const phi = newIns(g, M_PHI, T_VALUE, -1, -1, -1);
+    const si = split(g, x, tagAtLeast(g, x, v, INT_TAG));
+    x.cur = si[0];
+    const iv = guardInt(g, x, pc, v);
+    const ineg = emit(g, x, M_ICMP, T_BOOL, iv, constInt(g, 0), -1);
+    g.ins[ineg].imm2 = 12;
+    const s = split(g, x, ineg);
+    x.cur = s[0];
+    const n = guarded(g, x, pc, emit(g, x, M_ISUB, T_INT, constInt(g, 0), iv, -1));
+    g.ins[n].imm2 = 1;
+    g.ins[phi].args.push(boxed(g, x, n));
+    jumpBlock(g, x, join);
+    x.cur = s[1];
+    g.ins[phi].args.push(v);
+    jumpBlock(g, x, join);
+    x.cur = si[1];
+    const sd = split(g, x, tagAtLeast(g, x, v, DOUBLE_OFFSET));
+    x.cur = sd[0];
+    const fv = guardF64(g, x, pc, v, true);
+    // V < 0 as FCMP's unsigned condition: false for a NaN, which V + 0.0 keeps.
+    const fneg = emit(g, x, M_FCMP, T_BOOL, fv, constF64(g, 0), -1);
+    g.ins[fneg].imm2 = 2;
+    const pos = boxed(g, x, emit(g, x, M_FADD, T_F64, fv, constF64(g, 0), -1));
+    pick(g, x, fneg, pos, boxed(g, x, emit(g, x, M_FNEG, T_F64, fv, -1, -1)), phi, join);
+    x.cur = sd[1];
+    const r = callFrame(g, x, pc, base, 1, constValue(g, f), 0u);
+    // A known native (mark 3): callNative with no callValue (jit.vok jitCall).
+    g.ins[r].mark = 3;
+    g.ins[phi].args.push(r);
+    x.regs = x.regs.slice(0, x.nregs);
+    jumpBlock(g, x, join);
+    x.cur = join;
+    place(g, join, phi);
+    return phi;
+}
+/** Ends the current block in a branch on COND to JOIN, PHI taking B when it holds and A when not. */
+function pick(g: mut Graph, x: mut Ctx, cond: i64, a: i64, b: i64, phi: i64, join: i64): void {
+    const s = split(g, x, cond);
+    x.cur = s[0];
+    g.ins[phi].args.push(b);
+    jumpBlock(g, x, join);
+    x.cur = s[1];
+    g.ins[phi].args.push(a);
+    jumpBlock(g, x, join);
+}
+/** Python's T(args) of the class T the site saw (interp plainInit): a new instance, then T's __init__ called as a known
+ * function through a frame past this frame's registers, as interp newOf does. The epoch guard keeps T's methods. False
+ * when T runs anything else. */
+function newCall(g: mut Graph, x: mut Ctx, pc: i64, w: u64, base: i64, argc: i64, t: u64): bool {
+    // A list subclass called with no arguments (interp newOf): its empty instance.
+    if (argc === 0 && plainList(g.vm, t)) {
+        guardEpoch(g, x, pc, st(g.vm, S_EPOCH));
+        const lv: Vec<i64> = [constValue(g, t)];
+        x.regs[B.aOf(w)] = helper(g, x, pc, H_NEW_INSTANCE, lv, true);
+        g.ins[x.regs[B.aOf(w)]].ty = T_OBJ;
+        return true;
+    }
+    const init = plainInit(g.vm, t);
+    if (init === 0u) { return false; }
+    const info = ld(init, F_INFO);
+    const flags = B.fiInt(info, B.FI_FLAGS);
+    const banned = B.FI_CTOR | B.FI_GENERATOR | B.FI_COROUTINE | B.FI_ASYNC_GEN | B.FI_USES_ARGS;
+    const params = B.fiInt(info, B.FI_PARAMS);
+    const d = ld(init, F_DEFAULTS);
+    const covered = params === argc + 1 || (d !== 0u && argc + 1 < params && argc + 1 >= params - tupleLength(d));
+    if ((flags & B.FI_SIMPLE) === 0 || (flags & banned) !== 0 || !covered) {
+        callNote(g, x, pc, `class call: its __init__ is ${!covered ? "called with other arguments" : "not simple"}`);
+        return false;
+    }
+    guardEpoch(g, x, pc, st(g.vm, S_EPOCH));
+    // A plain object's instance is allocated here (its map is the class's from its creation on); a list, dict or
+    // set subclass's takes the helper.
+    const im = ld(t, T_INSTANCE);
+    let inst: i64 = -1;
+    if (ldInt(im, M_KIND) === K_OBJECT) { inst = emit(g, x, M_NEW_OBJ, T_OBJ, constValue(g, im), -1, -1); }
+    else {
+        const tv: Vec<i64> = [constValue(g, t)];
+        inst = helper(g, x, pc, H_NEW_INSTANCE, tv, true);
+        g.ins[inst].ty = T_OBJ;
+    }
+    // The callee, its this, the instance and the arguments past the frame's own registers, for this call only.
+    const top = x.nregs;
+    let args: Vec<i64> = [];
+    for (let i: i64 = 0; i < argc; i++) { args.push(regValue(g, x, base + 2 + i)); }
+    x.regs.push(-1);
+    x.regs.push(-1);
+    x.regs.push(inst);
+    for (const v of args) { x.regs.push(v); }
+    const n = withDefaults(g, x, pc, top, argc + 1, init);
+    if (roomToInline(g, x, info) && inlinable(info, true, false) && returnsUndefined(info)) {
+        callNote(g, x, pc, `class call: inlined ${infoName(info)}`);
+        // Its frame past the registers keeps the class in A: an exit's frames return the instance (interp
+        // frameResult).
+        inlineCall(g, x, pc, w, top, n, constValue(g, init), info, inst, [B.aOf(w)]);
+        x.regs = x.regs.slice(0, top);
+        return true;
+    }
+    if (stInt(g.vm, S_TRACE_JIT) !== 0) {
+        let why = "it may return a value";
+        if (!roomToInline(g, x, info)) { why = noRoom(g, x, info); }
+        else if (!inlinable(info, true, false)) { why = "not inlinable (its body)"; }
+        callNote(g, x, pc, `class call: call frame of ${infoName(info)}: ${why}`);
+    }
+    const r = callFrame(g, x, pc, top, n, constValue(g, init), info);
+    x.regs = x.regs.slice(0, top);
+    const s = split(g, x, veq(g, x, r, constValue(g, V_NULL), false));
+    const join = newBlock(g, x.frame);
+    const phi = newIns(g, M_PHI, T_VALUE, -1, -1, -1);
+    x.cur = s[0];
+    g.ins[phi].args.push(inst);
+    jumpBlock(g, x, join);
+    x.cur = s[1];
+    const rv: Vec<i64> = [r];
+    g.ins[phi].args.push(helper(g, x, pc, H_INIT_RESULT, rv, true));
+    jumpBlock(g, x, join);
+    x.cur = join;
+    place(g, join, phi);
+    x.regs[B.aOf(w)] = phi;
+    return true;
+}
+/** Whether value F is a phi of constant functions (a polymorphic method load). */
+function functionChoice(g: Graph, f: i64): bool {
+    if (g.ins[f].op !== M_PHI) { return false; }
+    for (const v of g.ins[f].args) {
+        if (constObject(g, v) === 0u) { return false; }
+    }
+    return true;
+}
+/** A call of CALLEE, a phi of constant functions: a branch per function, each a known call (inlined when it can
+ * be); the results meet in a phi. */
+function polyCall(g: mut Graph, x: mut Ctx, pc: i64, w: u64, base: i64, argc: i64, callee: i64): void {
+    const a = B.aOf(w);
+    let targets: Vec<u64> = [];
+    for (const v of g.ins[callee].args) { if (!targets.includes(g.ins[v].imm)) { targets.push(g.ins[v].imm); } }
+    const saved = copyRegs(x.regs);
+    let ends: Vec<i64> = [];
+    let vals: Vec<i64> = [];
+    for (let k: i64 = 0; k < targets.length; k++) {
+        // The callee is one of the targets: the last one needs no compare.
+        let next: i64 = -1;
+        if (k + 1 < targets.length) {
+            const s = split(g, x, veq(g, x, callee, constValue(g, targets[k]), false));
+            x.cur = s[0];
+            next = s[1];
+        }
+        x.regs = copyRegs(saved);
+        x.stPc = -1;
+        x.st = -1;
+        callKnown(g, x, pc, w, base, argc, constValue(g, targets[k]), targets[k], 0u);
+        if (!x.dead) {
+            ends.push(x.cur);
+            vals.push(x.regs[a]);
+        }
+        x.dead = false;
+        if (next >= 0) { x.cur = next; }
+    }
+    x.regs = saved;
+    joinCalls(g, x, pc, a, base, ends, vals);
+}
+/** The end of the branches of one call (polyCall, infoCall): the blocks ENDS with results VALS join into register A;
+ * the registers from BASE + 1 that are dead after the call are dropped. */
+function joinCalls(g: mut Graph, x: mut Ctx, pc: i64, a: i64, base: i64, ends: Vec<i64>, vals: mut Vec<i64>): void {
+    x.stPc = -1;
+    x.st = -1;
+    if (ends.length === 0) {
+        x.dead = true;
+        return;
+    }
+    let ty: i64 = -1;
+    for (const v of vals) { ty = ty === -1 ? tyOf(g, v) : joinTy(ty, tyOf(g, v), x.py); }
+    if (ty === T_BOOL || ty === T_WORD) { ty = T_VALUE; }
+    const join = newBlock(g, x.frame);
+    for (let k: i64 = 0; k < ends.length; k++) {
+        x.cur = ends[k];
+        if (ty === T_VALUE && tyOf(g, vals[k]) !== T_VALUE && tyOf(g, vals[k]) !== T_OBJ) {
+            vals[k] = boxed(g, x, vals[k]);
+        }
+        jumpBlock(g, x, join);
+    }
+    x.cur = join;
+    if (ends.length === 1) { x.regs[a] = vals[0]; }
+    else {
+        const r = newIns(g, M_PHI, ty, -1, -1, -1);
+        g.ins[r].args = vals;
+        place(g, join, r);
+        x.regs[a] = r;
+    }
+    // The callee's frame took the registers from BASE + 2: they are dead after the call.
+    for (let r = base + 1; r < x.nregs; r++) {
+        if (r !== a && !(pc + 1 < x.n && isLive(x.live, pc + 1, r))) { x.regs[r] = -1; }
+    }
+}
+/** A call through the frame: the callee, this and the arguments are written at slot BASE of this frame, and the
+ * callee's compiled code (KNOWN_INFO) or the generic call runs. A known callee gets one argument per parameter. */
+function callFrame(g: mut Graph, x: mut Ctx, pc: i64, base: i64, argc: i64, callee: i64, knownInfo: u64): i64 {
+    let args: Vec<i64> = [callee];
+    const self = x.regs[base + 1] < 0 ? constValue(g, V_UNDEFINED) : regValue(g, x, base + 1);
+    args.push(self);
+    const n = knownInfo !== 0u ? B.fiInt(knownInfo, B.FI_PARAMS) : argc;
+    for (let i: i64 = 0; i < n; i++) {
+        args.push(i < argc ? regValue(g, x, base + 2 + i) : constValue(g, V_UNDEFINED));
+    }
+    const i = emit(g, x, M_CALL, T_VALUE, -1, -1, -1);
+    g.ins[i].args = args;
+    g.ins[i].imm = knownInfo;
+    g.ins[i].imm2 = x.slot + base;
+    g.ins[i].fs = stateAt(g, x, pc);
+    return i;
+}
+/** A call with keyword arguments (CALLKW A B C): the generic call, the names (constant C) in R_KW_NAMES. */
+function callKeywords(g: mut Graph, x: mut Ctx, pc: i64, a: i64, argc: i64, c: i64): void {
+    const callee = regValue(g, x, a);
+    store(g, x, constWord(g, g.vm), R_KW_NAMES, constValue(g, _mem_load(x.consts, c * 8)));
+    x.regs[a] = callFrame(g, x, pc, a, argc, callee, 0u);
+    // Keywords go to the generic call only (gen.vok emitCall).
+    g.ins[x.regs[a]].mark = 1;
+    for (let r = a + 1; r < x.nregs; r++) { if (!(pc + 1 < x.n && isLive(x.live, pc + 1, r))) { x.regs[r] = -1; } }
+}
+function slowCall(g: mut Graph, x: mut Ctx, pc: i64, w: u64): void {
+    if (x.frame !== 0) { g.err = "an unknown method call in an inlined function"; return; }
+    slowOp(g, x, pc, w);
+}
+/** new A(...) of B arguments by the generic call (mark 2): the interpreter's construct, from compiled code. */
+function newGeneric(g: mut Graph, x: mut Ctx, pc: i64, w: u64): void {
+    const a = B.aOf(w);
+    x.regs[a] = callFrame(g, x, pc, a, B.bOf(w), regValue(g, x, a), 0u);
+    g.ins[x.regs[a]].mark = 2;
+    for (let r = a + 1; r < x.nregs; r++) { if (!(pc + 1 < x.n && isLive(x.live, pc + 1, r))) { x.regs[r] = -1; } }
+}
+/** new F(...) with one constructor F seen: F guarded and inlined with F as new.target (inlineConstruct). Else the
+ * generic call constructs. */
+function construct(g: mut Graph, x: mut Ctx, pc: i64, w: u64): void {
+    const f = feedback(x, pc, 0);
+    if (
+        (siteFlags(x, pc) & u64(SITE_GENERIC)) !== 0u
+            || !isPointer(f)
+            || kindOf(f) !== K_FUNCTION
+            || !inlineConstruct(g, x, pc, w, regValue(g, x, B.aOf(w)), f, f)
+    ) {
+        newGeneric(g, x, pc, w);
+    }
+}
+/** super(...) of B arguments in a derived constructor: the parent (the prototype of this frame's callee) constructs
+ * with this frame's new.target, its self word (interp superConstruct). With the callee and new.target known (a
+ * derived constructor inlined by new), the parent is inlined as new inlines it; else the generic call (mark 4)
+ * constructs it, and this frame can still be inlined. */
+function superCall(g: mut Graph, x: mut Ctx, pc: i64, w: u64): void {
+    const a = B.aOf(w);
+    const f = knownObject(g, x.callee);
+    const t = knownObject(g, x.self);
+    const arrow = B.cOf(w) === 1;
+    if (!arrow && (siteFlags(x, pc) & u64(SITE_GENERIC)) === 0u && f !== 0u && t !== 0u && kindOf(f) === K_FUNCTION) {
+        const p = mapProto(mapOf(f));
+        if (isPointer(p) && kindOf(p) === K_FUNCTION) {
+            // F's map holds its prototype: P while it holds.
+            guardMap(g, x, pc, constValue(g, f), mapOf(f));
+            if (inlineConstruct(g, x, pc, w, constValue(g, p), p, t)) { return; }
+        }
+    }
+    if (!arrow) { x.regs[a + 1] = x.self; }
+    x.regs[a] = callFrame(g, x, pc, a, B.bOf(w), x.callee, 0u);
+    g.ins[x.regs[a]].mark = 4;
+    for (let r = a + 1; r < x.nregs; r++) { if (!(pc + 1 < x.n && isLive(x.live, pc + 1, r))) { x.regs[r] = -1; } }
+}
+/** A spread call, new or super(...) (CALLEX, NEWEX, SUPERCALLEX A): the generic call (marks 5, 6, 7) gets the array
+ * at A + 2 and Python's dict of named ones at A + 3, and makes the arguments of them in place (jit.vok jitCall). */
+function spreadCall(g: mut Graph, x: mut Ctx, pc: i64, w: u64): void {
+    const o = B.opOf(w);
+    const a = B.aOf(w);
+    let callee = x.callee;
+    // super(...) reads the parent at run time from this frame's callee and new.target, as superCall's generic call.
+    if (o === B.OP_SUPERCALLEX) { if (B.cOf(w) !== 1) { x.regs[a + 1] = x.self; } } else { callee = regValue(g, x, a); }
+    x.regs[a] = callFrame(g, x, pc, a, x.py ? 2 : 1, callee, 0u);
+    g.ins[x.regs[a]].mark = o === B.OP_CALLEX ? 5 : o === B.OP_NEWEX ? 6 : 7;
+    for (let r = a + 1; r < x.nregs; r++) { if (!(pc + 1 < x.n && isLive(x.live, pc + 1, r))) { x.regs[r] = -1; } }
+}
+/** The object value V is in every run of this code (a constant, or a value guarded to be it), or 0. */
+function knownObject(g: Graph, v: i64): u64 {
+    if (v < 0) { return 0u; }
+    const i = g.ins[v];
+    return i.op === M_GUARD_IS ? i.imm : constObject(g, v);
+}
+/** Inlines the construct of F (the call A of B arguments; CALLEE its value) with new.target T, a known function: a
+ * base constructor runs with the object it makes from T's prototype as this, and new gives that object; a derived
+ * one runs with T as its self word and gives what it returns, its this. False, with nothing emitted, when F does
+ * not fit (its form, its returns, no room to inline, T's prototype not a plain object). */
+function inlineConstruct(g: mut Graph, x: mut Ctx, pc: i64, w: u64, callee: i64, f: u64, t: u64): bool {
+    const a = B.aOf(w);
+    const argc = B.bOf(w);
+    const info = ld(f, F_INFO);
+    if (
+        !roomToInline(g, x, info)
+            || (B.fiInt(info, B.FI_FLAGS) & B.FI_SIMPLE) === 0
+            || B.fiInt(info, B.FI_PARAMS) !== argc
+            || !inlinable(info, x.py, true)
+    ) {
+        return false;
+    }
+    if ((B.fiInt(info, B.FI_FLAGS) & B.FI_DERIVED) !== 0) {
+        if (!returnsThisOnly(info)) { return false; }
+        x.regs[a + 1] = constValue(g, t);
+        inlineCall(g, x, pc, w, a, argc, guardedCallee(g, x, pc, callee, f), info, -1, []);
+        return true;
+    }
+    if (!baseConstructor(info) || !returnsUndefined(info) || kindOf(t) !== K_FUNCTION) { return false; }
+    const key = st(g.vm, R_ATOM_PROTOTYPE);
+    const proto = getOwn(t, key);
+    const tm = mapOf(t);
+    const s = mapLookup(tm, key);
+    if (s < 0 || !isPointer(proto) || kindOf(proto) === K_STRING) { return false; }
+    const known = guardedCallee(g, x, pc, callee, f);
+    // The object's map follows from the prototype: T keeps its map, and its prototype slot holds PROTO.
+    const to = guardMap(g, x, pc, constValue(g, t), tm);
+    const inline = ldInt(tm, M_INLINE);
+    const loc = s < inline ? (
+        u64((ldInt(tm, M_START) + s * 8) << 3) | u64(B.IC_INLINE)
+    ): (
+        u64((8 + (s - inline) * 8) << 3) | u64(B.IC_PROPS)
+    );
+    const pv = guarded(g, x, pc, emit(g, x, M_GUARD_IS, T_OBJ, icLoad(g, x, to, loc, 0u), -1, -1));
+    g.ins[pv].imm = proto;
+    // The slots the last object of T reached, as interp newThis gives them.
+    const slots = B.fiInt(ld(t, F_INFO), B.FI_SLOTS);
+    const o = emit(g, x, M_NEW_OBJ, T_OBJ, constValue(g, plainMap(g.vm, proto, slots)), -1, -1);
+    inlineCall(g, x, pc, w, a, argc, known, info, o, []);
+    return true;
+}
+/** CALLEE as a value known to be F: itself when it is, else guarded. */
+function guardedCallee(g: mut Graph, x: mut Ctx, pc: i64, callee: i64, f: u64): i64 {
+    if (knownObject(g, callee) === f) { return callee; }
+    const i = guarded(g, x, pc, emit(g, x, M_GUARD_IS, T_OBJ, callee, -1, -1));
+    g.ins[i].imm = f;
+    return i;
+}
+/** Whether every return of the function INFO is a bare one (undefined). */
+function returnsUndefined(info: u64): bool {
+    const code = B.fi(info, B.FI_CODE);
+    for (let pc: i64 = 0; pc < B.fiInt(info, B.FI_COUNT); pc++) {
+        if (B.opOf(_mem_load(code, pc * 8)) === B.OP_RET) { return false; }
+    }
+    return true;
+}
+/** Inlines a call of the function KNOWN_INFO: its blocks join this graph, and its returns meet in a block that goes on
+ * with this frame. A constructor (CTOR_SELF >= 0, its new object) returns undefined only, so new gives the object.
+ * The caller's registers KEEP stay in its state whether live or not: what an exit's return reads (interp frameResult).
+ */
+function inlineCall(
+    g: mut Graph, x: mut Ctx, pc: i64, w: u64, base: i64, argc: i64, callee: i64, info: u64, ctorSelf: i64,
+    keep: Vec<i64>
+): void {
+    const a = B.aOf(w);
+    g.budget = g.budget - B.fiInt(info, B.FI_COUNT);
+    // The caller's state while the callee runs: the registers live after the call (the call writes A), and KEEP.
+    let regs: Vec<i64> = [];
+    for (let r: i64 = 0; r < x.nregs; r++) {
+        if (keep.includes(r)) { regs.push(regValue(g, x, r)); continue; }
+        regs.push(r !== a && pc + 1 < x.n && isLive(x.live, pc + 1, r) ? x.regs[r] : -1);
+    }
+    g.states.push({ frame: x.frame, pc, regs, parent: g.frames[x.frame].callerState, exc: false, self: x.self });
+    const cs = g.states.length - 1;
+    let self = ctorSelf;
+    if (self < 0) { self = x.regs[base + 1] < 0 ? constValue(g, V_UNDEFINED) : regValue(g, x, base + 1); }
+    g.frames.push({ info, parent: x.frame, callerState: cs, slot: x.slot + base + 2, callee, depth: x.depth + 1 });
+    const fr = g.frames.length - 1;
+    if (x.depth + 1 > g.maxDepth) { g.maxDepth = x.depth + 1; }
+    let y = new Ctx(g, fr, self);
+    y.cur = x.cur;
+    const empty = constValue(g, V_EMPTY);
+    for (let r: i64 = 0; r < y.nregs; r++) { y.regs.push(empty); }
+    // The parameters: the arguments, undefined past them (an extra argument is dropped).
+    const params = B.fiInt(info, B.FI_PARAMS);
+    for (let i: i64 = 0; i < params && i < y.nregs; i++) {
+        if (i >= argc) { y.regs[i] = constValue(g, V_UNDEFINED); continue; }
+        const v = reg(g, x, base + 2 + i);
+        y.regs[i] = g.ins[v].op === M_VITER ? regValue(g, x, base + 2 + i) : v;
+    }
+    buildFrame(g, y, 0);
+    if (g.err !== "") { return; }
+    // The returns: one value, or a phi of the values (as one type).
+    const k = newBlock(g, x.frame);
+    let ty: i64 = -1;
+    for (const v of y.retVals) { ty = ty === -1 ? tyOf(g, v) : joinTy(ty, tyOf(g, v), x.py); }
+    if (ty === T_BOOL || ty === T_WORD || ty === -1) { ty = T_VALUE; }
+    let result: i64 = -1;
+    if (ctorSelf >= 0 && y.retFrom.length > 0) {
+        for (const from of y.retFrom) { link(g, from, k); }
+        result = ctorSelf;
+    } else if (y.retFrom.length === 1) {
+        result = coerceAtEnd(g, y, y.retFrom[0], y.retVals[0], ty);
+        link(g, y.retFrom[0], k);
+    } else if (y.retFrom.length > 1) {
+        result = newIns(g, M_PHI, ty, -1, -1, -1);
+        place(g, k, result);
+        for (let i: i64 = 0; i < y.retFrom.length; i++) {
+            g.ins[result].args.push(coerceAtEnd(g, y, y.retFrom[i], y.retVals[i], ty));
+            link(g, y.retFrom[i], k);
+        }
+    } else {
+        // The callee never returns (it always throws): nothing goes on.
+        x.cur = k;
+        const d = emit(g, x, M_DEOPT, T_VOID, -1, -1, -1);
+        g.ins[d].fs = stateAt(g, x, pc);
+        x.dead = true;
+        return;
+    }
+    x.cur = k;
+    x.regs[a] = result;
+    // The callee's frame took the registers from BASE + 2: they are dead after the call.
+    for (let r = base + 1; r < x.nregs; r++) {
+        if (r !== a && !(pc + 1 < x.n && isLive(x.live, pc + 1, r))) { x.regs[r] = -1; }
+    }
+    x.stPc = -1;
+    x.st = -1;
+}
