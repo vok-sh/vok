@@ -1,0 +1,1343 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Node's internalBinding('messaging') and internalBinding('worker'): MessageChannel, MessagePort, BroadcastChannel,
+// and cross-thread Worker execution.
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import * as JS from "../host.vok";
+import {TY_FLOAT64} from "../typed.vok";
+import * as At from "../atomics.vok";
+import {S_JIT, S_GC_STRESS, S_INTERRUPT, S_HEAP_LIMIT, stInt, setStInt} from "../core.vok";
+import {atomicStore64} from "../heap.vok";
+import * as Engine from "./engine.vok";
+import * as V8 from "./v8.vok";
+import {arg, put} from "./common.vok";
+
+// ---- cross-thread message endpoints ------------------------------------------------------------------------------
+
+const EV_MESSAGE: i64 = 1;
+const EV_CLOSE: i64 = 2;
+const EV_WORKER_EXIT: i64 = 4;
+const EV_TERMINATE: i64 = 5;
+
+/** Configuration passed when booting the main thread or a Worker VM. */
+export type WorkerConfig = {
+    isWorker: bool;
+    threadId: i64;
+    threadName: string;
+    isInternal: bool;
+    envEpId: i64;
+    maxOldSpaceMb: f64;
+    execArgv: Vec<string>;
+    envMode: i64; // 0 = inherit parent copy, 1 = custom, 2 = SHARE_ENV
+    envKeys: Vec<string>;
+    envVals: Vec<string>;
+    jitMode: i64;
+    gcStress: i64;
+    slotId: i64;
+};
+
+/** Exit status and optional custom error reported when a Worker VM finishes. */
+export type WorkerExitResult = {
+    code: i64;
+    customErr: string;
+    customErrReason: string;
+};
+
+/** Returns the default WorkerConfig for the main thread. */
+export function mainWorkerConfig(): WorkerConfig {
+    return {
+        isWorker: false,
+        threadId: 0,
+        threadName: "",
+        isInternal: false,
+        envEpId: -1,
+        maxOldSpaceMb: -1.0,
+        execArgv: [],
+        envMode: 0,
+        envKeys: [],
+        envVals: [],
+        jitMode: 0,
+        gcStress: 0,
+        slotId: -1
+    };
+}
+
+type WorkerSlot = {
+    id: i64;
+    threadId: i64;
+    terminated: bool;
+    exited: bool;
+    exitCode: i64;
+    customErr: string;
+    customErrReason: string;
+    hasChildPort: bool;
+    childPort: Option<JS.IoPort>;
+    childTarget: i64;
+    childVm: u64;
+    parentPort: JS.IoPort;
+    parentTarget: i64;
+};
+
+type Endpoint = {
+    id: i64;
+    peer: i64;
+    bcName: string;
+    closed: bool;
+    peerClosed: bool;
+    started: bool;
+    queue: Vec<V8.SerializedMessage>;
+    head: i64;
+    hasTarget: bool;
+    ioPort: Option<JS.IoPort>;
+    ioTarget: i64;
+};
+
+type SharedWorkerState = {
+    nextEpId: i64;
+    endpoints: Vec<Endpoint>;
+    nextThreadId: i64;
+    nextSlotId: i64;
+    workerSlots: Vec<WorkerSlot>;
+};
+
+function sharedWorkerBox(): Task.Channel<SharedWorkerState> {
+    return At.sharedBox<SharedWorkerState>("vok.vm.worker", () => ({
+        nextEpId: 1,
+        endpoints: [],
+        nextThreadId: 1,
+        nextSlotId: 1,
+        workerSlots: []
+    }));
+}
+
+function findSlotIndex(slots: Vec<WorkerSlot>, id: i64): i64 {
+    for (const i of range(0, slots.length)) {
+        if (slots[i].id === id) { return i; }
+    }
+    return -1;
+}
+
+function allocWorkerSlot(parentPort: JS.IoPort, parentTarget: i64): { slotId: i64; threadId: i64; } {
+    const box = sharedWorkerBox();
+    let st = Task.receive(box)!;
+    const slotId = st.nextSlotId;
+    st.nextSlotId = slotId + 1;
+    const threadId = st.nextThreadId;
+    st.nextThreadId = threadId + 1;
+    st.workerSlots.push({
+        id: slotId,
+        threadId,
+        terminated: false,
+        exited: false,
+        exitCode: 0,
+        customErr: "",
+        customErrReason: "",
+        hasChildPort: false,
+        childPort: undefined,
+        childTarget: -1,
+        childVm: 0u,
+        parentPort,
+        parentTarget
+    });
+    const _put = Task.send(box, st);
+    return { slotId, threadId };
+}
+
+function attachWorkerChild(slotId: i64, childPort: JS.IoPort, childTarget: i64, vm: u64): bool {
+    let alreadyTerminated = false;
+    const box = sharedWorkerBox();
+    let st = Task.receive(box)!;
+    const idx = findSlotIndex(st.workerSlots, slotId);
+    if (idx >= 0) {
+        let sl = st.workerSlots[idx];
+        sl.childPort = Option.some(childPort);
+        sl.childTarget = childTarget;
+        sl.childVm = vm;
+        sl.hasChildPort = true;
+        alreadyTerminated = sl.terminated;
+        if (alreadyTerminated && vm !== 0u) {
+            atomicStore64(vm + u64(S_INTERRUPT), 1u, 3);
+        }
+        st.workerSlots[idx] = sl;
+    }
+    const _put = Task.send(box, st);
+    return alreadyTerminated;
+}
+
+/** Clears the child VM pointer from a finishing worker slot before retiring its VM state. */
+export function detachWorkerChild(slotId: i64): void {
+    if (slotId < 0) { return; }
+    const box = sharedWorkerBox();
+    let st = Task.receive(box)!;
+    const idx = findSlotIndex(st.workerSlots, slotId);
+    if (idx >= 0) {
+        let sl = st.workerSlots[idx];
+        sl.childVm = 0u;
+        sl.hasChildPort = false;
+        sl.childPort = undefined;
+        st.workerSlots[idx] = sl;
+    }
+    const _put = Task.send(box, st);
+}
+
+function requestWorkerTerminate(slotId: i64): void {
+    let cp: Option<JS.IoPort> = undefined;
+    let ct: i64 = -1;
+    let cvm: u64 = 0u;
+    const box = sharedWorkerBox();
+    let st = Task.receive(box)!;
+    const idx = findSlotIndex(st.workerSlots, slotId);
+    if (idx >= 0) {
+        let sl = st.workerSlots[idx];
+        sl.terminated = true;
+        if (sl.childVm !== 0u && !sl.exited) {
+            cvm = sl.childVm;
+            atomicStore64(cvm + u64(S_INTERRUPT), 1u, 3);
+        }
+        if (sl.hasChildPort && !sl.exited) {
+            cp = sl.childPort;
+            ct = sl.childTarget;
+        }
+        st.workerSlots[idx] = sl;
+    }
+    const _put = Task.send(box, st);
+    if (cvm !== 0u) { At.wakeVmWaiters(cvm); }
+    if (cp !== undefined) {
+        const sent = JS.post(cp!, { target: ct, kind: EV_TERMINATE, n: slotId, data: b"" });
+    }
+}
+
+function finishWorkerSlot(slotId: i64, res: WorkerExitResult): void {
+    let pp: Option<JS.IoPort> = undefined;
+    let pt: i64 = -1;
+    const box = sharedWorkerBox();
+    let st = Task.receive(box)!;
+    const idx = findSlotIndex(st.workerSlots, slotId);
+    if (idx >= 0) {
+        let sl = st.workerSlots[idx];
+        sl.exited = true;
+        sl.exitCode = sl.terminated ? 1 : res.code;
+        sl.customErr = res.customErr;
+        sl.customErrReason = res.customErrReason;
+        pp = Option.some(sl.parentPort);
+        pt = sl.parentTarget;
+        st.workerSlots[idx] = sl;
+    }
+    const _put = Task.send(box, st);
+    if (pp !== undefined) {
+        const sent = JS.post(pp!, { target: pt, kind: EV_WORKER_EXIT, n: slotId, data: b"" });
+    }
+}
+
+function takeWorkerSlotExit(slotId: i64): WorkerExitResult {
+    let res: WorkerExitResult = { code: 0, customErr: "", customErrReason: "" };
+    const box = sharedWorkerBox();
+    let st = Task.receive(box)!;
+    let kept: Vec<WorkerSlot> = [];
+    for (const sl of st.workerSlots) {
+        if (sl.id === slotId) {
+            res = { code: sl.exitCode, customErr: sl.customErr, customErrReason: sl.customErrReason };
+        } else {
+            kept.push(sl);
+        }
+    }
+    st.workerSlots = kept;
+    const _put = Task.send(box, st);
+    return res;
+}
+
+function findEpIndex(eps: Vec<Endpoint>, id: i64): i64 {
+    for (const i of range(0, eps.length)) {
+        if (eps[i].id === id) { return i; }
+    }
+    return -1;
+}
+
+/** Allocates a pair of entangled endpoints (for MessageChannel or Worker env port). */
+export function newEndpointPair(): { a: i64; b: i64; } {
+    const box = sharedWorkerBox();
+    let st = Task.receive(box)!;
+    const idA = st.nextEpId;
+    const idB = idA + 1;
+    st.nextEpId = idA + 2;
+    st.endpoints.push({
+        id: idA, peer: idB, bcName: "", closed: false, peerClosed: false, started: false,
+        queue: [], head: 0, hasTarget: false, ioPort: undefined, ioTarget: -1
+    });
+    st.endpoints.push({
+        id: idB, peer: idA, bcName: "", closed: false, peerClosed: false, started: false,
+        queue: [], head: 0, hasTarget: false, ioPort: undefined, ioTarget: -1
+    });
+    const _put = Task.send(box, st);
+    return { a: idA, b: idB };
+}
+
+function newBroadcastEndpoint(name: string): i64 {
+    const box = sharedWorkerBox();
+    let st = Task.receive(box)!;
+    const id = st.nextEpId;
+    st.nextEpId = id + 1;
+    st.endpoints.push({
+        id, peer: -1, bcName: name, closed: false, peerClosed: false, started: false,
+        queue: [], head: 0, hasTarget: false, ioPort: undefined, ioTarget: -1
+    });
+    const _put = Task.send(box, st);
+    return id;
+}
+
+function attachEndpoint(id: i64, ioPort: JS.IoPort, ioTarget: i64): void {
+    const box = sharedWorkerBox();
+    let st = Task.receive(box)!;
+    const idx = findEpIndex(st.endpoints, id);
+    if (idx >= 0) {
+        let ep = st.endpoints[idx];
+        ep.ioPort = Option.some(ioPort);
+        ep.ioTarget = ioTarget;
+        ep.hasTarget = true;
+        st.endpoints[idx] = ep;
+    }
+    const _put = Task.send(box, st);
+}
+
+function detachEndpointForTransfer(id: i64): void {
+    const box = sharedWorkerBox();
+    let st = Task.receive(box)!;
+    const idx = findEpIndex(st.endpoints, id);
+    if (idx >= 0) {
+        let ep = st.endpoints[idx];
+        ep.hasTarget = false;
+        ep.ioPort = undefined;
+        ep.started = false;
+        st.endpoints[idx] = ep;
+    }
+    const _put = Task.send(box, st);
+}
+
+function startEndpoint(id: i64): void {
+    let wakePort: Option<JS.IoPort> = undefined;
+    let wakeTarget: i64 = -1;
+    const box = sharedWorkerBox();
+    let st = Task.receive(box)!;
+    const idx = findEpIndex(st.endpoints, id);
+    if (idx >= 0) {
+        let ep = st.endpoints[idx];
+        if (!ep.closed) {
+            ep.started = true;
+            if (ep.hasTarget) {
+                wakePort = ep.ioPort;
+                wakeTarget = ep.ioTarget;
+            }
+            st.endpoints[idx] = ep;
+        }
+    }
+    const _put = Task.send(box, st);
+    if (wakePort !== undefined) {
+        const sent = JS.post(wakePort!, { target: wakeTarget, kind: EV_MESSAGE, n: id, data: b"" });
+    }
+}
+
+function stopEndpoint(id: i64): void {
+    const box = sharedWorkerBox();
+    let st = Task.receive(box)!;
+    const idx = findEpIndex(st.endpoints, id);
+    if (idx >= 0) {
+        let ep = st.endpoints[idx];
+        ep.started = false;
+        st.endpoints[idx] = ep;
+    }
+    const _put = Task.send(box, st);
+}
+
+function closeEndpoint(id: i64): void {
+    let selfPort: Option<JS.IoPort> = undefined;
+    let selfTarget: i64 = -1;
+    let peerId: i64 = -1;
+    let peerPort: Option<JS.IoPort> = undefined;
+    let peerTarget: i64 = -1;
+    let dropped: Vec<V8.SerializedMessage> = [];
+    const box = sharedWorkerBox();
+    let st = Task.receive(box)!;
+    const idx = findEpIndex(st.endpoints, id);
+    if (idx >= 0) {
+        let ep = st.endpoints[idx];
+        if (!ep.closed) {
+            ep.closed = true;
+            ep.started = false;
+            dropped = ep.head > 0 ? ep.queue.slice(ep.head, ep.queue.length) : ep.queue;
+            ep.queue = [];
+            ep.head = 0;
+            if (ep.hasTarget) {
+                selfPort = ep.ioPort;
+                selfTarget = ep.ioTarget;
+            }
+            const pid = ep.peer;
+            st.endpoints[idx] = ep;
+            let peerDead = pid < 0;
+            if (pid >= 0) {
+                const pIdx = findEpIndex(st.endpoints, pid);
+                if (pIdx >= 0) {
+                    let pep = st.endpoints[pIdx];
+                    pep.peerClosed = true;
+                    if (!pep.closed && pep.started && pep.hasTarget) {
+                        peerId = pid;
+                        peerPort = pep.ioPort;
+                        peerTarget = pep.ioTarget;
+                    }
+                    peerDead = pep.closed;
+                    st.endpoints[pIdx] = pep;
+                } else {
+                    peerDead = true;
+                }
+            }
+            if (peerDead) {
+                let kept: Vec<Endpoint> = [];
+                for (const item of st.endpoints) {
+                    if (item.id !== id && item.id !== pid) { kept.push(item); }
+                }
+                st.endpoints = kept;
+            }
+        }
+    }
+    const _put = Task.send(box, st);
+    for (const m of dropped) {
+        for (const tpid of m.ports) { closeEndpoint(tpid); }
+        V8.releaseMessage(m);
+    }
+    if (selfPort !== undefined) {
+        const sent = JS.post(selfPort!, { target: selfTarget, kind: EV_CLOSE, n: id, data: b"" });
+    }
+    if (peerPort !== undefined) {
+        const sent = JS.post(peerPort!, { target: peerTarget, kind: EV_MESSAGE, n: peerId, data: b"" });
+    }
+}
+
+function enqueueMessage(fromId: i64, msg: V8.SerializedMessage): bool {
+    let wakes: Vec<{ id: i64; port: JS.IoPort; target: i64; }> = [];
+    let posted = false;
+    let delivered = false;
+    const box = sharedWorkerBox();
+    let st = Task.receive(box)!;
+    const idx = findEpIndex(st.endpoints, fromId);
+    if (idx >= 0) {
+        const ep = st.endpoints[idx];
+        if (!ep.closed) {
+            posted = true;
+            if (ep.bcName !== "") {
+                for (const i of range(0, st.endpoints.length)) {
+                    let other = st.endpoints[i];
+                    if (other.id !== ep.id && !other.closed && other.bcName === ep.bcName) {
+                        V8.retainMessage(msg);
+                        other.queue.push(msg);
+                        delivered = true;
+                        st.endpoints[i] = other;
+                        if (other.started && other.hasTarget && other.ioPort !== undefined) {
+                            wakes.push({ id: other.id, port: other.ioPort!, target: other.ioTarget });
+                        }
+                    }
+                }
+            } else if (ep.peer >= 0) {
+                const pIdx = findEpIndex(st.endpoints, ep.peer);
+                if (pIdx >= 0) {
+                    let pep = st.endpoints[pIdx];
+                    if (!pep.closed) {
+                        V8.retainMessage(msg);
+                        pep.queue.push(msg);
+                        delivered = true;
+                        st.endpoints[pIdx] = pep;
+                        if (pep.started && pep.hasTarget && pep.ioPort !== undefined) {
+                            wakes.push({ id: pep.id, port: pep.ioPort!, target: pep.ioTarget });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const _put = Task.send(box, st);
+    if (!delivered) {
+        for (const tpid of msg.ports) { closeEndpoint(tpid); }
+    }
+    V8.releaseMessage(msg);
+    for (const w of wakes) {
+        const sent = JS.post(w.port, { target: w.target, kind: EV_MESSAGE, n: w.id, data: b"" });
+    }
+    return posted;
+}
+
+function popOneMessage(id: i64): { msg: Option<V8.SerializedMessage>; peerClosed: bool; } {
+    const box = sharedWorkerBox();
+    let st = Task.receive(box)!;
+    const idx = findEpIndex(st.endpoints, id);
+    if (idx < 0) {
+        const _put = Task.send(box, st);
+        return { msg: undefined, peerClosed: false };
+    }
+    let ep = st.endpoints[idx];
+    const pc = ep.peerClosed;
+    if (ep.closed || ep.head >= ep.queue.length) {
+        const _put = Task.send(box, st);
+        return { msg: undefined, peerClosed: pc };
+    }
+    const msg = ep.queue[ep.head];
+    ep.head += 1;
+    if (ep.head >= ep.queue.length) {
+        ep.queue = [];
+        ep.head = 0;
+    } else if (ep.head >= 64 && ep.head * 2 >= ep.queue.length) {
+        ep.queue = ep.queue.slice(ep.head, ep.queue.length);
+        ep.head = 0;
+    }
+    st.endpoints[idx] = ep;
+    const _put = Task.send(box, st);
+    return { msg: Option.some(msg), peerClosed: pc };
+}
+
+function endpointPeer(id: i64): i64 {
+    const box = sharedWorkerBox();
+    const st = Task.receive(box)!;
+    const idx = findEpIndex(st.endpoints, id);
+    const p = idx >= 0 ? st.endpoints[idx].peer : -1;
+    const _put = Task.send(box, st);
+    return p;
+}
+
+function isEndpointStarted(id: i64): bool {
+    const box = sharedWorkerBox();
+    const st = Task.receive(box)!;
+    const idx = findEpIndex(st.endpoints, id);
+    const ok = idx >= 0 && st.endpoints[idx].started && !st.endpoints[idx].closed;
+    const _put = Task.send(box, st);
+    return ok;
+}
+
+// ---- per-VM messaging state --------------------------------------------------------------------------------------
+
+type PortBinding = {
+    epId: i64;
+    obj: JS.JsValue;
+    refed: bool;
+    closed: bool;
+    isBroadcast: bool;
+};
+
+type WorkerHandle = {
+    slotId: i64;
+    threadId: i64;
+    handleObj: JS.JsValue;
+    envPortObj: JS.JsValue;
+    config: WorkerConfig;
+    started: bool;
+    exited: bool;
+    wantsRef: bool;
+    reffed: bool;
+};
+
+/** Per-VM worker_threads and MessagePort binding state. */
+export type VmState = {
+    nodeState: Ref<Engine.NodeState>;
+    portProto: JS.JsValue;
+    portCtor: JS.JsValue;
+    channelCtor: JS.JsValue;
+    workerCtor: JS.JsValue;
+    portMark: JS.JsValue;
+    envPortObj: JS.JsValue;
+    envEpId: i64;
+    selfSlotId: i64;
+    ioTarget: i64;
+    ports: Vec<PortBinding>;
+    workers: Vec<WorkerHandle>;
+    spawnFn: (cfg: WorkerConfig) => WorkerExitResult;
+};
+
+function vmRoots(ws: Ref<VmState>): Vec<JS.JsValue> {
+    const s = Memory.load(ws);
+    let out: Vec<JS.JsValue> = [s.portProto, s.portCtor, s.channelCtor, s.workerCtor, s.portMark, s.envPortObj];
+    for (const p of s.ports) { out.push(p.obj); }
+    for (const wk of s.workers) { out.push(wk.handleObj); out.push(wk.envPortObj); }
+    return out;
+}
+
+/** Closes all open endpoints and terminates any child workers belonging to a finishing VM. */
+export function closeVmEndpoints(ws: Ref<VmState>, vm: u64): void {
+    At.wakeVmWaiters(vm);
+    const snap = Memory.load(ws);
+    for (const wk of snap.workers) {
+        if (wk.started && !wk.exited) { requestWorkerTerminate(wk.slotId); }
+    }
+    for (const p of snap.ports) {
+        if (!p.closed) { closeEndpoint(p.epId); }
+    }
+    Memory.update(ws, (s: mut VmState) => { s.ports = []; return 0; });
+}
+
+function findBindingByObj(ws: Ref<VmState>, obj: JS.JsValue): i64 {
+    const bits = JS.bits(obj);
+    const ports = Memory.load(ws).ports;
+    for (const i of range(0, ports.length)) {
+        if (JS.bits(ports[i].obj) === bits) { return i; }
+    }
+    return -1;
+}
+
+function findBindingByEp(ws: Ref<VmState>, epId: i64): i64 {
+    const ports = Memory.load(ws).ports;
+    for (const i of range(0, ports.length)) {
+        if (ports[i].epId === epId) { return i; }
+    }
+    return -1;
+}
+
+function setPortRef(heap: mut JS.Heap, ws: Ref<VmState>, idx: i64, on: bool): void {
+    const delta = Memory.update(ws, (s: mut VmState) => {
+        if (idx < 0 || idx >= s.ports.length) { return 0; }
+        let p = s.ports[idx];
+        if (p.closed || p.refed === on) { return 0; }
+        p.refed = on;
+        s.ports[idx] = p;
+        return on ? 1 : -1;
+    });
+    if (delta !== 0) { JS.ioRef(heap, delta); }
+}
+
+function throwDataClone(heap: mut JS.Heap, state: Ref<Engine.NodeState>, message: string): JS.JsValue throws string {
+    if (message.startsWith("DataCloneError: ")) {
+        const text = message.byteSlice(16, message.byteLength);
+        const klass = JS.get(heap, Engine.contextExports(state), JS.key(heap, "DOMException"));
+        if (JS.isCallable(heap, klass)) {
+            const s1 = JS.stringValue(heap, text); const s2 = JS.stringValue(heap, "DataCloneError"); const err = JS.construct(heap, klass, [s1, s2], klass);
+            return JS.throwValue(heap, err);
+        }
+    }
+    throw message;
+}
+
+/** Creates a JS MessagePort wrapping endpoint EP_ID in HEAP and runs its [oninit] hook if defined. */
+export function wrapEndpoint(
+    heap: mut JS.Heap, ws: Ref<VmState>, epId: i64, isBroadcast: bool
+): JS.JsValue throws string {
+    const s = Memory.load(ws);
+    const obj = JS.newObject(heap, s.portProto);
+    const mark = JS.protect(heap, [obj]);
+    try {
+        const tagged = JS.defineData(heap, obj, s.portMark, JS.numberValue(f64(epId)));
+        attachEndpoint(epId, JS.ioPort(heap), s.ioTarget);
+        Memory.update(ws, (st: mut VmState) => {
+            st.ports.push({ epId, obj, refed: true, closed: false, isBroadcast });
+            return 0;
+        });
+        JS.ioRef(heap, 1);
+        const syms = JS.binding(heap, "symbols");
+        if (JS.tag(syms) === JS.OBJECT) {
+            const oninitSym = JS.get(heap, syms, JS.key(heap, "oninit"));
+            if (JS.tag(oninitSym) === JS.SYMBOL) {
+                const fn = JS.get(heap, obj, oninitSym);
+                if (JS.isCallable(heap, fn)) {
+                    const ran = JS.call(heap, fn, obj, []);
+                }
+            }
+        }
+        return obj;
+    } finally { JS.release(heap, mark); }
+}
+
+function emitOne(heap: mut JS.Heap, ws: Ref<VmState>, portObj: JS.JsValue, msg: V8.SerializedMessage): void throws string {
+    const s = Memory.load(ws);
+    const emitFn = JS.get(heap, Engine.contextExports(s.nodeState), JS.key(heap, "emitMessage"));
+    if (!JS.isCallable(heap, emitFn)) { V8.releaseMessage(msg); return; }
+    const mark = JS.protect(heap, [portObj, emitFn]);
+    try {
+        let failed = false;
+        let value = JS.undefinedValue();
+        let ports: Vec<JS.JsValue> = [];
+        try {
+            const dec = V8.deserializeMessage(heap, msg, (h: mut JS.Heap, id: i64) => {
+                return wrapEndpoint(h, ws, id, false);
+            });
+            value = dec.value;
+            ports = dec.ports;
+        } catch {
+            failed = true;
+        }
+        const m1 = JS.protect(heap, [value, ...ports]);
+        try {
+            const portsArr = JS.newArray(heap, ports);
+            const typeStr = JS.stringValue(heap, failed ? "messageerror" : "message");
+            const m2 = JS.protect(heap, [portsArr, typeStr]);
+            try {
+                const ran = JS.call(heap, emitFn, portObj, [value, portsArr, typeStr]);
+                const ns = Memory.load(s.nodeState);
+                if (ns.workerExited || ns.workerTerminated) { throw Engine.WORKER_EXIT_SENTINEL; }
+            } catch (e) {
+                const ns = Memory.load(s.nodeState);
+                if (ns.workerExited || ns.workerTerminated) { throw e; }
+                const err = JS.caught(heap, e);
+                const handled = Engine.fatalException(heap, err, false);
+            } finally { JS.release(heap, m2); }
+        } finally { JS.release(heap, m1); }
+    } finally {
+        V8.releaseMessage(msg);
+        JS.release(heap, mark);
+    }
+}
+
+function drainPortObj(heap: mut JS.Heap, ws: Ref<VmState>, portObj: JS.JsValue, onlyIfStarted: bool): void throws string {
+    const idx = findBindingByObj(ws, portObj);
+    if (idx < 0) { return; }
+    const b = Memory.load(ws).ports[idx];
+    if (b.closed) { return; }
+    const epId = b.epId;
+    while (true) {
+        const curIdx = findBindingByEp(ws, epId);
+        if (curIdx < 0 || Memory.load(ws).ports[curIdx].closed) { break; }
+        if (onlyIfStarted && !isEndpointStarted(epId)) { break; }
+        const popped = popOneMessage(epId);
+        if (popped.msg === undefined) {
+            if (popped.peerClosed) { closeEndpoint(epId); }
+            break;
+        }
+        emitOne(heap, ws, portObj, popped.msg!);
+        const ns = Memory.load(Memory.load(ws).nodeState);
+        if (ns.workerExited || ns.workerTerminated) { throw Engine.WORKER_EXIT_SENTINEL; }
+    }
+}
+
+function fireClose(heap: mut JS.Heap, ws: Ref<VmState>, epId: i64): void throws string {
+    const idx = findBindingByEp(ws, epId);
+    if (idx < 0) { return; }
+    let portObj = JS.undefinedValue();
+    let wasRefed = false;
+    Memory.update(ws, (s: mut VmState) => {
+        let kept: Vec<PortBinding> = [];
+        for (const p of s.ports) {
+            if (p.epId === epId) {
+                portObj = p.obj;
+                wasRefed = p.refed;
+            } else {
+                kept.push(p);
+            }
+        }
+        s.ports = kept;
+        return 0;
+    });
+    if (wasRefed) { JS.ioRef(heap, -1); }
+    if (JS.tag(portObj) !== JS.OBJECT) { return; }
+    const mark = JS.protect(heap, [portObj]);
+    try {
+        const syms = JS.binding(heap, "symbols");
+        if (JS.tag(syms) === JS.OBJECT) {
+            const sym = JS.get(heap, syms, JS.key(heap, "handle_onclose"));
+            if (JS.tag(sym) === JS.SYMBOL) {
+                const fn = JS.get(heap, portObj, sym);
+                if (JS.isCallable(heap, fn)) {
+                    const ran = JS.call(heap, fn, portObj, []);
+                }
+            }
+        }
+    } finally { JS.release(heap, mark); }
+}
+
+function handleIoEvent(heap: mut JS.Heap, ws: Ref<VmState>, kind: i64, n: i64, data: bytes): void throws string {
+    if (kind === EV_MESSAGE) {
+        const idx = findBindingByEp(ws, n);
+        if (idx < 0) { return; }
+        const portObj = Memory.load(ws).ports[idx].obj;
+        drainPortObj(heap, ws, portObj, true);
+        return;
+    }
+    if (kind === EV_CLOSE) {
+        fireClose(heap, ws, n);
+        return;
+    }
+    if (kind === EV_TERMINATE) {
+        const nsRef = Memory.load(ws).nodeState;
+        Memory.update(nsRef, (s: mut Engine.NodeState) => {
+            s.workerTerminated = true;
+            s.workerExitCode = 1;
+            return 0;
+        });
+        throw Engine.WORKER_EXIT_SENTINEL;
+    }
+    if (kind === EV_WORKER_EXIT) {
+        handleWorkerExitEvent(heap, ws, n);
+    }
+}
+
+function handleWorkerExitEvent(heap: mut JS.Heap, ws: Ref<VmState>, slotId: i64): void throws string {
+    let handleObj = JS.undefinedValue();
+    let wasReffed = false;
+    Memory.update(ws, (s: mut VmState) => {
+        let kept: Vec<WorkerHandle> = [];
+        for (const wk of s.workers) {
+            if (wk.slotId === slotId) {
+                handleObj = wk.handleObj;
+                wasReffed = wk.reffed;
+            } else {
+                kept.push(wk);
+            }
+        }
+        s.workers = kept;
+        return 0;
+    });
+    if (wasReffed) { JS.ioRef(heap, -1); }
+    const exit = takeWorkerSlotExit(slotId);
+    if (JS.tag(handleObj) !== JS.OBJECT) { return; }
+    const mark = JS.protect(heap, [handleObj]);
+    try {
+        const onexit = JS.get(heap, handleObj, JS.key(heap, "onexit"));
+        if (JS.isCallable(heap, onexit)) {
+            const codeVal = JS.numberValue(f64(exit.code));
+            const errVal = exit.customErr !== "" ? JS.stringValue(heap, exit.customErr) : JS.undefinedValue();
+            const reasonVal = exit.customErrReason !== "" ? JS.stringValue(heap, exit.customErrReason) : JS.undefinedValue();
+            const m2 = JS.protect(heap, [onexit, errVal, reasonVal]);
+            try {
+                const ran = JS.call(heap, onexit, handleObj, [codeVal, errVal, reasonVal]);
+                const ns = Memory.load(Memory.load(ws).nodeState);
+                if (ns.workerExited || ns.workerTerminated) { throw Engine.WORKER_EXIT_SENTINEL; }
+            } catch (e) {
+                const ns = Memory.load(Memory.load(ws).nodeState);
+                if (ns.workerExited || ns.workerTerminated) { throw e; }
+                const err = JS.caught(heap, e);
+                const handled = Engine.fatalException(heap, err, false);
+            } finally { JS.release(heap, m2); }
+        }
+    } finally { JS.release(heap, mark); }
+}
+
+// ---- internalBinding('messaging') and ('worker') installation ----------------------------------------------------
+
+function bindPortMethods(heap: mut JS.Heap, ws: Ref<VmState>, portProto: JS.JsValue): void throws string {
+    const postMessage = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        const idx = findBindingByObj(ws, receiver);
+        if (idx < 0) { return JS.undefinedValue(); }
+        const b = Memory.load(ws).ports[idx];
+        if (b.closed) { return b.isBroadcast ? JS.undefinedValue() : JS.undefinedValue(); }
+        const value = arg(args, 0);
+        const listArg = arg(args, 1);
+        let transfer: Vec<JS.JsValue> = [];
+        if (!JS.isNullish(listArg)) {
+            transfer = JS.listOf(h, listArg);
+        }
+        const s = Memory.load(ws);
+        const selfEpId = b.epId;
+        const selfPeerId = endpointPeer(selfEpId);
+        let msg: V8.SerializedMessage = { data: b"", buffers: [], shareds: [], ports: [] };
+        try {
+            msg = V8.serializeMessage(h, value, transfer, s.portMark, (h2: mut JS.Heap, pObj: JS.JsValue) => {
+                const pIdx = findBindingByObj(ws, pObj);
+                if (pIdx < 0) { throw "DataCloneError: MessagePort is closed or already transferred."; }
+                const pb = Memory.load(ws).ports[pIdx];
+                if (pb.closed) { throw "DataCloneError: MessagePort is closed or already transferred."; }
+                if (pb.epId === selfEpId || pb.epId === selfPeerId) {
+                    throw "DataCloneError: Cannot transfer a MessagePort to itself.";
+                }
+                const transferredEpId = pb.epId;
+                setPortRef(h2, ws, pIdx, false);
+                Memory.update(ws, (st: mut VmState) => {
+                    let kept: Vec<PortBinding> = [];
+                    for (const item of st.ports) {
+                        if (item.epId !== transferredEpId) { kept.push(item); }
+                    }
+                    st.ports = kept;
+                    return 0;
+                });
+                detachEndpointForTransfer(transferredEpId);
+                return transferredEpId;
+            });
+        } catch (e) {
+            return throwDataClone(h, s.nodeState, e);
+        }
+        const ok = enqueueMessage(selfEpId, msg);
+        if (b.isBroadcast) { return ok ? JS.booleanValue(true) : JS.undefinedValue(); }
+        return JS.undefinedValue();
+    };
+    const start = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        const idx = findBindingByObj(ws, receiver);
+        if (idx >= 0 && !Memory.load(ws).ports[idx].closed) {
+            startEndpoint(Memory.load(ws).ports[idx].epId);
+        }
+        return JS.undefinedValue();
+    };
+    const close = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        const idx = findBindingByObj(ws, receiver);
+        if (idx < 0) { return JS.undefinedValue(); }
+        let epId: i64 = -1;
+        let delta: i64 = 0;
+        Memory.update(ws, (st: mut VmState) => {
+            if (idx < st.ports.length) {
+                let p = st.ports[idx];
+                if (!p.closed) {
+                    epId = p.epId;
+                    p.closed = true;
+                    if (!p.refed) {
+                        p.refed = true;
+                        delta = 1;
+                    }
+                    st.ports[idx] = p;
+                }
+            }
+            return 0;
+        });
+        if (epId < 0) { return JS.undefinedValue(); }
+        if (delta !== 0) { JS.ioRef(h, delta); }
+        closeEndpoint(epId);
+        return JS.undefinedValue();
+    };
+    const ref = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        const idx = findBindingByObj(ws, receiver);
+        if (idx >= 0) { setPortRef(h, ws, idx, true); }
+        return JS.undefinedValue();
+    };
+    const unref = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        const idx = findBindingByObj(ws, receiver);
+        if (idx >= 0) { setPortRef(h, ws, idx, false); }
+        return JS.undefinedValue();
+    };
+    const hasRef = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        const idx = findBindingByObj(ws, receiver);
+        if (idx < 0) { return JS.undefinedValue(); }
+        const b = Memory.load(ws).ports[idx];
+        if (b.closed) { return JS.undefinedValue(); }
+        return JS.booleanValue(b.refed);
+    };
+    JS.nativeMethod(heap, portProto, "postMessage", 2, postMessage);
+    JS.nativeMethod(heap, portProto, "start", 0, start);
+    JS.nativeMethod(heap, portProto, "close", 0, close);
+    JS.nativeMethod(heap, portProto, "ref", 0, ref);
+    JS.nativeMethod(heap, portProto, "unref", 0, unref);
+    JS.nativeMethod(heap, portProto, "hasRef", 0, hasRef);
+}
+
+// ---- Worker class and internalBinding('worker') ------------------------------------------------------------------
+
+function findWorkerIndex(ws: Ref<VmState>, obj: JS.JsValue): i64 {
+    const bits = JS.bits(obj);
+    const workers = Memory.load(ws).workers;
+    for (const i of range(0, workers.length)) {
+        if (JS.bits(workers[i].handleObj) === bits) { return i; }
+    }
+    return -1;
+}
+
+function float64ArrayOf(heap: mut JS.Heap, vals: Vec<f64>): JS.JsValue throws string {
+    const arr = JS.typedArray(heap, TY_FLOAT64, 4);
+    const mark = JS.protect(heap, [arr]);
+    try {
+        for (const i of range(0, 4)) {
+            const v = i < vals.length ? vals[i] : -1.0;
+            const ok = JS.set(heap, arr, JS.numberValue(f64(i)), JS.numberValue(v), true);
+        }
+        return arr;
+    } finally { JS.release(heap, mark); }
+}
+
+function snapshotEnvObject(
+    heap: mut JS.Heap, obj: JS.JsValue
+): { keys: Vec<string>; vals: Vec<string>; } throws string {
+    let keys: Vec<string> = [];
+    let vals: Vec<string> = [];
+    if (JS.tag(obj) !== JS.OBJECT) { return { keys, vals }; }
+    const mark = JS.protect(heap, [obj]);
+    try {
+        const rawKeys = JS.objectKeys(heap, obj);
+        const km = JS.protect(heap, rawKeys);
+        try {
+            for (const k of rawKeys) {
+                const kStr = JS.text(heap, JS.toString(heap, k));
+                const v = JS.get(heap, obj, k);
+                if (!JS.isUndefined(v)) {
+                    const vStr = JS.text(heap, JS.toString(heap, v));
+                    keys.push(kStr);
+                    vals.push(vStr);
+                }
+            }
+        } finally { JS.release(heap, km); }
+    } finally { JS.release(heap, mark); }
+    return { keys, vals };
+}
+
+function readExecArgv(heap: mut JS.Heap, state: Ref<Engine.NodeState>, val: JS.JsValue): Vec<string> throws string {
+    let src = val;
+    if (JS.isNullish(src)) {
+        const proc = Memory.load(state).process;
+        src = JS.get(heap, proc, JS.key(heap, "execArgv"));
+    }
+    let out: Vec<string> = [];
+    if (JS.tag(src) === JS.OBJECT) {
+        const items = JS.listOf(heap, src);
+        const mark = JS.protect(heap, items);
+        try {
+            for (const it of items) {
+                out.push(JS.text(heap, JS.toString(heap, it)));
+            }
+        } finally { JS.release(heap, mark); }
+    }
+    return out;
+}
+
+function readMaxOldSpaceMb(heap: mut JS.Heap, val: JS.JsValue): f64 throws string {
+    if (JS.tag(val) !== JS.OBJECT) { return -1.0; }
+    const v = JS.get(heap, val, JS.numberValue(1.0));
+    return JS.isUndefined(v) ? -1.0 : JS.toNumber(heap, v);
+}
+
+function bindWorkerMethods(heap: mut JS.Heap, ws: Ref<VmState>, proto: JS.JsValue): void throws string {
+    const startThread = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        const idx = findWorkerIndex(ws, receiver);
+        if (idx < 0) { return JS.undefinedValue(); }
+        let shouldSpawn = false;
+        let addRef = false;
+        let cfg = mainWorkerConfig();
+        let spawnFn = Memory.load(ws).spawnFn;
+        Memory.update(ws, (s: mut VmState) => {
+            if (idx < s.workers.length) {
+                let wk = s.workers[idx];
+                if (!wk.started && !wk.exited) {
+                    wk.started = true;
+                    shouldSpawn = true;
+                    cfg = wk.config;
+                    if (wk.wantsRef && !wk.reffed) {
+                        wk.reffed = true;
+                        addRef = true;
+                    }
+                    s.workers[idx] = wk;
+                }
+            }
+            return 0;
+        });
+        if (addRef) { JS.ioRef(h, 1); }
+        if (shouldSpawn) {
+            const runCfg = cfg;
+            const runner = spawnFn;
+            const bg = Task.spawn(() => {
+                const res = runner(runCfg);
+                finishWorkerSlot(runCfg.slotId, res);
+                return 0;
+            });
+        }
+        return JS.undefinedValue();
+    };
+    const stopThread = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        const idx = findWorkerIndex(ws, receiver);
+        if (idx < 0) { return JS.undefinedValue(); }
+        const slotId = Memory.load(ws).workers[idx].slotId;
+        requestWorkerTerminate(slotId);
+        return JS.undefinedValue();
+    };
+    const ref = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        const idx = findWorkerIndex(ws, receiver);
+        if (idx < 0) { return JS.undefinedValue(); }
+        const delta = Memory.update(ws, (s: mut VmState) => {
+            let wk = s.workers[idx];
+            wk.wantsRef = true;
+            if (wk.started && !wk.exited && !wk.reffed) {
+                wk.reffed = true;
+                s.workers[idx] = wk;
+                return 1;
+            }
+            s.workers[idx] = wk;
+            return 0;
+        });
+        if (delta !== 0) { JS.ioRef(h, delta); }
+        return JS.undefinedValue();
+    };
+    const unref = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        const idx = findWorkerIndex(ws, receiver);
+        if (idx < 0) { return JS.undefinedValue(); }
+        const delta = Memory.update(ws, (s: mut VmState) => {
+            let wk = s.workers[idx];
+            wk.wantsRef = false;
+            if (wk.reffed) {
+                wk.reffed = false;
+                s.workers[idx] = wk;
+                return -1;
+            }
+            s.workers[idx] = wk;
+            return 0;
+        });
+        if (delta !== 0) { JS.ioRef(h, delta); }
+        return JS.undefinedValue();
+    };
+    const hasRef = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        const idx = findWorkerIndex(ws, receiver);
+        if (idx < 0) { return JS.booleanValue(false); }
+        const wk = Memory.load(ws).workers[idx];
+        return JS.booleanValue(wk.wantsRef && !wk.exited);
+    };
+    const getLimits = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        const idx = findWorkerIndex(ws, receiver);
+        const maxOld = idx < 0 ? -1.0 : Memory.load(ws).workers[idx].config.maxOldSpaceMb;
+        return float64ArrayOf(h, [-1.0, maxOld, -1.0, -1.0]);
+    };
+    const loopStart = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        return JS.numberValue(-1.0);
+    };
+    const loopIdle = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        return JS.numberValue(0.0);
+    };
+    const emptyObj = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        return JS.newPlain(h);
+    };
+    JS.nativeMethod(heap, proto, "startThread", 0, startThread);
+    JS.nativeMethod(heap, proto, "stopThread", 0, stopThread);
+    JS.nativeMethod(heap, proto, "ref", 0, ref);
+    JS.nativeMethod(heap, proto, "unref", 0, unref);
+    JS.nativeMethod(heap, proto, "hasRef", 0, hasRef);
+    JS.nativeMethod(heap, proto, "getResourceLimits", 0, getLimits);
+    JS.nativeMethod(heap, proto, "loopStartTime", 0, loopStart);
+    JS.nativeMethod(heap, proto, "loopIdleTime", 0, loopIdle);
+    JS.nativeMethod(heap, proto, "getHeapStatistics", 0, emptyObj);
+    JS.nativeMethod(heap, proto, "cpuUsage", 0, emptyObj);
+}
+
+function makeWorkerClass(heap: mut JS.Heap, state: Ref<Engine.NodeState>, ws: Ref<VmState>): JS.JsValue throws string {
+    const workerCtor = JS.nativeClass(
+        heap, "Worker", 7, (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+            const envArg = arg(args, 1);
+            const execArg = arg(args, 2);
+            const limitsArg = arg(args, 3);
+            const isInternal = JS.toBoolean(h, arg(args, 5));
+            const nameArg = arg(args, 6);
+            const threadName = JS.isUndefined(nameArg) ? "WorkerThread" : JS.text(h, JS.toString(h, nameArg));
+            let envMode: i64 = 0;
+            let envKeys: Vec<string> = [];
+            let envVals: Vec<string> = [];
+            if (JS.isUndefined(envArg)) {
+                envMode = 2;
+                const proc = Memory.load(state).process;
+                const envObj = JS.get(h, proc, JS.key(h, "env"));
+                const snap = snapshotEnvObject(h, envObj);
+                envKeys = snap.keys;
+                envVals = snap.vals;
+            } else if (JS.tag(envArg) === JS.NULL) {
+                envMode = 0;
+                const proc = Memory.load(state).process;
+                const envObj = JS.get(h, proc, JS.key(h, "env"));
+                const snap = snapshotEnvObject(h, envObj);
+                envKeys = snap.keys;
+                envVals = snap.vals;
+            } else {
+                envMode = 1;
+                const snap = snapshotEnvObject(h, envArg);
+                envKeys = snap.keys;
+                envVals = snap.vals;
+            }
+            const execArgv = readExecArgv(h, state, execArg);
+            const maxOldSpaceMb = readMaxOldSpaceMb(h, limitsArg);
+            const pair = newEndpointPair();
+            const envPortObj = wrapEndpoint(h, ws, pair.a, false);
+            const slot = allocWorkerSlot(JS.ioPort(h), Memory.load(ws).ioTarget);
+            const cfg: WorkerConfig = {
+                isWorker: true,
+                threadId: slot.threadId,
+                threadName,
+                isInternal,
+                envEpId: pair.b,
+                maxOldSpaceMb,
+                execArgv,
+                envMode,
+                envKeys,
+                envVals,
+                jitMode: stInt(h.vm, S_JIT),
+                gcStress: stInt(h.vm, S_GC_STRESS),
+                slotId: slot.slotId
+            };
+            const mark = JS.protect(h, [receiver, envPortObj]);
+            try {
+                put(h, receiver, "threadId", JS.numberValue(f64(slot.threadId)));
+                put(h, receiver, "threadName", JS.stringValue(h, threadName));
+                put(h, receiver, "messagePort", envPortObj);
+                put(h, receiver, "invalidExecArgv", JS.undefinedValue());
+                put(h, receiver, "invalidNodeOptions", JS.undefinedValue());
+                Memory.update(ws, (s: mut VmState) => {
+                    s.workers.push({
+                        slotId: slot.slotId,
+                        threadId: slot.threadId,
+                        handleObj: receiver,
+                        envPortObj,
+                        config: cfg,
+                        started: false,
+                        exited: false,
+                        wantsRef: true,
+                        reffed: false
+                    });
+                    return 0;
+                });
+                return receiver;
+            } finally { JS.release(h, mark); }
+        }
+    );
+    const proto = JS.get(heap, workerCtor, JS.key(heap, "prototype"));
+    bindWorkerMethods(heap, ws, proto);
+    return workerCtor;
+}
+
+/** Installs internalBinding('messaging') and internalBinding('worker') on HEAP. */
+export function install(
+    heap: mut JS.Heap,
+    state: Ref<Engine.NodeState>,
+    cfg: WorkerConfig,
+    spawnFn: (c: WorkerConfig) => WorkerExitResult
+): Ref<VmState> throws string {
+    const portCtor = JS.nativeClass(heap, "MessagePort", 0, (h: mut JS.Heap, r: JS.JsValue, a: Vec<JS.JsValue>) => {
+        return JS.raise("TypeError: Illegal constructor");
+    });
+    const portProto = JS.get(heap, portCtor, JS.key(heap, "prototype"));
+    const portMark = JS.newPrivate(heap, JS.stringValue(heap, "vok.MessagePort"));
+    const ws = Memory.create<VmState>({
+        nodeState: state,
+        portProto,
+        portCtor,
+        channelCtor: JS.undefinedValue(),
+        workerCtor: JS.undefinedValue(),
+        portMark,
+        envPortObj: JS.undefinedValue(),
+        envEpId: cfg.envEpId,
+        selfSlotId: cfg.slotId,
+        ioTarget: -1,
+        ports: [],
+        workers: [],
+        spawnFn
+    });
+    if (!cfg.isWorker) {
+        const _wb = sharedWorkerBox();
+        At.initWaiters();
+    }
+    const vmAddr = heap.vm;
+    Engine.onExit(state, () => { closeVmEndpoints(ws, vmAddr); });
+    JS.addRoots(heap, () => { return vmRoots(ws); });
+    const ioTarget = JS.ioTarget(heap, (h: mut JS.Heap, kind: i64, n: i64, data: bytes): JS.JsValue throws string => {
+        handleIoEvent(h, ws, kind, n, data);
+        return JS.undefinedValue();
+    });
+    Memory.update(ws, (s: mut VmState) => { s.ioTarget = ioTarget; return 0; });
+    if (cfg.isWorker && cfg.slotId >= 0) {
+        const alreadyStopped = attachWorkerChild(cfg.slotId, JS.ioPort(heap), ioTarget, heap.vm);
+        if (alreadyStopped) {
+            const sent = JS.post(JS.ioPort(heap), { target: ioTarget, kind: EV_TERMINATE, n: cfg.slotId, data: b"" });
+        }
+    }
+    bindPortMethods(heap, ws, portProto);
+
+    const channelCtor = JS.nativeClass(
+        heap, "MessageChannel", 0, (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>) => {
+            const pair = newEndpointPair();
+            const p1 = wrapEndpoint(h, ws, pair.a, false);
+            const p2 = wrapEndpoint(h, ws, pair.b, false);
+            const mark = JS.protect(h, [receiver, p1, p2]);
+            try {
+                put(h, receiver, "port1", p1);
+                put(h, receiver, "port2", p2);
+                return receiver;
+            } finally { JS.release(h, mark); }
+        }
+    );
+    Memory.update(ws, (s: mut VmState) => { s.channelCtor = channelCtor; return 0; });
+
+    const out = JS.newPlain(heap);
+    put(heap, out, "MessagePort", portCtor);
+    put(heap, out, "MessageChannel", channelCtor);
+
+    const bc = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        const name = JS.text(h, JS.toString(h, arg(args, 0)));
+        const epId = newBroadcastEndpoint(name);
+        return wrapEndpoint(h, ws, epId, true);
+    };
+    const receiveSync = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        const portObj = arg(args, 0);
+        const syms = JS.binding(h, "symbols");
+        const noMsg = JS.tag(syms) === JS.OBJECT ? JS.get(h, syms, JS.key(h, "no_message_symbol")) : JS.undefinedValue();
+        const idx = findBindingByObj(ws, portObj);
+        if (idx < 0) { return noMsg; }
+        const b = Memory.load(ws).ports[idx];
+        if (b.closed) { return noMsg; }
+        const popped = popOneMessage(b.epId);
+        if (popped.msg === undefined) { return noMsg; }
+        const msg = popped.msg!;
+        try {
+            const dec = V8.deserializeMessage(h, msg, (h2: mut JS.Heap, id: i64) => {
+                return wrapEndpoint(h2, ws, id, false);
+            });
+            return dec.value;
+        } finally { V8.releaseMessage(msg); }
+    };
+    const drain = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        drainPortObj(h, ws, arg(args, 0), false);
+        return JS.undefinedValue();
+    };
+    const stop = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        const idx = findBindingByObj(ws, arg(args, 0));
+        if (idx >= 0) { stopEndpoint(Memory.load(ws).ports[idx].epId); }
+        return JS.undefinedValue();
+    };
+    const movePort = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        return arg(args, 0);
+    };
+    const structured = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        const opts = arg(args, 1);
+        let transfer: Vec<JS.JsValue> = [];
+        if (JS.tag(opts) === JS.OBJECT) {
+            const list = JS.get(h, opts, JS.key(h, "transfer"));
+            if (!JS.isUndefined(list)) { transfer = JS.listOf(h, list); }
+        }
+        try {
+            return V8.clone(h, arg(args, 0), transfer);
+        } catch (e) {
+            return throwDataClone(h, state, e);
+        }
+    };
+    const exposeDom = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        const klass = JS.get(h, Engine.contextExports(state), JS.key(h, "DOMException"));
+        const done = JS.defineProperty(
+            h, arg(args, 0), JS.key(h, "DOMException"), JS.dataDescriptor(klass, true, false, true)
+        );
+        return JS.undefinedValue();
+    };
+    const noop = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+        return JS.undefinedValue();
+    };
+
+    JS.nativeMethod(heap, out, "broadcastChannel", 1, bc);
+    JS.nativeMethod(heap, out, "receiveMessageOnPort", 1, receiveSync);
+    JS.nativeMethod(heap, out, "drainMessagePort", 1, drain);
+    JS.nativeMethod(heap, out, "stopMessagePort", 1, stop);
+    JS.nativeMethod(heap, out, "moveMessagePortToContext", 2, movePort);
+    JS.nativeMethod(heap, out, "structuredClone", 2, structured);
+    JS.nativeMethod(heap, out, "exposeLazyDOMExceptionProperty", 1, exposeDom);
+    JS.nativeMethod(heap, out, "setDeserializerCreateObjectFunction", 1, noop);
+    JS.defineBinding(heap, "messaging", out);
+
+    const workerCtor = makeWorkerClass(heap, state, ws);
+    Memory.update(ws, (s: mut VmState) => { s.workerCtor = workerCtor; return 0; });
+
+    const w = JS.newPlain(heap);
+    put(heap, w, "Worker", workerCtor);
+    put(heap, w, "threadId", JS.numberValue(f64(cfg.threadId)));
+    put(heap, w, "threadName", JS.stringValue(heap, cfg.threadName));
+    put(heap, w, "isMainThread", JS.booleanValue(!cfg.isWorker));
+    put(heap, w, "isInternalThread", JS.booleanValue(cfg.isInternal));
+    put(heap, w, "ownsProcessState", JS.booleanValue(!cfg.isWorker));
+    put(heap, w, "kMaxYoungGenerationSizeMb", JS.numberValue(0));
+    put(heap, w, "kMaxOldGenerationSizeMb", JS.numberValue(1));
+    put(heap, w, "kCodeRangeSizeMb", JS.numberValue(2));
+    put(heap, w, "kStackSizeMb", JS.numberValue(3));
+    put(heap, w, "kTotalResourceLimitCount", JS.numberValue(4));
+    if (cfg.isWorker) {
+        if (cfg.maxOldSpaceMb > 0.0) {
+            setStInt(heap.vm, S_HEAP_LIMIT, i64(cfg.maxOldSpaceMb * 1048576.0));
+        }
+        const rlArr = float64ArrayOf(heap, [-1.0, cfg.maxOldSpaceMb, -1.0, -1.0]);
+        put(heap, w, "resourceLimits", rlArr);
+        const getEnvPort = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+            const cur = Memory.load(ws);
+            if (JS.tag(cur.envPortObj) === JS.OBJECT) { return cur.envPortObj; }
+            if (cur.envEpId < 0) { return JS.undefinedValue(); }
+            const p = wrapEndpoint(h, ws, cur.envEpId, false);
+            Memory.update(ws, (s: mut VmState) => { s.envPortObj = p; return 0; });
+            return p;
+        };
+        JS.nativeMethod(heap, w, "getEnvMessagePort", 0, getEnvPort);
+    }
+    JS.defineBinding(heap, "worker", w);
+    return ws;
+}

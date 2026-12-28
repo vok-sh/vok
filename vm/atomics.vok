@@ -1,0 +1,229 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Cross-thread atomic memory operations and wait/notify queues for JavaScript Atomics (ECMA-262 §25.4).
+// Uses 64-bit aligned hardware atomics (vok/target) so 1-, 2-, 4- and 8-byte elements are lock-free across OS threads,
+// and a process-wide waiter list backed by Task.Cell for Atomics.wait, Atomics.waitAsync and Atomics.notify.
+import {S_INTERRUPT} from "./core.vok";
+import {atomicLoad64, atomicStore64, atomicCas64, retainSharedBlock, releaseSharedBlock} from "./heap.vok";
+import * as Task from "vok/task";
+
+export const OP_STORE: i64 = 0;
+export const OP_EXCHANGE: i64 = 1;
+export const OP_COMPARE_EXCHANGE: i64 = 2;
+export const OP_ADD: i64 = 3;
+export const OP_SUB: i64 = 4;
+export const OP_AND: i64 = 5;
+export const OP_OR: i64 = 6;
+export const OP_XOR: i64 = 7;
+
+/** Sequentially-consistent load of WIDTH (1, 2, 4 or 8) bytes at AT, zero-extended to u64. */
+export function atomicRead(at: u64, width: i64): u64 {
+    if (width === 8) { return atomicLoad64(at, 5); }
+    const aligned = at & 0xFFFFFFFFFFFFFFF8u;
+    const shift = (at & 7u) * 8u;
+    const mask = width === 1 ? 0xFFu : (width === 2 ? 0xFFFFu : 0xFFFFFFFFu);
+    return (atomicLoad64(aligned, 5) >> shift) & mask;
+}
+
+/** Sequentially-consistent read-modify-write of WIDTH (1, 2, 4 or 8) bytes at AT; returns the old zero-extended value. */
+export function atomicRmw(at: u64, width: i64, op: i64, val: u64, repl: u64): u64 {
+    if (width === 8) {
+        if (op === OP_STORE) {
+            atomicStore64(at, val, 5);
+            return val;
+        }
+        let cur = atomicLoad64(at, 5);
+        while (true) {
+            let next = cur;
+            if (op === OP_EXCHANGE) { next = val; }
+            else if (op === OP_COMPARE_EXCHANGE) {
+                if (cur !== val) { return cur; }
+                next = repl;
+            } else if (op === OP_ADD) { next = cur.wrappingAdd(val); }
+            else if (op === OP_SUB) { next = cur.wrappingSub(val); }
+            else if (op === OP_AND) { next = cur & val; }
+            else if (op === OP_OR) { next = cur | val; }
+            else { next = cur ^ val; }
+            if (atomicCas64(at, cur, next)) { return cur; }
+            cur = atomicLoad64(at, 5);
+            Task.pause();
+        }
+    }
+    const aligned = at & 0xFFFFFFFFFFFFFFF8u;
+    const shift = (at & 7u) * 8u;
+    const mask = width === 1 ? 0xFFu : (width === 2 ? 0xFFFFu : 0xFFFFFFFFu);
+    const shiftedMask = mask << shift;
+    const v = val & mask;
+    const r = repl & mask;
+    let curWord = atomicLoad64(aligned, 5);
+    while (true) {
+        const oldVal = (curWord >> shift) & mask;
+        let nextVal = oldVal;
+        if (op === OP_STORE || op === OP_EXCHANGE) { nextVal = v; }
+        else if (op === OP_COMPARE_EXCHANGE) {
+            if (oldVal !== v) { return oldVal; }
+            nextVal = r;
+        } else if (op === OP_ADD) { nextVal = oldVal.wrappingAdd(v) & mask; }
+        else if (op === OP_SUB) { nextVal = oldVal.wrappingSub(v) & mask; }
+        else if (op === OP_AND) { nextVal = oldVal & v; }
+        else if (op === OP_OR) { nextVal = oldVal | v; }
+        else { nextVal = oldVal ^ v; }
+        const nextWord = (curWord & (0xFFFFFFFFFFFFFFFFu ^ shiftedMask)) | (nextVal << shift);
+        if (atomicCas64(aligned, curWord, nextWord)) { return oldVal; }
+        curWord = atomicLoad64(aligned, 5);
+        Task.pause();
+    }
+}
+
+// ---- process-wide mutex box & cross-thread waiter queue ---------------------------------------------------------
+
+/** Process-wide mutex box named NAME, initialized once with INITIAL. */
+export function sharedBox<T>(name: string, initial: () => T): Task.Channel<T> {
+    const boxName = `${name}.box`;
+    const existing = Task.named<T>(boxName);
+    if (existing !== undefined) { return existing!; }
+    const init = Task.atomicGlobal(`${name}.init`);
+    if (init.compareExchange(0, 1)) {
+        const ch = Task.crossing<T>(1).lasting();
+        const _s = Task.send(ch, initial());
+        const _p = ch.publish(boxName);
+        return ch;
+    }
+    while (true) {
+        const ready = Task.named<T>(boxName);
+        if (ready !== undefined) { return ready!; }
+        Task.pause();
+    }
+}
+
+/** A queued waiter registered by Atomics.wait or Atomics.waitAsync. */
+export type Waiter = { id: i64; vm: u64; addr: u64; block: u64; timeoutMs: i64; cell: Task.Cell<i64>; state: Task.Atomic; };
+type WaiterState = { nextId: i64; waiters: Vec<Waiter>; asyncPending: Vec<Waiter>; };
+
+function waiterBox(): Task.Channel<WaiterState> {
+    return sharedBox<WaiterState>("vok.vm.atomics", () => ({ nextId: 1, waiters: [], asyncPending: [] }));
+}
+/** Ensures the process-wide Atomics waiter queue is initialized. */
+export function initWaiters(): void {
+    const _b = waiterBox();
+}
+
+/** Atomically checks *addr === expected and, if equal, registers a waiter in FIFO order. Returns none if not equal. */
+export function registerWaiter(
+    vm: u64, addr: u64, expected: u64, is64: bool, timeoutMs: i64 = -1, isAsync: bool = false, block: u64 = 0u
+): Option<Waiter> {
+    const box = waiterBox();
+    let st = Task.receive(box)!;
+    const cur = atomicRead(addr, is64 ? 8 : 4);
+    const want = is64 ? expected : (expected & 0xFFFFFFFFu);
+    if (cur !== want) {
+        const _put = Task.send(box, st);
+        return undefined;
+    }
+    if (block !== 0u) { retainSharedBlock(block); }
+    const id = st.nextId;
+    st.nextId = id + 1;
+    const cell = Task.lasting<i64>(0);
+    const state = Task.atomic(0);
+    const w: Waiter = { id, vm, addr, block, timeoutMs, cell, state };
+    st.waiters.push(w);
+    if (isAsync) { st.asyncPending.push(w); }
+    const _put = Task.send(box, st);
+    return Option.some(w);
+}
+
+/** Pops the pending async waiter with ID registered by registerWaiter(..., true). */
+export function takeAsyncPending(id: i64): Option<Waiter> {
+    const box = waiterBox();
+    let st = Task.receive(box)!;
+    let found: Option<Waiter> = undefined;
+    let kept: Vec<Waiter> = [];
+    for (const item of st.asyncPending) {
+        if (found === undefined && item.id === id) { found = Option.some(item); continue; }
+        kept.push(item);
+    }
+    st.asyncPending = kept;
+    const _put = Task.send(box, st);
+    return found;
+}
+
+/** Completes a wait after cell.wait returns: removes the waiter if still queued and disposes its cell.
+ * Returns 1 if woken by notify, 2 if woken by VM termination, 0 if timed out. */
+export function finishWaiter(w: Waiter): i64 {
+    const box = waiterBox();
+    let st = Task.receive(box)!;
+    let found = false;
+    let kept: Vec<Waiter> = [];
+    for (const item of st.waiters) {
+        if (!found && item.id === w.id) { found = true; continue; }
+        kept.push(item);
+    }
+    st.waiters = kept;
+    const _put = Task.send(box, st);
+    const val = w.state.load();
+    const disposed = w.cell.dispose();
+    if (w.block !== 0u) { releaseSharedBlock(w.block); }
+    if (val === 2) { return 2; }
+    return !found ? 1 : 0;
+}
+
+/** Wakes all waiters belonging to VM so a terminating worker unblocks from Atomics.wait / waitAsync immediately. */
+export function wakeVmWaiters(vm: u64): void {
+    if (vm === 0u) { return; }
+    const box = waiterBox();
+    let st = Task.receive(box)!;
+    let kept: Vec<Waiter> = [];
+    for (const item of st.waiters) {
+        if (item.vm === vm) {
+            const s = item.state.store(2);
+            const sent = item.cell.store(2);
+        } else {
+            kept.push(item);
+        }
+    }
+    st.waiters = kept;
+    const _put = Task.send(box, st);
+}
+
+/** Synchronous Atomics.wait: returns "not-equal", "timed-out", "ok", or "terminated". timeoutMs < 0 means infinite. */
+export function waitSync(vm: u64, addr: u64, expected: u64, is64: bool, timeoutMs: i64): string {
+    if (atomicLoad64(vm + u64(S_INTERRUPT), 2) !== 0u) { return "terminated"; }
+    if (timeoutMs === 0) {
+        const cur = atomicRead(addr, is64 ? 8 : 4);
+        const want = is64 ? expected : (expected & 0xFFFFFFFFu);
+        return cur === want ? "timed-out" : "not-equal";
+    }
+    const reg = registerWaiter(vm, addr, expected, is64);
+    if (reg === undefined) { return "not-equal"; }
+    const w = reg!;
+    if (atomicLoad64(vm + u64(S_INTERRUPT), 2) !== 0u) {
+        const st = finishWaiter(w);
+        return "terminated";
+    }
+    const ver = w.cell.wait(1, timeoutMs);
+    const status = finishWaiter(w);
+    if (status === 2 || atomicLoad64(vm + u64(S_INTERRUPT), 2) !== 0u) { return "terminated"; }
+    return status === 1 ? "ok" : "timed-out";
+}
+
+/** Wakes up to COUNT waiters on ADDR in FIFO order; returns how many were woken. */
+export function notifyAddr(addr: u64, count: i64): i64 {
+    if (count <= 0) { return 0; }
+    const box = waiterBox();
+    let st = Task.receive(box)!;
+    let woken: i64 = 0;
+    let kept: Vec<Waiter> = [];
+    for (const item of st.waiters) {
+        if (woken < count && item.addr === addr) {
+            const s = item.state.store(1);
+            const sent = item.cell.store(1);
+            woken += 1;
+        } else {
+            kept.push(item);
+        }
+    }
+    st.waiters = kept;
+    const _put = Task.send(box, st);
+    return woken;
+}

@@ -7,11 +7,13 @@
 // half is main.vok and the files beside it. Everything is made on top of host.vok.
 
 import * as Memory from "vok/memory";
+import * as Task from "vok/task";
 import * as Path from "vok/path";
 import * as Tables from "./tables.vok";
 import * as Http from "./http.vok";
 import {UPGRADE} from "./upgrade.vok";
 import * as JS from "../host.vok";
+import * as At from "../atomics.vok";
 import {appNodeLib} from "../app.vok";
 import {
     V_EMPTY,
@@ -46,6 +48,7 @@ import {
     st,
     stInt,
     setSt,
+    S_INTERRUPT,
     fromInt,
     V_EXCEPTION,
     S_HOST_CHECK,
@@ -364,6 +367,8 @@ function objectBindings(heap: mut JS.Heap): void {
 // ---- the engine's state ------------------------------------------------------------------------------------------
 
 /** What the loader, the timers and the task queue keep between calls. The values are roots of the collector. */
+export const WORKER_EXIT_SENTINEL: string = "__VOK_WORKER_EXIT__";
+
 export type NodeState = {
     process: JS.JsValue;
     primordials: JS.JsValue;
@@ -379,7 +384,23 @@ export type NodeState = {
     base: i64; // libuv's time zero in the loop's clock
     immediateRef: bool;
     libRoot: string;
+    isWorker: bool;
+    workerExited: bool;
+    workerExitCode: i64;
+    workerTerminated: bool;
+    exitHooks: Vec<() => void>;
 };
+
+/** Registers a cleanup hook invoked once when this Node state exits. */
+export function onExit(state: Ref<NodeState>, hook: () => void): void {
+    Memory.update(state, (s: mut NodeState) => { s.exitHooks.push(hook); return 0; });
+}
+
+function runExitHooks(state: Ref<NodeState>): void {
+    const hooks = Memory.load(state).exitHooks;
+    Memory.update(state, (s: mut NodeState) => { s.exitHooks = []; return 0; });
+    for (const h of hooks) { h(); }
+}
 
 function stateRoots(state: Ref<NodeState>): Vec<JS.JsValue> {
     const s = Memory.load(state);
@@ -767,21 +788,147 @@ function absolute(path: string): string {
     const folder = dir!;
     return `${folder}/${path}`;
 }
-/** The process's environment. */
-function environment(heap: mut JS.Heap): JS.JsValue throws string {
-    const env = JS.newPlain(heap);
-    for (const variable of sys.environmentVariables()) {
-        put(heap, env, variable.name, JS.stringValue(heap, variable.value));
+type SharedEnvState = { keys: Vec<string>; vals: Vec<string>; };
+
+function sharedEnvBox(): Task.Channel<SharedEnvState> {
+    return At.sharedBox<SharedEnvState>("vok.vm.env", () => {
+        let keys: Vec<string> = [];
+        let vals: Vec<string> = [];
+        let hasSched = false;
+        for (const variable of sys.environmentVariables()) {
+            if (variable.name === "NODE_CLUSTER_SCHED_POLICY") {
+                keys.push(variable.name);
+                vals.push("none");
+                hasSched = true;
+            } else {
+                keys.push(variable.name);
+                vals.push(variable.value);
+            }
+        }
+        if (!hasSched) {
+            keys.push("NODE_CLUSTER_SCHED_POLICY");
+            vals.push("none");
+        }
+        return { keys, vals };
+    });
+}
+function sharedEnvGet(key: string): Option<string> {
+    const box = sharedEnvBox();
+    const st = Task.receive(box)!;
+    let out: Option<string> = undefined;
+    for (const i of range(0, st.keys.length)) {
+        if (st.keys[i] === key) { out = Option.some(st.vals[i]); break; }
     }
-    // A cluster's workers each listen on the port themselves (SO_REUSEPORT) and the kernel shares the connections:
-    // there is no hop through the primary, and no accepted connection to pass between processes.
-    put(heap, env, "NODE_CLUSTER_SCHED_POLICY", JS.stringValue(heap, "none"));
+    const _put = Task.send(box, st);
+    return out;
+}
+function sharedEnvSet(key: string, val: string): void {
+    const box = sharedEnvBox();
+    let st = Task.receive(box)!;
+    let found = false;
+    for (const i of range(0, st.keys.length)) {
+        if (st.keys[i] === key) { st.vals[i] = val; found = true; break; }
+    }
+    if (!found) {
+        st.keys.push(key);
+        st.vals.push(val);
+    }
+    const _put = Task.send(box, st);
+}
+function sharedEnvDelete(key: string): void {
+    const box = sharedEnvBox();
+    const st = Task.receive(box)!;
+    let keys: Vec<string> = [];
+    let vals: Vec<string> = [];
+    for (const i of range(0, st.keys.length)) {
+        if (st.keys[i] !== key) {
+            keys.push(st.keys[i]);
+            vals.push(st.vals[i]);
+        }
+    }
+    const _put = Task.send(box, { keys, vals });
+}
+function sharedEnvList(): Vec<string> {
+    const box = sharedEnvBox();
+    const st = Task.receive(box)!;
+    let out: Vec<string> = [];
+    for (const k of st.keys) { out.push(k); }
+    const _put = Task.send(box, st);
+    return out;
+}
+
+/** The process's environment, shared across the main thread and SHARE_ENV workers. */
+function environment(heap: mut JS.Heap): JS.JsValue throws string {
+    const target = JS.newPlain(heap);
+    const handler = JS.newPlain(heap);
+    const proxyCtor = JS.globalLookup(heap, JS.stringValue(heap, "Proxy"));
+    const mark = JS.protect(heap, [target, handler, proxyCtor]);
+    try {
+        const getTrap = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+            const prop = arg(args, 1);
+            if (JS.tag(prop) === JS.SYMBOL) { return JS.get(h, arg(args, 0), prop); }
+            const k = JS.text(h, JS.toString(h, prop));
+            const found = sharedEnvGet(k);
+            if (found !== undefined) { return JS.stringValue(h, found!); }
+            return JS.get(h, arg(args, 0), prop);
+        };
+        const setTrap = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+            const prop = arg(args, 1);
+            if (JS.tag(prop) === JS.SYMBOL) { return JS.booleanValue(false); }
+            const k = JS.text(h, JS.toString(h, prop));
+            const v = JS.text(h, JS.toString(h, arg(args, 2)));
+            sharedEnvSet(k, v);
+            return JS.booleanValue(true);
+        };
+        const delTrap = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+            const prop = arg(args, 1);
+            if (JS.tag(prop) !== JS.SYMBOL) { sharedEnvDelete(JS.text(h, JS.toString(h, prop))); }
+            return JS.booleanValue(true);
+        };
+        const hasTrap = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+            const prop = arg(args, 1);
+            if (JS.tag(prop) === JS.SYMBOL) { return JS.booleanValue(false); }
+            return JS.booleanValue(sharedEnvGet(JS.text(h, JS.toString(h, prop))) !== undefined);
+        };
+        const keysTrap = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+            return JS.stringArray(h, sharedEnvList());
+        };
+        const descTrap = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
+            const prop = arg(args, 1);
+            if (JS.tag(prop) === JS.SYMBOL) { return JS.undefinedValue(); }
+            const found = sharedEnvGet(JS.text(h, JS.toString(h, prop)));
+            if (found === undefined) { return JS.undefinedValue(); }
+            const desc = JS.newPlain(h);
+            const dm = JS.protect(h, [desc]);
+            try {
+                put(h, desc, "value", JS.stringValue(h, found!));
+                put(h, desc, "writable", JS.booleanValue(true));
+                put(h, desc, "enumerable", JS.booleanValue(true));
+                put(h, desc, "configurable", JS.booleanValue(true));
+                return desc;
+            } finally { JS.release(h, dm); }
+        };
+        JS.nativeMethod(heap, handler, "get", 3, getTrap);
+        JS.nativeMethod(heap, handler, "set", 4, setTrap);
+        JS.nativeMethod(heap, handler, "deleteProperty", 2, delTrap);
+        JS.nativeMethod(heap, handler, "has", 2, hasTrap);
+        JS.nativeMethod(heap, handler, "ownKeys", 1, keysTrap);
+        JS.nativeMethod(heap, handler, "getOwnPropertyDescriptor", 2, descTrap);
+        return JS.construct(heap, proxyCtor, [target, handler], proxyCtor);
+    } finally { JS.release(heap, mark); }
+}
+function environmentFrom(heap: mut JS.Heap, envKeys: Vec<string>, envVals: Vec<string>): JS.JsValue throws string {
+    const env = JS.newPlain(heap);
+    for (let i: i64 = 0; i < envKeys.length && i < envVals.length; i++) {
+        put(heap, env, envKeys[i], JS.stringValue(heap, envVals[i]));
+    }
     return JS.ok(env);
 }
 /** The host object: the command line and environment the process object starts from, writing to stdout and stderr, and
  * reading files (Node's lib). Node's own bindings give programs the rest. */
 function makeHost(
-    heap: mut JS.Heap, script: string, rest: Vec<string>, execArgv: Vec<string>
+    heap: mut JS.Heap, script: string, rest: Vec<string>, execArgv: Vec<string>,
+    customEnv: bool = false, envKeys: Vec<string> = [], envVals: Vec<string> = []
 ): JS.JsValue throws string {
     const host = JS.newPlain(heap);
     let exe = sys.executable().valueOr("");
@@ -789,7 +936,7 @@ function makeHost(
     put(heap, host, "argv", JS.stringArray(heap, argv));
     put(heap, host, "execPath", JS.stringValue(heap, exe));
     put(heap, host, "execArgv", JS.stringArray(heap, execArgv));
-    const env = environment(heap);
+    const env = customEnv ? environmentFrom(heap, envKeys, envVals) : environment(heap);
     put(heap, host, "env", env);
     const write = (h: mut JS.Heap, receiver: JS.JsValue, args: Vec<JS.JsValue>): JS.JsValue throws string => {
         const fd = i64(JS.toNumber(h, arg(args, 0)));
@@ -905,6 +1052,20 @@ function internalBindingFunction(heap: mut JS.Heap): JS.JsValue {
 export function prepare(
     heap: mut JS.Heap, script: string, rest: Vec<string>, execArgv: Vec<string> = []
 ): Ref<NodeState> throws string {
+    return prepareCommon(heap, script, rest, execArgv, false, false, [], []);
+}
+
+/** Makes the engine's state for a worker thread, with optional custom environment snapshot. */
+export function prepareWorker(
+    heap: mut JS.Heap, execArgv: Vec<string>, customEnv: bool, envKeys: Vec<string>, envVals: Vec<string>
+): Ref<NodeState> throws string {
+    return prepareCommon(heap, "", [], execArgv, true, customEnv, envKeys, envVals);
+}
+
+function prepareCommon(
+    heap: mut JS.Heap, script: string, rest: Vec<string>, execArgv: Vec<string>,
+    isWorker: bool, customEnv: bool, envKeys: Vec<string>, envVals: Vec<string>
+): Ref<NodeState> throws string {
     const vm = heap.vm;
     const state = Memory.create<NodeState>(
         {
@@ -921,7 +1082,12 @@ export function prepare(
             exports: JS.undefinedValue(),
             base: loopNow(vm),
             immediateRef: false,
-            libRoot: libraryRoot()
+            libRoot: libraryRoot(),
+            isWorker,
+            workerExited: false,
+            workerExitCode: 0,
+            workerTerminated: false,
+            exitHooks: []
         }
     );
     const word = Memory.pin(state);
@@ -934,7 +1100,7 @@ export function prepare(
     loaderBindings(heap, state);
     loopBindings(heap, state);
     asyncBindings(heap);
-    const host = makeHost(heap, script, rest, execArgv);
+    const host = makeHost(heap, script, rest, execArgv, customEnv, envKeys, envVals);
     const process = makeProcess(heap, host);
     const global = JS.globalThisValue(heap);
     JS.defineProperty(heap, global, JS.key(heap, "__vok_host"), JS.dataDescriptor(host, true, false, true));
@@ -943,9 +1109,13 @@ export function prepare(
     return state;
 }
 
-/** Runs Node's lib as node::Realm::RunBootstrapping does: the per-context scripts (primordials), realm.js (the loader),
- * the bootstrap scripts, then the main thread's preparation and the CommonJS loader's initialization. */
-export function bootstrap(heap: mut JS.Heap, state: Ref<NodeState>): bool throws string {
+function bootstrapPerContext(heap: mut JS.Heap, state: Ref<NodeState>): {
+    root: string;
+    process: JS.JsValue;
+    primordials: JS.JsValue;
+    req: JS.JsValue;
+    binding: JS.JsValue;
+} throws string {
     const root = Memory.load(state).libRoot;
     const process = Memory.load(state).process;
     const primordials = JS.newObject(heap, JS.nullValue());
@@ -974,8 +1144,13 @@ export function bootstrap(heap: mut JS.Heap, state: Ref<NodeState>): bool throws
     if (JS.tag(loaders.require) !== JS.OBJECT && !JS.isCallable(heap, loaders.require)) {
         throw "Error: Node's loader did not call setInternalLoaders";
     }
-    const req = loaders.require;
-    const binding = loaders.internalBinding;
+    return { root, process, primordials, req: loaders.require, binding: loaders.internalBinding };
+}
+
+/** Runs Node's lib as node::Realm::RunBootstrapping does: the per-context scripts (primordials), realm.js (the loader),
+ * the bootstrap scripts, then the main thread's preparation and the CommonJS loader's initialization. */
+export function bootstrap(heap: mut JS.Heap, state: Ref<NodeState>): bool throws string {
+    const ctx = bootstrapPerContext(heap, state);
     for (
         const id of [
             "internal/bootstrap/node",
@@ -985,22 +1160,41 @@ export function bootstrap(heap: mut JS.Heap, state: Ref<NodeState>): bool throws
             "internal/bootstrap/switches/does_own_process_state"
         ]
     ) {
-        const script = compileBuiltin(heap, root, id);
-        const done = JS.call(heap, script, JS.undefinedValue(), [process, req, binding, primordials]);
+        const script = compileBuiltin(heap, ctx.root, id);
+        const done = JS.call(heap, script, JS.undefinedValue(), [ctx.process, ctx.req, ctx.binding, ctx.primordials]);
     }
     const preId = JS.stringValue(heap, "internal/process/pre_execution");
-    const pre = JS.call(heap, req, JS.undefinedValue(), [preId]);
-    const prepare = JS.get(heap, pre, JS.key(heap, "prepareMainThreadExecution"));
-    const prepared = JS.call(heap, prepare, JS.undefinedValue(), [JS.booleanValue(true), JS.booleanValue(false)]);
+    const pre = JS.call(heap, ctx.req, JS.undefinedValue(), [preId]);
+    const prepareFn = JS.get(heap, pre, JS.key(heap, "prepareMainThreadExecution"));
+    const prepared = JS.call(heap, prepareFn, JS.undefinedValue(), [JS.booleanValue(true), JS.booleanValue(false)]);
     // The module loaders start without Node's ESM loader or its preloads (this program loads its own modules), but with
     // what initializeCJS sets for code that reads Node's Module: Module.builtinModules, the CommonJS conditions of
     // package exports, Module.globalPaths.
     const loaderId = JS.stringValue(heap, "internal/modules/cjs/loader");
-    const loader = JS.call(heap, req, JS.undefinedValue(), [loaderId]);
+    const loader = JS.call(heap, ctx.req, JS.undefinedValue(), [loaderId]);
     const initialize = JS.get(heap, loader, JS.key(heap, "initializeCJS"));
     const initialized = JS.call(heap, initialize, JS.undefinedValue(), []);
     const mark = JS.get(heap, pre, JS.key(heap, "markBootstrapComplete"));
     const marked = JS.call(heap, mark, JS.undefinedValue(), []);
+    return true;
+}
+
+/** Bootstraps a worker thread: per-context, realm, worker switches, and internal/main/worker_thread. */
+export function bootstrapWorker(heap: mut JS.Heap, state: Ref<NodeState>): bool throws string {
+    const ctx = bootstrapPerContext(heap, state);
+    for (
+        const id of [
+            "internal/bootstrap/node",
+            "internal/bootstrap/web/exposed-wildcard",
+            "internal/bootstrap/web/exposed-window-or-worker",
+            "internal/bootstrap/switches/is_not_main_thread",
+            "internal/bootstrap/switches/does_not_own_process_state",
+            "internal/main/worker_thread"
+        ]
+    ) {
+        const script = compileBuiltin(heap, ctx.root, id);
+        const done = JS.call(heap, script, JS.undefinedValue(), [ctx.process, ctx.req, ctx.binding, ctx.primordials]);
+    }
     return true;
 }
 /** require(ID) of Node's own loader: a module of its lib. */
@@ -1023,17 +1217,41 @@ function exitCodeOf(heap: mut JS.Heap, state: Ref<NodeState>): i64 throws string
 /** Runs the event loop of the program as Node does after its main module (MAIN: its status): until no source is left,
  * then 'beforeExit' (a listener may add work), then 'exit'. An exception out of the main module or a callback goes to
  * 'uncaughtException' (fatalException), and the loop goes on when a listener handled it. The exit status. */
+function workerDone(state: Ref<NodeState>): bool {
+    const ns = Memory.load(state);
+    return ns.workerExited || ns.workerTerminated;
+}
+
+/** Flushes queued worker I/O and returns the recorded worker exit code. */
+function flushWorkerExit(heap: mut JS.Heap, state: Ref<NodeState>): i64 throws string {
+    const sent = JS.flushIo(heap);
+    return Memory.load(state).workerExitCode;
+}
+
 export function finish(vm: u64, state: Ref<NodeState>, main: u64): i64 throws string {
     let heap: JS.Heap = { vm };
     let status = main === V_EXCEPTION ? main : runLoop(vm, V_EMPTY, -1);
     while (true) {
+        if (workerDone(state)) { return flushWorkerExit(heap, state); }
         if (status === V_EXCEPTION) {
-            const handled = fatalException(heap, JS.caught(heap, JS.PENDING), false);
+            try {
+                const handled = fatalException(heap, JS.caught(heap, JS.PENDING), false);
+            } catch (e) {
+                if (workerDone(state)) { return flushWorkerExit(heap, state); }
+                throw e;
+            }
+            if (workerDone(state)) { return flushWorkerExit(heap, state); }
             status = runLoop(vm, V_EMPTY, -1);
             continue;
         }
         const code = exitCodeOf(heap, state);
-        const emitted = emit(heap, state, "beforeExit", JS.numberValue(f64(code)));
+        try {
+            const emitted = emit(heap, state, "beforeExit", JS.numberValue(f64(code)));
+        } catch (e) {
+            if (workerDone(state)) { return flushWorkerExit(heap, state); }
+            throw e;
+        }
+        if (workerDone(state)) { return flushWorkerExit(heap, state); }
         if (runJobs(vm) === V_EXCEPTION) {
             status = V_EXCEPTION;
             continue;
@@ -1044,14 +1262,33 @@ export function finish(vm: u64, state: Ref<NodeState>, main: u64): i64 throws st
     const process = Memory.load(state).process;
     const exiting = JS.set(heap, process, JS.key(heap, "_exiting"), JS.booleanValue(true), true);
     const code = exitCodeOf(heap, state);
-    const emitted = emit(heap, state, "exit", JS.numberValue(f64(code)));
+    try {
+        const emitted = emit(heap, state, "exit", JS.numberValue(f64(code)));
+    } catch (e) {
+        if (workerDone(state)) {
+            const sent = JS.flushIo(heap);
+            return Memory.load(state).workerExitCode;
+        }
+        throw e;
+    }
     const sent = JS.flushIo(heap);
+    runExitHooks(state);
+    if (workerDone(state)) { return Memory.load(state).workerExitCode; }
     return exitCodeOf(heap, state);
 }
 
 /** An exception out of a callback, as Node's TriggerUncaughtException: process._fatalException handles it (an
  * 'uncaughtException' listener), or the error is thrown on to the program, which prints it and exits with status 1. */
 export function fatalException(heap: mut JS.Heap, error: JS.JsValue, fromPromise: bool): bool throws string {
+    if (st(heap.vm, S_INTERRUPT) !== 0u) {
+        const stRef = current(heap.vm);
+        Memory.update(stRef, (s: mut NodeState) => {
+            s.workerTerminated = true;
+            s.workerExitCode = 1;
+            return 0;
+        });
+        throw WORKER_EXIT_SENTINEL;
+    }
     const process = Memory.load(current(heap.vm)).process;
     const fatal = JS.get(heap, process, JS.key(heap, "_fatalException"));
     if (JS.isCallable(heap, fatal)) {
