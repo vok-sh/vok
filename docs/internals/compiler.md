@@ -226,7 +226,7 @@ The emitted IR states what the language guarantees, so LLVM can drop checks that
   when nothing in the loop can share it; a read of `v.length` does not share `v`.
 - **Operands.** An operand that reads a local borrows its value too. Where a later operand, or a `mut` argument of the same
   call, can write that local, the operand takes a reference of its own, kept to the end of the statement like the result of a
-  call (`compiler/operands.vok`). Only a `mut` argument writes a local, so code without one pays nothing. A captured `let`, a
+  call (`compiler/mir.vok`). Only a `mut` argument writes a local, so code without one pays nothing. A captured `let`, a
   class field and a module `let` are read with a reference already. A record local that passes by its address takes none:
   the callee reads the local itself.
 - **Tuples of one type.** `t[i]` of a tuple whose items have one type is a bounds check and an address in the record
@@ -655,7 +655,7 @@ stays the one original: nothing generated is kept in git.
   An annotation is nothing. A method is a free function `Owner$name`
   that the runtime puts on the class.
 - A Vec, bytes, record or union is a value, and a JavaScript Array or object is shared and changed in place. One pass
-  (`compiler/kept.vok`) marks every read that is written as a copy (runtime `copy`), before anything is written. A store
+  (`compiler/mir.vok`) marks every read that is written as a copy (runtime `copy`), before anything is written. A store
   into a place of its own copies. A `const` or `let` name copies when its place may change before the last use of the
   name, or when a closure keeps it; else it borrows the place. An operand copies when a later operand, or the call it is
   given to, may change its place. No copy is made of a value of a record type that nothing changes in place
