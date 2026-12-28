@@ -9,3 +9,9 @@ console.log(answer, all.counter, bump(), all.counter, shown, new Shape() instanc
 console.log(main(), typeof all.default, Object.keys(all).includes('bump'), plain(3), import.meta.url.endsWith('/esm.js'));
 const again = await import('./modules/esm.mjs');
 console.log(again === all, await Promise.resolve('awaited'));
+
+try {
+    await import('./modules/throw-with-pending-cycle.mjs');
+} catch (error) {
+    console.log(error.name, error.message);
+}
