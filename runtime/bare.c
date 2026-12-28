@@ -221,6 +221,10 @@ static Vok_Resources *resources;
 static Vok_Heap *world_heap;
 Vok_Context vok_bare_context, *vok_bare_running;
 Vok_Heap *vok_services_heap(Vok_Context *at) { return at && at == vok_bare_running ? world_heap : 0; }
+int32_t vok_services_ref_lend_slow(Vok_Context *,Vok_Ref,const Vok_HeapType *,void **payload);
+int32_t vok_services_ref_return_slow(Vok_Context *,Vok_Ref);
+int32_t vok_services_ref_lend(Vok_Context *ctx,Vok_Ref ref,const Vok_HeapType *type,void **payload){return vok_services_ref_lend_slow(ctx,ref,type,payload);}
+int32_t vok_services_ref_return(Vok_Context *ctx,Vok_Ref ref){return vok_services_ref_return_slow(ctx,ref);}
 /* No tasks here: a taken Ref is the one program's (heap.vok take). */
 int64_t vok_task_taker(void) { return 1; }
 void vok_task_busy(int64_t mark) { (void)mark; }
