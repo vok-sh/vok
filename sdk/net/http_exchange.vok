@@ -1,0 +1,688 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Streaming HTTP Exchange, ReplyPlan, Mux, and multipart/form-data framing.
+import {Option} from "vok/core";
+import * as Task from "vok/task";
+import * as Text from "vok/text";
+import * as Memory from "vok/memory";
+import {writePercent} from "vok/url";
+import {
+    STATUS_OK, STATUS_BAD_REQUEST, STATUS_CONTENT_TOO_LARGE, STATUS_INTERNAL_ERROR, MAX_RESPONSE_STATUS, Header, Request, Response, TRAILER, HttpError, MOST_BODY, IDLE_MS, Connection, header, field, ends, at, framing, text, failure, ioFailure, Framing, piece, readRest, noBody, appendResponseStart, closesAfter, MOST_PIECE, DIRECT_BODY, UNKNOWN_LENGTH, CLOSE_LENGTH, proceed, fieldsChecked, fieldsBefore, fieldsAfter, bodyPiece, bodyEnd
+} from "vok/http_wire";
+/** The most encoded bytes that `decodeForm` accepts. */
+export const MAX_FORM_BYTES: i64 = 1048576;
+/** A handler that writes its reply to the exchange itself. It returns whether the reply is complete. */
+export type ExchangeHandler = (exchange: mut Exchange) => bool throws HttpError;
+/** One reply contract for buffered handlers and progressive renderers. Ordinary
+ * Response handlers retain static dispatch; a mixed handler may return Reply.
+ * Progressive callbacks must finish the borrowed exchange before succeeding. */
+export type ReplyPlan =
+    | { kind: "buffered"; response: Response; }
+    | { kind: "progressive"; render: ExchangeHandler; release: Option<() => void>; };
+/** A streamed reply with work released after writing, or when the plan is abandoned before its render. */
+export function progressive(render: ExchangeHandler, release: Option<() => void> = undefined): ReplyPlan {
+    return { kind: "progressive", render, release };
+}
+/** Releases a progressive plan's work, including when writing an earlier pipelined reply prevented its render. */
+export function ReplyPlan.dispose(self: ReplyPlan): void {
+    if (self.kind === "progressive" && self.release !== undefined) { self.release!(); }
+}
+/** The plan with each of HEADERS its reply does not set itself: what a handler adds to a reply another module made,
+ * a streamed one too (the cross-origin headers of a file a store streams). */
+export function ReplyPlan.headed(self: ReplyPlan, headers: Vec<Header>): ReplyPlan {
+    switch (self.kind) {
+        case "buffered": { const r = self.response; return { kind: "buffered", response: { ...r, headers: withDefaults(r.headers, headers) } }; }
+        case "progressive": {
+            const render = self.render;
+            return { kind: "progressive", release: self.release, render: (exchange: mut Exchange): bool throws HttpError => {
+                exchange.defaults(withDefaults(headers, exchange._defaults)); return render(exchange);
+            } };
+        }
+    }
+}
+/** A value that a handler may return: it says how to answer (`plan`). */
+export interface Reply { plan(self: Self): ReplyPlan; }
+/** Each answer of ANSWER whole, for a test that reads responses: a streamed plan is not played here, and answers 501. */
+export function whole(answer: (request: Request) => ReplyPlan): (request: Request) => Response {
+    return request => {
+        const plan = answer(request);
+        switch (plan.kind) {
+            case "buffered": { return plan.response; }
+            case "progressive": { plan.dispose(); return text(501, "A streamed answer is played by a server.\n"); }
+        }
+    };
+}
+/** A buffered reply: the response as it is. */
+export function Response.plan(self: Response): ReplyPlan { return { kind: "buffered", response: self }; }
+/** The plan itself. */
+export function ReplyPlan.plan(self: ReplyPlan): ReplyPlan { return self; }
+
+/** Select a streamed exchange from the request head, or use the buffered handler. The server runs it in the world of
+ * the caller that serves, so it may hold that world's state (read): a handler of a one-thread server captures its site. */
+export type RequestHead = (request: Request) => Option<ExchangeHandler> effects {read, io, fail};
+
+/** The stream of an Exchange on HTTP/2: the request body pieces arrive on `pieces`. */
+/** The stream of an Exchange on a multiplexed transport: the request body pieces arrive on `pieces` (`consumed` returns their flow-control
+ * credit), and the reply leaves as `head`, `data` and `trailers`; `ended`, when given, says the stream ended with the reply. */
+export type Mux = {
+    pieces: Task.Channel<bytes>; consumed: (count: i64) => void;
+    /** Whether `pieces` closed before the whole body was in it. */
+    cut?: () => bool;
+    head: (status: i64, headers: Vec<Header>, length: i64, end: bool) => bool throws HttpError;
+    data: (data: bytes, end: bool) => bool throws HttpError;
+    trailers: (fields: Vec<Header>) => bool throws HttpError;
+    ended?: Ref<bool>;
+};
+/** One request's exchange. On a multiplexed transport (`_mux`: HTTP/2 or HTTP/3) the same methods frame the reply as HEADERS and DATA. */
+export type Exchange = {
+    request: Request;
+    _c: Connection;
+    _f: Framing;
+    _started: bool;
+    _size: i64;
+    _written: i64;
+    _head: bool;
+    _finished: bool;
+    _mux: Option<Mux>;
+    /** Headers the reply gets when it does not set them itself (defaults). */
+    _defaults: Vec<Header>;
+    _status?: i64;
+    /** Exchange.beats: the cell that counts the reply's writes. */
+    _beat?: Ref<i64>;
+    /** The stream of a multiplexed reply ended with it. */
+    _ended?: bool;
+};
+/** Counts each write of the reply (its head, each piece of its body) into CELL, for a task that watches the reply from
+ * outside its render: a reply that still writes is alive however long its body is, and one that writes nothing is
+ * not. */
+export function Exchange.beats(self: mut Exchange, cell: Ref<i64>): void { self._beat = cell; }
+/** N more body bytes are written (0: the head). */
+function Exchange.wrote(self: mut Exchange, n: i64): void {
+    self._written += n;
+    const beat = self._beat;
+    if (beat !== undefined) { Memory.store(beat, Memory.load(beat) + 1); }
+}
+/** The stream of a multiplexed reply ends with what was sent. */
+function Exchange.streamEnds(self: mut Exchange): void {
+    self._ended = true;
+    const cell = self._mux?.ended;
+    if (cell !== undefined) { Memory.store(cell, true); }
+}
+/** The status of the committed head, or zero before a response starts. */
+export function Exchange.status(self: Exchange): i64 { return self._status ?? 0; }
+/** The body bytes the reply has written so far. */
+export function Exchange.written(self: Exchange): i64 { return self._written; }
+/** Gives the reply each of HEADERS whose name its own head does not set: the policy of a server (security headers, say)
+ * for replies that write their head themselves. */
+export function Exchange.defaults(self: mut Exchange, headers: Vec<Header>): void { self._defaults = headers; }
+/** HEADERS and each default whose name they lack. */
+export function withDefaults(headers: Vec<Header>, defaults: Vec<Header>): Vec<Header> {
+    let out = headers;
+    for (const d of defaults) { if (header(headers, d.name) === undefined) { out.push(d); } }
+    return out;
+}
+/** The next piece of the request body, or none at its end. */
+export function Exchange.next(self: mut Exchange): Option<bytes> throws HttpError {
+    const h = self._mux;
+    if (h !== undefined) {
+        const data = Task.receive(h.pieces);
+        if (data !== undefined) { h.consumed(data.length); return data; }
+        // The channel also closes when the stream was cancelled or the connection ended: that body is not whole.
+        if (h.cut !== undefined && h.cut!()) { throw failure(STATUS_BAD_REQUEST, "message ends inside the body"); }
+        return undefined;
+    }
+    return piece(self._c, self._f);
+}
+/** The whole request with its body read, at most `most` bytes (MOST_BODY by default). */
+export function Exchange.whole(self: mut Exchange, most: i64 = MOST_BODY): Request throws HttpError {
+    let body = b"";
+    if (self._mux !== undefined) {
+        body = self.request.body;
+        while (true) {
+            const data = self.next();
+            if (data !== undefined) {
+                if (data.length > most - body.length) {
+                    throw failure(STATUS_CONTENT_TOO_LARGE, "request body too large");
+                }
+                body += data;
+            } else { break; }
+        }
+    } else {
+        self._c.since = Task.now(); self._c.got = 0;
+        body = readRest(self._c, self._f, most);
+        self._c.since = 0;
+        if (self._c.got > 0) { try { self._c.stream!.timeout(IDLE_MS); } catch {} }
+    }
+    const r = self.request;
+    return { method: r.method, path: r.path, headers: r.headers, body, client: r.client };
+}
+/** Send 100 Continue only after the application admits the request head. */
+export function Exchange.acceptBody(self: Exchange): bool throws HttpError {
+    // HTTP/2 has no 100 Continue: the peer sends DATA within the stream's window.
+    if (self._mux !== undefined) { return !self._started; }
+    if (self._started) { throw failure(STATUS_INTERNAL_ERROR, "response already started"); }
+    return proceed(self._c, self.request.headers);
+}
+/** The checked response head, with the exchange marked started. */
+function Exchange.startHead(
+    self: mut Exchange, status: i64, given: Vec<Header>, size: i64
+): bytes throws HttpError {
+    const headers = withDefaults(given, self._defaults);
+    if (self._started || size<UNKNOWN_LENGTH || status<STATUS_OK || status>MAX_RESPONSE_STATUS) {
+        throw failure(STATUS_INTERNAL_ERROR, "invalid streaming response head");
+    }
+    fieldsChecked(headers);
+    let length = size;
+    if (size === UNKNOWN_LENGTH && self._c.http10) { length = CLOSE_LENGTH; self._c.closing = true; }
+    let out = b"";
+    // A multiplexed stream makes its own head.
+    if (self._mux === undefined) { closesAfter(self._c, status, headers); appendResponseStart(out, status, headers, length, self._c.closing, self._c.date); }
+    self._started = true;
+    self._status = status;
+    self._size = length;
+    if (self._head || noBody(status)) { self._size = 0; }
+    return out;
+}
+/** Writes the status line and HEADERS of a reply with SIZE body bytes. UNKNOWN_LENGTH gives a chunked body. */
+export function Exchange.respond(
+    self: mut Exchange, status: i64, given: Vec<Header>, size: i64
+): bool throws HttpError {
+    const headers = withDefaults(given, self._defaults);
+    const out = self.startHead(status, headers, size);
+    const h = self._mux;
+    if (h !== undefined) {
+        let length = size; if (noBody(status)) { length = -1; }
+        const end = self._size === 0;
+        h.head(status, headers, length, end);
+        if (end) { self.streamEnds(); }
+        self.wrote(0);
+        return true;
+    }
+    try { self._c.stream!.write(out); } catch (error) { throw ioFailure(error); }
+    self.wrote(0);
+    return true;
+}
+/** Writes DATA as part of the response body. It fails before the response starts, after it ends, or past its length. The answer to HEAD
+ * has no body: what a renderer writes is left out, so it needs no case of its own for HEAD. */
+export function Exchange.write(self: mut Exchange, data: bytes): bool throws HttpError {
+    if (self._head && self._started && !self._finished) { return true; }
+    if (
+        !self._started
+            || self._finished
+            || data.length > MOST_PIECE
+            || data.length > 9223372036854775807 - self._written
+            || (self._size >= 0 && data.length > self._size - self._written)
+    ) {
+        throw failure(STATUS_INTERNAL_ERROR, "streamed response exceeds framing or piece budget");
+    }
+    if (data.length === 0) { return true; }
+    const h = self._mux;
+    if (h !== undefined) {
+        // The last byte of a known size ends the stream with it.
+        const end = self._size >= 0 && self._written + data.length === self._size;
+        h.data(data, end);
+        self.wrote(data.length);
+        if (end) { self.streamEnds(); }
+        return true;
+    }
+    self.wrote(bodyPiece(self._c.stream!, self._size === UNKNOWN_LENGTH, data));
+    return true;
+}
+/** Emit existing bytes as bounded pieces. No second framing or buffering owner. */
+export function Exchange.writeAll(self: mut Exchange, data: bytes): bool throws HttpError {
+    if (self._head && self._started && !self._finished) { return true; }
+    if (!self._started || self._finished || data.length > 9223372036854775807 - self._written ||
+        (self._size >= 0 && data.length > self._size - self._written)) {
+            throw failure(STATUS_INTERNAL_ERROR, "response exceeds its framing budget");
+        }
+    let at: i64 = 0;
+    while (at < data.length) {
+        let end = data.length;
+        if (data.length - at > MOST_PIECE) { end = at + MOST_PIECE; }
+        self.write(data.slice(at, end));
+        at = end;
+    }
+    return true;
+}
+/** Buffered response emission through the same Exchange framing owner. */
+export function Exchange.send(self: mut Exchange, given: Response): bool throws HttpError {
+    let response = given;
+    for (const h of given.headers) {
+        if (!h.name.startsWith(TRAILER)) { continue; }
+        response = { ...given, headers: fieldsBefore(given.headers) };
+        if (self._mux === undefined || self._head || noBody(given.status)) { break; }
+        self.respond(response.status, response.headers, UNKNOWN_LENGTH); self.writeAll(response.body);
+        return self.trailers(fieldsAfter(given.headers));
+    }
+    // A small body goes in the write of its head: one system call instead of two.
+    if (self._mux === undefined && !self._head && !noBody(response.status) && response.body.length < DIRECT_BODY) {
+        let out = self.startHead(response.status, response.headers, response.body.length);
+        out += response.body;
+        try {
+            self._c.stream!.write(out);
+            self.wrote(response.body.length);
+        } catch (error) {
+            throw ioFailure(error);
+        }
+        return self.finish();
+    }
+    self.respond(response.status, response.headers, response.body.length);
+    if (!self._head && !noBody(response.status)) { self.writeAll(response.body); }
+    return self.finish();
+}
+/** Ends an HTTP/2 reply with trailer fields (a HEADERS frame that ends the stream), after respond and any write; gRPC's status
+ * travels so. HTTP/1.1 replies have none. */
+export function Exchange.trailers(self: mut Exchange, fields: Vec<Header>): bool throws HttpError {
+    if (!self._started || self._finished) {
+        throw failure(STATUS_INTERNAL_ERROR, "trailers need a started reply");
+    }
+    const h = self._mux;
+    if (h !== undefined) {
+        if (self._ended === true) { throw failure(STATUS_INTERNAL_ERROR, "the reply already ended"); }
+        fieldsChecked(fields);
+        h.trailers(fields);
+        self.streamEnds(); self._finished = true;
+        return true;
+    } else { throw failure(STATUS_INTERNAL_ERROR, "trailers need HTTP/2"); }
+}
+/** Ends the response. It fails when the body is shorter than the length that the response said. */
+export function Exchange.finish(
+    self: mut Exchange
+): bool throws HttpError {if (!self._started || self._finished || (self._size >= 0 && self._written !== self._size)) {
+    throw failure(STATUS_INTERNAL_ERROR, "streamed response ends before Content-Length");
+}
+    const h = self._mux;
+    if (h !== undefined) {
+        if (self._ended !== true) {
+            self.streamEnds();
+            try { h.data(b"", true); } catch {}
+        }
+        self._finished = true;
+        return true;
+    }
+    bodyEnd(self._c.stream!, self._size === UNKNOWN_LENGTH);
+    self._finished = true;
+    return true;
+}
+
+/** The bounds of a multipart/form-data body: the number of parts, the head bytes of one part, the bytes of
+ * one field (a part without a filename), of one file, and of the whole body. Over a bound, the body is 413. */
+export type PartLimits = { parts: i64; head: i64; field: i64; file: i64; total: i64; };
+/** 64 parts, 8 KiB heads, 1 MiB fields, 16 MiB files and 64 MiB in all. */
+export function partLimits(): PartLimits {
+    return { parts: 64, head: 8192, field: MAX_FORM_BYTES, file: MOST_BODY, total: 4 * MOST_BODY };
+}
+/** The head of one part: its form field name, its filename when it is a file, and its media type
+ * ("text/plain" when the part names none). */
+export type Part = { name: string; filename: Option<string>; contentType: string; };
+/** What a multipart body gives in order: each part starts, gives its bytes in pieces, and ends. */
+export type PartEvent =
+    | { kind: "start"; part: Part; }
+    | { kind: "data"; data: bytes; }
+    | { kind: "end"; };
+const PARTS_PREAMBLE: i64 = 0;
+const PARTS_DELIMITER: i64 = 1;
+const PARTS_HEAD: i64 = 2;
+const PARTS_BODY: i64 = 3;
+const PARTS_DONE: i64 = 4;
+/** A multipart/form-data body (RFC 7578) read as it arrives: `push` takes the bytes in pieces of any size and
+ * gives the events they complete. It keeps less than one delimiter of a part's bytes, or one part head. */
+export type Multipart = { _delimiter: bytes; _limits: PartLimits; _buffer: bytes; _at: i64; _state: i64;
+    _parts: i64; _size: i64; _file: bool; _total: i64; };
+/** Whether VALUE has no control bytes or backslashes. */
+export function routeBytes(value: string): bool {
+    for (const c of utf8(value)) { if (c < 32u || c === 127u || c === 92u) { return false; } }
+    return true;
+}
+/** The parser of a body with CONTENT_TYPE; 400 when it is not multipart/form-data with a valid boundary. */
+export function multipart(contentType: string, limits: PartLimits): Multipart throws HttpError {
+    const fields = contentType.split(";");
+    if (fields[0].trim().asciiLowerCase() !== "multipart/form-data") {
+        throw failure(STATUS_BAD_REQUEST, "not multipart/form-data");
+    }
+    let boundary = "";
+    for (const at of range(1, fields.length)) {
+        const field = fields[at].trim();
+        const equals = field.byteIndexOf("=");
+        if (equals > 0 && field.byteSlice(0, equals).trim().asciiLowerCase() === "boundary") {
+            boundary = unquoted(field.byteSlice(equals + 1, field.byteLength).trim());
+        }
+    }
+    // RFC 2046: 1 to 70 characters, and not ending in a space.
+    if (boundary.byteLength === 0 || boundary.byteLength > 70 || boundary.endsWith(" ") || !routeBytes(boundary)) {
+        throw failure(STATUS_BAD_REQUEST, "invalid multipart boundary");
+    }
+    // The body is read as if it began with CRLF, so the first delimiter is found like the others.
+    return {
+        _delimiter: utf8(`\r\n--${boundary}`),
+        _limits: limits,
+        _buffer: b"\r\n",
+        _at: 0,
+        _state: PARTS_PREAMBLE,
+        _parts: 0,
+        _size: 0,
+        _file: false,
+        _total: 0
+    };
+}
+/** A quoted-string's text (backslash escapes removed), or TEXT when it is not quoted. */
+function unquoted(text: string): string {
+    if (text.byteLength < 2 || !text.startsWith("\"") || !text.endsWith("\"")) { return text; }
+    const data = utf8(text);
+    let out = b"";
+    let at: i64 = 1;
+    while (at < data.length - 1) {
+        if (data[at] === 92u && at + 1 < data.length - 1) { at += 1; }
+        out.push(data[at]);
+        at += 1;
+    }
+    return string(out);
+}
+/** The events that DATA completes. A malformed body is 400; a body over a bound is 413. */
+export function Multipart.push(self: mut Multipart, data: bytes): Vec<PartEvent> throws HttpError {
+    self._total += data.length;
+    if (self._total > self._limits.total) {
+        throw failure(STATUS_CONTENT_TOO_LARGE, "multipart body too large");
+    }
+    let events: Vec<PartEvent> = [];
+    // The epilogue after the closing delimiter is ignored.
+    if (self._state === PARTS_DONE) { return events; }
+    if (self._at > 0 && self._at * 2 >= self._buffer.length) {
+        self._buffer = self._buffer.slice(self._at, self._buffer.length);
+        self._at = 0;
+    }
+    self._buffer += data;
+    const delimiter = self._delimiter;
+    while (true) {
+        const buffer = self._buffer;
+        if (self._state === PARTS_PREAMBLE || self._state === PARTS_BODY) {
+            const found = buffer.indexOf(delimiter, self._at);
+            // Without a delimiter, all but its possible start is part data (or preamble).
+            let end = found;
+            if (found < 0) { end = buffer.length - delimiter.length + 1; }
+            if (end > self._at && self._state === PARTS_BODY) {
+                self._size += end - self._at;
+                if (self._size > (self._file ? self._limits.file : self._limits.field)) {
+                    throw failure(
+                        STATUS_CONTENT_TOO_LARGE,
+                        self._file ? "multipart file too large" : "multipart field too large"
+                    );
+                }
+                events.push({ kind: "data", data: buffer.slice(self._at, end) });
+            }
+            if (found < 0) { if (end > self._at) { self._at = end; } return events; }
+            if (self._state === PARTS_BODY) { events.push({ kind: "end" }); }
+            self._at = found + delimiter.length;
+            self._state = PARTS_DELIMITER;
+        } else if (self._state === PARTS_DELIMITER) {
+            if (buffer.length - self._at < 2) { return events; }
+            if (buffer[self._at] === 45u && buffer[self._at + 1] === 45u) {
+                self._state = PARTS_DONE;
+                self._at = buffer.length;
+                return events;
+            }
+            if (buffer[self._at] !== 13u || buffer[self._at + 1] !== 10u) {
+                throw failure(STATUS_BAD_REQUEST, "invalid multipart delimiter");
+            }
+            self._at += 2;
+            self._state = PARTS_HEAD;
+        } else {
+            // A head ends with an empty line; a part with no header fields starts with it.
+            let end: i64 = -1;
+            let next: i64 = -1;
+            if (buffer.length - self._at >= 2 && buffer[self._at] === 13u && buffer[self._at + 1] === 10u) {
+                end = self._at;
+                next = self._at + 2;
+            }
+            else {
+                const blank = buffer.indexOf(b"\r\n\r\n", self._at);
+                if (blank >= 0) { end = blank; next = blank + 4; }
+            }
+            if (end < 0) {
+                if (buffer.length - self._at > self._limits.head) {
+                    throw failure(STATUS_CONTENT_TOO_LARGE, "multipart head too large");
+                }
+                return events;
+            }
+            if (end - self._at > self._limits.head) {
+                throw failure(STATUS_CONTENT_TOO_LARGE, "multipart head too large");
+            }
+            self._parts += 1;
+            if (self._parts > self._limits.parts) {
+                throw failure(STATUS_CONTENT_TOO_LARGE, "too many multipart parts");
+            }
+            const part = partHead(buffer.slice(self._at, end));
+            self._file = part.filename !== undefined;
+            self._size = 0;
+            events.push({ kind: "start", part });
+            self._at = next;
+            self._state = PARTS_BODY;
+        }
+    }
+}
+/** 400 when the body ended before its closing delimiter. */
+export function Multipart.finish(self: Multipart): bool throws HttpError {
+    if (self._state !== PARTS_DONE) { throw failure(STATUS_BAD_REQUEST, "multipart body ends early"); }
+    return true;
+}
+/** A part to send in a multipart/form-data body: its head and its bytes. */
+export type FormPart = { part: Part; data: bytes; };
+/** A body to send, with its media type. */
+export type Encoded = { contentType: string; body: bytes; };
+/** PARTS as a multipart/form-data body (RFC 7578) that `multipart` reads back. The boundary is the first
+ * "vok-form-N" that no part's bytes hold, so a part cannot end early. A name's '"', CR and LF go as %22, %0D and
+ * %0A, as browsers send them; a field's text/plain type is not written. */
+export function encodeMultipart(parts: Vec<FormPart>): Encoded {
+    let n: i64 = 0;
+    let boundary = "vok-form-0";
+    let held = true;
+    while (held) {
+        held = false;
+        for (const p of parts) { if (p.data.indexOf(utf8(boundary), 0) >= 0) { held = true; } }
+        if (held) { n += 1; boundary = `vok-form-${n}`; }
+    }
+    let body = b"";
+    for (const p of parts) {
+        let head = `--${boundary}\r\ncontent-disposition: form-data; name="${formName(p.part.name)}"`;
+        const f = p.part.filename;
+        if (f !== undefined) { head = `${head}; filename="${formName(f)}"`; }
+        if (p.part.filename !== undefined || p.part.contentType !== "text/plain") {
+            head = `${head}\r\ncontent-type: ${p.part.contentType.replaceAll("\r", "").replaceAll("\n", "")}`;
+        }
+        body += utf8(`${head}\r\n\r\n`);
+        body += p.data;
+        body += b"\r\n";
+    }
+    body += utf8(`--${boundary}--\r\n`);
+    return { contentType: `multipart/form-data; boundary=${boundary}`, body };
+}
+function formName(text: string): string {
+    return text.replaceAll("\"", "%22").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
+}
+/** One part's head: Content-Disposition form-data with a name, and an optional Content-Type. */
+function partHead(head: bytes): Part throws HttpError {
+    if (!head.isUtf8(0, head.length) || head.indexOfAny(b"\u0000", 0) >= 0) {
+        throw failure(STATUS_BAD_REQUEST, "invalid multipart head");
+    }
+    let name: string | undefined = undefined;
+    let filename: string | undefined = undefined;
+    let contentType = "text/plain";
+    for (const line of string(head).split("\r\n")) {
+        const colon = line.byteIndexOf(":");
+        if (colon <= 0) { throw failure(STATUS_BAD_REQUEST, "invalid multipart header"); }
+        const field = line.byteSlice(0, colon).trim().asciiLowerCase();
+        const value = line.byteSlice(colon + 1, line.byteLength).trim();
+        if (field === "content-type") { contentType = value; }
+        if (field === "content-disposition") {
+            const params = dispositionParams(value);
+            if (params.names.length === 0 || params.names[0] !== "form-data") {
+                throw failure(STATUS_BAD_REQUEST, "multipart part is not form-data");
+            }
+            for (const at of range(1, params.names.length)) {
+                if (params.names[at] === "name") { name = params.values[at]; }
+                if (params.names[at] === "filename") { filename = params.values[at]; }
+            }
+        }
+    }
+    const text = name;
+    if (text !== undefined) {
+        return { name: text, filename, contentType };
+    } else {
+        throw failure(STATUS_BAD_REQUEST, "multipart part has no name");
+    }
+}
+/** The disposition type (with an empty value) and then its parameters, names in lower case. A semicolon in a
+ * quoted value does not end it. */
+function dispositionParams(value: string): Params {
+    let out: Params = { names: [], values: [] };
+    const data = utf8(value);
+    let start: i64 = 0;
+    let quoted = false;
+    for (const at of range(0, data.length + 1)) {
+        if (at < data.length && data[at] === 34u && (at === 0 || data[at - 1] !== 92u)) { quoted = !quoted; }
+        if (at === data.length || (data[at] === 59u && !quoted)) {
+            const item = value.byteSlice(start, at).trim();
+            start = at + 1;
+            if (out.names.length === 0) { out.names.push(item.asciiLowerCase()); out.values.push(""); continue; }
+            const equals = item.byteIndexOf("=");
+            if (equals > 0) {
+                out.names.push(item.byteSlice(0, equals).trim().asciiLowerCase());
+                out.values.push(unquoted(item.byteSlice(equals + 1, item.byteLength).trim()));
+            }
+        }
+    }
+    return out;
+}
+/** The file name a Content-Disposition value gives (RFC 6266): `filename*` (RFC 8187, UTF-8'' and percent escapes)
+ * before `filename`; none when it gives none. */
+export function dispositionFilename(value: string): Option<string> {
+    const params = dispositionParams(value);
+    let plain: string | undefined = undefined;
+    for (const at of range(1, params.names.length)) {
+        const v = params.values[at];
+        if (params.names[at] === "filename*") {
+            const quote = v.byteIndexOf("''");
+            if (quote >= 0 && v.byteSlice(0, quote).asciiLowerCase().startsWith("utf-8")) {
+                const name = decode(v.byteSlice(quote + 2, v.byteLength), false);
+                if (name !== undefined) { return name; }
+            }
+        }
+        if (params.names[at] === "filename" && v !== "") { plain = v; }
+    }
+    return plain;
+}
+/** The Content-Disposition value that saves a download as `name` (RFC 6266): `filename` in printable ASCII ('"' and '\'
+ * as '_'), and `filename*` with the whole name in UTF-8. */
+export function attachment(name: string): string {
+    const data = utf8(name);
+    let plain = b"";
+    for (const c of data) {
+        if (c >= 32u && c <= 126u && c !== 34u && c !== 92u) { plain.push(c); } else { plain.push(95u); }
+    }
+    return `attachment; filename="${string(plain)}"; filename*=UTF-8''${encode(name)}`;
+}
+/** The parser of this exchange's multipart/form-data body within LIMITS, after 100 Continue when the client
+ * expects it. `parts` then reads the body with it. */
+export function Exchange.multipart(self: Exchange, limits: PartLimits): Multipart throws HttpError {
+    let contentType = header(self.request.headers, "content-type") ?? "";
+    const parser = multipart(contentType, limits);
+    self.acceptBody();
+    return parser;
+}
+/** The events of the next piece of the body as it arrives, and none at its end (400 when PARSER has not seen
+ * the closing delimiter). The body is never held whole: the caller keeps what it needs.
+ *     let parser = exchange.multipart(Http.partLimits());
+ *     while (true) { const events = exchange.parts(parser); if (events === undefined) { break; } ... } */
+export function Exchange.parts(self: mut Exchange, parser: mut Multipart): Option<Vec<PartEvent>> throws HttpError {
+    const piece = self.next();
+    if (piece !== undefined) { return parser.push(piece); } else { parser.finish(); return undefined; }
+}
+
+/** Percent-encoding (RFC 3986): every byte but A-Z a-z 0-9 - . _ ~ as %XX, so
+ * the text is one query value or path segment. `decode` reads it back. */
+export function encode(text: string): string { return encodeKeeping(text, ""); }
+/** Percent-encoding (RFC 3986) that also keeps the ASCII characters of KEEP, such as the reserved characters of a whole
+ * URI (encodeURI keeps ";,/?:@&=+$!*'()#"). */
+export function encodeKeeping(text: string, keep: string): string {
+    const data = utf8(text); const kept = utf8(keep);
+    let out = b"";
+    for (const i of range(0, data.length)) {
+        const c = data[i];
+        if (
+            Text.asciiDigit(c)
+                || Text.asciiAlpha(c)
+                || c === 45u
+                || c === 46u
+                || c === 95u
+                || c === 126u
+                || kept.indexOfAny(data.slice(i, i + 1), 0) >= 0
+        ) {
+            out.push(c);
+        }
+        else {
+            writePercent(out, c);
+        }
+    }
+    return string(out);
+}
+/** Percent-decoding (RFC 3986); none for a bad escape or a result that is not
+ * UTF-8. In a query, "+" also stands for a space. */
+export function decode(encoded: string, plusIsSpace: bool): Option<string> {
+    let out = utf8(encoded);
+    if (out.indexOfAny(b"%+", 0) < 0) { return encoded; }
+    // Decoded in place: the write position never passes the read position.
+    let to: i64 = 0;
+    let at: i64 = 0;
+    while (at < out.length) {
+        let value = out[at];
+        let step: i64 = 1;
+        if (value === 37u) {
+            if (at + 2 >= out.length) { return undefined; }
+            const high = Text.digitValue(out[at + 1], 16);
+            const low = Text.digitValue(out[at + 2], 16);
+            if (high < 0 || low < 0) { return undefined; }
+            value = u64(high * 16 + low);
+            step = 3;
+        } else { if (plusIsSpace && value === 43u) { value = 32u; } }
+        out[to] = value;
+        to = to + 1;
+        at = at + step;
+    }
+    if (!out.isUtf8(0, to)) { return undefined; }
+    return string(out.slice(0, to));
+}
+/** Name-value parameters (route captures, query pairs, or form fields). */
+export type Params = { names: Vec<string>; values: Vec<string>; };
+/** The parameters as form-encoded text, `name=value` joined by `&` ("" when there are none): a query or a form body. */
+export function Params.text(self: Params): string {
+    let pairs: Vec<string> = [];
+    for (const k of range(0, self.names.length)) { pairs.push(`${encode(self.names[k])}=${encode(self.values[k])}`); }
+    return pairs.join("&");
+}
+/** PATH with the parameters P added to its query (after one it has, before its #fragment); PATH itself when P is empty. */
+export function withQuery(path: string, p: Params): string {
+    const added = p.text();
+    if (added === "") { return path; }
+    const hash = path.byteIndexOf("#");
+    const base = hash < 0 ? path : path.byteSlice(0, hash);
+    const tail = hash < 0 ? "" : path.byteSlice(hash, path.byteLength);
+    return `${base}${base.includes("?") ? "&" : "?"}${added}${tail}`;
+}
+/** A parameter's value, the first one for a name ("" when there is no such name). */
+export function Params.get(self: Params, name: string): string {
+    for (const k of range(0, self.names.length)) { if (self.names[k] === name) { return self.values[k]; } }
+    return "";
+}
+/** Every value of a name, in order. */
+export function Params.all(self: Params, name: string): Vec<string> {
+    let out: Vec<string> = [];
+    for (const k of range(0, self.names.length)) { if (self.names[k] === name) { out.push(self.values[k]); } }
+    return out;
+}
+/** A parameter as a decimal integer, none when it is not one. */
+export function Params.integer(self: Params, name: string): Option<i64> {
+    const matched = Text.parseI64(self.get(name)).option();
+    if (matched !== undefined) { return matched; } else { return undefined; }
+}
+
