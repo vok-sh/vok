@@ -34,10 +34,11 @@ pack_passes() {
     mkdir -p "$cache/outcomes"
     list=$(mktemp)
     trap 'rm -f "$list"' EXIT
-    (cd "$cache/outcomes" && find . -type f ! -name '*.why' ! -name '.*' -newer "$began" -print0 > "$list")
+    # The cache's own clean-up may still remove old files here: a file that goes away is not packed, and is no failure.
+    (cd "$cache/outcomes" && find . -ignore_readdir_race -type f ! -name '*.why' ! -name '.*' -newer "$began" -print0 > "$list")
     if [ -s "$list" ]; then
         mkdir -p "$(dirname "$out")"
-        (cd "$cache/outcomes" && tar --zstd --null -T "$list" -cf "$out.tmp")
+        (cd "$cache/outcomes" && tar --zstd --ignore-failed-read --null -T "$list" -cf "$out.tmp")
         mv "$out.tmp" "$out"
     else
         rm -f "$out"
