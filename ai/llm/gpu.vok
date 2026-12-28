@@ -43,7 +43,7 @@ import {launchCsa2Attention} from "./models/deepseek/csa2.vok";
 import {launchMlaAttention} from "./models/deepseek/mla.vok";
 import {csa2Starts, launchSinkhornCollapse, launchSinkhornLayer, launchParallelSinkhornMain, launchParallelSinkhornRank} from "./models/deepseek/mhc.vok";
 import * as DSpark from "./models/deepseek/dspark.vok";
-import {launchIndex, pickedRows, scoreCap} from "./models/qwen4/indexer.vok";
+import {launchIndex, pickedRows, releaseIxIfIdle, scoreCap} from "./models/qwen4/indexer.vok";
 import {launchPle} from "./models/qwen4/ple.vok";
 import {replayGdpKernel} from "./models/mistral5/gdp.vok";
 import {launchMistral5Main, launchMistral5MtpLayer} from "./models/mistral5/runtime.vok";
@@ -57,6 +57,7 @@ import {
 } from "./gemm.vok";
 import {Pass} from "../parts/stack.vok";
 import {cpuDrafted, narrowed} from "./host.vok";
+import {activeSparseOffload, spillCpuSparsePages, spillSparsePages, stageSparseAttend} from "./sparse.vok";
 import {
     TILE_ROWS,
     Picked,
@@ -91,11 +92,14 @@ import {
     F_HR,
     F_O,
     GEMM_ROWS,
+    F_PICK,
     GEMV_ROWS,
     Guess,
     Layer,
     RECORDINGS,
     Rows,
+    hasAnyOffload,
+    pageBytes,
     drafterCodebookAddrs,
     PACED_BUCKETS,
     RECORD_ROOM,
@@ -745,7 +749,7 @@ export function replayedParallel(
 export function replayed(
     e: mut Engine, g: Gpu, shape: string, draft: bool, n: i64, segments: i64, wanted: i64, tiles: Tiles, block: i64 = 0,
     tokens: u64 = 0u, hasStreams: bool = false, argmaxOnly: bool = false, gpuSelect: bool = false, gpuTree: i64 = 0
-): void {
+): void throws string {
     // A step with a LoRA's rows launches other kernels than the base model's of the same shape (gemm loraOf).
     // An indexed model's step launches its score kernels by the groups its longest row sees (launchIndex);
     // block drafter passes never run target attention or its sparse indexer.
@@ -792,8 +796,9 @@ export function replayed(
         + (isTreeStep ? " tree" : "")
         + (gpuTree > 0 && !splitCertBlock ? ` gtree${gpuTree}` : gpuSelect && !splitCertBlock ? " gsel" : "")
         + ((splitCertHead || splitCertBlock) ? " cert" : argmaxOnly && wanted > 0 ? " top" : "");
-    // A profiled step is launched kernel by kernel, to time each.
-    if (!g.profiling()) {
+    // A profiled or sparse-offload step is launched kernel by kernel (never replayed from a static graph).
+    const sparseDyn = releaseIxIfIdle(e);
+    if (!g.profiling() && !sparseDyn) {
         for (const i of range(0, e.device.recordings.length)) {
             const r = e.device.recordings[i];
             if (r.name !== key) { continue; }
@@ -807,7 +812,7 @@ export function replayed(
             return;
         }
     }
-    const work = (): void => {
+    const work = (): void throws string => {
         if (block > 0) {
             // The drafts read the head blocks of Engine.draftBlocks only, as an MTP layer's.
             if (en.model.embedTable !== undefined) { launchEmbed(en, g, en.model.embedTable!, tokens, n); }
@@ -827,13 +832,13 @@ export function replayed(
             // A recorded step reads no filed expert (gpuForward: hostRouted), the one part that changes the engine or
             // fails.
             let step = en;
-            launchMain(step, g, n, segments, wanted, tiles, 1, [], en.device.work[W_X], [], [], hasStreams, 0, splitCertHead, argmaxOnly)!;
+            launchMain(step, g, n, segments, wanted, tiles, 1, [], en.device.work[W_X], [], [], hasStreams, 0, splitCertHead, argmaxOnly);
         }
     };
     // Only record repeatable low-latency shapes (decode, draft, block, small steps, full-row prefill, or a stream model's piece): arbitrary
     // one-off mid-sized prefill chunks rarely repeat, take long enough on the GPU that launch overhead is negligible,
     // and would otherwise waste capture time and evict hot decode graphs.
-    const dynamicStep = !draft && block === 0 && e.model.arch.kvLoraRank > 0;
+    const dynamicStep = !draft && block === 0 && (e.model.arch.kvLoraRank > 0 || sparseDyn);
     // A staged step copies experts by what is hot now.
     const stagedStep = e.flash.stage !== undefined && !draft && block === 0 && n >= STAGE_ROWS;
     const recordable = !dynamicStep && !stagedStep && (block > 0 || (draft && wanted > 0) || repeatableRows(e, n));
@@ -901,7 +906,7 @@ export function replayed(
         || (roomNow - visionFloor < roomGuard && g.memory()!.free < DRIVER_ROOM)) {
         work(); finishSplitCert(); return;
     }
-    const r = g.record(work, key); e.device.recordings.push(r); g.replay(r); finishSplitCert(); Task.pause();
+    const r = g.record((): void => { work()!; }, key); e.device.recordings.push(r); g.replay(r); finishSplitCert(); Task.pause();
 }
 export const TIGHT_RECORDINGS: i64 = 16;
 const RECORD_TRADE: i64 = 4;
@@ -1773,7 +1778,7 @@ function launchMixing(
     e: Engine, g: Gpu, layer: Layer, n: i64, segments: i64, tiles: Tiles, own: i64, out: u64, add: bool,
     normed: u64 = 0, fold: bool = false, bf16In: bool = false, cacheOnly: bool = false, halfOut: bool = false,
     f16In: bool = false
-): i64 {
+): i64 throws string {
     // An attention layer's Arch, pool layers and format are its KV group's (kvGroup), its index there the pool layer.
     const attention = layer.kind === ATTENTION;
     const place = attention ? kvPlaceOf(e, layer.source) : { swa: false, group: 0, index: 0 };
@@ -1853,10 +1858,8 @@ function launchMixing(
         const shared = layer.source !== layer.at;
         const loopKey = looped ? ` loop ${lp!.global}` : "";
         const hgKey = headGroups > 1 ? ` hg${headGroups}` : "";
-        const p2Key = wantKv2Pack ? " p2" : "";
         const prepHi = useHi && !shared;
-        const prepHiKey = prepHi ? " hi" : "";
-        const prep = g.compile(`llm prepare ${key} ${nq} ${maxPages} ${layers} ${kv} ${turned} ${pe}${folded} ${shared}${loopKey}${hgKey}${p2Key}${prepHiKey}${ringKey}`, (): Kernel => {
+        const prep = g.compile(`llm prepare ${key} ${nq} ${maxPages} ${layers} ${kv} ${turned} ${pe}${folded} ${shared}${loopKey}${hgKey}${wantKv2Pack ? " p2" : ""}${prepHi ? " hi" : ""}${ringKey}`, (): Kernel => {
             return looped
             ? prepareKernel(a, nq, maxPages, warps, layers, f, turned, pe, qkvParts, shared, { global: lp!.global }, headGroups)
             : prepareKernel(a, nq, maxPages, warps, layers, f, turned, pe, qkvParts, shared, undefined, headGroups, wantKv2Pack, prepHi, ringPages);
@@ -1913,6 +1916,7 @@ function launchMixing(
             ? attentionTile(g.kind, g.arch, a, f, n, tiles, layer.window, e.exact) : undefined;
         const plan = tried !== undefined && (!looped || tried.mode === "tile") ? tried : undefined;
         let splits = plan !== undefined ? partSplits(e, n) : attendSplits(e, g, n);
+        const staged = stageSparseAttend(e, g, n, own, indexed && !place.swa, picks, pool);
         if (plan !== undefined) {
             const tileOf = (): u64 => {
                 return g.compile(
@@ -1956,8 +1960,8 @@ function launchMixing(
                 splits = best;
             }
             const tile = tileOf();
-            let tileArgs = [e.device.work[W_PARTS].address(), e.device.work[W_Q].address(), pool, pool, pool, rowsAt,
-                addressAt(e.device.work[W_DESC], descTiles(a, big)), e.device.work[W_TABLE].address()];
+            let tileArgs = [e.device.work[W_PARTS].address(), e.device.work[W_Q].address(), staged.pool, staged.pool, staged.pool, rowsAt,
+                addressAt(e.device.work[W_DESC], descTiles(a, big)), staged.table];
             if (looped) { tileArgs.push(e.looped[L_REL].address()); tileArgs.push(m.deviceSmall[lp!.rp].address()); }
             if (useHi) { tileArgs.push(hiAddr); tileArgs.push(hiMetaAddr); }
             g.launch(tile, tiles.count * a.kv * splits, plan.threads, tileArgs.concat([u64(index), window, u64(splits)]))!;
@@ -1990,8 +1994,8 @@ function launchMixing(
                     return sparseUnionAttendKernel(a, maxPages, layers, f, picks!, useHi);
                 });
                 let uArgs = [
-                    e.device.work[W_PARTS].address(), e.device.work[W_Q].address(), pool, pool, pool, rowsAt,
-                    e.device.work[W_TABLE].address(), uPacked, uCount
+                    e.device.work[W_PARTS].address(), e.device.work[W_Q].address(), staged.pool, staged.pool, staged.pool, rowsAt,
+                    staged.table, uPacked, uCount
                 ];
                 if (useHi) { uArgs.push(hiAddr); uArgs.push(hiMetaAddr); }
                 g.launch(attend, uTiles * a.kv, 256, uArgs.concat([u64(index), u64(uTiles)]))!;
@@ -2000,8 +2004,8 @@ function launchMixing(
                         return sparseWarpAttendKernel(a, maxPages, layers, f, picks!, true, useHi);
                     });
                     let fbArgs = [
-                        e.device.work[W_PARTS].address(), e.device.work[W_Q].address(), pool, pool, pool, rowsAt,
-                        e.device.work[W_TABLE].address(), pickedRows(e), uCount
+                        e.device.work[W_PARTS].address(), e.device.work[W_Q].address(), staged.pool, staged.pool, staged.pool, rowsAt,
+                        staged.table, pickedRows(e), uCount
                     ];
                     if (useHi) { fbArgs.push(hiAddr); fbArgs.push(hiMetaAddr); }
                     g.launch(fallback, ((n + 3) / 4) * a.kv, 128, fbArgs.concat([u64(index), u64(own), window, u64(n)]))!;
@@ -2014,8 +2018,8 @@ function launchMixing(
                     return sparseWarpAttendKernel(a, maxPages, layers, f, picks!, false, useHi);
                 });
                 let wArgs = [
-                    e.device.work[W_PARTS].address(), e.device.work[W_Q].address(), pool, pool, pool, rowsAt,
-                    e.device.work[W_TABLE].address(), pickedRows(e)
+                    e.device.work[W_PARTS].address(), e.device.work[W_Q].address(), staged.pool, staged.pool, staged.pool, rowsAt,
+                    staged.table, pickedRows(e)
                 ];
                 if (useHi) { wArgs.push(hiAddr); wArgs.push(hiMetaAddr); }
                 g.launch(attend, ((n + 3) / 4) * a.kv, 128, wArgs.concat([u64(index), u64(own), window, u64(n)]))!;
@@ -2031,8 +2035,8 @@ function launchMixing(
                         return attendKernel(a, maxPages, layers, f, picks, useHi, laneValues, grouped, isTree, ringPages);
                     });
                 let attendArgs = [
-                    e.device.work[W_PARTS].address(), e.device.work[W_Q].address(), pool, pool, pool, rowsAt,
-                    e.device.work[W_TABLE].address()
+                    e.device.work[W_PARTS].address(), e.device.work[W_Q].address(), staged.pool, staged.pool, staged.pool, rowsAt,
+                    staged.table
                 ];
                 if (looped) {
                     attendArgs.push(e.looped[L_REL].address());
@@ -2286,18 +2290,21 @@ function pickSpillVictims(e: Engine, slot: i64, allowFullAttn: bool, maxPages: i
     const pages = e.device.pages[slot];
     let residentCount: i64 = 0;
     for (const p of pages) { if (p >= 0) { residentCount += 1; } }
-    const budget = Math.minI64(maxPages, residentCount - 1);
+    const sparse = activeSparseOffload(e);
+    const keepOne = sparse && e.lengths[slot] % PAGE === 0 ? 0 : 1;
+    const budget = Math.minI64(maxPages, residentCount - keepOne);
     if (budget <= 0) { return []; }
     const gpu = e.model.gpu;
     const win = gpu !== undefined && !allowFullAttn ? activeSlidingWindow(e) : 0;
-    if (gpu !== undefined && !allowFullAttn && win <= 0) { return []; }
+    if (gpu !== undefined && !allowFullAttn && !sparse && win <= 0) { return []; }
     const reps = replicaCount(e);
     let victims: Vec<i64> = [];
     for (const lp of range(0, pages.length)) {
         if (victims.length >= budget) { break; }
         const phys = pages[lp];
         if (phys < 0 || phys >= e.device.refs.length || e.device.refs[phys] !== 1) { continue; }
-        if (gpu !== undefined && !allowFullAttn && (lp + 1) * PAGE > e.lengths[slot] - win) { continue; }
+        if (sparse && (lp + 1) * PAGE > e.lengths[slot]) { continue; }
+        if (gpu !== undefined && !allowFullAttn && !sparse && (lp + 1) * PAGE > e.lengths[slot] - win) { continue; }
         let allReady = true;
         for (const i of range(0, reps)) {
             const sub = replicaGet(e, i);
@@ -2334,15 +2341,21 @@ function attachRestoredPage(x: mut Engine, slot: i64, logicalPage: i64, phys: i6
  * atomically across root, stages, and peers. On GPU, only offloads pages strictly outside the active sliding window unless `allowFullAttn`. */
 export function spillActiveSlotPage(e: mut Engine, slot: i64, allowFullAttn: bool = false, maxPages: i64 = 1): bool {
     if (e.prefix.ram.offloadDisabled) { return false; }
+    const sparse = activeSparseOffload(e);
+    if (sparse && e.model.gpu === undefined) { return spillCpuSparsePages(e, slot, maxPages); }
     const victims = pickSpillVictims(e, slot, allowFullAttn, maxPages);
     if (victims.length === 0) { return false; }
-    if (!putActivePages(e, slot, victims)) { return false; }
     const reps = replicaCount(e);
-    for (const lp of victims) { detachSpilledPage(e, slot, lp); }
+    let moved = victims;
+    if (sparse && e.model.gpu !== undefined) {
+        moved = spillSparsePages(e, slot, victims);
+        if (moved.length === 0) { return false; }
+    } else if (!putActivePages(e, slot, victims)) { return false; }
+    for (const lp of moved) { detachSpilledPage(e, slot, lp); }
     for (const i of range(0, reps)) {
         let sub = replicaGet(e, i);
         if (sub.model.gpu !== undefined) { sub.model.gpu!.enter(); }
-        for (const lp of victims) { detachSpilledPage(sub, slot, lp); }
+        for (const lp of moved) { detachSpilledPage(sub, slot, lp); }
         replicaSet(e, i, sub);
     }
     if (reps > 0 && e.model.gpu !== undefined) { e.model.gpu!.enter(); }
@@ -2408,6 +2421,7 @@ export function paged(e: mut Engine, g: Gpu, slots: Vec<i64>, counts: Vec<i64>):
     if (!pooled(e)) { return true; }
     const maxPages = e.device.maxPages;
     const win = activeSlidingWindow(e);
+    const sparse = activeSparseOffload(e);
     for (const i of range(0, slots.length)) {
         const slot = slots[i];
         const writeErr = activeWriteError(e, slot);
@@ -2421,6 +2435,7 @@ export function paged(e: mut Engine, g: Gpu, slots: Vec<i64>, counts: Vec<i64>):
             for (const lp of e.device.offload[slot].keys()) { offloaded.push(lp); }
             offloaded.sort((a, b) => a < b);
             for (const lp of offloaded) {
+                if (sparse && (lp + 1) * PAGE <= e.lengths[slot]) { continue; }
                 if (win > 0 && (lp + 1) * PAGE <= e.lengths[slot] - win) { continue; }
                 if (!restoreActiveSlotPage(e, slot, lp)) {
                     const err = activeWriteError(e, slot);
@@ -2760,7 +2775,7 @@ export function launchDrafts(e: mut Engine, g: Gpu, anchors: Vec<i64>, tokens: V
     replayed(
         e, g, `block ${count} ${width}`, false, block * count, 0, width * count, attentionTiles(g.arch, 0, 0, 0, 0, 0),
         count, at.address, false, false, true
-    );
+    )!;
 }
 /** The block drafter's drafts after each sequence's next token: slot anchors[i] with its next token tokens[i] (Block).
  * Per sequence its block's drafts, each drawn as its request samples. */

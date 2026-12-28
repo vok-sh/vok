@@ -1,0 +1,79 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+// @vok/ai/llm/sparse: active sparse KV offload to host RAM (SSD fallback via kept.vok) and selected-block staging.
+import * as Memory from "vok/memory";
+import {packF32s} from "vok/text";
+import {Buffer, Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {PAGE} from "./kvformat.vok";
+import {Picked} from "./kv.vok";
+import {ensureIxPool} from "./models/qwen4/indexer.vok";
+import {putActiveRamPages, readOffloadPage} from "./kept.vok";
+import {ATTENTION} from "./shape.vok";
+import {Engine, F_PICK, Layer, W_DESC, W_POOL, W_TABLE, attentionLayers, hasAnyOffload, kvGroup, pageBytes, poolLayers, replicaCount, replicaGet} from "./state.vok";
+
+/** Whether every attention layer across all pipeline stages is indexed sparse (never unindexed sliding-window). */
+export function activeSparseOffload(e: Engine): bool {
+    if (e.model.arch.ixHeads <= 0 || e.model.arch.ixBudget <= 0) { return false; }
+    let hasIx = false; const ok = (ls: Vec<Layer>): bool => ls.every(l => { if (l.kind !== ATTENTION) { return true; } if (l.ix.length > 0) { hasIx = true; return true; } return false; });
+    return ok(e.model.layers) && e.stages.every(st => ok(st.model.layers)) && hasIx;
+}
+/** Ensures on-card `ixPool` is synced for `slot` on `e` and all replicas, then moves `victims` via `putActiveRamPages`. */
+export function spillSparsePages(e: mut Engine, slot: i64, victims: Vec<i64>): Vec<i64> {
+    const reps = replicaCount(e);
+    if (e.model.gpu !== undefined) {
+        if (ensureIxPool(e, e.model.gpu!, [slot]) === undefined) { return []; }
+        for (const i of range(0, reps)) { const sub = replicaGet(e, i); if (sub.model.gpu !== undefined) { sub.model.gpu!.enter(); if (ensureIxPool(sub, sub.model.gpu!, [slot]) === undefined) { e.model.gpu!.enter(); return []; } } }
+        if (reps > 0) { e.model.gpu!.enter(); }
+    }
+    return putActiveRamPages(e, slot, victims);
+}
+/** Stages selected blocks' pages from host RAM/SSD and resident `W_POOL` into an on-card staging buffer when offloaded. */
+export function stageSparseAttend(e: Engine, g: Gpu, n: i64, own: i64, enabled: bool, picks: Option<Picked>, pool: u64): { pool: u64; table: u64; } throws string {
+    const fallback = { pool: pool, table: e.device.work[W_TABLE].address() }; if (!enabled || picks === undefined || !hasAnyOffload(e)) { return fallback; }
+    const pk = picks!; const rowDesc = g.download(e.device.work[W_DESC], 2 * n); let anySlot = false; let needPick = false;
+    for (const r of range(0, n)) {
+        const s = i64(rowDesc[2 * r]); const pos = i64(rowDesc[2 * r + 1]);
+        if (s >= 0 && s < e.device.offload.length && e.device.offload[s].size() > 0) { anySlot = true; }
+        if (pos >= 0 && own === 1 && (pos + 1) / pk.group > pk.most) { needPick = true; }
+    }
+    if (!anySlot) { return fallback; }
+    const maxPages = e.device.maxPages; const pgBytes = pageBytes(e); const picked = needPick ? g.download(e.flash.bufs[F_PICK], n * pk.most) : [];
+    let seen = new Map<i64, i64>(); let neededSlots: Vec<i64> = []; let neededLps: Vec<i64> = []; let hasOff = false;
+    const addPg = (s: i64, lp: i64): void => {
+        if (s < 0 || lp < 0 || lp >= maxPages || seen.has(s * maxPages + lp)) { return; }
+        seen.set(s * maxPages + lp, neededLps.length); neededSlots.push(s); neededLps.push(lp);
+        if (lp < e.device.pages[s].length && e.device.pages[s][lp] < 0) { hasOff = true; }
+    };
+    for (const r of range(0, n)) {
+        const s = i64(rowDesc[2 * r]); const pos = i64(rowDesc[2 * r + 1]); if (s < 0 || pos < 0) { continue; }
+        const vis = own > 1 ? own : pos + own; const whole = vis / pk.group;
+        if (own !== 1 || whole <= pk.most) { for (const lp of range(0, (vis - 1) / PAGE + 1)) { addPg(s, lp); } continue; }
+        for (const j of range(0, pk.most)) { const g0 = i64(picked[r * pk.most + j]) * pk.group; for (const lp of range(g0 / PAGE, (g0 + pk.group - 1) / PAGE + 1)) { addPg(s, lp); } }
+        for (const lp of range((whole * pk.group) / PAGE, (vis - 1) / PAGE + 1)) { addPg(s, lp); }
+    }
+    if (!hasOff) { return fallback; }
+    const needBytes = neededLps.length * pgBytes; const totalTbl = e.slots * maxPages; const sp = Memory.load(e.device.sparse);
+    const needPool = sp.stagePool.length === 0 || sp.stagePool[0].bytes < needBytes; const needTbl = sp.stageTable.length === 0 || sp.stageTable[0].count < totalTbl;
+    let poolBuf: Option<Buffer> = needPool ? undefined : sp.stagePool[0]; let tblBuf: Option<Buffer> = needTbl ? undefined : sp.stageTable[0];
+    try { if (needPool) { poolBuf = g.bytes(needBytes); } if (needTbl) { tblBuf = g.buffer(totalTbl); } } catch { throw `sparse active KV staging out of GPU memory (${needBytes} bytes)`; }
+    let tbl: Vec<f32> = new Array(totalTbl).fill(-1.0);
+    for (const si of range(0, neededLps.length)) {
+        const s = neededSlots[si]; const lp = neededLps[si]; tbl[s * maxPages + lp] = f64(si); const phys = lp < e.device.pages[s].length ? e.device.pages[s][lp] : -1;
+        if (phys >= 0) { g.copyRows(K.E_I32, poolBuf!, e.device.work[W_POOL], 1, pgBytes / 4, 0, phys * (pgBytes / 4), 0, si * (pgBytes / 4)); }
+        else { const raw = readOffloadPage(e, s, lp); if (raw === undefined) { throw `sparse active KV offload page (${s}, ${lp}) could not be read`; } g.writeBytes(poolBuf!, raw!, si * pgBytes); }
+    }
+    g.write(tblBuf!, tbl); if (needPool || needTbl) { Memory.store(e.device.sparse, { ...sp, stagePool: [poolBuf!], stageTable: [tblBuf!] }); }
+    return { pool: poolBuf!.address(), table: tblBuf!.address() };
+}
+/** Moves up to `maxPages` completed CPU KV pages of sparse `slot` into host RAM (or SSD), leaving `indexPool` resident. */
+export function spillCpuSparsePages(e: mut Engine, slot: i64, maxPages: i64): bool {
+    if (e.prefix.ram.offloadDisabled || slot < 0 || slot >= e.device.offload.length || maxPages <= 0) { return false; }
+    let victims: Vec<i64> = []; for (const lp of range(0, e.lengths[slot] / PAGE)) { if (victims.length < maxPages && !e.device.offload[slot].has(lp)) { victims.push(lp); } }
+    if (victims.length === 0) { return false; }
+    const attnLayers = attentionLayers(e.model.arch); const layers = poolLayers(e); let packed: Vec<bytes> = [];
+    for (const lp of victims) { let raw: bytes = b""; for (const l of range(0, attnLayers)) { const la = kvGroup(e, l).arch; const span = PAGE * la.kv * la.headDim; const c = slot * layers + l; packF32s(raw, e.host.keys[c].slice(lp * span, (lp + 1) * span)); packF32s(raw, e.host.values[c].slice(lp * span, (lp + 1) * span)); } packed.push(raw); }
+    const moved = putActiveRamPages(e, slot, victims, packed);
+    for (const lp of moved) { for (const l of range(0, attnLayers)) { const la = kvGroup(e, l).arch; const span = PAGE * la.kv * la.headDim; const c = slot * layers + l; for (const i of range(lp * span, (lp + 1) * span)) { e.host.keys[c][i] = 0.0; e.host.values[c][i] = 0.0; } } }
+    return moved.length > 0;
+}

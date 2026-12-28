@@ -19,7 +19,7 @@ import {hexEncode, packF32s, unpackF32s, writeU64LE} from "vok/text";
 import {Gpu, FileRead, Leaving} from "@vok/hw/gpu";
 import * as K from "@vok/hw/kernel";
 import {pleRestored, pleSaved} from "./models/qwen4/ple.vok";
-import {ikRestored, ikSaved} from "./models/qwen4/indexer.vok";
+import {ikRestored, ikSaved, syncIxBackToPool} from "./models/qwen4/indexer.vok";
 import {KV2_SINK, PAGE, kvName} from "./kvformat.vok";
 import {DELTA_CHUNK, DELTA_COLUMNS} from "./delta.vok";
 import {
@@ -743,15 +743,76 @@ export function putActivePage(root: mut Engine, slot: i64, logicalPage: i64, phy
     else { let sub = replicaGet(root, stage - 1); recordOffloaded(sub, slot, logicalPage, key, path, size); replicaSet(root, stage - 1, sub); }
     return true;
 }
-/** Restores active slot `slot`'s offloaded `logicalPage` on one stage `x` from its file back into `physPage`. */
+function recordRamOffload(x: mut Engine, slot: i64, lp: i64, data: bytes): void {
+    const sz = data.length; x.device.offload[slot].set(lp, { key: "", file: "", size: sz, ram: data });
+    x.prefix.ram.bytes += sz; x.prefix.ram.activePages += 1; x.prefix.ram.activeBytes += sz; x.prefix.ram.activeSpills += 1;
+}
+/** Moves active slot `slot`'s `victims` logical pages to host RAM under `ensureRamRoom`, falling back to SSD. */
+export function putActiveRamPages(root: mut Engine, slot: i64, victims: Vec<i64>, cpuData?: Vec<bytes>): Vec<i64> {
+    if (root.prefix.ram.offloadDisabled || victims.length === 0) { return []; }
+    if (cpuData !== undefined) {
+        let moved: Vec<i64> = [];
+        for (const k of range(0, victims.length)) {
+            const lp = victims[k]; const data = cpuData![k]; const sz = data.length; if (sz <= 0) { continue; }
+            if (ensureRamRoom(root, sz)) { Store.ramCame(sz); recordRamOffload(root, slot, lp, data); moved.push(lp); continue; }
+            const folder = activeFolder(root); if (folder === "") { continue; }
+            root.prefix.ram.seq += 1; const key = activeKey(root, slot, lp, root.prefix.ram.seq, 0); const path = `${folder}/pages/${key}`;
+            Store.pinKv(key);
+            if (Cache.publish(path, (fd: i64): i64 throws string => { Cache.writeAll(fd, data, 0); return sz; }, sz)) { Store.moved(Store.TO_FILES, sz); recordOffloaded(root, slot, lp, key, path, sz); moved.push(lp); }
+            else { Store.unpinKv(key); }
+        }
+        return moved;
+    }
+    const reps = replicaCount(root); let ramVictims: Vec<i64> = []; let ssdVictims: Vec<i64> = [];
+    for (const lp of victims) {
+        let total: i64 = 0; for (const st of range(0, 1 + reps)) { total += pageBytes(st === 0 ? root : replicaGet(root, st - 1)); }
+        if (!ensureRamRoom(root, total)) { ssdVictims.push(lp); continue; }
+        try {
+            for (const st of range(0, 1 + reps)) {
+                const x = st === 0 ? root : replicaGet(root, st - 1); const g = x.model.gpu!; const sz = pageBytes(x);
+                if (reps > 0) { g.enter(); }
+                const raw = g.downloadPieces(x.device.work[W_POOL], sz, [x.device.pages[slot][lp] * sz])[0];
+                if (st === 0) { recordRamOffload(root, slot, lp, raw); } else { let sub = replicaGet(root, st - 1); recordRamOffload(sub, slot, lp, raw); replicaSet(root, st - 1, sub); }
+            }
+            if (reps > 0 && root.model.gpu !== undefined) { root.model.gpu!.enter(); }
+            ramVictims.push(lp);
+        } finally { Store.ramCame(total); }
+    }
+    if (ssdVictims.length > 0 && putActivePages(root, slot, ssdVictims)) { for (const lp of ssdVictims) { ramVictims.push(lp); } }
+    return ramVictims;
+}
+/** Reads the raw bytes of an offloaded active KV page `(slot, logicalPage)` from host RAM or its SSD file. */
+export function readOffloadPage(x: Engine, slot: i64, logicalPage: i64): Option<bytes> {
+    if (slot < 0 || slot >= x.device.offload.length) { return undefined; }
+    const entry = x.device.offload[slot].get(logicalPage); if (entry === undefined) { return undefined; }
+    const v = entry!; if (v.ram !== undefined && v.ram!.length > 0) { return v.ram!; }
+    if (v.file === "") { return undefined; }
+    if (written(v.file) && x.model.gpu !== undefined) { x.model.gpu!.enter(); }
+    if (Memory.load(activeErrors).has(v.file)) { return undefined; }
+    let fd: i64 = -1; try { fd = sys.openFd(v.file, 0, 0); } catch { return undefined; }
+    try {
+        if (sys.statFd(fd).size !== v.size) { return undefined; }
+        const data = sys.readFd(fd, v.size, 0); if (data.length !== v.size) { return undefined; }
+        Store.moved(Store.FROM_FILES, v.size); return data;
+    } catch { return undefined; } finally { try { sys.closeFd(fd); } catch { /* close */ } }
+}
+/** Restores active slot `slot`'s offloaded `logicalPage` on one stage `x` from host RAM or its file back into `physPage`. */
 export function takeActivePage(x: mut Engine, slot: i64, logicalPage: i64, physPage: i64): bool {
     if (slot < 0 || slot >= x.device.offload.length) { return false; }
     const entry = x.device.offload[slot].get(logicalPage);
     if (entry === undefined) { return false; }
     const v = entry!;
-    if (v.file === "") { return false; }
     const gpu = x.model.gpu;
     const onGpu = gpu !== undefined && x.device.work.length > W_POOL;
+    if (v.ram !== undefined && v.ram!.length > 0) {
+        if (onGpu) { gpu!.writeBytes(x.device.work[W_POOL], v.ram!, physPage * pageBytes(x)); }
+        releaseOffloadEntry(x, v);
+        x.queue.restores += 1;
+        x.prefix.ram.activeRestores += 1;
+        x.device.offload[slot].delete(logicalPage);
+        return true;
+    }
+    if (v.file === "") { return false; }
     if (written(v.file) && onGpu) { gpu!.enter(); }
     if (Memory.load(activeErrors).has(v.file)) {
         let errs = Memory.take(activeErrors); errs.delete(v.file); Memory.store(activeErrors, errs);
@@ -888,8 +949,9 @@ function keptSame(e: Engine, tokens: Vec<i64>, long: bool, lora: i64): i64 {
  * values made under a LoRA are that LoRA's (Kept.lora); those of a LoRA of before (STALE_LORA) are no one's. */
 export function vacate(e: mut Engine, s: i64): void {
     const held = e.queue.held[s]; let ring: Ring = NO_RING; let swaRing: SwaRing = NO_SWA_RING;
-    const hasOffload = pooled(e) && s < e.device.offload.length && e.device.offload[s].size() > 0;
+    const hasOffload = s < e.device.offload.length && e.device.offload[s].size() > 0;
     if (!hasOffload && e.lora.made[s] !== STALE_LORA && stores(e) && held.length > 0 && held.length === e.lengths[s]) {
+        syncIxBackToPool(e, s);
         const marks = e.queue.marks[s];
         const at = !stateful(e.model.arch) ? held.length : marks.length > 0 ? marks[marks.length - 1].at : 0;
         const tokens = held.slice(0, at);
@@ -930,6 +992,7 @@ export function commonAtMost(e: mut Engine, most: i64): void {
  * unless one holds the same. */
 export function share(e: mut Engine, s: i64, head: i64): void {
     if (!stores(e) || e.lora.made[s] !== NO_LORA || e.queue.held[s].length !== e.lengths[s]) { return; }
+    if (s < e.device.offload.length && e.device.offload[s].size() > 0) { return; }
     if (pooled(e)) {
         const need = (head + PAGE - 1) / PAGE;
         if (s >= e.device.pages.length || e.device.pages[s].length < need) { return; }
@@ -937,6 +1000,7 @@ export function share(e: mut Engine, s: i64, head: i64): void {
     }
     const tokens = e.queue.held[s].slice(0, head);
     if (keptSame(e, tokens, e.long[s], NO_LORA) >= 0) { return; }
+    syncIxBackToPool(e, s);
     if (e.lengths[s] === head) { save(e, s); }
     const id = joined(e, s, tokens, true);
     if (pooled(e)) { commonAtMost(e, COMMON_MOST); }

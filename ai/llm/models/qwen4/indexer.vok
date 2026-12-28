@@ -4,7 +4,8 @@
 // @vok/ai/llm/models/qwen4/indexer: Qwen4 sparse attention key indexer (group key storage, matrix-core scoring,
 // and radix/bit top-k pick).
 import * as Math from "vok/math";
-import {Gpu} from "@vok/hw/gpu";
+import * as Memory from "vok/memory";
+import {Buffer, Gpu} from "@vok/hw/gpu";
 import * as K from "@vok/hw/kernel";
 import {Kernel} from "@vok/hw/kernel";
 import {F8} from "../../../quant.vok";
@@ -14,8 +15,8 @@ import {TILE_ROWS, Tiles, kvHead, kvLoad, kvStore, kvWord, loadI64, rotaryLanes}
 import {KvFormat, KvPart, PAGE, kvIndexCompact, kvIndexFp8, kvLayout, kvName} from "../../kvformat.vok";
 import {Arch, shapeKey} from "../../shape.vok";
 import {
-    Engine, F_IK, F_IP, F_IQ, F_PICK, F_SCORE, Layer, W_POOL, W_TABLE, W_Y, ixRawRing,
-    indexLayers, indexPool, kvGroup, mtpOn
+    Engine, F_IK, F_IP, F_IQ, F_PICK, F_SCORE, Layer, W_POOL, W_TABLE, W_Y, emptySparseActive, hasAnyOffload,
+    ixRawRing, indexLayers, indexPool, kvGroup, mtpOn, pageBytes
 } from "../../state.vok";
 
 /** The floats of the scores of a launch of scoreKernel (F_SCORE): 64 MB holds 33.5M F16 scores on CUDA. */
@@ -66,15 +67,63 @@ export function readyIndex(e: Engine, g: Gpu): void {
  * with `own` 1 (a row sees the keys before it) the groups each row of many whole groups attends into F_PICK, most a
  * row (attendKernel's picked). `rowsAt`, `ropeAt` and `startsAt`: the rows' slots and positions, their rotary table
  * and that of their groups' first positions. `tiles`: the step's runs of rows (Tiles), their table at `tilesAt`. */
+function copyIxSlot(e: Engine, g: Gpu, ixPool: Buffer, s: i64, toIx: bool): void {
+    const group = kvGroup(e, indexPool(e, 0)); const ixW = kvLayout(group.arch, group.layers, group.format).bytes / 4;
+    const ixFrom = group.arch.kvFrom / 4; const pgW = pageBytes(e) / 4; const maxP = e.device.maxPages;
+    for (const lp of range(0, e.device.pages[s].length)) {
+        const phys = e.device.pages[s][lp]; if (phys < 0) { continue; }
+        const poolOff = phys * pgW + ixFrom; const ixOff = (s * maxP + lp) * ixW;
+        if (toIx) { g.copyRows(K.E_I32, ixPool, e.device.work[W_POOL], 1, ixW, 0, poolOff, 0, ixOff); }
+        else { g.copyRows(K.E_I32, e.device.work[W_POOL], ixPool, 1, ixW, 0, ixOff, 0, poolOff); }
+    }
+}
+/** Allocates and syncs the on-card block-index pool (`ixPool` + `ixTable`) for `slots`; returns `undefined` on OOM. */
+export function ensureIxPool(e: Engine, g: Gpu, slots: Vec<i64>): Option<{ pool: u64; table: u64; arch: Arch; }> {
+    const group = kvGroup(e, indexPool(e, 0)); const ixBytes = kvLayout(group.arch, group.layers, group.format).bytes;
+    const total = e.slots * e.device.maxPages; let sp = Memory.load(e.device.sparse); let changed = false;
+    if (sp.ixPool.length === 0) {
+        let pBuf: Option<Buffer> = undefined; let tBuf: Option<Buffer> = undefined;
+        try { pBuf = g.bytes(total * ixBytes); tBuf = g.buffer(total); } catch { return undefined; }
+        let tbl: Vec<f32> = []; for (const i of range(0, total)) { tbl.push(f64(i)); }
+        const synced = new Array(e.slots).fill(false); g.write(tBuf!, tbl);
+        sp = { ...sp, ixPool: [pBuf!], ixTable: [tBuf!], ixSynced: synced }; changed = true;
+    }
+    let synced = sp.ixSynced.slice(0, sp.ixSynced.length);
+    for (const s of slots) { if (s >= 0 && s < synced.length && !synced[s]) { copyIxSlot(e, g, sp.ixPool[0], s, true); synced[s] = true; changed = true; } }
+    if (changed) { Memory.store(e.device.sparse, { ...sp, ixSynced: synced }); }
+    return { pool: sp.ixPool[0].address(), table: sp.ixTable[0].address(), arch: { ...group.arch, kvFrom: 0, kvPage: ixBytes } };
+}
+/** Copies slot `s`'s block-index slices from `ixPool` back into `W_POOL` before parking or sharing a chat. */
+export function syncIxBackToPool(e: Engine, s: i64): void {
+    const g = e.model.gpu; const sp = Memory.load(e.device.sparse);
+    if (g === undefined || sp.ixPool.length === 0 || s < 0 || s >= sp.ixSynced.length || !sp.ixSynced[s]) { return; }
+    copyIxSlot(e, g!, sp.ixPool[0], s, false);
+    let synced = sp.ixSynced.slice(0, sp.ixSynced.length); synced[s] = false; Memory.store(e.device.sparse, { ...sp, ixSynced: synced });
+}
+/** Releases `ixPool` and staging buffers once no slot has active offloads so static GPU graphs resume immediately. */
+export function releaseIxIfIdle(e: Engine): bool {
+    if (hasAnyOffload(e)) { return true; }
+    const sp = Memory.load(e.device.sparse); if (sp.ixPool.length === 0) { return false; }
+    const g = e.model.gpu;
+    if (g !== undefined) { for (const s of range(0, sp.ixSynced.length)) { if (sp.ixSynced[s]) { copyIxSlot(e, g!, sp.ixPool[0], s, false); } } }
+    Memory.store(e.device.sparse, emptySparseActive()); return false;
+}
 export function launchIndex(
     e: Engine, g: Gpu, layer: Layer, n: i64, own: i64, rowsAt: u64, ropeAt: u64, startsAt: u64, tiles: Tiles, tilesAt: u64,
     cacheOnly: bool = false, segments: i64 = 1
 ): void {
     const longest = tiles.longest;
     const m = e.model; const f = e.flash; const at = indexPool(e, layer.at); const group = kvGroup(e, at);
-    const a = group.arch; const layers = group.layers; const index = u64(e.kv.places[at].index);
-    const maxPages = e.device.maxPages; const pool = e.device.work[W_POOL].address();
-    const table = e.device.work[W_TABLE].address(); const kv = kvName(group.format);
+    const layers = group.layers; const index = u64(e.kv.places[at].index);
+    const maxPages = e.device.maxPages; const kv = kvName(group.format);
+    let a = group.arch; let pool = e.device.work[W_POOL].address(); let table = e.device.work[W_TABLE].address();
+    const sp = Memory.load(e.device.sparse);
+    if (sp.ixPool.length > 0) {
+        let active: Vec<i64> = [];
+        for (const s of range(0, e.slots)) { if (s < sp.ixSynced.length && !sp.ixSynced[s] && e.device.pages[s].length > 0) { active.push(s); } }
+        const ix = ensureIxPool(e, g, active);
+        if (ix !== undefined) { a = ix!.arch; pool = ix!.pool; table = ix!.table; }
+    }
     const w = m.device[layer.ix[0]]; const nq = w.n; const key = shapeKey(a);
     const full = m.arch; const most = full.ixBudget / full.ixGroup;
     linear(e, g, w, e.device.work[W_Y].address(), f.bufs[F_IP].address(), n, false);

@@ -26,7 +26,8 @@ import {Dist, Logprob, Request, Sampling, greedy} from "./sample.vok";
 import {ATTENTION, Arch, DraftShape, GLOBAL, HC_SINKHORN, HC_WIDE, LOCAL, RECURRENT} from "./shape.vok";
 import {Vision} from "./vision.vok";
 import {Stack} from "../parts/stack.vok";
-import {RUN as STORE_RUN, unpinKv} from "../parts/store.vok";
+import {unpackF32s} from "vok/text";
+import {FROM_FILES, RUN as STORE_RUN, moved, unpinKv} from "../parts/store.vok";
 
 /** This server's run, in every id it makes beside its request number: ids counted from 1 at each start repeated across
  * restarts (chatcmpl-1 twice), and a client that keys on them mixed two answers (2026-12-09). */
@@ -138,8 +139,13 @@ export function nextPow2(n: i64): i64 {
 export function swaMaxStepCap(window: i64, ringPages: i64): i64 {
     return Math.maxI64(1, (ringPages - 1) * PAGE - window + 2);
 }
-/** One active slot's logical KV page currently offloaded to a file in the KV store. */
-export type OffloadedPage = { key: string; file: string; size: i64; };
+/** One active slot's logical KV page currently offloaded to host RAM or a file in the KV store. */
+export type OffloadedPage = { key: string; file: string; size: i64; ram?: bytes; };
+/** On-card block index and per-layer staging buffers for sparse (indexed) active KV offload. */
+export type SparseActive = { ixPool: Vec<Buffer>; ixTable: Vec<Buffer>; ixSynced: Vec<bool>; stagePool: Vec<Buffer>; stageTable: Vec<Buffer>; };
+export function emptySparseActive(): SparseActive { return { ixPool: [], ixTable: [], ixSynced: [], stagePool: [], stageTable: [] }; }
+export function newSparseActive(): Ref<SparseActive> { return Memory.create<SparseActive>(emptySparseActive()); }
+export function hasAnyOffload(e: Engine): bool { return e.device.offload.some(m => m.size() > 0); }
 /** Host-RAM accounting for sliding-window snapshots and active-page file offload counters. Finished and running
  * chats' pages go from the card to files, which the system page cache holds in free RAM. */
 export type RamKvPool = {
@@ -187,16 +193,19 @@ export function registerOffloadDrain(fn: (file: string) => void): void {
 }
 /** Releases one offloaded active KV page entry on stage `e` (unpinning and unlinking active-only temp files). */
 export function releaseOffloadEntry(e: mut Engine, entry: OffloadedPage): void {
-    unpinKv(entry.key);
+    if (entry.key !== "") { unpinKv(entry.key); }
     if (entry.file !== "" && entry.key.startsWith("active-")) {
         try { sys.unlink(entry.file); } catch { /* already gone */ }
     }
+    if (entry.ram !== undefined && entry.ram!.length > 0) { e.prefix.ram.bytes = Math.maxI64(0, e.prefix.ram.bytes - entry.ram!.length); }
     e.prefix.ram.activePages = Math.maxI64(0, e.prefix.ram.activePages - 1);
     e.prefix.ram.activeBytes = Math.maxI64(0, e.prefix.ram.activeBytes - entry.size);
 }
 /** Drops all active offloaded KV pages held by `slot` on stage `e`, waiting for any in-flight writer first. */
 export function dropSlotOffloads(e: mut Engine, slot: i64): i64 {
     if (slot < 0 || slot >= e.device.offload.length) { return 0; }
+    let sp = Memory.load(e.device.sparse);
+    if (slot < sp.ixSynced.length && sp.ixSynced[slot]) { sp.ixSynced[slot] = false; Memory.store(e.device.sparse, sp); }
     const m = e.device.offload[slot];
     if (m.size() === 0) { return 0; }
     const hooks = Memory.load(drainOffloadHook);
@@ -212,10 +221,40 @@ export function dropSlotOffloads(e: mut Engine, slot: i64): i64 {
 /** Releases every active slot offload and the unpooled active temp dir on `Engine.close`. */
 export function closeOffloads(e: mut Engine): void {
     for (const s of range(0, e.device.offload.length)) { dropSlotOffloads(e, s); }
+    Memory.store(e.device.sparse, emptySparseActive());
     if (e.device.activeTempDir !== "") {
         try { sys.removeTree(e.device.activeTempDir); } catch { /* best-effort temp cleanup */ }
         e.device.activeTempDir = "";
     }
+}
+/** Gathers offloaded CPU attention KV pages needed by `slots` at layer `at`; throws on missing/unreadable files. */
+export function gatherCpuOffloadPages(
+    e: Engine, at: i64, layers: i64, slots: Vec<i64>, positions: Vec<i64>, picked: Vec<Vec<i64>>, own: i64, window: i64, chunked: i64, kv: i64, hd: i64
+): { keys: Vec<Vec<f32>>; values: Vec<Vec<f32>>; } throws string {
+    let keys = e.host.keys.slice(0, e.host.keys.length); let values = e.host.values.slice(0, e.host.values.length);
+    let copied = new Set<i64>(); let loaded = new Set<i64>(); const maxP = Math.maxI64(1, e.device.maxPages);
+    let layerOff: i64 = 0; const span = PAGE * kv * hd; for (const l of range(0, at)) { const la = kvGroup(e, l).arch; layerOff += 2 * PAGE * la.kv * la.headDim * 4; }
+    const loadPg = (s: i64, lp: i64): void throws string => {
+        const pk = s * maxP + lp; if (loaded.has(pk) || !e.device.offload[s].has(lp)) { return; }
+        loaded.add(pk); const v = e.device.offload[s].get(lp)!; let raw: Option<bytes> = v.ram;
+        if ((raw === undefined || raw!.length === 0) && v.file !== "") {
+            let fd: i64 = -1;
+            try { fd = sys.openFd(v.file, 0, 0); if (sys.statFd(fd).size === v.size) { const d = sys.readFd(fd, v.size, 0); if (d.length === v.size) { moved(FROM_FILES, v.size); raw = d; } } }
+            catch { raw = undefined; } finally { if (fd >= 0) { try { sys.closeFd(fd); } catch { /* close */ } } }
+        }
+        if (raw === undefined || raw!.length < layerOff + 2 * span * 4) { throw `sparse active CPU KV offload page (${s}, ${lp}) could not be read`; }
+        const c = s * layers + at; const kp = unpackF32s(raw!, layerOff, span); const vp = unpackF32s(raw!, layerOff + span * 4, span);
+        let kb = copied.has(c) ? keys[c] : keys[c].slice(0, keys[c].length); let vb = copied.has(c) ? values[c] : values[c].slice(0, values[c].length); copied.add(c);
+        for (const i of range(0, span)) { kb[lp * span + i] = kp[i]; vb[lp * span + i] = vp[i]; }
+        keys[c] = kb; values[c] = vb;
+    };
+    for (const r of range(0, slots.length)) {
+        const s = slots[r]; if (s < 0 || s >= e.device.offload.length || e.device.offload[s].size() === 0) { continue; }
+        const mine: Vec<i64> = picked.length > 0 ? picked[r] : []; if (mine.length > 0) { for (const t of mine) { loadPg(s, t / PAGE); } continue; }
+        const vis = own > 1 ? own : positions[r] + own; const lo = chunked > 0 ? (positions[r] / chunked) * chunked : (window > 0 && vis > window ? vis - window : 0);
+        for (const lp of range(lo / PAGE, (vis - 1) / PAGE + 1)) { loadPg(s, lp); }
+    }
+    return { keys: keys, values: values };
 }
 // ---- Flash work buffers (Flash.bufs, f32 unless noted) --------------------------------------------------------------
 /** The hc residual streams (rows by hc by dim; BF16 when halfStreams). */
@@ -512,6 +551,8 @@ export type DeviceState = {
     activeTempDir: string;
     /** Per-slot active logical KV pages currently offloaded to RAM or File in the unified KV store. */
     offload: Vec<Map<i64, OffloadedPage>>;
+    /** On-card block index and staging buffers for sparse (indexed) active KV offload. */
+    sparse: Ref<SparseActive>;
     /** Dedicated sliding-window KV ring state (active on hybrid SWA+global GPU models). */
     swa: SwaState;
     /** Consecutive intermediate solo prefill chunks (`wanted === 0`) launched without `g.settle()`. */
