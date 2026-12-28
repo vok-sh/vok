@@ -566,6 +566,9 @@ export type DeviceState = {
     /** The buffers of a picture's rows for the deeper layers in such a step (Visual.deep), each of the largest step:
      * held as `taps`. */
     deep: Ref<Vec<Buffer>>;
+    /** Single backing GPU arena and layout shared by disjoint Engine work and Flash scratch buffers. */
+    scratch?: Buffer;
+    scratchPlan?: ScratchPlan;
 };
 /** Whether a step must run directly rather than capturing a new GPU graph.
  * Never captures while any participating GPU is hurried (`Gpu.hurried()`), so unmeasured `choices[0]` kernels are
@@ -1766,31 +1769,123 @@ export function workScratchFloats(
         Math.minI64(mainWanted, 16) * vocab * 2
     );
 }
-/** Total bytes for engine work buffers (`sizes`, `blockSizes`, `tapBufFloats`), aliasing disjoint `W_Q`/`W_C` when `shareQC`. */
-export function workNeedBytes(sizes: Vec<i64>, blockSizes: Vec<i64>, tapBufFloats: i64, shareQC: bool): i64 {
-    const qcAlloc = shareQC ? Math.maxI64(sizes[W_Q], sizes[W_C]) : sizes[W_Q];
-    let need: i64 = 4 * tapBufFloats;
+/** One unified layout for disjoint Engine work and Flash scratch buffers sharing one backing GPU arena. */
+export type ScratchPlan = {
+    arenaFloats: i64;
+    workOff: Vec<i64>;
+    workBufs: i64;
+    flashOff: Vec<i64>;
+    flashPackFloats: i64;
+    flashPackOff: Vec<i64>;
+};
+/** Plans one shared scratch arena for disjoint Engine (`W_P`, `W_Q`, `W_C`, `W_PARTS`, `W_LOGITS`) and Flash
+ * (`F_SCORE`, `F_GD`, `F_GM`, `F_GP`, `F_HN`, `F_HR`, `F_U`, `F_KV`, `F_PG`, `F_PN`) buffers, plus one packed
+ * buffer for the remaining non-arena Flash buffers. */
+export function planScratch(
+    workSizes: Vec<i64>, flashSizes: Vec<i64>, isM5: bool, qwenHc: bool, plain: bool, fp4Tc: bool, hasBottleneck: bool
+): ScratchPlan {
+    const a64 = (n: i64): i64 => roundUp(Math.maxI64(1, n), 64);
+    let workOff: Vec<i64> = new Array(workSizes.length).fill(-1);
+    let flashOff: Vec<i64> = new Array(flashSizes.length).fill(-1);
+    let flashPackOff: Vec<i64> = new Array(flashSizes.length).fill(-1);
+    let peak: i64 = 0;
+    const hasW = (i: i64): bool => i < workSizes.length;
+    const hasF = (i: i64): bool => i < flashSizes.length;
+    // Phase 1: Mixing (Attention + Indexer or Recurrent). F_SCORE finishes before attend writes W_PARTS.
+    const szP = hasW(W_P) ? a64(workSizes[W_P]) : 0;
+    const szQ = hasW(W_Q) ? a64(workSizes[W_Q]) : 0;
+    const szC = hasW(W_C) ? a64(workSizes[W_C]) : 0;
+    const szParts = hasW(W_PARTS) ? a64(workSizes[W_PARTS]) : 0;
+    const szScore = hasF(F_SCORE) ? a64(flashSizes[F_SCORE]) : 0;
+    if (hasW(W_P)) { workOff[W_P] = 0; }
+    const offQ = szP;
+    if (hasW(W_Q)) { workOff[W_Q] = offQ; }
+    const offParts = offQ + szQ;
+    if (hasW(W_PARTS)) { workOff[W_PARTS] = offParts; }
+    if (hasF(F_SCORE)) { flashOff[F_SCORE] = offParts; }
+    const attnEnd = offParts + Math.maxI64(szParts, szScore);
+    if (hasW(W_C)) {
+        workOff[W_C] = isM5 ? attnEnd : offQ;
+        peak = Math.maxI64(peak, workOff[W_C] + szC);
+    }
+    peak = Math.maxI64(peak, attnEnd);
+    // Phase 2: Final logits (disjoint from mixing/MoE/HC/PLE; W_P stays disjoint for Block.writeContext & selector hp).
+    if (hasW(W_LOGITS)) {
+        workOff[W_LOGITS] = offQ;
+        peak = Math.maxI64(peak, offQ + a64(workSizes[W_LOGITS]));
+    }
+    // Phase 3: MoE (disjoint from mixing/logits; keep W_P/W_Q intact on Mistral5 wide-residual and bottleneck MoE).
+    const moeBase = isM5 ? offParts : hasBottleneck ? offQ : 0;
+    let gdEnd: i64 = 0;
+    if (hasF(F_GD)) {
+        const szGd = a64(flashSizes[F_GD]);
+        const szGm = a64(flashSizes[F_GM]);
+        const szGp = a64(flashSizes[F_GP]);
+        flashOff[F_GD] = moeBase;
+        flashOff[F_GM] = moeBase + szGd;
+        flashOff[F_GP] = moeBase + szGd + szGm;
+        gdEnd = moeBase + szGd;
+        peak = Math.maxI64(peak, moeBase + szGd + szGm + szGp);
+    }
+    // Phase 4: Qwen4 HC (hcNormKernel may read deferred F_GD while writing F_HN; F_U is written after F_GD is dead).
+    if (qwenHc && hasF(F_U)) {
+        const szU = a64(flashSizes[F_U]);
+        const szHn = a64(flashSizes[F_HN]);
+        const szHr = a64(flashSizes[F_HR]);
+        flashOff[F_U] = 0;
+        if (plain && !fp4Tc) {
+            flashOff[F_HR] = 0;
+            flashOff[F_HN] = Math.maxI64(gdEnd, Math.maxI64(szU, szHr));
+            peak = Math.maxI64(peak, flashOff[F_HN] + szHn);
+        } else {
+            flashOff[F_HN] = Math.maxI64(gdEnd, szU);
+            flashOff[F_HR] = flashOff[F_HN] + szHn;
+            peak = Math.maxI64(peak, flashOff[F_HR] + szHr);
+        }
+    }
+    // Phase 5: PLE (runs before HC with no pending experts; disjoint from all other phases).
+    if (hasF(F_PN)) {
+        const szKv = a64(flashSizes[F_KV]);
+        const szPg = a64(flashSizes[F_PG]);
+        const szPn = a64(flashSizes[F_PN]);
+        flashOff[F_KV] = 0;
+        flashOff[F_PG] = szKv;
+        flashOff[F_PN] = szKv + szPg;
+        peak = Math.maxI64(peak, szKv + szPg + szPn);
+    }
+    // Pack remaining non-arena Flash buffers into one contiguous buffer so they pay one driver grain instead of ~20.
+    let packAt: i64 = 0;
+    for (const i of range(0, flashSizes.length)) {
+        if (flashOff[i] < 0) {
+            flashPackOff[i] = packAt;
+            packAt += a64(flashSizes[i]);
+        }
+    }
+    let workBufs: i64 = 1;
+    for (const i of range(0, workSizes.length)) { if (workOff[i] < 0) { workBufs += 1; } }
+    return {
+        arenaFloats: Math.maxI64(1, peak), workOff, workBufs, flashOff,
+        flashPackFloats: packAt, flashPackOff
+    };
+}
+/** Total bytes for engine work buffers (`sizes`, `blockSizes`, `tapBufFloats`) plus the unified scratch arena in `plan`. */
+export function workNeedBytes(sizes: Vec<i64>, blockSizes: Vec<i64>, tapBufFloats: i64, plan: ScratchPlan): i64 {
+    let need: i64 = 4 * tapBufFloats + 4 * plan.arenaFloats;
     for (const idx of range(0, sizes.length)) {
-        if (shareQC && idx === W_C) { continue; }
-        need += 4 * (shareQC && idx === W_Q ? qcAlloc : sizes[idx]);
+        if (plan.workOff[idx] < 0) { need += 4 * sizes[idx]; }
     }
     for (const n of blockSizes) { need += 4 * n; }
     return need;
 }
-/** Allocates `e.device.work` buffers on `g`, aliasing disjoint `W_Q`/`W_C` onto one backing buffer when `shareQC`. */
-export function allocEngineWork(e: mut Engine, g: Gpu, sizes: Vec<i64>, shareQC: bool): void {
-    const qcAlloc = shareQC ? Math.maxI64(sizes[W_Q], sizes[W_C]) : sizes[W_Q];
-    let qcShared: Option<Buffer> = undefined;
+/** Allocates `e.device.work` buffers and the shared scratch arena on `g` according to `plan`. */
+export function allocEngineWork(e: mut Engine, g: Gpu, sizes: Vec<i64>, plan: ScratchPlan): void {
+    const arena = g.buffer(plan.arenaFloats)!;
+    e.device.scratch = arena;
+    e.device.scratchPlan = plan;
     for (const idx of range(0, sizes.length)) {
-        if (shareQC && idx === W_Q) {
-            const buf = g.buffer(qcAlloc)!;
-            qcShared = buf;
-            e.device.work.push(buf.view(0, 4 * sizes[W_Q]));
-        } else if (shareQC && idx === W_C) {
-            e.device.work.push(qcShared!.view(0, 4 * sizes[W_C]));
-        } else {
-            e.device.work.push(g.buffer(sizes[idx])!);
-        }
+        const off = plan.workOff[idx];
+        if (off >= 0) { e.device.work.push(arena.view(4 * off, 4 * sizes[idx])); }
+        else { e.device.work.push(g.buffer(sizes[idx])!); }
     }
 }
 /** The rows from which a step waits for its GPU on a thread of its own (Gpu.settle), at its end (engine
