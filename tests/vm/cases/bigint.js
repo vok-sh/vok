@@ -5,6 +5,12 @@ console.log(a, b, a + b, a - b, a * b, -a, typeof a);
 console.log(a / 7n, a % 7n, b / 7n, b % 7n, b / -1000000007n, b % -1000000007n);
 console.log(a & b, a | b, a ^ b, ~a, (1n << 200n) | 1n, -(2n ** 70n) >> 5n, 5n << -1n);
 console.log(1n < 2, 2n > 1.5, 10n == 10, 10n === 10, 10n == "10", 2n ** 64n > 1e19, 0n == false, [1n, 2n].includes(2n));
+// IsLessThan parses the strings produced by these objects as BigInts.
+const decimalView = new Float64Array([0.1]);
+const integerView = new Float64Array([2]);
+const decimalObject = { [Symbol.toPrimitive](hint) { return hint === "number" ? "0.1" : "2"; } };
+console.log(-1n < decimalView, -1n <= decimalView, decimalView > -1n, decimalView >= -1n);
+console.log(-1n < integerView, integerView >= 2n, -1n < decimalObject);
 console.log(BigInt(123), BigInt("0x1f"), BigInt(" -42 "), BigInt(true), BigInt.asIntN(8, 255n), BigInt.asUintN(8, -1n), BigInt.asIntN(64, 2n ** 63n));
 console.log(String(2n ** 70n), (255n).toString(16), (2n ** 64n).toLocaleString(), Number(2n ** 60n), 0x1fn, 1_000_000n, `${-5n}`);
 let x = 1n;

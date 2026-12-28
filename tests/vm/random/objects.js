@@ -5,6 +5,7 @@
 // host (compare.vok compares them). What the standard leaves open is not asked: the order of a sort whose comparison is no order, the last
 // digits of a Math function and of a large number in another radix, and how a lone surrogate sorts among other text.
 const [seed, count, only] = process.argv.slice(2).map(Number);
+const reference = process.argv[5] === "--reference";
 let state = seed * 7919 + 1;
 const rnd = () => { state = (state + 0x6D2B79F5) | 0; let t = Math.imul(state ^ (state >>> 15), 1 | state); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 const pick = (a) => a[Math.floor(rnd() * a.length)]; const upTo = (n) => Math.floor(rnd() * (n + 1));
@@ -71,9 +72,13 @@ const ITERS = ["map", "filter", "take", "drop", "flatMap", "reduce", "toArray", 
 const GROUPS = [ARRAY_METHODS, ARRAY_METHODS, STRING_METHODS, STRING_METHODS, TYPED_METHODS, VIEW_METHODS, STATICS, STATICS, NUMBER_METHODS, COLLECTIONS, ITERS];
 const LIKES = ARRAY_METHODS.filter((x) => !["entries", "keys", "values", "toString", "flat"].includes(x.m));
 const BINARY = ["+", "-", "*", "/", "%", "**", "<<", ">>", ">>>", "&", "|", "^", "<", ">", "<=", ">=", "==", "===", "!=", "??", "&&", "||", "in", "instanceof"], UNARY = ["+", "-", "~", "!", "typeof ", "void "];
-function source() {
-  const w = rnd();
-  if (w < 0.08) return `(${any()}) ${pick(BINARY)} (${any()})`;
+const RELATIONS = {
+  "<": (a, b) => a < b,
+  ">": (a, b) => a > b,
+  "<=": (a, b) => a <= b,
+  ">=": (a, b) => a >= b,
+};
+function source(w) {
   if (w < 0.10) return `${pick(UNARY)}(${any()})`;
   if (w < 0.13) return `${pick(["Number", "String", "Boolean", "BigInt", "Object", "Array", "parseFloat", "parseInt", "isNaN", "isFinite", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI", "escape", "unescape", "Symbol"])}(${any()})`;
   if (w < 0.15) return `new ${pick(["Number", "String", "Boolean", "Object", "Array", "Map", "Set", "Error", "RegExp", "DataView", "WeakMap", "Promise"])}(${any()})`;
@@ -83,13 +88,46 @@ function source() {
   const m = s.m.startsWith("[") ? s.m : "." + s.m;
   return !STATICS.includes(s) && rnd() < 0.75 ? `(() => { const o = ${s.r()}; return [o${m}(${a.join(", ")}), o]; })()` : `(${s.r()})${m}(${a.join(", ")})`;
 }
+function sample() {
+  const w = rnd();
+  if (w >= 0.08) return { text: source(w) };
+  const left = any(), op = pick(BINARY), right = any();
+  const text = `(${left}) ${op} (${right})`;
+  const compare = reference ? RELATIONS[op] : undefined;
+  return compare === undefined ? { text } : { text, compare, operands: `[(${left}), (${right})]` };
+}
+const isPrimitive = (value) => value === null || (typeof value !== "object" && typeof value !== "function");
+function numberPrimitive(value) {
+  if (isPrimitive(value)) return value;
+  const exotic = value[Symbol.toPrimitive];
+  if (exotic !== undefined && exotic !== null) {
+    const result = Reflect.apply(exotic, value, ["number"]);
+    if (isPrimitive(result)) return result;
+  } else {
+    for (const name of ["valueOf", "toString"]) {
+      const method = value[name];
+      if (typeof method !== "function") continue;
+      const result = Reflect.apply(method, value, []);
+      if (isPrimitive(result)) return result;
+    }
+  }
+  throw new TypeError("Cannot convert object to primitive value");
+}
+function evaluate(text) { return (0, eval)("'use strict'; " + text); }
+function answer({ text, compare, operands }) {
+  if (compare === undefined) return evaluate(text);
+  // V8 can apply ToNumber to a string produced by object coercion beside a BigInt. ECMA-262 IsLessThan
+  // coerces both evaluated operands before dispatching on their types, so compare the primitives separately.
+  const [left, right] = evaluate(operands);
+  return compare(numberPrimitive(left), numberPrimitive(right));
+}
 for (let i = 0; i < count; i++) {
-  const text = source(); if (only >= 0 && i !== only) continue;
+  const current = sample(); const { text } = current; if (only >= 0 && i !== only) continue;
   // Not the engine's yet: a text pattern that is half a character, or empty before one.
   if (/ud83d.ude00/.test(text) && /(replace|replaceAll|split|lastIndexOf|startsWith|endsWith)\('(\\ud|')/.test(text)) continue;
   // V8 calls the elements of a sealed array configurable again after one of them is defined.
   if (/defineProperty\(Object\.(seal|freeze)/.test(text)) continue;
   budget = 0; rounded = text.includes("Math)") || text.includes(" ** "); let got;
-  try { got = show((0, eval)("'use strict'; " + text)); } catch (e) { got = "throws " + (e && e.name); }
+  try { got = show(answer(current)); } catch (e) { got = "throws " + (e && e.name); }
   console.log(i + " " + text.replace(/[^\x20-\x7e]/g, "?") + "  =>  " + got.slice(0, 600));
 }
