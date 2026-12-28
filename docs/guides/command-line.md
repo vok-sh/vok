@@ -409,6 +409,9 @@ test:
 - In a terminal, the marks are in color and each file shows its time.
 - At the top of a Vok checkout, `vok test` with no argument runs the toolchain's own cases and suites; there
   and below, a FOLDER, a FILTER or `--shard I/N` runs some of them ([the guide to the tests](https://github.com/vok-sh/vok/blob/main/tests/README.md)).
+- `vok test --affected [--budget 600] [--list] [PATH...]` walks the import graph from the changed files (git diff against
+  `origin/main` plus uncommitted files, or the given `PATH...`), runs the `LAND` list within `--budget` seconds (default
+  600), and names slower or further targets under `CI`. Pass `--list` to print the plan and its seconds without running.
 
 ## Format source files
 
