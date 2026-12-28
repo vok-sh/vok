@@ -1,0 +1,782 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// db/server/ship.vok: forwarding-loop read/write relay, local execution fallback, and write-set shipping to the engine loop.
+import {
+    parseMessage, parsedText, wireText, wireEnd, wireMessage, wireUnit, saslInitial, status
+} from "../pg/wire.vok";
+import * as PgWire from "vok/sql/postgres";
+import {MAX_MESSAGE_BYTES, fatalMessage} from "vok/sql/postgres";
+import {Stream, READ, WRITE} from "vok/system";
+import {Value} from "@vok/model/value";
+import {Engine, Read, Tx, writeShipped} from "../core/engine.vok";
+import {Statement} from "@vok/model/sql/ast";
+import {select, statement} from "@vok/model/sql/ast";
+import {connection} from "../sql/session.vok";
+import {kept} from "@vok/model/sql/types/types";
+import {LOCAL_READS, LOCAL_RERUNS} from "../core/metrics.vok";
+import {
+    ENGINE, FORWARD, READ_BYTES, Server, ViewWait, admitPgOutput, adoptView, innerPath, releasePgOutput
+} from "./actor.vok";
+import {
+    AHEAD_END, SHIP_AHEAD, SHIP_BEGIN, SHIP_FAIL, failMessage, plainAnswer, deferBegin, deferrable, deferred,
+    endDeferred, begunSent, beginMessage, beginParsed, aheadMessage, certainWrite, aheadSent, FLUSH_OPEN,
+    mirroredSet, SHIP_MARK, SHIP_WRITES, TxRun, answersError, answersState, beginUnit, endsTransaction,
+    keptUnnamed, withParsed, localUnit, showUnit, markable, marked, neutral, plainBegin, proxyHello,
+    bindStatementName, queryKind, queryText, relayWaits, shippable, shippedBefore, shippedMessage, shipView,
+    txShape, viewFresh, txUnit, viewForAnswer, wakeRelays, withUnnamed, parseUnnamedStatement, readWireFrame
+} from "./forward.vok";
+import {
+    taking, settleActivity, backlogged, awaitSent, answered, refuse, disconnect, reply, flushPgOutput, flush
+} from "./durability.vok";
+import {copyData} from "./copy.vok";
+import {
+    STARTUP_SETTINGS, runStartup, runShipped, handle, pointParsed, pointQuery, pointUnit, lockedPoint,
+    plainUnit
+} from "./pg.vok";
+import {copyRunEnd, forgetPoint, saslStep, told, unitEnd, welcome, writeRow} from "../pg/session.vok";
+
+/** Runs or forwards one complete wire unit on a FORWARD loop: returns `0` (continue), `1` (quit), or `2` (flush failed). */
+export function runForwardUnit(s: mut Server, slot: i64, unit: bytes, lastInBuf: bool, out: mut bytes): i64 {
+    try {
+        wireUnit(unit);
+    } catch (error) {
+        out += fatalMessage("08P01", error.message);
+        return 1;
+    }
+    showUnit(s, slot, unit);
+    // A plain BEGIN of a read committed session, and the COMMIT of such a transaction that only read, answer here
+    // (Relay.deferred).
+    if (deferBegin(s, slot, unit, out) || endDeferred(s, slot, unit, out)) { return 0; }
+    // A read-only unit of an idle session runs here, on the engine's durable view; the rest goes to the engine.
+    if (localUnit(s, slot, unit) && runLocal(s, slot, unit, out)) {
+        keptUnnamed(s, slot, unit);
+        return 0;
+    }
+    // An autocommit write runs here too, and only its write set goes to the engine, which commits it (shipWrites).
+    // So does a statement of a transaction the engine holds: a read answers here, a write ships (txRun).
+    let sent = unit;
+    let shippedTx = false;
+    let opened = false;
+    // A mirrored transaction's unit the engine runs keeps the mirror when the engine acknowledges it (SHIP_MARK);
+    // `marking` holds before this unit is sent, since its ops start where `own` ends now.
+    const marking = s.clients[slot].relay.mirror
+        && s.clients[slot].relay.outstanding === 0
+        && s.clients[slot].relay.status === 84u;
+    const inTx = txUnit(s, slot, unit);
+    if (inTx > 0) {
+        const run = txRun(s, slot, unit, out, inTx === 2, false);
+        if (run.answered) {
+            if (!run.ahead) {
+                keptUnnamed(s, slot, unit);
+            } else if (!forwardAhead(s, slot, unit, run.sent, out, lastInBuf)) {
+                return 1;
+            }
+            return 0;
+        }
+        sent = run.sent;
+        shippedTx = run.shipped;
+    } else if (shipUnit(s, slot, unit)) {
+        const message = shipWrites(s, slot, unit, out);
+        if (message === undefined) {
+            keptUnnamed(s, slot, unit);
+            return 0;
+        }
+        sent = message;
+    } else {
+        const split = beginUnit(s, slot, unit);
+        if (split > 0) {
+            const run = beginRun(s, slot, unit, split, out);
+            if (run.answered && !run.ahead) {
+                keptUnnamed(s, slot, unit);
+                return 0;
+            }
+            if (run.ahead) {
+                return forwardAhead(s, slot, unit, run.sent, out, lastInBuf) ? 0 : 1;
+            }
+            sent = run.sent;
+            opened = run.shipped;
+        }
+    }
+    // A unit that cannot carry the mark (a Query: no Sync) is not parsed to see whether it may.
+    if (!shippedTx && !opened && marking) {
+        match (marked(unit, s.clients[slot].relay.own.length)) {
+            Option.none() => {}
+            Option.some(m) => {
+                if (markable(s, slot, unit)) {
+                    sent = m;
+                    shippedTx = true;
+                }
+            }
+        }
+    }
+    sent = withUnnamed(s, slot, unit, sent);
+    if (out.length > 0) {
+        try {
+            flushPgOutput(s, slot, out);
+        } catch {
+            return 2;
+        }
+    }
+    // The unit goes to the engine before this loop reads what it does (forwardedUnit parses it), which steers only
+    // the session's next units: the engine parses it meanwhile. Read first, a 1,000-row INSERT was parsed here, then
+    // there, one after the other.
+    if (!forward(s, slot, sent)) { return 1; }
+    const begins = !shippedTx
+        && s.clients[slot].relay.status === 73u
+        && s.clients[slot].relay.outstanding === 0
+        && plainBegin(s, slot, unit);
+    // The end of a mirrored transaction that wrote nothing commits nothing either.
+    const empty = s.clients[slot].relay.mirror
+        && s.clients[slot].relay.own.length === 0
+        && endsTransaction(s, slot, unit);
+    const wrote = s.clients[slot].relay.wrote;
+    forwardedUnit(s, slot, unit);
+    // A BEGIN or a statement of the transaction commits nothing: the view this loop reads need not hold it (its
+    // COMMIT marks the session's writes, Relay.fresh). Marked, the session's next read here would wait for a newer view.
+    if (shippedTx || opened || begins || empty) { s.clients[slot].relay.wrote = wrote; }
+    if (opened) { s.clients[slot].relay.mirror = true; }
+    if (shippedTx || opened) {
+        s.clients[slot].relay.shipping = true;
+    } else {
+        s.clients[slot].relay.mirror = false;
+        s.clients[slot].relay.begun = begins;
+    }
+    return 0;
+}
+/** Answers every complete message in the client's buffer with one write. */
+export function run(s: mut Server, slot: i64): void {
+    let out = b"";
+    try { admitPgOutput(s, slot, out, s.policy.pageBytes); } catch { refuse(s, slot, "an answer"); return; }
+    let buf = s.clients[slot].buf;
+    s.clients[slot].buf = b"";
+    let at = 0;
+    let quit = false;
+    // In a forwarding loop: the end of the unit being answered here.
+    while (!quit && s.clients[slot].live) {
+        if (!s.clients[slot].started) {
+            const next = runStartup(s, slot, buf, at, out);
+            if (next === -3) { return; }
+            if (next === -2) { quit = true; break; }
+            if (next < 0) { break; }
+            at = next;
+            if (s.clients[slot].internal !== 0) { break; }
+            continue;
+        }
+        if (buf.length - at < 5) { break; }
+        const tag = buf[at];
+        const n = i64(buf.readU32BE(at + 1));
+        if (n < 4 || n > MAX_MESSAGE_BYTES) { out += fatalMessage("08P01", "invalid message length"); quit = true; break; }
+        if (buf.length - at < n + 1) { break; }
+        const fwdEnd = s.role === FORWARD && s.clients[slot].authed && tag !== PgWire.TERMINATE ? unitEnd(buf, at) : -1;
+        // A unit this loop can run waits here for the answers before it, or for a newer view, and runs then (relayWaits).
+        if (s.role === FORWARD && s.clients[slot].authed && tag !== PgWire.TERMINATE) {
+            if (fwdEnd >= 0 && relayWaits(s, slot, slice(buf, at, fwdEnd))) { break; }
+        }
+        // A point-read unit frames and validates each of its messages itself (pointUnit), so it is tried before any
+        // check, and before its first message is copied out.
+        if (s.role === FORWARD && tag === PgWire.BIND && s.clients[slot].authed) {
+            if (fwdEnd >= 0 && pointUnit(s, slot, slice(buf, at, fwdEnd), out, "")) { at = fwdEnd; continue; }
+        }
+        if (s.role === ENGINE && (tag === PgWire.BIND || tag === PgWire.PARSE) && s.clients[slot].proxied && s.clients[slot].authed) {
+            const end = unitEnd(buf, at);
+            if (end >= 0 && tag === PgWire.BIND) {
+                const taken = plainUnit(s, slot, slice(buf, at, end), out);
+                if (taken > 0) { at += taken; continue; }
+            }
+            if (end >= 0 && lockedPoint(s, slot, slice(buf, at, end), out)) {
+                if (s.clients[slot].parked) { break; }
+                at = end; continue;
+            }
+        }
+        if (s.role === FORWARD && tag === PgWire.PARSE && s.clients[slot].authed) {
+            if (fwdEnd >= 0 && pointParsed(s, slot, slice(buf, at, fwdEnd), out)) { at = fwdEnd; continue; }
+        }
+        if (s.role === FORWARD && tag === PgWire.QUERY && s.clients[slot].authed) {
+            if (pointQuery(s, slot, slice(buf, at + 5, at + 1 + n), out)) { at += n + 1; continue; }
+        }
+        // COPY sends a CopyData message per row (pgbench, psql): the run of them in the buffer goes into the input at once
+        // (copyData), where each was checked, dispatched and appended alone.
+        if (tag === PgWire.COPY_DATA && s.role !== FORWARD && s.clients[slot].authed) {
+            const end = copyRunEnd(buf, at);
+            let spans: Vec<i64>= []; let p = at;
+            while (p < end) {
+                const m = i64(buf.readU32BE(p + 1));
+                spans.push(p + 5); spans.push(p + 1 + m); p += m + 1;
+            }
+            try { admitPgOutput(s, slot, out, s.policy.pageBytes); } catch { refuse(s, slot, "an answer"); return; }
+            copyData(s, slot, buf, spans, out); at = end; continue;
+        }
+        const body = slice(buf, at + 5, at + 1 + n);
+        const start = at;
+        at += n + 1;
+        if (tag === PgWire.TERMINATE) {
+            try { wireEnd(body, 0); } catch (error) { out += fatalMessage("08P01", error.message); }
+            quit = true; break;
+        } // Terminate
+        if (!s.clients[slot].authed) {
+            if (tag === PgWire.PASSWORD && s.clients[slot].sasl.length === 1) {
+                try { saslInitial(body); } catch (error) { out += fatalMessage("08P01", error.message); quit = true; break; }
+            }
+            if (tag !== PgWire.PASSWORD || !saslStep(s, slot, body, out)) {
+                out += fatalMessage("28P01", "password authentication failed for user \"" + s.clients[slot].user + "\"");
+                quit = true; break;
+            }
+            if (s.clients[slot].authed && !welcome(s, slot, out, "")) { quit = true; break; }
+            continue;
+        }
+        // Only a forwarding loop's connection to the engine's loop sends shipped writes (SHIP_WRITES); from anyone else the tag
+        // is refused here, as every unknown one.
+        const isShipTag = tag === SHIP_WRITES || tag === SHIP_MARK || tag === SHIP_AHEAD
+            || tag === SHIP_BEGIN || tag === SHIP_FAIL || tag === AHEAD_END;
+        const shipped = isShipTag && s.role === ENGINE && s.clients[slot].proxied;
+        if (!shipped) {
+            try { wireMessage(tag, body); } catch (error) { out += fatalMessage("08P01", error.message); quit = true; break; }
+        }
+        if (s.role === FORWARD) {
+            // A unit is a Query, or extended messages through Sync or Flush; each is answered
+            // here or forwarded whole.
+            if (fwdEnd < 0) { at = start; break; }
+            const r = runForwardUnit(s, slot, slice(buf, start, fwdEnd), fwdEnd === buf.length, out);
+            if (r === 2) { return; }
+            if (r === 1) { quit = true; break; }
+            at = fwdEnd; continue;
+        }
+        const mark = out.length;
+        try { admitPgOutput(s, slot, out, s.policy.pageBytes); } catch { refuse(s, slot, "an answer"); return; }
+        if (isShipTag) {
+            const next = runShipped(s, slot, shipped, tag, body, mark, buf, start, at, out);
+            if (next === -3) { return; }
+            if (next === -2) { quit = true; break; }
+            if (next < 0) { at = start; break; }
+            at = next; continue;
+        }
+        handle(s, slot, tag, body, out);
+        // A parked message stays unanswered in the buffer, to run again.
+        if (s.clients[slot].parked) {
+            if (!s.clients[slot].pending.isSome()) { out = slice(out, 0, mark); at = start; }
+            break;
+        }
+        if (s.clients[slot].pending.isSome()) { break; }
+    }
+    if (at < buf.length) {
+        if (s.clients[slot].buf.length === 0) { s.clients[slot].buf = slice(buf, at, buf.length); }
+        else { s.clients[slot].buf = slice(buf, at, buf.length) + s.clients[slot].buf; }
+    }
+    if (s.clients[slot].live) { try { flushPgOutput(s, slot, out); } catch {} }
+    else { out = b""; releasePgOutput(s, slot); }
+    if (quit) { disconnect(s, slot); }
+}
+/** Sends a unit this loop answered (its SHIP_AHEAD message SENT) to the engine. With no unit after it in the buffer
+ * (LAST), the client's answer goes first: the client then waits for neither the engine's loop nor this write. */
+export function forwardAhead(s: mut Server, slot: i64, unit: bytes, sent: bytes, out: mut bytes, last: bool): bool {
+    if (last && out.length > 0) {
+        try { flushPgOutput(s, slot, out); } catch { return false; }
+    }
+    return forward(s, slot, aheadSent(s, slot, unit, sent));
+}
+/** Forward the original validated unit once on the client's authoritative connection. */
+export function forward(s: mut Server, slot: i64, unit: bytes): bool {
+    // A transaction this loop began goes to the engine with its BEGIN (begunSent).
+    const begun = s.clients[slot].relay.deferred ? begunSent(s, slot, unit) : unit;
+    const sent = withParsed(s, slot, begun);
+    if (s.clients[slot].back === undefined) {
+        const port = s.inner;
+        let back: Stream;
+        try { back = sys.connectUnix(innerPath(port)); } catch { return false; }
+        const hello = proxyHello(
+            s.token,
+            `${s.clients[
+            slot
+        ].conn.dialect.name}\u0000${s.clients[
+            slot
+        ].conn.user}\u0000${s.clients[
+            slot
+        ].conn.logonOf()}\u0000${(s.clients[slot].conn.gucs.get(STARTUP_SETTINGS)
+                ?? "")}\u0000${s.clients[
+                    slot
+                ].conn.databaseOf()}`,
+            s.clients[slot].backend
+        );
+        try { back.write(hello); } catch { back.dispose(); return false; }
+        try { s.set.watch(back); } catch { back.dispose(); return false; }
+        s.clients[slot].back = back; s.backs.set(back.handle(), slot);
+    } try { s.clients[slot].back!.write(sent); return true; } catch { return false; }
+}
+/** After the client's answers were sent: the engine's answers it held back (relay) are read again. */
+export function relayOn(s: mut Server, slot: i64): void {
+    if (!s.clients[slot].relayHeld) { return; }
+    s.clients[slot].relayHeld = false;
+    const back = s.clients[slot].back;
+    if (back !== undefined) { try { s.set.watch(back!); } catch { disconnect(s, slot); } }
+}
+/** The authoritative peer already framed and admitted its result. Stream those bytes
+ * without retaining an entire PostgreSQL message or replaying protocol completions. */
+export function relay(s: mut Server, slot: i64, st: Stream): void {
+    let data = b"";
+    try { data = st.read(READ_BYTES); } catch { disconnect(s, slot); return; }
+    if (data.length === 0) { disconnect(s, slot); return; }
+    const shown = s.clients[slot].relay.track(data);
+    if (s.clients[slot].relay.wrote && s.clients[slot].relay.outstanding === 0) {
+        s.clients[slot].relay.wrote = false;
+        s.clients[slot].relay.fresh = s.shared.durableAt.load();
+    }
+    if (shown.length > 0) { reply(s, slot, shown); }
+    settleActivity(s, slot);
+    // The view a commit's answer holds (viewForAnswer) is taken while the client reads the answer: taken at the
+    // session's next statement, it was 30 to 65 us of each TPC-C transaction's first one.
+    if (s.clients[slot].relay.outstanding === 0) { adoptView(s); }
+    // The engine's answers stay unread while the client's are unsent: the loop holds no more of them (relayOn).
+    if (s.clients[slot].live) {
+        if (backlogged(s, slot)) { s.clients[slot].relayHeld = true; awaitSent(s, slot); }
+        else { try { s.set.watch(st); } catch {} }
+    }
+    // A unit that waited for these answers runs now (relayWaits).
+    if (s.clients[slot].live && s.clients[slot].relay.outstanding === 0 && s.clients[slot].buf.length > 0) {
+        const dispatch = s.dispatch; dispatch(s, slot);
+    }
+}
+/** The statements a forwarded unit sends: a session that changes its own state (SET, PREPARE, a cursor) stays with
+ * the engine, as does one that sends COPY. Its named statements are kept here too, so a
+ * later Bind of one can run here. */
+export function forwardedUnit(s: mut Server, slot: i64, unit: bytes): void {
+    let at: i64 = 0; let ends: i64 = 0; let flushed = false; let scratch = b"";
+    while (at + 5 <= unit.length) {
+        const tag = unit[at]; const n = i64(unit.readU32BE(at + 1));
+        // A COPY unit is a run of CopyData messages, one per row: none of them is read.
+        if (tag === PgWire.COPY_DATA) { s.clients[slot].relay.pinned = true; at += n + 1; continue; }
+        const body = unit.slice(at + 5, at + 1 + n); at += n + 1;
+        if (tag === PgWire.QUERY || tag === PgWire.SYNC) { ends += 1; }
+        if (tag === PgWire.FLUSH) { flushed = true; }
+        if (tag === PgWire.COPY_DONE || tag === PgWire.COPY_FAIL) { s.clients[slot].relay.pinned = true; }
+        // A failed read skips the rest of this message's checks: each later check is for another message tag.
+        if (tag === PgWire.QUERY) {
+            const sql = queryText(body);
+            if (sql === undefined) { s.clients[slot].relay.pinned = true; continue; }
+            const kind = queryKind(s, sql);
+            if (!kind.neutral) {
+                if (mirroredSet(s, slot, sql)) { continue; }
+                s.clients[slot].relay.pinned = true;
+            }
+            if (!kind.readOnly) { s.clients[slot].relay.wrote = true; }
+        }
+        if (tag === PgWire.BIND) {
+            const key = bindStatementName(body);
+            if (key === undefined) { s.clients[slot].relay.wrote = true; continue; }
+            const p2 = s.clients[slot].prepared.get(key);
+            if (p2 === undefined) { s.clients[slot].relay.wrote = true; } else {
+                for (const st of p2.statements) {
+                    if (st.op !== "select") { s.clients[slot].relay.wrote = true; }
+                }
+            }
+        }
+        if (tag === PgWire.PARSE) {
+            try {
+                parseMessage(s.clients[slot].prepared, s.parsed, s.clients[slot].conn.dialect.name, body, scratch);
+            } catch { s.clients[slot].relay.pinned = true; }
+            scratch = b"";
+            let name: PgWire.CString;
+            try { name = wireText(body, 0); } catch { continue; }
+            forgetPoint(s, slot, name.value, false);
+            const p3 = s.clients[slot].prepared.get(name.value);
+            if (p3 !== undefined) {
+                for (const st of p3.statements) {
+                    if (!neutral(st)) { s.clients[slot].relay.pinned = true; }
+                }
+            }
+        }
+        if (tag === PgWire.CLOSE && body.length > 1 && body[0] === PgWire.TARGET_STATEMENT) {
+            let name: PgWire.CString;
+            try { name = wireText(body, 1); } catch { continue; }
+            s.clients[slot].prepared.delete(name.value);
+            forgetPoint(s, slot, name.value, true);
+        }
+    }
+    // A Flush leaves the extended query open until the next Sync (or Query), whose ReadyForQuery ends both (FLUSH_OPEN).
+    if (flushed && s.clients[slot].relay.outstanding<FLUSH_OPEN) { s.clients[slot].relay.outstanding += FLUSH_OPEN; }
+    if (ends > 0 && s.clients[slot].relay.outstanding >= FLUSH_OPEN) {
+        s.clients[slot].relay.outstanding -= FLUSH_OPEN;
+    }
+    s.clients[slot].relay.outstanding += ends;
+}
+/** Whether this loop runs the unit's autocommit write itself and ships its write set (shipWrites): an idle session,
+ * nothing outstanding, and one INSERT, UPDATE or DELETE, bound (Bind, Describe, Execute, Sync) or a Query. */
+export function shipUnit(s: mut Server, slot: i64, unit: bytes): bool {
+    const relay = s.clients[slot].relay;
+    if (
+        s.storage === undefined
+            || relay.pinned
+            || relay.outstanding >= FLUSH_OPEN
+            || relay.status !== 73u
+            || s.clients[slot].pending !== undefined
+            || s.clients[slot].parked
+            || s.clients[slot].conn.explicit
+    ) {
+        return false;
+    }
+    // An unnamed statement parsed in the unit (a driver's extended query: Parse, Bind, Execute, Sync) ships too: the engine
+    // takes its Parse with the write set (adoptParses). TE /updates sent every UPDATE so, and the engine ran each one.
+    let at: i64 = 0; let ends: i64 = 0; let writes: i64 = 0; let unnamed = false;
+    while (at + 5 <= unit.length) {
+        const frame = readWireFrame(unit, at); at = frame.next; const tag = frame.tag; const body = frame.body;
+        if (tag === PgWire.SYNC) { ends += 1; continue; }
+        if (tag === PgWire.DESCRIBE || tag === PgWire.EXECUTE) { continue; }
+        if (tag === PgWire.PARSE) {
+            const parsed = parseUnnamedStatement(s, body);
+            if (parsed === undefined || !shippable(parsed.statements[0])) { return false; }
+            unnamed = true;
+            continue;
+        }
+        if (tag === PgWire.BIND) {
+            const key = bindStatementName(body);
+            if (key === undefined) { return false; }
+            if (unnamed) {
+                if (key !== "") { return false; }
+            } else {
+                const p = s.clients[slot].prepared.get(key);
+                if (p === undefined || p.statements.length !== 1 || !shippable(p.statements[0])) { return false; }
+            }
+            writes += 1;
+            continue;
+        }
+        if (tag === PgWire.QUERY) {
+            const sql = queryText(body);
+            if (sql === undefined) { return false; }
+            let statements: Vec<Statement>;
+            try { statements = parsedText(s.parsed, sql, ""); } catch { return false; }
+            if (statements.length !== 1 || !shippable(statements[0])) { return false; }
+            writes += 1;
+            ends += 1;
+            continue;
+        }
+        return false;
+    }
+    return ends === 1 && writes === 1 && shipView(s);
+}
+/** Runs an autocommit write here on the view, keeping its write set instead of committing (Conn.ship), and gives the
+ * message that ships it with its answer; the unit itself when it cannot be shipped (an error, a sequence, a lock),
+ * so the engine runs it as before. None when its failure is final and OUT has the answer (runLocal). */
+export function shipWrites(s: mut Server, slot: i64, unit: bytes, out: mut bytes): Option<bytes> {
+    const w = writeRow(s, slot, unit, []);
+    if (w !== undefined) {
+        let set = b"";
+        writeShipped(set, w.tx, 0, w.patch, w.before, w.answer, true, 0);
+        const message = shippedMessage(set, unit);
+        if (message !== undefined) { return message; }
+    }
+    s.clients[slot].conn.ship = true;
+    s.clients[slot].conn.shipped = [];
+    s.clients[slot].conn.patch = [];
+    let local = b"";
+    const ran = runLocal(s, slot, unit, local);
+    const shipped = s.clients[slot].conn.shipped;
+    const patch = s.clients[slot].conn.patch;
+    s.clients[slot].conn.ship = false;
+    s.clients[slot].conn.shipped = [];
+    s.clients[slot].conn.patch = [];
+    if (ran && answersError(local)) { out += local; return undefined; }
+    if (!ran || shipped.length !== 1) { return unit; }
+    let before: Vec<Option<Vec<Value>>>= [];
+    for (const i of range(0, shipped[0].ops.length)) {
+        const matched = shipped[0].ops.at(i);
+        switch (matched.kind) {
+            case "put": {
+                const name = matched.table;
+                const row = matched.row;
+                before.push(shippedBefore(s, name, row, shipped[0].snapshot));
+                break;
+            }
+            case "delete": { before.push(undefined); break; }
+            case "schema": { before.push(undefined); break; }
+            case "drop": { before.push(undefined); break; }
+            case "object": { before.push(undefined); break; }
+        }
+    }
+    let set = b"";
+    writeShipped(set, shipped[0], 0, patch, before, local, false, 0);
+    return shippedMessage(set, unit) ?? unit;
+}
+/** Runs a unit of the session's open transaction on the view, after the transaction's own writes (Conn.prior), as an
+ * autocommit statement in ship mode (Conn.ship), so nothing commits here. Its answer is the engine's session's: inside
+ * the transaction. A read answers here; a write's new ops ship with that answer, and join `own` (an engine that runs
+ * the unit itself instead sends no acknowledgement, which ends the mirror: Relay.track). A WRITE that changes nothing
+ * here goes to the engine as it is: on the engine's newer state it may change rows. A read on a view that may lack the
+ * session's last commit ships with no ops, so the engine checks that what it read is unchanged (Engine.adoptShippedIn). On
+ * the newest view a write answers here too, and ships after (SHIP_AHEAD). BEGINS: the unit begins the transaction (beginRun). */
+export function txRun(s: mut Server, slot: i64, unit: bytes, out: mut bytes, write: bool, begins: bool): TxRun {
+    const own = s.clients[slot].relay.own;
+    const base = own.length;
+    const none: TxRun = {answered: false, sent: unit, shipped: false, ahead: false};
+    // The unit the engine runs when the set does not commit is marked (SHIP_MARK): its acknowledgement keeps the mirror.
+    const fallback = marked(unit, base) ?? unit;
+    // The mirror takes one row's write (Relay.own); an UPDATE of a list of keys runs as a statement.
+    const w = writeRow(s, slot, unit, own);
+    if (w !== undefined) {
+        if (w.tx.ops.length === 1) {
+            let answer = w.answer.slice(0, w.answer.length - 1); answer.push(84u);
+            // On the newest view the client has its answer at once (SHIP_AHEAD); the engine takes the set, or runs the unit again.
+            // A ROWID the write drew changes no answer (TPC-C's history INSERT waited for the engine: 71 us, PostgreSQL 27).
+            // The engine replaces it (Engine.ownKey), so the statements after it run there (Relay.mirror).
+            if (viewFresh(s) && certainWrite(s, slot, unit)) {
+                let quick = b"";
+                writeShipped(quick, w.tx, 0, [], [], b"", true, base);
+                const message2 = aheadMessage(answer, quick, unit);
+                if (message2 !== undefined) {
+                    if (w.drew) {
+                        s.clients[slot].relay.mirror = false;
+                    } else {
+                        s.clients[slot].relay.own.push(w.tx.ops.at(0));
+                    }
+                    out += answer;
+                    return {answered: true, sent: message2, shipped: false, ahead: true};
+                }
+            }
+            let set = b""; writeShipped(set, w.tx, 0, [], [], answer, true, base);
+            const message3 = shippedMessage(set, fallback);
+            if (message3 !== undefined) {
+                if (w.drew) {
+                    s.clients[slot].relay.mirror = false;
+                } else {
+                    s.clients[slot].relay.own.push(w.tx.ops.at(0));
+                }
+                return {answered: false, sent: message3, shipped: true, ahead: false};
+            }
+        }
+    }
+    // READ COMMITTED reads the commits before the statement starts: whether the view is the newest is asked before it runs.
+    // Asked after, a statement that ran while others committed (TPC-C's stock level, 60 ms) always went to the engine's
+    // loop to run again.
+    const fresh = viewFresh(s);
+    s.clients[slot].conn.ship = true;
+    s.clients[slot].conn.shipReads = true;
+    s.clients[slot].conn.shipped = [];
+    s.clients[slot].conn.prior = own;
+    let local = b"";
+    const ran = runLocal(s, slot, unit, local);
+    const shipped = s.clients[slot].conn.shipped;
+    const drew = s.clients[slot].conn.rowids < 0;
+    s.clients[slot].conn.ship = false;
+    s.clients[slot].conn.shipReads = false;
+    s.clients[slot].conn.shipped = [];
+    s.clients[slot].conn.prior = [];
+    if (!ran || local.length < 6 || local[local.length - 6] !== PgWire.READY_FOR_QUERY) { return none; }
+    // An error aborts the transaction, which the engine holds. Answered here alone, the client was told that it goes on.
+    if (answersError(local)) {
+        const failed = begins ? undefined : failMessage(local, unit);
+        if (failed === undefined) { return none; }
+        return {answered: false, sent: failed, shipped: false, ahead: false};
+    }
+    let answer = local.slice(0, local.length - 1); answer.push(84u);
+    if (shipped.length === 0) {
+        if (base > 0 || write || !fresh) { return none; }
+        return readHere(s, slot, unit, answer, out, begins, true) ?? none;
+    }
+    if (shipped.length !== 1 || shipped[0].ops.length < base) { return none; }
+    // A read alone answers here on the newest view; on an older one the engine runs it (marked): validating its reads
+    // there cost more than running it.
+    if (shipped[0].ops.length === base) {
+        if (write || !fresh) { return none; }
+        return readHere(s, slot, unit, answer, out, begins, readsOwn(shipped[0])) ?? none;
+    }
+    if (fresh && shipped[0].checks.length === 0 && certainWrite(s, slot, unit)) {
+        let quick = b"";
+        writeShipped(quick, shipped[0], base, [], [], b"", false, base);
+        const message4 = aheadMessage(answer, quick, unit);
+        if (message4 !== undefined) {
+            if (drew) {
+                s.clients[slot].relay.mirror = false;
+            } else {
+                for (const i of range(base, shipped[0].ops.length)) {
+                    s.clients[slot].relay.own.push(shipped[0].ops.at(i));
+                }
+            }
+            out += answer;
+            return {answered: true, sent: message4, shipped: false, ahead: true};
+        }
+    }
+    let set = b"";
+    writeShipped(set, shipped[0], base, [], [], answer, false, base);
+    let message = b"";
+    const m = shippedMessage(set, fallback);
+    if (m === undefined) { return none; } else { message = m; }
+    // The engine replaces the ROWID stand-ins this statement drew (Engine.ownKey), so this loop's copy of the
+    // transaction would differ from it: the statements after it run there.
+    if (drew) {
+        s.clients[slot].relay.mirror = false;
+    } else {
+        for (const i of range(base, shipped[0].ops.length)) { s.clients[slot].relay.own.push(shipped[0].ops.at(i)); }
+    }
+    return {answered: false, sent: message, shipped: true, ahead: false};
+}
+/** A read of the session's transaction that this loop answers with ANSWER (txRun). It ships too when it BEGINS the
+ * transaction (beginRun). None when a write answered here is not acknowledged (SHIP_AHEAD) and the read may see what that write
+ * changed (OWN): another session may hold the row, and the engine reads it after the write. A read of other tables saw
+ * committed rows only, which a statement under READ COMMITTED may see. */
+export function readHere(
+    s: mut Server, slot: i64, unit: bytes, answer: bytes, out: mut bytes, begins: bool, own: bool
+): Option<TxRun> {
+    if (own && s.clients[slot].relay.ahead > 0) { return undefined; }
+    if (!begins) {
+        out += answer;
+        return {answered: true, sent: b"", shipped: false, ahead: false};
+    }
+    const message = aheadMessage(answer, b"", unit);
+    if (message === undefined) {
+        return undefined;
+    } else {
+        out += answer;
+        return {answered: true, sent: message, shipped: false, ahead: true};
+    }
+}
+/** Whether T read a table it wrote, or the catalog. */
+export function readsOwn(t: Tx): bool {
+    for (const r of t.reads) {
+        let name = "";
+        switch (r.kind) {
+            case "key": { const table = r.table; name = table; break; }
+            case "entry": { const table = r.table; name = table; break; }
+            case "scan": { const table = r.table; name = table; break; }
+            case "catalog": { return true; }
+            case "quiescent": { return true; }
+        }
+        for (const i of range(0, t.ops.length)) {
+            const matched = t.ops.at(i);
+            switch (matched.kind) {
+                case "put": { const table = matched.table; if (table === name) { return true; } break; }
+                case "delete": { const table = matched.table; if (table === name) { return true; } break; }
+                case "schema": { return true; }
+                case "drop": { return true; }
+                case "object": { return true; }
+            }
+        }
+    }
+    return false;
+}
+/** A unit that begins a transaction with its first statement (forward.vok beginUnit: pgjdbc's Bind and Execute of BEGIN,
+ * then the statement): the engine runs the BEGIN, and this loop runs the statement as txRun does and ships it after.
+ * On the newest view the loop answers the whole unit itself (SHIP_BEGIN, `ahead`); a read of a read committed session
+ * it answers with nothing sent, the engine taking no part in the transaction yet (Relay.deferred). A statement it cannot
+ * ship, or one that writes nothing, goes with the BEGIN, marked (SHIP_MARK): a read is not run here first, since the
+ * engine runs it again. `shipped`: the mirror starts, its acknowledgement awaited; false when the unit goes as it is. */
+export function beginRun(s: mut Server, slot: i64, unit: bytes, split: i64, out: mut bytes): TxRun {
+    const head = unit.slice(0, split); const rest = unit.slice(split, unit.length);
+    const whole: TxRun = {answered: false, sent: unit, shipped: false, ahead: false};
+    let sent = unit; const m = marked(unit, 0);
+    if (m === undefined) { return whole; } else { sent = m; }
+    s.clients[slot].relay.own = []; const shape = txShape(s, slot, rest);
+    if (shape > 0 && shipView(s) && viewFresh(s)) {
+        const said = plainAnswer(head, "BEGIN", 84u);
+        if (said !== undefined) {
+            // The read of a read committed session answers here, and the engine takes no part in the transaction yet
+            // (Relay.deferred).
+            const defer = shape === 1 && deferrable(s, slot);
+            let answer = b""; const run = txRun(s, slot, rest, answer, shape === 2, !defer);
+            if (defer && run.answered && !run.ahead && beginParsed(s, slot, head, rest)) {
+                out += said; out += answer; deferred(s, slot);
+                return {answered: true, sent: b"", shipped: false, ahead: false};
+            }
+            if (run.ahead) {
+                const message2 = beginMessage(head, said, run.sent);
+                if (message2 !== undefined) {
+                    if (beginParsed(s, slot, head, rest)) {
+                        out += said;
+                        out += answer;
+                        s.clients[slot].relay.status = 84u;
+                        s.clients[slot].relay.mirror = true;
+                        return {answered: true, sent: message2, shipped: false, ahead: true};
+                    }
+                }
+            }
+            if (run.shipped && s.clients[slot].relay.own.length > 0) {
+                return {answered: false, sent: head + run.sent, shipped: true, ahead: false};
+            }
+            s.clients[slot].relay.own = [];
+        }
+    }
+    if (shape === 2 && shipView(s)) {
+        s.clients[slot].conn.ship = true;
+        s.clients[slot].conn.shipReads = true;
+        s.clients[slot].conn.shipped = [];
+        s.clients[slot].conn.prior = [];
+        let local = b"";
+        const ran = runLocal(s, slot, rest, local);
+        const shipped = s.clients[slot].conn.shipped;
+        const drew = s.clients[slot].conn.rowids < 0;
+        s.clients[slot].conn.ship = false;
+        s.clients[slot].conn.shipReads = false;
+        s.clients[slot].conn.shipped = [];
+        if (
+            ran
+                && !drew
+                && shipped.length === 1
+                && shipped[0].ops.length > 0
+                && local.length >= 6
+                && local[local.length - 6] === PgWire.READY_FOR_QUERY
+        ) {
+            let answer = local.slice(0, local.length - 1);
+            answer.push(84u);
+            let set = b"";
+            writeShipped(set, shipped[0], 0, [], [], answer, false, 0);
+            const message3 = shippedMessage(set, marked(rest, 0) ?? rest);
+            if (message3 !== undefined) {
+                for (const i of range(0, shipped[0].ops.length)) {
+                    s.clients[slot].relay.own.push(shipped[0].ops.at(i));
+                }
+                return {answered: false, sent: head + message3, shipped: true, ahead: false};
+            }
+        }
+    }
+    return {answered: false, sent: sent, shipped: true, ahead: false};
+}
+/** Runs the sessions whose unit waits for a view (Server.viewWaits) once this loop holds one new enough. While one
+ * still waits, the loop wakes again in a millisecond (wakeRelays): no message tells it of a new view. */
+export function resumeRelays(s: mut Server): void {
+    adoptView(s); let kept: Vec<ViewWait>= [];
+    for (const w of s.viewWaits) {
+        if (w.slot < s.clients.length && s.clients[w.slot].live && s.clients[w.slot].stream.handle() === w.handle) {
+            kept.push(w);
+        }
+    }
+    s.viewWaits = kept;
+    for (const w of kept) {
+        // A stopped engine publishes no newer view: the wait ends, and the read goes to the engine (relayWaits).
+        if (
+            (s.shared.views.stopped.load() !== 0 || (s.viewSeq > 0 && s.e.committed >= w.need))
+                && s.clients[w.slot].live
+                && s.clients[w.slot].stream.handle() === w.handle
+        ) {
+            const dispatch = s.dispatch; dispatch(s, w.slot);
+        }
+    }
+    if (s.viewWaits.length > 0) { wakeRelays(s); }
+}
+/** Runs a unit here; false (its output dropped) when it failed, so the engine runs it and answers. A read-only unit
+ * changes no data, and a Sync closes its portals; any error, such as a segment a later checkpoint removed, sends the
+ * unit to the engine's loop, which answers for it. */
+export function runLocal(s: mut Server, slot: i64, unit: bytes, out: mut bytes): bool {
+    let local = b""; let at: i64 = 0;
+    while (at + 5 <= unit.length) {
+        const frame = readWireFrame(unit, at); at = frame.next;
+        s.clients[slot].capture = true; handle(s, slot, frame.tag, frame.body, local); s.clients[slot].capture = false;
+        if (s.clients[slot].pending !== undefined || s.clients[slot].parked) { unparsed(s, slot, unit); return false; }
+    }
+    // A memory error (53200) is answered here: the engine shares the process's memory, and its loop runs every write. So is a
+    // statement that its limit ended (57014): run again, a sort with a limit of 1 s took 10 s, and 4 s with none.
+    if (answersError(local) && !answersState(local, "53200") && !answersState(local, "57014")) {
+        s.e.metrics.add(LOCAL_RERUNS, 1); unparsed(s, slot, unit); return false;
+    }
+    s.e.metrics.add(LOCAL_READS, 1); out += local; return true;
+}
+/** Forgets the named statements UNIT parsed here, after it failed here: the engine runs it and parses them, and a second
+ * Parse of a name this loop kept would pin the session to the engine (forwardedUnit, 42P05). */
+export function unparsed(s: mut Server, slot: i64, unit: bytes): void {
+    let at: i64 = 0;
+    while (at + 5 <= unit.length) {
+        const frame = readWireFrame(unit, at); at = frame.next;
+        if (frame.tag === PgWire.PARSE) {
+            let name: PgWire.CString;
+            try { name = wireText(frame.body, 0); } catch { continue; }
+            if (name.value !== "") { s.clients[slot].prepared.delete(name.value); }
+        }
+    }
+}
