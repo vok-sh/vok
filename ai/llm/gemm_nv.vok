@@ -1,0 +1,1114 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/gemm_nv: NVFP4/FP8 activation quantization, swizzled layout, and copy-engine ring GEMM kernels.
+import * as Math from "vok/math";
+import {F8, GROUP, MX4, NV4, roundUp} from "../quant.vok";
+import {Buffer, Gpu, GpuError, TensorMapSpec} from "@vok/hw/gpu";
+import * as RowOps from "../netops/rows.vok";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../tensor/kops.vok";
+import {productsOf} from "./plan.vok";
+import {GEMM_WARPS, NV_TILES} from "./schedule.vok";
+import {DeviceLinear, Model} from "./state.vok";
+import {Tensor} from "../tensor/core.vok";
+import {gets} from "./gemv.vok";
+import {GemmOut, gemmBlock, packF8ATile} from "./gemm_tile.vok";
+
+/** Inputs a stage of gemmNvKernel's ring takes: two chunks of 64. */
+export const NV_STAGE: i64 = 128;
+/** gemmNvKernel's `pairs`: the activation of gate_up's gate times its up (gemm modes 3 and 4). */
+export const NV_SILU: i64 = 1;
+export const NV_GELU: i64 = 2;
+/** Added to `pairs`: the activations go out as the down GEMM's NVFP4 input, not in BF16 (gemm modes 5 and 6). */
+export const NV_OUT: i64 = 2;
+/** Stages in gemmNvKernel's ring of workgroup memory: 3 from 12 tiles (4 of 16 tiles take 108 KB, of 12 tiles 106 KB). */
+function nvRing(tiles: i64): i64 { return tiles >= 12 ? 3 : 4; }
+/** The threads of a gemmNvKernel workgroup: GEMM_WARPS warps, two on each SM sub-partition. A warp of copies beside
+ * them put three on one, which caps a thread at a third of its registers (168: 16 tiles spilled). */
+export const NV_THREADS: i64 = 32 * GEMM_WARPS;
+/** gemmKernel for NV4 weights on the FP4 matrix cores (hasFp4Mma), one workgroup an SM (`grid` of them) taking tiles
+ * b, b + grid, ... (gemmBlock's order). For each stage of NV_STAGE inputs the copy engine puts into a ring of
+ * nvRing(tiles) buffers of workgroup memory each warp's 16 rows of codes and scale words (two boxes of W's maps,
+ * nvMaps; see NV4: a lane's 4 code words of a chunk are its A tile as they are, and the scale word of its row
+ * g + 8 (q % 2) gives A's block scales) and the tile's x, as nvKernel lays it out (`x` and `xwords` in stages of
+ * `rows` rows, a stage's rows one run each). A buffer's `full` barrier says its copies have come, its `empty` one that
+ * every warp has read it: no workgroup barrier in the loop. Thread 0 issues the copies (nvIssue): the first stages
+ * before the loop, then before each stage the one a ring after the stage before, into the buffer the warps have left,
+ * past the end of a tile into the next one: the ring stays full while the warps store a tile (a workgroup a tile left
+ * the matrix cores idle a fifth of the time). y takes W's row scales (book) and x's (xscale). Past W's rows and
+ * inputs the maps give zeros. With `pairs` (NV_SILU or NV_GELU) W is gate_up (gate rows, then as many up rows) and
+ * its maps are nvMaps' pair maps: a stage takes 4 blocks of gate and the same 4 of up, a warp a block of each, and y
+ * (BF16, rows of n / 2) takes the activation of each gate times its up (nvStore): gate_up's output was written and
+ * read whole (Qwen3.8-27B, 2032 rows: 141 MB a layer, 7.7 ms a step in siluNvInto alone). With `nv` the activations
+ * go out as the down GEMM's NVFP4 input (nvPut): y is the codes of that input (nvLayout) and `steps` each block's step
+ * (BF16) for nvScalesKernel; a warp's block is a whole NVFP4 block of 16 inputs, so no pass reads the activations
+ * again (on the RTX 5090 at 2048 rows as fast as BF16 out and siluNvInto: an option, EngineOptions.fuse). With
+ * `unit` (the row blocks of W of a unit, n / 16), W is a stack of linears of n rows and tile tb of x (16 tiles rows)
+ * is unit tb: it meets the n rows of linear units[tb] of the stack (below 0: linear 0, its sums unread), so the rows
+ * that picked one expert are one product on the matrix cores, and all the experts' one launch (launchExperts).
+ * With `f8` W is F8 and x E4M3 (fp8Kernel's staged layout): a stage's sums take W's scales of its GROUP inputs before
+ * they join the tile's, and there are no scales of x's blocks nor of W's rows (`xwords` and `book` are not read). */
+export function gemmNvKernel(
+    n: i64, kk: i64, tiles: i64, splits: i64, add: bool, stride: i64 = 0, halfOut: bool = false, pairs: i64 = 0,
+    nv: bool = false, unit: i64 = 0, adjacent: bool = false, f8: bool = false
+): Kernel {
+    assert(!f8 || (kk % GROUP === 0 && pairs === 0 && unit === 0));
+    assert(kk % 64 === 0 && (stride === 0 || splits === 1) && (!halfOut || (splits === 1 && !add)));
+    assert(pairs === 0 || (halfOut && stride === 0 && tiles % 2 === 0 && n % (32 * GEMM_WARPS) === 0));
+    const ys = stride > 0 ? stride : pairs > 0 ? n / 2 : n;
+    let k = K.kernel("gemmnv", NV_THREADS);
+    const y = k.buffer("y", nv ? K.E_I32 : halfOut ? K.E_BF16 : K.E_F32); const x = k.buffer("x", f8 ? K.E_E4M3X2 : K.E_E2M1X4);
+    const book = k.buffer("book", K.E_F32); const xscale = k.buffer("xscale", K.E_F32);
+    const xwords = k.buffer("xwords", K.E_I32); const steps = nv ? k.buffer("steps", K.E_BF16) : -1;
+    const units = unit > 0 ? k.buffer("units", K.E_F32) : -1;
+    assert(unit === 0 || (unit === n / 16 && splits === 1));
+    const count = k.scalar("count"); const rows = k.scalar("rows");
+    const codes = k.scalar("codes"); const scales = k.scalar("scales"); const grid = k.scalar("grid");
+    const base = k.scalar("base");
+    const bn = 16 * tiles; const ring = f8 ? (tiles >= 8 ? 2 : 3) : nvRing(tiles);
+    // A buffer: each warp's code words ([warp][chunk][128]) and scale words ([warp][chunk][16]), x's codes (a row of
+    // 32 elements, swizzled) and x's scale words ([row][chunk]).
+    // With `f8` 8 code words a lane a chunk, 16 F16 scales a stage, and x's codes in two halves of 64 inputs.
+    const aw = k.workgroup(K.E_I32, ring * GEMM_WARPS * (f8 ? 512 : 256));
+    const as = f8 ? k.workgroup(K.E_F16, ring * GEMM_WARPS * 16) : k.workgroup(K.E_I32, ring * GEMM_WARPS * 32);
+    const xs = f8 ? k.workgroup(K.E_E4M3X2, ring * bn * 64) : k.workgroup(K.E_E2M1X4, ring * bn * 32);
+    const xw = f8 ? -1 : k.workgroup(K.E_I32, ring * bn * 2);
+    const bars = k.workgroup(K.E_I64, 2 * ring);
+    // Each warp's 16 rows of 32 outputs on their way to y (nvStore).
+    const stage = k.workgroup(halfOut ? K.E_BF16 : K.E_F32, GEMM_WARPS * 16 * 32);
+    const coalNv = nv && pairs > 0 && tiles % 2 === 0 && GEMM_WARPS === 8;
+    const qStage = coalNv ? k.workgroup(K.E_I32, 2 * 16 * 8) : -1;
+    const stStage = coalNv ? k.workgroup(K.E_BF16, 2 * 16 * 4) : -1;
+    const blocks = n / 16; const stages = (kk + NV_STAGE - 1) / NV_STAGE;
+    assert(splits >= 1 && splits <= stages);
+    // Packed MoE units store their exact active unit count at units[cap] so empty tail units skip TMA + MMA + store.
+    const capUnits = k.udiv(count, k.long(bn));
+    const liveCount = unit > 0
+        ? k.mul(k.min(k.max(k.to(K.I64, k.load(units, capUnits)), k.long(0)), capUnits), k.long(bn))
+        : count;
+    const shape: NvShape = { count: liveCount, bn: bn, splits: splits, stages: stages, grid: grid, units: units, unit: unit, adjacent };
+    const b = k.gid(); const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const total = k.mul(
+        k.udiv(k.add(liveCount, k.long(bn - 1)), k.long(bn)), k.long((blocks + GEMM_WARPS - 1) / GEMM_WARPS * splits)
+    );
+    const m: NvRing = {
+        aw: aw, as: as, xs: xs, xw: xw, bars: bars, x: x, xwords: xwords, codes: codes, scales: scales, base: base, pairs: pairs > 0, f8
+    };
+    k.when(k.gt(total, k.long(0)));
+    const start = nvTile(k, b, shape);
+    const c: NvCursor = {
+        tile: k.variable(b), st: k.variable(start.s0), s1: k.variable(start.s1), fb: k.variable(start.fb),
+        first: k.variable(start.first), base: k.variable(start.base)
+    };
+    k.when(k.eq(t, k.long(0)));
+    for (const j of range(0, ring)) {
+        k.mbarrierInit(bars, k.long(j), 1);
+        k.mbarrierInit(bars, k.long(ring + j), GEMM_WARPS);
+    }
+    k.fenceBarriers();
+    for (const j of range(0, ring)) {
+        k.when(k.lt(k.get(c.tile), total)); nvIssue(k, m, c, k.long(j), rows, shape); k.end();
+    }
+    k.end();
+    k.barrier();
+    // With an even count of tiles a warp takes two blocks of W and half the tiles: each B tile it reads from workgroup
+    // memory serves 32 rows of W, not 16 (a warp of one block read 350 bytes a product, near the SM's rate).
+    const wide = tiles % 2 === 0; const wm = wide ? 2 : 1; const own = tiles / wm;
+    const half = wide ? k.and(warp, k.long(1)) : k.long(0);
+    const pair = k.add(g, k.mul(k.and(q, k.long(1)), k.long(8)));
+    // The first of the warp's tiles in the buffer's x.
+    const tile0 = k.mul(half, k.long(own));
+    let acc: Vec<i64> = [];
+    for (const i of range(0, tiles)) { acc.push(k.variable(k.mmaZero())); }
+    let sums: Vec<i64> = [];
+    for (const i of range(0, f8 ? 8 * tiles : 0)) { sums.push(k.variable(k.float(0))); }
+    // The stage's buffer and the parity of its barriers' phase, counted on: a division by a ring of 3 took some 900
+    // cycles a stage (16 tiles ran at half the rate).
+    const slotVar = k.variable(k.long(0)); const phaseVar = k.variable(k.long(0)); const fresh = k.variable(k.long(1));
+    const tile = k.repeat(b, total, grid);
+    const now = nvTile(k, tile, shape);
+    let rbs: Vec<i64> = []; let lives: Vec<i64> = []; let ats: Vec<i64> = [];
+    for (const j of range(0, wm)) {
+        // With `pairs` block j of the warp's pair is its gate block (j 0) or that up block, 4 blocks on in the stage.
+        const wb = pairs > 0
+        ? k.add(k.long(j * GEMM_WARPS / 2), k.ushr(warp, k.long(1)))
+        : wide ? k.add(k.mul(k.ushr(warp, k.long(1)), k.long(2)), k.long(j)) : warp;
+        const rb0 = pairs > 0
+        ? k.add(k.long(j * blocks / 2), k.add(k.mul(now.fb, k.long(GEMM_WARPS / 2)), k.ushr(warp, k.long(1))))
+        : k.add(k.mul(now.fb, k.long(GEMM_WARPS)), wb);
+        lives.push(k.lt(rb0, k.long(blocks))); rbs.push(k.min(rb0, k.long(blocks - 1))); ats.push(wb);
+    }
+    for (const i of range(0, tiles)) { k.set(acc[i], k.mmaZero()); }
+    for (const s of sums) { k.set(s, k.float(0)); }
+    const st = k.repeat(now.s0, now.s1, k.long(1));
+    const slot = k.get(slotVar); const phase = k.get(phaseVar);
+    // Before this stage thread 0 refills the buffer of the one before, once every warp has left it: the copies stay
+    // as far ahead as a warp of copies kept them (a refill after the stage cost 5% to 15%).
+    k.when(k.eq(t, k.long(0))); k.when(k.eq(k.get(fresh), k.long(0))); k.when(k.lt(k.get(c.tile), total));
+    const wraps = k.eq(slot, k.long(0));
+    const was = k.select(wraps, k.long(ring - 1), k.sub(slot, k.long(1)));
+    k.mbarrierWait(bars, k.add(was, k.long(ring)), k.select(wraps, k.xor(phase, k.long(1)), phase));
+    nvIssue(k, m, c, was, rows, shape);
+    k.end(); k.end(); k.end();
+    k.set(fresh, k.long(0));
+    k.mbarrierWait(bars, slot, phase);
+    if (f8) { emitRingF8Stage(k, m, slot, ats, tile0, own, bn, lane, g, sums); }
+    for (const h of range(0, f8 ? 0 : 2)) {
+        let as4: Vec<i64> = []; let rowWords: Vec<i64> = [];
+        for (const j of range(0, wm)) {
+            const at = k.add(k.mul(slot, k.long(GEMM_WARPS)), ats[j]);
+            const v = k.sload4(aw, k.add(k.mul(at, k.long(256)), k.add(k.long(128 * h), k.mul(lane, k.long(4)))));
+            const words = [k.lane(v, 0), k.lane(v, 1), k.lane(v, 2), k.lane(v, 3)];
+            as4.push(k.mmaWords(words, K.E_E2M1X4));
+            rowWords.push(k.and(k.to(K.I64, k.sload(as, k.add(k.mul(at, k.long(32)), k.add(k.long(16 * h), pair)))),
+                k.long(4294967295)));
+        }
+        for (const i of range(0, own)) {
+            const ti = k.add(tile0, k.long(i));
+            // The lane gives the scale word of its row of A and that of the same column of B.
+            const colWord = k.to(
+                K.I64,
+                k.sload(
+                    xw,
+                    k.add(
+                        k.mul(slot, k.long(2 * bn)),
+                        k.add(k.mul(k.add(k.mul(ti, k.long(16)), pair), k.long(2)), k.long(h))
+                    )
+                )
+            );
+            const high = k.shl(colWord, k.long(32));
+            const bt = k.mmaLoadB(
+                xs, k.add(k.mul(slot, k.long(32 * bn)), k.add(k.mul(ti, k.long(512)), k.long(16 * h))), k.long(32), true
+            );
+            for (const j of range(0, wm)) {
+                k.set(acc[j * own + i], k.mmaScaled(as4[j], bt, k.get(acc[j * own + i]), k.or(rowWords[j], high)));
+            }
+        }
+    }
+    k.when(k.eq(lane, k.long(0))); k.mbarrierArrive(bars, k.add(slot, k.long(ring))); k.end();
+    const ends = k.eq(slot, k.long(ring - 1));
+    k.set(slotVar, k.select(ends, k.long(0), k.add(slot, k.long(1))));
+    k.set(phaseVar, k.select(ends, k.xor(phase, k.long(1)), phase));
+    k.next();
+    const to: GemmOut = {
+        y: y, n: n, ys: ys, count: liveCount, splits: splits, ks: now.ks, add: add, xscale: xscale, rowScales: f8 ? -1 : book
+    };
+    const out: NvOut = { pairs: pairs, nv: nv, steps: steps, lines: rows, staged: roundUp(n / 2, NV_STAGE) };
+    nvStore(
+        k, to, acc, own, k.add(now.first, k.mul(tile0, k.long(16))), rbs, lives, stage, warp, lane, halfOut, out, now.base,
+        coalNv ? { qStage, stStage, baseFirst: now.first, fb: now.fb, tid: t } : undefined, sums
+    );
+    k.next();
+    k.end();
+    return k;
+}
+/** A stage of gemmNvKernel with `f8` from buffer `slot`: 4 products of 32 inputs for each of the warp's tiles, whose sums
+ * take W's scales of these GROUP inputs into `sums` (8 a tile, in accumulator order). The products add in F16, at twice
+ * the rate of F32 (RTX 5090: 838 and 419 TFLOPS), and cannot overflow: GROUP * 448 * STAGED_MOST < 65504. */
+function emitRingF8Stage(
+    k: mut Kernel, m: NvRing, slot: i64, ats: Vec<i64>, tile0: i64, own: i64, bn: i64, lane: i64, g: i64, sums: Vec<i64>
+): void {
+    let acc: Vec<i64> = [];
+    for (const _ of range(0, ats.length * own)) { acc.push(k.mmaZero()); }
+    for (const h of range(0, 2)) {
+        for (const s of range(0, 2)) {
+            let as4: Vec<i64> = [];
+            for (const wb of ats) {
+                const at = k.add(k.mul(slot, k.long(GEMM_WARPS)), wb);
+                const v = k.sload4(m.aw, k.add(k.mul(at, k.long(512)), k.add(k.long(256 * h + 4 * s), k.mul(lane, k.long(8)))));
+                const words = [k.lane(v, 0), k.lane(v, 1), k.lane(v, 2), k.lane(v, 3)];
+                as4.push(packF8ATile(k, words, 0, 8));
+            }
+            for (const i of range(0, own)) {
+                const from = k.add(k.mul(slot, k.long(64 * bn)), k.mul(k.add(tile0, k.long(i)), k.long(512)));
+                const bt = k.mmaLoadB(m.xs, k.add(from, k.long(32 * bn * h + 16 * s)), k.long(32), true);
+                for (const j of range(0, ats.length)) { acc[j * own + i] = k.mmaHalf(as4[j], bt, acc[j * own + i]); }
+            }
+        }
+    }
+    for (const j of range(0, ats.length)) {
+        const at = k.mul(k.add(k.mul(slot, k.long(GEMM_WARPS)), ats[j]), k.long(16));
+        const low = k.sload(m.as, k.add(at, g)); const high = k.sload(m.as, k.add(at, k.add(g, k.long(8))));
+        const scale = [low, high];
+        for (const i of range(0, own)) {
+            const a = j * own + i;
+            for (const r of range(0, 8)) {
+                k.set(sums[8 * a + r], k.fma(k.mmaGet(acc[a], r), scale[(r >> 1) & 1], k.get(sums[8 * a + r])));
+            }
+        }
+    }
+}
+/** Stores a gemmNvKernel warp's sums (`own` tiles of 16 tokens from `first`, W's blocks rbs[0] and rbs[1] = rbs[0] + 1 if
+ * any, live where `lives`), times W's row scales and x's: a tile at a time through the warp's 16 rows of `stage` (a
+ * token's 32 outputs a row, as y holds them), then 16 bytes a lane a store, added to y in L2 with `add` (red): no load
+ * of y. Stores of single values took a fifth of the gate_up GEMM; the copy engine's stores waited behind its loads.
+ * `base`: the first row block of the tile's linear in a stack, whose row scales `rowScales` holds (NvTile). */
+type CoalNv = { qStage: i64; stStage: i64; baseFirst: i64; fb: i64; tid: i64 };
+function nvStore(
+    k: mut Kernel, o: GemmOut, acc: Vec<i64>, own: i64, first: i64, rbs: Vec<i64>, lives: Vec<i64>, stage: i64,
+    warp: i64, lane: i64, half: bool, out: NvOut, base: i64, coal?: CoalNv, whole: Vec<i64> = []
+): void {
+    const pairs = out.pairs;
+    const size = half ? 2 : 4; const last = k.sub(o.count, k.long(1));
+    // A lane's sums are in rows g and g + 8 of a block (elements 0, 1, 4, 5 and 2, 3, 6, 7) and 4 columns of a tile
+    // (elements 0, 1, 4, 5).
+    const rowOf: Vec<i64> = [0, 0, 1, 1, 0, 0, 1, 1]; const colOf: Vec<i64> = [0, 1, 0, 1, 2, 3, 2, 3];
+    let rowScale: Vec<i64> = [];
+    for (const j of range(0, rbs.length)) {
+        for (const h of range(0, o.rowScales < 0 ? 0 : 2)) {
+            rowScale.push(k.load(o.rowScales, k.add(k.mul(k.add(rbs[j], base), k.long(16)), k.mmaRow(2 * h))));
+        }
+    }
+    let at = k.mul(rbs[0], k.long(16));
+    if (o.splits > 1) { at = k.add(at, k.mul(o.ks, k.mul(o.count, k.long(o.n)))); }
+    const rows = k.mul(warp, k.long(16 * 32));
+    // 16-byte pieces of a token's 32 outputs, the live ones, and the outputs a piece.
+    const pieces = 32 * size / 16; const each = 16 / size;
+    // With `pairs` a token's 16 outputs: its gate block's activations times the up block's sums.
+    const live = rbs.length === 2 && pairs === 0
+    ? k.select(lives[1], k.long(pieces), k.long(pieces / 2))
+    : k.long(pieces / 2);
+    for (const i of range(0, own)) {
+        let colScale: Vec<i64> = [];
+        for (const c of [0, 1, 4, 5]) {
+            colScale.push(k.load(o.xscale, k.min(k.add(first, k.add(k.long(16 * i), k.mmaCol(c))), last)));
+        }
+        let sums: Vec<i64> = [];
+        for (const j of range(0, rbs.length)) {
+            for (const r of range(0, 8)) {
+                const a = j * own + i;
+                const v = k.mul(whole.length > 0 ? k.get(whole[8 * a + r]) : k.mmaGet(k.get(acc[a]), r), colScale[colOf[r]]);
+                sums.push(rowScale.length > 0 ? k.mul(v, rowScale[2 * j + rowOf[r]]) : v);
+            }
+        }
+        for (const j of range(0, pairs > 0 ? 1 : rbs.length)) {
+            for (const r of range(0, 8)) {
+                let v = sums[8 * j + r];
+                if (pairs > 0) { v = k.mul(pairs === NV_GELU ? k.gelu(v) : k.siluNear(v), sums[8 + r]); }
+                k.sstore(
+                    stage, k.add(rows, k.add(k.mul(k.mmaCol(r), k.long(32)), k.add(k.long(16 * j), k.mmaRow(r)))), v
+                );
+            }
+        }
+        k.warpBarrier();
+        if (out.nv && coal !== undefined) {
+            const cn = coal!;
+            const halfW = k.and(warp, k.long(1)); const slot4 = k.ushr(warp, k.long(1));
+            const tt = k.ushr(lane, k.long(1)); const hh = k.and(lane, k.long(1));
+            const qPair = nvQuantHalfBlock(k, stage, rows, tt, hh);
+            const hRow = k.add(k.mul(halfW, k.long(16)), tt);
+            k.sstore(cn.qStage, k.add(k.mul(hRow, k.long(8)), k.add(k.mul(slot4, k.long(2)), hh)), qPair[0]);
+            k.when(k.eq(hh, k.long(0)));
+            k.sstore(cn.stStage, k.add(k.mul(hRow, k.long(4)), slot4), qPair[1]);
+            k.end();
+            k.barrier();
+            const b0 = k.mul(cn.fb, k.long(4));
+            const st = k.ushr(cn.fb, k.long(1));
+            const jHalf = k.mul(k.and(cn.fb, k.long(1)), k.long(2));
+            k.when(k.lt(cn.tid, k.long(64)));
+            const qh = k.ushr(cn.tid, k.long(5));
+            const qt = k.and(k.ushr(cn.tid, k.long(1)), k.long(15));
+            const qr = k.and(cn.tid, k.long(1));
+            const qTok = k.add(cn.baseFirst, k.add(k.mul(qh, k.long(own * 16)), k.add(k.long(16 * i), qt)));
+            const qv = k.sload4(cn.qStage, k.add(k.mul(k.add(k.mul(qh, k.long(16)), qt), k.long(8)), k.mul(qr, k.long(4))));
+            k.when(k.lt(qTok, o.count));
+            const run = k.xor(k.add(jHalf, qr), k.and(k.ushr(qTok, k.long(1)), k.long(3)));
+            const qLine = k.add(k.mul(st, out.lines), qTok);
+            k.globalStoreV4B32At(
+                o.y, k.mul(k.add(k.mul(qLine, k.long(16)), k.mul(run, k.long(4))), k.long(4)),
+                k.lane(qv, 0), k.lane(qv, 1), k.lane(qv, 2), k.lane(qv, 3)
+            );
+            k.end();
+            k.end();
+            k.when(k.both(k.ge(cn.tid, k.long(64)), k.lt(cn.tid, k.long(96))));
+            const sIdx = k.sub(cn.tid, k.long(64));
+            const sh = k.ushr(sIdx, k.long(4)); const stt = k.and(sIdx, k.long(15));
+            const sTok = k.add(cn.baseFirst, k.add(k.mul(sh, k.long(own * 16)), k.add(k.long(16 * i), stt)));
+            k.when(k.lt(sTok, o.count));
+            const sBase = k.mul(sIdx, k.long(4));
+            const dstAt = k.add(k.mul(sTok, k.long(out.staged / 16)), b0);
+            k.store2(out.steps, dstAt, k.sload(cn.stStage, sBase), k.sload(cn.stStage, k.add(sBase, k.long(1))));
+            k.store2(out.steps, k.add(dstAt, k.long(2)), k.sload(cn.stStage, k.add(sBase, k.long(2))), k.sload(cn.stStage, k.add(sBase, k.long(3))));
+            k.end();
+            k.end();
+            k.barrier();
+        } else if (out.nv) {
+            nvPut(k, o, out, stage, rows, k.add(first, k.long(16 * i)), rbs[0], lives[0], lane);
+        }
+        for (const m of range(0, out.nv ? 0 : 16 * pieces / 32)) {
+            const c = k.add(lane, k.long(32 * m));
+            const t = k.ushr(c, k.long(pieces === 8 ? 3 : 2)); const p = k.and(c, k.long(pieces - 1));
+            const tok = k.add(first, k.add(k.long(16 * i), t));
+            const v = k.sload4(stage, k.add(rows, k.add(k.mul(t, k.long(32)), k.mul(p, k.long(each)))));
+            k.when(k.both(k.both(k.lt(tok, o.count), k.lt(p, live)), lives[0]));
+            const args = [
+                k.mul(k.add(k.add(k.mul(tok, k.long(o.ys)), at), k.mul(p, k.long(each))), k.long(size)),
+                k.lane(v, 0), k.lane(v, 1), k.lane(v, 2), k.lane(v, 3)
+            ];
+            const op = o.add ? "red.global.add.v4.f32" : half ? "st.global.v4.b32" : "st.global.v4.f32";
+            k.asm(
+                `{ .reg .b64 %zg; mov.u64 %zg, $x${o.y}; add.u64 %zg, %zg, $1; ${op} [%zg], {$2, $3, $4, $5}; }`,
+                    -1,
+                args
+            );
+            k.end();
+        }
+        // The next tile's sums take the rows once every lane has read them.
+        if (!(out.nv && coal !== undefined)) { k.warpBarrier(); }
+    }
+}
+/** A gemmNvKernel's output with `pairs`; with `nv` the next GEMM's NVFP4 input: each block's step (BF16, `staged` / 16
+ * a row) and x's stages of `lines` rows. */
+export type NvOut = { pairs: i64; nv: bool; steps: i64; lines: i64; staged: i64 };
+/** Quantizes 8 BF16 values at `stage[rows + 32*t + 8*h]` (paired across even/odd lanes into a 16-element NVFP4 block)
+ * and returns `[e2m1Word, e4m3RoundedStep]` (shared by `nvPut`, `nvStore`, and `hcUpMixNvKernel`). */
+export function nvQuantHalfBlock(k: mut Kernel, stage: i64, rows: i64, t: i64, h: i64): Vec<i64> {
+    const four = k.sload4(stage, k.add(rows, k.add(k.mul(t, k.long(32)), k.mul(h, k.long(8)))));
+    let v: Vec<i64> = []; let top = k.float(0);
+    for (const e of range(0, 4)) {
+        const word = k.lane(four, e);
+        v.push(k.bits(K.F32, k.shl(word, k.int(16)))); v.push(k.bits(K.F32, k.and(word, k.int(-65536))));
+    }
+    for (const x of v) { top = k.max(top, k.abs(x)); }
+    top = k.max(top, k.shuffleXor(top, 1));
+    const raw = k.bits(K.I32, k.div(top, k.float(6)));
+    const even = k.and(k.ushr(raw, k.int(20)), k.int(1));
+    const step = k.bits(K.F32, k.and(k.add(raw, k.add(k.int(524287), even)), k.int(-1048576)));
+    return [k.e2m1Word(v, 0, k.select(k.gt(top, k.float(0)), step, k.float(0)), true), step];
+}
+/** Puts a warp's tile of 16 tokens (from `first`, in its rows of `stage`: a token's 16 activations of block b) as
+ * NVFP4 codes into y, laid out as nvKernel lays x, and each token's step of the block into steps: lanes 2 t and
+ * 2 t + 1 hold token t's 8 first and 8 last values. The step is the block's largest |value| / 6 rounded to E4M3's 3
+ * mantissa bits, so nvScalesKernel's row scale (a power of 2) leaves it exact: the codes are those nvKernel makes. */
+export function nvPut(
+    k: mut Kernel, o: GemmOut, out: NvOut, stage: i64, rows: i64, first: i64, b: i64, live: i64, lane: i64
+): void {
+    const t = k.ushr(lane, k.long(1)); const h = k.and(lane, k.long(1)); const tok = k.add(first, t);
+    const qPair = nvQuantHalfBlock(k, stage, rows, t, h);
+    const word = qPair[0]; const step = qPair[1];
+    // Block b is block j of stage st: row tok of the stage starts at (st lines + tok) 16 code words (nvKernel).
+    const per = NV_STAGE / 16; const st = k.udiv(b, k.long(per)); const j = k.urem(b, k.long(per));
+    const line = k.add(k.mul(st, out.lines), tok);
+    const run = k.xor(k.ushr(j, k.long(1)), k.and(k.ushr(tok, k.long(1)), k.long(3)));
+    const at = k.add(
+        k.mul(line, k.long(16)), k.add(k.mul(run, k.long(4)), k.add(k.mul(k.and(j, k.long(1)), k.long(2)), h))
+    );
+    k.when(k.both(live, k.lt(tok, o.count)));
+    k.store(o.y, at, word);
+    k.when(k.eq(h, k.long(0))); k.store(out.steps, k.add(k.mul(tok, k.long(out.staged / 16)), b), step); k.end();
+    k.end();
+}
+/** Workgroup r after a gemmNvKernel with `pairs` (kk its outputs): row r's scales of the NVFP4 input it wrote
+ * (nvPut). s[r] is the power of 2 at or above the row's largest step / 448, a block's scale its step / s[r] (exact in
+ * E4M3 down to 2^-6; a block below 2^-15 of the row's largest rounds), and the blocks from kk to the stages' end are
+ * zeros, as nvKernel writes them. */
+export function nvScalesKernel(kk: i64, pdl: bool = false): Kernel {
+    const threads: i64 = kk <= 2048 ? 128 : 256;
+    const warps = threads / 32;
+    let k = K.kernel("nvscales", threads);
+    const s = k.buffer("s", K.E_F32); const q = k.buffer("q", K.E_I32); const sc = k.buffer("scales", K.E_E4M3);
+    const steps = k.buffer("steps", K.E_BF16);
+    const rows = k.scalar("rows");
+    const parts = k.workgroup(K.E_F32, warps + 1);
+    const r = k.gid(); const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const per = NV_STAGE / 16; const blocks = kk / 16; const total = roundUp(kk, NV_STAGE) / 16;
+    assert(kk % 16 === 0);
+    if (pdl) { k.awaitGrid(); }
+    let mine: Vec<i64> = []; let m = k.float(0);
+    for (const turn of range(0, (total + threads - 1) / threads)) {
+        const b = k.add(t, k.long(threads * turn));
+        const v = k.select(
+            k.lt(b, k.long(blocks)),
+            k.load(steps, k.add(k.mul(r, k.long(total)), k.min(b, k.long(blocks - 1)))),
+            k.float(0)
+        );
+        mine.push(v); m = k.max(m, v);
+    }
+    const most0 = k.warpMax(m);
+    k.when(k.eq(lane, k.long(0))); k.sstore(parts, warp, most0); k.end();
+    k.barrier();
+    k.when(k.eq(t, k.long(0)));
+    let most = k.sload(parts, k.long(0));
+    for (const j of range(1, warps)) { most = k.max(most, k.sload(parts, k.long(j))); }
+    const up = k.bits(K.F32, k.and(k.add(k.bits(K.I32, k.div(most, k.float(448))), k.int(8388607)), k.int(-8388608)));
+    const scale = k.select(k.lt(most, k.float(1.0e-30)), k.float(1), up);
+    k.store(s, r, scale); k.sstore(parts, k.long(warps), scale);
+    k.end();
+    k.barrier();
+    const inverse = k.div(k.float(1), k.sload(parts, k.long(warps)));
+    for (const turn of range(0, mine.length)) {
+        const b = k.add(t, k.long(threads * turn));
+        k.when(k.lt(b, k.long(total)));
+        const st = k.udiv(b, k.long(per)); const j = k.urem(b, k.long(per));
+        const line = k.add(k.mul(st, rows), r);
+        k.store(sc, k.add(k.mul(line, k.long(per)), j), k.mul(mine[turn], inverse));
+        if (total > blocks) {
+            k.when(k.ge(b, k.long(blocks)));
+            const run = k.xor(k.ushr(j, k.long(1)), k.and(k.ushr(r, k.long(1)), k.long(3)));
+            const word0 = k.add(
+                k.mul(line, k.long(16)), k.add(k.mul(run, k.long(4)), k.mul(k.and(j, k.long(1)), k.long(2)))
+            );
+            k.store(q, word0, k.int(0)); k.store(q, k.add(word0, k.long(1)), k.int(0));
+            k.end();
+        }
+        k.end();
+    }
+    return k;
+}
+/** Declares NV scale row args/locals, enters the active-row guard, and returns `[lines, lane, r, liveRow]`. */
+function enterNvScaleRow(k: mut Kernel, ur: i64): Vec<i64> {
+    const units = ur > 0 ? k.buffer("units", K.E_F32) : -1;
+    const rows = k.scalar("rows"); const lines = k.scalar("lines");
+    const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const r = k.add(k.mul(k.gid(), k.long(4)), warp);
+    const capU = ur > 0 ? k.udiv(rows, k.long(ur)) : k.long(0);
+    const limit = ur > 0
+        ? k.min(rows, k.mul(k.max(k.to(K.I64, k.load(units, capU)), k.long(0)), k.long(ur)))
+        : rows;
+    k.when(k.lt(r, limit));
+    const liveRow = ur > 0 ? k.ge(k.to(K.I64, k.load(units, k.add(k.add(capU, k.long(1)), r))), k.long(0)) : k.truth(true);
+    return [lines, lane, r, liveRow];
+}
+/** Coalesced 4-rows/CTA NVFP4 row/block scales after a fused pairs+nv gemmNvKernel (kk <= 512, kk % 128 === 0):
+ * 1 warp per row (1 block per lane, zero CTA barriers, zero SMEM), skipping inactive tail units and padded rows. */
+export function nvScalesSmallKernel(kk: i64, ur: i64 = 0): Kernel {
+    assert(kk % 128 === 0 && kk <= 512);
+    const per = NV_STAGE / 16; const blocks = kk / 16;
+    let k = K.kernel("nvscaless", 128);
+    const s = k.buffer("s", K.E_F32); const sc = k.buffer("scales", K.E_E4M3);
+    const steps = k.buffer("steps", K.E_BF16);
+    const rowInfo = enterNvScaleRow(k, ur);
+    const lines = rowInfo[0]; const lane = rowInfo[1]; const r = rowInfo[2]; const liveRow = rowInfo[3];
+    const liveB = k.lt(lane, k.long(blocks));
+    const st = k.ushr(lane, k.long(3)); const j = k.and(lane, k.long(7));
+    const line = k.add(k.mul(st, lines), r);
+    const scAt = k.add(k.mul(line, k.long(per)), j);
+    if (ur > 0) {
+        k.when(k.not(liveRow));
+        k.when(k.eq(lane, k.long(0))); k.store(s, r, k.float(0.0)); k.end();
+        k.when(liveB); k.store(sc, scAt, k.float(0.0)); k.end();
+        k.otherwise();
+    }
+    const v = k.select(
+        liveB, k.load(steps, k.add(k.mul(r, k.long(blocks)), k.min(lane, k.long(blocks - 1)))), k.float(0.0)
+    );
+    const most = k.warpMax(v);
+    const up = k.bits(K.F32, k.and(k.add(k.bits(K.I32, k.div(most, k.float(448.0))), k.int(8388607)), k.int(-8388608)));
+    const scale = k.select(k.lt(most, k.float(1.0e-30)), k.float(1.0), up);
+    const inv = k.div(k.float(1.0), scale);
+    k.when(k.eq(lane, k.long(0))); k.store(s, r, scale); k.end();
+    k.when(liveB); k.store(sc, scAt, k.mul(v, inv)); k.end();
+    if (ur > 0) { k.end(); }
+    k.end();
+    return k;
+}
+/** gemmNvKernel's workgroup memory, the buffers its copies read and the addresses of W's maps. */
+type NvRing = {
+    aw: i64; as: i64; xs: i64; xw: i64; bars: i64; x: i64; xwords: i64; codes: i64; scales: i64;
+    /** The first block of W in its maps (DeviceLinear.base). */
+    base: i64;
+    /** The maps are nvMaps' pair maps (gemmNvKernel's `pairs`): a box's blocks from 4 fb of both halves. */
+    pairs: bool;
+    /** W is F8, x E4M3. */
+    f8: bool;
+};
+/** What places a gemmNvKernel's tiles: the rows of x (count), a tile's rows (bn), the parts of the inputs, their
+ * stages and the workgroups. */
+type NvShape = {
+    count: i64; bn: i64; splits: i64; stages: i64; grid: i64;
+    /** gemmNvKernel's `unit` and its buffer of the units' linears (-1: none). */
+    units: i64; unit: i64; adjacent: bool;
+};
+/** A tile of gemmNvKernel: its block of W (rows 128 fb to 128 fb + 127), its rows of x from `first`, and the stages
+ * s0 to s1 of its part ks of the inputs; `base`: the first row block of its unit's linear in the stack (0 without
+ * units). */
+type NvTile = { fb: i64; first: i64; ks: i64; s0: i64; s1: i64; base: i64; };
+function nvTile(k: mut Kernel, tile: i64, s: NvShape): NvTile {
+    // Schedule an expert's adjacent columns together. The output width is
+    // constant, while the live unit count varies on every replay.
+    const groups = (s.unit + GEMM_WARPS - 1) / GEMM_WARPS;
+    const block = s.adjacent
+        ? [k.urem(tile, k.long(groups)), k.udiv(tile, k.long(groups)), k.long(0)]
+        : gemmBlock(k, tile, s.count, s.bn, s.splits);
+    // Partition stages evenly across splits (base+1 for the first rem splits, base for the rest) so every split gets >= 1 stage.
+    const baseSt = s.stages / s.splits;
+    const remSt = s.stages % s.splits;
+    const ks = block[2];
+    const ks1 = k.add(ks, k.long(1));
+    const s0 = k.add(k.mul(ks, k.long(baseSt)), k.min(ks, k.long(remSt)));
+    const s1 = k.add(k.mul(ks1, k.long(baseSt)), k.min(ks1, k.long(remSt)));
+    let base = k.long(0);
+    if (s.unit > 0) {
+        // The producer computes one cursor beyond the last live tile; clamp both adjacent and tiled unit lookups.
+        const maxU = k.max(k.sub(k.udiv(s.count, k.long(s.bn)), k.long(1)), k.long(0));
+        const safe = k.min(block[1], maxU);
+        const of = k.to(K.I64, k.load(s.units, safe));
+        base = k.mul(k.select(k.lt(of, k.long(0)), k.long(0), of), k.long(s.unit));
+    }
+    return {
+        fb: block[0],
+        first: k.mul(block[1], k.long(s.bn)),
+        ks: ks,
+        s0: s0,
+        s1: s1,
+        base: base
+    };
+}
+/** The stage thread 0 copies next (variables): of tile `tile`, whose stages end at s1, block fb and rows from first. */
+type NvCursor = { tile: i64; st: i64; s1: i64; fb: i64; first: i64; base: i64; };
+/** Starts the copies of the cursor's stage into buffer `slot`, then moves the cursor to the next stage, past the
+ * tile's last into the first of the workgroup's next tile. */
+function nvIssue(k: mut Kernel, m: NvRing, c: NvCursor, slot: i64, rows: i64, s: NvShape): void {
+    const st = k.get(c.st);
+    nvStage(k, m, st, slot, k.get(c.fb), k.get(c.first), rows, s.bn, k.get(c.base), s.unit);
+    const next = k.add(st, k.long(1));
+    k.set(c.st, next);
+    k.when(k.eq(next, k.get(c.s1)));
+    const tile = k.add(k.get(c.tile), s.grid);
+    const after = nvTile(k, tile, s);
+    k.set(c.tile, tile);
+    k.set(c.st, after.s0);
+    k.set(c.s1, after.s1);
+    k.set(c.fb, after.fb);
+    k.set(c.first, after.first);
+    k.set(c.base, after.base);
+    k.end();
+}
+/** Starts the copies of stage `st` of gemmNvKernel into buffer `slot`: the box of W's code words and of its scale
+ * words (row blocks 8 fb to 8 fb + 7) and x's codes and scale words of the tile's `bn` rows from `first`; the buffer's
+ * full barrier counts their bytes. One thread issues it. `base`: the tile's first row block in a stack (NvTile). */
+function nvStage(
+    k: mut Kernel, m: NvRing, st: i64, slot: i64, fb: i64, first: i64, rows: i64, bn: i64, base: i64, unit: i64 = 0
+): void {
+    k.mbarrierExpect(m.bars, slot, m.f8 ? 2080 * GEMM_WARPS + bn * 128 : (1152 * GEMM_WARPS) + bn * 72);
+    const zero = k.long(0); const at = k.mul(slot, k.long(GEMM_WARPS));
+    const rb = k.add(k.add(k.mul(fb, k.long(m.pairs ? GEMM_WARPS / 2 : GEMM_WARPS)), m.base), base);
+    if (m.f8) {
+        const codeAt = [zero, k.mul(st, k.long(8)), rb]; const scaleAt = [zero, st, rb];
+        k.tensorLoad(m.aw, k.mul(at, k.long(512)), m.codes, codeAt, m.bars, slot);
+        k.tensorLoad(m.as, k.mul(at, k.long(16)), m.scales, scaleAt, m.bars, slot);
+        for (const h of range(0, 2)) {
+            const line = k.add(k.mul(k.add(k.mul(st, k.long(2)), k.long(h)), rows), first);
+            k.bulkLoad(m.xs, k.add(k.mul(slot, k.long(64 * bn)), k.long(32 * bn * h)), m.x, k.mul(line, k.long(32)), 64 * bn, m.bars, slot);
+        }
+        return;
+    }
+    if (m.pairs && unit > 0) {
+        const half = GEMM_WARPS / 2;
+        const rbUp = k.add(rb, k.long(unit / 2));
+        const st4 = k.mul(st, k.long(4)); const st2 = k.mul(st, k.long(2));
+        const c0 = [zero, st4, rb]; const c1 = [zero, st4, rbUp];
+        const s0 = [zero, st2, rb]; const s1 = [zero, st2, rbUp];
+        k.tensorLoad(m.aw, k.mul(at, k.long(256)), m.codes, c0, m.bars, slot);
+        k.tensorLoad(m.aw, k.mul(k.add(at, k.long(half)), k.long(256)), m.codes, c1, m.bars, slot);
+        k.tensorLoad(m.as, k.mul(at, k.long(32)), m.scales, s0, m.bars, slot);
+        k.tensorLoad(m.as, k.mul(k.add(at, k.long(half)), k.long(32)), m.scales, s1, m.bars, slot);
+    } else {
+        const codeAt = m.pairs ? [zero, k.mul(st, k.long(4)), rb, zero] : [zero, k.mul(st, k.long(4)), rb];
+        k.tensorLoad(m.aw, k.mul(at, k.long(256)), m.codes, codeAt, m.bars, slot);
+        const scaleAt = m.pairs ? [zero, k.mul(st, k.long(2)), rb, zero] : [zero, k.mul(st, k.long(2)), rb];
+        k.tensorLoad(m.as, k.mul(at, k.long(32)), m.scales, scaleAt, m.bars, slot);
+    }
+    const line = k.add(k.mul(st, rows), first);
+    k.bulkLoad(m.xs, k.mul(slot, k.long(32 * bn)), m.x, k.mul(line, k.long(32)), 64 * bn, m.bars, slot);
+    k.bulkLoad(m.xw, k.mul(slot, k.long(2 * bn)), m.xwords, k.mul(line, k.long(2)), 8 * bn, m.bars, slot);
+}
+/** The copy engine's maps of NV4 weight w for gemmNvKernel: its code words as rows of 256 bytes, two a chunk of 64
+ * inputs, and its scale words as rows of 64 bytes, one a chunk, each block of 16 rows a plane; a box is a stage of
+ * GEMM_WARPS blocks. Where w can be a gate_up (gemmNvKernel's `pairs`), also its 4D pair maps (dense gate_up) and
+ * 3D half-width maps (stacked expert gate_up with pairs). */
+function nvMapSpecs(w: DeviceLinear): Vec<TensorMapSpec> {
+    const chunks = w.k / 64; const blocks = w.n / 16;
+    if (w.format === F8) {
+        const groups = w.k / GROUP;
+        return [
+            { buffer: w.codes, dims: [256, 4 * chunks, blocks], pitches: [256, 1024 * chunks], box: [256, 8, GEMM_WARPS], swizzle: 0 },
+            { buffer: w.scales, dims: [32, groups, blocks], pitches: [32, 32 * groups], box: [32, 1, GEMM_WARPS], swizzle: 0 }
+        ];
+    }
+    const scBytes = w.format === MX4 ? 32 : 64;
+    let specs: Vec<TensorMapSpec> = [
+        { buffer: w.codes, dims: [256, 2 * chunks, blocks], pitches: [256, 512 * chunks], box: [256, 4, GEMM_WARPS], swizzle: 0 },
+        { buffer: w.scales, dims: [scBytes, chunks, blocks], pitches: [scBytes, scBytes * chunks], box: [scBytes, 2, GEMM_WARPS], swizzle: 0 }
+    ];
+    if (w.n % (32 * GEMM_WARPS) !== 0) { return specs; }
+    specs.push({
+        buffer: w.codes, dims: [256, 2 * chunks, blocks / 2, 2],
+        pitches: [256, 512 * chunks, 512 * chunks * blocks / 2], box: [256, 4, GEMM_WARPS / 2, 2], swizzle: 0
+    });
+    specs.push({
+        buffer: w.scales, dims: [scBytes, chunks, blocks / 2, 2],
+        pitches: [scBytes, scBytes * chunks, scBytes * chunks * blocks / 2], box: [scBytes, 2, GEMM_WARPS / 2, 2], swizzle: 0
+    });
+    specs.push({
+        buffer: w.codes, dims: [256, 2 * chunks, blocks],
+        pitches: [256, 512 * chunks], box: [256, 4, GEMM_WARPS / 2], swizzle: 0
+    });
+    specs.push({
+        buffer: w.scales, dims: [scBytes, chunks, blocks],
+        pitches: [scBytes, scBytes * chunks], box: [scBytes, 2, GEMM_WARPS / 2], swizzle: 0
+    });
+    return specs;
+}
+export function nvMaps(g: Gpu, w: DeviceLinear): Vec<Buffer> throws GpuError {
+    return g.tensorMaps(nvMapSpecs(w));
+}
+/** The linears of layer group `layer` of m (Model.spots) read `ts`, the group's tensors where they are now, without
+ * keeping them (Buffer.loose): the model's Stack alone holds a group's memory. Tensor maps of FP4 linears in the
+ * layer are encoded once into a single packed device buffer whenever their backing addresses change. */
+export function placedIn(m: mut Model, layer: i64, ts: Vec<Tensor>): void throws string {
+    let rebuild: Vec<i64> = []; let counts: Vec<i64> = []; let specs: Vec<TensorMapSpec> = [];
+    for (const s of m.spots[layer]) {
+        let w = m.device[s.linear];
+        w.codes = ts[s.codes].deviceBuffer().loose(); w.scales = ts[s.scales].deviceBuffer().loose();
+        w.book = ts[s.book].deviceBuffer().loose();
+        if (w.tier === undefined && ringProducts(m.gpu!, w)
+            && (w.maps.length === 0 || w.mapCodes !== w.codes.address() || w.mapScales !== w.scales.address())) {
+            const ws = nvMapSpecs(w);
+            rebuild.push(s.linear); counts.push(ws.length);
+            for (const sp of ws) { specs.push(sp); }
+        }
+        m.device[s.linear] = w;
+    }
+    if (specs.length === 0) { return; }
+    const maps = m.gpu!.tensorMaps(specs).mapErr(e => e.message);
+    let at: i64 = 0;
+    for (const i of range(0, rebuild.length)) {
+        const idx = rebuild[i]; const n = counts[i];
+        let w = m.device[idx];
+        w.maps = maps.slice(at, at + n); w.mapCodes = w.codes.address(); w.mapScales = w.scales.address();
+        m.device[idx] = w;
+        at += n;
+    }
+}
+/** Whether a GEMM of w runs on the FP8 matrix cores: F8 weights where mma takes E4M3 pairs from registers. */
+export function fp8Products(g: Gpu, w: DeviceLinear): bool { return productsOf(g, w.format) === "fp8"; }
+/** Whether a GEMM of w reads it through the copy engine's maps (gemmNvKernel): NV4, and F8 where fp8Kernel and the
+ * other producers of its input then write it `staged`. */
+export function ringProducts(g: Gpu, w: DeviceLinear): bool {
+    return fp4Products(g, w) || (fp8Products(g, w) && K.hasFp4Mma(g.kind, g.arch) && w.k % GROUP === 0);
+}
+/** The largest |value| of a staged E4M3 input's row (emitRingF8Stage). */
+export const STAGED_MOST: f64 = 1.0;
+/** The word of row r's inputs 4 j to 4 j + 3 in a staged E4M3 input: stages of 64 inputs, each of `lines` rows of 64
+ * bytes whose 16-byte runs are swizzled as nvKernel's. */
+export function stagedWord(k: mut Kernel, r: i64, j: i64, lines: i64): i64 {
+    const line = k.add(k.mul(k.ushr(j, k.long(4)), lines), r);
+    const run = k.xor(k.and(k.ushr(j, k.long(2)), k.long(3)), k.and(k.ushr(r, k.long(1)), k.long(3)));
+    return k.add(k.mul(line, k.long(16)), k.add(k.mul(run, k.long(4)), k.and(j, k.long(3))));
+}
+/** Whether a GEMM of w runs on the native FP4 matrix cores (gemmNvKernel); other matrix cores decode its codes in
+ * the common GEMM (gemmDecoded). */
+export function fp4Products(g: Gpu, w: DeviceLinear): bool { return productsOf(g, w.format) === "fp4"; }
+/** Thread i of `quads`: inputs 4 i to 4 i + 3 of x (rows of a multiple of 16) as F16 or BF16 (e) in y, as
+ * RowOps.storeQuad stores them (see gemmLoads). */
+export function halfKernel(e: i64): Kernel {
+    let k = K.kernel("half", 256);
+    const y = k.buffer("y", e); const x = k.buffer("x", K.E_F32); const quads = k.scalar("quads");
+    const i = k.add(k.mul(k.gid(), k.long(256)), k.tid());
+    k.when(k.lt(i, quads));
+    const v = k.load4(x, k.mul(i, k.long(4)), k.truth(true));
+    const at = k.mul(i, k.long(4)); const out = [k.lane(v, 0), k.lane(v, 1), k.lane(v, 2), k.lane(v, 3)];
+    RowOps.storeQuad(k, y, at, out, e);
+    k.end();
+    return k;
+}
+/** Linear F32 -> BF16 converter (`quads` 4-float vectors -> contiguous BF16 without `storeQuad`'s A-tile permutation). */
+export function linearBf16Kernel(): Kernel {
+    let k = K.kernel("bf16_lin", 256);
+    const y = k.buffer("y", K.E_BF16); const x = k.buffer("x", K.E_F32); const quads = k.scalar("quads");
+    const i = k.add(k.mul(k.gid(), k.long(256)), k.tid());
+    k.when(k.lt(i, quads));
+    const at = k.mul(i, k.long(4));
+    const v = k.load4(x, at, k.truth(true));
+    k.store2(y, at, k.lane(v, 0), k.lane(v, 1));
+    k.store2(y, k.add(at, k.long(2)), k.lane(v, 2), k.lane(v, 3));
+    k.end();
+    return k;
+}
+/** Workgroup r: s[r] = (the largest |value| of row r of x, kk wide) / maxVal, 1 for a row of zeros, and row r of q (kk / 4
+ * words) x / s[r] in E4M3, 4 inputs a word, the first in the low byte; `staged`: / STAGED_MOST, in stagedWord's order. */
+export function fp8Kernel(
+    kk: i64, bf16In: bool = false, staged: bool = false, unitScale: bool = false, hwFp8: bool = false,
+    maxVal: f64 = 448.0
+): Kernel {
+    let k = K.kernel("fp8", 256);
+    const s = k.buffer("s", K.E_F32); const out = k.buffer("q", K.E_I32); const x = k.buffer("x", bf16In ? K.E_BF16 : K.E_F32);
+    const lines = staged ? k.scalar("lines") : -1;
+    const parts = k.workgroup(K.E_F32, 9);
+    const r = k.gid(); const t = k.tid();
+    const m = k.variable(k.float(0));
+    const i = k.repeat(t, k.long(kk / 4), k.long(256));
+    const qm = RowOps.loadQuad(k, x, k.add(k.mul(r, k.long(kk)), k.mul(i, k.long(4))), bf16In);
+    k.set(m, k.max(k.get(m), k.max(k.max(k.abs(qm[0]), k.abs(qm[1])), k.max(k.abs(qm[2]), k.abs(qm[3])))));
+    k.next();
+    const v = k.warpMax(k.get(m));
+    k.when(k.eq(k.and(t, k.long(31)), k.long(0))); k.sstore(parts, k.ushr(t, k.long(5)), v); k.end();
+    k.barrier();
+    k.when(k.eq(t, k.long(0)));
+    let most = k.sload(parts, k.long(0));
+    for (const j of range(1, 8)) { most = k.max(most, k.sload(parts, k.long(j))); }
+    const scale = k.select(k.lt(most, k.float(1.0e-30)), k.float(1), k.div(most, k.float(staged || unitScale ? STAGED_MOST : maxVal)));
+    k.store(s, r, scale); k.sstore(parts, k.long(8), scale);
+    k.end();
+    k.barrier();
+    const inverse = k.div(k.float(1), k.sload(parts, k.long(8)));
+    const j = k.repeat(t, k.long(kk / 4), k.long(256));
+    const quad = RowOps.loadQuad(k, x, k.add(k.mul(r, k.long(kk)), k.mul(j, k.long(4))), bf16In);
+    let word = k.int(0);
+    if (hwFp8) {
+        word = k.packQuadE4M3(
+            k.mul(quad[0], inverse), k.mul(quad[1], inverse), k.mul(quad[2], inverse), k.mul(quad[3], inverse)
+        );
+    } else {
+        for (const h of range(0, 4)) { word = k.or(word, k.shl(k.e4m3(k.mul(quad[h], inverse)), k.int(8 * h))); }
+    }
+    k.store(out, staged ? stagedWord(k, r, j, lines) : k.add(k.mul(r, k.long(kk / 4)), j), word);
+    k.next();
+    return k;
+}
+/** Fused post-RMSNorm + residual add + writeback for `nvKernel(..., postNorm)` before next-layer RMSNorm+NVFP4. */
+function nvPostNormBlocks(
+    k: mut Kernel, kk: i64, total: i64, postEps: f64, r: i64, t: i64, xRow: i64,
+    x: i64, postSrc: i64, postW: i64, squares: i64,
+    blocks: mut Vec<i64>, values: mut Vec<Vec<i64>>, tops: mut Vec<i64>
+): i64 {
+    let pVals: Vec<Vec<i64>> = []; let ssP = k.float(0);
+    for (const turn of range(0, (total + 255) / 256)) {
+        const b = k.add(t, k.long(256 * turn)); const inside = k.lt(b, k.long(kk / 16));
+        const pv = blockValues(k, postSrc, k.add(k.mul(r, k.long(kk)), k.mul(b, k.long(16))), inside, K.E_F32, 0, -1);
+        for (const e of pv) { ssP = k.fma(e, e, ssP); }
+        blocks.push(b); pVals.push(pv);
+    }
+    const warpSsP = k.warpSum(ssP);
+    k.when(k.eq(k.and(t, k.long(31)), k.long(0))); k.sstore(squares, k.ushr(t, k.long(5)), warpSsP); k.end();
+    k.barrier();
+    let allP = k.sload(squares, k.long(0));
+    for (const j of range(1, 8)) { allP = k.add(allP, k.sload(squares, k.long(j))); }
+    k.barrier();
+    const scP = k.rmsScaleNear(allP, kk, postEps);
+    let m = k.float(0);
+    for (const turn of range(0, blocks.length)) {
+        const b = blocks[turn]; const inside = k.lt(b, k.long(kk / 16));
+        const at = k.add(xRow, k.mul(b, k.long(16)));
+        const xv = blockValues(k, x, at, inside, K.E_F32, 0, -1);
+        const pw = blockValues(k, postW, k.mul(b, k.long(16)), inside, K.E_F32, 0, -1);
+        let v: Vec<i64> = []; let top = k.float(0);
+        for (const h of range(0, 16)) {
+            const nv = k.fma(k.mul(pVals[turn][h], scP), pw[h], xv[h]);
+            v.push(nv); top = k.max(top, k.abs(nv));
+        }
+        k.when(inside);
+        for (const h of range(0, 8)) { k.store2(x, k.add(at, k.long(2 * h)), v[2 * h], v[2 * h + 1]); }
+        k.end();
+        values.push(v); tops.push(top); m = k.max(m, top);
+    }
+    return m;
+}
+/** Workgroup r: row r of x (kk wide) in NVFP4 for gemmNvKernel, in its stages of NV_STAGE inputs (`rows` rows a stage,
+ * the stage of input p at p / NV_STAGE; inputs from kk to the stages' end are zeros). s[r] = the row's largest |value|
+ * / 2688 (1 for a row of zeros), so a block's scale fits E4M3; each block of 16 inputs takes the scale (its largest
+ * |value| / 6 / s[r], at least 2^-6) rounded to E4M3 into `scales` (8 bytes a row a stage: a word a chunk of 64), and
+ * its values over that scale times s[r] rounded to E2M1 into q (64 bytes a row a stage, 8 codes a word, the first in
+ * the low nibble). Row r's 16-byte runs of a stage are swizzled as mmaLoadB reads them: run j at j ^ (r / 2) % 4, as
+ * the copy engine's 64-byte swizzle puts them. With `act` x is gate_up's output (NvAct) and input i of row r is SiLU
+ * (GELU) of its gate times its up, as siluMulKernel computes them unrotated: one read of x in place of siluMulKernel's
+ * F32 rows written and read twice (Qwen3.8-27B, 2048 rows: 26 ms of a 261 ms step). Each thread holds its blocks'
+ * values from the row's maximum to their codes. With `mapped` row r is row map[r] of x: rows that many units read
+ * are not gathered first (gemmUnits). */
+export function nvKernel(
+    kk: i64, act: Option<NvAct> = undefined, gated: Option<NvGated> = undefined, norm: Option<f64> = undefined,
+    folded: i64 = 0, mapped: bool = false, postNorm: Option<f64> = undefined, pdl: bool = false
+): Kernel {
+    let k = K.kernel(postNorm !== undefined ? "post_add_norm_nv" : "nv", 256);
+    const s = k.buffer("s", K.E_F32); const q = k.buffer("q", K.E_I32); const sc = k.buffer("scales", K.E_E4M3);
+    const x = k.buffer("x", act !== undefined ? act.elem : gated !== undefined ? gated.elem : K.E_F32);
+    const p = gated !== undefined ? k.buffer("p", gated.pElem) : -1;
+    const gn = gated !== undefined ? k.buffer("gn", K.E_F32) : -1;
+    const nw = norm !== undefined ? k.buffer("w", K.E_F32) : -1;
+    const byMap = norm !== undefined || mapped;
+    const map = byMap ? k.buffer("map", K.E_F32) : -1;
+    const partsAt = folded > 0 ? k.buffer("parts", K.E_F32) : -1;
+    const postSrc = postNorm !== undefined ? k.buffer("postSrc", K.E_F32) : -1;
+    const postW = postNorm !== undefined ? k.buffer("postW", K.E_F32) : -1;
+    const rows = k.scalar("rows"); const partsTotal = folded > 0 ? k.scalar("total") : -1;
+    const fold = act !== undefined ? act.fold : 0; const whole = fold > 1 ? k.scalar("whole") : -1;
+    const parts = k.workgroup(K.E_F32, 9); const squares = norm !== undefined ? k.workgroup(K.E_F32, 8) : -1;
+    const r = k.gid(); const t = k.tid();
+    if (pdl) { k.awaitGrid(); }
+    // With `norm` (its eps) row r is row map[r] of x, normed (RMS) and times nw.
+    const xRow = byMap ? k.mul(k.to(K.I64, k.load(map, r)), k.long(kk)) : k.mul(r, k.long(kk));
+    const per = NV_STAGE / 16; const total = roundUp(kk, NV_STAGE) / 16;
+    let blocks: Vec<i64> = []; let values: Vec<Vec<i64>> = []; let tops: Vec<i64> = []; let m = k.float(0);
+    if (postNorm !== undefined) {
+        m = nvPostNormBlocks(k, kk, total, postNorm!, r, t, xRow, x, postSrc, postW, squares, blocks, values, tops);
+    } else {
+    for (const turn of range(0, (total + 255) / 256)) {
+            const b = k.add(t, k.long(256 * turn)); const inside = k.lt(b, k.long(kk / 16));
+            let v: Vec<i64> = []; let top = k.float(0);
+            if (gated !== undefined) {
+                // A head's vd / 16 blocks are as many adjacent lanes: their sum of squares is the head's.
+                const gd = gated;
+                const o = blockValues(k, x, k.add(k.mul(r, k.long(kk)), k.mul(b, k.long(16))), inside, gd.elem, 0, -1);
+                let ss = k.float(0);
+                for (const e of o) { ss = k.fma(e, e, ss); }
+                for (let mask: i64 = 1; mask < gd.vd / 16; mask *= 2) { ss = k.add(ss, k.shuffleXor(ss, mask)); }
+                const scale = k.rmsScaleNear(ss, gd.vd, gd.eps);
+                const z = blockValues(
+                    k,
+                    p,
+                    k.add(k.mul(r, k.long(gd.nIn)), k.add(k.long(gd.from), k.mul(b, k.long(16)))),
+                    inside,
+                    gd.pElem,
+                    0,
+                        -1
+                );
+                const j0 = k.mul(k.urem(b, k.long(gd.vd / 16)), k.long(16));
+                for (const h of range(0, 16)) {
+                    const gate = gd.sigmoid ? k.sigmoidNear(z[h]) : k.siluNear(z[h]);
+                    v.push(k.mul(k.mul(k.mul(o[h], scale), k.load(gn, k.add(j0, k.long(h)))), gate));
+                }
+            } else if (act === undefined) {
+                const at = k.add(xRow, k.mul(b, k.long(16)));
+                v = blockValues(k, x, at, inside, K.E_F32, 0, -1);
+                if (folded > 0) {
+                    // The parts' sum, then the residual, stored back: normRotateKernel's order, so the bits match it.
+                    const sum = blockValues(k, partsAt, at, inside, K.E_F32, folded, partsTotal);
+                    for (const h of range(0, 16)) { v[h] = k.add(v[h], sum[h]); }
+                    k.when(inside);
+                    for (const h of range(0, 8)) { k.store2(x, k.add(at, k.long(2 * h)), v[2 * h], v[2 * h + 1]); }
+                    k.end();
+                }
+            } else if (act.made) {
+                v = blockValues(k, x, k.add(k.mul(r, k.long(kk)), k.mul(b, k.long(16))), inside, act.elem, 0, -1);
+            } else {
+                const gateAt = k.add(k.mul(r, k.long(act.nUp)), k.mul(b, k.long(16)));
+                const gate = blockValues(k, x, gateAt, inside, act.elem, fold, whole);
+                const up = blockValues(k, x, k.add(gateAt, k.long(kk)), inside, act.elem, fold, whole);
+                for (const h of range(0, 16)) { v.push(k.mul(act.gelu ? k.gelu(gate[h]) : k.siluNear(gate[h]), up[h])); }
+            }
+            for (const e of v) { top = k.max(top, k.abs(e)); }
+            blocks.push(b); values.push(v); tops.push(top); m = k.max(m, top);
+        }
+    }
+    if (norm !== undefined) {
+        // The row's sum of squares (the warps' through `squares`), then each value over the rms times its weight.
+        let ss = k.float(0);
+        for (const v of values) { for (const e of v) { ss = k.fma(e, e, ss); } }
+        const warpSs = k.warpSum(ss);
+        k.when(k.eq(k.and(t, k.long(31)), k.long(0))); k.sstore(squares, k.ushr(t, k.long(5)), warpSs); k.end();
+        k.barrier();
+        let all = k.sload(squares, k.long(0));
+        for (const j of range(1, 8)) { all = k.add(all, k.sload(squares, k.long(j))); }
+        const scale = k.rmsScaleNear(all, kk, norm);
+        m = k.float(0);
+        for (const turn of range(0, values.length)) {
+            const at = k.mul(k.min(blocks[turn], k.long(kk / 16 - 1)), k.long(16));
+            let top = k.float(0);
+            for (const h of range(0, 16)) {
+                values[turn][h] = k.mul(k.mul(values[turn][h], scale), k.load(nw, k.add(at, k.long(h))));
+                top = k.max(top, k.abs(values[turn][h]));
+            }
+            tops[turn] = top; m = k.max(m, top);
+        }
+    }
+    const most0 = k.warpMax(m);
+    k.when(k.eq(k.and(t, k.long(31)), k.long(0))); k.sstore(parts, k.ushr(t, k.long(5)), most0); k.end();
+    k.barrier();
+    let most = k.sload(parts, k.long(0));
+    for (const j of range(1, 8)) { most = k.max(most, k.sload(parts, k.long(j))); }
+    const wholeScale = k.select(k.lt(most, k.float(1.0e-30)), k.float(1), k.div(most, k.float(2688)));
+    k.when(k.eq(t, k.long(0))); k.store(s, r, wholeScale); k.end();
+    for (const turn of range(0, blocks.length)) {
+        const b = blocks[turn];
+        k.when(k.lt(b, k.long(total)));
+        const unit = k.e4m3RoundHw(k.max(k.div(k.div(tops[turn], k.float(6)), wholeScale), k.float(0.015625)));
+        // Block b is block j of stage st: row r of the stage starts at (st rows + r) 8 scale bytes and 16 code words.
+        const st = k.udiv(b, k.long(per)); const j = k.urem(b, k.long(per));
+        const line = k.add(k.mul(st, rows), r);
+        k.store(sc, k.add(k.mul(line, k.long(per)), j), unit);
+        const inverse = k.div(k.float(1), k.mul(unit, wholeScale));
+        const run = k.xor(k.ushr(j, k.long(1)), k.and(k.ushr(r, k.long(1)), k.long(3)));
+        const word0 = k.add(
+            k.mul(line, k.long(16)), k.add(k.mul(run, k.long(4)), k.mul(k.and(j, k.long(1)), k.long(2)))
+        );
+        for (const h of range(0, 2)) {
+            let scaled: Vec<i64> = [];
+            for (const e of range(0, 8)) { scaled.push(k.mul(values[turn][8 * h + e], inverse)); }
+            k.store(q, k.add(word0, k.long(h)), k.e2m1PackHw(scaled));
+        }
+        k.end();
+    }
+    return k;
+}
+/** The gated norm nvKernel applies to the delta rule's output (gatedNormKernel's, in a plain model): each value
+ * head's vd values over their rms, times gn and the gate of z (p's rows of nIn from element `from`). */
+export type NvGated = { nIn: i64; from: i64; vd: i64; eps: f64; sigmoid: bool; pElem: i64; elem: i64 };
+/* The activation nvKernel applies to gate_up's output: rows of nUp elements (F32 or BF16, elem), the gates then the
+ * ups (ffn each), in `fold` parts (gemm's splits, `whole` elements apart; F32) where fold > 1. */
+/** `made`: x holds the activations already (rows of kk), as gemmNvKernel's `pairs` writes them. */
+export type NvAct = { nUp: i64; gelu: bool; fold: i64; elem: i64; made: bool };
+/** The 16 values of x (F32 or BF16 elements) from element `at` (a multiple of 16), summed over `fold` parts `whole`
+ * apart where fold > 1; zeros where `inside` is false. */
+function blockValues(k: mut Kernel, x: i64, at: i64, inside: i64, elem: i64, fold: i64, whole: i64): Vec<i64> {
+    const from = k.select(inside, at, k.long(0));
+    let v: Vec<i64> = [];
+    if (elem === K.E_BF16) {
+        // A word holds two BF16 values, the first in its low half: each is its F32's high half.
+        for (const j of range(0, 2)) {
+            const four = k.load4(x, k.add(from, k.long(8 * j)), inside);
+            for (const h of range(0, 4)) {
+                const word = k.lane(four, h);
+                v.push(k.bits(K.F32, k.shl(word, k.int(16))));
+                v.push(k.bits(K.F32, k.and(word, k.int(-65536))));
+            }
+        }
+        return v;
+    }
+    for (const p of range(0, Math.maxI64(1, fold))) {
+        for (const j of range(0, 4)) {
+            const four = k.load4(
+                x, k.add(p === 0 ? from : k.add(from, k.mul(k.long(p), whole)), k.long(4 * j)), inside
+            );
+            for (const h of range(0, 4)) {
+                if (p === 0) { v.push(k.lane(four, h)); } else { v[4 * j + h] = k.add(v[4 * j + h], k.lane(four, h)); }
+            }
+        }
+    }
+    return v;
+}
+/** The rows a stage of gemmNvKernel's input takes for a GEMM of `rows` rows: whole tiles of every size (gemmTilesFor),
+ * so that a producer writes the input before the GEMM's tiles are chosen (siluNvInto). */
+export function nvLines(rows: i64): i64 {
+    let most = rows;
+    for (const t of NV_TILES) { most = Math.maxI64(most, roundUp(rows, 16 * t)); }
+    return most;
+}
+/** Where an NVFP4 input of `rows` rows of kk inputs lies from `at` (W_X8, or W_P for gate_up's activations): the rows'
+ * scales (`most` rows), their codes in stages of `lines` rows, their block scales, then a step a block (nvPut). */
+export type NvLayout = { codes: u64; words: u64; steps: u64; lines: i64 };
+export function nvLayout(at: u64, most: i64, rows: i64, kk: i64): NvLayout {
+    const lines = nvLines(rows); const staged = roundUp(kk, NV_STAGE);
+    const codes = at + u64(roundUp(4 * most, 16)); const words = codes + u64(lines * staged / 2);
+    return { codes: codes, words: words, steps: words + u64(roundUp(lines * staged / 16, 16)), lines: lines };
+}
+/** Coalesced 4-rows/CTA SiLU/GELU + NVFP4 quantization for BF16 gate_up rows (kk % 128 === 0, kk <= 1024):
+ * 1 warp per row, vectorized 8-byte BF16 loads, padded-slot skip (`slots[r] < 0`), zero CTA barriers, zero SMEM. */
+export function siluNvSmallKernel(kk: i64, nUp: i64, gelu: bool, ur: i64 = 0): Kernel {
+    assert(kk % 128 === 0 && kk <= 1024);
+    const stages = kk / 128; const per = 8;
+    let k = K.kernel("silunvs", 128);
+    const s = k.buffer("s", K.E_F32); const q = k.buffer("q", K.E_I32); const sc = k.buffer("scales", K.E_E4M3);
+    const x = k.buffer("x", K.E_BF16);
+    const rowInfo = enterNvScaleRow(k, ur);
+    const lines = rowInfo[0]; const lane = rowInfo[1]; const r = rowInfo[2]; const liveRow = rowInfo[3];
+    const j = k.ushr(lane, k.long(2)); const q4 = k.and(lane, k.long(3));
+    if (ur > 0) {
+        k.when(k.not(liveRow));
+        k.when(k.eq(lane, k.long(0))); k.store(s, r, k.float(0.0)); k.end();
+        k.when(k.eq(q4, k.long(0)));
+        for (const st of range(0, stages)) {
+            const line = k.add(k.mul(k.long(st), lines), r);
+            k.store(sc, k.add(k.mul(line, k.long(per)), j), k.float(0.0));
+        }
+        k.end();
+        k.otherwise();
+    }
+    const rowBase = k.mul(r, k.long(nUp));
+    let vals: Vec<Vec<i64>> = []; let m = k.float(0.0);
+    for (const st of range(0, stages)) {
+        const col = k.add(k.long(st * 128), k.mul(lane, k.long(4)));
+        const gAt = k.add(rowBase, col); const uAt = k.add(gAt, k.long(kk));
+        const gq = RowOps.loadQuad(k, x, gAt, true);
+        const uq = RowOps.loadQuad(k, x, uAt, true);
+        let v: Vec<i64> = [];
+        for (const h of range(0, 4)) {
+            const av = k.mul(gelu ? k.gelu(gq[h]) : k.siluNear(gq[h]), uq[h]);
+            v.push(av); m = k.max(m, k.abs(av));
+        }
+        vals.push(v);
+    }
+    const most = k.warpMax(m);
+    const wholeScale = k.select(k.lt(most, k.float(1.0e-30)), k.float(1.0), k.div(most, k.float(2688.0)));
+    k.when(k.eq(lane, k.long(0))); k.store(s, r, wholeScale); k.end();
+    const rowSwz = k.and(k.ushr(r, k.long(1)), k.long(3));
+    const run = k.xor(k.ushr(j, k.long(1)), rowSwz);
+    const evenQ = k.eq(k.and(q4, k.long(1)), k.long(0));
+    const half = k.ushr(q4, k.long(1));
+    const wordOff = k.add(k.mul(run, k.long(4)), k.add(k.mul(k.and(j, k.long(1)), k.long(2)), half));
+    for (const st of range(0, stages)) {
+        const v = vals[st];
+        let bmax = k.max(k.max(k.abs(v[0]), k.abs(v[1])), k.max(k.abs(v[2]), k.abs(v[3])));
+        bmax = k.max(bmax, k.shuffleXor(bmax, 1)); bmax = k.max(bmax, k.shuffleXor(bmax, 2));
+        const unit = k.e4m3RoundHw(k.max(k.div(k.div(bmax, k.float(6.0)), wholeScale), k.float(0.015625)));
+        const line = k.add(k.mul(k.long(st), lines), r);
+        k.when(k.eq(q4, k.long(0))); k.store(sc, k.add(k.mul(line, k.long(per)), j), unit); k.end();
+        const inv = k.div(k.float(1.0), k.mul(unit, wholeScale));
+        const sc4 = [k.mul(v[0], inv), k.mul(v[1], inv), k.mul(v[2], inv), k.mul(v[3], inv)];
+        const q16 = k.e2m1QuadHw(sc4);
+        const hi16 = k.shuffleXor(q16, 1);
+        k.when(evenQ);
+        k.store(q, k.add(k.mul(line, k.long(16)), wordOff), k.or(q16, k.shl(hi16, k.int(16))));
+        k.end();
+    }
+    if (ur > 0) { k.end(); }
+    k.end();
+    return k;
+}
+/** Copies already-quantized NVFP4 rows (scale, swizzled E2M1 codes, E4M3 block scales) from `src` to `dst` by `map`:
+ * quantizes each unique step row once instead of once per expert pick (8x fewer bytes than reading F32 per pick).
+ * Skips padded rows (`map[r] < 0`, zeroing `dstS[r]` alone) to eliminate 75-88% wasted traffic in medium-batch MoE. */
+export function nvGatherKernel(kk: i64, ur: i64 = 0): Kernel {
+    const per = NV_STAGE / 16; const total = roundUp(kk, NV_STAGE) / 16; const stages = total / per;
+    const runs = stages * 4;
+    let k = K.kernel("nvgather", 64);
+    const dstS = k.buffer("dstS", K.E_F32); const dstQ = k.buffer("dstQ", K.E_I32); const dstSc = k.buffer("dstSc", K.E_I32);
+    const srcS = k.buffer("srcS", K.E_F32); const srcQ = k.buffer("srcQ", K.E_I32); const srcSc = k.buffer("srcSc", K.E_I32);
+    const map = k.buffer("map", K.E_F32);
+    const units = ur > 0 ? k.buffer("units", K.E_F32) : -1;
+    const dstLines = k.scalar("dstLines"); const srcLines = k.scalar("srcLines");
+    const cap = ur > 0 ? k.scalar("cap") : -1;
+    const r = k.gid(); const t = k.tid();
+    if (ur > 0) {
+        const liveRows = k.mul(k.min(k.max(k.to(K.I64, k.load(units, cap)), k.long(0)), cap), k.long(ur));
+        k.when(k.lt(r, liveRows));
+    }
+    const rawSrc = k.to(K.I64, k.load(map, r));
+    k.when(k.lt(rawSrc, k.long(0)));
+    k.when(k.eq(t, k.long(0))); k.store(dstS, r, k.float(0.0)); k.end();
+    for (const turn of range(0, (stages * 2 + 63) / 64)) {
+        const w = k.add(t, k.long(64 * turn));
+        if ((stages * 2) % 64 !== 0) { k.when(k.lt(w, k.long(stages * 2))); }
+        const st = k.ushr(w, k.long(1)); const hw = k.and(w, k.long(1));
+        const dLine = k.add(k.mul(st, dstLines), r);
+        k.store(dstSc, k.add(k.mul(dLine, k.long(2)), hw), k.int(0));
+        if ((stages * 2) % 64 !== 0) { k.end(); }
+    }
+    k.otherwise();
+    const srcR = rawSrc;
+    k.when(k.eq(t, k.long(0))); k.store(dstS, r, k.load(srcS, srcR)); k.end();
+    const srcSwz = k.and(k.ushr(srcR, k.long(1)), k.long(3));
+    const dstSwz = k.and(k.ushr(r, k.long(1)), k.long(3));
+    for (const turn of range(0, (runs + 63) / 64)) {
+        const idx = k.add(t, k.long(64 * turn));
+        if (runs % 64 !== 0) { k.when(k.lt(idx, k.long(runs))); }
+        const st = k.ushr(idx, k.long(2)); const run = k.and(idx, k.long(3));
+        const sLine = k.add(k.mul(st, srcLines), srcR);
+        const dLine = k.add(k.mul(st, dstLines), r);
+        const sRun = k.xor(run, srcSwz); const dRun = k.xor(run, dstSwz);
+        const sW = k.add(k.mul(sLine, k.long(16)), k.mul(sRun, k.long(4)));
+        const dW = k.add(k.mul(dLine, k.long(16)), k.mul(dRun, k.long(4)));
+        const qv = k.load4(srcQ, sW, k.truth(true));
+        k.globalStoreV4B32At(dstQ, k.mul(dW, k.long(4)), k.lane(qv, 0), k.lane(qv, 1), k.lane(qv, 2), k.lane(qv, 3));
+        k.when(k.lt(run, k.long(2)));
+        k.store(dstSc, k.add(k.mul(dLine, k.long(2)), run), k.load(srcSc, k.add(k.mul(sLine, k.long(2)), run)));
+        k.end();
+        if (runs % 64 !== 0) { k.end(); }
+    }
+    k.end();
+    if (ur > 0) { k.end(); }
+    return k;
+}

@@ -1,0 +1,1754 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/gemv: GPU GEMV kernels (decode, fused gate+up+SiLU, MoE down-combine, packed-MMA) and shared
+// weight-decode / dot-product primitives for quantized linear formats.
+import * as Math from "vok/math";
+import {
+    BF16, F8, GROUP, K4, K6, K8, MX4, NV4, VQ15, codeBits, codeOf, codeValue, isCodebook, isFp4, isK, kSub, scaled,
+    ue8m0F32
+} from "../quant.vok";
+import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../tensor/kops.vok";
+import {MoeActSpec, moeActivation} from "./plan.vok";
+import {emitClampedSwiglu} from "./gemm_dc.vok";
+
+// Own path: the weights are codes of a format (Formats); tensor's matmul reads dense F32, F16 or fp8 operands.
+/** Transposes 4 contiguous F16x2 words `[(x0,x1),(x2,x3),(x4,x5),(x6,x7)]` into strided `[(x0,x4),(x1,x5),(x2,x6),(x3,x7)]`. */
+function nvTransposeF16x2Strided(k: mut Kernel, xh: Vec<i64>): Vec<i64> {
+    return [
+        k.prmt(xh[0], xh[2], "0x5410"),
+        k.prmt(xh[0], xh[2], "0x7632"),
+        k.prmt(xh[1], xh[3], "0x5410"),
+        k.prmt(xh[1], xh[3], "0x7632")
+    ];
+}
+/** Packs a 4-float vector `v` into two F16x2 register words (Blackwell hardware FP4 GEMV micro-dot input). */
+function nvPackF16x2(k: mut Kernel, v: i64): Vec<i64> {
+    const l0 = k.lane(v, 0); const l1 = k.lane(v, 1); const l2 = k.lane(v, 2); const l3 = k.lane(v, 3);
+    return [
+        k.halfPair(l0, l1),
+        k.halfPair(l2, l3)
+    ];
+}
+/** Decodes one E4M3 block scale from packed scale word `sw` (half in {0,1}, upInt in {0,1}) via hardware cvt. */
+function nvE4m3Scale(k: mut Kernel, sw: i64, half: i64, upInt: i64): i64 {
+    const pair = k.fp8PairToHalf(sw, half === 1);
+    return k.halfPairLane(k.ushr(pair, k.shl(upInt, k.int(4))));
+}
+/** Returns FP4/FP8 GEMV hardware decode mode for `g`:
+ * - NV4/MX4: 3 = Blackwell hw e2m1x2+e4m3x2, 2 = Hopper/Ada F16x2+hw e4m3x2, 1 = Ampere F16x2+sw e4m3, 0 = portable
+ * - F8: 2 = Ada/Hopper/Blackwell hw cvt.rn.f16x2.e4m3x2 (zero SMEM LUT), 0 = portable SMEM LUT */
+export function nvDotMode(g: Gpu, format: i64, exact: bool = false): i64 {
+    if (exact) { return 0; }
+    if (format === F8) {
+        return g.kind === "cuda" && K.hasFp8Mma(g.kind, g.arch) ? 2 : 0;
+    }
+    if (!isFp4(format)) { return 0; }
+    if (K.hasFp4Cvt(g.kind, g.arch)) { return 3; }
+    if (g.kind === "cuda" && K.hasMmaPack(g.kind, g.arch)) {
+        return K.hasFp8Mma(g.kind, g.arch) ? 2 : 1;
+    }
+    return 0;
+}
+/** Packs two 4-float vectors `(v0, v1)` into four F16x2 register words in `(x0,x4),(x1,x5),(x2,x6),(x3,x7)` pair16
+ * order (zero extra instructions vs sequential packing; matches `Kernel.e2m1StridedPair` 16-bit-spaced E2M1 unpack!). */
+function nvPackPair16F16x2(k: mut Kernel, v0: i64, v1: i64): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const j of range(0, 4)) {
+        const a = k.lane(v0, j); const b = k.lane(v1, j);
+        out.push(k.halfPair(a, b));
+    }
+    return out;
+}
+/** Cache-key tag for FP4 GEMV decode mode `m`. */
+export function nvModeTag(m: i64): string { return m === 3 ? " hw" : m === 2 ? " h90p" : m === 1 ? " h80p" : ""; }
+/** Decodes 8 E2M1 nibbles of `word` into 4 F16x2 pairs (Blackwell hw `e2m1x2`, or 4-inst pair16 bitwise unpack on
+ * Hopper/Ada/Ampere) and computes SIMD `fma.rn.f16x2` dot products against each row in `xh`. */
+function nvE2m1Dots(
+    k: mut Kernel, word: i64, xh: Vec<Vec<i64>>, rows: i64, hwFp4: bool = true
+): Vec<i64> {
+    let wp: Vec<i64> = [];
+    if (hwFp4) {
+        for (const j of range(0, 4)) { wp.push(k.e2m1ByteToHalf(word, j)); }
+    } else {
+        for (const j of range(0, 4)) {
+            wp.push(k.e2m1StridedPair(word, j));
+        }
+    }
+    let dots: Vec<i64> = [];
+    for (const m of range(0, rows)) {
+        dots.push(k.dot4HalfPairs(wp[0], wp[1], wp[2], wp[3], xh[m][0], xh[m][1], xh[m][2], xh[m][3]));
+    }
+    return dots;
+}
+/** Reduces four warps' split-K GEMV partials for a tile of 16 output channels. */
+export function storeGemvSplit(
+    k: mut Kernel, acc: Vec<i64>, parts: i64, out: i64, book: i64, rb: i64, sp: i64,
+    t: i64, warp: i64, g: i64, q: i64, rows: i64, width: i64
+): void {
+    let totals: Vec<i64> = [];
+    for (const m of range(0, rows)) {
+        for (const h of range(0, 2)) {
+            let s = k.get(acc[2 * m + h]);
+            s = k.add(s, k.shuffleXor(s, 1)); s = k.add(s, k.shuffleXor(s, 2));
+            const off = k.add(g, k.long(8 * h));
+            totals.push(book < 0 ? s : k.mul(s, k.load(book, k.add(k.mul(rb, k.long(16)), off))));
+        }
+    }
+    k.when(k.eq(q, k.long(0)));
+    for (const m of range(0, rows)) {
+        for (const h of range(0, 2)) {
+            const off = k.add(g, k.long(8 * h));
+            k.sstore(parts, k.add(k.mul(warp, k.long(16 * rows)), k.add(k.long(16 * m), off)), totals[2 * m + h]);
+        }
+    }
+    k.end();
+    k.barrier();
+    const outBase = k.mul(sp, k.long(rows * width));
+    const i = k.repeat(t, k.long(16 * rows), k.long(128));
+    let tot = k.sload(parts, i);
+    for (const w of range(1, 4)) { tot = k.add(tot, k.sload(parts, k.add(i, k.long(w * 16 * rows)))); }
+    const rm = k.ushr(i, k.long(4)); const rc = k.and(i, k.long(15));
+    k.store(out, k.add(outBase, k.add(k.mul(rm, k.long(width)), k.add(k.mul(rb, k.long(16)), rc))), tot);
+    k.next();
+}
+
+function nvScaleWords(k: mut Kernel, scales: i64, rb: i64, chunks: i64, c: i64, g: i64, mx: bool): Vec<i64> {
+    const sAt = k.mul(k.add(k.mul(rb, k.long(chunks)), c), k.long(16));
+    return mx
+        ? [k.to(K.I32, k.load(scales, k.add(sAt, g))), k.to(K.I32, k.load(scales, k.add(sAt, k.add(g, k.long(8)))))]
+        : [k.load(scales, k.add(sAt, g)), k.load(scales, k.add(sAt, k.add(g, k.long(8))))];
+}
+
+function nvDotInput(
+    k: mut Kernel, x: i64, c: i64, q: i64, half: i64, xRows: Vec<i64>, rows: i64, mode: i64, smemX: bool, halfX: bool
+): Vec<Vec<i64>> {
+    let values: Vec<Vec<i64>> = [];
+    if (halfX) {
+        for (const m of range(0, rows)) {
+            const at = k.add(k.mul(c, k.long(32)), k.add(k.mul(q, k.long(4)), k.add(xRows[m], k.long(16 * half))));
+            const v = smemX ? k.sload4(x, at) : k.load4(x, at, k.truth(true));
+            const raw = [k.lane(v, 0), k.lane(v, 1), k.lane(v, 2), k.lane(v, 3)];
+            values.push(mode >= 3 ? raw : nvTransposeF16x2Strided(k, raw));
+        }
+    } else {
+        for (const m of range(0, rows)) {
+            const at0 = k.add(k.mul(c, k.long(64)), k.add(k.mul(q, k.long(8)), k.add(xRows[m], k.long(32 * half))));
+            const v0 = smemX ? k.sload4(x, at0) : k.load4(x, at0, k.truth(true));
+            const v1 = smemX ? k.sload4(x, k.add(at0, k.long(4))) : k.load4(x, k.add(at0, k.long(4)), k.truth(true));
+            if (mode === 0) { values.push([v0, v1]); }
+            else {
+                if (mode >= 3) {
+                    const p0 = nvPackF16x2(k, v0); const p1 = nvPackF16x2(k, v1);
+                    values.push([p0[0], p0[1], p1[0], p1[1]]);
+                } else {
+                    values.push(nvPackPair16F16x2(k, v0, v1));
+                }
+            }
+        }
+    }
+    return values;
+}
+
+/** Accumulates a 32-column half of a chunk using its decoded scales and shared input registers. */
+function nvDotHalf(
+    k: mut Kernel, words: Vec<i64>, sw: Vec<i64>, input: Vec<Vec<i64>>, sums: mut Vec<i64>, rows: i64,
+    half: i64, mode: i64, mx: bool, upper: i64, upInt: i64, values: i64
+): void {
+    for (const r of range(0, 2)) {
+        const w = 2 * half + r;
+        const scale = mx
+            ? ue8m0F32(k, k.and(k.ushr(sw[r], k.int(8 * half)), k.int(255)))
+            : mode >= 2
+                ? nvE4m3Scale(k, sw[r], half, upInt)
+                : codeValue(
+                    k, F8, -1,
+                    k.select(
+                        upper,
+                        k.and(k.ushr(sw[r], k.int(16 * half + 8)), k.int(255)),
+                        k.and(k.ushr(sw[r], k.int(16 * half)), k.int(255))
+                    )
+                );
+        if (mode > 0) {
+            const dots = nvE2m1Dots(k, words[w], input, rows, mode >= 3);
+            for (const m of range(0, rows)) { sums[2 * m + r] = k.fma(dots[m], scale, sums[2 * m + r]); }
+            continue;
+        }
+        let wv: Vec<i64> = [];
+        for (const i of range(0, 8)) { wv.push(codeValue(k, NV4, values, codeOf(k, words, 8 * w + i, 4))); }
+        for (const m of range(0, rows)) {
+            let p = k.float(0);
+            for (const i of range(0, 8)) { p = k.fma(wv[i], k.lane(input[m][i >> 2], i & 3), p); }
+            sums[2 * m + r] = k.fma(p, scale, sums[2 * m + r]);
+        }
+    }
+}
+
+/** Decodes 4 FP4 (NV4 or MX4) weight words of one chunk and accumulates `rows` dot products into `sums`.
+ * `nvMode` (or `hwNv` fallback): 3 = Blackwell hw e2m1x2+e4m3x2, 2 = Hopper/Ada F16x2+hw e4m3x2, 1 = Ampere F16x2,
+ * 0 = portable scalar. With `mx`, reads packed 2xUE8M0 U16 scales. */
+export function gemvNvDot(
+    k: mut Kernel, x: i64, scales: i64, values: i64, rb: i64, chunks: i64, c: i64, g: i64, q: i64,
+    xRows: Vec<i64>, words: Vec<i64>, sums: mut Vec<i64>, rows: i64, hwNv: bool, smemX: bool = false,
+    halfX: bool = false, mx: bool = false, nvMode: i64 = -1
+): void {
+    const mode = nvMode >= 0 ? nvMode : (hwNv ? 3 : 0);
+    const sw = nvScaleWords(k, scales, rb, chunks, c, g, mx);
+    const upper = k.ne(k.and(q, k.long(2)), k.long(0));
+    const upInt = mode >= 2 && !mx ? k.select(upper, k.int(1), k.int(0)) : -1;
+    for (const half of range(0, 2)) {
+        const input = nvDotInput(k, x, c, q, half, xRows, rows, mode, smemX, halfX);
+        nvDotHalf(k, words, sw, input, sums, rows, half, mode, mx, upper, upInt, values);
+    }
+}
+/** Decodes one 2-bit codebook index `cd` from 4 register-resident codebook floats `bv` (zero SMEM, zero barrier). */
+export function q2Value(k: mut Kernel, bv: Vec<i64>, cd: i64): i64 {
+    const lo = k.select(k.eq(k.and(cd, k.int(1)), k.int(0)), bv[0], bv[1]);
+    const hi = k.select(k.eq(k.and(cd, k.int(1)), k.int(0)), bv[2], bv[3]);
+    return k.select(k.eq(k.and(cd, k.int(2)), k.int(0)), lo, hi);
+}
+/** Loads 4 floats of a 2-bit codebook into registers once per thread. */
+export function loadQ2Book(k: mut Kernel, book: i64): Vec<i64> {
+    const bv = k.load4(book, k.long(0), k.truth(true));
+    return [k.lane(bv, 0), k.lane(bv, 1), k.lane(bv, 2), k.lane(bv, 3)];
+}
+/** Loads codebook entries (`16` for VQ15, `2^bits` for Q2..Q8) into shared `values` across `threads` threads. */
+export function loadBookValues(k: mut Kernel, values: i64, book: i64, format: i64, bits: i64, t: i64, threads: i64, sync: bool): void {
+    const n = format === VQ15 ? 16 : 1 << bits;
+    const bi = k.repeat(t, k.long(n), k.long(threads));
+    k.sstore(values, bi, k.load(book, bi));
+    k.next();
+    if (sync) { k.barrier(); }
+}
+/** Loads the 3 U32 words of one lane's 128-K group `grp` in `VQ15` (`1.625 bpw`: 32 x 3-bit pair indices). */
+export function loadVq15Words(k: mut Kernel, codes: i64, rb: i64, grp: i64, lane: i64, groups: i64): Vec<i64> {
+    const base = k.mul(k.add(k.mul(k.add(k.mul(rb, k.long(groups)), grp), k.long(32)), lane), k.long(3));
+    return [k.load(codes, base), k.load(codes, k.add(base, k.long(1))), k.load(codes, k.add(base, k.long(2)))];
+}
+/** Decodes one `VQ15` 2D centroid pair `(v0, v1)` for pair index `pairIdx` (0..31) from SMEM `values[16]`. */
+export function vq15Pair(k: mut Kernel, values: i64, words: Vec<i64>, pairIdx: i64): Vec<i64> {
+    const c2 = k.mul(k.to(K.I64, codeOf(k, words, pairIdx, 3)), k.long(2));
+    return [k.sload(values, c2), k.sload(values, k.add(c2, k.long(1)))];
+}
+/** Emits the `VQ15` 128-K group K-loop inside `gemvBody` (3 U32 words/lane/group = 25% less traffic than Q2). */
+function emitGemvVq15Loop(
+    k: mut Kernel, kk: i64, splits: i64, packed: i64, x: i64, codes: i64, scales: i64, values: i64,
+    rb: i64, warp: i64, lane: i64, g: i64, q: i64, xRows: Vec<i64>, runRows: i64, acc: Vec<i64>
+): void {
+    const groups = (kk + GROUP - 1) / GROUP;
+    const grp = k.repeat(packed > 1 ? k.long(0) : warp, k.long(groups), k.long(splits));
+    const words = loadVq15Words(k, codes, rb, grp, lane, groups);
+    const sAt = k.mul(k.add(k.mul(rb, k.long(groups)), grp), k.long(16));
+    const s0 = k.load(scales, k.add(sAt, g));
+    const s1 = k.load(scales, k.add(sAt, k.add(g, k.long(8))));
+    let sums: Vec<i64> = [];
+    for (const _i of range(0, 2 * runRows)) { sums.push(k.float(0)); }
+    for (const half of range(0, 2)) {
+        const col = k.add(k.add(k.mul(grp, k.long(128)), k.long(64 * half)), k.mul(q, k.long(4)));
+        for (const tile of range(0, 4)) {
+            let xs: Vec<i64> = [];
+            for (const m of range(0, runRows)) {
+                xs.push(k.load4(x, k.add(k.add(xRows[m], k.long(16 * tile)), col), k.truth(true)));
+            }
+            for (const p of range(0, 4)) {
+                const pair = vq15Pair(k, values, words, half * 16 + tile * 4 + p);
+                const h = p & 1; const c0 = 2 * (p >> 1);
+                for (const m of range(0, runRows)) {
+                    sums[2 * m + h] = k.fma(pair[0], k.lane(xs[m], c0), k.fma(pair[1], k.lane(xs[m], c0 + 1), sums[2 * m + h]));
+                }
+            }
+        }
+    }
+    for (const m of range(0, runRows)) {
+        k.set(acc[2 * m], k.fma(sums[2 * m], s0, k.get(acc[2 * m])));
+        k.set(acc[2 * m + 1], k.fma(sums[2 * m + 1], s1, k.get(acc[2 * m + 1])));
+    }
+    k.next();
+    k.unroll(runRows <= 4 ? 2 : 1);
+}
+/** Decodes 8 E4M3 weight words of one 64-K chunk and accumulates `runRows` dot products into `sums[0..2*runRows-1]`.
+ * Uses hardware `cvt.rn.f16x2.e4m3x2` (`hwFp8`, zero SMEM LUT) on sm_89+ CUDA, or SMEM `values` LUT on portable GPUs. */
+function emitF8TileDot(
+    k: mut Kernel, words: Vec<i64>, allXs: Vec<Vec<i64>>, sums: mut Vec<i64>, runRows: i64, hwFp8: bool, values: i64
+): void {
+    for (const tile of range(0, 4)) {
+        const xs = allXs[tile];
+        if (hwFp8) {
+            const w0 = words[2 * tile]; const w1 = words[2 * tile + 1];
+            const pairs = [k.fp8PairToHalf(w0), k.fp8PairToHalf(w0, true), k.fp8PairToHalf(w1), k.fp8PairToHalf(w1, true)];
+            for (const j of range(0, 4)) {
+                const lo = k.halfPairLane(pairs[j], false);
+                const hi = k.halfPairLane(pairs[j], true);
+                const h = j & 1; const ci = 2 * (j >> 1);
+                for (const m of range(0, runRows)) {
+                    sums[2 * m + h] = k.fma(hi, k.lane(xs[m], ci + 1), k.fma(lo, k.lane(xs[m], ci), sums[2 * m + h]));
+                }
+            }
+        } else {
+            for (const j of range(0, 8)) {
+                const wv = codeValue(k, F8, values, codeOf(k, words, 8 * tile + j, 8));
+                const h = (j >> 1) & 1; const ci = (j & 1) + 2 * (j >> 2);
+                for (const m of range(0, runRows)) { sums[2 * m + h] = k.fma(wv, k.lane(xs[m], ci), sums[2 * m + h]); }
+            }
+        }
+    }
+}
+/** Loads 4-float input tiles for one 64-K chunk across `runRows` rows. */
+function loadChunkXs(k: mut Kernel, x: i64, xRows: Vec<i64>, col: i64, runRows: i64): Vec<Vec<i64>> {
+    let allXs: Vec<Vec<i64>> = [];
+    for (const tile of range(0, 4)) {
+        let xs: Vec<i64> = [];
+        for (const m of range(0, runRows)) {
+            xs.push(k.load4(x, k.add(k.add(xRows[m], k.long(16 * tile)), col), k.truth(true)));
+        }
+        allXs.push(xs);
+    }
+    return allXs;
+}
+/** Loads 256-entry E4M3 LUT into SMEM `values` on portable GPUs without hardware `cvt.rn.f16x2.e4m3x2`. */
+function initF8Lut(k: mut Kernel, values: i64, t: i64, threads: i64): void {
+    const bi = k.repeat(t, k.long(256), k.long(threads));
+    k.sstore(values, bi, codeValue(k, F8, -1, k.to(K.I32, bi)));
+    k.next();
+    k.barrier();
+}
+/** Loads one lane's `bits` I32 code words for 16-row block `rb` and 64-col chunk `c` (lane-major). */
+export function loadChunkWords(k: mut Kernel, codes: i64, rb: i64, chunks: i64, c: i64, lane: i64, bits: i64): Vec<i64> {
+    const base = k.mul(k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), c), k.long(32)), lane), k.long(bits));
+    let words: Vec<i64> = [];
+    if (bits % 4 === 0) {
+        for (const i of range(0, bits / 4)) {
+            const v = k.load4(codes, k.add(base, k.long(4 * i)), k.truth(true));
+            for (const j of range(0, 4)) { words.push(k.lane(v, j)); }
+        }
+    } else {
+        for (const i of range(0, bits)) { words.push(k.load(codes, k.add(base, k.long(i)))); }
+    }
+    return words;
+}
+/** Inner K-loop + quarter-warp reduction + store for `runRows` rows inside gemvKernel. */
+function gemvBody(
+    k: mut Kernel, format: i64, bits: i64, withScales: bool, nv: bool, nvMode: i64, kk: i64, splits: i64,
+    packed: i64, add: bool, y: i64, x: i64, codes: i64, scales: i64, book: i64, values: i64, parts: i64,
+    rb: i64, ys: i64, yBase: i64, t: i64, warp: i64, lane: i64, g: i64, q: i64, xRows: Vec<i64>, runRows: i64,
+    halfX: bool = false, combineEach: i64 = 0, u: i64 = -1, local: i64 = -1,
+    rowMap: i64 = -1, weights: i64 = -1, biasBuf: i64 = -1, biasLen: i64 = 0, q2Book: Vec<i64> = [],
+    unitRows: i64 = 4, releasePdl: bool = false
+): void {
+    const chunks = kk / 64; const groups = (kk + GROUP - 1) / GROUP;
+    let acc: Vec<i64> = [];
+    for (const i of range(0, 2 * runRows)) { acc.push(k.variable(k.float(0))); }
+    if (format === VQ15) {
+        emitGemvVq15Loop(k, kk, splits, packed, x, codes, scales, values, rb, warp, lane, g, q, xRows, runRows, acc);
+    } else {
+    const c = k.repeat(packed > 1 ? k.long(0) : warp, k.long(chunks), k.long(splits));
+    const words = loadChunkWords(k, codes, rb, chunks, c, lane, bits);
+    let s0: i64 = -1; let s1: i64 = -1;
+    if (withScales) {
+        const sAt = k.mul(k.add(k.mul(rb, k.long(groups)), k.ushr(c, k.long(1))), k.long(16));
+        s0 = k.load(scales, k.add(sAt, g)); s1 = k.load(scales, k.add(sAt, k.add(g, k.long(8))));
+    }
+    let sums: Vec<i64> = [];
+    for (const i of range(0, 2 * runRows)) { sums.push(k.float(0)); }
+    const col = k.add(k.mul(c, k.long(64)), k.mul(q, k.long(4)));
+    let allXs: Vec<Vec<i64>> = [];
+    if (nv) {
+        gemvNvDot(k, x, scales, values, rb, chunks, c, g, q, xRows, words, sums, runRows, nvMode >= 3, false, halfX, format === MX4, nvMode);
+    }
+    for (const tile of range(0, nv ? 0 : 4)) {
+        let xs: Vec<i64> = [];
+        for (const m of range(0, runRows)) {
+            xs.push(k.load4(x, k.add(k.add(xRows[m], k.long(16 * tile)), col), k.truth(true)));
+        }
+        allXs.push(xs);
+    }
+    if (format === K8) {
+        // K8 (Q8_0): tiles 0..1 share one 32-element scale block, tiles 2..3 share the next; factor the scale outside
+        // the 16-weight inner dot product to halve scale loads and eliminate 32 redundant FMAs per 64-K chunk.
+        for (const halfIdx of range(0, 2)) {
+            const ks = kScales(k, format, scales, book, rb, kk, c, 2 * halfIdx, g);
+            let hSums: Vec<i64> = [];
+            for (const i of range(0, 2 * runRows)) { hSums.push(k.float(0)); }
+            for (const sub of range(0, 2)) {
+                const tile = 2 * halfIdx + sub;
+                const xs = allXs[tile];
+                for (const j of range(0, 8)) {
+                    const wv = codeValue(k, format, values, codeOf(k, words, 8 * tile + j, bits));
+                    const h = (j >> 1) & 1; const ci = (j & 1) + 2 * (j >> 2);
+                    for (const m of range(0, runRows)) { hSums[2 * m + h] = k.fma(wv, k.lane(xs[m], ci), hSums[2 * m + h]); }
+                }
+            }
+            for (const m of range(0, runRows)) {
+                sums[2 * m] = k.fma(hSums[2 * m], ks[0], sums[2 * m]);
+                sums[2 * m + 1] = k.fma(hSums[2 * m + 1], ks[2], sums[2 * m + 1]);
+            }
+        }
+    } else if (format === BF16) {
+        // Direct BF16 word unpack (2 F32s per I32 word via shift/mask, zero codeOf overhead).
+        for (const tile of range(0, 4)) {
+            const xs = allXs[tile];
+            for (const j of range(0, 4)) {
+                const w = words[4 * tile + j];
+                const wLo = k.bits(K.F32, k.shl(w, k.int(16)));
+                const wHi = k.bits(K.F32, k.and(w, k.int(-65536)));
+                const h = j & 1; const ci = 2 * (j >> 1);
+                for (const m of range(0, runRows)) {
+                    sums[2 * m + h] = k.fma(wHi, k.lane(xs[m], ci + 1), k.fma(wLo, k.lane(xs[m], ci), sums[2 * m + h]));
+                }
+            }
+        }
+    } else if (format === F8 && nvMode >= 2) {
+        emitF8TileDot(k, words, allXs, sums, runRows, true, -1);
+    } else {
+        for (const tile of range(0, nv ? 0 : 4)) {
+            const xs = allXs[tile];
+            const ks = isK(format) ? kScales(k, format, scales, book, rb, kk, c, tile, g) : [];
+            for (const j of range(0, 8)) {
+                const cd = codeOf(k, words, 8 * tile + j, bits);
+                let wv = q2Book.length === 4 ? q2Value(k, q2Book, cd) : codeValue(k, format, values, cd);
+                if (isK(format)) { wv = k.fma(wv, ks[2 * ((j >> 1) & 1)], ks[2 * ((j >> 1) & 1) + 1]); }
+                const h = (j >> 1) & 1; const ci = (j & 1) + 2 * (j >> 2);
+                for (const m of range(0, runRows)) { sums[2 * m + h] = k.fma(wv, k.lane(xs[m], ci), sums[2 * m + h]); }
+            }
+        }
+    }
+    for (const m of range(0, runRows)) {
+        if (withScales) {
+            k.set(acc[2 * m], k.fma(sums[2 * m], s0, k.get(acc[2 * m])));
+            k.set(acc[2 * m + 1], k.fma(sums[2 * m + 1], s1, k.get(acc[2 * m + 1])));
+        } else {
+            k.set(acc[2 * m], k.add(sums[2 * m], k.get(acc[2 * m])));
+            k.set(acc[2 * m + 1], k.add(sums[2 * m + 1], k.get(acc[2 * m + 1])));
+        }
+    }
+    k.next();
+    // Two chunks a turn for small rows; single chunk for 8-row HW NV4 GEMV to avoid register spills.
+    k.unroll(runRows <= 4 ? 2 : 1);
+    }
+    let total: Vec<i64> = [];
+    for (const i of range(0, 2 * runRows)) {
+        let s = k.get(acc[i]);
+        s = k.add(s, k.shuffleXor(s, 1));
+        s = k.add(s, k.shuffleXor(s, 2));
+        if (format === NV4) { s = k.mul(s, k.load(book, k.add(k.mul(rb, k.long(16)), k.add(g, k.long(8 * (i & 1)))))); }
+        total.push(s);
+    }
+    if (releasePdl) { k.releaseGrid(); }
+    gemvStore(k, splits, runRows, add, y, parts, ys, yBase, t, warp, g, q, total, combineEach, u, local, rowMap, weights, biasBuf, biasLen, rb, unitRows);
+}
+/** Emits one branch of gemvKernel (either VRAM or pinned host RAM for tiered experts), handling dynamicRows. */
+function emitGemvRows(
+    k: mut Kernel, format: i64, bits: i64, withScales: bool, nv: bool, nvMode: i64, kk: i64, splits: i64, packed: i64,
+    add: bool, y: i64, x: i64, c: i64, sc: i64, bk: i64, values: i64, parts: i64, rb: i64, ys: i64, yBase: i64,
+    t: i64, warp: i64, lane: i64, g: i64, q: i64, xRows: Vec<i64>, rows: i64, halfX: bool, combineEach: i64,
+    u: i64, local: i64, rowMap: i64, weights: i64, dynamicRows: bool, units: bool, biasBuf: i64 = -1, biasLen: i64 = 0,
+    q2Book: Vec<i64> = [], releasePdl: bool = false
+): void {
+    if (dynamicRows && units && (rows === 4 || rows === 8)) {
+        const s1 = k.to(K.I64, k.load(rowMap, k.add(k.mul(u, k.long(rows)), k.long(1))));
+        const s2 = k.to(K.I64, k.load(rowMap, k.add(k.mul(u, k.long(rows)), k.long(2))));
+        k.when(k.lt(s1, k.long(0)));
+        gemvBody(
+            k, format, bits, withScales, nv, nvMode, kk, splits, packed, add, y, x, c, sc, bk, values,
+            parts, rb, ys, yBase, t, warp, lane, g, q, xRows, 1, halfX, combineEach, u, local, rowMap, weights, biasBuf, biasLen, q2Book, rows
+        );
+        k.otherwise();
+        k.when(k.lt(s2, k.long(0)));
+        gemvBody(
+            k, format, bits, withScales, nv, nvMode, kk, splits, packed, add, y, x, c, sc, bk, values,
+            parts, rb, ys, yBase, t, warp, lane, g, q, xRows, 2, halfX, combineEach, u, local, rowMap, weights, biasBuf, biasLen, q2Book, rows
+        );
+        k.otherwise();
+        if (rows === 8) {
+            const s4 = k.to(K.I64, k.load(rowMap, k.add(k.mul(u, k.long(8)), k.long(4))));
+            k.when(k.lt(s4, k.long(0)));
+            gemvBody(
+                k, format, bits, withScales, nv, nvMode, kk, splits, packed, add, y, x, c, sc, bk, values,
+                parts, rb, ys, yBase, t, warp, lane, g, q, xRows, 4, halfX, combineEach, u, local, rowMap, weights, biasBuf, biasLen, q2Book, 8
+            );
+            k.otherwise();
+            gemvBody(
+                k, format, bits, withScales, nv, nvMode, kk, splits, packed, add, y, x, c, sc, bk, values,
+                parts, rb, ys, yBase, t, warp, lane, g, q, xRows, 8, halfX, combineEach, u, local, rowMap, weights, biasBuf, biasLen, q2Book, 8
+            );
+            k.end();
+        } else {
+            gemvBody(
+                k, format, bits, withScales, nv, nvMode, kk, splits, packed, add, y, x, c, sc, bk, values,
+                parts, rb, ys, yBase, t, warp, lane, g, q, xRows, 4, halfX, combineEach, u, local, rowMap, weights, biasBuf, biasLen, q2Book, 4
+            );
+        }
+        k.end();
+        k.end();
+    } else {
+        gemvBody(
+            k, format, bits, withScales, nv, nvMode, kk, splits, packed, add, y, x, c, sc, bk, values,
+            parts, rb, ys, yBase, t, warp, lane, g, q, xRows, rows, halfX, combineEach, u, local, rowMap, weights, biasBuf, biasLen, q2Book, rows, releasePdl
+        );
+    }
+}
+/** y = W x for `rows` rows of x (kk wide; y rows of n, added to when `add`): workgroup rb reads rows 16 rb to 16 rb +
+ * 15 of W, its `splits` warps every splits-th chunk of 64 inputs; lane l the codes of its rows g and g + 8 (see
+ * Quantization), the weights from the codebook in workgroup memory. With `indirect`, workgroup b reads row block
+ * blocks[b] (f32) of W and y rows hold n / 16 blocks; with `share` too, its input is row b / share of x (an expert's
+ * blocks read their entry's row: launchExperts). With `linears`, the row blocks of several linears of one shape
+ * and format, each with its own y, x, codes, scales and book (buffers 5 v to 5 v + 4, then blocks): workgroups of
+ * linear v after those of the ones before it, one launch for a layer's q, k and v (a GEMV launch of a few row blocks
+ * takes some 3 us however few: 11/26). n is then the rows of linear 0 alone. With `unit` (row blocks a unit; with
+ * `indirect`), the workgroups are units of `unit` row blocks each: blocks[u] is unit u's first row block over `unit`
+ * (an expert of a stack of experts; below 0: an empty unit, which reads nothing), its input the `rows` rows of x from
+ * row rows (u / share) (share 0: 1) and its output rows rows u to rows u + rows - 1 of y (rows of 16 unit): the rows
+ * that picked one expert read its weights once (launchExperts). */
+export function gemvKernel(
+    n: i64, kk: i64, format: i64, rows: i64, splits: i64, add: bool, indirect: bool, stride: i64 = 0, share: i64 = 0,
+    linears: Vec<i64> = [], unit: i64 = 0, nvModeArg: i64 = 0, packed: i64 = 1, mapped: bool = false, pdl: bool = false,
+    halfX: bool = false, dynamicRows: bool = false, combineEach: i64 = 0, tiered: bool = false, biasLen: i64 = 0,
+    blockGroups: i64 = 1, skipCold: bool = false
+): Kernel {
+    const bits = codeBits(format); const withScales = scaled(format);
+    const nv = isFp4(format); const mx = format === MX4; const nvMode = nv || format === F8 ? nvModeArg : 0;
+    const hwF8 = format === F8 && nvMode >= 2;
+    const scaleElem = mx ? K.E_U16 : nv ? K.E_I32 : K.E_F16;
+    assert(packed === 1 || (unit > 0 && splits === 1 && nv && nvMode > 0 && linears.length <= 1));
+    let k = K.kernel("gemv", 32 * splits * packed);
+    const several = linears.length > 1;
+    let bufs: Vec<Vec<i64>> = [];
+    for (const v of range(0, several ? linears.length : 1)) {
+        const at = several ? `${v}` : "";
+        bufs.push([k.buffer(`y${at}`, K.E_F32), k.buffer(`x${at}`, halfX ? K.E_I32 : K.E_F32), k.buffer(`codes${at}`, K.E_I32),
+            k.buffer(`scales${at}`, scaleElem), k.buffer(`book${at}`, subsType(format))]);
+    }
+    const blocks = k.buffer("blocks", K.E_F32);
+    const rowMap = mapped || dynamicRows ? k.buffer("rowMap", K.E_F32) : -1;
+    const weights = combineEach > 0 ? k.buffer("weights", K.E_F32) : -1;
+    const slotOf = tiered ? k.buffer("slotOf", K.E_F32) : -1;
+    const pinCodes = tiered ? k.buffer("pinCodes", K.E_I32) : -1;
+    const pinScales = tiered ? k.buffer("pinScales", scaleElem) : -1;
+    const pinBook = tiered ? k.buffer("pinBook", subsType(format)) : -1;
+    const biasBuf = biasLen > 0 ? k.buffer("bias", K.E_F32) : -1;
+    const totalBlocks = packed > 1 ? k.scalar("totalBlocks") : -1;
+    const regQ2 = format === 2;
+    const isVq = format === VQ15;
+    const values = isVq ? k.workgroup(K.E_F32, 16) : (isCodebook(format) && !regQ2) || (format === F8 && !hwF8) ? k.workgroup(K.E_F32, 1 << bits) : -1;
+    const parts = splits > 1 ? k.workgroup(K.E_F32, splits * 16 * rows) : -1;
+    const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const splitPdl = pdl && !several && !indirect && unit === 0 && !tiered;
+    if (pdl && !splitPdl) { k.awaitGrid(); }
+    let start: i64 = 0;
+    const xStride = halfX ? kk / 2 : kk;
+    for (const li of range(0, bufs.length)) {
+        // The linear of a workgroup is the same for all its threads: its barriers are reached by all.
+        const own = several ? linears[li] : n / 16;
+        if (several) { k.when(k.both(k.ge(k.gid(), k.long(start)), k.lt(k.gid(), k.long(start + own)))); }
+        const y = bufs[li][0]; const x = bufs[li][1]; const codes = bufs[li][2]; const scales = bufs[li][3];
+        const book = bufs[li][4];
+        const units = unit > 0;
+        const ys = units ? 16 * unit : stride > 0 ? stride : 16 * own;
+        const ob = packed > 1 ? k.add(k.mul(k.gid(), k.long(packed)), warp) : k.sub(k.gid(), k.long(start));
+        const inRange = packed > 1 ? k.lt(ob, totalBlocks) : k.truth(true);
+        const obSafe = packed > 1 ? k.select(inRange, ob, k.long(0)) : ob;
+        const u = units ? k.udiv(obSafe, k.long(unit)) : k.long(0);
+        const local = units ? k.sub(obSafe, k.mul(u, k.long(unit))) : k.long(0);
+        const pick = units ? k.select(inRange, k.to(K.I64, k.load(blocks, u)), k.long(-1)) : k.long(0);
+        const rb = units ? k.add(k.mul(pick, k.long(unit)), local) : indirect ? k.to(K.I64, k.load(blocks, obSafe)) : obSafe;
+        const gBlocks = blockGroups > 1 ? own / blockGroups : 0;
+        const xRow = blockGroups > 1 ? k.mul(k.udiv(obSafe, k.long(gBlocks)), k.long(xStride))
+            : units ? k.mul(k.udiv(u, k.long(Math.maxI64(share, 1))), k.long(rows * xStride))
+            : share > 0 ? k.mul(k.div(obSafe, k.long(share)), k.long(xStride)) : k.long(0);
+        const yBase = units ? k.mul(k.add(k.mul(u, k.long(rows * unit)), local), k.long(16)) : k.mul(obSafe, k.long(16));
+        // An empty unit's workgroup (or out-of-range packed warp, barrier-free) does nothing.
+        if (units) { k.when(k.ge(pick, k.long(0))); }
+        const rawSlot = tiered ? k.to(K.I64, k.load(slotOf, pick)) : pick;
+        const inVram = tiered ? k.ge(rawSlot, k.long(0)) : k.truth(true);
+        const slot = tiered ? k.select(inVram, rawSlot, k.sub(k.long(-1), rawSlot)) : pick;
+        const rbEff = tiered ? k.add(k.mul(slot, k.long(unit)), local) : rb;
+        const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+        let q2Book: Vec<i64> = [];
+        if (regQ2) {
+            q2Book = loadQ2Book(k, book);
+        } else if (isVq || isCodebook(format)) {
+            loadBookValues(k, values, book, format, bits, t, 32 * splits, true);
+        } else if (format === F8 && !hwF8) {
+            initF8Lut(k, values, t, 32 * splits);
+        }
+        // Dense static-index GEMV overlaps static codebook/LUT setup with the prior grid before waiting on activations.
+        if (splitPdl) { k.waitGrid(); }
+        let xRows: Vec<i64> = [];
+        for (const m of range(0, rows)) {
+            if (mapped) {
+                const src = k.max(k.to(K.I64, k.load(rowMap, k.add(k.mul(u, k.long(rows)), k.long(m)))), k.long(0));
+                xRows.push(k.mul(src, k.long(xStride)));
+            } else {
+                xRows.push(k.add(xRow, k.long(m * blockGroups * xStride)));
+            }
+        }
+        if (tiered) {
+            k.when(inVram);
+            emitGemvRows(
+                k, format, bits, withScales, nv, nvMode, kk, splits, packed, add, y, x, codes, scales, book, values,
+                parts, rbEff, ys, yBase, t, warp, lane, g, q, xRows, rows, halfX, combineEach, u, local, rowMap, weights,
+                dynamicRows, units, biasBuf, biasLen, q2Book
+            );
+            if (!skipCold) {
+                k.otherwise();
+                emitGemvRows(
+                    k, format, bits, withScales, nv, nvMode, kk, splits, packed, add, y, x, pinCodes, pinScales, pinBook, values,
+                    parts, rbEff, ys, yBase, t, warp, lane, g, q, xRows, rows, halfX, combineEach, u, local, rowMap, weights,
+                    dynamicRows, units, biasBuf, biasLen, q2Book
+                );
+            }
+            k.end();
+        } else {
+            emitGemvRows(
+                k, format, bits, withScales, nv, nvMode, kk, splits, packed, add, y, x, codes, scales, book, values,
+                parts, rbEff, ys, yBase, t, warp, lane, g, q, xRows, rows, halfX, combineEach, u, local, rowMap, weights,
+                dynamicRows, units, biasBuf, biasLen, q2Book, splitPdl
+            );
+        }
+        if (units) { k.end(); }
+        if (several) { k.end(); }
+        start += own;
+    }
+    return k;
+}
+/** Emits portable atomic float add of weighted MoE down element `val` into `y[tok * ys + col]`. */
+function gemvCombineAdd(
+    k: mut Kernel, y: i64, ys: i64, local: i64, col16: i64, tok: i64, wt: i64, val: i64
+): void {
+    k.when(k.ge(tok, k.long(0)));
+    const elem = k.add(k.mul(tok, k.long(ys)), k.add(k.mul(local, k.long(16)), col16));
+    k.atomicAdd(y, elem, k.mul(val, wt));
+    k.end();
+}
+/** Writes a workgroup's totals `total` (rows g and g + 8 of each of `rows` rows, a lane each) to y from element
+ * `base` of its first row (rows `ys` apart, added to when `add`; thread t of warp `warp`, its lane's rows g and quarter q): at once with one
+ * warp, else each warp's part through workgroup memory `parts` and their sum. With `combine`, router-weights and
+ * atomically accumulates directly into `y` (F_O), eliminating F_GD traffic and combineKernel. */
+function gemvStore(
+    k: mut Kernel, splits: i64, rows: i64, add: bool, y: i64, parts: i64, ys: i64, base: i64, t: i64, warp: i64,
+    g: i64, q: i64, total: Vec<i64>, combineEach: i64 = 0, u: i64 = -1, local: i64 = -1,
+    rowMap: i64 = -1, weights: i64 = -1, biasBuf: i64 = -1, biasLen: i64 = 0, rb: i64 = -1, unitRows: i64 = 4
+): void {
+    const combine = combineEach > 0;
+    const hasBias = biasBuf >= 0 && biasLen > 0 && !combine;
+    if (splits === 1) {
+        k.when(k.eq(q, k.long(0)));
+        for (const m of range(0, rows)) {
+            if (combine) {
+                const slot = k.add(k.mul(u, k.long(rowMap >= 0 ? unitRows : 1)), k.long(m));
+                const tok = rowMap >= 0 ? k.to(K.I64, k.load(rowMap, slot)) : k.udiv(u, k.long(combineEach));
+                const wt = rowMap >= 0 ? k.load(weights, slot) : k.load(weights, k.add(k.mul(u, k.long(2)), k.long(1)));
+                for (const h of range(0, 2)) {
+                    gemvCombineAdd(k, y, ys, local, k.add(g, k.long(8 * h)), tok, wt, total[2 * m + h]);
+                }
+            } else {
+                for (const h of range(0, 2)) {
+                    const at = k.add(k.long(m * ys + 8 * h), k.add(base, g));
+                    let v = total[2 * m + h];
+                    if (hasBias) {
+                        const col = k.add(k.mul(rb, k.long(16)), k.add(g, k.long(8 * h)));
+                        v = k.add(v, k.select(k.lt(col, k.long(biasLen)), k.load(biasBuf, k.min(col, k.long(biasLen - 1))), k.float(0.0)));
+                    }
+                    if (add) { v = k.add(k.load(y, at), v); }
+                    k.store(y, at, v);
+                }
+            }
+        }
+        k.end();
+    } else {
+        k.when(k.eq(q, k.long(0)));
+        for (const m of range(0, rows)) {
+            for (const h of range(0, 2)) {
+                const to = k.add(k.mul(warp, k.long(16 * rows)), k.add(k.long(16 * m + 8 * h), g));
+                k.sstore(parts, to, total[2 * m + h]);
+            }
+        }
+        k.end();
+        k.barrier();
+        if (rows === 1 && !combine && splits >= 16 && splits <= 32) {
+            // Parallel warp-tree split reduction (16 warps x splits lanes -> 5-cycle warpSum instead of 32-step serial loop).
+            const laneW = k.and(t, k.long(31));
+            k.when(k.lt(warp, k.long(16)));
+            const okSp = splits === 32 ? k.truth(true) : k.lt(laneW, k.long(splits));
+            const spSafe = splits === 32 ? laneW : k.select(okSp, laneW, k.long(0));
+            const partVal = k.select(okSp, k.sload(parts, k.add(k.mul(spSafe, k.long(16)), warp)), k.float(0.0));
+            let s = k.warpSum(partVal);
+            k.when(k.eq(laneW, k.long(0)));
+            const at = k.add(base, warp);
+            if (hasBias) {
+                const col = k.add(k.mul(rb, k.long(16)), warp);
+                s = k.add(s, k.select(k.lt(col, k.long(biasLen)), k.load(biasBuf, k.min(col, k.long(biasLen - 1))), k.float(0.0)));
+            }
+            if (add) { s = k.add(k.load(y, at), s); }
+            k.store(y, at, s);
+            k.end();
+            k.end();
+            return;
+        }
+        const i = k.repeat(t, k.long(16 * rows), k.long(32 * splits));
+        let s = k.sload(parts, i);
+        for (const w of range(1, splits)) { s = k.add(s, k.sload(parts, k.add(i, k.long(w * 16 * rows)))); }
+        if (combine) {
+            const m = k.ushr(i, k.long(4)); const c16 = k.and(i, k.long(15));
+            const slot = k.add(k.mul(u, k.long(rowMap >= 0 ? unitRows : 1)), m);
+            const tok = rowMap >= 0 ? k.to(K.I64, k.load(rowMap, slot)) : k.udiv(u, k.long(combineEach));
+            const wt = rowMap >= 0 ? k.load(weights, slot) : k.load(weights, k.add(k.mul(u, k.long(2)), k.long(1)));
+            gemvCombineAdd(k, y, ys, local, c16, tok, wt, s);
+        } else {
+            const row = k.add(k.mul(k.ushr(i, k.long(4)), k.long(ys)), base);
+            const c16 = k.and(i, k.long(15));
+            const at = k.add(row, c16);
+            if (hasBias) {
+                const col = k.add(k.mul(rb, k.long(16)), c16);
+                s = k.add(s, k.select(k.lt(col, k.long(biasLen)), k.load(biasBuf, k.min(col, k.long(biasLen - 1))), k.float(0.0)));
+            }
+            if (add) { s = k.add(k.load(y, at), s); }
+            k.store(y, at, s);
+        }
+        k.next();
+    }
+}
+/** The element type of a linear's book buffer in format f: a K format's subs (U8 or I8), else F32. */
+export function subsType(f: i64): i64 {
+    if (f === K4) { return K.E_U8; }
+    if (f === K6) { return K.E_I8; }
+    return K.E_F32;
+}
+/** A K format's terms of tile `tile` (0 to 3) of chunk c (64 inputs) of row block rb for the lane's rows g and g + 8:
+ * [d a, -dmin b] of row g, then of row g + 8 (a weight is q d a - dmin b; see K formats). */
+export function kScales(k: mut Kernel, f: i64, scales: i64, subs: i64, rb: i64, kk: i64, c: i64, tile: i64, g: i64): Vec<i64> {
+    if (f === K8) {
+        const block = k.add(k.mul(rb, k.long(kk / 32)), k.add(k.mul(c, k.long(2)), k.long(tile / 2)));
+        let out: Vec<i64> = [];
+        for (const h of range(0, 2)) {
+            out.push(k.to(K.F32, k.load(scales, k.add(k.mul(block, k.long(16)), k.add(g, k.long(8 * h))))));
+            out.push(k.float(0));
+        }
+        return out;
+    }
+    const sb = k.add(k.mul(rb, k.long(kk / 256)), k.ushr(c, k.long(2)));
+    const each = f === K4 ? 2 : 1; const per = 64 / kSub(f);
+    const sub = k.add(k.mul(rb, k.long(kk / kSub(f))), k.add(k.mul(c, k.long(per)), k.long(tile * per / 4)));
+    let out: Vec<i64> = [];
+    for (const h of range(0, 2)) {
+        const row = k.add(g, k.long(8 * h));
+        const d = k.to(K.F32, k.load(scales, k.add(k.mul(k.mul(sb, k.long(2)), k.long(16)), row)));
+        const dmin = k.to(K.F32, k.load(scales, k.add(k.mul(k.add(k.mul(sb, k.long(2)), k.long(1)), k.long(16)), row)));
+        const a = k.to(K.F32, k.load(subs, k.add(k.mul(k.mul(sub, k.long(each)), k.long(16)), row)));
+        const b = each === 2 ? k.to(
+            K.F32, k.load(subs, k.add(k.mul(k.add(k.mul(sub, k.long(2)), k.long(1)), k.long(16)), row))
+        ): a;
+        const s = k.mul(d, a); const o = k.neg(k.mul(dmin, b));
+        out.push(s); out.push(o);
+    }
+    return out;
+}
+/** Accumulates optional per-expert bias into `[acc0, acc1]` when `isFirst === 0 && q === 0`. */
+function emitPickBias(
+    k: mut Kernel, hasBias: bool, bias: i64, pick: i64, unit: i64, local: i64, g: i64, q: i64, isFirst: i64, wt: i64, acc0: i64, acc1: i64
+): void {
+    if (!hasBias) { return; }
+    k.when(k.both(k.eq(isFirst, k.long(0)), k.eq(q, k.long(0))));
+    const bAt = k.add(k.mul(pick, k.long(16 * unit)), k.mul(local, k.long(16)));
+    k.set(acc0, k.fma(k.load(bias, k.add(bAt, g)), wt, k.get(acc0)));
+    k.set(acc1, k.fma(k.load(bias, k.add(bAt, k.add(g, k.long(8)))), wt, k.get(acc1)));
+    k.end();
+}
+/** Resolves a tiered expert slot row base and returns `[rb, inVram]`. */
+function tieredSlot(k: mut Kernel, slotOf: i64, pick: i64, unit: i64, local: i64): Vec<i64> {
+    const rawSlot = k.to(K.I64, k.load(slotOf, pick));
+    const inVram = k.ge(rawSlot, k.long(0));
+    const slot = k.select(inVram, rawSlot, k.sub(k.long(-1), rawSlot));
+    return [k.add(k.mul(slot, k.long(unit)), local), inVram];
+}
+export function gets(k: mut Kernel, vars: Vec<i64>): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const v of vars) { out.push(k.get(v)); }
+    return out;
+}
+/** Expands one E2M1 byte (low/high nibbles at bit `shift`) to packed F16x2 subnormal bit pattern via 6-op `lop3`. */
+function e2m1ByteF16x2(k: mut Kernel, w: i64, shift: i64): i64 {
+    const x = shift === 0 ? w : k.ushr(w, k.int(shift));
+    return k.e2m1ByteSubnormalHalf(x);
+}
+/** Decodes one E2M1 byte (low/high nibbles at bit `shift`) and multiplies by F16x2 scale `scF16x2` (pre-scaled by 2^14
+ * relative to target exponent, e.g. `s * 2^+5` for `2^-9` output) with zero `prmt`/`lop3` instructions. */
+export function e2m1ByteScaledF16x2(k: mut Kernel, w: i64, shift: i64, scF16x2: i64): i64 {
+    const raw = e2m1ByteF16x2(k, w, shift);
+    return k.mulHalfPair(raw, scF16x2);
+}
+/** Loads 8 I32 words (32 E4M3 weights) for lane `lane` of 16-row block `rb`, 64-K chunk `c` (`F8` weights). */
+export function loadF8Chunk(k: mut Kernel, codes: i64, rb: i64, chunks: i64, c: i64, lane: i64): Vec<i64> {
+    const base = k.mul(k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), c), k.long(32)), lane), k.long(8));
+    const v0 = k.load4(codes, base, k.truth(true));
+    const v1 = k.load4(codes, k.add(base, k.long(4)), k.truth(true));
+    return [
+        k.lane(v0, 0), k.lane(v0, 1), k.lane(v0, 2), k.lane(v0, 3),
+        k.lane(v1, 0), k.lane(v1, 1), k.lane(v1, 2), k.lane(v1, 3)
+    ];
+}
+/** The two scales of chunk `c` that mmaF8Chunk takes. */
+export function loadF8Scales(k: mut Kernel, scales: i64, rb: i64, groups: i64, c: i64, g: i64): Vec<i64> {
+    const at = k.mul(k.add(k.mul(rb, k.long(groups)), k.ushr(c, k.long(1))), k.long(16));
+    return [k.load(scales, k.add(at, g)), k.load(scales, k.add(at, k.add(g, k.long(8))))];
+}
+/** Runs 4 `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` ops on preloaded `F8` weights (`loadF8Chunk`) against
+ * F16x2 B-fragment pairs `(b0s[0..3], b1s[0..3])` (and optional second 8-row tile `b1_0s/b1_1s -> acc1` reusing the
+ * decoded F16x2 A fragments), scaling by group F16 scales into F32 `acc` (zero shuffles). */
+export function mmaF8Chunk(
+    k: mut Kernel, words: Vec<i64>, scales: i64, rb: i64, groups: i64, c: i64, g: i64,
+    b0s: Vec<i64>, b1s: Vec<i64>, acc: i64, loaded: Vec<i64> = [],
+    b1_0s: Vec<i64> = [], b1_1s: Vec<i64> = [], acc1: i64 = -1
+): void {
+    const pair = loaded.length > 0 ? loaded : loadF8Scales(k, scales, rb, groups, c, g);
+    mmaF8Banks(k, words, pair, acc1 >= 0 ? [b0s, b1_0s] : [b0s], acc1 >= 0 ? [b1s, b1_1s] : [b1s], acc1 >= 0 ? [acc, acc1] : [acc]);
+}
+/** mmaF8Chunk for any count of 8-row tiles: tile `i` takes `b0s[i]` and `b1s[i]` into `accs[i]`, on one decode of the
+ * weights. `pair` holds the chunk's scales (loadF8Scales). */
+export function mmaF8Banks(
+    k: mut Kernel, words: Vec<i64>, pair: Vec<i64>, b0s: Vec<Vec<i64>>, b1s: Vec<Vec<i64>>, accs: Vec<i64>
+): void {
+    let subs: Vec<i64> = [];
+    for (const _ of accs) { subs.push(k.mmaZero()); }
+    for (const sub of range(0, 4)) {
+        const w0 = words[2 * sub]; const w1 = words[2 * sub + 1];
+        const a0 = k.fp8PairToHalf(w0);
+        const a1 = k.fp8PairToHalf(w0, true);
+        const a2 = k.fp8PairToHalf(w1);
+        const a3 = k.fp8PairToHalf(w1, true);
+        for (const i of range(0, accs.length)) { subs[i] = k.mmaF16F32(a0, a1, a2, a3, b0s[i][sub], b1s[i][sub], subs[i]); }
+    }
+    for (const i of range(0, accs.length)) { k.set(accs[i], k.mmaAccScaleAdd(subs[i], pair[0], pair[1], k.get(accs[i]))); }
+}
+/** Hardware `cvt.rn.f16x2.e4m3x2` + F32 FMA dot product for one 64-K `F8` chunk over `rows` rows of F16x2 input `x` (F16
+ * only: hcF8 in plan.vok keeps F32 inputs off this path)
+ * (global or shared when `smemX`), accumulating scaled F32 sums into `acc[0..2*rows-1]`. Uses F32 inner accumulators
+ * because unscaled E4M3 codes reach +/-448 and overflow F16x2 when multiplied by large residual activations. */
+export function gemvF8Dot(
+    k: mut Kernel, x: i64, scales: i64, rb: i64, groups: i64, c: i64, g: i64, q: i64,
+    xRows: Vec<i64>, words: Vec<i64>, acc: Vec<i64>, rows: i64, smemX: bool
+): void {
+    const sAt = k.mul(k.add(k.mul(rb, k.long(groups)), k.ushr(c, k.long(1))), k.long(16));
+    const s0 = k.load(scales, k.add(sAt, g));
+    const s1 = k.load(scales, k.add(sAt, k.add(g, k.long(8))));
+    const xCol = k.add(k.mul(c, k.long(32)), k.mul(q, k.long(2)));
+    let f0s: Vec<i64> = []; let f1s: Vec<i64> = [];
+    for (const _m of range(0, rows)) { f0s.push(k.float(0.0)); f1s.push(k.float(0.0)); }
+    for (const sub of range(0, 4)) {
+        const w0 = words[2 * sub]; const w1 = words[2 * sub + 1];
+        const a0 = k.fp8PairToHalf(w0);
+        const a1 = k.fp8PairToHalf(w0, true);
+        const a2 = k.fp8PairToHalf(w1);
+        const a3 = k.fp8PairToHalf(w1, true);
+        for (const m of range(0, rows)) {
+            const at = k.add(xRows[m], k.add(xCol, k.long(8 * sub)));
+            const x0 = smemX ? k.sload(x, at) : k.load(x, at);
+            const x1 = smemX ? k.sload(x, k.add(at, k.long(1))) : k.load(x, k.add(at, k.long(1)));
+            f0s[m] = k.fmaHalfPairToF32(a0, x0, f0s[m]);
+            f1s[m] = k.fmaHalfPairToF32(a1, x0, f1s[m]);
+            f0s[m] = k.fmaHalfPairToF32(a2, x1, f0s[m]);
+            f1s[m] = k.fmaHalfPairToF32(a3, x1, f1s[m]);
+        }
+    }
+    for (const m of range(0, rows)) {
+        k.set(acc[2 * m], k.fma(f0s[m], s0, k.get(acc[2 * m])));
+        k.set(acc[2 * m + 1], k.fma(f1s[m], s1, k.get(acc[2 * m + 1])));
+    }
+}
+/** Loads 4 NV4 code words + 2 E4M3 scale words for chunk `c` of block `rb` (shared by pipelined 16x8 MMA kernels). */
+export function loadNv4Chunk(
+    k: mut Kernel, codes: i64, scales: i64, rb: i64, chunks: i64, c: i64, g: i64, lane: i64
+): Vec<i64> {
+    const bA = k.mul(k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), c), k.long(32)), lane), k.long(4));
+    const vA = k.load4(codes, bA, k.truth(true));
+    const sBase = k.mul(k.add(k.mul(rb, k.long(chunks)), c), k.long(16));
+    return [
+        k.lane(vA, 0), k.lane(vA, 1), k.lane(vA, 2), k.lane(vA, 3),
+        k.load(scales, k.add(sBase, g)), k.load(scales, k.add(sBase, k.add(g, k.long(8))))
+    ];
+}
+/** Runs 4 `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` ops on preloaded NV4 chunk `loaded` (`loadNv4Chunk`),
+ * optionally reusing the exact same decoded weights for a second 8-row tile `(b0s2, b1s2, acc2)` (`rows = 9..16`). */
+export function mmaNv4Chunk(
+    k: mut Kernel, loaded: Vec<i64>, g: i64, q: i64, b0s: Vec<i64>, b1s: Vec<i64>, acc: i64, hwFp8: bool,
+    hwNv: bool = false, b0s2: Vec<i64> = [], b1s2: Vec<i64> = [], acc2: i64 = -1
+): void {
+    const words = [loaded[0], loaded[1], loaded[2], loaded[3]];
+    const scWords = [loaded[4], loaded[5]];
+    const shift = k.to(K.I32, k.mul(k.and(q, k.long(1)), k.long(16)));
+    // Paired E4M3->F16x2 scale decode on Ada+ (`hwFp8 && !hwNv`): 2 cvt + 2 mulHalfPair per h instead of 4x byte unpacks.
+    let pairedSc: Vec<Vec<i64>> = [[], []];
+    if (hwFp8 && !hwNv) {
+        for (const h of range(0, 2)) {
+            const pLo = k.mulHalfPair(k.fp8PairToHalf(scWords[h], false), k.int(0x50005000));
+            const pHi = k.mulHalfPair(k.fp8PairToHalf(scWords[h], true), k.int(0x50005000));
+            pairedSc[h] = [
+                k.prmt(pLo, -1, "0x1010"), k.prmt(pLo, -1, "0x3232"),
+                k.prmt(pHi, -1, "0x1010"), k.prmt(pHi, -1, "0x3232")
+            ];
+        }
+    }
+    for (const sub of range(0, 4)) {
+        const from = k.add(k.mul(g, k.long(4)), k.add(k.long(2 * (sub % 2)), k.ushr(q, k.long(1))));
+        let cWords: Vec<i64> = []; let scF16x2: Vec<i64> = [];
+        for (const h of range(0, 2)) {
+            cWords.push(k.ushr(k.shuffle(words[2 * (sub / 2) + h], from), shift));
+            if (hwFp8 && !hwNv) {
+                scF16x2.push(pairedSc[h][sub]);
+            } else {
+                const byte = k.and(k.ushr(scWords[h], k.int(8 * sub)), k.int(255));
+                if (hwNv) {
+                    const dup = k.or(byte, k.shl(byte, k.int(8)));
+                    scF16x2.push(k.fp8PairToHalf(dup));
+                } else {
+                    const s16 = k.or(k.shl(k.and(byte, k.int(0x7F)), k.int(7)), k.shl(k.and(byte, k.int(0x80)), k.int(8)));
+                    const s32 = k.or(s16, k.shl(s16, k.int(16)));
+                    scF16x2.push(k.scaleHalfPairConst(s32, "0x70007000"));
+                }
+            }
+        }
+        const a0 = hwNv ? k.e2m1ByteScaledHalf(cWords[0], 0, scF16x2[0]) : e2m1ByteScaledF16x2(k, cWords[0], 0, scF16x2[0]);
+        const a1 = hwNv ? k.e2m1ByteScaledHalf(cWords[1], 0, scF16x2[1]) : e2m1ByteScaledF16x2(k, cWords[1], 0, scF16x2[1]);
+        const a2 = hwNv ? k.e2m1ByteScaledHalf(cWords[0], 1, scF16x2[0]) : e2m1ByteScaledF16x2(k, cWords[0], 8, scF16x2[0]);
+        const a3 = hwNv ? k.e2m1ByteScaledHalf(cWords[1], 1, scF16x2[1]) : e2m1ByteScaledF16x2(k, cWords[1], 8, scF16x2[1]);
+        k.set(acc, k.mmaF16F32(a0, a1, a2, a3, b0s[sub], b1s[sub], k.get(acc)));
+        if (acc2 >= 0) {
+            k.set(acc2, k.mmaF16F32(a0, a1, a2, a3, b0s2[sub], b1s2[sub], k.get(acc2)));
+        }
+    }
+}
+/** Decodes one 64-K NV4 chunk directly into 4 F16 `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` instructions
+ * against pre-loaded packed F16x2 input pairs `(b0s[0..3], b1s[0..3])`. Output is scaled by `2^-9` (`* 512.0` at store). */
+export function emitNv4ChunkMma16x8(
+    k: mut Kernel, codes: i64, scales: i64, rb: i64, chunks: i64, c: i64, g: i64, q: i64, lane: i64,
+    b0s: Vec<i64>, b1s: Vec<i64>, acc: i64, hwFp8: bool
+): void {
+    mmaNv4Chunk(k, loadNv4Chunk(k, codes, scales, rb, chunks, c, g, lane), g, q, b0s, b1s, acc, hwFp8);
+}
+/** Emits one expert's K-loop for `gemvDownCombineKernel` (NV4, MX4, register-LUT Q2, or 2D-VQ VQ15; resident or tiered). */
+function emitDownCombinePick(
+    k: mut Kernel, format: i64, nvMode: i64, kk: i64, splits: i64, x: i64, codes: i64, scales: i64, book: i64,
+    rb: i64, chunks: i64, groups: i64, warp: i64, lane: i64, g: i64, q: i64, xRow: Vec<i64>, wt: i64,
+    acc0: i64, acc1: i64, q2Book: Vec<i64>, values: i64 = -1
+): void {
+    const mx = format === MX4; const q2 = format === 2; const vq = format === VQ15; const f8 = format === F8;
+    const s0 = k.variable(k.float(0)); const s1 = k.variable(k.float(0));
+    if (vq) {
+        const grp = k.repeat(warp, k.long(groups), k.long(splits));
+        const words = loadVq15Words(k, codes, rb, grp, lane, groups);
+        const sAt = k.mul(k.add(k.mul(rb, k.long(groups)), grp), k.long(16));
+        const sc0 = k.load(scales, k.add(sAt, g));
+        const sc1 = k.load(scales, k.add(sAt, k.add(g, k.long(8))));
+        let sum0 = k.float(0); let sum1 = k.float(0);
+        for (const half of range(0, 2)) {
+            const col = k.add(k.add(k.mul(grp, k.long(128)), k.long(64 * half)), k.mul(q, k.long(4)));
+            for (const tile of range(0, 4)) {
+                const xv = k.load4(x, k.add(k.add(xRow[0], k.long(16 * tile)), col), k.truth(true));
+                for (const p of range(0, 4)) {
+                    const pair = vq15Pair(k, values, words, half * 16 + tile * 4 + p);
+                    const c0 = 2 * (p >> 1);
+                    if ((p & 1) === 0) { sum0 = k.fma(pair[0], k.lane(xv, c0), k.fma(pair[1], k.lane(xv, c0 + 1), sum0)); }
+                    else { sum1 = k.fma(pair[0], k.lane(xv, c0), k.fma(pair[1], k.lane(xv, c0 + 1), sum1)); }
+                }
+            }
+        }
+        k.set(s0, k.fma(sum0, sc0, k.get(s0)));
+        k.set(s1, k.fma(sum1, sc1, k.get(s1)));
+        k.next();
+        k.unroll(2);
+    } else {
+    const c = k.repeat(warp, k.long(chunks), k.long(splits));
+    if (q2) {
+        const base = k.mul(k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), c), k.long(32)), lane), k.long(2));
+        const words = [k.load(codes, base), k.load(codes, k.add(base, k.long(1)))];
+        const sAt = k.mul(k.add(k.mul(rb, k.long(groups)), k.ushr(c, k.long(1))), k.long(16));
+        const sc0 = k.load(scales, k.add(sAt, g));
+        const sc1 = k.load(scales, k.add(sAt, k.add(g, k.long(8))));
+        const col = k.add(k.mul(c, k.long(64)), k.mul(q, k.long(4)));
+        let sum0 = k.float(0); let sum1 = k.float(0);
+        for (const tile of range(0, 4)) {
+            const xv = k.load4(x, k.add(k.add(xRow[0], k.long(16 * tile)), col), k.truth(true));
+            for (const j of range(0, 8)) {
+                const wv = q2Value(k, q2Book, codeOf(k, words, 8 * tile + j, 2));
+                const h = (j >> 1) & 1; const ci = (j & 1) + 2 * (j >> 2);
+                if (h === 0) { sum0 = k.fma(wv, k.lane(xv, ci), sum0); }
+                else { sum1 = k.fma(wv, k.lane(xv, ci), sum1); }
+            }
+        }
+        k.set(s0, k.fma(sum0, sc0, k.get(s0)));
+        k.set(s1, k.fma(sum1, sc1, k.get(s1)));
+    } else if (f8) {
+        const words = loadF8Chunk(k, codes, rb, chunks, c, lane);
+        const sAt = k.mul(k.add(k.mul(rb, k.long(groups)), k.ushr(c, k.long(1))), k.long(16));
+        const sc0 = k.load(scales, k.add(sAt, g));
+        const sc1 = k.load(scales, k.add(sAt, k.add(g, k.long(8))));
+        const col = k.add(k.mul(c, k.long(64)), k.mul(q, k.long(4)));
+        const allXs = loadChunkXs(k, x, xRow, col, 1);
+        let sums = [k.float(0), k.float(0)];
+        emitF8TileDot(k, words, allXs, sums, 1, nvMode >= 2, values);
+        k.set(s0, k.fma(sums[0], sc0, k.get(s0)));
+        k.set(s1, k.fma(sums[1], sc1, k.get(s1)));
+    } else {
+        const base = k.mul(k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), c), k.long(32)), lane), k.long(4));
+        const v = k.load4(codes, base, k.truth(true));
+        const words = [k.lane(v, 0), k.lane(v, 1), k.lane(v, 2), k.lane(v, 3)];
+        let sums = [k.float(0), k.float(0)];
+        gemvNvDot(k, x, scales, -1, rb, chunks, c, g, q, xRow, words, sums, 1, nvMode >= 3, false, false, mx, nvMode);
+        k.set(s0, k.add(k.get(s0), sums[0])); k.set(s1, k.add(k.get(s1), sums[1]));
+    }
+    k.next();
+    }
+    let d0 = k.get(s0); d0 = k.add(d0, k.shuffleXor(d0, 1)); d0 = k.add(d0, k.shuffleXor(d0, 2));
+    let d1 = k.get(s1); d1 = k.add(d1, k.shuffleXor(d1, 1)); d1 = k.add(d1, k.shuffleXor(d1, 2));
+    const bk0 = (mx || q2 || vq || f8) ? wt : k.mul(k.load(book, k.add(k.mul(rb, k.long(16)), g)), wt);
+    const bk1 = (mx || q2 || vq || f8) ? wt : k.mul(k.load(book, k.add(k.mul(rb, k.long(16)), k.add(g, k.long(8)))), wt);
+    k.set(acc0, k.fma(d0, bk0, k.get(acc0)));
+    k.set(acc1, k.fma(d1, bk1, k.get(acc1)));
+}
+/** Emits one `(expert, chunk)` FP4 dot + weighted row-scale accumulate inside flattened `gemvDownCombineKernel`. */
+function emitDownCombineFlatChunk(
+    k: mut Kernel, mx: bool, nvMode: i64, x: i64, cB: i64, sB: i64, bB: i64, rb: i64, chunks: i64, c: i64,
+    lane: i64, g: i64, q: i64, xRow: Vec<i64>, wt: i64, acc0: i64, acc1: i64, halfX: bool = false
+): void {
+    const base = k.mul(k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), c), k.long(32)), lane), k.long(4));
+    const v = k.load4(cB, base, k.truth(true));
+    const words = [k.lane(v, 0), k.lane(v, 1), k.lane(v, 2), k.lane(v, 3)];
+    let sums = [k.float(0), k.float(0)];
+    gemvNvDot(k, x, sB, -1, rb, chunks, c, g, q, xRow, words, sums, 1, nvMode >= 3, false, halfX, mx, nvMode);
+    const bk0 = mx ? wt : k.mul(k.load(bB, k.add(k.mul(rb, k.long(16)), g)), wt);
+    const bk1 = mx ? wt : k.mul(k.load(bB, k.add(k.mul(rb, k.long(16)), k.add(g, k.long(8)))), wt);
+    k.set(acc0, k.fma(sums[0], bk0, k.get(acc0)));
+    k.set(acc1, k.fma(sums[1], bk1, k.get(acc1)));
+}
+/** Zero-atomic fused MoE down + weighted combine for small steps (`rows <= 4`, `ur === 1`): supports NV4, MX4, Q2,
+ * and 2D-VQ VQ15, both VRAM-resident and tiered (VRAM hot + zero-copy pinned RAM cold). */
+export function gemvDownCombineKernel(
+    unit: i64, kk: i64, each: i64, splits: i64, nvMode: i64, format: i64 = NV4, tiered: bool = false,
+    hasBias: bool = false, add: bool = false, halfX: bool = false
+): Kernel {
+    assert(kk % 64 === 0);
+    const mx = format === MX4; const q2 = format === 2; const vq = format === VQ15; const f8 = format === F8;
+    const hwF8 = f8 && nvMode >= 2;
+    const scaleElem = mx ? K.E_U16 : (q2 || vq || f8) ? K.E_F16 : K.E_I32;
+    let k = K.kernel("gemv_downc", 32 * splits);
+    const y = k.buffer("y", K.E_F32); const x = k.buffer("x", halfX ? K.E_I32 : K.E_F32);
+    const codes = k.buffer("codes", K.E_I32); const scales = k.buffer("scales", scaleElem);
+    const book = k.buffer("book", K.E_F32); const blocks = k.buffer("blocks", K.E_F32);
+    const table = k.buffer("table", K.E_F32);
+    const bias = hasBias ? k.buffer("bias", K.E_F32) : -1;
+    const slotOf = tiered ? k.buffer("slotOf", K.E_F32) : -1;
+    const pinCodes = tiered ? k.buffer("pinCodes", K.E_I32) : -1;
+    const pinScales = tiered ? k.buffer("pinScales", scaleElem) : -1;
+    const pinBook = tiered ? k.buffer("pinBook", K.E_F32) : -1;
+    const values = vq ? k.workgroup(K.E_F32, 16) : (f8 && !hwF8) ? k.workgroup(K.E_F32, 256) : -1;
+    const parts = splits > 1 ? k.workgroup(K.E_F32, 16 * splits) : -1;
+    const b = k.gid(); const t = k.tid(); const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const tok = k.udiv(b, k.long(unit)); const local = k.urem(b, k.long(unit));
+    const chunks = kk / 64; const groups = (kk + GROUP - 1) / GROUP;
+    const q2Book = q2 ? loadQ2Book(k, book) : [];
+    if (vq) { loadBookValues(k, values, book, format, 3, t, 32 * splits, true); }
+    else if (f8 && !hwF8) { initF8Lut(k, values, t, 32 * splits); }
+    const flatFp4 = !vq && !q2 && !f8;
+    const acc0 = k.variable(k.float(0)); const acc1 = k.variable(k.float(0));
+    if (flatFp4) {
+        // Flatten (expert, chunk) across all `splits` warps so all `each` experts issue loads concurrently and splits
+        // can exceed `chunks` (16-32 warps/SM on 128-SM GPUs even when kk = 512 has only 8 chunks).
+        const idx = k.repeat(warp, k.long(each * chunks), k.long(splits));
+        const ei = k.udiv(idx, k.long(chunks));
+        const c = k.urem(idx, k.long(chunks));
+        const u = k.add(k.mul(tok, k.long(each)), ei);
+        const pick = k.to(K.I64, k.load(blocks, u));
+        k.when(k.ge(pick, k.long(0)));
+        const wt = k.load(table, k.add(k.mul(u, k.long(2)), k.long(1)));
+        const xRow = [k.mul(u, k.long(halfX ? kk / 2 : kk))];
+        emitPickBias(k, hasBias, bias, pick, unit, local, g, q, c, wt, acc0, acc1);
+        if (tiered) {
+            const ts = tieredSlot(k, slotOf, pick, unit, local);
+            k.when(ts[1]);
+            emitDownCombineFlatChunk(k, mx, nvMode, x, codes, scales, book, ts[0], chunks, c, lane, g, q, xRow, wt, acc0, acc1, halfX);
+            k.otherwise();
+            emitDownCombineFlatChunk(k, mx, nvMode, x, pinCodes, pinScales, pinBook, ts[0], chunks, c, lane, g, q, xRow, wt, acc0, acc1, halfX);
+            k.end();
+        } else {
+            const rb = k.add(k.mul(pick, k.long(unit)), local);
+            emitDownCombineFlatChunk(k, mx, nvMode, x, codes, scales, book, rb, chunks, c, lane, g, q, xRow, wt, acc0, acc1, halfX);
+        }
+        k.end();
+        k.next();
+        let d0 = k.get(acc0); d0 = k.add(d0, k.shuffleXor(d0, 1)); d0 = k.add(d0, k.shuffleXor(d0, 2));
+        let d1 = k.get(acc1); d1 = k.add(d1, k.shuffleXor(d1, 1)); d1 = k.add(d1, k.shuffleXor(d1, 2));
+        k.set(acc0, d0); k.set(acc1, d1);
+    } else {
+    const ei = k.repeat(k.long(0), k.long(each), k.long(1));
+    const u = k.add(k.mul(tok, k.long(each)), ei);
+    const pick = k.to(K.I64, k.load(blocks, u));
+    k.when(k.ge(pick, k.long(0)));
+    const wt = k.load(table, k.add(k.mul(u, k.long(2)), k.long(1)));
+    const xRow = [k.mul(u, k.long(kk))];
+    emitPickBias(k, hasBias, bias, pick, unit, local, g, q, warp, wt, acc0, acc1);
+    if (tiered) {
+        const ts = tieredSlot(k, slotOf, pick, unit, local);
+        k.when(ts[1]);
+        emitDownCombinePick(k, format, nvMode, kk, splits, x, codes, scales, book, ts[0], chunks, groups, warp, lane, g, q, xRow, wt, acc0, acc1, q2Book, values);
+        k.otherwise();
+        emitDownCombinePick(k, format, nvMode, kk, splits, x, pinCodes, pinScales, pinBook, ts[0], chunks, groups, warp, lane, g, q, xRow, wt, acc0, acc1, q2Book, values);
+        k.end();
+    } else {
+        const rb = k.add(k.mul(pick, k.long(unit)), local);
+        emitDownCombinePick(k, format, nvMode, kk, splits, x, codes, scales, book, rb, chunks, groups, warp, lane, g, q, xRow, wt, acc0, acc1, q2Book, values);
+    }
+    k.end();
+    k.next();
+    }
+    const outBase = k.add(k.mul(tok, k.long(16 * unit)), k.mul(local, k.long(16)));
+    if (splits === 1) {
+        k.when(k.eq(q, k.long(0)));
+        const i0 = k.add(outBase, g); const i1 = k.add(outBase, k.add(g, k.long(8)));
+        k.store(y, i0, add ? k.add(k.load(y, i0), k.get(acc0)) : k.get(acc0));
+        k.store(y, i1, add ? k.add(k.load(y, i1), k.get(acc1)) : k.get(acc1));
+        k.end();
+    } else if (splits >= 16 && splits <= 32) {
+        k.when(k.eq(q, k.long(0)));
+        k.sstore(parts, k.add(k.mul(warp, k.long(16)), g), k.get(acc0));
+        k.sstore(parts, k.add(k.mul(warp, k.long(16)), k.add(g, k.long(8))), k.get(acc1));
+        k.end();
+        k.barrier();
+        k.when(k.lt(warp, k.long(16)));
+        const okSp = splits === 32 ? k.truth(true) : k.lt(lane, k.long(splits));
+        const spSafe = splits === 32 ? lane : k.select(okSp, lane, k.long(0));
+        const tot = k.warpSum(k.select(okSp, k.sload(parts, k.add(k.mul(spSafe, k.long(16)), warp)), k.float(0.0)));
+        k.when(k.eq(lane, k.long(0)));
+        const outAt = k.add(outBase, warp);
+        k.store(y, outAt, add ? k.add(k.load(y, outAt), tot) : tot);
+        k.end();
+        k.end();
+    } else {
+        k.when(k.eq(q, k.long(0)));
+        k.sstore(parts, k.add(k.mul(warp, k.long(16)), g), k.get(acc0));
+        k.sstore(parts, k.add(k.mul(warp, k.long(16)), k.add(g, k.long(8))), k.get(acc1));
+        k.end();
+        k.barrier();
+        k.when(k.lt(t, k.long(16)));
+        let tot = k.sload(parts, t);
+        for (const w of range(1, splits)) { tot = k.add(tot, k.sload(parts, k.add(t, k.long(16 * w)))); }
+        const outAt = k.add(outBase, t);
+        k.store(y, outAt, add ? k.add(k.load(y, outAt), tot) : tot);
+        k.end();
+    }
+    return k;
+}
+/** Emits the `VQ15` 128-K group K-loop inside `gemvUpSiluBody` (gate + up concurrently, 25% less PCIe traffic than Q2). */
+function emitUpSiluVq15Loop(
+    k: mut Kernel, groups: i64, splits: i64, x: i64, codes: i64, scales: i64, values: i64,
+    rbG: i64, rbU: i64, warp: i64, lane: i64, g: i64, q: i64, xRows: Vec<i64>, runRows: i64,
+    accG: Vec<i64>, accU: Vec<i64>
+): void {
+    const grp = k.repeat(warp, k.long(groups), k.long(splits));
+    const wG = loadVq15Words(k, codes, rbG, grp, lane, groups);
+    const wU = loadVq15Words(k, codes, rbU, grp, lane, groups);
+    const sAtG = k.mul(k.add(k.mul(rbG, k.long(groups)), grp), k.long(16));
+    const sAtU = k.mul(k.add(k.mul(rbU, k.long(groups)), grp), k.long(16));
+    const scG = [k.load(scales, k.add(sAtG, g)), k.load(scales, k.add(sAtG, k.add(g, k.long(8))))];
+    const scU = [k.load(scales, k.add(sAtU, g)), k.load(scales, k.add(sAtU, k.add(g, k.long(8))))];
+    let sumG: Vec<i64> = []; let sumU: Vec<i64> = [];
+    for (const _ of range(0, 2 * runRows)) { sumG.push(k.float(0)); sumU.push(k.float(0)); }
+    for (const half of range(0, 2)) {
+        const col = k.add(k.add(k.mul(grp, k.long(128)), k.long(64 * half)), k.mul(q, k.long(4)));
+        for (const tile of range(0, 4)) {
+            let xs: Vec<i64> = [];
+            for (const m of range(0, runRows)) {
+                xs.push(k.load4(x, k.add(k.add(xRows[m], k.long(16 * tile)), col), k.truth(true)));
+            }
+            for (const p of range(0, 4)) {
+                const idx = half * 16 + tile * 4 + p;
+                const pG = vq15Pair(k, values, wG, idx);
+                const pU = vq15Pair(k, values, wU, idx);
+                const h = p & 1; const c0 = 2 * (p >> 1);
+                for (const m of range(0, runRows)) {
+                    const x0 = k.lane(xs[m], c0); const x1 = k.lane(xs[m], c0 + 1);
+                    sumG[2 * m + h] = k.fma(pG[0], x0, k.fma(pG[1], x1, sumG[2 * m + h]));
+                    sumU[2 * m + h] = k.fma(pU[0], x0, k.fma(pU[1], x1, sumU[2 * m + h]));
+                }
+            }
+        }
+    }
+    for (const m of range(0, runRows)) {
+        k.set(accG[2 * m], k.fma(sumG[2 * m], scG[0], k.get(accG[2 * m])));
+        k.set(accG[2 * m + 1], k.fma(sumG[2 * m + 1], scG[1], k.get(accG[2 * m + 1])));
+        k.set(accU[2 * m], k.fma(sumU[2 * m], scU[0], k.get(accU[2 * m])));
+        k.set(accU[2 * m + 1], k.fma(sumU[2 * m + 1], scU[1], k.get(accU[2 * m + 1])));
+    }
+    k.next();
+    k.unroll(runRows <= 4 ? 2 : 1);
+}
+/** Emits one 64-K chunk of the Q2 register-LUT gate+up loop inside `gemvUpSiluBody`. */
+function emitUpSiluQ2Chunk(
+    k: mut Kernel, chunks: i64, groups: i64, c: i64, x: i64, codes: i64, scales: i64, q2Book: Vec<i64>,
+    rbG: i64, rbU: i64, lane: i64, g: i64, q: i64, xRows: Vec<i64>, runRows: i64,
+    sumG: Vec<i64>, sumU: Vec<i64>, accG: Vec<i64>, accU: Vec<i64>
+): void {
+    const bG = k.mul(k.add(k.mul(k.add(k.mul(rbG, k.long(chunks)), c), k.long(32)), lane), k.long(2));
+    const bU = k.mul(k.add(k.mul(k.add(k.mul(rbU, k.long(chunks)), c), k.long(32)), lane), k.long(2));
+    const wG = [k.load(codes, bG), k.load(codes, k.add(bG, k.long(1)))];
+    const wU = [k.load(codes, bU), k.load(codes, k.add(bU, k.long(1)))];
+    const sAtG = k.mul(k.add(k.mul(rbG, k.long(groups)), k.ushr(c, k.long(1))), k.long(16));
+    const sAtU = k.mul(k.add(k.mul(rbU, k.long(groups)), k.ushr(c, k.long(1))), k.long(16));
+    const scG = [k.load(scales, k.add(sAtG, g)), k.load(scales, k.add(sAtG, k.add(g, k.long(8))))];
+    const scU = [k.load(scales, k.add(sAtU, g)), k.load(scales, k.add(sAtU, k.add(g, k.long(8))))];
+    const col = k.add(k.mul(c, k.long(64)), k.mul(q, k.long(4)));
+    let sG = sumG.slice(0, sumG.length); let sU = sumU.slice(0, sumU.length);
+    for (const tile of range(0, 4)) {
+        let xs: Vec<i64> = [];
+        for (const m of range(0, runRows)) {
+            xs.push(k.load4(x, k.add(k.add(xRows[m], k.long(16 * tile)), col), k.truth(true)));
+        }
+        for (const j of range(0, 8)) {
+            const vg = q2Value(k, q2Book, codeOf(k, wG, 8 * tile + j, 2));
+            const vu = q2Value(k, q2Book, codeOf(k, wU, 8 * tile + j, 2));
+            const h = (j >> 1) & 1; const ci = (j & 1) + 2 * (j >> 2);
+            for (const m of range(0, runRows)) {
+                const xv = k.lane(xs[m], ci);
+                sG[2 * m + h] = k.fma(vg, xv, sG[2 * m + h]);
+                sU[2 * m + h] = k.fma(vu, xv, sU[2 * m + h]);
+            }
+        }
+    }
+    for (const m of range(0, runRows)) {
+        k.set(accG[2 * m], k.fma(sG[2 * m], scG[0], k.get(accG[2 * m])));
+        k.set(accG[2 * m + 1], k.fma(sG[2 * m + 1], scG[1], k.get(accG[2 * m + 1])));
+        k.set(accU[2 * m], k.fma(sU[2 * m], scU[0], k.get(accU[2 * m])));
+        k.set(accU[2 * m + 1], k.fma(sU[2 * m + 1], scU[1], k.get(accU[2 * m + 1])));
+    }
+}
+/** Reduces and applies fused split or interleaved clamped SwiGLU + bias epilogue for `gemvUpSiluBody`. */
+function gemvUpSiluStore(
+    k: mut Kernel, halfUnit: i64, splits: i64, y: i64, parts: i64, yBase: i64, t: i64, warp: i64, g: i64, q: i64,
+    runRows: i64, totG: Vec<i64>, totU: Vec<i64>, act: MoeActSpec, biasBuf: i64, pick: i64, local: i64
+): void {
+    const ys = 16 * halfUnit;
+    const bExpertBase = act.hasBias ? k.mul(pick, k.long(32 * halfUnit)) : k.long(0);
+    if (splits === 1) {
+        if (act.interleaved) {
+            const isEvenG = k.eq(k.and(g, k.long(1)), k.long(0));
+            const bBase0 = k.add(bExpertBase, k.mul(local, k.long(32)));
+            const bBase1 = k.add(bBase0, k.long(16));
+            for (const m of range(0, runRows)) {
+                for (const h of range(0, 2)) {
+                    let vG = totG[2 * m + h];
+                    let vU = totU[2 * m + h];
+                    if (act.hasBias) {
+                        const off = k.add(g, k.long(8 * h));
+                        vG = k.add(vG, k.load(biasBuf, k.add(bBase0, off)));
+                        vU = k.add(vU, k.load(biasBuf, k.add(bBase1, off)));
+                    }
+                    const pG = k.shuffleXor(vG, 4);
+                    const pU = k.shuffleXor(vU, 4);
+                    k.when(k.both(k.eq(q, k.long(0)), isEvenG));
+                    const c0 = k.add(k.long(m * ys + 4 * h), k.add(yBase, k.ushr(g, k.long(1))));
+                    k.store(y, c0, emitClampedSwiglu(k, vG, pG, act.limit, act.alpha, act.upBias));
+                    k.store(y, k.add(c0, k.long(8)), emitClampedSwiglu(k, vU, pU, act.limit, act.alpha, act.upBias));
+                    k.end();
+                }
+            }
+        } else {
+            k.when(k.eq(q, k.long(0)));
+            for (const m of range(0, runRows)) {
+                for (const h of range(0, 2)) {
+                    const at = k.add(k.long(m * ys + 8 * h), k.add(yBase, g));
+                    let gv = totG[2 * m + h]; let uv = totU[2 * m + h];
+                    if (act.hasBias) {
+                        const bG = k.add(bExpertBase, k.add(k.mul(local, k.long(16)), k.add(g, k.long(8 * h))));
+                        gv = k.add(gv, k.load(biasBuf, bG));
+                        uv = k.add(uv, k.load(biasBuf, k.add(bG, k.long(16 * halfUnit))));
+                    }
+                    k.store(y, at, emitClampedSwiglu(k, gv, uv, act.limit, act.alpha, act.upBias));
+                }
+            }
+            k.end();
+        }
+        return;
+    }
+    const strideP = splits * 16 * runRows;
+    k.when(k.eq(q, k.long(0)));
+    for (const m of range(0, runRows)) {
+        for (const h of range(0, 2)) {
+            const to = k.add(k.mul(warp, k.long(16 * runRows)), k.add(k.long(16 * m + 8 * h), g));
+            k.sstore(parts, to, totG[2 * m + h]);
+            k.sstore(parts, k.add(to, k.long(strideP)), totU[2 * m + h]);
+        }
+    }
+    k.end();
+    k.barrier();
+    const i = k.repeat(t, k.long(16 * runRows), k.long(32 * splits));
+    const mRow = k.ushr(i, k.long(4));
+    const rCol = k.and(i, k.long(15));
+    const at = k.add(k.add(k.mul(mRow, k.long(ys)), yBase), rCol);
+    if (act.interleaved) {
+        const hiHalf = k.ge(rCol, k.long(8));
+        const pairCol = k.mul(k.and(rCol, k.long(7)), k.long(2));
+        const baseP = k.add(k.select(hiHalf, k.long(strideP), k.long(0)), k.add(k.mul(mRow, k.long(16)), pairCol));
+        let sg = k.sload(parts, baseP); let su = k.sload(parts, k.add(baseP, k.long(1)));
+        for (const w of range(1, splits)) {
+            const wOff = k.add(baseP, k.long(w * 16 * runRows));
+            sg = k.add(sg, k.sload(parts, wOff));
+            su = k.add(su, k.sload(parts, k.add(wOff, k.long(1))));
+        }
+        if (act.hasBias) {
+            const bOff = k.add(bExpertBase, k.add(k.mul(local, k.long(32)), k.add(k.select(hiHalf, k.long(16), k.long(0)), pairCol)));
+            sg = k.add(sg, k.load(biasBuf, bOff));
+            su = k.add(su, k.load(biasBuf, k.add(bOff, k.long(1))));
+        }
+        k.store(y, at, emitClampedSwiglu(k, sg, su, act.limit, act.alpha, act.upBias));
+    } else {
+        let sg = k.sload(parts, i); let su = k.sload(parts, k.add(i, k.long(strideP)));
+        for (const w of range(1, splits)) {
+            sg = k.add(sg, k.sload(parts, k.add(i, k.long(w * 16 * runRows))));
+            su = k.add(su, k.sload(parts, k.add(i, k.long(strideP + w * 16 * runRows))));
+        }
+        if (act.hasBias) {
+            const bG = k.add(bExpertBase, k.add(k.mul(local, k.long(16)), rCol));
+            sg = k.add(sg, k.load(biasBuf, bG));
+            su = k.add(su, k.load(biasBuf, k.add(bG, k.long(16 * halfUnit))));
+        }
+        k.store(y, at, emitClampedSwiglu(k, sg, su, act.limit, act.alpha, act.upBias));
+    }
+    k.next();
+}
+/** Inner K-loop + SiLU(gate)*up + store for `runRows` rows inside gemvUpSiluKernel (supports both hwNv and portable). */
+function gemvUpSiluBody(
+    k: mut Kernel, halfUnit: i64, kk: i64, splits: i64, y: i64, x: i64, codes: i64, scales: i64, book: i64,
+    parts: i64, rbG: i64, rbU: i64, yBase: i64, t: i64, warp: i64, lane: i64, g: i64, q: i64,
+    xRows: Vec<i64>, runRows: i64, nvMode: i64, format: i64, act: MoeActSpec, q2Book: Vec<i64>, values: i64, biasBuf: i64 = -1, pick: i64 = -1, local: i64 = -1
+): void {
+    const mx = format === MX4; const q2 = format === 2; const vq = format === VQ15; const f8 = format === F8;
+    const hwFp8 = nvMode >= 2;
+    const chunks = kk / 64; const groups = (kk + GROUP - 1) / GROUP;
+    let accG: Vec<i64> = []; let accU: Vec<i64> = [];
+    for (const _ of range(0, 2 * runRows)) { accG.push(k.variable(k.float(0))); accU.push(k.variable(k.float(0))); }
+    const upper = !q2 && !vq && !f8 ? k.ne(k.and(q, k.long(2)), k.long(0)) : -1;
+    const upInt = !q2 && !vq && !f8 && hwFp8 && !mx ? k.select(upper, k.int(1), k.int(0)) : -1;
+    if (vq) {
+        emitUpSiluVq15Loop(k, groups, splits, x, codes, scales, values, rbG, rbU, warp, lane, g, q, xRows, runRows, accG, accU);
+    } else {
+    const c = k.repeat(warp, k.long(chunks), k.long(splits));
+    let sumG: Vec<i64> = []; let sumU: Vec<i64> = [];
+    for (const _ of range(0, 2 * runRows)) { sumG.push(k.float(0)); sumU.push(k.float(0)); }
+    if (q2) {
+        emitUpSiluQ2Chunk(k, chunks, groups, c, x, codes, scales, q2Book, rbG, rbU, lane, g, q, xRows, runRows, sumG, sumU, accG, accU);
+    } else if (f8) {
+        // Keep gate and up 8-word F8 chunks disjoint to cut peak VGPR pressure by 10 registers across all GPUs.
+        const col = k.add(k.mul(c, k.long(64)), k.mul(q, k.long(4)));
+        const allXs = loadChunkXs(k, x, xRows, col, runRows);
+        const wG = loadF8Chunk(k, codes, rbG, chunks, c, lane);
+        const sAtG = k.mul(k.add(k.mul(rbG, k.long(groups)), k.ushr(c, k.long(1))), k.long(16));
+        const scG0 = k.load(scales, k.add(sAtG, g)); const scG1 = k.load(scales, k.add(sAtG, k.add(g, k.long(8))));
+        emitF8TileDot(k, wG, allXs, sumG, runRows, hwFp8, values);
+        for (const m of range(0, runRows)) {
+            k.set(accG[2 * m], k.fma(sumG[2 * m], scG0, k.get(accG[2 * m])));
+            k.set(accG[2 * m + 1], k.fma(sumG[2 * m + 1], scG1, k.get(accG[2 * m + 1])));
+        }
+        const wU = loadF8Chunk(k, codes, rbU, chunks, c, lane);
+        const sAtU = k.mul(k.add(k.mul(rbU, k.long(groups)), k.ushr(c, k.long(1))), k.long(16));
+        const scU0 = k.load(scales, k.add(sAtU, g)); const scU1 = k.load(scales, k.add(sAtU, k.add(g, k.long(8))));
+        emitF8TileDot(k, wU, allXs, sumU, runRows, hwFp8, values);
+        for (const m of range(0, runRows)) {
+            k.set(accU[2 * m], k.fma(sumU[2 * m], scU0, k.get(accU[2 * m])));
+            k.set(accU[2 * m + 1], k.fma(sumU[2 * m + 1], scU1, k.get(accU[2 * m + 1])));
+        }
+    } else {
+        const bG = k.mul(k.add(k.mul(k.add(k.mul(rbG, k.long(chunks)), c), k.long(32)), lane), k.long(4));
+        const bU = k.mul(k.add(k.mul(k.add(k.mul(rbU, k.long(chunks)), c), k.long(32)), lane), k.long(4));
+        if (nvMode === 0 && runRows <= 2) {
+            // Keep gate and up weight/scale live ranges disjoint on portable scalar FP4 to cut VGPR pressure and lift CU occupancy.
+            const in0 = nvDotInput(k, x, c, q, 0, xRows, runRows, nvMode, false, false);
+            const in1 = nvDotInput(k, x, c, q, 1, xRows, runRows, nvMode, false, false);
+            const vG = k.load4(codes, bG, k.truth(true));
+            const wG = [k.lane(vG, 0), k.lane(vG, 1), k.lane(vG, 2), k.lane(vG, 3)];
+            const swG = nvScaleWords(k, scales, rbG, chunks, c, g, mx);
+            nvDotHalf(k, wG, swG, in0, sumG, runRows, 0, nvMode, mx, upper, upInt, -1);
+            nvDotHalf(k, wG, swG, in1, sumG, runRows, 1, nvMode, mx, upper, upInt, -1);
+            const vU = k.load4(codes, bU, k.truth(true));
+            const wU = [k.lane(vU, 0), k.lane(vU, 1), k.lane(vU, 2), k.lane(vU, 3)];
+            const swU = nvScaleWords(k, scales, rbU, chunks, c, g, mx);
+            nvDotHalf(k, wU, swU, in0, sumU, runRows, 0, nvMode, mx, upper, upInt, -1);
+            nvDotHalf(k, wU, swU, in1, sumU, runRows, 1, nvMode, mx, upper, upInt, -1);
+        } else {
+            const vG = k.load4(codes, bG, k.truth(true)); const vU = k.load4(codes, bU, k.truth(true));
+            const wG = [k.lane(vG, 0), k.lane(vG, 1), k.lane(vG, 2), k.lane(vG, 3)];
+            const wU = [k.lane(vU, 0), k.lane(vU, 1), k.lane(vU, 2), k.lane(vU, 3)];
+            const swG = nvScaleWords(k, scales, rbG, chunks, c, g, mx);
+            const swU = nvScaleWords(k, scales, rbU, chunks, c, g, mx);
+            for (const half of range(0, 2)) {
+                const input = nvDotInput(k, x, c, q, half, xRows, runRows, nvMode, false, false);
+                nvDotHalf(k, wG, swG, input, sumG, runRows, half, nvMode, mx, upper, upInt, -1);
+                nvDotHalf(k, wU, swU, input, sumU, runRows, half, nvMode, mx, upper, upInt, -1);
+            }
+        }
+        for (const i of range(0, 2 * runRows)) {
+            k.set(accG[i], k.add(sumG[i], k.get(accG[i])));
+            k.set(accU[i], k.add(sumU[i], k.get(accU[i])));
+        }
+    }
+    k.next();
+    k.unroll(nvMode > 0 && runRows <= 2 ? 2 : 1);
+    }
+    let totG: Vec<i64> = []; let totU: Vec<i64> = [];
+    for (const i of range(0, 2 * runRows)) {
+        let sg = k.get(accG[i]); let su = k.get(accU[i]);
+        sg = k.add(sg, k.shuffleXor(sg, 1)); sg = k.add(sg, k.shuffleXor(sg, 2));
+        su = k.add(su, k.shuffleXor(su, 1)); su = k.add(su, k.shuffleXor(su, 2));
+        if (mx || q2 || vq || f8) {
+            totG.push(sg); totU.push(su);
+        } else {
+            const off = k.add(g, k.long(8 * (i & 1)));
+            totG.push(k.mul(sg, k.load(book, k.add(k.mul(rbG, k.long(16)), off))));
+            totU.push(k.mul(su, k.load(book, k.add(k.mul(rbU, k.long(16)), off))));
+        }
+    }
+    gemvUpSiluStore(
+        k, halfUnit, splits, y, parts, yBase, t, warp, g, q, runRows, totG, totU, act, biasBuf, pick, local
+    );
+}
+/** Emits one branch (VRAM or pinned RAM) of gemvUpSiluKernel, handling dynamic 1/2/4-row units. */
+function emitUpSiluRows(
+    k: mut Kernel, halfUnit: i64, kk: i64, splits: i64, y: i64, x: i64, codes: i64, scales: i64, book: i64,
+    parts: i64, rbG: i64, rbU: i64, yBase: i64, t: i64, warp: i64, lane: i64, g: i64, q: i64,
+    xRows: Vec<i64>, rows: i64, mapped: bool, rowMap: i64, u: i64, nvMode: i64, format: i64,
+    act: MoeActSpec, q2Book: Vec<i64>, values: i64,
+    biasBuf: i64 = -1, pick: i64 = -1, local: i64 = -1
+): void {
+    if (mapped && (rows === 4 || rows === 8)) {
+        const s1 = k.to(K.I64, k.load(rowMap, k.add(k.mul(u, k.long(rows)), k.long(1))));
+        const s2 = k.to(K.I64, k.load(rowMap, k.add(k.mul(u, k.long(rows)), k.long(2))));
+        k.when(k.lt(s1, k.long(0)));
+        gemvUpSiluBody(k, halfUnit, kk, splits, y, x, codes, scales, book, parts, rbG, rbU, yBase, t, warp, lane, g, q, xRows, 1, nvMode, format, act, q2Book, values, biasBuf, pick, local);
+        k.otherwise();
+        k.when(k.lt(s2, k.long(0)));
+        gemvUpSiluBody(k, halfUnit, kk, splits, y, x, codes, scales, book, parts, rbG, rbU, yBase, t, warp, lane, g, q, xRows, 2, nvMode, format, act, q2Book, values, biasBuf, pick, local);
+        k.otherwise();
+        if (rows === 8) {
+            const s4 = k.to(K.I64, k.load(rowMap, k.add(k.mul(u, k.long(8)), k.long(4))));
+            k.when(k.lt(s4, k.long(0)));
+            gemvUpSiluBody(k, halfUnit, kk, splits, y, x, codes, scales, book, parts, rbG, rbU, yBase, t, warp, lane, g, q, xRows, 4, nvMode, format, act, q2Book, values, biasBuf, pick, local);
+            k.otherwise();
+            gemvUpSiluBody(k, halfUnit, kk, splits, y, x, codes, scales, book, parts, rbG, rbU, yBase, t, warp, lane, g, q, xRows, 8, nvMode, format, act, q2Book, values, biasBuf, pick, local);
+            k.end();
+        } else {
+            gemvUpSiluBody(k, halfUnit, kk, splits, y, x, codes, scales, book, parts, rbG, rbU, yBase, t, warp, lane, g, q, xRows, 4, nvMode, format, act, q2Book, values, biasBuf, pick, local);
+        }
+        k.end();
+        k.end();
+    } else {
+        gemvUpSiluBody(k, halfUnit, kk, splits, y, x, codes, scales, book, parts, rbG, rbU, yBase, t, warp, lane, g, q, xRows, rows, nvMode, format, act, q2Book, values, biasBuf, pick, local);
+    }
+}
+/** Fused MoE gate_up GEMV + clamped/interleaved SwiGLU + bias directly to F_GM (`halfUnit = ffn / 16`): NV4, MX4, Q2, or VQ15. */
+export function gemvUpSiluKernel(
+    halfUnit: i64, kk: i64, rows: i64, splits: i64, share: i64, mapped: bool, pdl: bool = false, halfOut: bool = false,
+    nvMode: i64 = 0, tiered: bool = false, format: i64 = NV4, act: MoeActSpec = moeActivation(true),
+    skipCold: bool = false
+): Kernel {
+    const mx = format === MX4; const q2 = format === 2; const vq = format === VQ15; const f8 = format === F8;
+    const hwF8 = f8 && nvMode >= 2;
+    const scaleElem = mx ? K.E_U16 : (q2 || vq || f8) ? K.E_F16 : K.E_I32;
+    let k = K.kernel("gemv_upsilu", 32 * splits);
+    const y = k.buffer("y", halfOut ? K.E_F16 : K.E_F32); const x = k.buffer("x", K.E_F32);
+    const codes = k.buffer("codes", K.E_I32); const scales = k.buffer("scales", scaleElem);
+    const book = k.buffer("book", K.E_F32); const blocks = k.buffer("blocks", K.E_F32);
+    const rowMap = mapped ? k.buffer("rowMap", K.E_F32) : -1;
+    const biasBuf = act.hasBias ? k.buffer("bias", K.E_F32) : -1;
+    const slotOf = tiered ? k.buffer("slotOf", K.E_F32) : -1;
+    const pinCodes = tiered ? k.buffer("pinCodes", K.E_I32) : -1;
+    const pinScales = tiered ? k.buffer("pinScales", scaleElem) : -1;
+    const pinBook = tiered ? k.buffer("pinBook", K.E_F32) : -1;
+    const values = vq ? k.workgroup(K.E_F32, 16) : (f8 && !hwF8) ? k.workgroup(K.E_F32, 256) : -1;
+    const parts = splits > 1 ? k.workgroup(K.E_F32, 2 * splits * 16 * rows) : -1;
+    const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const ob = k.gid();
+    if (pdl) { k.awaitGrid(); }
+    const u = k.udiv(ob, k.long(halfUnit)); const local = k.sub(ob, k.mul(u, k.long(halfUnit)));
+    const pick = k.to(K.I64, k.load(blocks, u));
+    k.when(k.ge(pick, k.long(0)));
+    const rawSlot = tiered ? k.to(K.I64, k.load(slotOf, pick)) : pick;
+    const inVram = tiered ? k.ge(rawSlot, k.long(0)) : k.truth(true);
+    const slot = tiered ? k.select(inVram, rawSlot, k.sub(k.long(-1), rawSlot)) : pick;
+    const rbG = act.interleaved
+        ? k.add(k.mul(slot, k.long(2 * halfUnit)), k.mul(local, k.long(2)))
+        : k.add(k.mul(slot, k.long(2 * halfUnit)), local);
+    const rbU = act.interleaved ? k.add(rbG, k.long(1)) : k.add(rbG, k.long(halfUnit));
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const q2Book = q2 ? loadQ2Book(k, book) : [];
+    if (vq) { loadBookValues(k, values, book, format, 3, t, 32 * splits, true); }
+    else if (f8 && !hwF8) { initF8Lut(k, values, t, 32 * splits); }
+    const xRow = k.mul(k.udiv(u, k.long(Math.maxI64(share, 1))), k.long(rows * kk));
+    const yBase = k.mul(k.add(k.mul(u, k.long(rows * halfUnit)), local), k.long(16));
+    let xRows: Vec<i64> = [];
+    for (const m of range(0, rows)) {
+        if (mapped) {
+            const src = k.max(k.to(K.I64, k.load(rowMap, k.add(k.mul(u, k.long(rows)), k.long(m)))), k.long(0));
+            xRows.push(k.mul(src, k.long(kk)));
+        } else {
+            xRows.push(k.add(xRow, k.long(m * kk)));
+        }
+    }
+    if (tiered) {
+        k.when(inVram);
+        emitUpSiluRows(k, halfUnit, kk, splits, y, x, codes, scales, book, parts, rbG, rbU, yBase, t, warp, lane, g, q, xRows, rows, mapped, rowMap, u, nvMode, format, act, q2Book, values, biasBuf, pick, local);
+        if (!skipCold) {
+            k.otherwise();
+            emitUpSiluRows(k, halfUnit, kk, splits, y, x, pinCodes, pinScales, pinBook, parts, rbG, rbU, yBase, t, warp, lane, g, q, xRows, rows, mapped, rowMap, u, nvMode, format, act, q2Book, values, biasBuf, pick, local);
+        }
+        k.end();
+    } else {
+        emitUpSiluRows(k, halfUnit, kk, splits, y, x, codes, scales, book, parts, rbG, rbU, yBase, t, warp, lane, g, q, xRows, rows, mapped, rowMap, u, nvMode, format, act, q2Book, values, biasBuf, pick, local);
+    }
+    k.end();
+    return k;
+}
+/** Software-pipelined Blackwell FP4 Tensor Core GEMV-MMA (`rows` in 2..32, `n % 16 === 0`, `kk % (64 * warps * splits) === 0`):
+ * reads `nvLayout` NVFP4 activations directly from W_X8, `splits` CTAs per 16 output rows, reusing each DRAM weight/scale
+ * load across up to 4 8-row MMA tiles (32 rows) and prefetching the next K chunk to hide DRAM latency. */
+export function gemvMmaKernel(n: i64, kk: i64, rows: i64, pdl: bool = false, splits: i64 = 1, warps: i64 = 8): Kernel {
+    assert(n % 16 === 0 && splits >= 1 && (warps === 4 || warps === 8) && kk % (64 * warps * splits) === 0 && rows >= 2 && rows <= 32);
+    const chunks = kk / 64;
+    const perSplit = chunks / splits;
+    const nt = (rows + 7) / 8;
+    const threads = 32 * warps;
+    let k = K.kernel("gemv_mma", threads);
+    const y = k.buffer("y", K.E_F32);
+    const xCodes = k.buffer("xCodes", K.E_I32); const xWords = k.buffer("xWords", K.E_I32);
+    const xSc = k.buffer("xSc", K.E_F32);
+    const codes = k.buffer("codes", K.E_I32); const scales = k.buffer("scales", K.E_I32);
+    const book = k.buffer("book", K.E_F32);
+    const lines = k.scalar("lines");
+    const parts = k.workgroup(K.E_F32, warps * 16 * rows);
+    const gid = k.gid(); const t = k.tid();
+    const rb = splits === 1 ? gid : k.udiv(gid, k.long(splits));
+    const sp = splits === 1 ? k.long(0) : k.urem(gid, k.long(splits));
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    if (pdl) { k.awaitGrid(); }
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const pair = k.add(g, k.mul(k.and(q, k.long(1)), k.long(8)));
+    let oks: Vec<i64> = []; let rSafes: Vec<i64> = []; let okCols: Vec<i64> = []; let rowSwzs: Vec<i64> = [];
+    let accs: Vec<i64> = [];
+    for (const ti of range(0, nt)) {
+        const gt = ti === 0 ? g : k.add(g, k.long(8 * ti));
+        const okT = k.lt(gt, k.long(rows));
+        const rSafeT = k.select(okT, gt, k.long(0));
+        oks.push(okT);
+        rSafes.push(rSafeT);
+        okCols.push(k.both(k.eq(k.and(q, k.long(1)), k.long(0)), okT));
+        rowSwzs.push(k.and(k.ushr(rSafeT, k.long(1)), k.long(3)));
+        accs.push(k.variable(k.mmaZero()));
+    }
+    const c0 = splits === 1 ? k.long(0) : k.mul(sp, k.long(perSplit));
+    const c = k.repeat(k.add(c0, warp), k.add(c0, k.long(perSplit)), k.long(warps));
+    const idx = k.add(k.mul(rb, k.long(chunks)), c);
+    const bA = k.mul(k.add(k.mul(idx, k.long(32)), lane), k.long(4));
+    const vA = k.load4(codes, bA, k.truth(true));
+    const wA = [k.lane(vA, 0), k.lane(vA, 1), k.lane(vA, 2), k.lane(vA, 3)];
+    const aTile = k.mmaWords(wA, K.E_E2M1X4);
+    const sA = k.and(k.to(K.I64, k.load(scales, k.add(k.mul(idx, k.long(16)), pair))), k.long(4294967295));
+    const stg = k.ushr(c, k.long(1)); const h = k.and(c, k.long(1));
+    const h2 = k.mul(h, k.long(2)); const h2p1 = k.add(h2, k.long(1));
+    const stgLines = k.mul(stg, lines);
+    for (const ti of range(0, nt)) {
+        const line = k.add(stgLines, rSafes[ti]);
+        const line16 = k.mul(line, k.long(16));
+        const run0 = k.xor(h2, rowSwzs[ti]);
+        const run1 = k.xor(h2p1, rowSwzs[ti]);
+        const b0 = k.select(oks[ti], k.load(xCodes, k.add(line16, k.add(k.mul(run0, k.long(4)), q))), k.int(0));
+        const b1 = k.select(oks[ti], k.load(xCodes, k.add(line16, k.add(k.mul(run1, k.long(4)), q))), k.int(0));
+        const bWords = [b0, b1, k.int(0), k.int(0)];
+        const bTile = k.mmaWords(bWords, K.E_E2M1X4);
+        const sB = k.shl(k.and(k.to(K.I64, k.select(okCols[ti], k.load(xWords, k.add(k.mul(line, k.long(2)), h)), k.int(0))), k.long(4294967295)), k.long(32));
+        k.set(accs[ti], k.mmaScaled(aTile, bTile, k.get(accs[ti]), k.or(sA, sB)));
+    }
+    k.next();
+    k.unroll(nt <= 2 ? 2 : 1);
+    const bk0 = k.load(book, k.add(k.mul(rb, k.long(16)), g));
+    const bk1 = k.load(book, k.add(k.mul(rb, k.long(16)), k.add(g, k.long(8))));
+    const wBase = k.mul(warp, k.long(16 * rows));
+    for (const ti of range(0, nt)) {
+        for (const p of range(0, 2)) {
+            const col = ti === 0 ? k.add(k.mul(q, k.long(2)), k.long(p)) : k.add(k.long(8 * ti), k.add(k.mul(q, k.long(2)), k.long(p)));
+            const live = k.lt(col, k.long(rows));
+            const rsc = k.select(live, k.load(xSc, k.select(live, col, k.long(0))), k.float(0.0));
+            k.when(live);
+            const colBase = k.add(wBase, k.mul(col, k.long(16)));
+            k.sstore(parts, k.add(colBase, g), k.mul(k.mul(k.mmaGet(k.get(accs[ti]), p), bk0), rsc));
+            k.sstore(parts, k.add(colBase, k.add(g, k.long(8))), k.mul(k.mul(k.mmaGet(k.get(accs[ti]), 2 + p), bk1), rsc));
+            k.end();
+        }
+    }
+    k.barrier();
+    const outBase = splits === 1 ? k.long(0) : k.mul(sp, k.long(rows * n));
+    const oi = k.repeat(t, k.long(16 * rows), k.long(threads));
+    let tot = k.sload(parts, oi);
+    for (const w of range(1, warps)) { tot = k.add(tot, k.sload(parts, k.add(oi, k.long(w * 16 * rows)))); }
+    const rm = k.ushr(oi, k.long(4)); const rc = k.and(oi, k.long(15));
+    k.store(y, k.add(outBase, k.add(k.mul(rm, k.long(n)), k.add(k.mul(rb, k.long(16)), rc))), tot);
+    k.next();
+    return k;
+}
+/** Loads 4 packed F16x2 `(b0s, b1s)` pairs for one 64-K chunk `c` from F32 or packed-F16x2 input `x`. */
+function loadPackBChunk(
+    k: mut Kernel, x: i64, xRow: i64, c: i64, q: i64, ok: i64, halfIn: bool
+): { b0s: Vec<i64>; b1s: Vec<i64>; } {
+    let b0s: Vec<i64> = []; let b1s: Vec<i64> = [];
+    if (halfIn) {
+        const xBase = k.add(xRow, k.add(k.mul(c, k.long(32)), k.mul(q, k.long(2))));
+        for (const sub of range(0, 4)) {
+            const at = k.add(xBase, k.long(8 * sub));
+            b0s.push(k.select(ok, k.load(x, at), k.int(0)));
+            b1s.push(k.select(ok, k.load(x, k.add(at, k.long(1))), k.int(0)));
+        }
+    } else {
+        const xBase = k.add(xRow, k.add(k.mul(c, k.long(64)), k.mul(q, k.long(4))));
+        for (const sub of range(0, 4)) {
+            const vx = k.load4(x, k.add(xBase, k.long(16 * sub)), ok);
+            b0s.push(k.halfPair(k.lane(vx, 0), k.lane(vx, 1)));
+            b1s.push(k.halfPair(k.lane(vx, 2), k.lane(vx, 3)));
+        }
+    }
+    return { b0s, b1s };
+}
+/** Loads one 64-K chunk of NV4 or F8 weights (+ scales) for `gemvMmaPackKernel`. */
+function loadPackWeightChunk(
+    k: mut Kernel, isF8: bool, codes: i64, scales: i64, rb: i64, chunks: i64, groups: i64, c: i64, g: i64, lane: i64
+): Vec<i64> {
+    if (!isF8) { return loadNv4Chunk(k, codes, scales, rb, chunks, c, g, lane); }
+    return loadF8Chunk(k, codes, rb, chunks, c, lane).concat(loadF8Scales(k, scales, rb, groups, c, g));
+}
+/** Multi-warp W4A16/W8A16 F16 Tensor Core GEMV-MMA (`format` in {NV4, F8}, `rows` in 1..16, `n % 16 === 0`,
+ * `kk % (64 * warps * splits) === 0`): `splits` CTAs per 16 output rows (or 16 SwiGLU gate+up pairs when `swiglu`),
+ * zero SMEM for weights, pipelined chunk-0 prefetch BEFORE `awaitGrid()`, hardware FP4/FP8 decode, PDL, and optional
+ * packed F16 I/O. */
+export function gemvMmaPackKernel(
+    n: i64, kk: i64, rows: i64, add: bool, hwFp8: bool, hwNv: bool = false, pdl: bool = false,
+    swiglu: bool = false, halfIn: bool = false, halfOut: bool = false, format: i64 = NV4,
+    splits: i64 = 1, warps: i64 = 8
+): Kernel {
+    const isF8 = format === F8;
+    assert(n % (swiglu ? 32 : 16) === 0 && splits >= 1 && (warps === 4 || warps === 8) && kk % (64 * warps * splits) === 0
+        && rows >= 1 && rows <= 16 && (!swiglu || (!add && !isF8 && splits === 1)));
+    const chunks = kk / 64; const groups = (kk + GROUP - 1) / GROUP;
+    const perSplit = chunks / splits;
+    const nt = rows > 8 ? 2 : 1;
+    const rows0 = Math.minI64(rows, 8);
+    const rows1 = rows - 8;
+    const outN = swiglu ? n / 2 : n;
+    const halfBlocks = n / 32;
+    const threads = 32 * warps;
+    let k = K.kernel(isF8 ? "gemv_mma_f8" : "gemv_mma_f16", threads);
+    const y = k.buffer("y", halfOut ? K.E_F16 : K.E_F32);
+    const x = k.buffer("x", halfIn ? K.E_I32 : K.E_F32);
+    const codes = k.buffer("codes", K.E_I32); const scales = k.buffer("scales", isF8 ? K.E_F16 : K.E_I32);
+    const book = k.buffer("book", K.E_F32);
+    const parts = k.workgroup(K.E_F32, (swiglu ? 2 * warps : warps) * 16 * rows);
+    const gid = k.gid(); const t = k.tid();
+    const rb = splits === 1 ? gid : k.udiv(gid, k.long(splits));
+    const sp = splits === 1 ? k.long(0) : k.urem(gid, k.long(splits));
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const rbU = swiglu ? k.add(rb, k.long(halfBlocks)) : rb;
+    const c0 = splits === 1 ? k.long(0) : k.mul(sp, k.long(perSplit));
+    const cStart = k.add(c0, warp);
+    const cEnd = k.add(c0, k.long(perSplit));
+    // Prefetch chunk 0 weights BEFORE waitGrid() so PDL overlaps weight loads with the preceding kernel,
+    // then release dependents only after the K-loop finishes so next-grid prologues overlap epilogue without SM contention.
+    const init = loadPackWeightChunk(k, isF8, codes, scales, rb, chunks, groups, cStart, g, lane);
+    let cur: Vec<i64> = [];
+    for (const v of init) { cur.push(k.variable(v)); }
+    let curU: Vec<i64> = [];
+    if (swiglu) {
+        const initU = loadNv4Chunk(k, codes, scales, rbU, chunks, cStart, g, lane);
+        for (const v of initU) { curU.push(k.variable(v)); }
+    }
+    if (pdl) { k.waitGrid(); }
+    const ok0 = k.lt(g, k.long(rows0));
+    const rSafe0 = k.select(ok0, g, k.long(0));
+    const xStride = halfIn ? kk / 2 : kk;
+    const xRow0 = k.mul(rSafe0, k.long(xStride));
+    const ok1 = nt === 2 ? k.lt(g, k.long(rows1)) : k.truth(false);
+    const rSafe1 = nt === 2 ? k.select(ok1, k.add(g, k.long(8)), k.long(0)) : k.long(0);
+    const xRow1 = nt === 2 ? k.mul(rSafe1, k.long(xStride)) : k.long(0);
+    const acc0 = k.variable(k.mmaZero());
+    const acc1 = nt === 2 ? k.variable(k.mmaZero()) : -1;
+    const accU0 = swiglu ? k.variable(k.mmaZero()) : -1;
+    const accU1 = swiglu && nt === 2 ? k.variable(k.mmaZero()) : -1;
+    const c = k.repeat(cStart, cEnd, k.long(warps));
+    const nextC = k.add(c, k.long(warps));
+    const safeNext = k.select(k.lt(nextC, cEnd), nextC, cStart);
+    const ahead = loadPackWeightChunk(k, isF8, codes, scales, rb, chunks, groups, safeNext, g, lane);
+    const aheadU = swiglu ? loadNv4Chunk(k, codes, scales, rbU, chunks, safeNext, g, lane) : [];
+    const b0 = loadPackBChunk(k, x, xRow0, c, q, ok0, halfIn);
+    const b1 = nt === 2 ? loadPackBChunk(k, x, xRow1, c, q, ok1, halfIn) : { b0s: [], b1s: [] };
+    const cw = gets(k, cur);
+    if (isF8) {
+        mmaF8Chunk(k, cw.slice(0, 8), scales, rb, groups, c, g, b0.b0s, b0.b1s, acc0, cw.slice(8, 10), b1.b0s, b1.b1s, acc1);
+    } else {
+        mmaNv4Chunk(k, cw, g, q, b0.b0s, b0.b1s, acc0, hwFp8, hwNv, b1.b0s, b1.b1s, acc1);
+    }
+    for (const i of range(0, cur.length)) { k.set(cur[i], ahead[i]); }
+    if (swiglu) {
+        mmaNv4Chunk(k, gets(k, curU), g, q, b0.b0s, b0.b1s, accU0, hwFp8, hwNv, b1.b0s, b1.b1s, accU1);
+        for (const i of range(0, curU.length)) { k.set(curU[i], aheadU[i]); }
+    }
+    k.next();
+    k.unroll(swiglu || nt === 2 || isF8 ? 1 : 2);
+    const bkMult = hwNv ? 1.0 : 512.0;
+    const loadBk = (blk: i64, off: i64): i64 => {
+        const v = k.load(book, k.add(k.mul(blk, k.long(16)), off));
+        return hwNv ? v : k.mul(v, k.float(bkMult));
+    };
+    const storeAcc = (a0: i64, a1: i64, blk: i64, partOff: i64): void => {
+        const bk0 = isF8 ? -1 : loadBk(blk, g);
+        const bk1 = isF8 ? -1 : loadBk(blk, k.add(g, k.long(8)));
+        const wBase = k.add(k.long(partOff), k.mul(warp, k.long(16 * rows)));
+        for (const p of range(0, 2)) {
+            const col = k.add(k.mul(q, k.long(2)), k.long(p));
+            k.when(k.lt(col, k.long(rows0)));
+            const colBase = k.add(wBase, k.mul(col, k.long(16)));
+            const v0 = k.mmaGet(k.get(a0), p); const v1 = k.mmaGet(k.get(a0), 2 + p);
+            k.sstore(parts, k.add(colBase, g), isF8 ? v0 : k.mul(v0, bk0));
+            k.sstore(parts, k.add(colBase, k.add(g, k.long(8))), isF8 ? v1 : k.mul(v1, bk1));
+            k.end();
+        }
+        if (nt === 2) {
+            for (const p of range(0, 2)) {
+                const col1 = k.add(k.mul(q, k.long(2)), k.long(p));
+                k.when(k.lt(col1, k.long(rows1)));
+                const colBase = k.add(wBase, k.mul(k.add(col1, k.long(8)), k.long(16)));
+                const v0 = k.mmaGet(k.get(a1), p); const v1 = k.mmaGet(k.get(a1), 2 + p);
+                k.sstore(parts, k.add(colBase, g), isF8 ? v0 : k.mul(v0, bk0));
+                k.sstore(parts, k.add(colBase, k.add(g, k.long(8))), isF8 ? v1 : k.mul(v1, bk1));
+                k.end();
+            }
+        }
+    };
+    storeAcc(acc0, acc1, rb, 0);
+    if (swiglu) { storeAcc(accU0, accU1, rbU, warps * 16 * rows); }
+    k.barrier();
+    if (pdl) { k.releaseGrid(); }
+    const outBase = splits === 1 ? k.long(0) : k.mul(sp, k.long(rows * outN));
+    const oi = k.repeat(t, k.long(16 * rows), k.long(threads));
+    let tot = k.sload(parts, oi);
+    for (const w of range(1, warps)) { tot = k.add(tot, k.sload(parts, k.add(oi, k.long(w * 16 * rows)))); }
+    let out = tot;
+    if (swiglu) {
+        let totU = k.sload(parts, k.add(oi, k.long(warps * 16 * rows)));
+        for (const w of range(1, warps)) { totU = k.add(totU, k.sload(parts, k.add(oi, k.long((warps + w) * 16 * rows)))); }
+        out = k.mul(k.siluNear(tot), totU);
+    }
+    const val = out;
+    const rm = k.ushr(oi, k.long(4)); const rc = k.and(oi, k.long(15));
+    const to = k.add(outBase, k.add(k.mul(rm, k.long(outN)), k.add(k.mul(rb, k.long(16)), rc)));
+    if (add && splits === 1) { k.store(y, to, k.add(k.load(y, to), val)); } else { k.store(y, to, val); }
+    k.next();
+    return k;
+}
