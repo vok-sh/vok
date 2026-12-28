@@ -10,7 +10,7 @@ import {Gpu} from "@vok/hw/gpu";
 import * as K from "@vok/hw/kernel";
 import {padToken} from "./sample.vok";
 import {PAGE} from "./kvformat.vok";
-import {activeSlidingWindow, restoreActiveSlotPage, spillActiveSlotPage} from "./gpu.vok";
+import {NO_ROOM, activeSlidingWindow, restoreActiveSlotPage, spillActiveSlotPage} from "./gpu.vok";
 export {restoreActiveSlotPage, spillActiveSlotPage};
 import {tieredDraftCap} from "./plan.vok";
 import {isDiskTier} from "./flash.vok";
@@ -41,13 +41,14 @@ import {
     pageBytes,
     pageLeft,
     pageNew,
+    prefillStepNsFor,
     acquireStateSlot,
     releaseStateSlot,
     stateful,
     PACED_BUCKETS,
     TARGET_ITL_NS
 } from "./state.vok";
-import {activeWriteError, canCheckpoint, captures, clearActiveWriteError, evict, keptStart, near, nextStateMark, pooled, promptCheckpoint, restoreHost, save, saveHost, shared, sharedFrom, stateEvery, stillKept, stores, take, unmark, unmarkFirst, vacate, warming} from "./kept.vok";
+import {Found, activeWriteError, canCheckpoint, captures, clearActiveWriteError, evict, keptStart, near, nextStateMark, pooled, promptCheckpoint, restoreHost, roomAll, save, saveHost, shared, sharedFrom, stateEvery, stillKept, stores, take, unmark, unmarkFirst, vacate, warming} from "./kept.vok";
 
 /** Thread i moves word i % `words` of a page of the pool to another page: pair i / words of `pairs` (the source
  * page, then the target page, whole numbers in F32). The pages of the two sides are not the same ones. */
@@ -1230,8 +1231,8 @@ function stepDown(e: mut Engine, s: i64, front: bool): void {
 }
 /** The slot of the longest-waiting unanswered long prefill that may step down once for a quick waiting request,
  * or -1. A running answer (`t.made > 0`) is never stepped down for admission. */
-function overdue(e: Engine, first: Turn): i64 {
-    if (!quickWaiting(e, first)) { return -1; }
+function overdue(e: Engine, first: Turn, noSlot: bool): i64 {
+    if (!shortPrompt(e, first) && !(noSlot && first.made === 0 && first.fresh <= shortPromptCap(e))) { return -1; }
     let s: i64 = -1;
     for (const i of range(0, e.slots)) {
         const t = e.queue.turns[i];
@@ -1509,64 +1510,126 @@ function quick(e: Engine, t: Turn): bool { return t.fresh <= Math.minI64(QUICK_P
 export function unread(e: mut Engine, prompt: Vec<i64>, long: bool, adapter: string): i64 {
     return prompt.length - keptStart(e, prompt, long, e.lora.names.indexOf(adapter)).keep;
 }
-/** Whether waiting request t goes before the long ones (quickFirst, overdue). One that stepped down while it wrote its
- * answer does not: it has little to read (its chat is kept), and took its slot back from the request it stepped down
- * for. */
-function quickWaiting(e: Engine, t: Turn): bool { return t.made === 0 && quick(e, t); }
-/** Maximum ns a waiting long prompt may be passed over by quick requests before staying first in line (60 s):
- * long enough that short prompts stay responsive while a long prompt waits or an upstream router fails it over,
- * while still bounding starvation for standalone servers. */
+/** Maximum ns a waiting long prompt may be passed over by short prompts before staying first in line (60 s). */
 const PASS_MOST: i64 = 60_000_000_000;
-/** The waiting requests with the first quick one first, unless the oldest waiting request has already waited
- * PASS_MOST (60 s) so quick prompts cannot starve a waiting long prompt indefinitely. */
+/** Waiting requests with the first short one first, unless the oldest waiting request has waited PASS_MOST (60 s). */
 function quickFirst(e: Engine, waiting: Vec<Turn>): Vec<Turn> {
     if (waiting.length <= 1 || Task.nanos() - waiting[0].since >= PASS_MOST) { return waiting; }
-    let at: i64 = -1;
-    for (const i of range(0, waiting.length)) { if (quickWaiting(e, waiting[i])) { at = i; break; } }
+    const at = waiting.findIndex(w => shortPrompt(e, w));
     if (at <= 0) { return waiting; }
     let out = [waiting[at]];
     for (const i of range(0, waiting.length)) { if (i !== at) { out.push(waiting[i]); } }
     return out;
 }
-/** Output tokens the KV pool keeps room for, for each running request and the one admitted: requests that would
- * outgrow the pool together wait in line instead of pushing each other out (makeRoom) step after step. */
+/** Output tokens the KV pool keeps room for, for each running request and the one admitted. */
 const OUTPUT_ROOM: i64 = 4096;
-/** Modest output headroom reserved when admitting a quick waiting prompt under KV pressure so short prompts are not
- * blocked behind long running answers whose full OUTPUT_ROOM + GPU-pool marks temporarily saturate the pool. */
+/** Modest output headroom reserved when admitting a short waiting prompt under KV pressure. */
 const SHORT_OUTPUT_ROOM: i64 = 512;
 /** The KV pages a sequence of `n` tokens takes once it wrote `room` more (at most `left`), with its drafts. */
 function reachRoom(e: Engine, n: i64, left: i64, room: i64): i64 {
     return (Math.minI64(e.context, n + Math.minI64(left, room) + 1 + e.draft.depth) + PAGE - 1) / PAGE;
 }
-/** Whether pooled device `dev` lacks KV-pool pages to admit `candidate` alongside currently running turns.
- * Normal candidates reserve full OUTPUT_ROOM (4096) and treat active slots' GPU-pool marks as busy. Quick waiting
- * prompts reserve SHORT_OUTPUT_ROOM (512) and treat active GPU-pool marks as reclaimable (makeRoom reclaims them
- * via unmarkFirst before stepping down any running answer), while still protecting active KV pages and headroom. */
-function poolRoomLacks(root: Engine, dev: Engine, candidate: Turn, keep: i64, keptPages: Vec<i64>): bool {
-    if (!pooled(dev) && dev.device.refs.length === 0) { return false; }
-    const shortCand = quickWaiting(root, candidate);
-    const room = shortCand ? SHORT_OUTPUT_ROOM : OUTPUT_ROOM;
+/** Maximum prompt tokens of a short request: 1024 tokens, bounded by `e.context / 8` (independent of `e.rows`). */
+export function shortPromptCap(e: Engine): i64 {
+    return Math.maxI64(PAGE, Math.minI64(1024, e.context / 8));
+}
+/** Single rule for a waiting short prompt (used by reserve, ordering, pass-over, and refusal): every such prompt fits in `shortReservePages`. */
+function shortPrompt(e: Engine, t: Turn): bool {
+    return t.made === 0 && t.request.prompt.length <= shortPromptCap(e);
+}
+/** KV pool pages kept free from non-short admissions so one short prompt fits at once; 0 if `slots <= 1` or pool < 4x. */
+export function shortReservePages(root: Engine, dev: Engine): i64 {
+    if (root.slots <= 1 || (!pooled(dev) && dev.device.refs.length === 0)) { return 0; }
+    const want = reachRoom(root, shortPromptCap(root), SHORT_OUTPUT_ROOM, SHORT_OUTPUT_ROOM);
+    return dev.device.refs.length >= want * 4 ? want : 0;
+}
+const AGED_PASS_MAX: i64 = 1;
+const QUEUE_NEAR_END_MAX_NS: i64 = 2_000_000_000;
+/** Result of checking whether a queued turn's wait for room should be refused with HTTP 503 and Retry-After. */
+export type QueueWaitResult = { reject: bool; retryAfterS: i64; reason: string; };
+function poolPageDeficit(root: Engine, dev: Engine, candidate: Turn, keep: i64, keptPages: Vec<i64>): i64 {
+    if (!pooled(dev) && dev.device.refs.length === 0) { return 0; }
+    const shortCand = shortPrompt(root, candidate); const room = shortCand ? SHORT_OUTPUT_ROOM : OUTPUT_ROOM;
+    const reserve = shortCand || Task.nanos() - candidate.since >= PASS_MOST ? 0 : shortReservePages(root, dev);
     let busy: Vec<bool> = new Array(dev.device.refs.length).fill(false);
     let pool = dev.device.free.length; for (const n of dev.device.refs) { if (n > 0) { pool += 1; } }
     let owed: i64 = 0;
     for (const s of range(0, root.slots)) {
-        const r = root.queue.turns[s];
-        if (r.id < 0) { continue; }
+        const r = root.queue.turns[s]; if (r.id < 0) { continue; }
         for (const p of dev.device.pages[s]) { if (p >= 0 && p < busy.length && !busy[p]) { busy[p] = true; pool -= 1; } }
         if (!shortCand && s < dev.queue.marks.length) {
-            for (const m of dev.queue.marks[s]) {
-                for (const p of m.pages) { if (p >= 0 && p < busy.length && !busy[p]) { busy[p] = true; pool -= 1; } }
-            }
+            for (const m of dev.queue.marks[s]) { for (const p of m.pages) { if (p >= 0 && p < busy.length && !busy[p]) { busy[p] = true; pool -= 1; } } }
         }
         const n = Math.maxI64(Math.maxI64(root.lengths[s], dev.lengths[s]), r.request.prompt.length);
         owed += Math.maxI64(0, reachRoom(root, n, r.request.limit - r.made, room) - dev.device.pages[s].length);
     }
     let there: i64 = 0;
-    if (keep > 0) {
-        const end = Math.minI64(keep / PAGE, keptPages.length);
-        for (const p of keptPages.slice(0, end)) { if (p >= 0 && p < busy.length && busy[p]) { there += 1; } }
+    if (keep > 0) { for (const p of keptPages.slice(0, Math.minI64(keep / PAGE, keptPages.length))) { if (p >= 0 && p < busy.length && busy[p]) { there += 1; } } }
+    return Math.maxI64(0, reachRoom(root, candidate.request.prompt.length, candidate.request.limit, room) - there + owed - Math.maxI64(0, pool - reserve));
+}
+/** Maximum KV pool page deficit across root and pooled stages for `t` given its matched kept prefix `found`. */
+function turnPageDeficit(e: Engine, t: Turn, found: Found): i64 {
+    const keptRoot = found.keep > 0 ? e.prefix.kept[found.at].pages : [];
+    let deficit = poolPageDeficit(e, e, t, found.keep, keptRoot);
+    for (const k of range(0, e.stages.length)) {
+        const keptStage = found.keep > 0 && k < e.prefix.kept[found.at].stages.length
+            ? e.prefix.kept[found.at].stages[k].pages : [];
+        deficit = Math.maxI64(deficit, poolPageDeficit(e, e.stages[k], t, found.keep, keptStage));
     }
-    return reachRoom(root, candidate.request.prompt.length, candidate.request.limit, room) - there + owed > pool;
+    return deficit;
+}
+function scanRoom(list: mut Vec<{ ns: i64; pages: i64; }>, capNs: i64, deficit: i64, needSlot: bool): { ok: bool; etaNs: i64; } {
+    list.sort((a, b) => a.ns < b.ns);
+    let inP: i64 = 0; let inS: i64 = 0; let totP: i64 = 0; let totS: i64 = 0; let eta: i64 = 0;
+    for (const x of list) {
+        if (x.ns <= capNs) { inP += x.pages; inS += 1; }
+        totP += x.pages; totS += 1;
+        if (eta === 0 && totP >= deficit && (!needSlot || totS >= 1)) { eta = x.ns; }
+    }
+    return { ok: inP >= deficit && (!needSlot || inS >= 1), etaNs: eta };
+}
+function hasAgedLong(e: Engine, now: i64): bool {
+    for (const w of e.queue.waiting) { if (!shortPrompt(e, w) && now - w.since >= PASS_MOST) { return true; } }
+    return false;
+}
+/** Checks whether queued turn `t` (before first token) cannot get KV/slot room within `limitNs` and should be refused with 503. */
+export function queueWaitCheck(e: mut Engine, t: Turn, limitNs: i64, now: i64): QueueWaitResult {
+    const ok: QueueWaitResult = { reject: false, retryAfterS: 0, reason: "" };
+    if (limitNs <= 0 || t.made > 0 || !e.queue.turns.some(x => x.id >= 0)) { return ok; }
+    const found = keptStart(e, t.request.prompt, t.long, e.lora.names.indexOf(t.request.adapter ?? ""));
+    const deficit = turnPageDeficit(e, t, found);
+    const needSlot = !e.queue.turns.some(x => x.id < 0) || (e.device.stateCap < e.slots && e.device.freeStates.length === 0);
+    if (deficit <= 0 && !needSlot) { return ok; }
+    const shortCand = shortPrompt(e, t); const room = shortCand ? SHORT_OUTPUT_ROOM : OUTPUT_ROOM;
+    const rows = Math.maxI64(1, e.rows);
+    let minList: Vec<{ ns: i64; pages: i64; }> = []; let maxList: Vec<{ ns: i64; pages: i64; }> = [];
+    for (const s of range(0, e.slots)) {
+        const r = e.queue.turns[s];
+        if (r.id < 0) { continue; }
+        let freed = Math.maxI64(e.device.pages[s].length, reachRoom(e, Math.maxI64(e.lengths[s], r.request.prompt.length), r.request.limit - r.made, room));
+        if (!shortCand && s < e.queue.marks.length) { for (const m of e.queue.marks[s]) { freed += m.pages.length; } }
+        let minNs: i64 = 0;
+        if (e.queue.next[s] < 0) {
+            const remP = Math.maxI64(0, r.request.prompt.length - e.lengths[s]);
+            const stepNs = remP > 0 ? prefillStepNsFor(e.queue, Math.minI64(remP, rows)) : 0.0;
+            if (stepNs > 0.0) { minNs = i64(f64((remP + rows - 1) / rows) * stepNs); }
+        }
+        minList.push({ ns: minNs, pages: freed });
+        if (e.queue.decodeNs > 0.0) { maxList.push({ ns: minNs + i64(f64(Math.maxI64(0, r.request.limit - r.made)) * e.queue.decodeNs), pages: freed }); }
+    }
+    const waitedNs = Math.maxI64(0, now - t.since); const budget = Math.maxI64(0, limitNs - waitedNs);
+    const limitS = Math.maxI64(1, (limitNs + 999_999_999) / 1_000_000_000);
+    const m = scanRoom(minList, budget, deficit, needSlot);
+    if (!m.ok && m.etaNs > budget) {
+        const after = Math.minI64(30, Math.maxI64(1, (m.etaNs + 999_999_999) / 1_000_000_000));
+        return { reject: true, retryAfterS: after, reason: `${NO_ROOM}: room will not be free within ${limitS}s (retry after ${after}s)` };
+    }
+    if (waitedNs < limitNs) { return ok; }
+    const graceNs = Math.minI64(limitNs, QUEUE_NEAR_END_MAX_NS);
+    const x = scanRoom(maxList, graceNs, deficit, needSlot);
+    if (waitedNs < limitNs + graceNs && x.ok) { return ok; }
+    const after = Math.minI64(30, Math.maxI64(1, ((x.etaNs > 0 ? x.etaNs : limitNs) + 999_999_999) / 1_000_000_000));
+    return { reject: true, retryAfterS: after, reason: `${NO_ROOM}: waited ${Math.maxI64(1, waitedNs / 1_000_000_000)}s for KV cache or slot room (limit ${limitS}s; retry after ${after}s)` };
 }
 /** The fewest tokens of a shared start that get a mark of their own (Turn.base): a mark is 35 MB of a pool (Qwen4
  * 35B), and fewer tokens are read again in less than 0.1 s. */
@@ -1585,13 +1648,14 @@ const READ_SAID: i64 = 8192;
  * never stepped down for admission; a quick waiting request may step down one unanswered long prefill once (overdue).
  * One whose kept chat is in files that the system does not hold waits for them while those after it go on (near). */
 export function admit(e: mut Engine): void {
+    if (!hasAgedLong(e, Task.nanos())) { e.queue.passed = 0; }
     let far: Vec<i64> = [];
     for (const w of e.queue.waiting) { if (warming(w.id)) { far.push(w.id); } }
     let onlyQuick = false;
     while (true) {
         let eligible: Vec<Turn> = [];
         for (const w of e.queue.waiting) {
-            if (!far.includes(w.id) && (!onlyQuick || quickWaiting(e, w))) { eligible.push(w); }
+            if (!far.includes(w.id) && (!onlyQuick || shortPrompt(e, w))) { eligible.push(w); }
         }
         const line = quickFirst(e, eligible);
         if (line.length === 0) {
@@ -1614,21 +1678,18 @@ export function admit(e: mut Engine): void {
             }
         }
         const noSlot = slot < 0 || (e.device.stateCap < e.slots && e.device.freeStates.length === 0);
-        let waits = noSlot;
-        if (!waits && e.queue.turns.some(x => x.id >= 0)) {
-            const keptRoot = found.keep > 0 ? e.prefix.kept[found.at].pages : [];
-            waits = poolRoomLacks(e, e, t, found.keep, keptRoot);
-            for (const k of range(0, e.stages.length)) {
-                if (waits) { break; }
-                const keptStage = found.keep > 0 && k < e.prefix.kept[found.at].stages.length
-                    ? e.prefix.kept[found.at].stages[k].pages : [];
-                waits = poolRoomLacks(e, e.stages[k], t, found.keep, keptStage);
-            }
-        }
+        const waits = noSlot || (e.queue.turns.some(x => x.id >= 0) && turnPageDeficit(e, t, found) > 0);
         if (waits) {
-            const late = overdue(e, t);
+            const late = overdue(e, t, noSlot);
             if (late >= 0) { stepDown(e, late, false); continue; }
-            if (!noSlot && !quickWaiting(e, t)) { onlyQuick = true; continue; }
+            if (!noSlot && !shortPrompt(e, t)) {
+                const aged = Task.nanos() - t.since >= PASS_MOST;
+                if (!aged || (e.queue.passed ?? 0) < AGED_PASS_MAX) {
+                    far.push(t.id);
+                    onlyQuick = true;
+                    continue;
+                }
+            }
             return;
         }
         const inLine = e.queue.waiting;
@@ -1666,11 +1727,12 @@ export function admit(e: mut Engine): void {
             if (e.device.stateCap < e.slots) { releaseStateSlot(e, slot); }
             // It keeps its place in the line, and no other long prompt takes the room it waits for.
             e.queue.waiting = inLine;
-            const late = overdue(e, t);
+            const late = overdue(e, t, false);
             if (late >= 0) { stepDown(e, late, false); continue; }
             far.push(t.id); onlyQuick = true;
             continue;
         }
+        e.queue.passed = shortPrompt(e, t) && hasAgedLong(e, Task.nanos()) ? (e.queue.passed ?? 0) + 1 : 0;
         e.queue.taken += keep; e.queue.shared += Math.maxI64(most, keep);
         // A long prompt that reads much says what it could have gone on from: a kept chat's start (and its marks),
         // or a request that runs now (its chat is no kept one until it ends).
@@ -1690,6 +1752,8 @@ export function admit(e: mut Engine): void {
             );
         }
         let started = t; started.cached = keep; started.fresh = prompt.length - keep;
+        // Put kept-but-idle chats out first via roomAll when a short prompt needs free KV pages at once.
+        if (shortPrompt(e, t)) { roomAll(e, (Math.maxI64(1, started.fresh) + PAGE - 1) / PAGE); }
         // A long prompt that already waited PASS_MOST in line has paid its pass-over budget and is not stepped down again.
         if (!quick(e, started) && Task.nanos() - t.since >= PASS_MOST) { started.stepped += 1; }
         started.since = Task.nanos();

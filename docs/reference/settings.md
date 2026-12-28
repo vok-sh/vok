@@ -107,6 +107,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_DRAFT_TREE` | 0 turns off the draft of several continuations at once in speculative decoding. | serve |
 | `VOK_ALLOW_LOCAL_PATHS` | 1 lets a request to a server that listens beyond this computer name a model by a local path. A server on the loopback address always takes one. | serve |
 | `VOK_KV_RAM_GB` | Most host RAM, in GiB, for host-RAM KV sliding-window snapshots (0: up to the RAM floor; active KV pages offload to files). | serve |
+| `VOK_QUEUE_WAIT` | Maximum seconds a queued chat prompt waits for KV or slot room before HTTP 503 with Retry-After (0: off). | serve |
 | `VOK_KV_RAM_FLOOR_GB` | Minimum host RAM, in GiB, kept free for host-RAM KV snapshots (default 8; active KV pages offload to files). | serve |
 | `VOK_KV_SPILL_GB` | Deprecated alias for VOK_KV_RAM_GB. | serve |
 | `VOK_CLUSTER_NEXT` | Next peer address (`host:port`) in a multi-node pipeline-parallel inference ring. | serve |
