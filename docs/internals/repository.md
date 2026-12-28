@@ -14,7 +14,7 @@ The Vok monorepo is organized into strictly layered packages defined in `structu
 | `reverse` | A package may import only packages listed in its `depends` clause | `structure/packages` |
 | `private` | Cross-package imports may target only modules matching the target package's `public` globs (or white-box `mirrors`) | `structure/packages` |
 | `layer` | Files in a package's `layer` list may never reach files in its `never` list through any transitive import chain | `structure/packages` |
-| `cycle` | Package-level cycles, cross-package file cycles, and intra-package file cycles are forbidden | `structure/packages` |
+| `cycle` | Package-level cycles, cross-package file cycles, and intra-package file cycles are forbidden except explicit multi-file module rings declared in `structure/modules` (every listed file must exist, belong to one module, and take part in the ring; no globs) | `structure/packages`, `structure/modules` |
 | `concept` | Shared platform types and constructors may be declared or called only in their designated owner module | `structure/concepts` |
 | `legacy` | Retired syntax and API forms listed in `structure/legacy` may never be introduced | `structure/legacy` |
 | `duplicate` | Functions (3+ statements) and string literal tables (6+ items) may not be duplicated across or within packages | Token SHA-256 digest |
