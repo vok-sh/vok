@@ -6,8 +6,12 @@
 #   ci-cache.sh restore-passes ARCHIVE CACHE_DIR
 #   ci-cache.sh pack-passes BEGAN CACHE_DIR OUT_ARCHIVE
 #   ci-cache.sh merge-passes PREV_ARCHIVE PARTS_DIR OUT_ARCHIVE [MAX_AGE_MINUTES]
+#   ci-cache.sh prepare-build BEGAN CACHE_DIR
 #   ci-cache.sh prune-build BEGAN CACHE_DIR
 set -eu
+
+PRUNE_ENTRY_FOLDERS="compilers tools prebuilt libraries bare debug c components scripts doc-libraries rules lsp profile vm-entry profile-bin doc-ref release-python"
+PRUNE_FILE_FOLDERS="units functions clang thinlto imports structure notices packed kept costly vhtml fmt eval linux-exports node vscode text"
 
 is_fresh() {
     find "$1" -newer "$2" -print 2>/dev/null | grep -q .
@@ -94,6 +98,23 @@ prune_entry_folder() {
     done
 }
 
+prepare_build() {
+    began=$1 cache=$2
+    # Backdate restored build-cache entries past the 1-hour touch_stale/touchStale debounce so cache hits during
+    # this CI run refresh mtimes past BEGAN and survive prune_build, while genuinely unused entries stay stale.
+    # Leave python/, testdata/, and runtime/ untouched so their own retention rules stay accurate.
+    if [ -d "$cache" ]; then
+        stamp=$(date -u -d '2 hours ago' +%Y%m%d%H%M.%S 2>/dev/null || date -u -v-2H +%Y%m%d%H%M.%S)
+        for folder in runs $PRUNE_ENTRY_FOLDERS $PRUNE_FILE_FOLDERS; do
+            [ -d "$cache/$folder" ] || continue
+            find "$cache/$folder" \( -type f -o -type d \) -exec env TZ=UTC touch -t "$stamp" {} + 2>/dev/null || true
+        done
+    fi
+    # Set BEGAN 2 s in the past so immediate cache-hit touches are strictly newer even on 1-second filesystems.
+    began_stamp=$(date -u -d '2 seconds ago' +%Y%m%d%H%M.%S 2>/dev/null || date -u -v-2S +%Y%m%d%H%M.%S)
+    env TZ=UTC touch -t "$began_stamp" "$began"
+}
+
 prune_build() {
     began=$1 cache=$2
     [ -e "$began" ] && [ -d "$cache" ] || return 0
@@ -119,11 +140,15 @@ prune_build() {
         done
     fi
     # Keep only entries created or touched during this build.
-    for folder in compilers tools prebuilt libraries bare debug c components scripts doc-libraries rules lsp profile vm-entry profile-bin doc-ref release-python; do
+    for folder in $PRUNE_ENTRY_FOLDERS; do
         prune_entry_folder "$cache/$folder" "$began"
     done
+    if [ -d "$cache/libraries/stamps" ]; then
+        find "$cache/libraries/stamps" -type f ! -newer "$began" -delete
+        find "$cache/libraries/stamps" -mindepth 1 -type d -empty -delete
+    fi
     # Keep only individual compiled units/objects created or touched during this build.
-    for folder in units functions clang thinlto imports structure notices packed kept costly vhtml fmt eval linux-exports node vscode text; do
+    for folder in $PRUNE_FILE_FOLDERS; do
         [ -d "$cache/$folder" ] || continue
         find "$cache/$folder" -type f ! -newer "$began" -delete
         find "$cache/$folder" -mindepth 1 -type d -empty -delete
@@ -170,10 +195,13 @@ case "$cmd" in
     (merge-passes)
         [ $# -eq 4 ] || [ $# -eq 5 ] || { echo "usage: ci-cache.sh merge-passes PREV_ARCHIVE PARTS_DIR OUT_ARCHIVE [MAX_AGE_MINUTES]" >&2; exit 2; }
         merge_passes "$2" "$3" "$4" "${5:-2880}" ;;
+    (prepare-build)
+        [ $# -eq 3 ] || { echo "usage: ci-cache.sh prepare-build BEGAN CACHE_DIR" >&2; exit 2; }
+        prepare_build "$2" "$3" ;;
     (prune-build)
         [ $# -eq 3 ] || { echo "usage: ci-cache.sh prune-build BEGAN CACHE_DIR" >&2; exit 2; }
         prune_build "$2" "$3" ;;
     (*)
-        echo "usage: ci-cache.sh restore-passes|pack-passes|merge-passes|prune-build ..." >&2
+        echo "usage: ci-cache.sh restore-passes|pack-passes|merge-passes|prepare-build|prune-build ..." >&2
         exit 2 ;;
 esac
