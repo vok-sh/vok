@@ -775,6 +775,133 @@ function fmaPlans(background: bool, limit: i64): Vec<Vec<i64>> {
     };
     return all.filter(p => bytes(p[0], p[2]) + bytes(p[1], p[2]) <= limit);
 }
+/** Launches one matmul plan `choice` into `dest` (vendor BLAS when `choice === options`, else the whole-tile MMA/FMA
+ * kernel plus an optional smaller-tile tail launch for partial last waves). */
+function launchMatmulChoice(
+    gpu: Gpu, choice: i64, dest: Buffer, options: i64, cores: bool,
+    plans: Vec<MmaPlan>, fma: Vec<Vec<i64>>, kinds: Vec<i64>, layout: Vec<bool>, chain: ChainArgs,
+    inputs: Vec<Buffer>, scales: Vec<u64>, strides: Vec<u64>, fa: Tensor, fb: Tensor,
+    castA: bool, castB: bool, compute: i64, input: string, output: string,
+    batches: i64, m: i64, k: i64, ka: i64, n: i64, transposeA: bool, transposeB: bool
+): void {
+    if (choice === options) {
+        gpu.vendorMatmul(dest, inputs[0], inputs[1], input, output, m, k, n, transposeA, transposeB);
+        return;
+    }
+    const everyTail = choice > options; const c = everyTail ? choice - options - 1 : choice;
+    // Plan c, and the plan of the smallest tile (64 x 64 on the matrix cores, 32 x 32 else) for the parts.
+    let pc = plans[0]; let fc = fma[0]; let pp = plans[0]; let fp = fma[0];
+    if (cores) {
+        pc = plans[c];
+        for (const q of plans) {
+            if (q.rows === 64 && q.wide === 64 && q.castA === pc.castA && q.castB === pc.castB) { pp = q; }
+        }
+    }
+    else { fc = fma[c]; for (const q of fma) { if (q[0] === 32) { fp = q; } } }
+    const whole = productPlan(gpu, cores, pc, fc, kinds, layout, chain);
+    let buffers = [dest]; for (const v of inputs) { buffers.push(v); }
+    let first: Vec<Tensor> = [];
+    if (cores && castA && !pc.castA) {
+        first.push(fa.cast(compute));
+        buffers[1] = first[first.length - 1].buffer();
+    }
+    if (cores && castB && !pc.castB) {
+        first.push(fb.cast(compute));
+        buffers[2] = first[first.length - 1].buffer();
+    }
+    const tiles = (n + whole.wide - 1) / whole.wide; const per = (m + whole.rows - 1) / whole.rows * tiles;
+    // The product's operations, shared by the whole tiles' launch and its tail's by their tiles.
+    const ops = 2 * batches * m * k * n;
+    // A last wave that fills at most half the GPU (any partial one with everyTail) runs its tiles in parts of the
+    // smallest tile, on more workgroups: each sum is the same, in the same order.
+    let small = fp[0]; let wideSmall = fp[1]; if (cores) { small = pp.rows; wideSmall = pp.wide; }
+    let tail: i64 = 0;
+    if (batches === 1 && (whole.rows > small || whole.wide > wideSmall)) {
+        const slots = gpu.slots(whole.kernel, whole.threads);
+        if (slots > 0 && per > slots && (everyTail || 2 * (per % slots) <= slots)) { tail = per % slots; }
+    }
+    gpu.work(ops - ops / (batches * per) * tail, 0);
+    gpu.launch(
+        whole.kernel,
+        batches * per - tail,
+        whole.threads,
+        productArguments(buffers, scales, [m, ka, n, tiles, per, 0, per, 1, 1], strides, chain.scalars)
+    )!;
+    if (tail > 0) {
+        const part = productPlan(gpu, cores, pp, fp, kinds, layout, chain);
+        gpu.work(ops / (batches * per) * tail, 0);
+        const sr = whole.rows / part.rows; const sc = whole.wide / part.wide;
+        gpu.launch(
+            part.kernel,
+            tail * sr * sc,
+            part.threads,
+            productArguments(
+                buffers, scales, [m, ka, n, tiles, per, per - tail, tail * sr * sc, sr, sc], strides, chain.scalars
+            )
+        )!;
+    }
+}
+/** Picks the matmul plan choice to launch (tuned or cached via `gpu.tuned`/`gpu.tune` when >= 1M MACs and memory
+ * fits, otherwise the leanest plan that avoids extra casts). */
+function pickMatmulChoice(
+    gpu: Gpu, out: Buffer, into: Option<Buffer>, size: i64, options: i64, cores: bool, plans: Vec<MmaPlan>,
+    da: i64, db: i64, castA: bool, castB: bool, batches: i64, m: i64, k: i64, n: i64,
+    transposeA: bool, transposeB: bool, bbatch: i64, blas: bool, glu: bool, patch: Vec<i64>,
+    run: (choice: i64, dest: Buffer) => void
+): i64 {
+    let choices: Vec<i64> = []; for (const j of range(0, options)) { choices.push(j); }
+    if (blas) { choices.push(options); }
+    // A last wave that fills more than half the GPU may end sooner in parts (2048x4096x11008 on 80 SMs) or later
+    // (x11264): the tuner measures both. One batch only, as the parts run.
+    if (batches === 1) { for (const j of range(0, options)) { choices.push(options + 1 + j); } }
+    // Below about 1M multiply-adds the tile does not matter: no tuning runs.
+    let choice = choices[0];
+    // A trial does not write `into`: its kernel may read what it writes (an update in place), so it takes a second
+    // output; and a plan of the cores that does not convert an F32 input in its kernel takes a copy of it first. Where
+    // those do not fit now (LTX's QKV of 54k rows on 16 GB; a new shape on a card its models fill), no trial runs:
+    // the product takes a plan without a copy and is measured by a later one that finds the room.
+    let extra: i64 = into === undefined ? 0 : size; let lean = choices[0];
+    if (cores) {
+        if (castA) { extra += 2 * batches * m * k; }
+        if (castB) { extra += 2 * (bbatch > 0 ? batches : 1) * k * n; }
+        for (const c of range(0, options)) {
+            if (plans[c].castA === castA && plans[c].castB === castB) { lean = c; break; }
+        }
+    }
+    choice = lean;
+    if (f64(batches) * f64(m) * f64(k) * f64(n) >= 1048576) {
+        // The rows by tunedRows, and m % 8 (the copies' width): a new row count takes its neighbors' choice.
+        const key = `matmul ${cores} ${da} ${db} ${castA} ${castB} ${batches} ${tunedRows(m)}/${m % 8 === 0}/${choices.length} ${k} ${n}`
+            +" " + `${transposeA}` + " " + `${transposeB}` + " " + `${bbatch}` + " " + `${blas}` + (
+                glu ? " glu" : ""
+            ) + (
+                patch.length > 0 ? ` patch${keyOf(patch)}` : ""
+            );
+        // A choice measured before needs no trial: only the copy its own plan takes of an F32 input, where it takes
+        // one. The card was asked for the trials' room before the kept choice was looked up: each product of a card
+        // its models fill asked the driver, collected, and ran the plan without a copy whatever was measured.
+        const known = gpu.tuned(key, choices);
+        let needs = extra;
+        if (known !== undefined) {
+            needs = 0;
+            const p = known > options ? known - options - 1 : known;
+            if (cores && known !== options) {
+                if (castA && !plans[p].castA) { needs += 2 * batches * m * k; }
+                if (castB && !plans[p].castB) { needs += 2 * (bbatch > 0 ? batches : 1) * k * n; }
+            }
+        }
+        let room = true; try { room = needs === 0 || gpu.fits(needs); } catch { room = false; }
+        if (room && known !== undefined) { choice = known; }
+        else if (room) {
+            choice = gpu.tune(key, choices, (c: i64): void => {
+                let dest = out;
+                if (into !== undefined) { dest = gpu.bytes(size)!; }
+                run(c, dest);
+            });
+        }
+    }
+    return choice;
+}
 /** C (batches of m x n) = A times B on a GPU, either read transposed: A is
  * batches of (m, k), or (k, m) when transposeA; B (k, n), or (n, k) when
  * transposeB, one for every batch when it has two axes. F16 or BF16 operands of one
@@ -981,116 +1108,17 @@ export function matmulGpu(
         && output !== "";
     // Choice c is plan c of the matrix cores or of the FMA kernel.
     const kinds = [da, db, dc]; const layout = [alongA, alongB, wideA, wideB];
-    // Choice options + 1 + c is plan c with every partial last wave in parts (see below).
+    // Choice options + 1 + c is plan c with every partial last wave in parts (see launchMatmulChoice).
     const run = (choice: i64, dest: Buffer): void => {
-        if (choice === options) {
-            gpu.vendorMatmul(dest, inputs[0], inputs[1], input, output, m, k, n, transposeA, transposeB);
-            return;
-        }
-        const everyTail = choice > options; const c = everyTail ? choice - options - 1 : choice;
-        // Plan c, and the plan of the smallest tile (64 x 64 on the matrix cores, 32 x 32 else) for the parts.
-        let pc = plans[0]; let fc = fma[0]; let pp = plans[0]; let fp = fma[0];
-        if (cores) {
-            pc = plans[c];
-            for (const q of plans) {
-                if (q.rows === 64 && q.wide === 64 && q.castA === pc.castA && q.castB === pc.castB) { pp = q; }
-            }
-        }
-        else { fc = fma[c]; for (const q of fma) { if (q[0] === 32) { fp = q; } } }
-        const whole = productPlan(gpu, cores, pc, fc, kinds, layout, chain);
-        let buffers = [dest]; for (const v of inputs) { buffers.push(v); }
-        let first: Vec<Tensor> = [];
-        if (cores && castA && !pc.castA) {
-            first.push(fa.cast(compute));
-            buffers[1] = first[first.length - 1].buffer();
-        }
-        if (cores && castB && !pc.castB) {
-            first.push(fb.cast(compute));
-            buffers[2] = first[first.length - 1].buffer();
-        }
-        const tiles = (n + whole.wide - 1) / whole.wide; const per = (m + whole.rows - 1) / whole.rows * tiles;
-        // The product's operations, shared by the whole tiles' launch and its tail's by their tiles.
-        const ops = 2 * batches * m * k * n;
-        // A last wave that fills at most half the GPU (any partial one with everyTail) runs its tiles in parts of the
-        // smallest tile, on more workgroups: each sum is the same, in the same order.
-        let small = fp[0]; let wideSmall = fp[1]; if (cores) { small = pp.rows; wideSmall = pp.wide; }
-        let tail: i64 = 0;
-        if (batches === 1 && (whole.rows > small || whole.wide > wideSmall)) {
-            const slots = gpu.slots(whole.kernel, whole.threads);
-            if (slots > 0 && per > slots && (everyTail || 2 * (per % slots) <= slots)) { tail = per % slots; }
-        }
-        gpu.work(ops - ops / (batches * per) * tail, 0);
-        gpu.launch(
-            whole.kernel,
-            batches * per - tail,
-            whole.threads,
-            productArguments(buffers, scales, [m, ka, n, tiles, per, 0, per, 1, 1], strides, chain.scalars)
-        )!;
-        if (tail > 0) {
-            const part = productPlan(gpu, cores, pp, fp, kinds, layout, chain);
-            gpu.work(ops / (batches * per) * tail, 0);
-            const sr = whole.rows / part.rows; const sc = whole.wide / part.wide;
-            gpu.launch(
-                part.kernel,
-                tail * sr * sc,
-                part.threads,
-                productArguments(
-                    buffers, scales, [m, ka, n, tiles, per, per - tail, tail * sr * sc, sr, sc], strides, chain.scalars
-                )
-            )!;
-        }
+        launchMatmulChoice(
+            gpu, choice, dest, options, cores, plans, fma, kinds, layout, chain, inputs, scales, strides,
+            fa, fb, castA, castB, compute, input, output, batches, m, k, ka, n, transposeA, transposeB
+        );
     };
-    let choices: Vec<i64> = []; for (const j of range(0, options)) { choices.push(j); }
-    if (blas) { choices.push(options); }
-    // A last wave that fills more than half the GPU may end sooner in parts (2048x4096x11008 on 80 SMs) or later
-    // (x11264): the tuner measures both. One batch only, as the parts run.
-    if (batches === 1) { for (const j of range(0, options)) { choices.push(options + 1 + j); } }
-    // Below about 1M multiply-adds the tile does not matter: no tuning runs.
-    let choice = choices[0];
-    // A trial does not write `into`: its kernel may read what it writes (an update in place), so it takes a second
-    // output; and a plan of the cores that does not convert an F32 input in its kernel takes a copy of it first. Where
-    // those do not fit now (LTX's QKV of 54k rows on 16 GB; a new shape on a card its models fill), no trial runs:
-    // the product takes a plan without a copy and is measured by a later one that finds the room.
-    let extra: i64 = into === undefined ? 0 : size; let lean = choices[0];
-    if (cores) {
-        if (castA) { extra += 2 * batches * m * k; }
-        if (castB) { extra += 2 * (bbatch > 0 ? batches : 1) * k * n; }
-        for (const c of range(0, options)) {
-            if (plans[c].castA === castA && plans[c].castB === castB) { lean = c; break; }
-        }
-    }
-    choice = lean;
-    if (f64(batches) * f64(m) * f64(k) * f64(n) >= 1048576) {
-        // The rows by tunedRows, and m % 8 (the copies' width): a new row count takes its neighbors' choice.
-        const key = `matmul ${cores} ${da} ${db} ${castA} ${castB} ${batches} ${tunedRows(m)}/${m % 8 === 0}/${choices.length} ${k} ${n}`
-            +" " + `${transposeA}` + " " + `${transposeB}` + " " + `${bbatch}` + " " + `${blas}` + (
-                glu ? " glu" : ""
-            ) + (
-                patch.length > 0 ? ` patch${keyOf(patch)}` : ""
-            );
-        // A choice measured before needs no trial: only the copy its own plan takes of an F32 input, where it takes
-        // one. The card was asked for the trials' room before the kept choice was looked up: each product of a card
-        // its models fill asked the driver, collected, and ran the plan without a copy whatever was measured.
-        const known = gpu.tuned(key, choices);
-        let needs = extra;
-        if (known !== undefined) {
-            needs = 0;
-            const p = known > options ? known - options - 1 : known;
-            if (cores && known !== options) {
-                if (castA && !plans[p].castA) { needs += 2 * batches * m * k; }
-                if (castB && !plans[p].castB) { needs += 2 * (bbatch > 0 ? batches : 1) * k * n; }
-            }
-        }
-        let room = true; try { room = needs === 0 || gpu.fits(needs); } catch { room = false; }
-        if (room && known !== undefined) { choice = known; }
-        else if (room) {
-            choice = gpu.tune(key, choices, (c: i64): void => {
-                let dest = out;
-                if (into !== undefined) { dest = gpu.bytes(size)!; }
-                run(c, dest);
-            });
-        }
-    }
+    const choice = pickMatmulChoice(
+        gpu, out, into, size, options, cores, plans, da, db, castA, castB, batches, m, k, n,
+        transposeA, transposeB, bbatch, blas, glu, patch, run
+    );
     run(choice, out);
     return placed(shape, gpu, out, dc);
 }
