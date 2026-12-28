@@ -1,0 +1,395 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// db/server/copy.vok: PostgreSQL COPY IN and COPY OUT framing, staging, batching, and streaming.
+import {DbError, dbError, ErrorKind, hasReason, COPY_UNSTREAMED} from "@vok/model/error";
+import {wireText, readyFor, status, rowDescriptionWorkBytes, errorResponse} from "../pg/wire.vok";
+import * as PgWire from "vok/sql/postgres";
+import {writeMessage, commandComplete} from "vok/sql/postgres";
+import {Stream, ready, READ} from "vok/system";
+import * as Memory from "vok/memory";
+import {Value} from "@vok/model/value";
+import {Statement} from "@vok/model/sql/ast";
+import {statement} from "@vok/model/sql/ast";
+import {parse, parseIn} from "@vok/model/sql/parse";
+import {foldQuoted} from "@vok/model/sql/lex";
+import {connection} from "../sql/session.vok";
+import {StoredStatement} from "../sql/exec/stored.vok";
+import {Rows} from "@vok/model/sql/batch";
+import {render} from "@vok/model/sql/types/types";
+import {writeU16BE, unsigned} from "vok/text";
+import {writer} from "@vok/model/core/parquet";
+import {CopyFormat, copyLine, copyRowWorkBytes, COPY_BATCH} from "../sql/copy.vok";
+import {Server, admitPgOutput} from "./actor.vok";
+import {
+    resetPgCancellation, requirePgActive, syncWireDialect, parents, reply, sendPgOutput
+} from "./durability.vok";
+import {closeCopyInput, closeStatement, copyStatement} from "../pg/session.vok";
+import {runStatement} from "./statement.vok";
+
+/** Sends COPY data: to the file of the statement (the server's files directory) or as CopyData. */
+export function copySink(s: mut Server, slot: i64, fmt: CopyFormat, data: bytes, out: mut bytes): bool throws DbError {
+    if (data.length === 0) { return true; }
+    if (fmt.target !== "") {
+        const dir = s.e.files;
+        if (dir !== undefined) {
+            try { dir.appendFile(fmt.target, data); } catch (error) {
+                throw dbError({ kind: "io" }, `COPY file write failed: ${error.reason()}`);
+            }
+            return true;
+        } else { throw dbError({ kind: "permission" }, "no files directory"); }
+    }
+    let step = s.policy.pageBytes / 2; if (step < 1) { step = 1; } let at: i64 = 0;
+    while (at < data.length) {
+        let end = at + step;
+        if (end > data.length) { end = data.length; }
+        admitPgOutput(s, slot, out, end - at);
+        writeMessage(out, PgWire.COPY_DATA, data.slice(at, end));
+        if (out.length >= s.policy.pageBytes) { sendPgOutput(s, slot, out); }
+        at = end;
+    }
+    return true;
+}
+/** The Parquet rows of one delivery batch: buffered by the writer, a row group at a time. */
+export function copyRows(
+    s: mut Server, slot: i64, rows: Vec<Vec<Value>>, fmt: CopyFormat, out: mut bytes
+): bool throws DbError {
+    const reference = fmt.writer!;
+    let file = Memory.load(reference);
+    let data: Option<bytes> = undefined;
+    let failure: Option<string> = undefined;
+    try { data = file.add(rows); } catch (message) { failure = message; } finally { Memory.store(reference, file); }
+    if (failure !== undefined) { throw dbError({ kind: "invalid" }, failure); }
+    return copySink(s, slot, fmt, data!, out);
+}
+/** The end of a Parquet COPY: the last row group and the footer. */
+export function copyFinish(s: mut Server, slot: i64, fmt: CopyFormat, out: mut bytes): bool throws DbError {
+    const reference = fmt.writer!;
+    let file = Memory.load(reference);
+    let data: Option<bytes> = undefined;
+    let failure: Option<string> = undefined;
+    try { data = file.finish(); } catch (message) { failure = message; } finally { Memory.store(reference, file); }
+    if (failure !== undefined) { throw dbError({ kind: "invalid" }, failure); }
+    return copySink(s, slot, fmt, data!, out);
+}
+export function copyHeader(s: mut Server, slot: i64, rows: Rows, fmt: mut CopyFormat, out: mut bytes): bool throws DbError {
+    if (fmt.parquet) {
+        let bound = s.policy.memory / 8;
+        if (bound > 16777216) { bound = 16777216; }
+        if (bound < 65536) { bound = 65536; }
+        const file = writer(rows.columns, rows.types, 65536, bound).mapErr(e => dbError({ kind: "invalid" }, e));
+        fmt.writer = Memory.create(file);
+    }
+    if (fmt.target !== "") {
+        const dir = s.e.files;
+        if (dir !== undefined) {
+            parents(dir, fmt.target);
+            try { dir.writeFile(fmt.target, b""); } catch (error) {
+                throw dbError({ kind: "io" }, `COPY file create failed: ${error.reason()}`);
+            }
+        } else { throw dbError({ kind: "permission" }, "no files directory"); }
+    } else {
+        admitPgOutput(s, slot, out, s.policy.pageBytes);
+        let response = b"";
+        let code = 0u;
+        if (fmt.parquet) { code = 1u; }
+        response.push(code);
+        writeU16BE(response, unsigned(rows.columns.length, 16));
+        for (const column of rows.columns) { writeU16BE(response, code); }
+        writeMessage(out, PgWire.COPY_OUT_RESPONSE, response);
+    }
+    if (fmt.header && !fmt.parquet) {
+        const work = rowDescriptionWorkBytes(rows, s.policy.memory);
+        admitPgOutput(s, slot, out, work);
+        let names: Vec<Option<string>>= [];
+        for (const column of rows.columns) { names.push(column); }
+        let line = b"";
+        copyLine(line, names, fmt);
+        copySink(s, slot, fmt, line, out);
+    }
+    return true;
+}
+export function copyRow(s: mut Server, slot: i64, row: Vec<Value>, fmt: CopyFormat, out: mut bytes): bool throws DbError {
+    syncWireDialect(s, slot);
+    const wire = s.clients[slot].wire[0];
+    const work = copyRowWorkBytes(row, fmt, wire, s.policy.memory);
+    admitPgOutput(s, slot, out, work);
+    let texts: Vec<Option<string>>= [];
+    for (const value of row) { texts.push(render(value, "", wire)); }
+    let line = b"";
+    copyLine(line, texts, fmt);
+    copySink(s, slot, fmt, line, out);
+    return true;
+}
+/** A ReadyForQuery message: the tag, the length and the status. */
+export const READY_FOR_QUERY_BYTES: i64 = 6;
+/** COPY FROM: STDIN asks the client for the data; a file of the server's files directory is read at once, as if the client
+ * had sent it. False after an error or once the data is loaded (as copyStatement: the reply is on OUT). */
+export function copyFrom(s: mut Server, slot: i64, sql: string, st: Statement, out: mut bytes): bool {
+    if (st.name === "") { return copyStatement(s, slot, sql, st, out); }
+    const dialect = s.clients[slot].conn.dialect;
+    if (!s.clients[slot].conn.superuser(s.e)) {
+        errorResponse(
+            out, dialect, dbError({ kind: "permission" }, "must be superuser to COPY from a file of the server")
+        );
+        return false;
+    }
+    const dir = s.e.files;
+    if (dir === undefined) {
+        errorResponse(
+            out,
+            dialect,
+            dbError(
+                { kind: "permission" }, "no files directory: start the server with --files DIR to COPY from a file"
+            )
+        );
+        return false;
+    } else {
+        let file: Stream;
+        try { file = dir.open(st.name, READ); } catch (error) {
+            errorResponse(
+                out,
+                dialect,
+                dbError({ kind: "io" }, `could not open file "${st.name}" for reading: ${error.reason()}`)
+            );
+            return false;
+        }
+        let input = st;
+        input.name = "";
+        let prompt = b"";
+        copyStatement(s, slot, sql, input, prompt);
+        // The statement awaits its data (copying) unless the prompt is an error.
+        if (s.clients[slot].copying.length === 0) { file.dispose(); out += prompt; return false; }
+        // The file is read a batch at a time, each loaded as it arrives, as a client's frames are: the whole
+        // file as one frame was parsed after CopyDone, and each batch cut from it copied the rest (4M rows:
+        // 8.2 s, the same rows from a client 2.8 s). A text file is not read here: its parse threads read it,
+        // a range each (CopyInput.nextRanges), and each batch loads the next range.
+        let ranged = copyRanges(s, slot, st.name, file);
+        while (s.clients[slot].copying.length > 0 && s.clients[slot].copyError === undefined) {
+            if (ranged) {
+                const owner = s.clients[slot].copyInput!;
+                if (!Memory.load(owner).ready()) {
+                    // A statement that reads no stream (COPY_UNSTREAMED, before any range) takes the file read here.
+                    if (Memory.load(owner).streaming) { break; }
+                    let unranged = Memory.load(owner);
+                    unranged.file = undefined;
+                    Memory.store(owner, unranged);
+                    ranged = false;
+                    continue;
+                }
+                try { copyBatch(s, slot); } catch (error) { copyAbandon(s, slot); s.clients[slot].copyError = error; }
+                continue;
+            }
+            let batch: Option<bytes> = undefined;
+            try { batch = file.read(COPY_BATCH); } catch (error) {
+                s.clients[slot].copyError = dbError(
+                    { kind: "io" }, `could not read file "${st.name}": ${error.reason()}`
+                );
+            }
+            if (batch !== undefined) {
+                const data = batch;
+                if (data.length === 0) { break; }
+                copyData(s, slot, data, [0, data.length], out);
+            }
+        }
+        file.dispose();
+        copyMessage(s, slot, PgWire.COPY_DONE, b"", out);
+        // CopyDone ends with a ReadyForQuery; the statement loop sends its own when the unit is done.
+        out = out.slice(0, out.length - READY_FOR_QUERY_BYTES);
+        return false;
+    }
+}
+/** Whether the COPY input of SLOT reads server file NAME (FILE, opened) in ranges on its parse threads: a streaming input
+ * in text format (CopyInput.nextRanges). CSV, whose quotes hide record ends, and binary are read on this thread. */
+export function copyRanges(s: mut Server, slot: i64, name: string, file: Stream): bool {
+    const owner = s.clients[slot].copyInput;
+    if (owner === undefined) { return false; } else {
+        const asked = Memory.load(owner);
+        if (!asked.streaming || asked.reader.fmt.csv || asked.reader.fmt.binary) { return false; }
+        // A file that cannot be read leaves the input as it was. Its size is read first: nothing waits while the box is held.
+        let size: i64 = 0;
+        try { size = file.info().size; } catch { return false; }
+        let input = Memory.take(owner);
+        input.file = {directory: s.options.files, name: name, size: size, next: 0};
+        Memory.store(owner, input);
+        return true;
+    }
+}
+/** CopyData bodies, the ranges SPANS of DATA in order, into the COPY input. */
+export function copyData(s: mut Server, slot: i64, data: bytes, spans: Vec<i64>, out: mut bytes): void {
+    if (s.clients[slot].copying.length === 0) { return; }
+    try { requirePgActive(s, slot); } catch (error) { failCopy(s, slot, error, out); return; }
+    // Taken, not loaded: a loaded copy shares the input's page buffer, which every append would then copy.
+    if (s.clients[slot].copyError !== undefined) { return; }
+    const owner = s.clients[slot].copyInput!;
+    let input = Memory.take(owner);
+    let appended: Option<DbError> = undefined;
+    try {
+        for (const k of range(0, spans.length / 2)) {
+            input.appendRange(data, spans[2 * k], spans[2 * k + 1]);
+        }
+    } catch (error) { appended = error; } finally { Memory.store(owner, input); }
+    if (appended !== undefined) { s.clients[slot].copyError = appended; }
+    if (s.clients[slot].copyError === undefined && Memory.load(owner).ready()) {
+        try { copyBatch(s, slot); } catch (error) { copyAbandon(s, slot);
+                s.clients[slot].copyError = error; }
+    }
+}
+/** CopyData, CopyDone or CopyFail of a COPY FROM STDIN; outside one they are ignored. */
+export function copyMessage(s: mut Server, slot: i64, tag: u64, body: bytes, out: mut bytes): void {
+    if (tag === PgWire.COPY_DATA) { copyData(s, slot, body, [0, body.length], out); return; }
+    if (s.clients[slot].copying.length === 0) { return; }
+    try { requirePgActive(s, slot); } catch (error) { failCopy(s, slot, error, out); return; }
+    if (tag === PgWire.COPY_FAIL) {
+        failCopy(
+            s, slot, dbError({ kind: "cancelled" }, `COPY from stdin failed: ${wireText(body, 0)!.value}`), out
+        );
+        return;
+    }
+    if (s.clients[slot].copyError !== undefined) {
+        const error = s.clients[slot].copyError!;
+        failCopy(s, slot, error, out);
+        return;
+    }
+    const st = s.clients[slot].copying[0];
+    let input = Memory.load(s.clients[slot].copyInput!);
+    let sealFailure: Option<DbError> = undefined;
+    try { input.seal(); } catch (error) { sealFailure = error; } finally {
+        s.clients[slot].copyInput = Memory.create(input);
+    }
+    if (sealFailure !== undefined) { failCopy(s, slot, sealFailure, out); return; }
+    // The rows of the batches loaded as they came (copyBatch), and whether their transaction is the server's to commit.
+    const loaded = input.rows; let began = input.began;
+    s.clients[slot].conn.copied = s.clients[slot].copyInput;
+    s.clients[slot].copyInput = undefined;
+    s.clients[slot].copying = [];
+    const sql = s.clients[slot].conn.sql;
+    let ran: Option<StoredStatement> = undefined;
+    let runFailure: Option<DbError> = undefined;
+    try { ran = runStatement(s, slot, sql, "", st, [], []); } catch (runError) { runFailure = runError; }
+    let cleanFailure: Option<DbError> = undefined;
+    try { s.clients[slot].conn.closeCopied(); } catch (cleanError) { cleanFailure = cleanError; }
+    if (cleanFailure !== undefined) {
+        const error = cleanFailure;
+        s.clients[slot].conn.leak(`COPY input cleanup failed: ${error.message}`);
+        errorResponse(out, s.clients[slot].conn.dialect, error);
+    }
+    if (runFailure !== undefined) { errorResponse(out, s.clients[slot].conn.dialect, runFailure); }
+    else {
+        let owned = ran!; const affected = loaded + owned.rows.affected;
+        if (s.clients[slot].conn.blocked !== "") {
+            s.e.abandon(s.clients[slot].conn.tx);
+            s.clients[slot].conn.blocked = "";
+            if (s.clients[slot].conn.explicit) { s.clients[slot].conn.aborted = true; }
+            errorResponse(
+                out,
+                s.clients[slot].conn.dialect,
+                dbError({ kind: "lock" }, "could not obtain lock: another transaction holds it")
+            );
+        }
+        else {
+            let closed: Option<DbError> = undefined;
+            try { closeStatement(s, owned); } catch (closeError) { closed = closeError; }
+            if (closed !== undefined) { errorResponse(out, s.clients[slot].conn.dialect, closed); }
+            else if (cleanFailure === undefined) {
+                let doneFailure: Option<DbError> = undefined;
+                if (began) {
+                    began = false;
+                    try { copyControl(s, slot, "COMMIT"); } catch (done) { doneFailure = done; }
+                }
+                if (doneFailure !== undefined) {
+                    errorResponse(out, s.clients[slot].conn.dialect, doneFailure);
+                } else { commandComplete(out, `COPY ${affected}`); }
+            }
+        }
+    }
+    // A failed load ends the transaction the server opened for it.
+    if (began) { copyRollback(s, slot); }
+    resetPgCancellation(s, slot); readyFor(out, status(s.clients[slot].conn));
+}
+/** Runs SQL (BEGIN, COMMIT or ROLLBACK) for the transaction of a streaming COPY that the client did not open. */
+export function copyControl(s: mut Server, slot: i64, sql: string): bool throws DbError {
+    // The COPY's text stays the session's: its next run reads it.
+    const copySql = s.clients[slot].conn.sql;
+    try {
+        const statements = parseIn(foldQuoted(sql, s.clients[slot].conn.dialect.name), s.clients[slot].conn.dialect.name)
+            .mapErr(message => dbError(ErrorKind.internal(), message));
+        let owned = runStatement(s, slot, sql, "", statements[0], [], []);
+        return closeStatement(s, owned);
+    } finally {
+        s.clients[slot].conn.sql = copySql;
+    }
+}
+/** Loads the frames a streaming COPY input holds now (CopyInput.ready) as a run of its statement, staged for the COMMIT
+ * of the transaction (Conn.staged), which the server opens when the client has none; CopyDone loads the rest and
+ * commits them as one group. A statement that would read them by rows reads nothing (COPY_UNSTREAMED): the input then
+ * stops streaming, and CopyDone loads all it holds as one statement. */
+export function copyBatch(s: mut Server, slot: i64): bool throws DbError {
+    const owner = s.clients[slot].copyInput!;
+    if (!s.clients[slot].conn.explicit) {
+        copyControl(s, slot, "BEGIN");
+        let input = Memory.load(owner);
+        input.began = true;
+        Memory.store(owner, input);
+    }
+    const st = s.clients[slot].copying[0];
+    const sql = s.clients[slot].conn.sql;
+    s.clients[slot].conn.copied = s.clients[slot].copyInput;
+    let ran: Option<StoredStatement> = undefined;
+    try {
+        ran = runStatement(s, slot, sql, "", st, [], []);
+    } catch (error) {
+        s.clients[slot].conn.copied = undefined;
+        if (!hasReason(error, COPY_UNSTREAMED)) { throw error; }
+        // Nothing was read: the statement's error leaves the transaction as it was.
+        s.clients[slot].conn.aborted = false;
+        let input = Memory.load(owner);
+        input.streaming = false;
+        const opened = input.began && input.rows === 0;
+        if (opened) { input.began = false; }
+        Memory.store(owner, input);
+        if (opened) { copyControl(s, slot, "ROLLBACK"); } return true;
+    }
+    s.clients[slot].conn.copied = undefined;
+    let owned = ran!;
+    if (s.clients[slot].conn.blocked !== "") {
+        s.e.abandon(s.clients[slot].conn.tx);
+        s.clients[slot].conn.blocked = "";
+        s.clients[slot].conn.aborted = true;
+        closeStatement(s, owned);
+        throw dbError({ kind: "lock" }, "could not obtain lock: another transaction holds it");
+    }
+    let input = Memory.load(owner);
+    input.rows += owned.rows.affected;
+    Memory.store(owner, input);
+    return closeStatement(s, owned);
+}
+/** Rolls back the transaction the server opened for a streaming COPY. A rollback that fails leaves that transaction
+ * with the connection, which then closes (Conn.leak): the failure was dropped, and the next statement ran in it. */
+export function copyRollback(s: mut Server, slot: i64): void {
+    try { copyControl(s, slot, "ROLLBACK"); } catch (error) {
+        s.clients[slot].conn.leak(`COPY transaction rollback failed: ${error.message}`);
+    }
+}
+/** Ends the transaction the server opened for a streaming COPY that failed. */
+export function copyAbandon(s: mut Server, slot: i64): void {
+    if (s.clients[slot].copyInput === undefined) { return; }
+    const owner = s.clients[slot].copyInput!;
+    let input = Memory.load(owner);
+    if (!input.began) { return; }
+    input.began = false;
+    Memory.store(owner, input);
+    copyRollback(s, slot);
+}
+export function failCopy(s: mut Server, slot: i64, error: DbError, out: mut bytes): void {
+    copyAbandon(s, slot);
+    s.clients[slot].copying = [];
+    s.clients[slot].copyError = undefined;
+    try { closeCopyInput(s, slot); } catch (cleanup) {
+        s.clients[slot].conn.leak(`COPY staging cleanup failed: ${cleanup.message}`);
+    }
+    if (s.clients[slot].conn.explicit) { s.clients[slot].conn.aborted = true; }
+    errorResponse(out, s.clients[slot].conn.dialect, error);
+    resetPgCancellation(s, slot);
+    readyFor(out, status(s.clients[slot].conn));
+}

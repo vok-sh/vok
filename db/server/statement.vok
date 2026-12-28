@@ -1,0 +1,217 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// db/server/statement.vok: SQL statement execution, profiling spans, and commit/promotion bookkeeping.
+import {DbError, dbError, ErrorKind, QueryErrorKind} from "@vok/model/error";
+import {board} from "../core/activity.vok";
+import {Prepared, promotionCommand, status} from "../pg/wire.vok";
+import {READ, WRITE} from "vok/system";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import {Value} from "@vok/model/value";
+import {Engine, detached} from "../core/engine.vok";
+import {ResourceLease, ResourceContext} from "@vok/storage/disk";
+import {sqlstate} from "@vok/model/sql/errors";
+import {Statement} from "@vok/model/sql/ast";
+import {statement} from "@vok/model/sql/ast";
+import {mix64} from "@vok/model/sql/types/scalar";
+import {StoredStatement} from "../sql/exec/stored.vok";
+import {Rows} from "@vok/model/sql/batch";
+import * as Profile from "vok/profile";
+import {CHECKPOINTS} from "../core/metrics.vok";
+import {executionBudget} from "../sql/exec/execenv.vok";
+import {CHUNK} from "../pg/replica.vok";
+import {follows} from "../core/history.vok";
+import {CHECKPOINT_DONE, CHECKPOINT_TIMEOUT, CHECKPOINT_WAIT, ENGINE, FORWARD, Server} from "./actor.vok";
+import {localUnit} from "./forward.vok";
+import {peersOf} from "./durability.vok";
+import {lead, replication} from "./replication.vok";
+import {supervise as subscriptions} from "../pg/subscriber.vok";
+import {resolver} from "../pg/resolver.vok";
+import {RESOLVE} from "../sql/foreign.vok";
+import {backup, closeStatement, parameterTypes, promote, publishMetrics} from "../pg/session.vok";
+
+/** The plan cache key of a statement EXECUTE runs: the text PREPARE gave and its parameter types; "" for several
+ * statements. Without it each EXECUTE planned again: 0.8 ms against 0.5 ms for the SELECT sent as text (2026-10-20). */
+export function executedKey(p: Prepared): string {
+    if (p.statements.length !== 1) { return ""; }
+    return `\u0001execute ${parameterTypes(p).join(",")}\u0001${p.sql}`;
+}
+export function inlineStored(rows: Rows, lease: ResourceLease): StoredStatement {
+    return {
+        rows: rows,
+        lease: lease,
+        retainedWorkBytes: 0,
+        released: false,
+        closed: false,
+        read: Option.none(),
+        issuer: Option.none(),
+        cleanupLease: Option.none()
+    };
+}
+/** A statement in the profile: a span named by its operation and SQL (status 1 when it fails, resource its session slot). */
+export function runStatement(
+    s: mut Server, slot: i64, sql: string, key: string, st: Statement, params: Vec<Value>, declared: Vec<string>
+): StoredStatement throws DbError {
+    const previous = s.clients[slot].conn.declaredParams;
+    s.clients[slot].conn.declaredParams = declared;
+    try {
+    if (!Profile.recording()) { return statementRun(s, slot, sql, key, st, params); }
+    // The whole statement (the recorder keeps 64 KiB): reports that share a WITH prefix were one name at 120 bytes.
+    const span = Profile.begin(`db ${st.op} ${sql}`);
+    let status: i64 = 1;
+    try { const stored = statementRun(s, slot, sql, key, st, params); status = 0; return stored; }
+    catch (e) { Profile.mark(`db error ${e.message}`); throw e; } finally { span.finish(0, status, slot); }
+    } finally {
+        s.clients[slot].conn.declaredParams = previous;
+        // A commit that left parts prepared at foreign servers wakes their resolver (sql/foreign.vok).
+        if (st.op === "commit" && s.clients[slot].conn.currvals.has(RESOLVE)) {
+            s.clients[slot].conn.currvals.delete(RESOLVE);
+            s.shared.resolving.store(s.shared.resolving.load() + 1);
+        }
+    }
+}
+export function statementRun(
+    s: mut Server, slot: i64, sql: string, key: string, st: Statement, params: Vec<Value>
+): StoredStatement throws DbError {
+    const before = s.e.clock;
+    if (st.what === "subscription") { s.shared.subscriptions.store(s.shared.subscriptions.load() + 1); }
+    // A statement's random() seed follows the session's last one (mix64), as PostgreSQL's backend keeps one generator:
+    // the system's entropy, a syscall, is drawn once per session, with the session's key (Cx.key).
+    const now = sys.time() * 1000;
+    let seed = s.clients[slot].conn.seed;
+    if (seed === 0u) {
+        seed = sys.entropy();
+        s.clients[slot].conn.key = sys.entropy();
+    } else {
+        seed = mix64(seed);
+    }
+    s.clients[slot].conn.now = now;
+    s.clients[slot].conn.seed = seed;
+    s.clients[slot].conn.sql = sql;
+    s.clients[slot].conn.cacheKey = key;
+    if (s.role !== FORWARD && s.clients[slot].ownsBackend) {
+        const text = utf8(sql); s.shared.board.began(slot, text, 0, text.length, now / 1000);
+    }
+    publishMetrics(s, sql);
+    let stored: Option<StoredStatement> = undefined;
+    let failure: Option<DbError> = undefined;
+    if (
+        st.op === "maintain"
+            && st.name === "checkpoint"
+            && s.role === ENGINE
+            && s.poke !== undefined
+            && !s.clients[slot].conn.aborted
+    ) {
+        if (s.e.failed !== "") { throw dbError({ kind: "stopped" }, s.e.failed); }
+        if (s.clients[slot].conn.blocked === CHECKPOINT_TIMEOUT) {
+            s.clients[slot].conn.blocked = "";
+            throw dbError(
+                { kind: "sqlstate", state: "08007" },
+                "checkpoint timed out waiting for standby quorum receipt"
+            );
+        }
+        // Match Conn.statementRun bookkeeping so SET TRANSACTION READ WRITE still fails after CHECKPOINT.
+        s.clients[slot].conn.currvals.set("\u0001queried", 1);
+        let grant = Option.none<ResourceLease>();
+        try {
+            const lease = ResourceContext.scoped(s.transport).reserve(s.policy.queryBytes, 0);
+            grant = Option.some(lease);
+        } catch (error) { throw dbError(ErrorKind.limit(), error.message()); }
+        if (s.clients[slot].conn.blocked === CHECKPOINT_DONE) {
+            s.clients[slot].conn.blocked = "";
+        } else {
+            s.e.metrics.add(CHECKPOINTS, 1);
+            let ls = Memory.take(s.logSync);
+            const need = ls.ckptPlanned + 1;
+            if (ls.ckptWanted < need) { ls.ckptWanted = need; }
+            Memory.store(s.logSync, ls);
+            s.clients[slot].conn.blocked = `${CHECKPOINT_WAIT}${need}`;
+            if (peersOf(s).length > 0) { s.clients[slot].deadline = Task.now() + s.options.syncTimeout; }
+            s.poked = true;
+        }
+        stored = inlineStored({ columns: [], types: [], rows: [], affected: 0, declared: [] }, grant!);
+    } else if (st.op === "backup" || st.op === "replication") {
+        let credit = s.policy.queryBytes;
+        if (st.op === "replication" && (st.name === "file" || st.name === "log")) { credit = CHUNK * 4; }
+        // BASE returns label/file names. The backup owner admits its checkpoint separately.
+        let grant = Option.none<ResourceLease>();
+        try {
+            const lease = ResourceContext.scoped(s.transport).reserve(credit, 0);
+            grant = Option.some(lease);
+        } catch (error) { throw dbError(ErrorKind.limit(), error.message()); }
+        let rows: Rows;
+        try {
+            rows = st.op === "backup" ? backup(s, slot, st.text) : replication(s, slot, st);
+        } catch (rowsError) {
+            try { ResourceContext.scoped(s.transport).release(grant!); } catch {}
+            throw rowsError;
+        }
+        stored = inlineStored(rows, grant!);
+    } else if (!s.storage.isSome()) {
+        // A loop without its own storage forwards every unit (localUnit); a statement never runs on its detached engine.
+        failure = dbError(ErrorKind.not_ready(), "this loop has no storage context");
+    } else {
+        // The statement owns the actor's storage until it stores it back below (a load shared it, and the first page pin
+        // copied the page cache's slots once per statement).
+        let storage = Memory.take(s.storage!); const policy = s.policy; 
+        const budget = executionBudget(policy);
+        // A forwarding loop answers its reads whole: an error must reach it before any row is sent (runLocal).
+        try {
+            stored = s.role === FORWARD
+                ? s.clients[slot].conn.statementStored(s.e, st, params, storage, policy, budget)
+                : s.clients[slot].conn.statementStoredRead(s.e, st, params, storage, policy, budget);
+        } catch (storedError) { failure = storedError; } finally { Memory.store(s.storage!, storage); }
+    }
+    if (failure !== undefined) { throw failure; }
+    let owned = stored!;
+    // A write reads the newest commit (Engine.beginWrite): one that wrote nothing still waits for the sync of what it read.
+    // One that read only rows it locked (Conn.readsOnlyLocked: pgbench TPC-B's UPDATEs and history INSERT) does not wait.
+    const writes = (st.op === "insert" || st.op === "update" || st.op === "delete" || st.op === "merge")
+        && !s.clients[slot].conn.readsOnlyLocked(s.e, st, owned.rows.affected);
+    // Standby slot lifecycle (JOIN/BASE/DROP) must sync locally before replying, but must not deadlock waiting
+    // for synchronous standby quorum when another standby is offline or switching leaders.
+    const localSlotOp = st.op === "replication" && (st.name === "join" || st.name === "base" || st.name === "drop");
+    if (s.e.clock > before) {
+        if (localSlotOp) { s.clients[slot].awaitRead = true; }
+        else { s.clients[slot].awaitCommit = true; }
+    } else if (writes && s.e.durable < s.e.clock) {
+        s.clients[slot].awaitRead = true;
+    }
+    // A statement of a transaction may read commits not yet durable (Engine.refresh, early lock release): the statement
+    // that ends the transaction answers after their sync, so no commit or rollback answer follows a commit a crash loses.
+    if (s.clients[slot].conn.explicit) {
+        if (s.clients[slot].conn.tx.snapshot > s.clients[slot].seen) {
+            s.clients[slot].seen = s.clients[slot].conn.tx.snapshot;
+        }
+    }
+    else if (s.clients[slot].seen > 0) {
+        if (s.clients[slot].seen > s.e.durable) { s.clients[slot].awaitRead = true; }
+        s.clients[slot].seen = 0;
+    }
+    if (s.clients[slot].conn.promote) {
+        s.clients[slot].conn.promote = false;
+        let promoteFailure = Option.none<DbError>();
+        if (!s.clients[slot].conn.superuser(s.e)) {
+            promoteFailure = Option.some(dbError(ErrorKind.permission(), "must be superuser to run pg_promote"));
+        }
+        else if (s.clients[slot].conn.explicit) {
+            promoteFailure = Option.some(
+                dbError(
+                    ErrorKind.query(QueryErrorKind.active_transaction()),
+                    "pg_promote cannot run inside a transaction block"
+                )
+            );
+        }
+        // Binding marks effects before conditional evaluation. Only an unconditional command
+        // is supported until SQL volatile effects have an execution-time owner.
+        else if (!promotionCommand(st) || s.role !== ENGINE) {
+            promoteFailure = Option.some(
+                dbError(ErrorKind.unsupported(), "pg_promote must be the sole expression of an unconditional SELECT")
+            );
+        }
+        else { try { lead(s, 0); } catch (error) { promoteFailure = Option.some(error); } }
+        if (promoteFailure.isSome()) { try { closeStatement(s, owned); } catch {} throw promoteFailure!; }
+    }
+    return owned;
+}

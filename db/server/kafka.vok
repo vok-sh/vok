@@ -1,0 +1,245 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// db/server/kafka.vok: Kafka wire listener, SASL login, session expiry, and request dispatch.
+import {Listener, Ready} from "vok/system";
+import {spawn} from "vok/task";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import {Engine} from "../core/engine.vok";
+import {connection} from "../sql/session.vok";
+import {passwordLogin, superuserOf, roleConnLimit} from "../sql/catalog/acl.vok";
+import {writeU32BE, unsigned} from "vok/text";
+import {writer} from "@vok/model/core/parquet";
+import {Leased} from "../core/catalog.vok";
+import * as Kafka from "../kafka/dispatch.vok";
+import * as KafkaWire from "../kafka/protocol.vok";
+import {LOOPBACK, Server, claimRoleSession, releaseRoleSession, closeFailure} from "./actor.vok";
+import {taking, peersOf, disconnect, reply, flush, wake} from "./durability.vok";
+
+export const KAFKAHELLO: i64 = 1195989600;
+/** This listener watches accepted streams on the same authoritative writer loop.
+ * The authenticated internal preface cannot be supplied by a public PG client. */
+export function listenKafka(s: mut Server): bool throws string {
+    if (s.storage === undefined) { throw "Kafka listener requires the authoritative physical Store context"; }
+    let storage = Memory.take(s.storage!);
+    const tenant = s.options.kafkaTenant;
+    const topic = s.options.kafkaTopic;
+    const policy = s.policy;
+    try {
+        let held = Kafka.configureWithContext(s.e, tenant, topic, storage, policy).mapErr(e => e.message);
+        let readFailure: Option<string> = undefined;
+        try { held.read(); } catch (error) { readFailure = error.message; }
+        let closeFailure: Option<string> = undefined;
+        try { held.close(s.e, storage); } catch (error) { closeFailure = error.message; }
+        if (closeFailure !== undefined) { throw closeFailure; }
+        if (readFailure !== undefined) { throw readFailure; }
+    } finally {
+        Memory.store(s.storage!, storage);
+    }
+    s.options.kafkaPort = nativeListener(s, s.options.kafkaPort, KAFKAHELLO, LOOPBACK); return true;
+}
+/** The one trusted native transport admission owner; protocols share the authoritative Ready loop. */
+export function nativeListener(s: mut Server, port: i64, code: i64, host: string): i64 throws string {
+    let opened: Listener;
+    try { opened = sys.listen(host, port); } catch (error) {
+        throw `listen native transport: ${error.message()}`;
+    }
+    s.listeners.push(opened);
+    const listener = s.listeners[s.listeners.length - 1];
+    const rset = s.set;
+    const kafkaPrefaceToken = s.token;
+    spawn((): i64 => {
+        taking(listener, "the native transport", (st): bool => {
+            let preface = b"";
+            writeU32BE(preface, unsigned(kafkaPrefaceToken.length + 8, 32));
+            writeU32BE(preface, unsigned(code, 32)); preface += kafkaPrefaceToken;
+            try { st.unread(preface); rset.watch(st); } catch { st.dispose(); }
+            return true;
+        });
+        return 0;
+    });
+    return listener.port();
+}
+/** Drops the tables a crash left in the middle of their load (Engine.dropUnfinishedLoads), before any client reads them. */
+export function dropUnfinishedLoads(s: mut Server): bool throws string {
+    if (s.storage === undefined) { return true; }
+    let storage = Memory.take(s.storage!);
+    let dropped: i64 = 0;
+    try {
+        dropped = s.e.dropUnfinishedLoads(storage, s.policy);
+    } catch (error) {
+        throw `drop the tables of unfinished loads: ${error.message}`;
+    } finally {
+        Memory.store(s.storage!, storage);
+    }
+    if (dropped > 0) { console.log(`vokdb: dropped ${dropped} tables that a crash left in their load`); }
+    return true;
+}
+/** Aborts the Kafka transactions whose timeout passed, then looks again at the earliest open deadline or in a second,
+ * whichever comes first: a transaction opened since may end sooner, and an abort comes at most a second late. */
+export function expireKafka(s: mut Server, now: i64): void {
+    let storage = Memory.take(s.storage!);
+    const before = s.e.committed;
+    const policy = s.policy;
+    let next = now + 1000;
+    try {
+        let held = Kafka.expireWithContext(s.e, s.options.kafkaTenant, now, storage, policy);
+        try {
+            const deadline = held.read();
+            if (deadline < next) { next = deadline; }
+        } catch (error) { console.log(`vokdb: Kafka transaction expiry: ${error.message}`); }
+        try { held.close(s.e, storage); } catch (error) {
+            console.log(`vokdb: Kafka transaction expiry: ${error.message}`);
+        }
+    } catch (error) {
+        console.log(`vokdb: Kafka transaction expiry: ${error.message}`);
+    } finally {
+        Memory.store(s.storage!, storage);
+    }
+    s.kafkaExpiry = next;
+    // An abort moves the last stable offset: the read-committed Fetches parked on it run again.
+    if (s.e.committed > before) { wake(s); }
+}
+export function kafkaLogin(s: mut Server, slot: i64, request: KafkaWire.Request): bytes {
+    if (request.key === KafkaWire.SASL_HANDSHAKE) {
+        let mechanism: string;
+        try { mechanism = KafkaWire.saslMechanism(request.body); } catch {
+            return KafkaWire.saslHandshakeResponse(request.correlation, 42);
+        }
+        return KafkaWire.saslHandshakeResponse(request.correlation, mechanism !== "PLAIN" ? 33 : 0);
+    }
+    const credentials = KafkaWire.saslPlain(request.body);
+    if (credentials === undefined) {
+        return KafkaWire.saslAuthenticateResponse(request.correlation, 58, "invalid SASL PLAIN token");
+    } else {
+        // A name that is no text is no role: its text was a fault that ended the connection's loop.
+        let role: Option<string> = undefined;
+        if (credentials[0].isUtf8(0, credentials[0].length)) {
+            role = passwordLogin(s.shared.roles.load(), s.options.password, string(credentials[0]), credentials[1]);
+        }
+        if (role !== undefined) {
+            if (role !== "") {
+                const limit = roleConnLimit(s.shared.roles.load(), role);
+                if (limit >= 0) {
+                    if (s.clients[slot].roleCounted !== role) {
+                        if (!claimRoleSession(s.shared, role, limit)) {
+                            return KafkaWire.saslAuthenticateResponse(
+                                request.correlation, 58, `too many connections for role "${role}"`
+                            );
+                        }
+                        if (s.clients[slot].roleCounted !== "") {
+                            releaseRoleSession(s.shared, s.clients[slot].roleCounted);
+                        }
+                        s.clients[slot].roleCounted = role;
+                    }
+                }
+            }
+            s.clients[slot].authed = true;
+            s.clients[slot].user = role;
+            return KafkaWire.saslAuthenticateResponse(request.correlation, 0, "");
+        } else {
+            return KafkaWire.saslAuthenticateResponse(
+                request.correlation, 58, "Authentication failed: invalid username or password"
+            );
+        }
+    }
+}
+export function runKafka(s: mut Server, slot: i64): void {
+    if (s.storage === undefined) { disconnect(s, slot); return; }
+    const buf = s.clients[slot].buf;
+    let at: i64 = 0;
+    while (buf.length - at >= 4 && s.clients[slot].live && s.clients[slot].held.length === 0) {
+        const length = i64(buf.readU32BE(at));
+        if (length < 10 || length > KafkaWire.MAX_REQUEST) { disconnect(s, slot); return; }
+        if (buf.length - at - 4 < length) { break; }
+        let parsed: Option<KafkaWire.Request> = undefined;
+        try { parsed = KafkaWire.request(buf.slice(at + 4, at + 4 + length)); } catch { disconnect(s, slot); return; }
+        const request = parsed!;
+        // ApiVersions and SASL run before the login (kafkaLogin), data requests after it and only for a superuser: the topics
+        // are native system relations, which SQL opens to a superuser only (acl.vok nativeTableAccess).
+        if (request.key === KafkaWire.SASL_HANDSHAKE || request.key === KafkaWire.SASL_AUTHENTICATE) {
+            reply(s, slot, kafkaLogin(s, slot, request));
+            at += length + 4;
+            continue;
+        }
+        if (
+            request.key !== 18
+                && (
+                    !s.clients[slot].authed
+                        || (s.clients[slot].user !== "" && !superuserOf(s.shared.roles.load(), s.clients[slot].user))
+                )
+        ) {
+            disconnect(s, slot);
+            return;
+        }
+        const context: Kafka.Context = {
+            host: LOOPBACK,
+            port: s.options.kafkaPort,
+            tenant: s.options.kafkaTenant,
+            topic: s.options.kafkaTopic,
+            forceFetch: s.clients[slot].deadline > 0
+                && sys.time() >= s.clients[slot].deadline,
+            now: sys.time(),
+            slot: slot,
+            waited: s.clients[slot].deadline > 0
+        };
+        let storage = Memory.take(s.storage!);
+        const policy = s.policy;
+        let envelope: Option<Leased<Kafka.Reply>> = undefined;
+        try {
+            envelope = Kafka.dispatchWithContext(s.e, request, context, s.kafkaGroups, storage, policy);
+        } catch {} finally {
+            Memory.store(s.storage!, storage);
+        }
+        if (envelope === undefined) { disconnect(s, slot); return; }
+        let held = envelope;
+        let read: Option<Kafka.Reply> = undefined;
+        try { read = held.read(); } catch {
+            try { held.close(s.e, storage); } catch {
+                s.clients[slot].retired.push({ kind: "grant", lease: held.lease });
+            }
+            disconnect(s, slot);
+            return;
+        }
+        const response = read!;
+        if (response.parkMs > 0) {
+            try { held.close(s.e, storage); } catch {
+                s.clients[slot].retired.push({ kind: "grant", lease: held.lease });
+                disconnect(s, slot);
+                return;
+            }
+            s.clients[slot].parked = true;
+            s.clients[slot].table = "";
+            s.clients[slot].since = s.e.committed;
+            if (s.clients[slot].deadline === 0) { s.clients[slot].deadline = sys.time() + response.parkMs; }
+            break;
+        }
+        s.clients[slot].deadline = 0; at += length + 4;
+        if (response.committed) {
+            s.clients[slot].awaitCommit = true;
+            if (peersOf(s).length > 0 && response.data.length > 0 && response.receiptTimeout > 0) {
+                let wait = response.receiptTimeout;
+                if (wait > s.options.syncTimeout) { wait = s.options.syncTimeout; }
+                s.clients[slot].heldDeadline = Task.now() + wait;
+                s.clients[slot].heldHistory = s.history;
+            }
+        }
+        if (response.data.length > 0) {
+            reply(s, slot, response.data);
+        } else if (response.committed) {
+            s.clients[slot].awaitCommit = false;
+            flush(s);
+        }
+        try { held.close(s.e, storage); } catch {
+            s.clients[slot].retired.push({ kind: "grant", lease: held.lease });
+            disconnect(s, slot);
+            return;
+        }
+        if (response.close) { disconnect(s, slot); return; }
+    }
+    if (s.clients[slot].live) {
+        s.clients[slot].buf = buf.slice(at, buf.length);
+        if (s.clients[slot].buf.length > KafkaWire.MAX_REQUEST + 4) { disconnect(s, slot); }
+    }
+}
