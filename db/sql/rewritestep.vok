@@ -7,10 +7,10 @@ import * as Task from "vok/task";
 import {Stream, peerClosed} from "vok/system";
 import {BULK_LOADS} from "../core/metrics.vok";
 import {Value} from "@vok/model/value";
-import {Engine, StorageContext, Op, Ops, ChunkedTx, operationBatch, operationWireSize, joinedColumns} from "../core/engine.vok";
+import {Engine, StorageContext, Op, Ops, ChunkedTx, StagedLoad, keyHashes, operationBatch, operationWireSize, joinedColumns} from "../core/engine.vok";
 import {PendingSeal, PendingSyncWait, finishSyncWait, takeGroupSyncWait} from "../core/enginechunked.vok";
 import {DbError, dbError, ErrorKind, hasReason, withCleanup, CHUNKED_KEY_TWICE} from "@vok/model/error";
-import {From, Expr, Statement, columnRef, lit, select} from "@vok/model/sql/ast";
+import {From, Expr, Statement, columnRef, lit, select, queryAny} from "@vok/model/sql/ast";
 import {truth, assign} from "@vok/model/sql/types/types";
 import {X, Ctx, evalRow, CALL, overdue} from "./exec/vm.vok";
 import {Rows, batchRows, Batch} from "@vok/model/sql/batch";
@@ -42,8 +42,9 @@ export type RewriteStep = {
     generates: bool; needed: Vec<i64>; wal: i64; ops: Ops;
     olds: Vec<Vec<Value>>; puts: Vec<Vec<Value>>; keys: Vec<Value>; held: i64;
     count: i64; first: Data; batch: i64; page: Vec<Vec<Value>>; rowAt: i64;
-    streamed: Option<SourceStream>; group: ChunkedTx; deadlineAt: i64;
-    construction: Option<Ref<StoredConstruction>>; staging: StageState;
+    streamed: Option<SourceStream>; group: Option<ChunkedTx>;
+    deferredDeletes: bool; spills: Vec<string>; lastWrite: i64; catalog: i64; flushOps: bool;
+    deadlineAt: i64; construction: Option<Ref<StoredConstruction>>; staging: StageState;
     syncWait: Option<PendingSyncWait>; sealing: Option<PendingSeal>; done: bool; ended: bool;
 };
 
@@ -69,10 +70,19 @@ export function Conn.commitChunks(
     }
 }
 
-export function Conn.rewriteTargets(
+type RewriteTargets = { ok: bool; streamed: Option<SourceStream>; };
+function hasRewriteSideEffect(x: Expr): bool {
+    if (x.op !== "call") { return false; }
+    const lower = x.name.asciiLowerCase();
+    const dot = lower.byteLastIndexOf(".");
+    const n = dot >= 0 ? lower.byteSlice(dot + 1, lower.byteLength) : lower;
+    return n === "nextval" || n === "setval" || n === "pg_notify" || n === "set_config"
+        || n.startsWith("pg_advisory_") || n.startsWith("pg_try_advisory_");
+}
+function Conn.openRewriteTargets(
     self: mut Conn, e: mut Engine, s: Statement, t: Table, command: string,
     values: Vec<Expr>, params: Vec<Value>, first: mut Data, backing: mut StatementBacking
-): Option<SourceStream> throws DbError {
+): RewriteTargets throws DbError {
     const name = t.schema.name; const width = t.schema.columns.length; const deleting = command === "delete";
     let alias = s.alias; if (alias === "") { alias = name; }
     let q = select();
@@ -87,10 +97,16 @@ export function Conn.rewriteTargets(
     let target = new From("table");
     target.name = name; target.alias = s.alias; target.only = true;
     q.from = [target]; q.where = s.where;
+    if (queryAny(q, hasRewriteSideEffect) || self.binder(e).sessionReads(q)) {
+        return { ok: false, streamed: undefined };
+    }
     self.target = name; self.command = command;
     try {
         const planned = self.queryPlan(e, q, params, backing);
-        return self.openSource(e, planned, params, first, backing, FEW_REWRITTEN + 1);
+        if (planned.seqs.length > 0 || planned.locks.length > 0 || planned.promotes || planned.calls.length > 0) {
+            return { ok: false, streamed: undefined };
+        }
+        return { ok: true, streamed: self.openSource(e, planned, params, first, backing, FEW_REWRITTEN + 1) };
     } finally { self.target = ""; self.command = ""; }
 }
 
@@ -117,7 +133,10 @@ export function Conn.openRewriteStep(
         for (const fk of fks) { for (const fc of fk.cols) { if (fc === c) { return no; } } }
     }
     if (self.ship) { throw dbError({ kind: "unsupported" }, "a bulk rewrite runs at the engine's loop"); }
-    let first = emptyData([]); let streamed = self.rewriteTargets(e, s, t, command, values, params, first, backing);
+    let first = emptyData([]);
+    const targets = self.openRewriteTargets(e, s, t, command, values, params, first, backing);
+    if (!targets.ok) { return no; }
+    let streamed = targets.streamed;
     let ahead: i64 = 0; for (const batch of first.batches) { ahead += batch.n; }
     if (streamed === undefined && ahead <= FEW_REWRITTEN) {
         let few = noRows();
@@ -127,19 +146,24 @@ export function Conn.openRewriteStep(
     match (backing) {
         StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
             let storage = actor;
-            const fresh = self.explicit;
-            let source = self.tx; if (fresh) { source = e.beginWrite(); }
-            let begun: ChunkedTx | undefined = undefined;
-            e.wall = self.now / 1000;
-            try { begun = e.beginChunkedWithContext(source, name, storage, policy); } catch {}
-            if (fresh && begun === undefined) { e.abandon(source); }
-            if (begun === undefined) {
-                try { if (streamed !== undefined) { let open = streamed; self.closeSource(open, storage); } } finally {
-                    backing = { kind: "stored", actor: storage, policy, budget, grant, finite, delivery, construction };
+            const deferredDeletes = self.explicit && command === "delete";
+            let groupOpt: Option<ChunkedTx> = undefined;
+            if (!deferredDeletes) {
+                const fresh = self.explicit;
+                let source = self.tx; if (fresh) { source = e.beginWrite(); }
+                let begun: ChunkedTx | undefined = undefined;
+                e.wall = self.now / 1000;
+                try { begun = e.beginChunkedWithContext(source, name, storage, policy); } catch {}
+                if (fresh && begun === undefined) { e.abandon(source); }
+                if (begun === undefined) {
+                    try { if (streamed !== undefined) { let open = streamed; self.closeSource(open, storage); } } finally {
+                        backing = { kind: "stored", actor: storage, policy, budget, grant, finite, delivery, construction };
+                    }
+                    return no;
                 }
-                return no;
+                let group = begun; group.deferred = self.explicit;
+                groupOpt = Option.some(group);
             }
-            let group = begun; group.deferred = self.explicit;
             let chunkRows = policy.queryBytes / 1024;
             if (chunkRows > policy.queryRows) { chunkRows = policy.queryRows; }
             if (chunkRows > CHUNK_ROWS) { chunkRows = CHUNK_ROWS; }
@@ -153,8 +177,10 @@ export function Conn.openRewriteStep(
                 wirePayload: wire.payload, wirePerPut: wire.perPut,
                 generates: hasGenerated(checks), needed, wal: 0, ops: operationBatch(),
                 olds: [], puts: [], keys: [], held: 0, count: 0, first, batch: 0,
-                page: [], rowAt: 0, streamed, group, deadlineAt: self.deadline.at,
-                construction: undefined, staging: emptyStage(), syncWait: undefined, sealing: undefined, done: false, ended: false
+                page: [], rowAt: 0, streamed, group: groupOpt,
+                deferredDeletes, spills: [], lastWrite: t.lastWrite, catalog: e.catalog, flushOps: false,
+                deadlineAt: self.deadline.at, construction: undefined, staging: emptyStage(),
+                syncWait: undefined, sealing: undefined, done: false, ended: false
             };
             return { step: Option.some(step), few: undefined };
         }
@@ -231,11 +257,12 @@ function advanceStage(
     self: mut Conn, e: mut Engine, step: mut RewriteStep, storage: mut StorageContext, poke: Option<Stream>
 ): void throws DbError {
     if (step.staging.phase >= 6) {
+        let group = step.group!; step.group = undefined;
         let phase = step.staging.phase;
         let sealing = step.sealing;
         step.sealing = undefined;
-        try { stepSealPhase(self, e, step.group, phase, sealing, storage, poke!); }
-        finally { step.staging.phase = phase; step.sealing = sealing; }
+        try { stepSealPhase(self, e, group, phase, sealing, storage, poke!); }
+        finally { step.group = Option.some(group); step.staging.phase = phase; step.sealing = sealing; }
         return;
     }
     if (step.staging.phase === 1) {
@@ -246,7 +273,10 @@ function advanceStage(
     } else if (step.staging.phase === 2) {
         const start = step.staging.at;
         const end = start + STAGE_LOC_SLICE < step.keys.length ? start + STAGE_LOC_SLICE : step.keys.length;
-        const sub = e.chunkedLocationsWithContext(step.group, step.keys.slice(start, end), storage);
+        let group = step.group!; step.group = undefined;
+        let sub: Vec<i64> = [];
+        try { sub = e.chunkedLocationsWithContext(group, step.keys.slice(start, end), storage); }
+        finally { step.group = Option.some(group); }
         for (const loc of sub) { step.staging.locs.push(loc); }
         step.staging.at = end;
         if (end >= step.keys.length) { step.staging.phase = 3; step.staging.at = 0; }
@@ -263,23 +293,81 @@ function advanceStage(
         step.staging.at = end;
         if (end >= step.olds.length) { step.olds = []; step.staging.phase = 5; step.staging.at = 0; }
     } else if (step.staging.phase === 5) {
-        if (step.group.building.length >= 2) {
-            e.attachOneBuild(step.group);
-            return;
-        }
-        if (poke !== undefined) {
-            const wait = takeGroupSyncWait(step.group, poke!);
-            if (wait !== undefined) { step.syncWait = wait; return; }
-        }
-        const toCols = joinedColumns(step.staging.toParts, step.t.schema);
-        const fromCols = joinedColumns(step.staging.fromParts, step.t.schema);
-        const locs = step.staging.locs; const keys = step.keys; const drained = step.staging.drained;
-        step.keys = []; step.held = 0; step.staging = emptyStage(); step.staging.drained = drained;
-        e.stageChunkedFreshWithContext(step.group, [toCols], [], keys, locs, fromCols, storage);
-        if (drained && step.count > 0 && !step.group.deferred && poke !== undefined) {
+        let group = step.group!; step.group = undefined;
+        let wait: Option<PendingSyncWait> = undefined;
+        let blocked = false;
+        let deferred = group.deferred;
+        try {
+            if (group.building.length >= 2) {
+                e.attachOneBuild(group);
+                blocked = true;
+            } else if (poke !== undefined) {
+                wait = takeGroupSyncWait(group, poke!);
+                if (wait !== undefined) { blocked = true; }
+            }
+            if (!blocked) {
+                const toCols = joinedColumns(step.staging.toParts, step.t.schema);
+                const fromCols = joinedColumns(step.staging.fromParts, step.t.schema);
+                const locs = step.staging.locs; const keys = step.keys; const drained = step.staging.drained;
+                step.keys = []; step.held = 0; step.staging = emptyStage(); step.staging.drained = drained;
+                e.stageChunkedFreshWithContext(group, [toCols], [], keys, locs, fromCols, storage);
+                deferred = group.deferred;
+            }
+        } finally { step.group = Option.some(group); }
+        if (wait !== undefined) { step.syncWait = wait; return; }
+        if (blocked) { return; }
+        if (step.staging.drained && step.count > 0 && !deferred && poke !== undefined) {
             step.staging.phase = 6;
         }
     }
+}
+
+/** Stages one pending Op.delete chunk into step.group, yielding if builds or run-file syncs are backlogged. */
+function stageDeleteOps(
+    e: mut Engine, step: mut RewriteStep, storage: mut StorageContext, poke: Option<Stream>
+): bool throws DbError {
+    let group = step.group!; step.group = undefined;
+    let wait: Option<PendingSyncWait> = undefined;
+    let staged = false;
+    try {
+        if (group.building.length >= 2) {
+            e.attachOneBuild(group);
+        } else {
+            if (poke !== undefined) { wait = takeGroupSyncWait(group, poke!); }
+            if (wait === undefined) {
+                e.stageChunkedWithContext(group, step.ops, storage);
+                step.ops = operationBatch(); step.wal = 0; step.flushOps = false;
+                staged = true;
+            }
+        }
+    } finally { step.group = Option.some(group); }
+    if (wait !== undefined) { step.syncWait = wait; }
+    return staged;
+}
+
+/** Transitions a drained non-deferred-delete RewriteStep into deferred settle, off-loop seal phase 6, or completion. */
+function finishDrainedRewrite(
+    self: mut Conn, e: mut Engine, step: mut RewriteStep, poke: Option<Stream>
+): bool throws DbError {
+    if (step.deferredDeletes) { overdue(self.deadline); step.done = true; return true; }
+    let group = step.group!; step.group = undefined;
+    let deferred = group.deferred;
+    let sealed = group.writer.sealed;
+    let wait: Option<PendingSyncWait> = undefined;
+    let pending = false;
+    try {
+        if (!sealed) { overdue(self.deadline); }
+        if (step.count > 0 && deferred && poke !== undefined) {
+            const settled = e.stepSettleStaged(self.staged, group, poke!);
+            pending = settled.pending;
+            wait = settled.wait;
+        }
+    } finally { step.group = Option.some(group); }
+    if (pending) { step.syncWait = wait; return false; }
+    if (step.count > 0 && !deferred && poke !== undefined && step.staging.phase === 0 && !sealed) {
+        step.staging.phase = 6; return false;
+    }
+    step.done = true; return true;
 }
 
 /** Runs at most one STEP_SLICE_MS time slice or one staging/sealing phase of a durable chunk; returns true when ready to publish. */
@@ -293,24 +381,22 @@ export function stepRewriteChunk(
         step.syncWait = undefined;
         finishSyncWait(w);
     }
+    if (step.flushOps) {
+        overdue(self.deadline);
+        if (!stageDeleteOps(e, step, storage, poke)) { return false; }
+        if (step.staging.drained) { return finishDrainedRewrite(self, e, step, poke); }
+        return false;
+    }
     if (step.staging.phase > 0) {
         if (step.staging.phase < 6) { overdue(self.deadline); }
         advanceStage(self, e, step, storage, poke);
         if (step.staging.phase === 0 && step.staging.drained) {
-            if (step.count > 0 && step.group.deferred && poke !== undefined) {
-                const settled = e.stepSettleStaged(self.staged, step.group, poke!);
-                if (settled.pending) { step.syncWait = settled.wait; return false; }
-            }
-            step.done = true; return true;
+            return finishDrainedRewrite(self, e, step, poke);
         }
         return false;
     }
     if (step.staging.drained) {
-        if (step.count > 0 && step.group.deferred && poke !== undefined) {
-            const settled = e.stepSettleStaged(self.staged, step.group, poke!);
-            if (settled.pending) { step.syncWait = settled.wait; return false; }
-        }
-        step.done = true; return true;
+        return finishDrainedRewrite(self, e, step, poke);
     }
     const started = Task.now();
     const name = step.t.schema.name;
@@ -365,8 +451,13 @@ export function stepRewriteChunk(
                 const opBytes = operationWireSize(op, step.chunkBytes) ?? step.chunkBytes;
                 if (step.ops.length > 0 && (step.wal + 3 * opBytes + step.wirePerPut > step.wirePayload
                     || !step.ops.fits(op, step.chunkRows, step.chunkBytes))) {
-                    e.stageChunkedWithContext(step.group, step.ops, storage);
-                    step.ops = operationBatch(); step.wal = 0;
+                    if (step.deferredDeletes) {
+                        step.spills.push(e.spillOps(step.ops));
+                        step.ops = operationBatch(); step.wal = 0;
+                        return false;
+                    }
+                    step.flushOps = true;
+                    stageDeleteOps(e, step, storage, poke);
                     return false;
                 }
                 try { step.ops.pushBounded(op, step.chunkRows, step.chunkBytes); } catch {
@@ -384,20 +475,18 @@ export function stepRewriteChunk(
         return false;
     }
     if (step.ops.length > 0) {
-        e.stageChunkedWithContext(step.group, step.ops, storage);
-        step.ops = operationBatch(); step.wal = 0;
+        step.staging.drained = true;
+        if (step.deferredDeletes) {
+            step.spills.push(e.spillOps(step.ops));
+            step.ops = operationBatch(); step.wal = 0;
+            return false;
+        } else {
+            step.flushOps = true;
+            if (!stageDeleteOps(e, step, storage, poke)) { return false; }
+        }
     }
     step.staging.drained = true;
-    if (step.count > 0 && step.group.deferred && poke !== undefined) {
-        const settled = e.stepSettleStaged(self.staged, step.group, poke!);
-        if (settled.pending) { step.syncWait = settled.wait; return false; }
-    }
-    if (step.count > 0 && !step.group.deferred && poke !== undefined) {
-        step.staging.phase = 6;
-        return false;
-    }
-    step.done = true;
-    return true;
+    return finishDrainedRewrite(self, e, step, poke);
 }
 
 export function releaseStepPrep(self: mut Conn, ref: Ref<StoredConstruction>, storage: mut StorageContext): void {
@@ -406,12 +495,13 @@ export function releaseStepPrep(self: mut Conn, ref: Ref<StoredConstruction>, st
     removeStoredConstruction(self.failedStored, ref);
     for (const lease of leases) { try { ResourceContext.scoped(storage.scope).release(lease); } catch {} }
 }
-/** Restores STORAGE from a step preparation backing and releases REF when no step was opened. */
+/** Restores STORAGE from a step preparation backing, records temp usage when KEPT, and releases REF otherwise. */
 export function finishStepPrep(
-    self: mut Conn, backing: StatementBacking, ref: Ref<StoredConstruction>, kept: bool, storage: mut StorageContext
+    self: mut Conn, backing: StatementBacking, ref: Ref<StoredConstruction>,
+    kept: bool, storage: mut StorageContext, s0: Statement, s: Statement
 ): void {
     switch (backing.kind) { case "stored": { const actor = backing.actor; storage = actor; break; } }
-    if (!kept) { releaseStepPrep(self, ref, storage); }
+    if (kept) { self.markTemp(s0, s); } else { releaseStepPrep(self, ref, storage); }
 }
 /** Finishes a chunked rewrite or COPY step: joins any pending WAL seal, aborts on error, or commits/stages and records metrics. */
 export function finishChunkedStep(
@@ -482,11 +572,39 @@ export function endRewriteStep(
     step.sealing = undefined;
     let done = step.done;
     try {
-        outcome = finishChunkedStep(
-            self, e, step.group, sealing, storage, step.t, step.command, step.count,
-            commit, step.staging.drained, done, err, false, step.construction !== undefined
-        );
-    } catch (finishErr) { err = finishErr; } finally {
+        if (step.deferredDeletes) {
+            if (err !== undefined || !commit || !done || step.count === 0) {
+                e.dropSpillFiles(step.spills);
+                step.spills = [];
+                if (err === undefined && commit && done && step.count === 0) { self.changes = 0; }
+            } else {
+                const load: StagedLoad = {
+                    table: step.t.schema.name, runs: [], low: [], high: [], supersedes: [],
+                    deletes: step.spills, hashes: keyHashes(), rows: step.count,
+                    lastWrite: step.lastWrite, catalog: step.catalog, syncing: [], adopting: [], building: []
+                };
+                step.spills = [];
+                self.staged.push(load);
+                self.changes = step.count;
+                outcome.affected = step.count;
+                if (step.construction !== undefined) {
+                    e.metrics.wrote(step.t.schema.name, step.command, outcome.affected);
+                    e.metrics.pend(self.statsPid(), self.statsDepth(), step.t.schema.name, step.command, outcome.affected);
+                }
+            }
+        } else {
+            let group = step.group!; step.group = undefined;
+            try {
+                outcome = finishChunkedStep(
+                    self, e, group, sealing, storage, step.t, step.command, step.count,
+                    commit, step.staging.drained, done, err, false, step.construction !== undefined
+                );
+            } finally { step.group = Option.some(group); }
+        }
+    } catch (finishErr) {
+        err = finishErr;
+        if (step.spills.length > 0) { e.dropSpillFiles(step.spills); step.spills = []; }
+    } finally {
         step.sealing = sealing;
         step.done = done;
         if (step.construction !== undefined) {
@@ -494,7 +612,7 @@ export function endRewriteStep(
             releaseStepPrep(self, ref, storage);
         }
         self.deadline.at = 0;
-        if (!self.explicit) { self.tx = e.begin(); self.tx.isolation = self.isolation; }
+        self.resetImplicitTx(e, false);
     }
     if (err !== undefined) { throw err; }
     return outcome;
