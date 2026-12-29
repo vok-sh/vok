@@ -14,7 +14,8 @@ View the rendered [live tables on vok.sh](https://vok.sh/docs/operations/benchma
 
 | Suite | Summary | Recorded JSON | How to reproduce |
 | --- | --- | --- | --- |
-| Toolchain (`tools/firstrun`) | Cold check, run, and release build latencies | [`tools/firstrun.json`](https://github.com/vok-sh/vok/blob/main/bench/results/tools/firstrun.json) | [`bench/tools/firstrun/`](https://github.com/vok-sh/vok/tree/main/bench/tools/firstrun/) |
+| Toolchain (`tools/firstrun`) | First run, repeat run, and test in a fresh project | [`tools/firstrun.json`](https://github.com/vok-sh/vok/blob/main/bench/results/tools/firstrun.json) | [`bench/tools/firstrun/`](https://github.com/vok-sh/vok/tree/main/bench/tools/firstrun/) |
+| Standard library (`sdk/hot`) | JSON, compression, and hashes in Vok, Go, and Rust | [`sdk/hot.json`](https://github.com/vok-sh/vok/blob/main/bench/results/sdk/hot.json) | [`bench/sdk/hot/`](https://github.com/vok-sh/vok/tree/main/bench/sdk/hot/) |
 | Live native reload (`compiler/live`) | {{bench.compiler-live.app.vok}} (800 lines), {{bench.compiler-live.large.vok}} (12.5K lines), {{bench.compiler-live.huge.vok}} (100K lines) | [`compiler/live.json`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/live.json) | [`bench/compiler/live/`](https://github.com/vok-sh/vok/tree/main/bench/compiler/live/) |
 | LLM on one RTX 5090 (`ai/serving/questions`) | Qwen4-35B-A3B on Vok and Basalt, 1 to 32 chats | [`ai/serving/questions.json`](https://github.com/vok-sh/vok/blob/main/bench/results/ai/serving/questions.json) | [`bench/ai/serving/questions/`](https://github.com/vok-sh/vok/tree/main/bench/ai/serving/questions/) |
 | Native compute (`compiler/langarena`) | The 50 programs of LangArena beside Goose, C and Rust, our own measurement | [`compiler/langarena.json`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/langarena.json) | [`bench/compiler/langarena/`](https://github.com/vok-sh/vok/tree/main/bench/compiler/langarena/) |
@@ -41,7 +42,15 @@ View the rendered [live tables on vok.sh](https://vok.sh/docs/operations/benchma
 
 ### Toolchain
 
+The December 29 first-run measurements used a source checkout. A fresh cache rebuilds SDK modules, as the build log
+shows. These times describe that source-checkout workflow.
+
 :::bench{suite="tools/firstrun"}
+:::
+
+### Standard library
+
+:::bench{suite="sdk/hot"}
 :::
 
 ### Web: a whole app against Next.js and Rust + React
@@ -101,7 +110,9 @@ negotiation (0.23 µs for `/`, 0.6 µs for `/ko`) and link localization (0.44 µ
 
 ### VokDB: analytics
 
-VokDB 0.6.1 (`vok db` as installed, linking the 473 general loops of `tools/db/warm.vok`, with an empty function cache each round) against DuckDB 2.0.1 on the same machine and data. A summary value is VokDB's time divided by DuckDB's, as a geometric mean over the queries that take DuckDB 1 ms or more, hot:
+VokDB and DuckDB 2.0.1 run on the same machine with the same data. Each round starts VokDB with an empty function cache
+and the general query loops built by `tools/db/warm.vok`. The VokDB build at `b8fe576b04` linked 462 general loops. The
+summary is the geometric mean of VokDB's time divided by DuckDB's time over hot queries that take DuckDB at least 1 ms.
 
 | Suite | VokDB / DuckDB |
 | --- | ---: |
@@ -109,7 +120,8 @@ VokDB 0.6.1 (`vok db` as installed, linking the 473 general loops of `tools/db/w
 | SSB SF10, 13 queries | {{bench.db-ssb.sf10-geomean.vokdb}} |
 | TPC-H SF10, 22 queries | {{bench.db-tpch.sf10-geomean.vokdb}} |
 
-Each value of 2026-12-26 is the median of 5 rounds; the engines take turns to go first, and first runs (`first`) are kept in a separate table from hot runs.
+Each value is the median of five rounds. The engines take turns going first. The `first` rows report the first query
+execution in each round, and the other rows report hot executions.
 
 The full ClickBench driver (`bench/db/clickbench/official.vok`) records no result unless every query has three finite
 times, load time and data size are present, and the concurrent run reports positive QPS and zero errors. Its untimed
@@ -139,6 +151,10 @@ process, in memory and on disk, beside DuckDB 2.0.1 on the same machine (`bench/
 :::
 
 ### VokDB: transactions and durability
+
+The December 29 pgbench run used a ZFS scratch directory. The December 26 run used ext4. With both VokDB builds run
+on ZFS, the median 16-client throughput was 773 tps for 0.6.1 and 559 tps for main at `b8fe576b04`. PostgreSQL 19.0
+measured 355 and 363 tps in those two runs.
 
 :::bench{suite="db/pgbench"}
 :::
