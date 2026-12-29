@@ -118,6 +118,12 @@ fails when the code reads a variable that the table does not have.
 | `VOK_MCP_ERA_CACHE` | Override path for the persisted MCP protocol-revision era cache file (`none` or `0` disables persistence). | agent |
 | `VOK_AGENT_CONFIG` | Override path to the `vok agent` configuration file. | agent |
 | `VOK_VM` | Override path to the VM package manifest (`vm/package.json`) used by `vok agent script`. | agent |
+| `VOK_CREW_SETTINGS` | Override path to the `vok crew` settings file (takes precedence over VOK_CREW_CONFIG; unset, defaults to crew.json in the Vok config folder). | crew |
+| `VOK_CREW_CONFIG` | Override path to the `vok crew` configuration file (alias for VOK_CREW_SETTINGS; overridden by `--config`). | crew |
+| `VOK_CREW_STATE` | Override path to the `vok crew` runtime state file (overridden by `--state`; unset, defaults to crew.json in the Vok state folder). | crew |
+| `VOK_CREW_SESSIONS_DIR` | Override directory of local `vok agent` peer session files read by `vok crew` (overridden by `--sessions-dir`; unset, defaults to agent/sessions in the Vok data folder). | crew |
+| `VOK_TERMINAL_KEEPER_NO_AUTOSTART` | 1 prevents the `vok crew` Terminal Keeper host from auto-starting the keeper daemon when opening a session, connecting only to a running daemon. | crew, program |
+| `VOK_PTY_HOLD_BIN` | Path to the standalone `vok-pty-hold` binary (or `tools/crew/hold.vok`) used by Terminal Keeper in `--holders` mode (overridden by `--holder-bin`). | crew, program |
 | `VOK_TIER_DISK` | Directory path for tiered weight and KV cache disk offloading. | serve |
 | `VOK_PROGRESS` | Set to plain to show work in progress (a build, a download, a conversion) as one line when it begins, one each 10 s while it advances, and one when it ends; unset, a terminal shows it as one line that redraws, and a log gets the lines. |  |
 | `VOK_CPU` | x86-64, v3, v3x, v4 or v4x: the x86-64 tier that vector code runs at. The default is the highest that the CPU has. | program |
@@ -287,5 +293,6 @@ fails when the code reads a variable that the table does not have.
 | `VOK_SETTINGS_READ` | Set to 1 once a command has read the saved settings, so a command that it starts does not read them again. |  |
 | `VOK_JOB_LOGS` | Writable folder for background job logs mounted into a coding-sandbox worker process. | agent |
 | `VOK_JOB_LOGS_RO` | Read-only folder of background job logs mounted into a coding-sandbox companion reader process. | agent |
+| `VOK_WORKSPACE_NAME` | Workspace name passed into a coding-sandbox worker process for MCP job hints. | agent |
 
 <!-- /structure:settings -->
