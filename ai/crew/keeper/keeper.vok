@@ -1,0 +1,1132 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Persistent cross-OS process & terminal keeper:
+// - Owns both interactive PTY sessions ("pty") and exact lossless plain-pipe processes ("pipe": stdin/stdout/stderr).
+// - Runs detached outside the service cgroup of the program that uses it (systemd-run --user --scope on Linux; relocated exe on Windows).
+// - Access control: 0700 socket directory on Linux & macOS (no token); owner+SYSTEM DACL on Windows named pipes.
+// - Strictly additive protocol v1: an old keeper with living programs stays and a newer program speaks to it.
+// Knows nothing of agents or works.
+import {Listener, SpawnOptions, Stream, isLinux, isWindows, spawnOptions} from "vok/system";
+import * as Crypto from "vok/crypto";
+import {Json, ofInteger, parseBytes, stringify} from "vok/json";
+import * as Memory from "vok/memory";
+import * as Path from "vok/path";
+import * as Task from "vok/task";
+import * as Text from "vok/text";
+import * as Pty from "vok/pty";
+import {
+    DEFAULT_SCROLLBACK_CAP, FRAME_CONTROL, FRAME_DATA, FRAME_INPUT, FRAME_RESIZE, FRAME_STDERR, PROTOCOL_VERSION,
+    StreamEvent, WireFrame, decodeDataPayload, decodeResizePayload, decodeStreamEvent,
+    encodeDataPayload, encodeResizePayload, readFrame, writeFrame
+} from "./state.vok";
+import {
+    DEFAULT_PIPE_LOG_CAP, KeeperEngine, KeeperStats, KeptSession, MAX_SESSIONS, PipeLaunch, PipeSubscriber,
+    SESSION_JSON_KEYS, SessionInfo, ShellOf, SubEvent, Subscriber, cleanSessionTitle, homeFolder, hostShell, newEngine,
+    parseSessionInfo, readPersistedLog, readPipeChunk, sessionInfoJson,
+    sessionToInfo, validSessionId
+} from "./engine.vok";
+
+export {
+    DEFAULT_PIPE_LOG_CAP, FRAME_CONTROL, FRAME_DATA, FRAME_INPUT, FRAME_RESIZE, FRAME_STDERR, MAX_SESSIONS,
+    PROTOCOL_VERSION, SESSION_JSON_KEYS, cleanSessionTitle, decodeDataPayload, decodeResizePayload,
+    decodeStreamEvent, encodeDataPayload, encodeResizePayload, hostShell, newEngine, parseSessionInfo,
+    readFrame, readPersistedLog, readPipeChunk, sessionInfoJson, sessionToInfo, validSessionId,
+    writeFrame
+};
+export type {
+    KeeperEngine, KeeperStats, KeptSession, PipeLaunch, PipeSubscriber, SessionInfo, ShellOf,
+    StreamEvent, SubEvent, Subscriber, WireFrame
+};
+
+// ---------------------------------------------------------------------------
+// Endpoint Ownership (0700 dir on POSIX, no token; Windows named-pipe DACL)
+// ---------------------------------------------------------------------------
+
+/** Probes whether a live listener is serving SOCKET_PATH: "live", "dead" (ENOENT/ECONNREFUSED only), or "unknown". */
+export function probeEndpoint(socketPath: string): string {
+    if (!isWindows() && !sys.exists(socketPath)) { return "dead"; }
+    try {
+        const s = sys.connectUnix(socketPath);
+        s.dispose();
+        return "live";
+    } catch (e) {
+        const msg = e.message().asciiLowerCase();
+        if (msg.includes("refused") || msg.includes("no such") || msg.includes("not found") || msg.includes("enoent") || msg.includes("econnrefused")) {
+            return "dead";
+        }
+        return "unknown";
+    }
+}
+
+/** Creates the folder of SOCKET_PATH with mode 0700 when it is missing; refuses one that group or world can use, and never
+ * changes the mode of a folder that was there before. */
+function ensurePrivateSocketDir(socketPath: string): string throws string {
+    const dir = Path.dirname(socketPath);
+    const made = !sys.exists(dir);
+    try { sys.makeDirectories(dir); } catch (e) { throw `keeper: mkdir ${dir}: ${e.message()}`; }
+    if (isWindows()) { return dir; }
+    if (made) { try { void sys.changeMode(dir, 448); } catch { /* The check below refuses it. */ } }
+    let unsafe = false;
+    try {
+        const st = sys.stat(dir, false);
+        if ((st.mode & 63) !== 0) { unsafe = true; } // Group or world bits (0o077) must be zero.
+    } catch (e) { throw `keeper: stat ${dir}: ${e.message()}`; }
+    if (unsafe) { throw `keeper: socket directory ${dir} must be mode 0700`; }
+    return dir;
+}
+
+/** Publishes a listener onto canonical SOCKET_PATH without ever clobbering a live incumbent (bind .k<hex>,
+ * exclusive link, on EEXIST double-probe + (dev,ino) check, atomic rename; never unlink canonical socket on exit). */
+export function bindEndpoint(socketPath: string): { listener: Listener; dev: i64; ino: i64; } throws string {
+    const dir = ensurePrivateSocketDir(socketPath);
+    if (isWindows()) {
+        try {
+            const l = sys.listenUnix(socketPath);
+            Pty.restrictWindowsNamedPipe(socketPath);
+            return { listener: l, dev: 0, ino: 0 };
+        } catch (e) { throw `keeper: listen ${socketPath}: ${e.message()}`; }
+    }
+    const nonce = Text.hexEncode(sys.randomBytes(5).valueOr(b"a1b2c"));
+    const scratch = `${dir}/.k${nonce}.sock`;
+    let listener: Option<Listener> = undefined;
+    try { listener = sys.listenUnix(scratch); } catch (e) { throw `keeper: bind ${scratch}: ${e.message()}`; }
+    try { void sys.changeMode(scratch, 384); } catch { /* 0600 */ }
+    let myDev: i64 = 0; let myIno: i64 = 0;
+    try { const st = sys.stat(scratch, false); myDev = st.dev; myIno = st.ino; } catch { /* Fallback. */ }
+    let published = false;
+    try { void sys.linkPath(scratch, socketPath); published = true; } catch { /* EEXIST: check incumbent. */ }
+    if (published) {
+        try { void sys.unlink(scratch); } catch { /* Remove our own scratch link; canonical holds inode. */ }
+        return { listener: listener!, dev: myDev, ino: myIno };
+    }
+    const probe1 = probeEndpoint(socketPath);
+    if (probe1 !== "dead") {
+        listener!.dispose();
+        try { void sys.unlink(scratch); } catch { /* Clean up scratch. */ }
+        throw probe1 === "live" ? "keeper already running" : "keeper endpoint status unknown; declining takeover";
+    }
+    let oldDev: i64 = -1; let oldIno: i64 = -1;
+    try { const st = sys.stat(socketPath, false); oldDev = st.dev; oldIno = st.ino; } catch { /* Gone. */ }
+    const probe2 = probeEndpoint(socketPath);
+    if (probe2 !== "dead") {
+        listener!.dispose();
+        try { void sys.unlink(scratch); } catch { /* Clean up scratch. */ }
+        throw "keeper endpoint became live during takeover";
+    }
+    if (oldIno >= 0) {
+        let changed = false;
+        try {
+            const st2 = sys.stat(socketPath, false);
+            if (st2.dev !== oldDev || st2.ino !== oldIno) { changed = true; }
+        } catch { /* Missing now: rename places ours cleanly. */ }
+        if (changed) {
+            listener!.dispose();
+            try { void sys.unlink(scratch); } catch { /* Clean up scratch. */ }
+            throw "keeper endpoint changed hands during takeover";
+        }
+    }
+    try { void sys.renamePath(scratch, socketPath); }
+    catch (e) {
+        listener!.dispose();
+        try { void sys.unlink(scratch); } catch { /* Clean up scratch. */ }
+        throw `keeper: publish ${socketPath}: ${e.message()}`;
+    }
+    let verified = true;
+    try {
+        const after = sys.stat(socketPath, false);
+        if (myIno > 0 && (after.dev !== myDev || after.ino !== myIno)) { verified = false; }
+    } catch (e) {
+        listener!.dispose();
+        throw `keeper: verify ${socketPath}: ${e.message()}`;
+    }
+    if (!verified) {
+        listener!.dispose();
+        throw "keeper lost endpoint immediately after publish";
+    }
+    return { listener: listener!, dev: myDev, ino: myIno };
+}
+
+// ---------------------------------------------------------------------------
+// Wire Server (Control RPCs + PTY Attach + Lossless Pipe Attach)
+// ---------------------------------------------------------------------------
+
+/** Atomic snapshot of the watched host process for crash/exit detection. */
+type HostWatch = {
+    pid: i64;
+    startTime: i64;
+    deadSince: i64;
+};
+
+/** Running wire server over a KeeperEngine. */
+export type KeeperServer = {
+    socketPath: string;
+    stateDir: string;
+    engine: KeeperEngine;
+    listener: Listener;
+    dev: i64;
+    ino: i64;
+    stopped: Ref<bool>;
+    host: Ref<HostWatch>;
+};
+
+function rpcOk(extraKeys: Vec<string> = [], extraVals: Vec<Json> = []): Json {
+    return {
+        kind: "object",
+        keys: ["ok"].concat(extraKeys),
+        values: [{ kind: "boolean", value: true }].concat(extraVals)
+    };
+}
+
+function rpcErr(msg: string): Json {
+    return {
+        kind: "object",
+        keys: ["ok", "error"],
+        values: [{ kind: "boolean", value: false }, { kind: "string", value: msg }]
+    };
+}
+
+function sendControlJson(stream: Stream, payload: Json): bool {
+    return writeFrame(stream, FRAME_CONTROL, utf8(stringify(payload)));
+}
+
+function jsonStringList(j: Json): Vec<string> {
+    let out: Vec<string> = [];
+    for (const item of j.list()) { out.push(item.text()); }
+    return out;
+}
+
+function handleRpcCreatePipe(eng: KeeperEngine, req: Json): Json {
+    const inheritField = req.field("inheritEnv");
+    const inheritEnv = inheritField.kind === "boolean" ? inheritField.boolean() : true;
+    const spec: PipeLaunch = {
+        id: req.field("id").text(),
+        program: req.field("program").text(),
+        args: jsonStringList(req.field("args")),
+        cwd: req.field("cwd").text(),
+        env: jsonStringList(req.field("env")),
+        inheritEnv,
+        title: req.field("title").text()
+    };
+    try {
+        const s = eng.createPipe(spec);
+        return rpcOk(["session"], [sessionInfoJson(sessionToInfo(s))]);
+    } catch (why) { return rpcErr(why); }
+}
+
+function handleRpc(srv: KeeperServer, req: Json): { reply: Json; shutdown: bool; } {
+    const op = req.field("op").text();
+    const eng = srv.engine;
+    if (op === "ping") {
+        return { reply: rpcOk(["protocol", "pid"], [ofInteger(PROTOCOL_VERSION), ofInteger(sys.processId())]), shutdown: false };
+    }
+    if (op === "stats") {
+        const st = eng.stats();
+        return {
+            reply: rpcOk(
+                ["pid", "sessions", "alive", "ptyCount", "pipeCount", "ringBytes", "rssBytes", "protocol"],
+                [ofInteger(st.pid), ofInteger(st.sessions), ofInteger(st.alive), ofInteger(st.ptyCount),
+                 ofInteger(st.pipeCount), ofInteger(st.ringBytes), ofInteger(st.rssBytes), ofInteger(st.protocol)]
+            ),
+            shutdown: false
+        };
+    }
+    if (op === "list") {
+        const items = eng.list(req.field("includeExited").boolean()).map(sessionInfoJson);
+        return { reply: rpcOk(["sessions"], [{ kind: "array", items }]), shutdown: false };
+    }
+    if (op === "get") {
+        const s = eng.get(req.field("id").text());
+        if (s === undefined) { return { reply: rpcErr("session not found"), shutdown: false }; }
+        return { reply: rpcOk(["session"], [sessionInfoJson(sessionToInfo(s!))]), shutdown: false };
+    }
+    if (op === "create") {
+        try {
+            const s = eng.create(
+                req.field("id").text(), req.field("cwd").text(),
+                req.field("cols").integerOr(100), req.field("rows").integerOr(30), req.field("target").text(),
+                jsonStringList(req.field("argv")), req.field("title").text()
+            );
+            return { reply: rpcOk(["session"], [sessionInfoJson(sessionToInfo(s))]), shutdown: false };
+        } catch (why) { return { reply: rpcErr(why), shutdown: false }; }
+    }
+    if (op === "create_pipe") { return { reply: handleRpcCreatePipe(eng, req), shutdown: false }; }
+    if (op === "rename") {
+        try { void eng.rename(req.field("id").text(), req.field("title").text()); return { reply: rpcOk(), shutdown: false }; }
+        catch (why) { return { reply: rpcErr(why), shutdown: false }; }
+    }
+    if (op === "order") {
+        void eng.reorder(jsonStringList(req.field("ids")));
+        return { reply: rpcOk(), shutdown: false };
+    }
+    if (op === "write") {
+        const raw = req.field("b64").text();
+        const data = raw !== "" ? (Text.base64Decode(raw) ?? b"") : utf8(req.field("text").text());
+        try { void eng.write(req.field("id").text(), data); return { reply: rpcOk(), shutdown: false }; }
+        catch (why) { return { reply: rpcErr(why), shutdown: false }; }
+    }
+    if (op === "close_stdin") {
+        try { void eng.closeStdin(req.field("id").text()); return { reply: rpcOk(), shutdown: false }; }
+        catch (why) { return { reply: rpcErr(why), shutdown: false }; }
+    }
+    if (op === "signal") {
+        try {
+            const sent = eng.signal(req.field("id").text(), req.field("signal").integerOr(15));
+            return { reply: rpcOk(["sent"], [{ kind: "boolean", value: sent }]), shutdown: false };
+        } catch (why) { return { reply: rpcErr(why), shutdown: false }; }
+    }
+    if (op === "resize") {
+        try {
+            void eng.resize(req.field("id").text(), req.field("cols").integerOr(100), req.field("rows").integerOr(30), req.field("repaint").boolean());
+            return { reply: rpcOk(), shutdown: false };
+        } catch (why) { return { reply: rpcErr(why), shutdown: false }; }
+    }
+    if (op === "read") {
+        try {
+            const r = eng.read(req.field("id").text(), req.field("maxChars").integerOr(16000));
+            return {
+                reply: rpcOk(
+                    ["alive", "cwd", "output", "cols", "rows"],
+                    [{ kind: "boolean", value: r.alive }, { kind: "string", value: r.cwd }, { kind: "string", value: r.output }, ofInteger(r.cols), ofInteger(r.rows)]
+                ),
+                shutdown: false
+            };
+        } catch (why) { return { reply: rpcErr(why), shutdown: false }; }
+    }
+    if (op === "capture") {
+        try {
+            const lines = req.field("maxLines").integerOr(req.field("lines").integerOr(200));
+            const text = eng.capture(req.field("id").text(), lines);
+            return { reply: rpcOk(["output"], [{ kind: "string", value: text }]), shutdown: false };
+        } catch (why) { return { reply: rpcErr(why), shutdown: false }; }
+    }
+    if (op === "close") {
+        try { void eng.close(req.field("id").text()); return { reply: rpcOk(), shutdown: false }; }
+        catch (why) { return { reply: rpcErr(why), shutdown: false }; }
+    }
+    if (op === "attach_host") {
+        const pid = req.field("pid").integerOr(0);
+        const onlyIfAbsent = req.field("onlyIfAbsent").boolean();
+        if (pid > 1) {
+            const st = sys.processIdentity(pid)?.start ?? (sys.processAlive(pid) ? 0 : -1);
+            let replaced = false;
+            const cur = Memory.load(srv.host);
+            const curAlive = cur.pid > 1 && cur.startTime >= 0 && sys.processAlive(cur.pid, cur.startTime);
+            if (!onlyIfAbsent || !curAlive) {
+                Memory.update(srv.host, (h: mut HostWatch): bool => {
+                    if (onlyIfAbsent && h.pid > 1 && h.pid === cur.pid && curAlive) { return false; }
+                    h.pid = pid;
+                    h.startTime = st;
+                    h.deadSince = 0;
+                    replaced = true;
+                    return true;
+                });
+            }
+            return { reply: rpcOk(["attached"], [{ kind: "boolean", value: replaced }]), shutdown: false };
+        }
+        return { reply: rpcOk(["attached"], [{ kind: "boolean", value: false }]), shutdown: false };
+    }
+    if (op === "close_pipes") {
+        const closed = eng.closePipeSessions();
+        return { reply: rpcOk(["closed"], [ofInteger(closed)]), shutdown: false };
+    }
+    if (op === "shutdown_if_idle") {
+        const idle = eng.aliveCount() === 0;
+        return { reply: rpcOk(["idle"], [{ kind: "boolean", value: idle }]), shutdown: idle };
+    }
+    if (op === "shutdown") { return { reply: rpcOk(), shutdown: true }; }
+    return { reply: rpcErr(`unknown op: ${op}`), shutdown: false };
+}
+
+function makeLockedWriter(stream: Stream): { write: (kind: u64, payload: bytes) => bool; close: () => void; } {
+    const wLock = Task.channel<i64>(1);
+    void Task.send(wLock, 1);
+    return {
+        write: (kind: u64, payload: bytes): bool => {
+            if (Task.receive(wLock) === undefined) { return false; }
+            const ok = writeFrame(stream, kind, payload);
+            void Task.trySend(wLock, 1);
+            return ok;
+        },
+        close: (): void => { Task.close(wLock); }
+    };
+}
+
+function servePipeAttach(srv: KeeperServer, stream: Stream, sess: KeptSession, hello: Json): void {
+    const writer = makeLockedWriter(stream);
+    let subOpt: Option<PipeSubscriber> = undefined;
+    try { subOpt = srv.engine.subscribePipe(sess.id); }
+    catch (why) { void writer.write(FRAME_CONTROL, utf8(stringify(rpcErr(why)))); writer.close(); return; }
+    const sub = subOpt!;
+    const fromOut = hello.field("fromSeq").integerOr(0);
+    const fromErr = hello.field("stderrFromSeq").integerOr(0);
+    const curOut = Memory.load(sess.stdoutSeq);
+    const curErr = Memory.load(sess.stderrSeq);
+    const baseOut = Memory.load(sess.stdoutBase);
+    const baseErr = Memory.load(sess.stderrBase);
+    const reqOut = fromOut < 0 ? 0 : (fromOut > curOut ? curOut : fromOut);
+    const reqErr = fromErr < 0 ? 0 : (fromErr > curErr ? curErr : fromErr);
+    const truncated = reqOut < baseOut || reqErr < baseErr;
+    const startOut = reqOut < baseOut ? baseOut : reqOut;
+    const startErr = reqErr < baseErr ? baseErr : reqErr;
+    const welcome = rpcOk(
+        ["protocol", "pid", "session", "seq", "stderrSeq", "truncated"],
+        [ofInteger(PROTOCOL_VERSION), ofInteger(sys.processId()), sessionInfoJson(sessionToInfo(sess)),
+         ofInteger(curOut), ofInteger(curErr), { kind: "boolean", value: truncated }]
+    );
+    if (!writer.write(FRAME_CONTROL, utf8(stringify(welcome)))) {
+        srv.engine.unsubscribePipe(sess.id, sub); writer.close(); return;
+    }
+    const pump = Task.spawn((): bool => {
+        let outPos = startOut;
+        let errPos = startErr;
+        while (true) {
+            while (outPos < Memory.load(sess.stdoutSeq)) {
+                const res = readPipeChunk(sess, false, outPos, 65536);
+                if (res.truncated) {
+                    const gap = stringify({ kind: "object", keys: ["event", "droppedTo"], values: [{ kind: "string", value: "gap" }, ofInteger(res.droppedTo)] });
+                    if (!writer.write(FRAME_CONTROL, utf8(gap))) { return true; }
+                }
+                if (res.data.length === 0) {
+                    if (res.nextPos > outPos) { outPos = res.nextPos; continue; }
+                    break;
+                }
+                outPos = res.nextPos;
+                if (!writer.write(FRAME_DATA, encodeDataPayload(outPos, res.data))) { return true; }
+            }
+            while (errPos < Memory.load(sess.stderrSeq)) {
+                const res = readPipeChunk(sess, true, errPos, 65536);
+                if (res.truncated) {
+                    const gap = stringify({ kind: "object", keys: ["event", "droppedTo"], values: [{ kind: "string", value: "gap" }, ofInteger(res.droppedTo)] });
+                    if (!writer.write(FRAME_CONTROL, utf8(gap))) { return true; }
+                }
+                if (res.data.length === 0) {
+                    if (res.nextPos > errPos) { errPos = res.nextPos; continue; }
+                    break;
+                }
+                errPos = res.nextPos;
+                if (!writer.write(FRAME_STDERR, encodeDataPayload(errPos, res.data))) { return true; }
+            }
+            if (!Memory.load(sess.alive) && outPos >= Memory.load(sess.stdoutSeq) && errPos >= Memory.load(sess.stderrSeq)) {
+                const msg = stringify({ kind: "object", keys: ["event", "code"], values: [{ kind: "string", value: "exit" }, ofInteger(Memory.load(sess.exitCode))] });
+                void writer.write(FRAME_CONTROL, utf8(msg));
+                return true;
+            }
+            if (Task.receive(sub.wake) === undefined) { return true; }
+        }
+    });
+    try {
+        while (!Memory.load(srv.stopped)) {
+            const fOpt = readFrame(stream);
+            if (fOpt === undefined) { break; }
+            const f = fOpt!;
+            if (f.kind === FRAME_INPUT) {
+                try { void srv.engine.write(sess.id, f.payload); } catch { /* Ignore post-exit input so trailing stdout/stderr and exit frame still drain. */ }
+            } else if (f.kind === FRAME_CONTROL) {
+                let msg: Option<Json> = undefined;
+                try { msg = parseBytes(f.payload); } catch { continue; }
+                const op = msg!.field("op").text();
+                if (op === "close_stdin") {
+                    try { void srv.engine.closeStdin(sess.id); } catch { /* Ignore. */ }
+                } else if (op === "ping") {
+                    if (!writer.write(FRAME_CONTROL, utf8(stringify(rpcOk(["pong"], [{ kind: "boolean", value: true }]))))) { break; }
+                }
+            }
+        }
+    } finally {
+        srv.engine.unsubscribePipe(sess.id, sub);
+        void Task.ended(pump);
+        writer.close();
+    }
+}
+
+function servePtyAttach(srv: KeeperServer, stream: Stream, sess: KeptSession, hello: Json): void {
+    const writer = makeLockedWriter(stream);
+    const cols = hello.field("cols").integerOr(100);
+    const rows = hello.field("rows").integerOr(30);
+    const sinceSeq = hello.field("fromSeq").integerOr(0);
+    try { void srv.engine.resize(sess.id, cols, rows, Memory.load(sess.screen.alternate)); } catch { /* Ignore. */ }
+    let subRes: { sub: Subscriber; replay: bytes; seq: i64; truncated: bool; };
+    try { subRes = srv.engine.subscribe(sess.id, sinceSeq); }
+    catch (why) { void writer.write(FRAME_CONTROL, utf8(stringify(rpcErr(why)))); writer.close(); return; }
+    const welcome = rpcOk(
+        ["protocol", "pid", "session", "seq", "truncated"],
+        [ofInteger(PROTOCOL_VERSION), ofInteger(sys.processId()), sessionInfoJson(sessionToInfo(sess)),
+         ofInteger(subRes.seq), { kind: "boolean", value: subRes.truncated }]
+    );
+    if (!writer.write(FRAME_CONTROL, utf8(stringify(welcome)))) {
+        srv.engine.unsubscribe(sess.id, subRes.sub); writer.close(); return;
+    }
+    if (subRes.replay.length > 0 && !writer.write(FRAME_DATA, encodeDataPayload(subRes.seq, subRes.replay))) {
+        srv.engine.unsubscribe(sess.id, subRes.sub); writer.close(); return;
+    }
+    const sub = subRes.sub;
+    const pump = Task.spawn((): bool => {
+        while (true) {
+            const evOpt = Task.receive(sub.ch);
+            if (evOpt === undefined) { break; }
+            const ev = evOpt!;
+            switch (ev.kind) {
+                case "data": {
+                    if (!writer.write(FRAME_DATA, encodeDataPayload(ev.seq, ev.chunk))) { return true; }
+                    break;
+                }
+                case "gap": {
+                    const msg = stringify({ kind: "object", keys: ["event", "droppedTo"], values: [{ kind: "string", value: "gap" }, ofInteger(ev.droppedTo)] });
+                    if (!writer.write(FRAME_CONTROL, utf8(msg))) { return true; }
+                    break;
+                }
+                case "exit": {
+                    const msg = stringify({ kind: "object", keys: ["event", "code"], values: [{ kind: "string", value: "exit" }, ofInteger(ev.code)] });
+                    void writer.write(FRAME_CONTROL, utf8(msg));
+                    return true;
+                }
+            }
+        }
+        return true;
+    });
+    try {
+        while (!Memory.load(srv.stopped)) {
+            const fOpt = readFrame(stream);
+            if (fOpt === undefined) { break; }
+            const f = fOpt!;
+            if (f.kind === FRAME_INPUT) {
+                try { void srv.engine.write(sess.id, f.payload); } catch { break; }
+            } else if (f.kind === FRAME_RESIZE) {
+                const sz = decodeResizePayload(f.payload);
+                if (sz !== undefined) { try { void srv.engine.resize(sess.id, sz!.cols, sz!.rows, false); } catch { /* Ignore. */ } }
+            } else if (f.kind === FRAME_CONTROL) {
+                let msg: Option<Json> = undefined;
+                try { msg = parseBytes(f.payload); } catch { continue; }
+                if (msg!.field("op").text() === "ping") {
+                    if (!writer.write(FRAME_CONTROL, utf8(stringify(rpcOk(["pong"], [{ kind: "boolean", value: true }]))))) { break; }
+                }
+            }
+        }
+    } finally {
+        srv.engine.unsubscribe(sess.id, sub);
+        void Task.ended(pump);
+        writer.close();
+    }
+}
+
+function serveAttachStream(srv: KeeperServer, stream: Stream, hello: Json): void {
+    const id = hello.field("id").text();
+    const createIfMissing = hello.field("create").boolean();
+    const cols = hello.field("cols").integerOr(100);
+    const rows = hello.field("rows").integerOr(30);
+    const cwd = hello.field("cwd").text();
+    const target = hello.field("target").text();
+    let sessOpt = srv.engine.get(id);
+    if ((sessOpt === undefined || (!Memory.load(sessOpt!.alive) && sessOpt!.kind === "pty")) && createIfMissing) {
+        try { sessOpt = srv.engine.create(id, cwd, cols, rows, target); }
+        catch (why) { void sendControlJson(stream, rpcErr(why)); return; }
+    }
+    if (sessOpt === undefined) { void sendControlJson(stream, rpcErr(`session ${id} not found`)); return; }
+    if (sessOpt!.kind === "pipe") { servePipeAttach(srv, stream, sessOpt!, hello); }
+    else { servePtyAttach(srv, stream, sessOpt!, hello); }
+}
+
+function serveClient(srv: KeeperServer, stream: Stream): void {
+    try {
+        const firstOpt = readFrame(stream);
+        if (firstOpt === undefined || firstOpt!.kind !== FRAME_CONTROL) { return; }
+        let hello: Option<Json> = undefined;
+        try { hello = parseBytes(firstOpt!.payload); } catch { return; }
+        const h = hello!;
+        if (h.field("role").text() === "attach") {
+            serveAttachStream(srv, stream, h);
+            return;
+        }
+        const caps: Json = {
+            kind: "array",
+            items: [{ kind: "string", value: "pty" }, { kind: "string", value: "pty-argv" }, { kind: "string", value: "pipe" }, { kind: "string", value: "stderr" }]
+        };
+        const welcome = rpcOk(["protocol", "pid", "capabilities"], [ofInteger(PROTOCOL_VERSION), ofInteger(sys.processId()), caps]);
+        if (!sendControlJson(stream, welcome)) { return; }
+        while (!Memory.load(srv.stopped)) {
+            const fOpt = readFrame(stream);
+            if (fOpt === undefined) { break; }
+            if (fOpt!.kind !== FRAME_CONTROL) { continue; }
+            let req: Option<Json> = undefined;
+            try { req = parseBytes(fOpt!.payload); } catch { continue; }
+            const res = handleRpc(srv, req!);
+            void sendControlJson(stream, res.reply);
+            if (res.shutdown) {
+                const kill = req!.field("killSessions").boolean();
+                // Trigger shutdown outside the accept-loop child task so disposing the listener never self-cancels shutdown.
+                void srv.engine.spawnBg((): void => { stopServer(srv, kill); });
+                break;
+            }
+        }
+    } finally { stream.dispose(); }
+}
+
+/** Starts a KeeperServer bound atomically to SOCKET_PATH (never unlinks SOCKET_PATH on exit). */
+export function startServer(
+    socketPath: string,
+    stateDir: string,
+    engineOpt: Option<KeeperEngine> = undefined,
+    hostPid: i64 = 0
+): KeeperServer throws string {
+    const bound = bindEndpoint(socketPath);
+    const engine = engineOpt ?? newEngine(stateDir);
+    const runCh = Task.channel<Pty.BgJob>(64).lasting();
+    engine.attachSpawner(runCh);
+    void Task.spawn((): bool => {
+        while (true) {
+            const jobOpt = Task.receive(runCh);
+            if (jobOpt === undefined) { break; }
+            const work = jobOpt!;
+            void Task.spawn((): bool => { work(); return true; });
+        }
+        return true;
+    });
+    const initPid = hostPid > 1 ? hostPid : 0;
+    const initStart = initPid > 0 ? (sys.processIdentity(initPid)?.start ?? (sys.processAlive(initPid) ? 0 : -1)) : 0;
+    if (stateDir !== "" && !sys.exists(stateDir)) {
+        try { sys.makeDirectories(stateDir); void sys.changeMode(stateDir, 448); } catch { /* Best effort. */ }
+    }
+    const srv: KeeperServer = {
+        socketPath, stateDir, engine, listener: bound.listener,
+        dev: bound.dev, ino: bound.ino, stopped: Memory.create(false),
+        host: Memory.create<HostWatch>({ pid: initPid, startTime: initStart, deadSince: 0 })
+    };
+    void Task.spawn((): bool => {
+        while (!Memory.load(srv.stopped)) {
+            let client: Option<Stream> = undefined;
+            try { client = srv.listener.accept(); } catch { break; }
+            if (client !== undefined) {
+                const conn = client!;
+                void srv.engine.spawnBg((): void => { serveClient(srv, conn); });
+            }
+        }
+        return true;
+    });
+    return srv;
+}
+
+/** Stops SRV's listener (never unlinking the canonical socket path); optionally kills all held sessions. Idempotent. */
+export function stopServer(srv: KeeperServer, killSessions: bool = false): void {
+    let wasStopped = false;
+    void Memory.update(srv.stopped, (v: mut bool): bool => { wasStopped = v; v = true; return true; });
+    if (!wasStopped) { srv.listener.dispose(); }
+    if (killSessions) { srv.engine.shutdown(); }
+}
+
+/** Runs the standalone keeper process foreground loop until stopped via shutdown RPC, socket/state removal,
+ * or watched host exit/crash past HOST_GRACE_MS (default 2000 ms, guaranteeing <= 5 s child cleanup); SHELLOF opens a session's target. */
+export function serveForever(
+    socketPath: string, stateDir: string, hostPid: i64 = 0, hostGraceMs: i64 = 2000, shellOf: ShellOf = hostShell
+): i64 {
+    let srvOpt: Option<KeeperServer> = undefined;
+    try { srvOpt = startServer(socketPath, stateDir, newEngine(stateDir, DEFAULT_SCROLLBACK_CAP, 0, shellOf), hostPid); } catch (why) {
+        if (why === "keeper already running") { return 0; }
+        sys.printError(`keeper: ${why}`);
+        return 1;
+    }
+    const srv = srvOpt!;
+    const grace = hostGraceMs >= 0 ? hostGraceMs : 2000;
+    const watchStateDir = stateDir.trim() !== "" && sys.exists(stateDir);
+    while (!Memory.load(srv.stopped)) {
+        Task.sleep(250);
+        if (Memory.load(srv.stopped)) { break; }
+        // If our socket or state directory was deleted or replaced (including relocated sockets & Windows), reap all children immediately.
+        let endpointGone = watchStateDir && !sys.exists(stateDir);
+        if (!endpointGone && !isWindows()) {
+            try {
+                const st = sys.stat(socketPath, false);
+                if (srv.ino > 0 && (st.dev !== srv.dev || st.ino !== srv.ino)) { endpointGone = true; }
+            } catch { endpointGone = true; }
+        }
+        if (endpointGone) {
+            stopServer(srv, true);
+            break;
+        }
+        // If our watched host process died (stop or crash) and no replacement attached within grace,
+        // terminate all kept pipe (agent) process trees and exit if no live interactive PTYs remain.
+        const snap = Memory.load(srv.host);
+        if (snap.pid > 1) {
+            if (snap.startTime >= 0 && sys.processAlive(snap.pid, snap.startTime)) {
+                if (snap.deadSince !== 0) {
+                    Memory.update(srv.host, (h: mut HostWatch): bool => {
+                        if (h.pid === snap.pid && h.startTime === snap.startTime) { h.deadSince = 0; }
+                        return true;
+                    });
+                }
+            } else {
+                const now = Task.now();
+                let deadSince = snap.deadSince;
+                if (deadSince === 0) {
+                    deadSince = now;
+                    Memory.update(srv.host, (h: mut HostWatch): bool => {
+                        if (h.pid === snap.pid && h.startTime === snap.startTime && h.deadSince === 0) {
+                            h.deadSince = now;
+                        }
+                        return true;
+                    });
+                }
+                if (now - deadSince >= grace) {
+                    void srv.engine.closePipeSessions();
+                    let stillSameDeadHost = false;
+                    Memory.update(srv.host, (h: mut HostWatch): bool => {
+                        if (h.pid === snap.pid && h.startTime === snap.startTime) {
+                            h.pid = 0;
+                            h.startTime = 0;
+                            h.deadSince = 0;
+                            stillSameDeadHost = true;
+                            return true;
+                        }
+                        return false;
+                    });
+                    if (stillSameDeadHost && srv.engine.aliveCount() === 0) {
+                        stopServer(srv, true);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Detached Client, Service-Cgroup Isolation (systemd-run --user --scope),
+// Global Active Keeper Config, and High-Level Pipe/PTY Client API
+// ---------------------------------------------------------------------------
+
+/** Configuration for connecting to (and auto-launching) a detached out-of-process keeper. */
+export type KeeperConfig = {
+    socketPath: string;
+    stateDir: string;
+    launchBin: string;
+    launchArgs: Vec<string>;
+};
+
+const activeConfigRef = Memory.create<Option<KeeperConfig>>(undefined);
+
+/** Default per-user keeper state directory (mode 0700 on POSIX). */
+export function defaultStateDir(): string {
+    const sep = isWindows() ? "\\" : "/";
+    const xdg = isLinux() ? (sys.environment("XDG_STATE_HOME") ?? "").trim() : "";
+    const base = xdg !== "" ? xdg : `${homeFolder()}${sep}.local${sep}state`;
+    return `${base}${sep}vok${sep}keeper`;
+}
+
+/** Default canonical socket/pipe endpoint path inside defaultStateDir(). */
+export function defaultSocketPath(): string {
+    const envSock = (sys.environment("VOK_TERMINAL_KEEPER_SOCK") ?? "").trim();
+    if (envSock !== "") { return envSock; }
+    const sep = isWindows() ? "\\" : "/";
+    return `${defaultStateDir()}${sep}keeper.sock`;
+}
+
+/** Configures the process-wide keeper endpoint used by terminals and agent pipes. */
+export function configureKeeper(cfg: KeeperConfig): void {
+    const socketPath = cfg.socketPath.trim();
+    if (socketPath === "") { clearKeeper(); return; }
+    Memory.store(activeConfigRef, { ...cfg, socketPath, stateDir: cfg.stateDir.trim() });
+}
+
+/** Clears the process-wide keeper configuration (tests fall back to in-process local engine). */
+export function clearKeeper(): void { Memory.store(activeConfigRef, undefined); }
+
+/** Returns the active keeper configuration (or reads VOK_TERMINAL_KEEPER_SOCK if set). */
+export function activeKeeper(): Option<KeeperConfig> {
+    const cur = Memory.load(activeConfigRef);
+    if (cur !== undefined) { return cur; }
+    const envSock = (sys.environment("VOK_TERMINAL_KEEPER_SOCK") ?? "").trim();
+    if (envSock !== "") {
+        return { socketPath: envSock, stateDir: Path.dirname(envSock), launchBin: "", launchArgs: [] };
+    }
+    return undefined;
+}
+
+/** On Windows, copies the launcher exe into <stateDir>\bin\keeper-<sha8>.exe so updates never hit exe locks. */
+function relocatedBinary(stateDir: string, binPath: string): string {
+    if (!isWindows() || binPath === "" || !sys.exists(binPath)) { return binPath; }
+    try {
+        const raw = sys.readFile(binPath);
+        const tag = Text.hexEncode(Crypto.sha256(raw)).slice(0, 8);
+        const dir = `${stateDir}\\bin`;
+        const dest = `${dir}\\keeper-${tag}.exe`;
+        if (!sys.exists(dest)) {
+            sys.makeDirectories(dir);
+            void sys.replaceFile(dest, raw, true);
+        }
+        return dest;
+    } catch { return binPath; }
+}
+
+function unixSocketReachable(path: string): bool {
+    if (path === "" || !sys.exists(path)) { return false; }
+    try {
+        const s = sys.connectUnix(path);
+        s.dispose();
+        return true;
+    } catch { return false; }
+}
+
+function systemdRunPath(): string {
+    if (!isLinux()) { return ""; }
+    if ((sys.environment("VOK_KEEPER_NO_SYSTEMD") ?? "") === "1") { return ""; }
+    const xdgRuntime = (sys.environment("XDG_RUNTIME_DIR") ?? "").trim();
+    const dbusAddr = (sys.environment("DBUS_SESSION_BUS_ADDRESS") ?? "").trim();
+    const dbusUnix = dbusAddr.startsWith("unix:path=") ? dbusAddr.slice(10).split(",")[0].trim() : "";
+    const hasBus = (xdgRuntime !== "" && (unixSocketReachable(`${xdgRuntime}/systemd/private`) || unixSocketReachable(`${xdgRuntime}/bus`)))
+        || (dbusUnix !== "" ? unixSocketReachable(dbusUnix) : dbusAddr !== "");
+    if (!hasBus) { return ""; }
+    for (const p of ["/usr/bin/systemd-run", "/bin/systemd-run"]) {
+        if (sys.exists(p)) { return p; }
+    }
+    return "";
+}
+
+function spawnDetached(prog: string, args: Vec<string>): void throws string {
+    const opts: SpawnOptions = {
+        ...spawnOptions(),
+        stdin: { kind: "ignore" },
+        stdout: { kind: "ignore" },
+        stderr: { kind: "ignore" },
+        detached: true
+    };
+    try {
+        const child = sys.spawn(prog, args, opts);
+        void child.dispose();
+    } catch (e) { throw `keeper: spawn ${prog}: ${e.message()}`; }
+}
+
+/** Sends MSG as a control frame, reads the JSON reply frame, and throws if ok is not true. */
+function sendAndReadOk(stream: Stream, msg: Json, label: string, prefixError: bool = false): Json throws string {
+    if (!sendControlJson(stream, msg)) { throw `keeper: ${label} write failed`; }
+    const frameOpt = readFrame(stream);
+    if (frameOpt === undefined || frameOpt!.kind !== FRAME_CONTROL) { throw `keeper: ${label} reply missing`; }
+    let reply: Option<Json> = undefined;
+    try { reply = parseBytes(frameOpt!.payload); } catch { throw `keeper: invalid ${label} reply`; }
+    if (!reply!.field("ok").boolean()) {
+        const err = reply!.field("error").text();
+        throw prefixError ? `keeper: ${err}` : err;
+    }
+    return reply!;
+}
+
+/** Performs the control hello + request/reply exchange on an already-connected keeper stream. */
+function exchangeControlRpc(stream: Stream, req: Json): Json throws string {
+    const hello: Json = { kind: "object", keys: ["role", "protocol"], values: [{ kind: "string", value: "control" }, ofInteger(PROTOCOL_VERSION)] };
+    void sendAndReadOk(stream, hello, "hello", true);
+    return sendAndReadOk(stream, req, "request");
+}
+
+/** Sends one non-spawning control RPC directly to an already-live socket without ever calling ensureRunning. */
+function rpcCallLive(socketPath: string, req: Json): Option<Json> {
+    let streamOpt: Option<Stream> = undefined;
+    try { streamOpt = sys.connectUnix(socketPath); } catch { return undefined; }
+    const stream = streamOpt!;
+    try { return exchangeControlRpc(stream, req); }
+    catch { return undefined; }
+    finally { stream.dispose(); }
+}
+
+/** Sends a best-effort non-spawning attach_host RPC directly to a live socket so Keeper watches PID. */
+function tryAttachHostLive(socketPath: string, pid: i64, onlyIfAbsent: bool = false): bool {
+    if (pid <= 1) { return false; }
+    const r = rpcCallLive(socketPath, {
+        kind: "object",
+        keys: ["op", "pid", "onlyIfAbsent"],
+        values: [{ kind: "string", value: "attach_host" }, ofInteger(pid), { kind: "boolean", value: onlyIfAbsent }]
+    });
+    return r !== undefined && r!.field("attached").boolean();
+}
+
+/** Ensures a detached keeper is serving CFG.socketPath (never replaces a live incumbent; isolates via systemd-run
+ * --user --scope on Linux so stopping a systemd service never kills the keeper or its kept processes). */
+export function ensureRunning(cfg: KeeperConfig): void throws string {
+    const selfPid = sys.processId();
+    if (probeEndpoint(cfg.socketPath) === "live") {
+        // Only claim host watch if no live host is already attached, so short-lived CLI clients never take over the watch.
+        void tryAttachHostLive(cfg.socketPath, selfPid, true);
+        return;
+    }
+    if (cfg.launchBin === "") { throw `keeper not running at ${cfg.socketPath}`; }
+    void ensurePrivateSocketDir(cfg.socketPath);
+    const prog = relocatedBinary(cfg.stateDir, cfg.launchBin);
+    let baseArgs = cfg.launchArgs.concat(["--socket", cfg.socketPath, "--state", cfg.stateDir]);
+    if (selfPid > 1 && !cfg.launchArgs.includes("--host-pid")) {
+        baseArgs = baseArgs.concat(["--host-pid", `${selfPid}`]);
+    }
+    const sdRun = systemdRunPath();
+    if (sdRun !== "") {
+        const unitTag = Text.hexEncode(Crypto.sha256(utf8(cfg.socketPath))).slice(0, 8);
+        const nonce = Text.hexEncode(sys.randomBytes(3).valueOr(b"010203"));
+        const sdArgs = ["--user", "--scope", "--quiet", "--collect", `--unit=vok-keeper-${unitTag}-${nonce}`, "--", prog].concat(baseArgs);
+        let scopeSpawned = false;
+        try {
+            spawnDetached(sdRun, sdArgs);
+            scopeSpawned = true;
+        } catch { /* systemd-run binary failed to spawn; fall back to direct detached spawn below. */ }
+        if (scopeSpawned) {
+            for (let i = 0; i < 100; i += 1) {
+                if (probeEndpoint(cfg.socketPath) === "live") { return; }
+                Task.sleep(50);
+            }
+            // Only fall back if systemd-run itself failed immediately (e.g. broken user bus) rather than racing a slow start.
+        }
+    }
+    spawnDetached(prog, baseArgs);
+    for (let i = 0; i < 100; i += 1) {
+        if (probeEndpoint(cfg.socketPath) === "live") { return; }
+        Task.sleep(50);
+    }
+    throw `keeper did not become ready at ${cfg.socketPath}`;
+}
+
+function connectKeeper(cfg: KeeperConfig): Stream throws string {
+    try { return sys.connectUnix(cfg.socketPath); } catch { /* Not running yet; start it if launchBin is set. */ }
+    ensureRunning(cfg);
+    try { return sys.connectUnix(cfg.socketPath); } catch (e) { throw `keeper: connect: ${e.message()}`; }
+}
+
+/** Sends one control RPC to the keeper at CFG and returns its JSON reply. */
+export function rpcCall(cfg: KeeperConfig, req: Json): Json throws string {
+    const stream = connectKeeper(cfg);
+    try { return exchangeControlRpc(stream, req); }
+    finally { stream.dispose(); }
+}
+
+/** Creates (or returns existing live) kept plain-pipe process (exact stdin/stdout, separate stderr, 0 dropped lines). */
+export function createPipe(cfg: KeeperConfig, spec: PipeLaunch): SessionInfo throws string {
+    const r = rpcCall(cfg, {
+        kind: "object",
+        keys: ["op", "id", "program", "args", "cwd", "env", "inheritEnv", "title"],
+        values: [
+            { kind: "string", value: "create_pipe" },
+            { kind: "string", value: spec.id },
+            { kind: "string", value: spec.program },
+            { kind: "array", items: spec.args.map((a): Json => ({ kind: "string", value: a })) },
+            { kind: "string", value: spec.cwd },
+            { kind: "array", items: spec.env.map((e): Json => ({ kind: "string", value: e })) },
+            { kind: "boolean", value: spec.inheritEnv },
+            { kind: "string", value: spec.title }
+        ]
+    });
+    return parseSessionInfo(r.field("session"));
+}
+
+/** Creates (or returns existing live) kept interactive PTY session (optional ARGV + TITLE). */
+export function createPty(
+    cfg: KeeperConfig, id: string, cwd: string = "", cols: i64 = 100, rows: i64 = 30, target: string = "",
+    argv: Vec<string> = [], title: string = ""
+): SessionInfo throws string {
+    let keys: Vec<string> = ["op", "id", "cwd", "cols", "rows", "target"];
+    let values: Vec<Json> = [
+        { kind: "string", value: "create" }, { kind: "string", value: id },
+        { kind: "string", value: cwd }, ofInteger(cols), ofInteger(rows), { kind: "string", value: target }
+    ];
+    if (argv.length > 0) {
+        keys.push("argv");
+        values.push({ kind: "array", items: argv.map((a): Json => ({ kind: "string", value: a })) });
+    }
+    if (title !== "") {
+        keys.push("title");
+        values.push({ kind: "string", value: title });
+    }
+    const r = rpcCall(cfg, { kind: "object", keys, values });
+    return parseSessionInfo(r.field("session"));
+}
+
+/** Writes raw bytes DATA to session ID's stdin/PTY. */
+export function writeSession(cfg: KeeperConfig, id: string, data: bytes): bool throws string {
+    void rpcCall(cfg, {
+        kind: "object",
+        keys: ["op", "id", "b64"],
+        values: [{ kind: "string", value: "write" }, { kind: "string", value: id }, { kind: "string", value: Text.base64Encode(data) }]
+    });
+    return true;
+}
+
+/** Closes stdin (EOF) on pipe session ID. */
+export function closeStdin(cfg: KeeperConfig, id: string): bool throws string {
+    void rpcCall(cfg, {
+        kind: "object", keys: ["op", "id"],
+        values: [{ kind: "string", value: "close_stdin" }, { kind: "string", value: id }]
+    });
+    return true;
+}
+
+/** Sends POSIX signal SIG (e.g. 2=SIGINT, 15=SIGTERM) to session ID's child process. */
+export function signalSession(cfg: KeeperConfig, id: string, sig: i64): bool throws string {
+    const r = rpcCall(cfg, {
+        kind: "object", keys: ["op", "id", "signal"],
+        values: [{ kind: "string", value: "signal" }, { kind: "string", value: id }, ofInteger(sig)]
+    });
+    return r.field("sent").boolean();
+}
+
+/** Closes session ID, terminates its process, and deletes its 0600 log files. */
+export function closeSession(cfg: KeeperConfig, id: string): bool throws string {
+    void rpcCall(cfg, {
+        kind: "object", keys: ["op", "id"],
+        values: [{ kind: "string", value: "close" }, { kind: "string", value: id }]
+    });
+    return true;
+}
+
+/** Registers host PID on an already-live keeper so it reaps pipe sessions if that host exits or crashes. */
+export function attachHost(cfg: KeeperConfig, pid: i64 = sys.processId()): bool {
+    return tryAttachHostLive(cfg.socketPath, pid, false);
+}
+
+/** Closes all kept plain-pipe sessions (agent process trees) on an already-live keeper without ever spawning one.
+ * Falls back to protocol-v1 `list` (`includeExited: true`) + `close` when talking to an older running keeper that predates `close_pipes`. */
+export function closePipeSessions(cfg: KeeperConfig): i64 {
+    if (!isWindows() && !sys.exists(cfg.socketPath)) { return 0; }
+    const r = rpcCallLive(cfg.socketPath, {
+        kind: "object", keys: ["op"],
+        values: [{ kind: "string", value: "close_pipes" }]
+    });
+    if (r !== undefined) { return r!.field("closed").integerOr(0); }
+    const listed = rpcCallLive(cfg.socketPath, {
+        kind: "object", keys: ["op", "includeExited"],
+        values: [{ kind: "string", value: "list" }, { kind: "boolean", value: true }]
+    });
+    if (listed === undefined) { return 0; }
+    const sessions = listed!.field("sessions");
+    if (sessions.kind !== "array") { return 0; }
+    let pipeIds: Vec<string> = [];
+    for (const item of sessions.list()) {
+        const info = parseSessionInfo(item);
+        if (info.kind === "pipe" && info.id !== "") { pipeIds.push(info.id); }
+    }
+    if (pipeIds.length === 0) { return 0; }
+    let tasks: Vec<Task.Task<bool>> = [];
+    for (const id of pipeIds) {
+        const sid = id;
+        tasks.push(Task.spawn((): bool => {
+            return rpcCallLive(cfg.socketPath, {
+                kind: "object", keys: ["op", "id"],
+                values: [{ kind: "string", value: "close" }, { kind: "string", value: sid }]
+            }) !== undefined;
+        }));
+    }
+    let closed: i64 = 0;
+    for (const t of tasks) {
+        if (Task.join(t).valueOr(false)) { closed += 1; }
+    }
+    return closed;
+}
+
+/** Asks an already-live keeper to exit cleanly if it holds zero alive sessions without ever spawning one.
+ * Falls back to protocol-v1 `list` + `shutdown` when talking to an older running keeper that predates `shutdown_if_idle`. */
+export function shutdownIfIdle(cfg: KeeperConfig): bool {
+    if (!isWindows() && !sys.exists(cfg.socketPath)) { return false; }
+    const r = rpcCallLive(cfg.socketPath, {
+        kind: "object", keys: ["op"],
+        values: [{ kind: "string", value: "shutdown_if_idle" }]
+    });
+    if (r !== undefined) { return r!.field("idle").boolean(); }
+    const listed = rpcCallLive(cfg.socketPath, {
+        kind: "object", keys: ["op", "includeExited"],
+        values: [{ kind: "string", value: "list" }, { kind: "boolean", value: false }]
+    });
+    if (listed === undefined) { return false; }
+    const sessions = listed!.field("sessions");
+    if (sessions.kind !== "array" || sessions.list().length > 0) { return false; }
+    return rpcCallLive(cfg.socketPath, {
+        kind: "object", keys: ["op", "killSessions"],
+        values: [{ kind: "string", value: "shutdown" }, { kind: "boolean", value: false }]
+    }) !== undefined;
+}
+
+/** Looks up one kept session by ID (returns undefined if absent). */
+export function getSession(cfg: KeeperConfig, id: string): Option<SessionInfo> throws string {
+    try {
+        const r = rpcCall(cfg, {
+            kind: "object", keys: ["op", "id"],
+            values: [{ kind: "string", value: "get" }, { kind: "string", value: id }]
+        });
+        return parseSessionInfo(r.field("session"));
+    } catch { return undefined; }
+}
+
+/** Lists kept sessions held by the keeper at CFG. */
+export function listSessions(cfg: KeeperConfig, includeExited: bool = false): Vec<SessionInfo> throws string {
+    const r = rpcCall(cfg, {
+        kind: "object", keys: ["op", "includeExited"],
+        values: [{ kind: "string", value: "list" }, { kind: "boolean", value: includeExited }]
+    });
+    return r.field("sessions").list().map(parseSessionInfo);
+}
+
+/** Connects to CFG, sends an attach hello frame, validates the welcome reply, and disposes the stream on error. */
+function openAttachHandshake(cfg: KeeperConfig, hello: Json, label: string): { stream: Stream; welcome: Json; } throws string {
+    const stream = connectKeeper(cfg);
+    try { return { stream, welcome: sendAndReadOk(stream, hello, label) }; }
+    catch (e) { stream.dispose(); throw e; }
+}
+
+/** Opens a streaming attach connection to a PTY session (replay + live DATA/gap/exit + INPUT/RESIZE). */
+export function openAttachStream(
+    cfg: KeeperConfig, id: string, cols: i64, rows: i64, fromSeq: i64 = 0,
+    createIfMissing: bool = true, cwd: string = "", target: string = ""
+): { stream: Stream; session: SessionInfo; seq: i64; truncated: bool; } throws string {
+    const hello: Json = {
+        kind: "object",
+        keys: ["role", "protocol", "id", "cols", "rows", "fromSeq", "create", "cwd", "target"],
+        values: [
+            { kind: "string", value: "attach" }, ofInteger(PROTOCOL_VERSION),
+            { kind: "string", value: id }, ofInteger(cols), ofInteger(rows), ofInteger(fromSeq),
+            { kind: "boolean", value: createIfMissing }, { kind: "string", value: cwd }, { kind: "string", value: target }
+        ]
+    };
+    const res = openAttachHandshake(cfg, hello, "attach");
+    return {
+        stream: res.stream,
+        session: parseSessionInfo(res.welcome.field("session")),
+        seq: res.welcome.field("seq").integerOr(0),
+        truncated: res.welcome.field("truncated").boolean()
+    };
+}
+
+/** Opens a lossless streaming attach connection to a plain-pipe session from exact byte offsets (stdout & stderr). */
+export function openPipeStream(
+    cfg: KeeperConfig, id: string, stdoutFromSeq: i64 = 0, stderrFromSeq: i64 = 0
+): { stream: Stream; session: SessionInfo; stdoutSeq: i64; stderrSeq: i64; truncated: bool; } throws string {
+    const hello: Json = {
+        kind: "object",
+        keys: ["role", "protocol", "id", "fromSeq", "stderrFromSeq", "create"],
+        values: [
+            { kind: "string", value: "attach" }, ofInteger(PROTOCOL_VERSION),
+            { kind: "string", value: id }, ofInteger(stdoutFromSeq), ofInteger(stderrFromSeq),
+            { kind: "boolean", value: false }
+        ]
+    };
+    const res = openAttachHandshake(cfg, hello, "pipe attach");
+    return {
+        stream: res.stream,
+        session: parseSessionInfo(res.welcome.field("session")),
+        stdoutSeq: res.welcome.field("seq").integerOr(0),
+        stderrSeq: res.welcome.field("stderrSeq").integerOr(0),
+        truncated: res.welcome.field("truncated").boolean()
+    };
+}
+
+/** Sends raw stdin/PTY bytes over an open attach stream. */
+export function sendAttachInput(stream: Stream, data: bytes): bool {
+    return writeFrame(stream, FRAME_INPUT, data);
+}
+
+/** Sends a terminal resize over an open PTY attach stream. */
+export function sendAttachResize(stream: Stream, cols: i64, rows: i64): bool {
+    return writeFrame(stream, FRAME_RESIZE, encodeResizePayload(cols, rows));
+}
+
+/** Closes child stdin (EOF) over an open pipe attach stream. */
+export function sendCloseStdin(stream: Stream): bool {
+    const msg: Json = { kind: "object", keys: ["op"], values: [{ kind: "string", value: "close_stdin" }] };
+    return writeFrame(stream, FRAME_CONTROL, utf8(stringify(msg)));
+}
+
+/** Reads the next wire frame from an open attach stream (undefined on EOF/close). */
+export function readAttachFrame(stream: Stream): Option<WireFrame> {
+    return readFrame(stream);
+}

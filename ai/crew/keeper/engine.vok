@@ -1,0 +1,970 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Core session keeper engine: owns both interactive terminal ("pty") sessions and exact lossless plain-pipe
+// ("pipe") processes (separate stdout/stderr, zero dropped lines via 0600 file-backed streams, deleted on close).
+// Knows nothing of agents or works.
+import {READ, WRITE, CREATE, TRUNCATE, diskLimit, isWindows} from "vok/system";
+import * as Path from "vok/path";
+import {Json, ofInteger, stringify} from "vok/json";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import * as Text from "vok/text";
+import * as Local from "vok/local";
+import * as Pty from "vok/pty";
+import {DEFAULT_SCROLLBACK_CAP, PROTOCOL_VERSION, RingBuffer, ScreenState, newRingBuffer, newScreenState} from "./state.vok";
+
+/** Maximum concurrent live sessions (pty + pipe) held by one keeper. */
+export const MAX_SESSIONS: i64 = 128;
+/** Default per-stream byte budget for pipe log files (`VOK_KEEPER_PIPE_LOG_BYTES`, default 64 MiB). */
+export const DEFAULT_PIPE_LOG_CAP: i64 = 67108864;
+const SUB_CHANNEL_CAP: i64 = 64;
+const SNAPSHOT_INTERVAL_MS: i64 = 15000;
+
+/** JSON keys emitted in <vok-terminal> control socket session snapshots (shared with stack/computer/terminal.vok). */
+export const SESSION_JSON_KEYS: Vec<string> = [
+    "id", "title", "manual", "cwd", "command", "created", "activity",
+    "attached", "order", "cols", "rows", "alternate", "scrolled"
+];
+
+/** Validates a session id (1-63 of a-z, 0-9, '-' and '_'). */
+export function validSessionId(value: string): bool {
+    if (value === "" || value.byteLength > 63) { return false; }
+    for (const i of range(0, value.byteLength)) {
+        if (!"abcdefghijklmnopqrstuvwxyz0123456789-_".includes(value.byteSlice(i, i + 1))) { return false; }
+    }
+    return true;
+}
+
+/** Strips ANSI CSI/OSC escapes and C0/DEL/C1 controls (plus PUA glyphs when STRIPPUA), collapses ASCII whitespace, trims, and clips to MAXCHARS code points (<=0 unlimited). */
+export function cleanSessionTitle(value: string, maxChars: i64 = 60, stripPua: bool = false): string {
+    const b = utf8(value); let out = b""; let space = false; let i: i64 = 0;
+    while (i < b.length) {
+        const c = b[i];
+        if (c === 27u || (c === 194u && i + 1 < b.length && b[i + 1] >= 128u && b[i + 1] <= 159u)) {
+            const next = i + 1 < b.length ? b[i + 1] : 0u;
+            const csi = (c === 27u && next === 91u) || (c === 194u && next === 155u);
+            const osc = (c === 27u && next === 93u) || (c === 194u && next === 157u);
+            i += c === 27u && !csi && !osc ? 1 : 2;
+            if (csi) {
+                while (i < b.length && b[i] >= 32u && b[i] <= 63u) { i += 1; }
+                if (i < b.length && b[i] >= 64u && b[i] <= 126u) { i += 1; }
+            } else if (osc) {
+                while (i < b.length && b[i] !== 7u && !((b[i] === 27u && i + 1 < b.length && b[i + 1] === 92u) || (b[i] === 194u && i + 1 < b.length && b[i + 1] === 156u))) { i += 1; }
+                if (i < b.length) { i += b[i] === 7u ? 1 : 2; }
+            }
+            continue;
+        }
+        if (c === 32u || (c >= 9u && c <= 13u)) { if (out.length > 0) { space = true; } i += 1; continue; }
+        if (c < 32u || c === 127u) { i += 1; continue; }
+        if (stripPua && i + 2 < b.length && (c === 238u || (c === 239u && b[i + 1] <= 163u)) && (b[i + 1] & 192u) === 128u && (b[i + 2] & 192u) === 128u) { i += 3; continue; }
+        if (space) { out.push(32u); space = false; }
+        out.push(c); i += 1;
+        if (c >= 128u) { while (i < b.length && (b[i] & 192u) === 128u) { out.push(b[i]); i += 1; } }
+    }
+    const clean = string(out);
+    return maxChars > 0 ? Text.clip(clean, maxChars).trim() : clean;
+}
+
+/** Launch specification for a plain-pipe kept process (exact stdin/stdout, separate stderr, zero dropped lines). */
+export type PipeLaunch = {
+    id: string;
+    program: string;
+    args: Vec<string>;
+    cwd: string;
+    env: Vec<string>;
+    inheritEnv: bool;
+    title: string;
+};
+
+/** Snapshot metadata for one kept session ("pty" or "pipe"). All fields beyond SESSION_JSON_KEYS are strictly additive. */
+export type SessionInfo = {
+    id: string;
+    kind: string;
+    title: string;
+    manual: bool;
+    cwd: string;
+    command: string;
+    created: i64;
+    activity: i64;
+    attached: i64;
+    order: i64;
+    cols: i64;
+    rows: i64;
+    alternate: bool;
+    scrolled: bool;
+    alive: bool;
+    pid: i64;
+    exitCode: i64;
+    seq: i64;
+    stderrSeq: i64;
+};
+
+/** Runtime memory and session statistics reported by the keeper. */
+export type KeeperStats = {
+    pid: i64;
+    sessions: i64;
+    alive: i64;
+    ptyCount: i64;
+    pipeCount: i64;
+    ringBytes: i64;
+    rssBytes: i64;
+    protocol: i64;
+};
+
+/** One streamed item pushed to an attached PTY viewer channel. */
+export type SubEvent =
+    | { kind: "data"; seq: i64; chunk: bytes; }
+    | { kind: "gap"; droppedTo: i64; }
+    | { kind: "exit"; code: i64; };
+
+export type Subscriber = {
+    id: i64;
+    ch: Task.Channel<SubEvent>;
+    gapped: Ref<bool>;
+};
+
+/** Wake handle for a lossless file-backed pipe subscriber. */
+export type PipeSubscriber = {
+    id: i64;
+    wake: Task.Channel<i64>;
+};
+
+/** Live kept session (either kind === "pty" or kind === "pipe"). */
+export type KeptSession = {
+    id: string;
+    kind: string;
+    target: string;
+    title: Ref<string>;
+    manual: Ref<bool>;
+    pinCwd: bool;
+    cwd: Ref<string>;
+    command: string;
+    created: i64;
+    activity: Ref<i64>;
+    order: Ref<i64>;
+    cols: Ref<i64>;
+    rows: Ref<i64>;
+    alive: Ref<bool>;
+    closed: Ref<bool>;
+    pid: Ref<i64>;
+    exitCode: Ref<i64>;
+    pty: Ref<Option<Pty.PtyHandle>>;
+    pipe: Ref<Option<Pty.PipeHandle>>;
+    ring: RingBuffer;
+    screen: ScreenState;
+    subs: Ref<Vec<Subscriber>>;
+    pipeSubs: Ref<Vec<PipeSubscriber>>;
+    stdoutPath: string;
+    stderrPath: string;
+    stdoutBase: Ref<i64>;
+    stderrBase: Ref<i64>;
+    stdoutSeq: Ref<i64>;
+    stderrSeq: Ref<i64>;
+    fileLock: Option<Task.Channel<i64>>;
+    lastPersistedAt: Ref<i64>;
+};
+
+/** The command that opens a shell in TARGET, a container or a virtual machine that the caller knows; empty for this
+ * computer's own shell, none when TARGET is unknown. */
+export type ShellOf = (target: string) => Option<Vec<string>>;
+/** The keeper's own ShellOf: this computer only. */
+export function hostShell(target: string): Option<Vec<string>> { return target === "" ? [] : undefined; }
+
+/** Core session keeper engine (used in-process for local tests and behind KeeperServer in the detached daemon). */
+export type KeeperEngine = {
+    stateDir: string;
+    shellOf: ShellOf;
+    scrollbackCap: i64;
+    pipeLogCap: i64;
+    sessions: Ref<Map<string, KeptSession>>;
+    orderSeq: Task.Atomic;
+    subSeq: Task.Atomic;
+    runCh: Ref<Option<Task.Channel<Pty.BgJob>>>;
+};
+
+/** The home folder of this user, or the temporary folder when there is none. */
+export function homeFolder(): string {
+    const home = Local.userHome(isWindows() ? sys.environment("USERPROFILE") ?? "" : "");
+    return home !== "" ? home : sys.temporaryFolder();
+}
+
+function nowSeconds(): i64 { return sys.time() / 1000; }
+
+function resolveCwd(requested: string): string {
+    const clean = requested.trim();
+    if (clean !== "" && clean !== "~") {
+        try { if (sys.info(clean).kind === "directory") { return clean; } } catch { /* Fall back to home. */ }
+    }
+    return homeFolder();
+}
+
+function defaultPipeLogCap(): i64 {
+    const raw = sys.environment("VOK_KEEPER_PIPE_LOG_BYTES") ?? "";
+    const parsed = Text.parseI64(raw.trim()).valueOr(0);
+    return parsed > 0 ? parsed : DEFAULT_PIPE_LOG_CAP;
+}
+
+/** Creates an empty KeeperEngine backed by STATE_DIR ("" disables PTY disk snapshots; pipe logs use a private dir). */
+export function newEngine(stateDir: string = "", scrollbackCap: i64 = DEFAULT_SCROLLBACK_CAP, pipeLogCap: i64 = 0, shellOf: ShellOf = hostShell): KeeperEngine {
+    return {
+        stateDir,
+        shellOf,
+        scrollbackCap,
+        pipeLogCap: pipeLogCap > 0 ? pipeLogCap : defaultPipeLogCap(),
+        sessions: Memory.create<Map<string, KeptSession>>(new Map<string, KeptSession>()),
+        orderSeq: Task.atomic(1),
+        subSeq: Task.atomic(1),
+        runCh: Memory.create<Option<Task.Channel<Pty.BgJob>>>(undefined)
+    };
+}
+
+/** Attaches a long-lived spawner channel owned by KeeperServer so short-lived RPC tasks never cancel session tasks. */
+export function KeeperEngine.attachSpawner(self: KeeperEngine, ch: Task.Channel<Pty.BgJob>): void {
+    Memory.store(self.runCh, ch);
+}
+
+/** Spawns a long-lived session task inside the engine's task scope when a server spawner is attached. */
+export function KeeperEngine.spawnBg(self: KeeperEngine, work: Pty.BgJob): bool {
+    const ch = Memory.load(self.runCh);
+    if (ch !== undefined) { return Task.send(ch!, work); }
+    void Task.spawn((): bool => { work(); return true; });
+    return true;
+}
+
+/** Closes all sessions, waits briefly for child processes to reap, and stops the engine's session spawner task. */
+export function KeeperEngine.shutdown(self: KeeperEngine): void {
+    let pids: Vec<Ref<i64>> = [];
+    for (const [_, s] of Memory.load(self.sessions)) { pids.push(s.pid); }
+    self.closeAll();
+    for (let i = 0; i < 60; i += 1) {
+        let anyAlive = false;
+        for (const p of pids) { if (Memory.load(p) > 0) { anyAlive = true; break; } }
+        if (!anyAlive) { break; }
+        Task.sleep(15);
+    }
+    const ch = Memory.load(self.runCh);
+    if (ch !== undefined) {
+        Memory.store(self.runCh, undefined);
+        Task.close(ch!);
+    }
+}
+
+function sessionSnapshotDir(stateDir: string): string {
+    const sep = isWindows() ? "\\" : "/";
+    const base = stateDir !== "" ? stateDir : `${sys.temporaryFolder()}${sep}vok-keeper-${sys.processId()}`;
+    return `${base}${sep}sessions`;
+}
+
+function chmodPrivate(path: string, isDir: bool): void {
+    if (isWindows()) { return; }
+    try { void sys.changeMode(path, isDir ? 448 : 384); } catch { /* 0700 dir / 0600 file */ }
+}
+
+function ensureSessionDir(stateDir: string): string throws string {
+    const dir = sessionSnapshotDir(stateDir);
+    const parent = stateDir !== "" ? stateDir : `${sys.temporaryFolder()}${isWindows() ? "\\" : "/"}vok-keeper-${sys.processId()}`;
+    const made = !sys.exists(parent);
+    try { sys.makeDirectories(dir); } catch (e) { throw `keeper: mkdir ${dir}: ${e.message()}`; }
+    if (made) { chmodPrivate(parent, true); }
+    chmodPrivate(dir, true);
+    return dir;
+}
+
+function persistSession(engine: KeeperEngine, s: KeptSession, force: bool): void {
+    if (engine.stateDir === "" || Memory.load(s.closed)) { return; }
+    const now = sys.time();
+    if (!force && now - Memory.load(s.lastPersistedAt) < SNAPSHOT_INTERVAL_MS) { return; }
+    Memory.store(s.lastPersistedAt, now);
+    const sep = isWindows() ? "\\" : "/";
+    const writeFiles = (): void => {
+        if (Memory.load(s.closed)) { return; }
+        try {
+            const dir = ensureSessionDir(engine.stateDir);
+            if (Memory.load(s.closed)) { return; }
+            const metaBytes = utf8(stringify(sessionInfoJson(sessionToInfo(s))));
+            const snapBytes = s.kind === "pty" ? s.ring.snapshot() : b"";
+            if (!sys.diskRoom(metaBytes.length + snapBytes.length, dir)) { return; }
+            const metaPath = `${dir}${sep}${s.id}.json`;
+            void sys.replaceSecret(metaPath, metaBytes);
+            if (s.kind === "pty" && !Memory.load(s.closed)) {
+                const logPath = `${dir}${sep}${s.id}.log`;
+                void sys.replaceSecret(logPath, snapBytes);
+            }
+            if (Memory.load(s.closed)) { removePersistedSession(engine, s.id, s.stdoutPath, s.stderrPath); }
+        } catch { /* Best-effort cold-restore persistence. */ }
+    };
+    if (s.fileLock !== undefined) {
+        const fl = s.fileLock!;
+        if (Task.receive(fl) === undefined) { return; }
+        try { writeFiles(); } finally { void Task.trySend(fl, 1); }
+    } else {
+        writeFiles();
+    }
+}
+
+function removePersistedSession(engine: KeeperEngine, id: string, stdoutPath: string = "", stderrPath: string = ""): void {
+    const sep = isWindows() ? "\\" : "/";
+    if (engine.stateDir !== "") {
+        const dir = sessionSnapshotDir(engine.stateDir);
+        for (const ext of [".json", ".log", ".out", ".err"]) {
+            const p = `${dir}${sep}${id}${ext}`;
+            if (sys.exists(p)) { try { sys.unlink(p); } catch { /* Best effort. */ } }
+        }
+    }
+    for (const p of [stdoutPath, stderrPath]) {
+        if (p !== "" && sys.exists(p)) { try { sys.unlink(p); } catch { /* Best effort. */ } }
+    }
+}
+
+/** Reads cold-restore scrollback saved on disk for session ID in STATE_DIR ("" when none exists). */
+export function readPersistedLog(stateDir: string, id: string): bytes {
+    if (stateDir === "" || !validSessionId(id)) { return b""; }
+    const sep = isWindows() ? "\\" : "/";
+    const p = `${sessionSnapshotDir(stateDir)}${sep}${id}.log`;
+    if (!sys.exists(p)) { return b""; }
+    try { return sys.readFile(p); } catch { return b""; }
+}
+
+/** Reads at most MAX_BYTES from pipe backing file PATH starting at OFFSET (exact lossless replay). */
+export function readPipeSlice(path: string, offset: i64, maxBytes: i64 = 65536): bytes {
+    if (path === "" || maxBytes <= 0 || !sys.exists(path)) { return b""; }
+    try {
+        const f = sys.open(path, READ);
+        try { return f.readAt(offset, maxBytes); } finally { f.dispose(); }
+    } catch { return b""; }
+}
+
+/** Reads at most MAX_BYTES from pipe session S at logical byte offset POS under S.fileLock, reporting rotation gaps. */
+export function readPipeChunk(
+    s: KeptSession, isStderr: bool, pos: i64, maxBytes: i64 = 65536
+): { data: bytes; nextPos: i64; truncated: bool; droppedTo: i64; } {
+    const fl = s.fileLock;
+    if (fl !== undefined && Task.receive(fl!) === undefined) {
+        return { data: b"", nextPos: pos, truncated: false, droppedTo: pos };
+    }
+    try {
+        const base = Memory.load(isStderr ? s.stderrBase : s.stdoutBase);
+        const seq = Memory.load(isStderr ? s.stderrSeq : s.stdoutSeq);
+        let cur = pos < 0 ? 0 : pos;
+        let truncated = false;
+        let droppedTo = cur;
+        if (cur < base) { truncated = true; cur = base; droppedTo = base; }
+        if (cur >= seq) { return { data: b"", nextPos: cur, truncated, droppedTo }; }
+        const want = seq - cur;
+        const take = want > maxBytes ? maxBytes : want;
+        const path = isStderr ? s.stderrPath : s.stdoutPath;
+        const data = readPipeSlice(path, cur - base, take);
+        return { data, nextPos: cur + data.length, truncated, droppedTo };
+    } finally {
+        if (fl !== undefined) { void Task.trySend(fl!, 1); }
+    }
+}
+
+function broadcastData(engine: KeeperEngine, s: KeptSession, chunk: bytes): void {
+    if (chunk.length === 0) { return; }
+    Memory.store(s.activity, nowSeconds());
+    const seq = s.ring.append(chunk);
+    s.screen.feed(chunk);
+    const oscTitle = Memory.load(s.screen.oscTitle);
+    if (oscTitle !== "" && !Memory.load(s.manual)) {
+        const clean = cleanSessionTitle(oscTitle);
+        if (clean !== "") { Memory.store(s.title, clean); }
+    }
+    const oscCwd = Memory.load(s.screen.oscCwd);
+    if (oscCwd !== "" && !s.pinCwd) { Memory.store(s.cwd, oscCwd); }
+    for (const sub of Memory.load(s.subs)) {
+        if (Task.trySend(sub.ch, { kind: "data", seq, chunk })) {
+            Memory.store(sub.gapped, false);
+        } else {
+            // Keep-tail shedding: drop one oldest queued chunk so gap notice and newest tail fit without stalling PTY.
+            void Task.tryReceive(sub.ch);
+            if (!Memory.load(sub.gapped)) {
+                Memory.store(sub.gapped, true);
+                void Task.trySend(sub.ch, { kind: "gap", droppedTo: seq });
+            } else {
+                void Task.trySend(sub.ch, { kind: "data", seq, chunk });
+            }
+        }
+    }
+    persistSession(engine, s, false);
+}
+
+function broadcastExit(engine: KeeperEngine, s: KeptSession, code: i64): void {
+    const wasAlive = Memory.load(s.alive);
+    Memory.store(s.alive, false);
+    Memory.store(s.pid, -1);
+    Memory.store(s.exitCode, code);
+    if (wasAlive && !Memory.load(s.closed)) {
+        const banner = utf8("\r\n\x1b[2m[process exited]\x1b[0m\r\n");
+        const seq = s.ring.append(banner);
+        persistSession(engine, s, true);
+        for (const sub of Memory.load(s.subs)) {
+            void Task.trySend(sub.ch, { kind: "data", seq, chunk: banner });
+            if (!Task.trySend(sub.ch, { kind: "exit", code })) {
+                void Task.tryReceive(sub.ch);
+                void Task.trySend(sub.ch, { kind: "exit", code });
+            }
+        }
+    } else {
+        persistSession(engine, s, true);
+    }
+}
+
+function effectivePipeCap(budget: i64, path: string, currentLen: i64): i64 {
+    const dir = Path.dirname(path);
+    if (dir === "") { return budget; }
+    try {
+        const fs = sys.statFs(dir);
+        const fsSize = fs.blocks * fs.bsize;
+        if (fsSize <= 0) { return budget; }
+        return diskLimit(budget, currentLen, fsSize, fs.bavail * fs.bsize);
+    } catch { return budget; }
+}
+
+function rewritePipeFile(path: string, data: bytes): bool {
+    try {
+        using f = sys.open(path, WRITE | CREATE | TRUNCATE);
+        if (data.length > 0) { void f.write(data); }
+        chmodPrivate(path, false);
+        return true;
+    } catch {
+        try { using f = sys.open(path, WRITE | TRUNCATE); void f; } catch { /* Best effort reclaim. */ }
+        return false;
+    }
+}
+
+function appendPipeChunk(engine: KeeperEngine, s: KeptSession, isStderr: bool, chunk: bytes): void {
+    if (chunk.length === 0 || s.fileLock === undefined || Memory.load(s.closed)) { return; }
+    const fl = s.fileLock!;
+    if (Task.receive(fl) === undefined) { return; }
+    try {
+        if (Memory.load(s.closed)) { return; }
+        const path = isStderr ? s.stderrPath : s.stdoutPath;
+        const seqRef = isStderr ? s.stderrSeq : s.stdoutSeq;
+        const baseRef = isStderr ? s.stderrBase : s.stdoutBase;
+        const seq = Memory.load(seqRef);
+        const base = Memory.load(baseRef);
+        const fileLen = seq > base ? seq - base : 0;
+        const budget = engine.pipeLogCap > 0 ? engine.pipeLogCap : defaultPipeLogCap();
+        const cap = effectivePipeCap(budget, path, fileLen);
+        const newSeq = seq + chunk.length;
+        let appended = false;
+        if (fileLen + chunk.length <= cap) {
+            try { void sys.appendFile(path, chunk); appended = true; } catch { appended = false; }
+        }
+        if (!appended) {
+            // Rotate by dropping oldest half (or more under diskFloor pressure) so disk stays bounded and seq advances.
+            const targetCap = fileLen + chunk.length <= cap ? 0 : cap;
+            let kept = b"";
+            if (targetCap > 0) {
+                if (chunk.length >= targetCap) {
+                    kept = chunk.slice(chunk.length - targetCap, chunk.length);
+                } else {
+                    const maxOld = targetCap - chunk.length;
+                    const halfOld = fileLen - (fileLen / 2);
+                    const keepOld = halfOld < maxOld ? halfOld : maxOld;
+                    const tail = keepOld > 0 ? readPipeSlice(path, fileLen - keepOld, keepOld) : b"";
+                    kept = tail.length > 0 ? tail + chunk : chunk;
+                }
+            }
+            const wrote = rewritePipeFile(path, kept);
+            Memory.store(baseRef, newSeq - (wrote ? kept.length : 0));
+        }
+        Memory.store(seqRef, newSeq);
+        if (!isStderr) { void s.ring.append(chunk); }
+        Memory.store(s.activity, nowSeconds());
+    } finally { void Task.trySend(fl, 1); }
+    for (const sub of Memory.load(s.pipeSubs)) { void Task.trySend(sub.wake, 1); }
+}
+
+function finishPipeSession(engine: KeeperEngine, s: KeptSession, code: i64): void {
+    Memory.store(s.alive, false);
+    Memory.store(s.pid, -1);
+    Memory.store(s.exitCode, code);
+    persistSession(engine, s, true);
+    for (const sub of Memory.load(s.pipeSubs)) { void Task.trySend(sub.wake, 1); }
+}
+
+/** Converts live KeptSession to serializable SessionInfo. */
+export function sessionToInfo(s: KeptSession): SessionInfo {
+    const seq = s.kind === "pipe" ? Memory.load(s.stdoutSeq) : s.ring.totalBytes();
+    const attached = s.kind === "pipe" ? Memory.load(s.pipeSubs).length : Memory.load(s.subs).length;
+    return {
+        id: s.id,
+        kind: s.kind,
+        title: Memory.load(s.title),
+        manual: Memory.load(s.manual),
+        cwd: Memory.load(s.cwd),
+        command: s.command,
+        created: s.created,
+        activity: Memory.load(s.activity),
+        attached,
+        order: Memory.load(s.order),
+        cols: Memory.load(s.cols),
+        rows: Memory.load(s.rows),
+        alternate: Memory.load(s.screen.alternate),
+        scrolled: false,
+        alive: Memory.load(s.alive),
+        pid: Memory.load(s.pid),
+        exitCode: Memory.load(s.exitCode),
+        seq,
+        stderrSeq: Memory.load(s.stderrSeq)
+    };
+}
+
+/** Encodes SessionInfo as additive JSON compatible with <vok-terminal> control snapshots and pipe clients. */
+export function sessionInfoJson(info: SessionInfo): Json {
+    return {
+        kind: "object",
+        keys: SESSION_JSON_KEYS.concat(["kind", "alive", "pid", "exitCode", "seq", "stderrSeq"]),
+        values: [
+            { kind: "string", value: info.id },
+            { kind: "string", value: info.title },
+            { kind: "boolean", value: info.manual },
+            { kind: "string", value: info.cwd },
+            { kind: "string", value: info.command },
+            ofInteger(info.created),
+            ofInteger(info.activity),
+            ofInteger(info.attached),
+            ofInteger(info.order),
+            ofInteger(info.cols),
+            ofInteger(info.rows),
+            { kind: "boolean", value: info.alternate },
+            { kind: "boolean", value: info.scrolled },
+            { kind: "string", value: info.kind },
+            { kind: "boolean", value: info.alive },
+            ofInteger(info.pid),
+            ofInteger(info.exitCode),
+            ofInteger(info.seq),
+            ofInteger(info.stderrSeq)
+        ]
+    };
+}
+
+/** Decodes SessionInfo from JSON (missing additive fields default cleanly for older keepers). */
+export function parseSessionInfo(j: Json): SessionInfo {
+    const rawKind = j.field("kind").text();
+    return {
+        id: j.field("id").text(),
+        kind: rawKind !== "" ? rawKind : "pty",
+        title: j.field("title").text(),
+        manual: j.field("manual").boolean(),
+        cwd: j.field("cwd").text(),
+        command: j.field("command").text(),
+        created: j.field("created").integerOr(0),
+        activity: j.field("activity").integerOr(0),
+        attached: j.field("attached").integerOr(0),
+        order: j.field("order").integerOr(0),
+        cols: j.field("cols").integerOr(100),
+        rows: j.field("rows").integerOr(30),
+        alternate: j.field("alternate").boolean(),
+        scrolled: j.field("scrolled").boolean(),
+        alive: j.field("alive").boolean(),
+        pid: j.field("pid").integerOr(-1),
+        exitCode: j.field("exitCode").integerOr(0),
+        seq: j.field("seq").integerOr(0),
+        stderrSeq: j.field("stderrSeq").integerOr(0)
+    };
+}
+
+function disposeSessionResources(engine: KeeperEngine, s: KeptSession): void {
+    Memory.store(s.closed, true);
+    Memory.store(s.alive, false);
+    for (const sub of Memory.load(s.subs)) { Task.close(sub.ch); }
+    Memory.store(s.subs, []);
+    for (const sub of Memory.load(s.pipeSubs)) { Task.close(sub.wake); }
+    Memory.store(s.pipeSubs, []);
+    if (s.fileLock !== undefined) {
+        const fl = s.fileLock!;
+        void Task.receive(fl);
+        removePersistedSession(engine, s.id, s.stdoutPath, s.stderrPath);
+        Task.close(fl);
+    } else {
+        removePersistedSession(engine, s.id, s.stdoutPath, s.stderrPath);
+    }
+}
+
+function pruneDeadSessions(self: KeeperEngine): void {
+    const now = nowSeconds();
+    let pruned: Vec<KeptSession> = [];
+    void Memory.update(self.sessions, (m: mut Map<string, KeptSession>): bool => {
+        for (const [k, s] of m) {
+            if (!Memory.load(s.alive)) {
+                const dropPty = s.kind === "pty" && Memory.load(s.subs).length === 0 && (!s.pinCwd || now - Memory.load(s.activity) > 60);
+                const dropPipe = s.kind === "pipe" && Memory.load(s.pipeSubs).length === 0 && now - Memory.load(s.activity) > 60;
+                if (dropPty || dropPipe) { pruned.push(s); m.delete(k); }
+            }
+        }
+        return true;
+    });
+    for (const s of pruned) { disposeSessionResources(self, s); }
+}
+
+function makeLock(): Task.Channel<i64> {
+    const ch = Task.channel<i64>(1).lasting();
+    void Task.send(ch, 1);
+    return ch;
+}
+
+/** Creates (or returns existing live) kept terminal ("pty") session (optional ARGV launches directly with pinned cwd). */
+export function KeeperEngine.create(
+    self: KeeperEngine, idRaw: string, cwdRaw: string = "", cols: i64 = 100, rows: i64 = 30, target: string = "",
+    argv: Vec<string> = [], titleRaw: string = ""
+): KeptSession throws string {
+    const id = idRaw.trim() !== "" ? idRaw.trim() : `t-${Text.hexEncode(sys.randomBytes(3).valueOr(b"1a2b"))}`;
+    if (!validSessionId(id)) { throw "session id must be 1-63 of a-z 0-9 - _"; }
+    const existing = Memory.load(self.sessions).get(id);
+    if (existing !== undefined && Memory.load(existing!.alive)) {
+        if (existing!.kind !== "pty") { throw `session ${id} already exists as ${existing!.kind}`; }
+        return existing!;
+    }
+    if (existing !== undefined) { try { void self.close(id); } catch { /* Already gone. */ } }
+    pruneDeadSessions(self);
+    if (Memory.load(self.sessions).size() >= MAX_SESSIONS) { throw "too many open terminal sessions"; }
+    const cleanCwd = cwdRaw.trim();
+    if (argv.length > 0 && cleanCwd !== "" && cleanCwd !== "~") {
+        let isDir = false;
+        try { isDir = sys.info(cleanCwd).kind === "directory"; } catch { isDir = false; }
+        if (!isDir) { throw `cwd not found: ${cleanCwd}`; }
+    }
+    const seq = self.orderSeq.fetchAdd(1);
+    const now = nowSeconds();
+    const c = Pty.clampCols(cols); const r = Pty.clampRows(rows);
+    const cwd = resolveCwd(cwdRaw);
+    const cleanTitle = cleanSessionTitle(titleRaw);
+    const fallbackTitle = target !== "" ? target : (argv.length > 0 ? Path.basename(argv[0]) : (seq === 1 ? "Shell" : `Shell ${seq}`));
+    const shell = argv.length > 0 ? [] : self.shellOf(target);
+    if (shell === undefined) { throw `no shell for ${target}`; }
+    const cmdName = argv.length > 0 ? Path.basename(argv[0]) : (shell!.length > 0 ? Path.basename(shell![0]) : Pty.defaultShellCmd());
+    const sess = makeKeptSession(
+        self.scrollbackCap, id, "pty", target,
+        cleanTitle !== "" ? cleanTitle : fallbackTitle,
+        cleanTitle !== "", cwd, cmdName,
+        now, seq, c, r, "", "", undefined, argv.length > 0
+    );
+    const eng = self;
+    const handleOpt = Pty.openPty(
+        cwd, c, r,
+        (chunk: bytes): void => { broadcastData(eng, sess, chunk); },
+        (code: i64): void => { broadcastExit(eng, sess, code); },
+        (work: Pty.BgJob): bool => eng.spawnBg(work),
+        argv, shell!
+    );
+    if (handleOpt === undefined) {
+        Memory.store(sess.alive, false);
+        throw argv.length > 0 ? `failed to start ${argv[0]}` : "failed to start interactive shell";
+    }
+    const handle = handleOpt!;
+    Memory.store(sess.pty, handle);
+    Memory.store(sess.pid, Memory.load(handle.pid));
+    void Memory.update(self.sessions, (m: mut Map<string, KeptSession>): bool => { m.set(id, sess); return true; });
+    persistSession(self, sess, true);
+    return sess;
+}
+
+/** Creates (or returns existing live) kept plain-pipe ("pipe") session: exact stdin/stdout, separate stderr, 0 dropped lines. */
+export function KeeperEngine.createPipe(self: KeeperEngine, spec: PipeLaunch): KeptSession throws string {
+    const id = spec.id.trim() !== "" ? spec.id.trim() : `p-${Text.hexEncode(sys.randomBytes(3).valueOr(b"3c4d"))}`;
+    if (!validSessionId(id)) { throw "session id must be 1-63 of a-z 0-9 - _"; }
+    const existing = Memory.load(self.sessions).get(id);
+    if (existing !== undefined && Memory.load(existing!.alive)) {
+        if (existing!.kind !== "pipe") { throw `session ${id} already exists as ${existing!.kind}`; }
+        return existing!;
+    }
+    if (existing !== undefined) { try { void self.close(id); } catch { /* Already gone. */ } }
+    pruneDeadSessions(self);
+    if (Memory.load(self.sessions).size() >= MAX_SESSIONS) { throw "too many open sessions"; }
+    const dir = ensureSessionDir(self.stateDir);
+    const sep = isWindows() ? "\\" : "/";
+    const stdoutPath = `${dir}${sep}${id}.out`;
+    const stderrPath = `${dir}${sep}${id}.err`;
+    try {
+        void sys.replaceSecret(stdoutPath, b"");
+        void sys.replaceSecret(stderrPath, b"");
+    } catch (e) { throw `keeper: init pipe log: ${e.message()}`; }
+    const seq = self.orderSeq.fetchAdd(1);
+    const now = nowSeconds();
+    const cwd = spec.cwd.trim() !== "" ? resolveCwd(spec.cwd) : homeFolder();
+    const label = cleanSessionTitle(spec.title !== "" ? spec.title : spec.program);
+    const fl = makeLock();
+    const sess = makeKeptSession(
+        self.scrollbackCap, id, "pipe", "",
+        label !== "" ? label : "Pipe", spec.title !== "", cwd, spec.program,
+        now, seq, 0, 0, stdoutPath, stderrPath, fl
+    );
+    // Claim the session ID in the map before spawning so concurrent createPipe(id) calls cannot race.
+    void Memory.update(self.sessions, (m: mut Map<string, KeptSession>): bool => { m.set(id, sess); return true; });
+    const eng = self;
+    let handle: Pty.PipeHandle;
+    try {
+        handle = Pty.openPipeProcess(
+            spec.program, spec.args, cwd, spec.env, spec.inheritEnv,
+            (chunk: bytes): void => { appendPipeChunk(eng, sess, false, chunk); },
+            (chunk: bytes): void => { appendPipeChunk(eng, sess, true, chunk); },
+            (code: i64): void => { finishPipeSession(eng, sess, code); },
+            (work: Pty.BgJob): bool => eng.spawnBg(work)
+        );
+    } catch (why) {
+        void Memory.update(self.sessions, (m: mut Map<string, KeptSession>): bool => { m.delete(id); return true; });
+        disposeSessionResources(self, sess);
+        throw why;
+    }
+    Memory.store(sess.pipe, handle);
+    Memory.store(sess.pid, Memory.load(handle.pid));
+    persistSession(self, sess, true);
+    return sess;
+}
+
+export function KeeperEngine.get(self: KeeperEngine, id: string): Option<KeptSession> {
+    return Memory.load(self.sessions).get(id);
+}
+
+export function KeeperEngine.list(self: KeeperEngine, includeExited: bool = false): Vec<SessionInfo> {
+    let out: Vec<SessionInfo> = [];
+    for (const [_, s] of Memory.load(self.sessions)) {
+        if (includeExited || Memory.load(s.alive)) { out.push(sessionToInfo(s)); }
+    }
+    out.sort((a, b) => a.order < b.order);
+    return out;
+}
+
+export function KeeperEngine.rename(self: KeeperEngine, id: string, titleRaw: string): bool throws string {
+    const s = Memory.load(self.sessions).get(id);
+    if (s === undefined) { throw `session ${id} not found`; }
+    const title = cleanSessionTitle(titleRaw);
+    Memory.store(s!.title, title !== "" ? title : "Shell");
+    Memory.store(s!.manual, title !== "");
+    persistSession(self, s!, true);
+    return true;
+}
+
+export function KeeperEngine.reorder(self: KeeperEngine, ids: Vec<string>): bool {
+    const map = Memory.load(self.sessions);
+    let idx: i64 = 1;
+    for (const id of ids) {
+        const s = map.get(id);
+        if (s !== undefined) { Memory.store(s!.order, idx); idx += 1; }
+    }
+    return true;
+}
+
+export function KeeperEngine.write(self: KeeperEngine, id: string, data: bytes): bool throws string {
+    const s = Memory.load(self.sessions).get(id);
+    if (s === undefined) { throw `session ${id} not found`; }
+    if (!Memory.load(s!.alive)) { throw `session ${id} has exited`; }
+    if (s!.kind === "pipe") {
+        const p = Memory.load(s!.pipe);
+        if (p === undefined) { throw `pipe ${id} unavailable`; }
+        void Pty.writePipe(p!, data);
+    } else {
+        const h = Memory.load(s!.pty);
+        if (h !== undefined) { Pty.writePty(h!, data); }
+    }
+    Memory.store(s!.activity, nowSeconds());
+    return true;
+}
+
+/** Closes stdin (EOF) on a pipe session. No-op on PTY sessions. */
+export function KeeperEngine.closeStdin(self: KeeperEngine, id: string): bool throws string {
+    const s = Memory.load(self.sessions).get(id);
+    if (s === undefined) { throw `session ${id} not found`; }
+    const p = Memory.load(s!.pipe);
+    if (p !== undefined) { Pty.closePipeStdin(p!); return true; }
+    return false;
+}
+
+/** Sends POSIX signal SIG (or kills on Windows) to session ID's child process. */
+export function KeeperEngine.signal(self: KeeperEngine, id: string, sig: i64): bool throws string {
+    const s = Memory.load(self.sessions).get(id);
+    if (s === undefined) { throw `session ${id} not found`; }
+    if (s!.kind === "pipe") {
+        const p = Memory.load(s!.pipe);
+        return p !== undefined ? Pty.signalPipe(p!, sig) : false;
+    }
+    const h = Memory.load(s!.pty);
+    return h !== undefined ? Pty.signalPty(h!, sig) : false;
+}
+
+export function KeeperEngine.resize(self: KeeperEngine, id: string, cols: i64, rows: i64, repaint: bool = false): bool throws string {
+    const s = Memory.load(self.sessions).get(id);
+    if (s === undefined) { throw `session ${id} not found`; }
+    if (s!.kind !== "pty") { return true; }
+    const c = Pty.clampCols(cols); const r = Pty.clampRows(rows);
+    Memory.store(s!.cols, c); Memory.store(s!.rows, r);
+    const h = Memory.load(s!.pty);
+    if (h !== undefined) { Pty.resizePty(h!, c, r, repaint); }
+    return true;
+}
+
+export function KeeperEngine.read(self: KeeperEngine, id: string, maxChars: i64 = 16000): { alive: bool; cwd: string; output: string; cols: i64; rows: i64; } throws string {
+    const s = Memory.load(self.sessions).get(id);
+    if (s === undefined) { throw `session ${id} not found`; }
+    const raw = string(s!.ring.snapshot());
+    const cap = maxChars > 0 ? maxChars : 16000;
+    const output = raw.length > cap ? raw.slice(raw.length - cap, raw.length) : raw;
+    return { alive: Memory.load(s!.alive), cwd: Memory.load(s!.cwd), output, cols: Memory.load(s!.cols), rows: Memory.load(s!.rows) };
+}
+
+export function KeeperEngine.capture(self: KeeperEngine, id: string, maxLines: i64 = 200): string throws string {
+    const s = Memory.load(self.sessions).get(id);
+    if (s === undefined) { throw `session ${id} not found`; }
+    const raw = string(s!.ring.snapshot());
+    const lines = raw.split("\n");
+    if (maxLines <= 0 || lines.length <= maxLines) { return raw; }
+    return lines.slice(lines.length - maxLines, lines.length).join("\n");
+}
+
+/** Terminates session ID, closes subscribers, and removes its 0600 session log files from disk. */
+export function KeeperEngine.close(self: KeeperEngine, id: string): bool throws string {
+    let target: Option<KeptSession> = undefined;
+    void Memory.update(self.sessions, (m: mut Map<string, KeptSession>): bool => {
+        target = m.get(id);
+        if (target !== undefined) { m.delete(id); }
+        return true;
+    });
+    if (target === undefined) { throw `session ${id} not found`; }
+    const s = target!;
+    Memory.store(s.closed, true);
+    Memory.store(s.alive, false);
+    const h = Memory.load(s.pty);
+    if (h !== undefined) { Pty.closePty(h!); }
+    const p = Memory.load(s.pipe);
+    if (p !== undefined) { Pty.closePipe(p!); }
+    disposeSessionResources(self, s);
+    return true;
+}
+
+export function KeeperEngine.closeAll(self: KeeperEngine): void {
+    let ids: Vec<string> = [];
+    for (const [id, _] of Memory.load(self.sessions)) { ids.push(id); }
+    for (const id of ids) { try { void self.close(id); } catch { /* Best effort. */ } }
+}
+
+/** Terminates every kept plain-pipe session (outside-agent process trees) in parallel while leaving interactive PTYs intact. */
+export function KeeperEngine.closePipeSessions(self: KeeperEngine): i64 {
+    let ids: Vec<string> = [];
+    for (const [id, s] of Memory.load(self.sessions)) {
+        if (s.kind === "pipe") { ids.push(id); }
+    }
+    if (ids.length === 0) { return 0; }
+    let tasks: Vec<Task.Task<i64>> = [];
+    for (const id of ids) {
+        const sid = id;
+        tasks.push(Task.spawn((): i64 => {
+            try { return self.close(sid) ? 1 : 0; } catch { return 0; }
+        }));
+    }
+    let closed: i64 = 0;
+    for (const t of tasks) {
+        closed += Task.join(t).valueOr(0);
+    }
+    return closed;
+}
+
+/** Number of currently alive sessions (PTY or pipe) held by this engine. */
+export function KeeperEngine.aliveCount(self: KeeperEngine): i64 {
+    let alive: i64 = 0;
+    for (const [_, s] of Memory.load(self.sessions)) {
+        if (Memory.load(s.alive)) { alive += 1; }
+    }
+    return alive;
+}
+
+/** Subscribes a viewer to PTY session ID, returning subscriber handle + initial rehydrate/replay bytes. */
+export function KeeperEngine.subscribe(
+    self: KeeperEngine, id: string, sinceSeq: i64 = 0
+): { sub: Subscriber; replay: bytes; seq: i64; truncated: bool; } throws string {
+    const s = Memory.load(self.sessions).get(id);
+    if (s === undefined) { throw `session ${id} not found`; }
+    const sub: Subscriber = {
+        id: self.subSeq.fetchAdd(1),
+        ch: Task.channel<SubEvent>(SUB_CHANNEL_CAP).lasting(),
+        gapped: Memory.create(false)
+    };
+    void Memory.update(s!.subs, (list: mut Vec<Subscriber>): bool => { list.push(sub); return true; });
+    const snap = s!.ring.since(sinceSeq);
+    const prefix = sinceSeq === 0 || snap.truncated ? s!.screen.rehydratePrefix() : b"";
+    return { sub, replay: prefix + snap.data, seq: snap.seq, truncated: snap.truncated };
+}
+
+export function KeeperEngine.unsubscribe(self: KeeperEngine, id: string, sub: Subscriber): void {
+    const s = Memory.load(self.sessions).get(id);
+    if (s !== undefined) {
+        void Memory.update(s!.subs, (list: mut Vec<Subscriber>): bool => {
+            list = list.filter(item => item.id !== sub.id);
+            return true;
+        });
+    }
+    Task.close(sub.ch);
+}
+
+/** Registers a lossless file-backed pipe subscriber on session ID. */
+export function KeeperEngine.subscribePipe(self: KeeperEngine, id: string): PipeSubscriber throws string {
+    const s = Memory.load(self.sessions).get(id);
+    if (s === undefined) { throw `session ${id} not found`; }
+    const sub: PipeSubscriber = { id: self.subSeq.fetchAdd(1), wake: Task.channel<i64>(1).lasting() };
+    void Memory.update(s!.pipeSubs, (list: mut Vec<PipeSubscriber>): bool => { list.push(sub); return true; });
+    void Task.trySend(sub.wake, 1);
+    return sub;
+}
+
+export function KeeperEngine.unsubscribePipe(self: KeeperEngine, id: string, sub: PipeSubscriber): void {
+    const s = Memory.load(self.sessions).get(id);
+    if (s !== undefined) {
+        void Memory.update(s!.pipeSubs, (list: mut Vec<PipeSubscriber>): bool => {
+            list = list.filter(item => item.id !== sub.id);
+            return true;
+        });
+    }
+    Task.close(sub.wake);
+}
+
+export function KeeperEngine.stats(self: KeeperEngine): KeeperStats {
+    let sessions: i64 = 0; let alive: i64 = 0; let ptyCount: i64 = 0; let pipeCount: i64 = 0; let ringBytes: i64 = 0;
+    for (const [_, s] of Memory.load(self.sessions)) {
+        sessions += 1;
+        if (Memory.load(s.alive)) {
+            alive += 1;
+            if (s.kind === "pipe") { pipeCount += 1; } else { ptyCount += 1; }
+        }
+        ringBytes += s.ring.memoryBytes();
+    }
+    const rssBytes = sys.memoryOf(sys.processId()).maybe()?.residentBytes ?? 0;
+    return { pid: sys.processId(), sessions, alive, ptyCount, pipeCount, ringBytes, rssBytes, protocol: PROTOCOL_VERSION };
+}
+
+function makeKeptSession(
+    scrollbackCap: i64, id: string, kind: string, target: string,
+    title: string, manual: bool, cwd: string, command: string,
+    now: i64, seq: i64, cols: i64, rows: i64,
+    stdoutPath: string, stderrPath: string, fileLock: Option<Task.Channel<i64>>,
+    pinCwd: bool = false
+): KeptSession {
+    return {
+        id, kind, target,
+        title: Memory.create(title),
+        manual: Memory.create(manual),
+        pinCwd,
+        cwd: Memory.create(cwd),
+        command, created: now,
+        activity: Memory.create(now),
+        order: Memory.create(seq),
+        cols: Memory.create(cols),
+        rows: Memory.create(rows),
+        alive: Memory.create(true),
+        closed: Memory.create(false),
+        pid: Memory.create(-1),
+        exitCode: Memory.create(0),
+        pty: Memory.create<Option<Pty.PtyHandle>>(undefined),
+        pipe: Memory.create<Option<Pty.PipeHandle>>(undefined),
+        ring: newRingBuffer(scrollbackCap),
+        screen: newScreenState(),
+        subs: Memory.create<Vec<Subscriber>>([]),
+        pipeSubs: Memory.create<Vec<PipeSubscriber>>([]),
+        stdoutPath, stderrPath,
+        stdoutBase: Memory.create(0), stderrBase: Memory.create(0),
+        stdoutSeq: Memory.create(0), stderrSeq: Memory.create(0),
+        fileLock, lastPersistedAt: Memory.create(0)
+    };
+}

@@ -1,0 +1,932 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// vok/pty: a program on a pseudo-terminal of this process, as a terminal window or a remote shell runs it: open,
+// write, resize, signal and close. /dev/ptmx on Linux, posix_openpt on macOS, ConPTY on Windows; where Windows has no
+// ConPTY the program runs over pipes. A second kind of process, `openPipeProcess`, keeps exact standard streams apart.
+// Output and the end arrive by callback, on a task that SPAWNBG starts, so a process can outlive the task that opened it.
+import * as Local from "vok/local";
+import * as Memory from "vok/memory";
+import * as Native from "vok/native";
+import * as Path from "vok/path";
+import * as Os from "vok/pty/os";
+import {Child, SpawnOptions, Stream, isLinux, isMac, isWindows, spawnOptions} from "vok/system";
+import * as Task from "vok/task";
+import {utf16Units} from "vok/unicode";
+
+const SIGHUP = 1;
+const SIGTERM = 15;
+const SIGKILL = 9;
+const SIGWINCH = 28;
+
+/** A program on its pseudo-terminal, from openPty. */
+export type PtyHandle = {
+    alive: Ref<bool>;
+    pid: Ref<i64>;
+    masterFd: Ref<i64>;
+    /** Holds one token; whoever holds it may use or close masterFd without fd-reuse races. */
+    hold: Task.Channel<i64>;
+    child: Ref<Option<Child>>;
+    stdin: Ref<Option<Stream>>;
+    conPty: Ref<u64>;
+    conInWrite: Ref<i64>;
+    conProc: Ref<u64>;
+    conJob: Ref<u64>;
+    lineBuf: Ref<bytes>;
+    onData: (chunk: bytes) => void;
+    onExit: (code: i64) => void;
+};
+
+/** Clamps terminal width to safe bounds. */
+export function clampCols(c: i64): i64 { return c < 20 ? 20 : (c > 400 ? 400 : c); }
+/** Clamps terminal height to safe bounds. */
+export function clampRows(r: i64): i64 { return r < 5 ? 5 : (r > 200 ? 200 : r); }
+
+function zeros(size: i64): Native.Block { return Native.native().blockOf(new Array<u8>(size).fill(0u)); }
+/** TEXT in UTF-16 with its end, as a Windows call reads it. */
+function wide(text: string): Native.Block {
+    let data = b""; for (const u of utf16Units(text)) { writeU16LE(data, u64(u)); } writeU16LE(data, 0u);
+    return Native.native().blockOf(data);
+}
+
+/** The path of the shell that starts when the caller names no program. */
+function defaultShell(): string {
+    if (isWindows()) { return "powershell.exe"; }
+    const shells = isMac() ? ["/bin/zsh", "/bin/bash"] : ["/bin/bash", "/usr/bin/bash"];
+    return shells.find(p => sys.exists(p)) ?? "/bin/sh";
+}
+/** The name of the shell that starts when the caller names no program. */
+export function defaultShellCmd(): string { return Path.basename(defaultShell()).withoutSuffix(".exe"); }
+
+/** The command line of Windows that gives a program exactly the words of COMMAND. */
+export function windowsCommandLine(command: Vec<string>): string {
+    return command.map((word): string => {
+        if (word !== "" && !word.includes(" ") && !word.includes("\t") && !word.includes("\"")) { return word; }
+        let out = "\""; let slashes = 0;
+        for (const c of word) {
+            if (c === "\\") { slashes += 1; continue; }
+            out += "\\".repeat(c === "\"" ? slashes * 2 + 1 : slashes) + c; slashes = 0;
+        }
+        return `${out}${"\\".repeat(slashes * 2)}"`;
+    }).join(" ");
+}
+
+/** Sends SIGNALS to child PID and its process group, waits GRACEMS for its end, then kills it: its exit code. */
+export function reapProcess(pid: i64, signals: Vec<i64>, graceMs: i64): i64 {
+    if (pid <= 0 || isWindows()) { return 0; }
+    for (const s of signals) { void signalTree(pid, s); }
+    for (const wait of [graceMs, 200]) {
+        for (let past = 0; past < wait; past += 10) {
+            const r = Os.ended(pid);
+            if (r.ended) { return r.code; }
+            Task.sleep(10);
+        }
+        void signalTree(pid, SIGKILL);
+    }
+    return 0;
+}
+/** Sends SIGNAL to PID and to the process group it leads: whether either took it. */
+function signalTree(pid: i64, signal: i64): bool {
+    const group = Os.sendSignal(-pid, signal) === 0;
+    return Os.sendSignal(pid, signal) === 0 || group;
+}
+
+/** Writes all bytes of DATA to terminal descriptor FD; what a full terminal does not take within about 60 ms is lost. */
+export function writeAllFd(fd: i64, data: bytes): void {
+    if (fd < 0 || data.length === 0) { return; }
+    const block = Native.native().blockOf(data);
+    let done = 0;
+    for (let tries = 0; done < data.length && tries < 32; tries += 1) {
+        const w = Os.writeFd(fd, block.address() + u64(done), data.length - done);
+        if (w > 0) { done += w; continue; }
+        if (w === -11 || w === -4 || (isMac() && w === -1)) { Task.sleep(2); continue; }
+        break;
+    }
+}
+
+/** Opens a pseudo-terminal with no program: the two descriptors, which the caller closes, or -1 and -1. Linux only. */
+export function openPtyPair(): { master: i64; slave: i64; } {
+    if (!isLinux()) { return { master: -1, slave: -1 }; }
+    const ends = Os.openEnds();
+    return { master: ends.master, slave: ends.slave };
+}
+/** Tells the terminal of master descriptor FD its new window size, clamped as openPty clamps it. */
+export function setWindowSize(fd: i64, cols: i64, rows: i64): void { Os.setWindow(fd, clampCols(cols), clampRows(rows)); }
+
+/** Runs USE with the PTY master fd while nobody closes it. */
+function withMaster(h: PtyHandle, use: (fd: i64) => void): void {
+    if (Task.receive(h.hold) === undefined) { return; }
+    try {
+        const fd = Memory.load(h.masterFd);
+        if (fd >= 0) { use(fd); }
+    } finally { void Task.send(h.hold, 1); }
+}
+
+/** Closes H's master end once, when nobody uses it. */
+function closeMaster(h: PtyHandle): void {
+    withMaster(h, (fd: i64): void => { Memory.store(h.masterFd, -1); Os.closeFd(fd); });
+}
+
+function homeFolder(): string { const home = Local.userHome(); return home !== "" ? home : sys.temporaryFolder(); }
+function posixShellEnv(cwd: string, lang: string): Vec<string> {
+    const home = homeFolder();
+    const user = sys.environment("USER") ?? "user";
+    const pathEnv = sys.environment("PATH") ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    return [
+        `HOME=${home}`, `PWD=${cwd}`, `USER=${user}`, `PATH=${pathEnv}`,
+        "TERM=xterm-256color", "COLORTERM=truecolor", "FORCE_HYPERLINK=1", `LANG=${lang}`
+    ];
+}
+
+function resolvePtyProgram(prog: string): string {
+    if (prog === "") { return ""; }
+    if (prog.includes("/") || prog.includes("\\")) { return sys.exists(prog) ? prog : ""; }
+    return sys.findProgram(prog);
+}
+
+function posixPtyEnv(cwd: string, lang: string, inherit: bool): Vec<string> {
+    if (!inherit) { return posixShellEnv(cwd, lang); }
+    let out: Vec<string> = []; let seen = new Set<string>();
+    for (const v of sys.environmentVariables()) {
+        if (v.name === "PWD" || v.name === "TERM" || v.name === "COLORTERM" || v.name === "FORCE_HYPERLINK") { continue; }
+        if (v.value !== "") { seen.add(v.name); }
+        out.push(`${v.name}=${v.value}`);
+    }
+    if (!seen.has("HOME")) { out.push(`HOME=${homeFolder()}`); }
+    if (!seen.has("PATH")) { out.push("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"); }
+    if (!seen.has("LANG")) { out.push(`LANG=${lang}`); }
+    return out.concat([`PWD=${cwd}`, "TERM=xterm-256color", "COLORTERM=truecolor", "FORCE_HYPERLINK=1"]);
+}
+
+/** One long task: it reads a program until that program ends. */
+export type BgJob = () => void;
+/** Starts a BgJob beside the caller; false when it cannot. */
+export type BgSpawner = (work: BgJob) => bool;
+
+function defaultSpawnBg(work: BgJob): bool {
+    void Task.spawn((): bool => { work(); return true; });
+    return true;
+}
+
+function spawnPosixPty(h: PtyHandle, cwd: string, cols: i64, rows: i64, spawnBg: BgSpawner, argv: Vec<string>): bool {
+    const prog = argv.length > 0 ? resolvePtyProgram(argv[0]) : defaultShell();
+    if (prog === "") { return false; }
+    const args = argv.length > 0 ? argv.slice(1) : ["-i"];
+    const env = posixPtyEnv(cwd, isMac() ? "en_US.UTF-8" : "C.UTF-8", argv.length > 0);
+    const ends = Os.openEnds();
+    if (ends.master < 0) { return false; }
+    Os.setWindow(ends.master, cols, rows);
+    const pid = Os.start(prog, args, env, ends, cwd);
+    Os.closeFd(ends.slave);
+    if (pid <= 0) { Os.closeFd(ends.master); return false; }
+    // Again, now that the program holds its end.
+    if (isMac()) { Os.setWindow(ends.master, cols, rows); }
+    Memory.store(h.masterFd, ends.master);
+    Memory.store(h.pid, pid);
+    const started = spawnBg((): void => {
+        const nat = Native.native(); const buf = nat.block(8192);
+        let idle = 0;
+        try {
+            while (Memory.load(h.alive)) {
+                let n = -9;
+                withMaster(h, (fd: i64): void => { n = Os.readFd(fd, buf.address(), 8192); });
+                if (n > 0) { idle = 0; h.onData(nat.read(buf.address(), n)); }
+                else if (n === Os.NOT_YET) { idle += 1; Task.sleep(idle < 20 ? 5 : 20); }
+                else { break; }
+            }
+        } finally {
+            Memory.store(h.alive, false);
+            closeMaster(h);
+            const exitCode = reapProcess(pid, [SIGHUP, SIGTERM], 250);
+            Memory.store(h.pid, -1);
+            h.onExit(exitCode);
+            Task.close(h.hold);
+        }
+    });
+    if (!started) {
+        Memory.store(h.alive, false);
+        closeMaster(h);
+        void reapProcess(pid, [SIGKILL], 100);
+        Memory.store(h.pid, -1);
+    }
+    return started;
+}
+
+type WinConPtyApi = {
+    createPipe: u64;
+    closeHandle: u64;
+    createPseudoConsole: u64;
+    resizePseudoConsole: u64;
+    closePseudoConsole: u64;
+    initAttrList: u64;
+    updateAttr: u64;
+    delAttrList: u64;
+    createProcW: u64;
+    readFile: u64;
+    peekNamedPipe: u64;
+    writeFile: u64;
+    waitOne: u64;
+    terminateProc: u64;
+    getExitCode: u64;
+    createJob: u64;
+    assignJob: u64;
+    terminateJob: u64;
+};
+
+let conPtyApiCache: Option<WinConPtyApi> = undefined;
+let conPtyApiChecked = false;
+
+function resolveConPtyApi(): Option<WinConPtyApi> {
+    if (conPtyApiChecked) { return conPtyApiCache; }
+    conPtyApiChecked = true;
+    if (!isWindows()) { return undefined; }
+    const n = Native.native();
+    const kOpt = n.open("kernel32.dll");
+    if (kOpt === undefined) { return undefined; }
+    const k = kOpt!;
+    const api: WinConPtyApi = {
+        createPipe: k.symbol("CreatePipe") ?? 0u,
+        closeHandle: k.symbol("CloseHandle") ?? 0u,
+        createPseudoConsole: k.symbol("CreatePseudoConsole") ?? 0u,
+        resizePseudoConsole: k.symbol("ResizePseudoConsole") ?? 0u,
+        closePseudoConsole: k.symbol("ClosePseudoConsole") ?? 0u,
+        initAttrList: k.symbol("InitializeProcThreadAttributeList") ?? 0u,
+        updateAttr: k.symbol("UpdateProcThreadAttribute") ?? 0u,
+        delAttrList: k.symbol("DeleteProcThreadAttributeList") ?? 0u,
+        createProcW: k.symbol("CreateProcessW") ?? 0u,
+        readFile: k.symbol("ReadFile") ?? 0u,
+        peekNamedPipe: k.symbol("PeekNamedPipe") ?? 0u,
+        writeFile: k.symbol("WriteFile") ?? 0u,
+        waitOne: k.symbol("WaitForSingleObject") ?? 0u,
+        terminateProc: k.symbol("TerminateProcess") ?? 0u,
+        getExitCode: k.symbol("GetExitCodeProcess") ?? 0u,
+        createJob: k.symbol("CreateJobObjectW") ?? 0u,
+        assignJob: k.symbol("AssignProcessToJobObject") ?? 0u,
+        terminateJob: k.symbol("TerminateJobObject") ?? 0u
+    };
+    if (api.createPipe === 0u || api.closeHandle === 0u || api.createPseudoConsole === 0u
+        || api.resizePseudoConsole === 0u || api.closePseudoConsole === 0u
+        || api.initAttrList === 0u || api.updateAttr === 0u || api.createProcW === 0u
+        || api.readFile === 0u || api.peekNamedPipe === 0u || api.writeFile === 0u || api.waitOne === 0u) {
+        return undefined;
+    }
+    conPtyApiCache = api;
+    return api;
+}
+
+function winCloseSafe(n: Native.Native, fnClose: u64, h: u64): void {
+    if (h !== 0u) { void n.call(fnClose, [h]); }
+}
+
+function winCreatePipePair(n: Native.Native, api: WinConPtyApi): { ok: bool; readH: u64; writeH: u64; } {
+    const pair = zeros(16); const two = pair.row<u64>(0, 2);
+    const ok = (n.call(api.createPipe, [pair.address(), pair.address() + 8u, 0u, 0u]) & 0xffffffffu) !== 0u;
+    return { ok, readH: ok ? two[0] : 0u, writeH: ok ? two[1] : 0u };
+}
+
+function closeConPtyHandles(h: PtyHandle): void {
+    const api = resolveConPtyApi();
+    if (api === undefined) { return; }
+    const n = Native.native();
+    if (Task.receive(h.hold) !== undefined) {
+        try {
+            let inW: i64 = -1;
+            void Memory.update(h.conInWrite, (v: mut i64): bool => { inW = v; v = -1; return true; });
+            if (inW >= 0) { void n.call(api!.closeHandle, [u64(inW)]); }
+        } finally { void Task.trySend(h.hold, 1); }
+    }
+    let hPc: u64 = 0u;
+    void Memory.update(h.conPty, (v: mut u64): bool => { hPc = v; v = 0u; return true; });
+    if (hPc !== 0u) { void n.call(api!.closePseudoConsole, [hPc]); }
+    let job: u64 = 0u;
+    void Memory.update(h.conJob, (v: mut u64): bool => { job = v; v = 0u; return true; });
+    if (job !== 0u) { void n.call(api!.closeHandle, [job]); }
+}
+
+function winSpawnConPtyProcess(
+    n: Native.Native, api: WinConPtyApi, hPc: u64, cwd: string, cmdLine: string, allowFallback: bool
+): { ok: bool; procH: u64; pid: i64; } {
+    if (cmdLine === "") { return { ok: false, procH: 0u, pid: -1 }; }
+    const need = zeros(8);
+    void n.call(api.initAttrList, [0u, 1u, 0u, need.address()]);
+    const attrSize = need.view<u64>()[0];
+    if (attrSize === 0u || attrSize > 65536u) { return { ok: false, procH: 0u, pid: -1 }; }
+    const attrs = zeros(i64(attrSize)); const attrList = attrs.address();
+    const initOk = (n.call(api.initAttrList, [attrList, 1u, 0u, need.address()]) & 0xffffffffu) !== 0u;
+    const updOk = initOk && (n.call(api.updateAttr, [attrList, 0u, 0x00020016u, hPc, 8u, 0u, 0u]) & 0xffffffffu) !== 0u;
+    if (!updOk) {
+        if (initOk && api.delAttrList !== 0u) { void n.call(api.delAttrList, [attrList]); }
+        return { ok: false, procH: 0u, pid: -1 };
+    }
+    // STARTF_USESTDHANDLES (0x100) with NULL std handles tells Windows to bind child stdio to the PseudoConsole
+    // instead of inheriting a detached process's NUL handles (which would cause PowerShell to read EOF and exit 0).
+    const start = zeros(112);
+    start.view<u32>(0)[0] = 112u;
+    start.view<u32>(60)[0] = 0x00000100u;
+    start.view<u64>(104)[0] = attrList;
+    const made = zeros(24); const folder = wide(cwd);
+    const run = (command: string): bool => {
+        const line = wide(command);
+        return (n.call(api.createProcW, [0u, line.address(), 0u, 0u, 0u, 0x00080000u, 0u, cwd !== "" ? folder.address() : 0u,
+            start.address(), made.address()]) & 0xffffffffu) !== 0u;
+    };
+    const created = run(cmdLine) || (allowFallback && run("cmd.exe"));
+    if (api.delAttrList !== 0u) { void n.call(api.delAttrList, [attrList]); }
+    const handles = made.row<u64>(0, 2);
+    const procH = created ? handles[0] : 0u;
+    const threadH = created ? handles[1] : 0u;
+    const pid = created ? i64(made.view<u32>(16)[0]) : -1;
+    winCloseSafe(n, api.closeHandle, threadH);
+    if (!created || procH === 0u) { winCloseSafe(n, api.closeHandle, procH); return { ok: false, procH: 0u, pid: -1 }; }
+    return { ok: true, procH, pid };
+}
+
+/** Answers ConPTY 1.22+ startup DA1 query (\x1b[c or \x1b[0c) once so its input reader thread activates cleanly. */
+function maybeAnswerConPtyDa1(h: PtyHandle, chunk: bytes, answered: Ref<bool>): void {
+    if (Memory.load(answered)) { return; }
+    const text = string(chunk);
+    if (text.includes("\x1b[c") || text.includes("\x1b[0c")) {
+        Memory.store(answered, true);
+        writePty(h, utf8("\x1b[?1;0c"));
+    }
+}
+
+function spawnWindowsConPty(h: PtyHandle, cwd: string, cols: i64, rows: i64, shell: Vec<string>, spawnBg: BgSpawner, argv: Vec<string>): bool {
+    const apiOpt = resolveConPtyApi();
+    if (apiOpt === undefined) { return false; }
+    const api = apiOpt!; const n = Native.native();
+    const inP = winCreatePipePair(n, api);
+    const outP = inP.ok ? winCreatePipePair(n, api) : { ok: false, readH: 0u, writeH: 0u };
+    if (!inP.ok || !outP.ok) {
+        winCloseSafe(n, api.closeHandle, inP.readH); winCloseSafe(n, api.closeHandle, inP.writeH);
+        winCloseSafe(n, api.closeHandle, outP.readH); winCloseSafe(n, api.closeHandle, outP.writeH);
+        return false;
+    }
+    const consolePtr = zeros(8);
+    const coord = ((u64(rows) & 0xffffu) << 16) | (u64(cols) & 0xffffu);
+    const hr = n.call(api.createPseudoConsole, [coord, inP.readH, outP.writeH, 0u, consolePtr.address()]);
+    const hPc = consolePtr.view<u64>()[0];
+    winCloseSafe(n, api.closeHandle, inP.readH); winCloseSafe(n, api.closeHandle, outP.writeH);
+    if ((hr & 0x80000000u) !== 0u || hPc === 0u) {
+        if (hPc !== 0u) { void n.call(api.closePseudoConsole, [hPc]); }
+        winCloseSafe(n, api.closeHandle, inP.writeH); winCloseSafe(n, api.closeHandle, outP.readH);
+        return false;
+    }
+    const command = argv.length > 0 ? argv : shell;
+    const given = command.length > 0;
+    const cmdLine = given ? windowsCommandLine(command) : "powershell.exe -NoLogo";
+    const child = winSpawnConPtyProcess(n, api, hPc, given && argv.length === 0 ? "" : cwd, cmdLine, !given);
+    if (!child.ok) {
+        void n.call(api.closePseudoConsole, [hPc]);
+        winCloseSafe(n, api.closeHandle, inP.writeH); winCloseSafe(n, api.closeHandle, outP.readH);
+        return false;
+    }
+    if (api.createJob !== 0u && api.assignJob !== 0u) {
+        const job = n.call(api.createJob, [0u, 0u]);
+        if (job !== 0u) {
+            if ((n.call(api.assignJob, [job, child.procH]) & 0xffffffffu) !== 0u) { Memory.store(h.conJob, job); }
+            else { winCloseSafe(n, api.closeHandle, job); }
+        }
+    }
+    Memory.store(h.conPty, hPc); Memory.store(h.conInWrite, i64(inP.writeH));
+    Memory.store(h.conProc, child.procH); Memory.store(h.pid, child.pid);
+    const da1Answered = Memory.create(false);
+    const started = spawnBg((): void => {
+        const buf = n.block(8192); const counts = zeros(8); const two = counts.row<u32>(0, 2);
+        const got = counts.address(); const avail = counts.address() + 4u;
+        let idle = 0; let exitCode = 0;
+        try {
+            while (Memory.load(h.alive)) {
+                two[1] = 0u;
+                const peekOk = (n.call(api.peekNamedPipe, [outP.readH, 0u, 0u, 0u, avail, 0u]) & 0xffffffffu) !== 0u;
+                const pending = peekOk ? i64(two[1]) : 0;
+                if (pending > 0) {
+                    idle = 0;
+                    const want = pending > 8192 ? 8192 : pending;
+                    two[0] = 0u;
+                    const ok = (n.call(api.readFile, [outP.readH, buf.address(), u64(want), got, 0u]) & 0xffffffffu) !== 0u;
+                    const count = i64(two[0]);
+                    if (ok && count > 0 && count <= want) {
+                        const chunk = n.read(buf.address(), count);
+                        maybeAnswerConPtyDa1(h, chunk, da1Answered);
+                        h.onData(chunk);
+                        continue;
+                    }
+                }
+                const w = n.call(api.waitOne, [child.procH, 0u]) & 0xffffffffu;
+                if (w === 0u || w === 0xffffffffu || !peekOk) {
+                    // Drain any remaining bytes buffered in ConPTY output before firing onExit.
+                    for (let d = 0; d < 16; d += 1) {
+                        two[1] = 0u;
+                        if ((n.call(api.peekNamedPipe, [outP.readH, 0u, 0u, 0u, avail, 0u]) & 0xffffffffu) === 0u) { break; }
+                        const left = i64(two[1]);
+                        if (left <= 0) { break; }
+                        const want = left > 8192 ? 8192 : left;
+                        two[0] = 0u;
+                        if ((n.call(api.readFile, [outP.readH, buf.address(), u64(want), got, 0u]) & 0xffffffffu) === 0u) { break; }
+                        const count = i64(two[0]);
+                        if (count <= 0 || count > want) { break; }
+                        h.onData(n.read(buf.address(), count));
+                    }
+                    break;
+                }
+                idle += 1;
+                Task.sleep(idle < 20 ? 8 : 25);
+            }
+        } finally {
+            if (api.getExitCode !== 0u) {
+                const codePtr = zeros(4);
+                if ((n.call(api.getExitCode, [child.procH, codePtr.address()]) & 0xffffffffu) !== 0u) {
+                    exitCode = i64(codePtr.view<u32>(0)[0]);
+                }
+            }
+            Memory.store(h.alive, false);
+            closeConPtyHandles(h);
+            winCloseSafe(n, api.closeHandle, outP.readH);
+            Memory.store(h.conProc, 0u);
+            Memory.store(h.pid, -1);
+            winCloseSafe(n, api.closeHandle, child.procH);
+            h.onExit(exitCode);
+            Task.close(h.hold);
+        }
+    });
+    if (!started) {
+        Memory.store(h.alive, false);
+        closeConPtyHandles(h);
+        winCloseSafe(n, api.closeHandle, outP.readH);
+        winCloseSafe(n, api.closeHandle, child.procH);
+        return false;
+    }
+    return true;
+}
+
+function spawnPipeReader(h: PtyHandle, streamOpt: Option<Stream>): void {
+    if (streamOpt === undefined) { return; }
+    const stream = streamOpt!;
+    void Task.spawn((): bool => {
+        try {
+            while (Memory.load(h.alive)) {
+                let data = b"";
+                try { data = stream.read(4096); } catch { break; }
+                if (data.length === 0) { break; }
+                h.onData(data);
+            }
+        } finally { stream.dispose(); }
+        return true;
+    });
+}
+
+function spawnPipedFallback(h: PtyHandle, cwd: string, cols: i64, rows: i64, shell: Vec<string>, spawnBg: BgSpawner, argv: Vec<string>): bool {
+    const own = argv.length > 0 || shell.length > 0;
+    const command = argv.length > 0 ? argv : shell.length > 0 ? shell
+        : isMac() ? [defaultShell(), "-i"] : ["powershell.exe", "-NoLogo", "-NoExit", "-Command", "-"];
+    const prog = command[0]; const args = command.slice(1);
+    const readyCh = Task.channel<bool>(1);
+
+    const started = spawnBg((): void => {
+        const opts: SpawnOptions = {
+            ...spawnOptions(),
+            stdin: { kind: "pipe" }, stdout: { kind: "pipe" }, stderr: { kind: "pipe" },
+            cwd,
+            environment: isMac() ? ["TERM=xterm-256color", "COLORTERM=truecolor", "LANG=en_US.UTF-8", `COLUMNS=${cols}`, `LINES=${rows}`] : []
+        };
+        let childOpt: Option<Child> = undefined;
+        try { childOpt = sys.spawn(prog, args, opts); } catch {
+            if (isWindows() && !own) {
+                try { childOpt = sys.spawn("cmd.exe", ["/Q", "/K"], opts); } catch { void Task.trySend(readyCh, false); return; }
+            } else { void Task.trySend(readyCh, false); return; }
+        }
+        const ch = childOpt!; const inPipe = ch.stdin();
+        Memory.store(h.child, ch); Memory.store(h.stdin, inPipe); Memory.store(h.pid, ch.pid());
+        void Task.trySend(readyCh, true);
+        spawnPipeReader(h, ch.stdout()); spawnPipeReader(h, ch.stderr());
+        if (isWindows() && !own && inPipe !== undefined) {
+            try { inPipe!.write(utf8("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8\r\n")); }
+            catch { /* Best-effort UTF-8 setup on piped PowerShell. */ }
+        }
+        let code = 0;
+        try { code = ch.wait().exitCode(); } catch { code = 0; }
+        Memory.store(h.alive, false);
+        Memory.store(h.pid, -1);
+        h.onExit(code);
+        Task.close(h.hold);
+    });
+    if (!started) { return false; }
+    return Task.receive(readyCh) ?? false;
+}
+
+/** Starts a program on a new pseudo-terminal of COLS columns and ROWS rows in folder CWD: ARGV, or an interactive shell
+ * when it is empty. SHELL replaces that shell with a command that opens one elsewhere, in a container for example (Windows
+ * and macOS). ONDATA gets the output as it comes and ONEXIT the exit code, on the task SPAWNBG starts. None: it did not start. */
+export function openPty(
+    cwd: string, cols: i64, rows: i64, onData: (chunk: bytes) => void, onExit: (code: i64) => void,
+    spawnBg: BgSpawner = defaultSpawnBg, argv: Vec<string> = [], shell: Vec<string> = []
+): Option<PtyHandle> {
+    const hold = Task.channel<i64>(1).lasting(); void Task.send(hold, 1);
+    const h: PtyHandle = {
+        alive: Memory.create(true), pid: Memory.create(-1), masterFd: Memory.create(-1), hold,
+        child: Memory.create<Option<Child>>(undefined), stdin: Memory.create<Option<Stream>>(undefined),
+        conPty: Memory.create<u64>(0u), conInWrite: Memory.create<i64>(-1),
+        conProc: Memory.create<u64>(0u), conJob: Memory.create<u64>(0u),
+        lineBuf: Memory.create(b""), onData, onExit
+    };
+    const c = clampCols(cols); const r = clampRows(rows);
+    const ok = isWindows()
+        ? spawnWindowsConPty(h, cwd, c, r, shell, spawnBg, argv) || spawnPipedFallback(h, cwd, c, r, shell, spawnBg, argv)
+        : isMac()
+            ? (shell.length === 0 && spawnPosixPty(h, cwd, c, r, spawnBg, argv)) || spawnPipedFallback(h, cwd, c, r, shell, spawnBg, argv)
+            : spawnPosixPty(h, cwd, c, r, spawnBg, argv);
+    if (!ok) { Memory.store(h.alive, false); Task.close(hold); return undefined; }
+    return h;
+}
+
+/** Writes raw input bytes to PTY handle H. */
+export function writePty(h: PtyHandle, data: bytes): void {
+    if (!Memory.load(h.alive) || data.length === 0) { return; }
+    if (isLinux() || (isMac() && Memory.load(h.masterFd) >= 0)) {
+        withMaster(h, (fd: i64): void => writeAllFd(fd, data));
+        return;
+    }
+    if (isWindows() && Memory.load(h.conInWrite) >= 0) {
+        const api = resolveConPtyApi();
+        if (api !== undefined && Task.receive(h.hold) !== undefined) {
+            try {
+                const conIn = Memory.load(h.conInWrite);
+                if (conIn >= 0) {
+                    const n = Native.native();
+                    const buf = n.blockOf(data); const wrote = zeros(8);
+                    const ok = (n.call(api!.writeFile, [u64(conIn), buf.address(), u64(data.length), wrote.address(), 0u]) & 0xffffffffu) !== 0u;
+                    if (!ok) { Memory.store(h.alive, false); }
+                }
+            } finally { void Task.trySend(h.hold, 1); }
+        }
+        return;
+    }
+    const inPipe = Memory.load(h.stdin);
+    if (inPipe === undefined) { return; }
+    if (isMac()) {
+        try { inPipe!.write(data); } catch { Memory.store(h.alive, false); }
+        return;
+    }
+    // Piped Windows fallback without ConPTY: local echo, backspace, Enter, Ctrl+C.
+    let echo: bytes = b""; let flushLine: Option<bytes> = undefined;
+    void Memory.update(h.lineBuf, (buf: mut bytes): bool => {
+        for (const b of data) {
+            if (b === 3u) { echo += utf8("^C\r\n"); buf = b""; }
+            else if (b === 13u || b === 10u) { echo += utf8("\r\n"); flushLine = buf + utf8("\r\n"); buf = b""; }
+            else if (b === 8u || b === 127u) {
+                if (buf.length > 0) {
+                    let k = buf.length - 1;
+                    while (k > 0 && (buf[k] & 192u) === 128u) { k -= 1; }
+                    buf = buf.slice(0, k); echo += utf8("\x08 \x08");
+                }
+            } else if (b >= 32u) { buf.push(b); echo.push(b); }
+        }
+        return true;
+    });
+    if (echo.length > 0) { h.onData(echo); }
+    if (flushLine !== undefined) {
+        try { inPipe!.write(flushLine!); } catch { Memory.store(h.alive, false); }
+    }
+}
+
+/** Resizes PTY handle H; when REPAINT is true and the size is unchanged, nudges SIGWINCH so TUI apps redraw. */
+export function resizePty(h: PtyHandle, cols: i64, rows: i64, repaint: bool = false): void {
+    const c = clampCols(cols); const r = clampRows(rows);
+    const hPc = Memory.load(h.conPty);
+    if (isWindows() && hPc !== 0u) {
+        const api = resolveConPtyApi();
+        if (api !== undefined) {
+            const coord = ((u64(r) & 0xffffu) << 16) | (u64(c) & 0xffffu);
+            void Native.native().call(api!.resizePseudoConsole, [hPc, coord]);
+        }
+        return;
+    }
+    if (isWindows()) { return; }
+    withMaster(h, (fd: i64): void => { Os.setWindow(fd, c, r); });
+    const pid = Memory.load(h.pid);
+    if (repaint && pid > 0) { void Os.sendSignal(-pid, SIGWINCH); }
+}
+
+/** Sends a POSIX signal (or Ctrl-C / termination on Windows) to the child process of PTY handle H. */
+export function signalPty(h: PtyHandle, sig: i64): bool {
+    const pid = Memory.load(h.pid);
+    if (pid <= 0) { return false; }
+    if (!isWindows() && Os.sendSignal(-pid, sig) === 0) { return true; }
+    if (!isWindows() && Memory.load(h.child) === undefined) { return Os.sendSignal(pid, sig) === 0; }
+    if (isWindows() && Memory.load(h.conPty) !== 0u) {
+        if (sig === 2) { writePty(h, b"\x03"); return true; }
+        const api = resolveConPtyApi();
+        if (api !== undefined) {
+            const job = Memory.load(h.conJob);
+            if (api!.terminateJob !== 0u && job !== 0u) {
+                void Native.native().call(api!.terminateJob, [job, 0u]); return true;
+            }
+            const hProc = Memory.load(h.conProc);
+            if (api!.terminateProc !== 0u && hProc !== 0u) {
+                void Native.native().call(api!.terminateProc, [hProc, 0u]); return true;
+            }
+        }
+        return false;
+    }
+    const chOpt = Memory.load(h.child);
+    if (chOpt !== undefined) {
+        try { return chOpt!.kill(sig); } catch { return false; }
+    }
+    return false;
+}
+
+/** Stops the child process tree of PTY handle H and releases all OS handles. */
+export function closePty(h: PtyHandle): void {
+    Memory.store(h.alive, false);
+    const pid = Memory.load(h.pid);
+    if (!isWindows()) {
+        closeMaster(h);
+        if (pid > 0) { for (const s of [SIGHUP, SIGTERM]) { void signalTree(pid, s); } }
+    } else {
+        const api = resolveConPtyApi();
+        const job = Memory.load(h.conJob);
+        if (api !== undefined && api!.terminateJob !== 0u && job !== 0u) {
+            void Native.native().call(api!.terminateJob, [job, 0u]);
+        }
+        const hProc = Memory.load(h.conProc);
+        if (api !== undefined && api!.terminateProc !== 0u && hProc !== 0u) {
+            void Native.native().call(api!.terminateProc, [hProc, 0u]);
+        }
+        closeConPtyHandles(h);
+    }
+    const chOpt = Memory.load(h.child);
+    if (chOpt !== undefined) {
+        try { void chOpt!.kill(9); } catch { /* Already exited. */ }
+        void chOpt!.dispose();
+    }
+    const inOpt = Memory.load(h.stdin);
+    if (inOpt !== undefined) { inOpt!.dispose(); }
+}
+
+/** Live OS plain-pipe process handle (exact stdin/stdout, separate stderr, zero PTY line discipline). */
+export type PipeHandle = {
+    alive: Ref<bool>;
+    done: Ref<bool>;
+    pid: Ref<i64>;
+    stdinClosed: Ref<bool>;
+    /** Stdin write queue: bytes to write, or undefined for clean stdin EOF. Separate from ctrlCh so blocked stdin never blocks signal/close. */
+    writeCh: Task.Channel<Option<bytes>>;
+    /** Control signal queue: >0 = POSIX signal, 0 = close/terminate. */
+    ctrlCh: Task.Channel<i64>;
+};
+
+/** Spawns PROGRAM with ARGS over exact stdin/stdout/stderr pipes inside a dedicated owner task so streams outlive
+ * short-lived RPC tasks. Stdin writes run on their own task so a stalled stdin pipe never blocks signal/close. */
+export function openPipeProcess(
+    program: string, args: Vec<string>, cwd: string, env: Vec<string>, inheritEnv: bool,
+    onStdout: (chunk: bytes) => void, onStderr: (chunk: bytes) => void, onExit: (code: i64) => void,
+    spawnBg: BgSpawner = defaultSpawnBg
+): PipeHandle throws string {
+    if (program.trim() === "") { throw "pipe program is required"; }
+    const writeCh = Task.channel<Option<bytes>>(64).lasting();
+    const ctrlCh = Task.channel<i64>(8).lasting();
+    const readyCh = Task.channel<string>(1);
+    const h: PipeHandle = {
+        alive: Memory.create(true),
+        done: Memory.create(false),
+        pid: Memory.create(-1),
+        stdinClosed: Memory.create(false),
+        writeCh,
+        ctrlCh
+    };
+    const started = spawnBg((): void => {
+        const opts: SpawnOptions = {
+            ...spawnOptions(),
+            stdin: { kind: "pipe" },
+            stdout: { kind: "pipe" },
+            stderr: { kind: "pipe" },
+            cwd: cwd !== "" ? cwd : undefined,
+            environment: env,
+            inheritEnvironment: inheritEnv,
+            detached: false
+        };
+        let childOpt: Option<Child> = undefined;
+        try { childOpt = sys.spawn(program, args, opts); }
+        catch (e) {
+            Memory.store(h.alive, false);
+            Memory.store(h.done, true);
+            void Task.trySend(readyCh, `spawn ${program}: ${e.message()}`);
+            Task.close(writeCh); Task.close(ctrlCh);
+            return;
+        }
+        const child = childOpt!;
+        const childPid = child.pid();
+        const childStart = childPid > 1 ? (sys.processInfo(childPid).maybe()?.start ?? 0) : 0;
+        const inStreamOpt = child.stdin();
+        const outStream = child.stdout();
+        const errStream = child.stderr();
+        Memory.store(h.pid, childPid);
+        void Task.trySend(readyCh, "");
+        const outDone = Task.channel<i64>(1);
+        const errDone = Task.channel<i64>(1);
+        const outClosed = Memory.create(false);
+        const errClosed = Memory.create(false);
+        const disposeOnce = (s: Option<Stream>, flag: Ref<bool>): void => {
+            if (s === undefined) { return; }
+            let first = false;
+            void Memory.update(flag, (v: mut bool): bool => { first = !v; v = true; return true; });
+            if (first) { s!.dispose(); }
+        };
+        void Task.spawn((): bool => {
+            if (outStream !== undefined) {
+                const s = outStream!;
+                try {
+                    while (true) {
+                        let chunk = b"";
+                        try { chunk = s.read(65536); } catch { break; }
+                        if (chunk.length === 0) { break; }
+                        onStdout(chunk);
+                    }
+                } finally { disposeOnce(outStream, outClosed); }
+            }
+            Task.close(outDone);
+            return true;
+        });
+        void Task.spawn((): bool => {
+            if (errStream !== undefined) {
+                const s = errStream!;
+                try {
+                    while (true) {
+                        let chunk = b"";
+                        try { chunk = s.read(65536); } catch { break; }
+                        if (chunk.length === 0) { break; }
+                        onStderr(chunk);
+                    }
+                } finally { disposeOnce(errStream, errClosed); }
+            }
+            Task.close(errDone);
+            return true;
+        });
+        const stdinTask = Task.spawn((): bool => {
+            let inS = inStreamOpt;
+            try {
+                while (true) {
+                    const itemOpt = Task.receive(writeCh);
+                    if (itemOpt === undefined) { break; }
+                    const dataOpt = itemOpt!;
+                    if (dataOpt === undefined) {
+                        if (inS !== undefined) { inS!.dispose(); inS = undefined; }
+                        Memory.store(h.stdinClosed, true);
+                        break;
+                    }
+                    if (inS !== undefined && dataOpt!.length > 0) {
+                        try { void inS!.write(dataOpt!); }
+                        catch {
+                            inS!.dispose(); inS = undefined;
+                            Memory.store(h.stdinClosed, true);
+                            break;
+                        }
+                    }
+                }
+            } finally {
+                if (inS !== undefined) { inS!.dispose(); inS = undefined; }
+            }
+            return true;
+        });
+        const reaped = Memory.create(false);
+        const waitTask = Task.spawn((): bool => {
+            let code: i64 = 0;
+            try { code = child.wait().exitCode(); } catch { code = -1; }
+            Memory.store(reaped, true);
+            void Task.receive(outDone);
+            void Task.receive(errDone);
+            Memory.store(h.alive, false);
+            Memory.store(h.pid, -1);
+            onExit(code);
+            Task.close(writeCh);
+            Task.close(ctrlCh);
+            return true;
+        });
+        try {
+            while (true) {
+                const sigOpt = Task.receive(ctrlCh);
+                if (sigOpt === undefined) {
+                    if (!Memory.load(reaped) && childPid > 1) {
+                        const stopped = sys.stopProcess(childPid, childStart, 300, true);
+                        if (!stopped && !Memory.load(reaped)) {
+                            try { void child.kill(SIGKILL); } catch { /* Already exited. */ }
+                        }
+                    }
+                    disposeOnce(outStream, outClosed);
+                    disposeOnce(errStream, errClosed);
+                    break;
+                }
+                const sig = sigOpt!;
+                if (sig > 0) {
+                    if (!Memory.load(reaped)) {
+                        try { void child.kill(sig); } catch { /* Ignore. */ }
+                    }
+                } else {
+                    Memory.store(h.stdinClosed, true);
+                    Task.close(writeCh);
+                    if (!Memory.load(reaped) && childPid > 1) {
+                        const stopped = sys.stopProcess(childPid, childStart, 300, true);
+                        if (!stopped && !Memory.load(reaped)) {
+                            try { void child.kill(SIGKILL); } catch { /* Already exited. */ }
+                        }
+                    }
+                    disposeOnce(outStream, outClosed);
+                    disposeOnce(errStream, errClosed);
+                    break;
+                }
+            }
+        } finally {
+            Task.close(writeCh);
+            void Task.ended(stdinTask);
+            void Task.ended(waitTask);
+            void child.dispose();
+            Task.close(ctrlCh);
+            Memory.store(h.done, true);
+        }
+    });
+    if (!started) {
+        Memory.store(h.alive, false);
+        Memory.store(h.done, true);
+        Task.close(writeCh); Task.close(ctrlCh);
+        throw "the task that owns the process did not start";
+    }
+    const err = Task.receive(readyCh) ?? "spawn failed";
+    if (err !== "") { throw err; }
+    return h;
+}
+
+/** Writes exact bytes DATA to pipe process H's stdin without translation. */
+export function writePipe(h: PipeHandle, data: bytes): bool throws string {
+    if (data.length === 0) { return true; }
+    if (!Memory.load(h.alive) || Memory.load(h.stdinClosed)) { throw "pipe stdin closed"; }
+    if (!Task.send(h.writeCh, data)) { throw "pipe stdin closed"; }
+    return true;
+}
+
+/** Closes pipe process H's stdin cleanly (blocks if write queue is full so EOF is never dropped). */
+export function closePipeStdin(h: PipeHandle): void {
+    Memory.store(h.stdinClosed, true);
+    if (!Memory.load(h.alive)) { return; }
+    void Task.send(h.writeCh, undefined);
+}
+
+/** Sends POSIX signal SIG (or kills on Windows) to pipe process H (never blocked by stdin writes). */
+export function signalPipe(h: PipeHandle, sig: i64): bool {
+    if (!Memory.load(h.alive) || sig <= 0) { return false; }
+    return Task.send(h.ctrlCh, sig);
+}
+
+/** Closes stdin, terminates pipe process H and its child tree, and waits briefly for reap so callers
+ * can safely delete the working directory immediately after `closePipe` returns. */
+export function closePipe(h: PipeHandle): void {
+    Memory.store(h.stdinClosed, true);
+    if (Memory.load(h.alive)) {
+        if (!Task.trySend(h.ctrlCh, 0)) { Task.close(h.ctrlCh); }
+    }
+    const deadline = Task.now() + 1200;
+    while (!Memory.load(h.done) && Task.now() < deadline) {
+        Task.sleep(10);
+    }
+}
+
+/** Translates SOCKET_PATH to the exact Windows named pipe path used by vok/runtime/io.c:pipe_path. */
+function windowsNamedPipePath(socketPath: string): string {
+    let out = "\\\\.\\pipe\\vok";
+    for (const i of range(0, socketPath.byteLength)) {
+        const ch = socketPath.byteSlice(i, i + 1);
+        out += (ch === "/" || ch === "\\" || ch === ":") ? "-" : ch;
+    }
+    return out;
+}
+
+/** Restricts a Windows named pipe DACL to current owner + SYSTEM only (D:P(A;;GA;;;OW)(A;;GA;;;SY)). */
+export function restrictWindowsNamedPipe(socketPath: string): void {
+    if (!isWindows()) { return; }
+    const n = Native.native();
+    const advOpt = n.open("advapi32.dll");
+    const kOpt = n.open("kernel32.dll");
+    if (advOpt === undefined || kOpt === undefined) { return; }
+    const fnConvert = advOpt!.symbol("ConvertStringSecurityDescriptorToSecurityDescriptorW") ?? 0u;
+    const fnGetDacl = advOpt!.symbol("GetSecurityDescriptorDacl") ?? 0u;
+    const fnSetSec = advOpt!.symbol("SetNamedSecurityInfoW") ?? 0u;
+    const fnLocalFree = kOpt!.symbol("LocalFree") ?? 0u;
+    if (fnConvert === 0u || fnGetDacl === 0u || fnSetSec === 0u) { return; }
+    const sddl = wide("D:P(A;;GA;;;OW)(A;;GA;;;SY)");
+    const sdPtr = zeros(8);
+    const ok = (n.call(fnConvert, [sddl.address(), 1u, sdPtr.address(), 0u]) & 0xffffffffu) !== 0u;
+    if (!ok) { return; }
+    const sd = sdPtr.view<u64>()[0];
+    if (sd === 0u) { return; }
+    const present = zeros(4);
+    const daclPtr = zeros(8);
+    const defaulted = zeros(4);
+    const got = (n.call(fnGetDacl, [sd, present.address(), daclPtr.address(), defaulted.address()]) & 0xffffffffu) !== 0u;
+    const dacl = daclPtr.view<u64>()[0];
+    if (got && dacl !== 0u) {
+        const nameW = wide(windowsNamedPipePath(socketPath));
+        // SE_FILE_OBJECT = 1 (required for NPFS named pipes); DACL_SECURITY_INFORMATION (4) | PROTECTED_DACL (0x80000000).
+        void n.call(fnSetSec, [nameW.address(), 1u, 0x80000004u, 0u, 0u, dacl, 0u]);
+    }
+    if (fnLocalFree !== 0u) { void n.call(fnLocalFree, [sd]); }
+}

@@ -1606,6 +1606,19 @@ coefficient row of `parity`.
 - Cache reuse and numerical equality between CPU and GPU pass on AMD gfx1151. A performance
   improvement has not been measured.
 
+### `vok/pty`
+
+- A program behind a terminal of its own, on Linux, macOS and Windows (ConPTY). `openPty(cwd, cols, rows, onData, onExit,
+  spawnBg, argv)` starts `argv`, or the usual shell of the system (bash, zsh on macOS, PowerShell on Windows) when it is empty; `onData` gets the bytes that the program writes
+  and `onExit` its exit code, both from threads that `spawnBg` starts. `writePty`, `resizePty`, `signalPty` and `closePty`
+  act on the handle; `closePty` also ends the program.
+- `openPipeProcess` starts a program with plain pipes in place of a terminal, for one that speaks a protocol on its
+  standard input and output: `writePipe`, `closePipeStdin`, `signalPipe`, `closePipe`.
+- `openPtyPair()` gives the two descriptors of a new pair without a program (Linux only; -1 elsewhere), and
+  `setWindowSize` sets the size of one.
+- A terminal must outlive the program that opened it? `vok tools/crew/keeper.vok` holds terminals and pipe programs behind
+  a socket of the user, and `@vok/ai/crew/keeper/keeper` is its client.
+
 ### `vok/terminal`
 
 - The one owner of a terminal's bytes. `capsOf(fd)` reads what the terminal can do from the environment: its colours
