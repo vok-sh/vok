@@ -53,11 +53,13 @@ vok crew watch
 for the next one.
 
 `vok crew tick` does one pass: it starts a worker that has work and no terminal, wakes one that waits, and lets one rest
-when its limit is nearly used. On an account whose limit it cannot read, it starts and wakes nobody. To keep the crew at
-work, run it from a timer, such as this line of `crontab -e` with the full path of your `vok`:
+when its limit is nearly used. On an account whose limit it cannot read, it starts and wakes nobody. With
+`--pace-every 300`, a one-minute timer renews idle over-cap workers within two minutes without re-probing account limits
+or issues between five-minute full passes. To keep the crew at work, run it from a timer, such as this line of
+`crontab -e` with the full path of your `vok`:
 
 ```
-*/5 * * * * /path/to/vok crew tick
+* * * * * /path/to/vok crew tick --pace-every 300
 ```
 
 `vok crew hold NAME` keeps a worker out of the passes for a few hours, and `vok crew free NAME` ends that.
