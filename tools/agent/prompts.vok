@@ -7,6 +7,7 @@ import {INT, Signals} from "vok/system";
 import * as Json from "vok/json";
 import {Json as JsonValue} from "vok/json";
 import * as Memory from "vok/memory";
+import * as Path from "vok/path";
 import * as Task from "vok/task";
 import * as Text from "vok/text";
 import * as Agent from "@vok/ai/agent";
@@ -130,7 +131,7 @@ export function checkCallPolicy(
     }
     let asks: Vec<Policy.Decision> = [];
     for (const ch of checks) {
-        const d = Policy.evaluate(policy, ch.action, ch.resource, ch.reason);
+        const d = Policy.evaluate(policy, ch.action, ch.resource, ch.reason, ch.canonical);
         if (d.effect === "deny") {
             return {
                 checks, asks: [], blockKind: "deny", blockAction: d.action, blockReason: d.reason,
@@ -177,6 +178,119 @@ export function allowChecksForSession(policyRef: Ref<Policy.Policy>, checks: Vec
         }
         return true;
     });
+}
+
+type OneShotReadGrant = {
+    callId: string;
+    rawArgs: string;
+    paths: Vec<string>;
+};
+
+/** Invocation-bound one-shot read approval state (bound to callId + rawArgs + pre-prompt canonical targets;
+ * never shared with grep or background job watches, never overrides deny). */
+export type OneShotReadState = {
+    lock: Task.Lock;
+    pending: Ref<Vec<OneShotReadGrant>>;
+    active: Ref<Vec<string>>;
+};
+
+export function createOneShotRead(): OneShotReadState {
+    return {
+        lock: Task.lock(),
+        pending: Memory.create<Vec<OneShotReadGrant>>([]),
+        active: Memory.create<Vec<string>>([])
+    };
+}
+
+function normalizeCanonicalKey(rawPath: string): string {
+    const trimmed = rawPath.trim();
+    if (trimmed === "" || trimmed.includes("\u0000")) { return ""; }
+    const norm = Path.normalize(trimmed.replaceAll("\\", "/"));
+    if (norm === "/" || (norm.byteLength === 3 && norm.byteAt(1) === 58u && norm.byteAt(2) === 47u)) {
+        return norm;
+    }
+    return norm.withoutSuffix("/");
+}
+
+/** Extracts canonical read target keys already resolved during Policy.classifyCall (never re-resolves symlinks
+ * from the filesystem, eliminating the race between policy classification and pre-prompt key capture). */
+export function captureOneShotReadKeys(asks: Vec<Policy.Decision>): Vec<string> {
+    let paths: Vec<string> = [];
+    for (const d of asks) {
+        if (d.action !== "read") { continue; }
+        const key = normalizeCanonicalKey(d.canonical ?? "");
+        if (key !== "" && !paths.includes(key)) { paths.push(key); }
+    }
+    return paths;
+}
+
+/** Records a call-ID-bound one-shot read grant using pre-captured canonical PATHS (never re-resolves symlinks after approval). */
+export function grantOneShotReadKeys(
+    state: OneShotReadState, callId: string, rawArgs: string, canonicalPaths: Vec<string>
+): void {
+    let paths: Vec<string> = [];
+    for (const key of canonicalPaths) {
+        const norm = normalizeCanonicalKey(key);
+        if (norm !== "" && !paths.includes(norm)) { paths.push(norm); }
+    }
+    if (paths.length === 0) { return; }
+    Memory.update(state.pending, (items: mut Vec<OneShotReadGrant>): bool => {
+        items.push({ callId, rawArgs, paths });
+        return true;
+    });
+}
+
+/** Discards any pending one-shot read grant bound to CALLID (e.g. when a call is cancelled before running). */
+export function revokeOneShotReadCall(state: OneShotReadState, callId: string): void {
+    Memory.update(state.pending, (items: mut Vec<OneShotReadGrant>): bool => {
+        let next: Vec<OneShotReadGrant> = [];
+        let changed = false;
+        for (const g of items) {
+            if (g.callId === callId) { changed = true; } else { next.push(g); }
+        }
+        if (changed) { items = next; }
+        return changed;
+    });
+}
+
+/** Clears all pending and active one-shot read grants (called at turn end on completion, cancellation, or error). */
+export function clearOneShotRead(state: OneShotReadState): void {
+    Memory.store(state.pending, []);
+    Memory.store(state.active, []);
+}
+
+function claimOneShotReadForCall(state: OneShotReadState, callId: string, rawArgs: string): Option<Vec<string>> {
+    let claimed: Option<Vec<string>> = undefined;
+    Memory.update(state.pending, (items: mut Vec<OneShotReadGrant>): bool => {
+        for (const i of range(0, items.length)) {
+            if (items[i].callId === callId && items[i].rawArgs === rawArgs) {
+                claimed = items[i].paths;
+                let next: Vec<OneShotReadGrant> = [];
+                for (const j of range(0, items.length)) {
+                    if (j !== i) { next.push(items[j]); }
+                }
+                items = next;
+                return true;
+            }
+        }
+        return false;
+    });
+    return claimed;
+}
+
+/** Evaluates read permission for `read` tool execution: honors policy `allow`, always refuses `deny`, and allows
+ * `ask` only while the currently executing `read` invocation holds an active one-shot grant for CANONICALPATH
+ * (pure comparison with no extra filesystem lookup). */
+export function mayReadWithOneShot(
+    policyRef: Ref<Policy.Policy>, state: OneShotReadState, path: string, canonicalPath: string
+): bool {
+    const eff = Policy.evaluate(Memory.load(policyRef), "read", path, "").effect;
+    if (eff === "allow") { return true; }
+    if (eff === "deny") { return false; }
+    const active = Memory.load(state.active);
+    if (active.length === 0) { return false; }
+    const key = normalizeCanonicalKey(canonicalPath);
+    return key !== "" && active.includes(key);
 }
 
 /** Consumes a single exact-match one-shot network grant for COMMAND (exact bytes, never trimmed), returning whether one was granted. */
@@ -379,34 +493,61 @@ export function makeTerminalElicitHandler(
 }
 
 
-/** Wraps TOOLS so read-only calls pass through `approve` when GATEREADONLY is true, and runs PostToolUse hooks after each tool call. */
+/** Wraps TOOLS so read-only calls pass through `approve` when GATEREADONLY is true, binds invocation-scoped
+ * one-shot read grants around `read`, and runs PostToolUse hooks after each tool call. */
 export function wrapToolsForHooksAndPolicy(
-    tools: Vec<Agent.Tool>, hooks: Vec<Policy.Hook>, workDir: string, gateReadOnly: bool
+    tools: Vec<Agent.Tool>, hooks: Vec<Policy.Hook>, workDir: string, gateReadOnly: bool,
+    oneShotRead?: OneShotReadState
 ): Vec<Agent.Tool> {
     const hasPost = hooks.some(h => h.event === "PostToolUse");
-    if (!hasPost && !gateReadOnly) { return tools; }
+    if (!hasPost && !gateReadOnly && oneShotRead === undefined) { return tools; }
     let out: Vec<Agent.Tool> = [];
     for (const t of tools) {
         let wrapped = gateReadOnly ? { ...t, requiresApproval: true } : t;
-        if (hasPost) {
-            const inner = wrapped.run;
-            const toolName = wrapped.name;
+        if (oneShotRead !== undefined && wrapped.name === "read") {
+            const osr = oneShotRead!;
+            const innerRead = wrapped.run;
+            const runWithCall = (callId: string, arguments: string): string throws string => {
+                osr.lock.acquire();
+                const claimed = claimOneShotReadForCall(osr, callId, arguments);
+                Memory.store(osr.active, claimed ?? []);
+                try {
+                    return innerRead(arguments);
+                } finally {
+                    Memory.store(osr.active, []);
+                    osr.lock.release();
+                }
+            };
             wrapped = {
                 ...wrapped,
-                run: (arguments: string): string throws string => {
-                    const result = inner(arguments);
-                    const payload = Json.stringify({
-                        kind: "object",
-                        keys: ["event", "tool", "arguments", "output", "cwd"],
-                        values: [
-                            JsonValue.string("PostToolUse"), JsonValue.string(toolName),
-                            JsonValue.string(arguments), JsonValue.string(Text.clip(result, 8000)),
-                            JsonValue.string(workDir)
-                        ]
-                    });
-                    const hookRes = Policy.runHooks(hooks, "PostToolUse", toolName, payload, workDir);
-                    return hookRes.output !== "" ? `${result}\n\n[PostToolUse hook]\n${hookRes.output}` : result;
-                }
+                run: (arguments: string): string throws string => runWithCall("", arguments),
+                runCall: runWithCall,
+                cancelCall: (callId: string): void => { revokeOneShotReadCall(osr, callId); }
+            };
+        }
+        if (hasPost) {
+            const inner = wrapped.run;
+            const innerCall = wrapped.runCall;
+            const toolName = wrapped.name;
+            const runPost = (result: string, arguments: string): string => {
+                const payload = Json.stringify({
+                    kind: "object",
+                    keys: ["event", "tool", "arguments", "output", "cwd"],
+                    values: [
+                        JsonValue.string("PostToolUse"), JsonValue.string(toolName),
+                        JsonValue.string(arguments), JsonValue.string(Text.clip(result, 8000)),
+                        JsonValue.string(workDir)
+                    ]
+                });
+                const hookRes = Policy.runHooks(hooks, "PostToolUse", toolName, payload, workDir);
+                return hookRes.output !== "" ? `${result}\n\n[PostToolUse hook]\n${hookRes.output}` : result;
+            };
+            wrapped = {
+                ...wrapped,
+                run: (arguments: string): string throws string => runPost(inner(arguments), arguments),
+                runCall: innerCall !== undefined
+                    ? (callId: string, arguments: string): string throws string => runPost(innerCall!(callId, arguments), arguments)
+                    : undefined
             };
         }
         out.push(wrapped);
@@ -575,7 +716,9 @@ export function makeApprover(
     oneShotNet: Ref<Vec<string>>, interactivePrompt: bool, promptLine: (promptText: string) => Option<string>,
     hooks: Vec<Policy.Hook>, mcp: McpHub.Hub, isPlanOnly: () => bool,
     judgeCaller: Option<Policy.JudgeCaller> = undefined,
-    judgeBudget: Option<Ref<i64>> = undefined
+    judgeBudget: Option<Ref<i64>> = undefined,
+    oneShotRead: Option<OneShotReadState> = undefined,
+    stopped: Option<() => bool> = undefined
 ): (c: Agent.Call) => string {
     return (c: Agent.Call): string => {
         if (hooks.some(h => h.event === "PreToolUse")) {
@@ -620,9 +763,17 @@ export function makeApprover(
             }
             return evalRes.blockReply;
         }
+        // Use canonical read keys already resolved during classifyCall (never re-resolving symlinks before or after prompting).
         let grantedOneShotNet: Vec<string> = [];
+        let approvedReadKeys: Vec<string> = [];
         for (const d of evalRes.asks) {
+            const preKey = d.action === "read" && c.name === "read" ? normalizeCanonicalKey(d.canonical ?? "") : "";
             if (Policy.evaluate(Memory.load(policyRef), d.action, d.resource, d.reason).effect === "allow") { continue; }
+            if (stopped !== undefined && stopped!()) {
+                for (const cmd of grantedOneShotNet) { void consumeExactOneShotNet(oneShotNet, cmd); }
+                if (oneShotRead !== undefined) { revokeOneShotReadCall(oneShotRead!, c.id); }
+                return Agent.DECLINED;
+            }
             if (judgeCaller !== undefined && judgeBudget !== undefined) {
                 const outcome = Policy.evaluateWithJudge(
                     d, c.name, c.arguments, workDir, curPolicy.sandboxed, isPlanOnly(), judgeBudget!, judgeCaller!
@@ -630,6 +781,8 @@ export function makeApprover(
                 if (outcome.allow) {
                     if (d.action === "net") {
                         grantedOneShotNet.push(grantOneShotNet(oneShotNet, c.name, c.arguments, d.resource));
+                    } else if (preKey !== "") {
+                        approvedReadKeys.push(preKey);
                     }
                     emitJudgeAllowed(opts, d, c.arguments, outcome);
                     continue;
@@ -645,8 +798,9 @@ export function makeApprover(
                 return Agent.DECLINED;
             }
             const choice = askTerminalChoice(d, promptLine);
-            if (choice === "decline") {
+            if (choice === "decline" || (stopped !== undefined && stopped!())) {
                 for (const cmd of grantedOneShotNet) { void consumeExactOneShotNet(oneShotNet, cmd); }
+                if (oneShotRead !== undefined) { revokeOneShotReadCall(oneShotRead!, c.id); }
                 return Agent.DECLINED;
             }
             if (choice === "session" || choice === "persist") {
@@ -668,6 +822,21 @@ export function makeApprover(
                 }
             } else if (d.action === "net") {
                 grantedOneShotNet.push(grantOneShotNet(oneShotNet, c.name, c.arguments, d.resource));
+            } else if (preKey !== "") {
+                approvedReadKeys.push(preKey);
+            }
+        }
+        if (oneShotRead !== undefined && approvedReadKeys.length > 0) {
+            if (stopped !== undefined && stopped!()) {
+                for (const cmd of grantedOneShotNet) { void consumeExactOneShotNet(oneShotNet, cmd); }
+                revokeOneShotReadCall(oneShotRead!, c.id);
+                return Agent.DECLINED;
+            }
+            grantOneShotReadKeys(oneShotRead!, c.id, c.arguments, approvedReadKeys);
+            if (stopped !== undefined && stopped!()) {
+                for (const cmd of grantedOneShotNet) { void consumeExactOneShotNet(oneShotNet, cmd); }
+                revokeOneShotReadCall(oneShotRead!, c.id);
+                return Agent.DECLINED;
             }
         }
         return Agent.RUN;
