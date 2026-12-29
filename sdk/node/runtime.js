@@ -524,6 +524,11 @@ export function _read_u64(b, at) {
     if (at < 0 || at + 8 > b.length) { fault("R001", "index out of range"); }
     return unsigned(new DataView(b.buffer, b.byteOffset + at, 8).getBigUint64(0, true));
 }
+export function _read_u32(b, at) {
+    if (typeof b === "string") { b = utf8(b); }
+    if (at < 0 || at + 4 > b.length) { fault("R001", "index out of range"); }
+    return new DataView(b.buffer, b.byteOffset + at, 4).getUint32(0, true);
+}
 const bits = new DataView(new ArrayBuffer(8));
 export function f64_bits(x) { bits.setFloat64(0, x, true); return unsigned(bits.getBigUint64(0, true)); }
 export function f64_from_bits(u) { bits.setBigUint64(0, BigInt(u), true); return bits.getFloat64(0, true); }
