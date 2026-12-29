@@ -55,3 +55,4 @@ print(issubclass(BrokenPipeError, OSError), issubclass(ExceptionGroup, Exception
 d = {b"k": 1}
 print(d[b"k"], sorted([b"b", b"a", b"c"]), max(b"az"), sum(b"\x01\x02"))
 print("a\"b", 'c\'d', "e\\f", len("\\"), b"a\"b")
+print(bytes(source="hi", encoding="utf-8"), b"caf\xc3\xa9".decode(encoding="utf-8", errors="strict"), (-1).to_bytes(length=2, byteorder="big", signed=True), int.from_bytes(bytes=b"\xff\xff", byteorder="big", signed=True))
