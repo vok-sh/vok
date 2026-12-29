@@ -459,3 +459,5 @@ int64_t vok_function_ready(int32_t *status, Vok_Context *ctx, int64_t hash, int6
 }
 void vok_function_kernel(int32_t *status, Vok_Context *ctx, int64_t entry, void *io) { (void)ctx; (void)entry; (void)io; *status = 1; }
 int64_t vok_function_counts(int32_t *status, Vok_Context *ctx, int64_t which) { (void)status; (void)ctx; (void)which; return 0; }
+int64_t vok_region_slots_base(void) { return 0; }
+int64_t vok_region_data_base(void) { return 0; }

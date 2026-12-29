@@ -158,4 +158,37 @@ static inline int64_t vok_buffer_capacity(const int64_t *block) { return block[1
 /* The uniquely owned buffer at ADDRESS with room for BYTES, its contents kept (vok_rc_grow): the same address or
  * a new one, or 0 when the budget or the system refuses (the old buffer is then unchanged). */
 uint64_t vok_buffer_grow(int64_t *context, uint64_t address, uint64_t bytes);
+/* Contiguous compact region backing uniquely-owned recursive value trees (runtime/box_region.vok). */
+typedef struct {
+    int64_t rc;
+    int64_t bump;
+    int64_t end;
+    int64_t data;
+    int64_t cap_bytes;
+    int64_t next_idx;
+    int64_t tag;
+    int32_t stride;
+    int32_t region_id;
+    int64_t layout;
+} Vok_BoxRegion;
+typedef struct Vok_RegionScope {
+    int64_t region;
+    int64_t type_id;
+    int64_t ctx;
+    int64_t prev;
+} Vok_RegionScope;
+extern int64_t vok_region_slots[65536];
+extern int64_t vok_region_data[65536];
+extern VOK_TLS int64_t vok_region_scope;
+int64_t vok_region_scope_address(void);
+int64_t vok_region_create(int64_t *context, int64_t stride, int64_t layout);
+int32_t vok_region_grow(int64_t *context, int64_t region);
+int64_t vok_region_reserve_slow(int64_t *context, int64_t scope, int64_t stride, int64_t layout);
+int64_t vok_region_ensure(int64_t *context, int64_t scope, int64_t stride, int64_t layout);
+int64_t vok_region_build_reserve(int64_t *context, int64_t region, int64_t stride);
+void vok_region_retain(int64_t handle);
+void vok_region_release(int64_t *context, int64_t handle);
+void vok_region_release_ptr(int64_t *context, int64_t region);
+void vok_region_wipe_release(int64_t *context, int64_t handle);
+void vok_region_mark(int64_t handle);
 #endif

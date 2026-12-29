@@ -107,6 +107,10 @@ VOK_ABI_ASSERT(sizeof(Vok_Context) == 73 * 8, "context ABI mismatch");
 VOK_ABI_ASSERT(VOK_ABI_STRING_SSO_MAX == 15 && VOK_ABI_STRING_SSO_SHIFT == 56, "string SSO ABI mismatch");
 VOK_ABI_ASSERT(VOK_ABI_STRING_SSO_TAG_BYTE == 128 && VOK_ABI_STRING_SSO_LEN_MASK == 15, "string SSO tag ABI mismatch");
 VOK_ABI_ASSERT(VOK_ABI_STRING_SSO_DATA_MASK == 0x00ffffffffffffffULL, "string SSO data mask ABI mismatch");
+VOK_ABI_ASSERT(sizeof(Vok_BoxRegion) == VOK_ABI_REGION_HEADER_BYTES, "box region header ABI mismatch");
+VOK_ABI_ASSERT(offsetof(Vok_BoxRegion, rc) == VOK_ABI_REGION_RC && offsetof(Vok_BoxRegion, bump) == VOK_ABI_REGION_BUMP && offsetof(Vok_BoxRegion, end) == VOK_ABI_REGION_END && offsetof(Vok_BoxRegion, data) == VOK_ABI_REGION_DATA, "box region fields ABI mismatch");
+VOK_ABI_ASSERT(offsetof(Vok_BoxRegion, cap_bytes) == VOK_ABI_REGION_CAP_BYTES && offsetof(Vok_BoxRegion, next_idx) == VOK_ABI_REGION_NEXT_IDX && offsetof(Vok_BoxRegion, tag) == VOK_ABI_REGION_TAG && offsetof(Vok_BoxRegion, stride) == VOK_ABI_REGION_STRIDE && offsetof(Vok_BoxRegion, region_id) == VOK_ABI_REGION_ID && offsetof(Vok_BoxRegion, layout) == VOK_ABI_REGION_LAYOUT, "box region tail ABI mismatch");
+VOK_ABI_ASSERT(sizeof(Vok_RegionScope) == VOK_ABI_REGION_SCOPE_SIZE && offsetof(Vok_RegionScope, region) == VOK_ABI_REGION_SCOPE_REGION && offsetof(Vok_RegionScope, type_id) == VOK_ABI_REGION_SCOPE_TYPE_ID && offsetof(Vok_RegionScope, ctx) == VOK_ABI_REGION_SCOPE_CTX && offsetof(Vok_RegionScope, prev) == VOK_ABI_REGION_SCOPE_PREV, "region scope ABI mismatch");
 
 /* Borrowed immutable publication of the executing activation. The scheduler
  * saves it per coroutine; threads and pure workers inherit it explicitly.

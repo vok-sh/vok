@@ -127,6 +127,7 @@ int64_t vok_machine_integer_features(void) {
     return 0;
 #endif
 }
+
 static void cpu_text(Text *t0) {
     Text t = {0};
 #if defined(__x86_64__)
@@ -324,3 +325,9 @@ int64_t vok_machine_crypto(int32_t *status, Vok_Context *ctx) {
     return 0;
 #endif
 }
+
+/* Lock-free region slot/data tables (runtime/box_region.vok): 512 KiB BSS each, 0 KiB RSS for untouched pages. */
+int64_t vok_region_slots[65536];
+int64_t vok_region_data[65536];
+int64_t vok_region_slots_base(void) { return (int64_t)(uintptr_t)vok_region_slots; }
+int64_t vok_region_data_base(void) { return (int64_t)(uintptr_t)vok_region_data; }

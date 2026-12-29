@@ -1,0 +1,343 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Contiguous compact regions backing uniquely-owned recursive value trees (compiler/box_region.vok):
+// nodes live in one contiguous growable data buffer with u32 child indices (0 = null, 1..N = index in the same region)
+// and zero per-node RC headers, so dropping the last external handle frees the whole tree in one blockFree call.
+import * as Target from "vok/target";
+import {
+    Export,
+    Packed,
+    ThreadLocal,
+    machine_atomicLoad as loadAcquire,
+    machine_atomicStore as storeRelease,
+    machine_fetchAdd as fetchAdd,
+    machine_load16 as load16,
+    machine_store8 as store8Volatile,
+    machine_store16 as store16,
+    machine_store64 as store64Volatile
+} from "vok/target";
+import {
+    addMarkedBytes,
+    blockAlloc,
+    blockFree,
+    blockResize,
+    blockSize,
+    chargeContext,
+    creditContext,
+    half,
+    lock,
+    setWord,
+    subSharedBytes,
+    unlock,
+    word
+} from "memory";
+
+const MAX_SLOTS: i64 = 65536;
+const SLOTS_MASK: i64 = 65535;
+const MAX_NODE_IDX: i64 = 4294967294;
+const INIT_NODES: i64 = 16;
+
+// Matches runtime/memory.h Vok_BoxRegion and runtime/abi.h VOK_ABI_REGION_* constants.
+@Packed export type BoxRegion = {
+    rc: i64;
+    bump: i64;
+    end: i64;
+    data: i64;
+    capBytes: i64;
+    nextIdx: i64;
+    tag: i64;
+    stride: i32;
+    regionId: i32;
+    layout: i64;
+};
+
+declare function calloc(count: i64, size: i64): i64 effects { io } from "c";
+declare function vok_region_slots_base(): i64 effects { read } from "c";
+declare function vok_region_data_base(): i64 effects { read } from "c";
+
+// Thread-local head of the stack-linked Vok_RegionScope chain (compiler/llvm.vok emitFunction).
+@ThreadLocal
+@Export("vok_region_scope")
+let regionScope: i64 = 0;
+
+/** Indirect TLS address for JIT and Windows COFF modules (tools/cli/toolchain.vok indirectThreadLocals). */
+@Export("vok_region_scope_address")
+export function regionScopePointer(): i64 { return i64(_mem_static(regionScope)); }
+
+let slotLock: u64 = 0u;
+let slotNext: i64 = 0;
+let freeTop: i64 = 0;
+let freeIds: i64 = 0;
+
+/** Verifies Vok_BoxRegion field offsets match runtime/abi.h VOK_ABI_REGION_* constants. */
+function checkOffsets(): bool {
+    return offsetOf<BoxRegion>("rc") === 0
+        && offsetOf<BoxRegion>("bump") === 8
+        && offsetOf<BoxRegion>("end") === 16
+        && offsetOf<BoxRegion>("data") === 24
+        && offsetOf<BoxRegion>("capBytes") === 32
+        && offsetOf<BoxRegion>("nextIdx") === 40
+        && offsetOf<BoxRegion>("tag") === 48
+        && offsetOf<BoxRegion>("stride") === 56
+        && offsetOf<BoxRegion>("regionId") === 60
+        && offsetOf<BoxRegion>("layout") === 64
+        && sizeOf<BoxRegion>() === 72;
+}
+
+function allocSlotId(): i64 {
+    if (vok_region_slots_base() === 0) { return -1; }
+    lock(i64(_mem_static(slotLock)));
+    if (freeIds === 0) {
+        const ids = calloc(MAX_SLOTS, 2);
+        if (ids === 0) { unlock(i64(_mem_static(slotLock))); return -1; }
+        freeIds = ids;
+    }
+    let id: i64 = -1;
+    if (freeTop > 0) {
+        freeTop -= 1;
+        id = signed(load16(freeIds + freeTop * 2), 64);
+    } else if (slotNext < MAX_SLOTS) {
+        id = slotNext;
+        slotNext += 1;
+    }
+    unlock(i64(_mem_static(slotLock)));
+    return id;
+}
+
+function freeSlotId(id: i64): void {
+    const slots = vok_region_slots_base();
+    const datas = vok_region_data_base();
+    if (datas !== 0) { storeRelease(datas + id * 8, 0u); }
+    if (slots !== 0) { storeRelease(slots + id * 8, 0u); }
+    lock(i64(_mem_static(slotLock)));
+    store16(freeIds + freeTop * 2, unsigned(id, 64));
+    freeTop += 1;
+    unlock(i64(_mem_static(slotLock)));
+}
+
+function headerBlockSize(): i64 { return signed(blockSize(unsigned(sizeOf<BoxRegion>(), 64)), 64); }
+
+/** Total charged bytes for region REGPTR (header block + contiguous node data block). */
+export function regionTotalBytes(regPtr: i64): i64 {
+    return headerBlockSize() + word(regPtr, offsetOf<BoxRegion>("capBytes"));
+}
+
+/** Region slot index (0..65535) encoded in region HANDLE. */
+export function regionIdOf(handle: i64): i64 { return (handle >> 1) & SLOTS_MASK; }
+
+/** Lower 32-bit region tag `(regionId << 1) | 1` of region HANDLE. */
+export function regionTagOf(handle: i64): i64 { return handle & 4294967295; }
+
+/** Pointer to the live BoxRegion header for HANDLE (0 if empty). */
+export function regionOf(handle: i64): i64 {
+    if (handle === 0) { return 0; }
+    const tbl = vok_region_slots_base();
+    if (tbl === 0) { return 0; }
+    const id = regionIdOf(handle);
+    return word(tbl, id * 8);
+}
+
+/** Direct address of the compact node addressed by HANDLE inside its region's data buffer. */
+export function regionNodePtr(handle: i64): i64 {
+    const regPtr = regionOf(handle);
+    const idx0 = signed(unsigned(handle, 64) >> 32u, 64) - 1;
+    const stride = half(regPtr, offsetOf<BoxRegion>("stride"));
+    return word(regPtr, offsetOf<BoxRegion>("data")) + idx0 * stride;
+}
+
+/** Static Vok_RegionLayout descriptor pointer for REGPTR (used by runtime/value.vok). */
+export function regionLayoutOf(regPtr: i64): i64 { return word(regPtr, offsetOf<BoxRegion>("layout")); }
+
+/** Volatile-zeros LEN bytes at ADDR so secret-bearing regions never leave plaintext in freed pages. */
+function wipeVolatile(addr: i64, len: i64): void {
+    let i: i64 = 0;
+    while (i + 8 <= len) { store64Volatile(addr + i, 0u); i += 8; }
+    while (i < len) { store8Volatile(addr + i, 0u); i += 1; }
+}
+
+/** Frees a region's data buffer, header, budget accounting, and slot ID after its last reference drops. */
+function regionDestroy(context: i64, regPtr: i64, shared: bool, wipe: bool): void {
+    const reg = Target.view<BoxRegion>(regPtr);
+    const data = reg.data;
+    const cap = reg.capBytes;
+    const used = reg.bump - data;
+    const id = i64(reg.regionId);
+    const hdrBytes = headerBlockSize();
+    const total = hdrBytes + cap;
+    if (wipe && data !== 0 && used > 0) { wipeVolatile(data, used); }
+    freeSlotId(id);
+    if (data !== 0 && cap > 0) { blockFree(data, unsigned(cap, 64)); }
+    blockFree(regPtr, unsigned(hdrBytes, 64));
+    if (shared) { subSharedBytes(total); } else { creditContext(context, total); }
+}
+
+/** Allocates a fresh BoxRegion with rc=1 and an initial 16-node data buffer charged to CONTEXT.
+ * Returns the BoxRegion pointer, `0` when all 65,536 region slots are occupied (caller falls back to normal boxes),
+ * or `-1` when GRANT_NO_ALLOC or the memory budget refuses (caller faults R011). */
+@Export("vok_region_create")
+export function regionCreate(context: i64, stride: i64, layout: i64): i64 {
+    if (!checkOffsets()) { _fault(4); }
+    const hdrBytes = headerBlockSize();
+    const initCap = signed(blockSize(unsigned(stride * INIT_NODES, 64)), 64);
+    const total = hdrBytes + initCap;
+    if (!chargeContext(context, total)) { return -1; }
+    const id = allocSlotId();
+    if (id < 0) { creditContext(context, total); return 0; }
+    const regPtr = blockAlloc(unsigned(hdrBytes, 64));
+    if (regPtr === 0) { freeSlotId(id); creditContext(context, total); return -1; }
+    const data = blockAlloc(unsigned(initCap, 64));
+    if (data === 0) {
+        blockFree(regPtr, unsigned(hdrBytes, 64));
+        freeSlotId(id);
+        creditContext(context, total);
+        return -1;
+    }
+    const reg = Target.view<BoxRegion>(regPtr);
+    reg.rc = 1;
+    reg.bump = data;
+    reg.end = data + initCap;
+    reg.data = data;
+    reg.capBytes = initCap;
+    reg.nextIdx = 1;
+    reg.tag = (id << 1) | 1;
+    reg.stride = stride;
+    reg.regionId = id;
+    reg.layout = layout;
+    storeRelease(vok_region_data_base() + id * 8, unsigned(data, 64));
+    storeRelease(vok_region_slots_base() + id * 8, unsigned(regPtr, 64));
+    return regPtr;
+}
+
+/** Doubles REGPTR's contiguous data buffer while single-thread owned (rc > 0).
+ * Returns `1` on success, `0` when 32-bit node index capacity is reached (fallback to normal box), or `-1` on OOM. */
+@Export("vok_region_grow")
+export function regionGrow(context: i64, regPtr: i64): i32 {
+    const reg = Target.view<BoxRegion>(regPtr);
+    if (reg.rc <= 0 || reg.nextIdx >= MAX_NODE_IDX) { return 0; }
+    const oldCap = reg.capBytes;
+    const stride = i64(reg.stride);
+    const used = reg.bump - reg.data;
+    let want = oldCap * 2;
+    if (want < used + stride) { want = used + stride; }
+    const newCap = signed(blockSize(unsigned(want, 64)), 64);
+    const extra = newCap - oldCap;
+    if (!chargeContext(context, extra)) { return -1; }
+    const moved = blockResize(reg.data, unsigned(oldCap, 64), unsigned(newCap, 64));
+    if (moved === 0) { creditContext(context, extra); return -1; }
+    reg.data = moved;
+    reg.bump = moved + used;
+    reg.end = moved + newCap;
+    reg.capBytes = newCap;
+    storeRelease(vok_region_data_base() + i64(reg.regionId) * 8, unsigned(moved, 64));
+    return 1;
+}
+
+/** Slow path for pre-order slot reservation: creates the scope's region if absent, grows if full, and reserves
+ * one 1-based compact node slot. Returns `1..MAX_NODE_IDX` on success, `0` on slot/index cap (fallback at commit),
+ * or `-1` on OOM/GRANT_NO_ALLOC (caller faults R011). */
+@Export("vok_region_reserve_slow")
+export function regionReserveSlow(context: i64, scopeAddr: i64, stride: i64, layout: i64): i64 {
+    if (scopeAddr === 0) { return 0; }
+    let regPtr = word(scopeAddr, 0);
+    if (regPtr === 0) {
+        const made = regionCreate(context, stride, layout);
+        if (made <= 0) { return made; }
+        setWord(scopeAddr, 0, made);
+        regPtr = made;
+    }
+    const reg = Target.view<BoxRegion>(regPtr);
+    if (reg.rc <= 0 || reg.nextIdx >= MAX_NODE_IDX) { return 0; }
+    if (reg.bump + stride > reg.end) {
+        const g = regionGrow(context, regPtr);
+        if (g <= 0) { return i64(g); }
+    }
+    const idx = reg.nextIdx;
+    reg.bump = reg.bump + stride;
+    reg.nextIdx = idx + 1;
+    return idx;
+}
+
+/** Ensures SCOPEADDR has a live BoxRegion, creating one if absent; returns regPtr, 0 on slot cap, or -1 on OOM. */
+@Export("vok_region_ensure")
+export function regionEnsure(context: i64, scopeAddr: i64, stride: i64, layout: i64): i64 {
+    if (scopeAddr === 0) { return 0; }
+    let regPtr = word(scopeAddr, 0);
+    if (regPtr !== 0) { return regPtr; }
+    const made = regionCreate(context, stride, layout);
+    if (made <= 0) { return made; }
+    setWord(scopeAddr, 0, made);
+    return made;
+}
+
+/** Cold grow+reserve helper for `@fn.build`: grows REGPTR if needed and reserves one 1-based slot, returning -1 on OOM. */
+@Export("vok_region_build_reserve")
+export function regionBuildReserve(context: i64, regPtr: i64, stride: i64): i64 {
+    const reg = Target.view<BoxRegion>(regPtr);
+    if (reg.rc <= 0 || reg.nextIdx >= MAX_NODE_IDX) { return -1; }
+    if (reg.bump + stride > reg.end) {
+        const g = regionGrow(context, regPtr);
+        if (g <= 0) { return -1; }
+    }
+    const idx = reg.nextIdx;
+    reg.bump = reg.bump + stride;
+    reg.nextIdx = idx + 1;
+    return idx;
+}
+
+/** Retains one reference on HANDLE's owning BoxRegion (handles both thread-owned rc > 0 and shared rc < -1). */
+@Export("vok_region_retain")
+export function regionRetain(handle: i64): void {
+    const regPtr = regionOf(handle);
+    if (regPtr === 0) { return; }
+    const rc = signed(loadAcquire(regPtr), 64);
+    if (rc > 0) { setWord(regPtr, 0, rc + 1); return; }
+    if (rc < -1) { fetchAdd(regPtr, wrappingSub(0u, 1u)); }
+}
+
+/** Releases one reference on REGPTR (unified single-thread and atomic shared path, used by both handles and scopes). */
+@Export("vok_region_release_ptr")
+export function regionReleasePtr(context: i64, regPtr: i64): void {
+    if (regPtr === 0) { return; }
+    const rc = signed(loadAcquire(regPtr), 64);
+    if (rc > 1) { setWord(regPtr, 0, rc - 1); return; }
+    if (rc === 1) { regionDestroy(context, regPtr, false, false); return; }
+    if (rc < -1) {
+        const old = signed(fetchAdd(regPtr, 1u), 64);
+        if (old === -2) { regionDestroy(context, regPtr, true, false); }
+    }
+}
+
+/** Releases one reference on HANDLE's owning BoxRegion, bulk-freeing its entire data buffer on last release. */
+@Export("vok_region_release")
+export function regionRelease(context: i64, handle: i64): void {
+    const regPtr = regionOf(handle);
+    if (regPtr !== 0) { regionReleasePtr(context, regPtr); }
+}
+
+/** Releases one reference on HANDLE's owning BoxRegion, volatile-zeroing used node bytes on last release. */
+@Export("vok_region_wipe_release")
+export function regionWipeRelease(context: i64, handle: i64): void {
+    const regPtr = regionOf(handle);
+    if (regPtr === 0) { return; }
+    const rc = signed(loadAcquire(regPtr), 64);
+    if (rc > 1) { setWord(regPtr, 0, rc - 1); return; }
+    if (rc === 1) { regionDestroy(context, regPtr, false, true); return; }
+    if (rc < -1) {
+        const old = signed(fetchAdd(regPtr, 1u), 64);
+        if (old === -2) { regionDestroy(context, regPtr, true, true); }
+    }
+}
+
+/** Transitions HANDLE's owning BoxRegion from thread-owned (rc > 0) to shared (-1 - rc) in O(1),
+ * recording its charged bytes in vok_marked_bytes for vok_memory_settle to transfer to vok_shared_bytes. */
+@Export("vok_region_mark")
+export function regionMark(handle: i64): void {
+    const regPtr = regionOf(handle);
+    if (regPtr === 0) { return; }
+    const rc = signed(loadAcquire(regPtr), 64);
+    if (rc > 0) {
+        setWord(regPtr, 0, -1 - rc);
+        addMarkedBytes(regionTotalBytes(regPtr));
+    }
+}
