@@ -3,7 +3,7 @@
 
 // DDL: ALTER TABLE.
 import {Value, ColumnDef, storageType, Schema, encodeTuple, IndexDef} from "@vok/model/value";
-import {Engine, RENAME_KIND, SWAP_KIND, LOADING_KIND} from "../core/engine.vok";
+import {Engine, Tx, RENAME_KIND, SWAP_KIND, LOADING_KIND} from "../core/engine.vok";
 import {RELOID_KIND} from "../core/enginecatalog.vok";
 import {DbError, dbError, ErrorKind, hinted, detailed} from "@vok/model/error";
 import {Select, Expr, Statement, ColumnSpec, columnSpec, columnRef, expr, select, statement} from "@vok/model/sql/ast";
@@ -394,7 +394,7 @@ function Conn.checkForeignAlter(self: Conn, e: mut Engine, t: Table, s: Statemen
     }
     return foreign;
 }
-function Conn.checkPartitionColumnAlter(self: Conn, e: mut Engine, t: Table, s: Statement): void throws DbError {
+export function Conn.checkPartitionColumnAlter(self: Conn, e: mut Engine, t: Table, s: Statement): void throws DbError {
     if (self.dialect.name !== "postgres" || (s.action !== "add" && s.action !== "drop_column")) { return; }
     const kids = (e.objectIn(self.tx, "children", t.schema.name) ?? "").trim() !== "";
     if (
@@ -962,7 +962,7 @@ function Conn.relativeHas(self: Conn, e: Engine, table: string, up: bool, name: 
     return false;
 }
 /** The table at or below `table` whose partition key reads column `column`, or "". */
-function Conn.keyHolder(self: Conn, e: Engine, table: string, column: string): string {
+export function Conn.keyHolder(self: Conn, e: Engine, table: string, column: string): string {
     let below: Vec<string> = [table]; let at: i64 = 0;
     while (at < below.length && below.length < 4096) {
         const pk = partitionKeyRecord(partitionKey(e, self.tx, below[at]));
@@ -1013,10 +1013,164 @@ export function Conn.ddlRows(
     self.roles = []; self.cacheKey = "";
     try { return self.queryBacking(e, query, [], backing); } finally { self.roles = roles; self.cacheKey = cacheKey; }
 }
+/** Computed catalog updates for ALTER TABLE DROP COLUMN, shared between synchronous dropColumn and ActiveRewrite. */
+export type DropColPlan = {
+    schema: Schema;
+    droppedCol: string;
+    triggerDropped: bool;
+    triggers: Vec<Trigger>;
+    checks: Vec<string>;
+    names: Vec<Named>;
+    policies: Vec<RowPolicy>;
+    fkChildren: Vec<string>;
+    fkRecords: Vec<string>;
+    droppedIndexes: Vec<string>;
+    oldPk: string;
+};
+/** Validates dependencies and computes the post-drop schema and catalog updates for DROP COLUMN. */
+export function Conn.prepareDropColumn(
+    self: mut Conn, e: mut Engine, t: Table, s: Statement, at: i64, keyRemoved: bool
+): DropColPlan throws DbError {
+    let schema = t.schema;
+    const cascade = s.options === "cascade";
+    // A partition key's column stays while the key does (42P16).
+    if (self.dialect.name === "postgres") {
+        const holder = self.keyHolder(e, schema.name, s.name.asciiLowerCase());
+        if (holder !== "") {
+            throw dbError(
+                { kind: "sqlstate", state: "42P16" },
+                `cannot drop column "${s.name.asciiLowerCase()}" because it is part of the partition key of relation "${shownName(holder)}"`
+            );
+        }
+    }
+    // A column a parent gives is dropped from the parent, not from its child.
+    for (const parent of (e.objectIn(self.tx, "parents", schema.name) ?? "").split("\n")) {
+        if (parent === "") { continue; }
+        const ps = e.schemaIn(self.tx, parent);
+        if (ps !== undefined && colIndex(ps, s.name) >= 0) {
+            throw dbError({ kind: "sqlstate", state: "42P16" }, `cannot drop inherited column "${s.name}"`);
+        }
+    }
+    // The table's own keys, indexes and checks on the column go with it (PostgreSQL's automatic dependencies); a foreign
+    // key of another table on its key, a policy or a trigger needs CASCADE.
+    const oldPk = keyRemoved && t.schema.keys.length > 0 && t.schema.columns[t.schema.keys[0]].declared !== "ROWID"
+        ? primaryKeyName(e, self.tx, t.schema) : "";
+    let indexes: Vec<IndexDef> = [];
+    let droppedIndexes: Vec<string> = [];
+    for (const index of schema.indexes) {
+        if (index.columns.includes(at)) { droppedIndexes.push(index.name); continue; }
+        let next = index; next.columns = shiftPositions(index.columns, at); indexes.push(next);
+    }
+    let checks: Vec<string> = []; let checkMap: Vec<i64> = [];
+    const text2 = e.objectIn(self.tx, "check", schema.name);
+    if (text2 !== undefined) {
+        for (const check of checksOf(text2)) {
+            if (textUsesColumn(check, s.name)) { checkMap.push(-1); }
+            else { checkMap.push(checks.length); checks.push(check); }
+        }
+    }
+    let policies: Vec<RowPolicy> = [];
+    for (const policy of policiesOf(e, self.tx, schema.name)) {
+        if (textUsesColumn(policy.using, s.name) || textUsesColumn(policy.check, s.name)) {
+            if (!cascade) {
+                throw dbError({ kind: "dependent" }, `policy ${policy.name} depends on column ${s.name}`);
+            }
+        } else { policies.push(policy); }
+    }
+    // A trigger UPDATE OF the column or whose WHEN reads it depends on it; CASCADE drops the trigger.
+    let triggers: Vec<Trigger> = []; let triggerDropped = false;
+    for (const trig of self.triggersOf(e, schema.name)) {
+        let uses = textUsesColumn(trig.when, s.name).valueOr(false);
+        for (const c of trig.columns) { if (c.asciiLowerCase() === s.name.asciiLowerCase()) { uses = true; } }
+        if (uses) {
+            if (!cascade) {
+                throw dbError(
+                    { kind: "dependent" },
+                    `cannot drop column ${s.name} of table ${schema.name} because other objects depend on it`
+                );
+            }
+            triggerDropped = true;
+        } else { triggers.push(trig); }
+    }
+    // Foreign key positions in both child and parent schemas must follow the removed column.
+    let fkChildren: Vec<string> = []; let fkRecords: Vec<string> = [];
+    for (const child of e.objectNamesIn(self.tx, "fk")) {
+        let keys: Vec<Fk> = [];
+        for (const key of fksOf(child, e.objectIn(self.tx, "fk", child)!)) {
+            if (child === schema.name && key.cols.includes(at)) { continue; }
+            const dependent = key.parent === schema.name && (key.refs.includes(at) || keyRemoved);
+            if (dependent) {
+                if (!cascade) {
+                    throw dbError({ kind: "dependent" }, `foreign key ${key.name} depends on column ${s.name}`);
+                }
+                continue;
+            }
+            let next = key;
+            if (child === schema.name) { next.cols = shiftPositions(key.cols, at); }
+            if (key.parent === schema.name) { next.refs = shiftPositions(key.refs, at); }
+            keys.push(next);
+        }
+        fkChildren.push(child); fkRecords.push(fkText(keys));
+    }
+    let names: Vec<Named> = [];
+    const text3 = e.objectIn(self.tx, "constraint", schema.name);
+    if (text3 !== undefined) {
+        for (const named of namedOf(text3)) {
+            if (
+                ((named.kind === "n" || named.kind === "i") && named.arg === s.name.asciiLowerCase())
+                    || (named.kind === "p" && keyRemoved)
+            ) {
+                continue;
+            }
+            let next = named;
+            if (named.kind === "c") {
+                const position = parseNumber(named.arg);
+                if (checkMap[position] < 0) { continue; }
+                next.arg = `${checkMap[position]}`;
+            }
+            names.push(next);
+        }
+    }
+    let columns: Vec<ColumnDef> = [];
+    for (const i of range(0, schema.columns.length)) { if (i !== at) { columns.push(schema.columns[i]); } }
+    schema.columns = columns; schema.indexes = indexes; schema.keys = shiftPositions(schema.keys, at);
+    if (keyRemoved) { schema.keys = [hiddenKey(schema)]; }
+    return {
+        schema, droppedCol: s.name.asciiLowerCase(), triggerDropped, triggers, checks, names, policies,
+        fkChildren, fkRecords, droppedIndexes, oldPk
+    };
+}
+/** Applies catalog metadata cleanup for a completed DROP COLUMN. */
+export function Conn.applyDropColumnMeta(
+    self: mut Conn, e: mut Engine, table: string, plan: DropColPlan
+): void {
+    self.forgetStatistics(e, table, plan.droppedCol);
+    moveColumnGrants(e, self.tx, table, plan.droppedCol, "");
+    if (plan.triggerDropped) { e.setObject(self.tx, "trigger", table, triggersText(plan.triggers)); }
+    e.setObject(self.tx, "check", table, checksText(plan.checks));
+    e.setObject(self.tx, "constraint", table, namedText(plan.names));
+    e.setObject(self.tx, "policy", table, policiesText(plan.policies));
+    e.setObject(self.tx, "comment", `${table}.${plan.droppedCol}`, "");
+    for (const i of range(0, plan.fkChildren.length)) { e.setObject(self.tx, "fk", plan.fkChildren[i], plan.fkRecords[i]); }
+    for (const ix of plan.droppedIndexes) { dropRelationOid(e, self.tx, "i", ix); }
+    if (plan.oldPk !== "") { dropRelationOid(e, self.tx, "i", plan.oldPk); }
+}
+/** Builds the column list and SELECT query for reloading a table after dropping its primary key column. */
+export function buildDropColSelect(sourceName: string, schema: Schema): { into: string; selectSql: string; } {
+    let kept: Vec<string> = []; let order: Vec<string> = [];
+    for (const c of schema.columns) { if (c.declared !== "ROWID") { kept.push(quoteIdentifier(c.name)); } }
+    for (const k of schema.keys) {
+        if (schema.columns[k].declared !== "ROWID") { order.push(quoteIdentifier(schema.columns[k].name)); }
+    }
+    const into = joinText(kept, ", ");
+    let selectSql = `SELECT ${into} FROM ${quoteIdentifier(sourceName)}`;
+    if (order.length > 0) { selectSql += ` ORDER BY ${joinText(order, ", ")}`; }
+    return { into, selectSql };
+}
 function Conn.dropColumn(
     self: mut Conn, e: mut Engine, t: Table, s: Statement, backing: mut StatementBacking
 ): Rows throws DbError {
-    let schema = t.schema; const at = colIndex(schema, s.name);
+    const schema = t.schema; const at = colIndex(schema, s.name);
     const hidden = s.name.asciiLowerCase();
     if (
         at < 0
@@ -1039,131 +1193,14 @@ function Conn.dropColumn(
         if (s.ifExists) { return noRows(); }
         throw dbError({ kind: "missing_column" }, `no such column: ${s.name}`);
     }
-    const cascade = s.options === "cascade";
-    // A partition key's column stays while the key does (42P16).
-    if (self.dialect.name === "postgres") {
-        const holder = self.keyHolder(e, schema.name, s.name.asciiLowerCase());
-        if (holder !== "") {
-            throw dbError(
-                { kind: "sqlstate", state: "42P16" },
-                `cannot drop column "${s.name.asciiLowerCase()}" because it is part of the partition key of relation "${shownName(holder)}"`
-            );
-        }
-    }
-    // A column a parent gives is dropped from the parent, not from its child.
-    self.forgetStatistics(e, schema.name, s.name.asciiLowerCase());
-    moveColumnGrants(e, self.tx, schema.name, s.name.asciiLowerCase(), "");
-    for (const parent of (e.objectIn(self.tx, "parents", schema.name) ?? "").split("\n")) {
-        if (parent === "") { continue; }
-        const ps = e.schemaIn(self.tx, parent);
-        if (ps !== undefined) {
-            if (colIndex(ps, s.name) >= 0) {
-                throw dbError({ kind: "sqlstate", state: "42P16" }, `cannot drop inherited column "${s.name}"`);
-            }
-        }
-    }
-    // The table's own keys, indexes and checks on the column go with it (PostgreSQL's automatic dependencies); a foreign
-    // key of another table on its key, a policy or a trigger needs CASCADE.
     const keyRemoved = schema.keys.includes(at);
-    const oldPk = keyRemoved && t.schema.keys.length > 0 && t.schema.columns[t.schema.keys[0]].declared !== "ROWID"
-        ? primaryKeyName(e, self.tx, t.schema) : "";
-    let indexes: Vec<IndexDef> = [];
-    let droppedIndexes: Vec<string> = [];
-    for (const index of schema.indexes) {
-        if (index.columns.includes(at)) { droppedIndexes.push(index.name); continue; }
-        let next = index; next.columns = shiftPositions(index.columns, at); indexes.push(next);
-    }
-    let checks: Vec<string> = []; let checkMap: Vec<i64> = [];
-    const text2 = e.objectIn(self.tx, "check", schema.name);
-    if (text2 !== undefined) {
-        for (const check of checksOf(text2)) {
-            if (textUsesColumn(check, s.name)) { checkMap.push(-1); }
-            else { checkMap.push(checks.length); checks.push(check); }
-        }
-    }
-    let policies: Vec<RowPolicy> = [];
-    for (const policy of policiesOf(e, self.tx, schema.name)) {
-        if ((textUsesColumn(policy.using, s.name)) || (textUsesColumn(policy.check, s.name))) {
-            if (!cascade) {
-                throw dbError({ kind: "dependent" }, `policy ${policy.name} depends on column ${s.name}`);
-            }
-        }
-        else { policies.push(policy); }
-    }
-    // A trigger UPDATE OF the column or whose WHEN reads it depends on it; CASCADE drops the trigger.
-    let triggers: Vec<Trigger> = []; let triggerDropped = false;
-    for (const trig of self.triggersOf(e, schema.name)) {
-        let uses = false;
-        uses = textUsesColumn(trig.when, s.name).valueOr(uses);
-        for (const c of trig.columns) { if (c.asciiLowerCase() === s.name.asciiLowerCase()) { uses = true; } }
-        if (uses) {
-            if (!cascade) {
-                throw dbError(
-                    { kind: "dependent" },
-                    `cannot drop column ${s.name} of table ${schema.name} because other objects depend on it`
-                );
-            }
-            triggerDropped = true;
-        }
-        else { triggers.push(trig); }
-    }
-    if (triggerDropped) { e.setObject(self.tx, "trigger", schema.name, triggersText(triggers)); }
-    // Foreign key positions in both child and parent schemas must follow the removed column.
-    let children: Vec<string> = []; let records: Vec<string> = [];
-    for (const child of e.objectNamesIn(self.tx, "fk")) {
-        let keys: Vec<Fk> = [];
-        for (const key of fksOf(child, e.objectIn(self.tx, "fk", child)!)) {
-            if (child === schema.name && key.cols.includes(at)) { continue; }
-            const dependent = key.parent === schema.name && (key.refs.includes(at) || keyRemoved);
-            if (dependent) {
-                if (!cascade) {
-                    throw dbError({ kind: "dependent" }, `foreign key ${key.name} depends on column ${s.name}`);
-                }
-                continue;
-            }
-            let next = key;
-            if (child === schema.name) { next.cols = shiftPositions(key.cols, at); }
-            if (key.parent === schema.name) { next.refs = shiftPositions(key.refs, at); }
-            keys.push(next);
-        }
-        children.push(child); records.push(fkText(keys));
-    }
-    let names: Vec<Named> = [];
-    const text3 = e.objectIn(self.tx, "constraint", schema.name);
-    if (text3 !== undefined) {
-        for (const named of namedOf(text3)) {
-            if (
-                ((named.kind === "n" || named.kind === "i") && named.arg === s.name.asciiLowerCase())
-                    || (named.kind === "p" && keyRemoved)
-            ) {
-                continue;
-            }
-            let next = named;
-            if (named.kind === "c") {
-                const position = parseNumber(named.arg);
-                if (checkMap[position] < 0) { continue; }
-                next.arg = `${checkMap[position]}`;
-            }
-            names.push(next);
-        }
-    }
+    const plan = self.prepareDropColumn(e, t, s, at, keyRemoved);
     // A surviving primary key keeps every version and segment. Dropping the key still creates hidden row numbers.
     const large = keyRemoved && t.parts().length > 0 && self.bulkMay(s, t, backing);
     let all = noRows(); if (keyRemoved && !large) { all = self.ddlRows(e, scanAll(t), backing); }
-    let columns: Vec<ColumnDef> = [];
-    for (const i of range(0, schema.columns.length)) { if (i !== at) { columns.push(schema.columns[i]); } }
-    schema.columns = columns; schema.indexes = indexes; schema.keys = shiftPositions(schema.keys, at);
-    if (keyRemoved) { schema.keys = [hiddenKey(schema)]; }
-    if (!keyRemoved) { self.defineSchema(e, schema, backing); }
-    else { self.dropColumnRebuild(e, t, schema, all, at, large, backing); }
-    const checkText = checksText(checks);
-    e.setObject(self.tx, "check", schema.name, checkText);
-    e.setObject(self.tx, "constraint", schema.name, namedText(names));
-    e.setObject(self.tx, "policy", schema.name, policiesText(policies));
-    e.setObject(self.tx, "comment", `${schema.name}.${s.name.asciiLowerCase()}`, "");
-    for (const i of range(0, children.length)) { e.setObject(self.tx, "fk", children[i], records[i]); }
-    for (const ix of droppedIndexes) { dropRelationOid(e, self.tx, "i", ix); }
-    if (oldPk !== "") { dropRelationOid(e, self.tx, "i", oldPk); }
+    if (!keyRemoved) { self.defineSchema(e, plan.schema, backing); }
+    else { self.dropColumnRebuild(e, t, plan.schema, all, at, large, backing); }
+    self.applyDropColumnMeta(e, schema.name, plan);
     return noRows();
 }
 function Conn.dropColumnRebuild(
@@ -1172,14 +1209,8 @@ function Conn.dropColumnRebuild(
 ): void throws DbError {
     if (large) {
         // The hidden row number is the copy's own: it numbers the rows as they load.
-        let kept: Vec<string> = []; let order: Vec<string> = [];
-        for (const c of schema.columns) { if (c.declared !== "ROWID") { kept.push(quoteIdentifier(c.name)); } }
-        for (const k of schema.keys) {
-            if (schema.columns[k].declared !== "ROWID") { order.push(quoteIdentifier(schema.columns[k].name)); }
-        }
-        let select = `SELECT ${joinText(kept, ", ")} FROM ${quoteIdentifier(t.schema.name)}`;
-        if (order.length > 0) { select += ` ORDER BY ${joinText(order, ", ")}`; }
-        self.reload(e, schema, joinText(kept, ", "), select, schema.indexes, "", backing);
+        const q = buildDropColSelect(t.schema.name, schema);
+        self.reload(e, schema, q.into, q.selectSql, schema.indexes, "", backing);
         return;
     }
     let rows: Vec<Vec<Value>> = []; let rowid: i64 = 0;
@@ -1875,32 +1906,7 @@ function Conn.addColumn(
         let created = ""; if (drawn && !seqBefore) { created = seq; }
         self.addColumnByLoad(e, schema, fill, created, backing);
     } else { self.defineSchema(e, schema, backing); }
-    if (uniqueIx !== "") { assignRelationOid(e, self.tx, "i", uniqueIx); }
-    if (
-        !hasToast(t.schema)
-            && hasToast(schema)
-            && partitionKey(e, self.tx, schema.name) === ""
-            && foreignServer(e, self.tx, schema.name) === ""
-    ) {
-        ensureRelationOid(e, self.tx, "t", schema.name);
-    }
-    for (const x of c.named) {
-        if (x.startsWith("n:")) {
-            self.addNamed(
-                e,
-                schema.name,
-                { kind: "n", name: (x.byteSlice(2, x.byteLength)).asciiLowerCase(), arg: c.name.asciiLowerCase() },
-                backing
-            );
-        }
-    }
-    if (namedAs(c, "i") !== "") { self.setIdentity(e, schema.name, c.name, namedAs(c, "i")); }
-    if (namedAs(c, "D") !== "") {
-        self.addNamed(e, schema.name, { kind: "D", name: namedAs(c, "D"), arg: c.name.asciiLowerCase() }, backing);
-    }
-    if (namedAs(c, "l") !== "" && self.dialect.name === "postgres") {
-        self.addNamed(e, schema.name, { kind: "l", name: namedAs(c, "l"), arg: c.name.asciiLowerCase() }, backing);
-    }
+    self.finishAddColMeta(e, schema.name, schema, c, hasToast(t.schema), uniqueIx, generated, backing);
     // A column drawn from a sequence numbers the rows there are, each its own value. The sequence moves past them here:
     // the ALTER itself returns no rows, so its statement (Conn.body) would store no draw and the next INSERT would
     // repeat the first number.
@@ -1916,14 +1922,11 @@ function Conn.addColumn(
         self.update(e, u, [], backing);
     }
     // A generated column fills the existing rows from their other columns.
-    if (generated !== "") {
-        self.addNamed(e, schema.name, { kind: "g", name: generated, arg: c.name.asciiLowerCase() }, backing);
-        if (t.parts().length > 0 && !loaded) {
-            let u = statement("update");
-            u.table = s.table;
-            u.sets = [{ columns: [c.name], value: expr("default") }];
-            self.update(e, u, [], backing);
-        }
+    if (generated !== "" && t.parts().length > 0 && !loaded) {
+        let u = statement("update");
+        u.table = s.table;
+        u.sets = [{ columns: [c.name], value: expr("default") }];
+        self.update(e, u, [], backing);
     }
     if (c.check !== "") {
         const added = tableOf(e, self.tx, s.table);
@@ -1992,6 +1995,124 @@ export function Conn.fillCreated(
         self.loading = "";
     }
 }
+/** Picks an unused spare relation name (`base_reload[_...]`) for an atomic table reload. */
+export function pickReloadSpare(e: Engine, tx: Tx, base: string): string {
+    let spare = `${base}_reload`;
+    while (
+        e.schemaIn(tx, spare) !== undefined
+            || e.objectIn(tx, "view", spare) !== undefined
+            || e.objectIn(tx, LOADING_KIND, spare) !== undefined
+    ) {
+        spare += "_";
+    }
+    return spare;
+}
+/** Applies relation OID, TOAST OID, and column constraint metadata after ADD COLUMN. */
+export function Conn.finishAddColMeta(
+    self: mut Conn, e: mut Engine, table: string, schema: Schema, c: ColumnSpec,
+    hadToast: bool, uniqueIx: string, generated: string, backing: mut StatementBacking
+): void throws DbError {
+    if (uniqueIx !== "") { assignRelationOid(e, self.tx, "i", uniqueIx); }
+    if (
+        !hadToast
+            && hasToast(schema)
+            && partitionKey(e, self.tx, table) === ""
+            && foreignServer(e, self.tx, table) === ""
+    ) {
+        ensureRelationOid(e, self.tx, "t", table);
+    }
+    for (const x of c.named) {
+        if (x.startsWith("n:")) {
+            self.addNamed(
+                e, table,
+                { kind: "n", name: x.byteSlice(2, x.byteLength).asciiLowerCase(), arg: c.name.asciiLowerCase() },
+                backing
+            );
+        }
+    }
+    if (namedAs(c, "i") !== "") { self.setIdentity(e, table, c.name, namedAs(c, "i")); }
+    if (namedAs(c, "D") !== "") {
+        self.addNamed(e, table, { kind: "D", name: namedAs(c, "D"), arg: c.name.asciiLowerCase() }, backing);
+    }
+    if (namedAs(c, "l") !== "" && self.dialect.name === "postgres") {
+        self.addNamed(e, table, { kind: "l", name: namedAs(c, "l"), arg: c.name.asciiLowerCase() }, backing);
+    }
+    if (generated !== "") {
+        self.addNamed(e, table, { kind: "g", name: generated, arg: c.name.asciiLowerCase() }, backing);
+    }
+}
+/** Applies primary key constraint name and index OID metadata after ADD PRIMARY KEY. */
+export function Conn.finishAddPkMeta(
+    self: mut Conn, e: mut Engine, table: string, pkConstraint: string, pkName: string, usingIx: string,
+    backing: mut StatementBacking
+): void throws DbError {
+    if (pkConstraint !== "") {
+        self.addNamed(e, table, { kind: "p", name: pkConstraint, arg: "" }, backing);
+    }
+    if (pkName !== "") {
+        if (usingIx !== "") {
+            self.moveIndexMetadata(e, usingIx, pkName, table);
+            if (e.objectIn(self.tx, "index text", pkName) !== undefined) {
+                e.setObject(self.tx, "index text", pkName, "");
+            }
+        } else {
+            assignRelationOid(e, self.tx, "i", pkName);
+        }
+    }
+}
+/** Schema and ordered SELECT query for reloading a table by key (ADD PRIMARY KEY and REINDEX). */
+export type RekeyPlan = { schema: Schema; names: string; indexes: Vec<IndexDef>; selectSql: string; };
+export function buildRekeyPlan(old: Schema, cols: Vec<string>, usingIx: string, markNotNull: bool): RekeyPlan {
+    let rowid: i64 = -1;
+    for (const i of range(0, old.columns.length)) { if (old.columns[i].declared === "ROWID") { rowid = i; } }
+    let schema: Schema = { name: old.name, columns: [], keys: [], indexes: [] };
+    let names = "";
+    for (const i of range(0, old.columns.length)) {
+        if (i === rowid) { continue; }
+        schema.columns.push(old.columns[i]);
+        if (names !== "") { names += ", "; }
+        names += quoteIdentifier(old.columns[i].name);
+    }
+    let order = "";
+    for (const c of cols) {
+        const at = colIndex(schema, c);
+        schema.keys.push(at);
+        if (markNotNull) { schema.columns[at].nullable = false; }
+        if (order !== "") { order += ", "; }
+        order += quoteIdentifier(c);
+    }
+    // The indexes at their positions without the hidden column (omitting any USING INDEX adopted as the PK).
+    let indexes: Vec<IndexDef> = [];
+    for (const x of old.indexes) {
+        if (usingIx !== "" && x.name === usingIx) { continue; }
+        let moved = x; moved.columns = [];
+        for (const at of x.columns) { moved.columns.push(rowid >= 0 && at > rowid ? at - 1 : at); }
+        indexes.push(moved);
+    }
+    const selectSql = `SELECT ${names} FROM ${quoteIdentifier(old.name)} ORDER BY ${order}`;
+    return { schema, names, indexes, selectSql };
+}
+/** Builds the target column list and SELECT query for reloading a table during ADD COLUMN. */
+export function buildAddColSelect(final: Schema, fill: string): { into: string; selectSql: string; } {
+    const added = final.columns.length - 1;
+    // The hidden row number is the copy's own: it numbers the rows as they load.
+    let names: Vec<string> = [];
+    for (const i of range(0, added)) {
+        if (final.columns[i].declared !== "ROWID") { names.push(quoteIdentifier(final.columns[i].name)); }
+    }
+    let order: Vec<string> = [];
+    for (const k of final.keys) {
+        if (final.columns[k].declared !== "ROWID") { order.push(quoteIdentifier(final.columns[k].name)); }
+    }
+    let into = names; into.push(quoteIdentifier(final.columns[added].name));
+    let values = names; values.push(`(${fill})`);
+    let selectSql = `SELECT ${joinText(values, ", ")} FROM ${quoteIdentifier(final.name)}`;
+    // Sequence draws rewrite to row_number() OVER () (a WINDOW node); placing an outer ORDER BY above
+    // WINDOW prevents bounded disk sort (0A000), while scanning without outer ORDER BY streams through
+    // STORED_WINDOW in bounded memory at any table size.
+    if (order.length > 0 && !fill.startsWith("nextval('")) { selectSql += ` ORDER BY ${joinText(order, ", ")}`; }
+    return { into: joinText(into, ", "), selectSql };
+}
 /** Changes table COPY.name by loading its rows again, outside a transaction block (ADD PRIMARY KEY, ADD COLUMN, DROP
  * COLUMN or REINDEX of a large table): COPY, its new schema without indexes under a spare name, is filled by
  * `INSERT INTO spare (INTO) SELECT` (Conn.fillDefined). The statement's commit then builds INDEXES on it, exchanges the
@@ -2004,14 +2125,7 @@ function Conn.reload(
     backing: mut StatementBacking
 ): bool throws DbError {
     const name = copy.name;
-    let spare = `${name}_reload`;
-    while (
-        e.schemaIn(self.tx, spare) !== undefined
-            || e.objectIn(self.tx, "view", spare) !== undefined
-            || e.objectIn(self.tx, LOADING_KIND, spare) !== undefined
-    ) {
-        spare += "_";
-    }
+    const spare = pickReloadSpare(e, self.tx, name);
     let defined = copy; defined.name = spare; defined.indexes = [];
     let load = statement("insert");
     try {
@@ -2039,21 +2153,8 @@ function Conn.reload(
 function Conn.addColumnByLoad(
     self: mut Conn, e: mut Engine, final: Schema, fill: string, created: string, backing: mut StatementBacking
 ): bool throws DbError {
-    const added = final.columns.length - 1;
-    // The hidden row number is the copy's own: it numbers the rows as they load.
-    let names: Vec<string> = [];
-    for (const i of range(0, added)) {
-        if (final.columns[i].declared !== "ROWID") { names.push(quoteIdentifier(final.columns[i].name)); }
-    }
-    let order: Vec<string> = [];
-    for (const k of final.keys) {
-        if (final.columns[k].declared !== "ROWID") { order.push(quoteIdentifier(final.columns[k].name)); }
-    }
-    let into = names; into.push(quoteIdentifier(final.columns[added].name));
-    let values = names; values.push(`(${fill})`);
-    let select = `SELECT ${joinText(values, ", ")} FROM ${quoteIdentifier(final.name)}`;
-    if (order.length > 0) { select += ` ORDER BY ${joinText(order, ", ")}`; }
-    self.reload(e, final, joinText(into, ", "), select, final.indexes, created, backing);
+    const q = buildAddColSelect(final, fill);
+    self.reload(e, final, q.into, q.selectSql, final.indexes, created, backing);
     // The column's constraints and its checks read the new table: the change commits first.
     finishBacking(e, self.tx, false, self.now, backing); self.tx = e.begin();
     return true;
@@ -2065,50 +2166,14 @@ export function Conn.rekeyByLoad(
     self: mut Conn, e: mut Engine, keyed: Schema, cols: Vec<string>, unique: string,
     pkName: string, pkConstraint: string, usingIx: string, backing: mut StatementBacking
 ): Rows throws DbError {
-    let rowid: i64 = -1;
-    for (const i of range(0, keyed.columns.length)) { if (keyed.columns[i].declared === "ROWID") { rowid = i; } }
-    let schema: Schema = { name: keyed.name, columns: [], keys: [], indexes: [] };
-    let names = "";
-    for (const i of range(0, keyed.columns.length)) {
-        if (i === rowid) { continue; }
-        schema.columns.push(keyed.columns[i]);
-        if (names !== "") { names += ", "; }
-        names += quoteIdentifier(keyed.columns[i].name);
-    }
-    let order = "";
-    for (const c of cols) {
-        schema.keys.push(colIndex(schema, c));
-        if (order !== "") { order += ", "; }
-        order += quoteIdentifier(c);
-    }
-    // The indexes at their positions without the hidden column (omitting any USING INDEX adopted as the PK).
-    let indexes: Vec<IndexDef> = [];
-    for (const x of keyed.indexes) {
-        if (usingIx !== "" && x.name === usingIx) { continue; }
-        let moved = x; moved.columns = [];
-        for (const at of x.columns) { moved.columns.push(rowid >= 0 && at > rowid ? at - 1 : at); }
-        indexes.push(moved);
-    }
-    const select = `SELECT ${names} FROM ${quoteIdentifier(keyed.name)} ORDER BY ${order}`;
+    const plan = buildRekeyPlan(keyed, cols, usingIx, false);
     try {
-        self.reload(e, schema, names, select, indexes, "", backing);
+        self.reload(e, plan.schema, plan.names, plan.selectSql, plan.indexes, "", backing);
     } catch (error) {
         if (sqlstate(error) === "23505") { throw dbError({ kind: "unique" }, unique); }
         throw error;
     }
-    if (pkConstraint !== "") {
-        self.addNamed(e, keyed.name, { kind: "p", name: pkConstraint, arg: "" }, backing);
-    }
-    if (pkName !== "") {
-        if (usingIx !== "") {
-            self.moveIndexMetadata(e, usingIx, pkName, keyed.name);
-            if (e.objectIn(self.tx, "index text", pkName) !== undefined) {
-                e.setObject(self.tx, "index text", pkName, "");
-            }
-        } else {
-            assignRelationOid(e, self.tx, "i", pkName);
-        }
-    }
+    self.finishAddPkMeta(e, keyed.name, pkConstraint, pkName, usingIx, backing);
     finishBacking(e, self.tx, false, self.now, backing); self.tx = e.begin();
     return noRows();
 }

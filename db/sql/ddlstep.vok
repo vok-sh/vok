@@ -1,0 +1,891 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Stepped chunked DDL table reloads (CREATE TABLE AS / SELECT INTO, ALTER TABLE ADD PRIMARY KEY /
+// ADD COLUMN / DROP COLUMN, and REINDEX): wraps CopyStep under ActiveRewrite so large DDL loads
+// yield between chunks and seal the WAL off-loop while preserving atomic LOADING_KIND cleanup.
+import * as Memory from "vok/memory";
+import {Stream} from "vok/system";
+import {quoteIdentifier} from "vok/text";
+import {COMMITS, ROLLBACKS} from "../core/metrics.vok";
+import {Value, Schema, IndexDef, hasKey} from "@vok/model/value";
+import {Engine, StorageContext, SWAP_KIND, LOADING_KIND} from "../core/engine.vok";
+import {WRITE_ROOM, requireRoom} from "../core/segment.vok";
+import {DbError, dbError, noColumn, withCleanup} from "@vok/model/error";
+import {sqlstate} from "@vok/model/sql/errors";
+import {Statement, ColumnSpec, columnSpec, statement, queryAny} from "@vok/model/sql/ast";
+import {parse, syntaxError, isTempName, shownName, bareName as storedBare, schemaOfName as storedSchema} from "@vok/model/sql/parse";
+import {Draw} from "@vok/model/sql/catalog/sequence";
+import {Rows} from "@vok/model/sql/batch";
+import {Data, emptyData, ExecutionBudget} from "./exec/execenv.vok";
+import {StatementBacking, StoredConstruction, beginStoredPreparation} from "./exec/stored.vok";
+import {ResourcePolicy} from "@vok/storage/disk";
+import {Conn, SourceStream, colIndex, noRows, indexOwner, relOptions, relationName} from "./conn.vok";
+import {Table} from "../core/table.vok";
+import {aclOf, aclText, defaultGrants, mustOwn, nativeTableAccess} from "./catalog/acl.vok";
+import {hasToast, primaryKeyName, AUTO} from "./catalog/pgcatalog.vok";
+import {dropRelationOid} from "./catalog/reloid.vok";
+import {mayPlace, place} from "./catalog/tablespace.vok";
+import {columnPublished} from "./catalog/publication.vok";
+import {foreignServer, uniqueOverForeign} from "./catalog/foreigndata.vok";
+import {castExpr} from "./catalog/proc.vok";
+import {partitionKey, tableOf} from "./trigger.vok";
+import {targetInto} from "./foreignkey.vok";
+import {BULK_INSERT_ROWS, recursive} from "./select.vok";
+import {rekeys, pseudoColumn, collationFits, generationAllowed, namedAs, primaryOwner} from "./ddl.vok";
+import {constraintTaken} from "./ddlconstraint.vok";
+import {
+    DropColPlan, pickReloadSpare, buildRekeyPlan, buildAddColSelect, buildDropColSelect
+} from "./ddlalter.vok";
+import {} from "./ddltable.vok";
+import {} from "./ddlindex.vok";
+import {heavy} from "./writeinsert.vok";
+import {CopyStep, openLoadStep, stepCopyChunk, endCopyStep} from "./copystep.vok";
+import {hasRewriteSideEffect, releaseStepPrep, finishStepPrep} from "./rewritestep.vok";
+
+export type DdlFinalize =
+    | {
+        kind: "ctas";
+        tempLogical: string;
+        space: string;
+        options: string;
+        unlogged: bool;
+        onCommitAction: string;
+        stmt: Statement;
+    }
+    | {
+        kind: "add_pk";
+        pkConstraint: string;
+        pkName: string;
+        usingIx: string;
+    }
+    | {
+        kind: "add_col";
+        spec: ColumnSpec;
+        schema: Schema;
+        hadToast: bool;
+        generated: string;
+        draws: Vec<Draw>;
+    }
+    | {
+        kind: "drop_col";
+        plan: DropColPlan;
+    }
+    | {
+        kind: "reindex";
+        reindexName: string;
+        reindexIsIndex: bool;
+        reindexSpace: string;
+    };
+
+export type DdlStep = {
+    copy: CopyStep;
+    policy: ResourcePolicy;
+    budget: ExecutionBudget;
+    construction: Option<Ref<StoredConstruction>>;
+    loadingTable: string;
+    targetTable: string;
+    spareSchema: Schema;
+    finalIndexes: Vec<IndexDef>;
+    made: string;
+    uniqueError: string;
+    finalize: DdlFinalize;
+    ended: bool;
+};
+
+/** Fast syntactic filter for autocommit DDL statements that may step through ActiveRewrite. */
+export function Conn.ddlStepCandidate(self: Conn, s: Statement): bool {
+    if (self.explicit || self.depth !== 0 || self.aborted || self.staged.length > 0) { return false; }
+    if (s.op === "create_table") {
+        return s.asQuery && s.method !== "no data" && s.inner.length === 0 && s.query.length === 1
+            && s.inherits.length === 0 && s.partitionKey === "" && s.partitionBound === undefined
+            && s.method !== "foreign";
+    }
+    if (s.op === "alter" && s.inner.length === 0) {
+        if (s.action === "add_constraint") {
+            return s.constraints.length === 1 && s.constraints[0].kind === "primary";
+        }
+        if (s.action === "add") { return s.specs.length === 1 && !s.specs[0].primary; }
+        if (s.action === "drop_column") { return true; }
+        return false;
+    }
+    if (s.op === "maintain" && s.name === "reindex") {
+        return (s.what === "table" || s.what === "index") && s.columns.length === 1;
+    }
+    return false;
+}
+
+function commitDdlTx(
+    self: mut Conn, e: mut Engine, storage: mut StorageContext, policy: ResourcePolicy, writeNow: bool
+): void throws DbError {
+    e.wall = self.now / 1000;
+    try {
+        const seq = e.commitWithContext(self.tx, storage, policy);
+        if (seq > 0 && writeNow) { e.writeWithStorage(storage.pending); }
+    } catch (error) {
+        e.metrics.add(ROLLBACKS, 1);
+        throw error;
+    } finally {
+        try { self.releaseStoredOps(storage); } catch (cleanErr) {
+            self.leak(`stored operation cleanup failed: ${cleanErr.message}`);
+        }
+    }
+    e.metrics.add(COMMITS, 1);
+}
+
+function commitBackingDdl(
+    self: mut Conn, e: mut Engine, backing: mut StatementBacking, policy: ResourcePolicy, writeNow: bool
+): void throws DbError {
+    match (backing) {
+        StatementBacking.stored(actor0, pol, bud, gr, fin, del, con) => {
+            let storage = actor0;
+            try { commitDdlTx(self, e, storage, policy, writeNow); }
+            finally { backing = StatementBacking.stored(storage, pol, bud, gr, fin, del, con); }
+        }
+    }
+}
+
+function dropLoadingTable(
+    self: mut Conn, e: mut Engine, loadingTable: string, made: string,
+    storage: mut StorageContext, policy: ResourcePolicy, budget: ExecutionBudget,
+    reference: Ref<StoredConstruction>, writeNow: bool
+): void {
+    if (e.failed !== "" || loadingTable === "") { return; }
+    self.tx = e.beginWrite();
+    self.tx.isolation = self.isolation;
+    self.tx.loading = loadingTable;
+    let backing: StatementBacking = {
+        kind: "stored", actor: storage, policy, budget, grant: Memory.load(reference).leases[1],
+        finite: true, delivery: undefined, construction: reference
+    };
+    let dropped = true;
+    try { self.dropSchema(e, loadingTable, backing); } catch { dropped = false; }
+    match (backing) {
+        StatementBacking.stored(actor0, _pol, _bud, _gr, _fin, _del, _con) => { storage = actor0; }
+    }
+    if (dropped) {
+        e.setObject(self.tx, LOADING_KIND, loadingTable, "");
+        dropRelationOid(e, self.tx, "r", loadingTable);
+        dropRelationOid(e, self.tx, "t", loadingTable);
+        if (made !== "") {
+            e.setObject(self.tx, "sequence", made, "");
+            e.setObject(self.tx, "sequence owner", made, "");
+            dropRelationOid(e, self.tx, "s", made);
+        }
+        try { commitDdlTx(self, e, storage, policy, writeNow); } catch { e.abandon(self.tx); }
+    } else {
+        e.abandon(self.tx);
+        try { self.releaseStoredOps(storage); } catch {}
+    }
+}
+
+/** Shared CopyStep opener for CTAS and table reloads once the empty loading table has been committed. */
+function openDdlCopy(
+    self: mut Conn, e: mut Engine, tbl: Table, targets: Vec<i64>, params: Vec<Value>,
+    sourceData: Data, streamed: mut Option<SourceStream>,
+    backing: mut StatementBacking, policy: ResourcePolicy
+): Option<CopyStep> throws DbError {
+    let b = self.binder(e);
+    const checks = self.checks(e, tbl, b);
+    const bulkCtx = self.ctx(e, b, params);
+    let opened: Option<CopyStep> = undefined;
+    match (backing) {
+        StatementBacking.stored(actor0, pol, bud, gr, fin, del, con) => {
+            let storage = actor0;
+            const movedStream = streamed;
+            streamed = undefined;
+            try {
+                opened = openLoadStep(
+                    self, e, tbl, targets, checks, [], bulkCtx, undefined, [], sourceData, movedStream,
+                    false, false, storage, policy, undefined
+                );
+            } finally {
+                if (opened === undefined) { streamed = movedStream; }
+                backing = StatementBacking.stored(storage, pol, bud, gr, fin, del, con);
+            }
+        }
+    }
+    return opened;
+}
+
+function nonRowidTargets(tbl: Table): Vec<i64> {
+    let targets: Vec<i64> = [];
+    for (const i of range(0, tbl.schema.columns.length)) {
+        if (tbl.schema.columns[i].declared !== "ROWID") { targets.push(i); }
+    }
+    return targets;
+}
+
+function openReloadStep(
+    self: mut Conn,
+    e: mut Engine,
+    targetTable: string,
+    copySchema: Schema,
+    finalIndexes: Vec<IndexDef>,
+    selectSql: string,
+    made: string,
+    uniqueError: string,
+    captureDraws: bool,
+    finalize: DdlFinalize,
+    backing: mut StatementBacking,
+    policy: ResourcePolicy,
+    budget: ExecutionBudget,
+    reference: Ref<StoredConstruction>,
+    committedLoading: mut string,
+    committedMade: mut string
+): Option<DdlStep> throws DbError {
+    let parsed: Vec<Statement> = [];
+    try { parsed = parse(selectSql); } catch (m) { throw syntaxError(m); }
+    if (parsed.length !== 1 || parsed[0].op !== "select" || parsed[0].query.length !== 1) { return undefined; }
+    const spare = pickReloadSpare(e, self.tx, targetTable);
+    let defined = copySchema; defined.name = spare; defined.indexes = [];
+    self.loading = spare; self.tx.loading = spare;
+    self.defineSchema(e, defined, backing);
+    e.setObject(self.tx, LOADING_KIND, spare, "1");
+    commitBackingDdl(self, e, backing, policy, true);
+    committedLoading = spare;
+    committedMade = made;
+    self.tx = e.beginWrite();
+    self.tx.isolation = self.isolation;
+    self.tx.loading = spare;
+    const tbl = tableOf(e, self.tx, spare);
+    const targets = nonRowidTargets(tbl);
+    let q = parsed[0].query[0];
+    let b = self.binder(e);
+    if (q.setOp === "" && q.items.length === targets.length) {
+        for (const j of range(0, targets.length)) {
+            const into = targetInto(q.items[j].expr, tbl.schema.columns[targets[j]]);
+            q.items[j].expr = b.userRange(tbl.schema.columns[targets[j]].declared)
+                ? castExpr(into, tbl.schema.columns[targets[j]].declared) : into;
+        }
+    }
+    const planned = self.queryPlan(e, q, [], backing);
+    if (planned.locks.length > 0 || planned.promotes || planned.calls.length > 0) { return undefined; }
+    if (planned.rel.out.length !== targets.length) { return undefined; }
+    let sourceData = emptyData([]);
+    let streamed: Option<SourceStream> = undefined;
+    let savedDraws: Vec<Draw> = [];
+    if (captureDraws) { self.draws = []; }
+    try {
+        if (backing.persisted() && !recursive(planned.rel)) {
+            streamed = self.openSource(e, planned, [], sourceData, backing);
+        } else {
+            sourceData = self.runPlanned(e, planned, [], backing);
+        }
+        if (captureDraws) { savedDraws = self.draws; self.draws = []; }
+        const opened = openDdlCopy(self, e, tbl, targets, [], sourceData, streamed, backing, policy);
+        if (opened === undefined) { return undefined; }
+        let fin = finalize;
+        match (fin) {
+            DdlFinalize.add_col(spec, schema, hadToast, generated, _draws) => {
+                fin = DdlFinalize.add_col(spec, schema, hadToast, generated, savedDraws);
+            }
+            DdlFinalize.ctas(_tl, _sp, _opt, _un, _act, _st) => {}
+            DdlFinalize.add_pk(_pkc, _pkn, _ux) => {}
+            DdlFinalize.drop_col(_pl) => {}
+            DdlFinalize.reindex(_rn, _ri, _rs) => {}
+        }
+        return Option.some({
+            copy: opened!,
+            policy,
+            budget,
+            construction: Option.some(reference),
+            loadingTable: spare,
+            targetTable,
+            spareSchema: defined,
+            finalIndexes,
+            made,
+            uniqueError,
+            finalize: fin,
+            ended: false
+        });
+    } finally {
+        if (captureDraws) { self.draws = []; }
+        if (streamed !== undefined) {
+            let open = streamed!; streamed = undefined;
+            try { self.sourceClose(open, backing); } catch {}
+        }
+    }
+}
+
+function beginCtasStep(
+    self: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>, backing: mut StatementBacking,
+    policy: ResourcePolicy, budget: ExecutionBudget, reference: Ref<StoredConstruction>,
+    committedLoading: mut string
+): Option<DdlStep> throws DbError {
+    if (s.what === "into" && self.dialect.name === "oracle") { return undefined; }
+    if (self.dialect.name === "postgres" && s.temporary && s.table.includes(".")) { return undefined; }
+    const q0 = s.query[0];
+    if (q0.lock !== "" || queryAny(q0, hasRewriteSideEffect) || self.binder(e).sessionReads(q0)) {
+        return undefined;
+    }
+    for (const c of s.specs) {
+        if (c.name === "\u0001of" || c.name === "\u0001like") { return undefined; }
+        self.notSystemColumn(c.name);
+    }
+    let t = s;
+    let tempLogical = "";
+    if (s.temporary) {
+        tempLogical = s.table.asciiLowerCase();
+        if (self.temps.has(tempLogical) && e.schemaIn(self.tx, self.temps.get(tempLogical)!) !== undefined) {
+            return undefined;
+        }
+        t.temporary = false;
+        t.table = `pg_temp_${self.now}_${tempLogical}`;
+        let k = 0;
+        while (e.schemaIn(self.tx, t.table) !== undefined) {
+            k += 1;
+            t.table = `pg_temp_${self.now}_${k}_${tempLogical}`;
+        }
+    }
+    if (!s.temporary && !isTempName(t.table)) {
+        const home = self.requireCreateSchema(e, t.table);
+        if (home !== "" && !t.table.includes(".")) { t.table = `${home}.${t.table}`; }
+    }
+    self.mayDefine(e, t);
+    const dot = t.table.byteIndexOf(".");
+    if (dot > 0 && !self.schemaExists(e, t.table.byteSlice(0, dot).asciiLowerCase())) {
+        throw dbError(
+            { kind: "sqlstate", state: "3F000" }, `schema "${t.table.byteSlice(0, dot).asciiLowerCase()}" does not exist`
+        );
+    }
+    if (dot > 0 && t.table.byteSlice(0, dot).asciiLowerCase() === "pg_catalog") {
+        throw dbError({ kind: "permission" }, `permission denied to create "${t.table.asciiLowerCase()}"`);
+    }
+    nativeTableAccess(self.roles, t.table.asciiLowerCase());
+    const name = t.table.asciiLowerCase();
+    if (e.schemaIn(self.tx, name) !== undefined || e.objectIn(self.tx, "view", name) !== undefined) {
+        if (t.ifNotExists) { return undefined; }
+        throw dbError(
+            { kind: "exists" },
+            self.dialect.name === "postgres" ? `relation "${t.table}" already exists` : `table ${t.table} already exists`
+        );
+    }
+    const options = relOptions(t.text, "table", "", "", false);
+    let space = "";
+    if (self.dialect.name === "postgres" && !s.temporary) {
+        space = self.newSpace(e, t.tablespace, "", false);
+    }
+    // Probe source before committing any catalog state: small CTAS declines with 0 catalog writes.
+    const planned = self.queryPlan(e, t.query[0], params, backing);
+    if (planned.seqs.length > 0 || planned.locks.length > 0 || planned.promotes || planned.calls.length > 0) {
+        return undefined;
+    }
+    const schema = self.ctasSchema(e, t, name, planned.rel.out);
+    let sourceData = emptyData([]);
+    let streamed: Option<SourceStream> = undefined;
+    try {
+        if (backing.persisted() && !recursive(planned.rel)) {
+            streamed = self.openSource(e, planned, params, sourceData, backing);
+        } else {
+            sourceData = self.runPlanned(e, planned, params, backing);
+        }
+        let sourceCount: i64 = 0;
+        for (const batch of sourceData.batches) { sourceCount += batch.n; }
+        const wasStreamed = streamed !== undefined;
+        const useBulk = wasStreamed || sourceCount >= BULK_INSERT_ROWS || heavy([], sourceData, backing);
+        if (!useBulk) { return undefined; }
+        // Close the probe stream before bumping e.catalog via defineCtasTable (StoredTxScan requires scan.catalog === e.catalog).
+        if (streamed !== undefined) {
+            let open = streamed!; streamed = undefined;
+            self.sourceClose(open, backing);
+            sourceData = emptyData([]);
+        }
+        e.abandon(self.tx);
+        self.tx = e.beginWrite();
+        self.tx.isolation = self.isolation;
+        e.seed(self.tx, self.prior);
+        self.loading = name; self.tx.loading = name;
+        self.defineCtasTable(e, schema, backing);
+        e.setObject(self.tx, LOADING_KIND, name, "1");
+        commitBackingDdl(self, e, backing, policy, true);
+        committedLoading = name;
+        self.tx = e.beginWrite();
+        self.tx.isolation = self.isolation;
+        self.tx.loading = name;
+        const tbl = tableOf(e, self.tx, name);
+        const targets = nonRowidTargets(tbl);
+        if (wasStreamed) {
+            const planned2 = self.queryPlan(e, t.query[0], params, backing);
+            streamed = self.openSource(e, planned2, params, sourceData, backing);
+        }
+        const opened = openDdlCopy(self, e, tbl, targets, params, sourceData, streamed, backing, policy);
+        if (opened === undefined) { return undefined; }
+        return Option.some({
+            copy: opened!,
+            policy,
+            budget,
+            construction: Option.some(reference),
+            loadingTable: name,
+            targetTable: name,
+            spareSchema: schema,
+            finalIndexes: [],
+            made: "",
+            uniqueError: "",
+            finalize: DdlFinalize.ctas(tempLogical, space, options, t.unique, t.action, t),
+            ended: false
+        });
+    } finally {
+        if (streamed !== undefined) {
+            let open = streamed!; streamed = undefined;
+            try { self.sourceClose(open, backing); } catch {}
+        }
+    }
+}
+
+function beginAddPkStep(
+    self: mut Conn, e: mut Engine, s: Statement, backing: mut StatementBacking,
+    policy: ResourcePolicy, budget: ExecutionBudget, reference: Ref<StoredConstruction>,
+    committedLoading: mut string, committedMade: mut string
+): Option<DdlStep> throws DbError {
+    self.mayDefine(e, s);
+    if (e.schemaIn(self.tx, s.table.asciiLowerCase()) === undefined) { return undefined; }
+    const t = tableOf(e, self.tx, s.table);
+    if (e.objectIn(self.tx, "typed table", t.schema.name) !== undefined) { return undefined; }
+    if (foreignServer(e, self.tx, t.schema.name) !== "") { return undefined; }
+    if (partitionKey(e, self.tx, t.schema.name) !== "") { return undefined; }
+    mustOwn(e, self.tx, self.roles, t.schema.name);
+    if (!rekeys(e, t)) { return undefined; }
+    uniqueOverForeign(e, self.tx, t.schema.name, false);
+
+    let c = s.constraints[0];
+    if (
+        self.dialect.name === "oracle"
+            && c.name !== ""
+            && !(c.columns.length === 2 && c.columns[0] === "\u0001index")
+    ) {
+        for (const ix of t.schema.indexes) {
+            if (ix.name === c.name.asciiLowerCase()) { c.columns = ["\u0001index", ix.name]; }
+        }
+    }
+    let usingIx = "";
+    if (c.columns.length === 2 && c.columns[0] === "\u0001index") {
+        let cols: Vec<string> = []; let found = false;
+        for (const ix of t.schema.indexes) {
+            if (ix.name === c.columns[1] || storedBare(ix.name) === c.columns[1]) {
+                found = true; usingIx = ix.name;
+                for (const k of ix.columns) { cols.push(t.schema.columns[k].name); }
+                break;
+            }
+        }
+        if (!found) { return undefined; }
+        if (c.name === "") { c.name = storedBare(usingIx); }
+        c.columns = cols;
+    }
+    if (usingIx === "" && c.name !== "") {
+        const n = c.name.asciiLowerCase();
+        if (
+            indexOwner(e, self.tx, n) !== undefined
+                || primaryOwner(e, self.tx, n) !== undefined
+                || e.schemaIn(self.tx, n) !== undefined
+                || constraintTaken(e, self.tx, t.schema, n)
+        ) {
+            return undefined;
+        }
+    }
+    const old = t.schema;
+    if (old.keys.length !== 1 || old.columns[old.keys[0]].declared !== "ROWID") { return undefined; }
+    let pkConstraint = c.name.asciiLowerCase();
+    let pkName = "";
+    const home = storedSchema(old.name, "");
+    if (pkConstraint !== "") {
+        pkName = !pkConstraint.includes(".") && home !== "" && !isTempName(old.name)
+            ? `${home}.${pkConstraint}` : pkConstraint;
+        if (pkName !== usingIx) { self.assertRelationFree(e, pkName); }
+    } else {
+        pkName = relationName(e, self.tx, old.name, [], "pkey");
+        if (pkName !== `${old.name}_pkey`) { pkConstraint = storedBare(pkName); }
+    }
+    let nulls = "";
+    for (const col of c.columns) {
+        if (colIndex(old, col) < 0) { throw noColumn(col, old.name); }
+        if (nulls !== "") { nulls += " OR "; }
+        nulls += `${quoteIdentifier(col)} IS NULL`;
+    }
+    if (
+        (self.inner(e, `SELECT 1 FROM ${quoteIdentifier(old.name)} WHERE ${nulls} LIMIT 1`, [], backing)).rows.length > 0
+    ) {
+        throw dbError({ kind: "null" }, `column of relation "${old.name}" contains null values`);
+    }
+    const plan = buildRekeyPlan(old, c.columns, usingIx, true);
+    const uniqueMsg = `could not create unique index "${pkName}"`;
+    return openReloadStep(
+        self, e, old.name, plan.schema, plan.indexes, plan.selectSql, "", uniqueMsg, false,
+        DdlFinalize.add_pk(pkConstraint, pkName, usingIx),
+        backing, policy, budget, reference, committedLoading, committedMade
+    );
+}
+
+function beginAddColStep(
+    self: mut Conn, e: mut Engine, s: Statement, backing: mut StatementBacking,
+    policy: ResourcePolicy, budget: ExecutionBudget, reference: Ref<StoredConstruction>,
+    committedLoading: mut string, committedMade: mut string
+): Option<DdlStep> throws DbError {
+    self.mayDefine(e, s);
+    if (e.schemaIn(self.tx, s.table.asciiLowerCase()) === undefined) { return undefined; }
+    const t = tableOf(e, self.tx, s.table);
+    if (e.objectIn(self.tx, "typed table", t.schema.name) !== undefined) { return undefined; }
+    if (foreignServer(e, self.tx, t.schema.name) !== "") { return undefined; }
+    if ((e.objectIn(self.tx, "children", t.schema.name) ?? "").trim() !== "") { return undefined; }
+    if ((e.objectIn(self.tx, "partbound", t.schema.name) ?? "") !== "") { return undefined; }
+    mustOwn(e, self.tx, self.roles, t.schema.name);
+    self.checkPartitionColumnAlter(e, t, s);
+
+    const c0 = s.specs[0];
+    if (self.dialect.name === "postgres") { pseudoColumn(c0.name, c0.declared); }
+    self.knownType(e, c0.declared, true); collationFits(c0); self.collationKnown(e, c0);
+    const c = self.domainSpec(e, c0);
+    let schema = t.schema;
+    self.notSystemColumn(c.name);
+    if (self.dialect.name === "postgres" && c.default.trim() !== "" && c.default.trim().asciiLowerCase() !== "null") {
+        const short = shownName(schema.name.asciiLowerCase());
+        for (const o of e.schemasIn(self.tx)) {
+            for (const col of o.columns) {
+                const d = col.declared.asciiLowerCase();
+                if (d === short || d === schema.name.asciiLowerCase()) { return undefined; }
+            }
+        }
+    }
+    if (self.dialect.name === "postgres" && self.holdsRow(e, c0.declared, schema.name, 0)) { return undefined; }
+    if (colIndex(schema, c.name) >= 0) { return undefined; }
+
+    let checked = c.unique || c.check !== "" || c.references !== "";
+    for (const x of c.named) { if (x.startsWith("k:")) { checked = true; } }
+    let rewrite = statement("update"); rewrite.table = s.table;
+    if (checked || t.parts().length === 0 || !self.bulkMayTable(rewrite, t, budget.stateBytes)) { return undefined; }
+
+    const generated = namedAs(c, "g");
+    const seq = `${schema.name.asciiLowerCase()}_${c.name.asciiLowerCase()}_seq`;
+    const seqBefore = e.objectIn(self.tx, "sequence", seq) !== undefined;
+    let def = self.identityColumn(e, schema.name, c, self.columnOf(c, false));
+    const seqAfter = e.objectIn(self.tx, "sequence", seq) !== undefined;
+    if (e.objectIn(self.tx, "enum", c.declared.asciiLowerCase()) !== undefined) { def.ty = { kind: "text" }; }
+    const drawn = def.default.startsWith("nextval('");
+    if (!drawn && generated === "") { return undefined; }
+    let keyName = "";
+    for (const col of schema.columns) { if (col.declared === "ROWID") { keyName = col.name; } }
+    if (!def.nullable && !drawn && def.fill.isNull() && (def.default !== AUTO || keyName === "") && t.parts().length > 0) {
+        throw dbError(
+            { kind: "sqlstate", state: "23502" },
+            `column "${def.name}" of relation "${schema.name}" contains null values`
+        );
+    }
+    if (generated !== "") {
+        let specs: Vec<ColumnSpec> = [];
+        for (const col of t.schema.columns) { specs.push(columnSpec(col.name, col.declared, true)); }
+        specs.push(c); generationAllowed(specs, c, schema.name);
+    }
+    schema.columns.push(def);
+    let fill = def.default; if (generated !== "") { fill = generated; }
+    let created = ""; if (drawn && !seqBefore && seqAfter) { created = seq; }
+    const q = buildAddColSelect(schema, fill);
+    return openReloadStep(
+        self, e, schema.name, schema, schema.indexes, q.selectSql, created, "", drawn,
+        DdlFinalize.add_col(c, schema, hasToast(t.schema), generated, []),
+        backing, policy, budget, reference, committedLoading, committedMade
+    );
+}
+
+function beginDropColStep(
+    self: mut Conn, e: mut Engine, s: Statement, backing: mut StatementBacking,
+    policy: ResourcePolicy, budget: ExecutionBudget, reference: Ref<StoredConstruction>,
+    committedLoading: mut string, committedMade: mut string
+): Option<DdlStep> throws DbError {
+    self.mayDefine(e, s);
+    if (e.schemaIn(self.tx, s.table.asciiLowerCase()) === undefined) { return undefined; }
+    const t = tableOf(e, self.tx, s.table);
+    if (e.objectIn(self.tx, "typed table", t.schema.name) !== undefined) { return undefined; }
+    if (foreignServer(e, self.tx, t.schema.name) !== "") { return undefined; }
+    mustOwn(e, self.tx, self.roles, t.schema.name);
+    self.checkPartitionColumnAlter(e, t, s);
+    if (s.options !== "cascade") { columnPublished(e, self.tx, t.schema.name, s.name); }
+
+    const at = colIndex(t.schema, s.name);
+    if (at < 0) { return undefined; }
+    const keyRemoved = t.schema.keys.includes(at);
+    if (!keyRemoved || t.parts().length === 0 || !self.bulkMayTable(s, t, budget.stateBytes)) { return undefined; }
+
+    const plan = self.prepareDropColumn(e, t, s, at, keyRemoved);
+    const q = buildDropColSelect(t.schema.name, plan.schema);
+    if (q.into === "") { return undefined; }
+    return openReloadStep(
+        self, e, t.schema.name, plan.schema, plan.schema.indexes, q.selectSql, "", "", false,
+        DdlFinalize.drop_col(plan),
+        backing, policy, budget, reference, committedLoading, committedMade
+    );
+}
+
+function beginReindexStep(
+    self: mut Conn, e: mut Engine, s: Statement, backing: mut StatementBacking,
+    policy: ResourcePolicy, budget: ExecutionBudget, reference: Ref<StoredConstruction>,
+    committedLoading: mut string, committedMade: mut string
+): Option<DdlStep> throws DbError {
+    if (self.dialect.name !== "postgres") { return undefined; }
+    let space = "";
+    for (const o of s.options.split(",")) {
+        const words = o.trim().split(" ");
+        if (words[0] === "tablespace" && words.length > 1) { space = words[1]; }
+    }
+    if (space === "pg_global") { return undefined; }
+    if (space !== "") { mayPlace(e, self.tx, self.roles, space); }
+    self.mayDefine(e, s);
+
+    const shown = s.columns[0].split("\u0002")[0];
+    if (shown.startsWith("pg_") || shown.includes(".")) { return undefined; }
+    let name = shown;
+    const subst = self.nameSubst(e);
+    for (const i of range(0, subst.tables.length)) {
+        if (subst.tables[i] === shown) { name = subst.physical[i]; break; }
+    }
+    let indexes: Vec<string> = []; let tables: Vec<string> = [];
+    for (const t of self.binder(e).visible()) {
+        tables.push(t.name.asciiLowerCase());
+        for (const ix of t.indexes) { indexes.push(ix.name.asciiLowerCase()); }
+        if (t.keys.length > 0) { indexes.push(primaryKeyName(e, self.tx, t).asciiLowerCase()); }
+    }
+    const isTable = tables.includes(name) || e.objectIn(self.tx, "view", name) !== undefined;
+    const isIndex = indexes.includes(name);
+    if ((s.what === "index" && isTable && !isIndex) || (s.what === "table" && isIndex && !isTable) || (!isTable && !isIndex)) {
+        return undefined;
+    }
+    let table = name;
+    if (isIndex && !isTable) {
+        const owner2 = indexOwner(e, self.tx, name);
+        table = owner2 !== undefined ? owner2.name : primaryOwner(e, self.tx, name)!.schema.name;
+    }
+    if (e.schemaIn(self.tx, table) === undefined || partitionKey(e, self.tx, table) !== "") { return undefined; }
+    const target = tableOf(e, self.tx, table);
+    const keyed = hasKey(target.schema);
+    if (!keyed || target.parts().length === 0 || !(target.schema.keys.length > 1 || rekeys(e, target))) {
+        return undefined;
+    }
+    let cols: Vec<string> = [];
+    for (const k of target.schema.keys) { cols.push(target.schema.columns[k].name); }
+    const plan = buildRekeyPlan(target.schema, cols, "", false);
+    const refused = `could not rebuild indexes of "${table}": duplicate key`;
+    return openReloadStep(
+        self, e, target.schema.name, plan.schema, plan.indexes, plan.selectSql, "", refused, false,
+        DdlFinalize.reindex(name, isIndex, space),
+        backing, policy, budget, reference, committedLoading, committedMade
+    );
+}
+
+/** Starts a stepped DDL table load for ActiveRewrite, or returns undefined if the synchronous path should run. */
+export function Conn.beginDdlStep(
+    self: mut Conn, e: mut Engine, s0: Statement, params: Vec<Value>, storage: mut StorageContext,
+    policy: ResourcePolicy, budget: ExecutionBudget
+): Option<DdlStep> throws DbError {
+    if (!self.ddlStepCandidate(s0) || e.standby || e.failed !== "" || e.holders.size() > 0) {
+        return undefined;
+    }
+    if (self.readOnlyNow() && !(s0.op === "create_table" && s0.temporary)) { return undefined; }
+    const s = self.enterStepSession(e, s0);
+    requireRoom(WRITE_ROOM);
+    self.tx = e.beginWrite();
+    self.tx.isolation = self.isolation;
+    e.seed(self.tx, self.prior);
+    let taken: Option<DdlStep> = undefined;
+    let committedLoading = "";
+    let committedMade = "";
+    const reference = beginStoredPreparation(self.failedStored, storage, budget);
+    let backing: StatementBacking = {
+        kind: "stored", actor: storage, policy, budget, grant: Memory.load(reference).leases[1],
+        finite: true, delivery: undefined, construction: reference
+    };
+    try {
+        if (s.op === "create_table") {
+            taken = beginCtasStep(self, e, s, params, backing, policy, budget, reference, committedLoading);
+        } else if (s.op === "alter" && s.action === "add_constraint") {
+            taken = beginAddPkStep(self, e, s, backing, policy, budget, reference, committedLoading, committedMade);
+        } else if (s.op === "alter" && s.action === "add") {
+            taken = beginAddColStep(self, e, s, backing, policy, budget, reference, committedLoading, committedMade);
+        } else if (s.op === "alter" && s.action === "drop_column") {
+            taken = beginDropColStep(self, e, s, backing, policy, budget, reference, committedLoading, committedMade);
+        } else if (s.op === "maintain" && s.name === "reindex") {
+            taken = beginReindexStep(self, e, s, backing, policy, budget, reference, committedLoading, committedMade);
+        }
+        return taken;
+    } finally {
+        const kept = taken !== undefined;
+        if (!kept) {
+            e.abandon(self.tx);
+            match (backing) {
+                StatementBacking.stored(actor0, pol, bud, gr, fin, del, con) => {
+                    let st = actor0;
+                    try { self.releaseStoredOps(st); } catch {}
+                    if (committedLoading !== "") {
+                        dropLoadingTable(self, e, committedLoading, committedMade, st, policy, budget, reference, true);
+                    }
+                    backing = StatementBacking.stored(st, pol, bud, gr, fin, del, con);
+                }
+            }
+            self.loading = "";
+            self.resetImplicitTx(e, true, false);
+        }
+        finishStepPrep(self, backing, reference, kept, storage, s0, s);
+    }
+}
+
+/** Runs one bounded slice of DDL chunk loading or off-loop WAL sealing; returns true when ready to finalize. */
+export function stepDdlChunk(
+    self: mut Conn, e: mut Engine, step: mut DdlStep, storage: mut StorageContext, poke: Option<Stream> = undefined
+): bool throws DbError {
+    return stepCopyChunk(self, e, step.copy, storage, poke);
+}
+
+/** Builds final secondary indexes on the spare table, swaps it into targetTable, drops the spare, and clears LOADING_KIND. */
+function swapReloadedTable(
+    self: mut Conn, e: mut Engine, step: DdlStep, backing: mut StatementBacking
+): void throws DbError {
+    const spare = step.loadingTable;
+    if (step.finalIndexes.length > 0) {
+        let defined = step.spareSchema; defined.indexes = step.finalIndexes;
+        self.defineSchema(e, defined, backing);
+    }
+    self.moveSchema(e, SWAP_KIND, step.targetTable, spare, backing);
+    self.dropSchema(e, spare, backing);
+    e.setObject(self.tx, LOADING_KIND, spare, "");
+}
+
+function finalizeDdlStep(
+    self: mut Conn, e: mut Engine, step: mut DdlStep, loadedCount: i64,
+    storage: mut StorageContext, reference: Ref<StoredConstruction>
+): Rows throws DbError {
+    self.tx = e.beginWrite();
+    self.tx.isolation = self.isolation;
+    self.tx.loading = step.loadingTable;
+    let backing: StatementBacking = {
+        kind: "stored", actor: storage, policy: step.policy, budget: step.budget,
+        grant: Memory.load(reference).leases[1], finite: true, delivery: undefined, construction: reference
+    };
+    let committed = false;
+    let outRows = noRows();
+    try {
+        match (step.finalize) {
+            DdlFinalize.ctas(tempLogical, space, options, unlogged, onCommitAction, stmt) => {
+                const name = step.loadingTable;
+                e.setObject(self.tx, LOADING_KIND, name, "");
+                if (onCommitAction.startsWith("on commit")) { self.onCommitMark(e, stmt, backing); }
+                const exists = e.schemaIn(self.tx, name) !== undefined;
+                if (exists) {
+                    if (self.role !== "") {
+                        let a = aclOf(e, self.tx, name); a.owner = self.role;
+                        e.setObject(self.tx, "acl", name, aclText(a));
+                    }
+                    const cut = name.byteIndexOf(".");
+                    const home = cut < 0 ? "public" : name.byteSlice(0, cut);
+                    const d = defaultGrants(e, self.tx, self.role, home, "r");
+                    if (d !== undefined) {
+                        let a = aclOf(e, self.tx, name);
+                        a.owner = self.role;
+                        for (const i of range(0, d.grantees.length)) { a.grant(d.grantees[i], d.letters[i]); }
+                        e.setObject(self.tx, "acl", name, aclText(a));
+                    }
+                    if (self.dialect.name === "postgres") { place(e, self.tx, name, space); }
+                    if (options !== "" || e.objectIn(self.tx, "reloptions", name) !== undefined) {
+                        e.setObject(self.tx, "reloptions", name, options);
+                    }
+                    if (unlogged) { e.setObject(self.tx, "persistence", name, "u"); }
+                }
+                commitBackingDdl(self, e, backing, step.policy, false);
+                committed = true;
+                if (tempLogical !== "" && exists) { self.temps.set(tempLogical, name); }
+                outRows = { columns: [], types: [], rows: [], affected: loadedCount, declared: [] };
+            }
+            DdlFinalize.add_pk(pkConstraint, pkName, usingIx) => {
+                swapReloadedTable(self, e, step, backing);
+                self.finishAddPkMeta(e, step.targetTable, pkConstraint, pkName, usingIx, backing);
+                commitBackingDdl(self, e, backing, step.policy, false);
+                committed = true;
+            }
+            DdlFinalize.add_col(spec, schema, hadToast, generated, draws) => {
+                swapReloadedTable(self, e, step, backing);
+                if (draws.length > 0) {
+                    self.draws = draws;
+                    self.drawn(e, loadedCount);
+                }
+                self.finishAddColMeta(e, step.targetTable, schema, spec, hadToast, "", generated, backing);
+                commitBackingDdl(self, e, backing, step.policy, false);
+                committed = true;
+            }
+            DdlFinalize.drop_col(plan) => {
+                swapReloadedTable(self, e, step, backing);
+                self.applyDropColumnMeta(e, step.targetTable, plan);
+                commitBackingDdl(self, e, backing, step.policy, false);
+                committed = true;
+            }
+            DdlFinalize.reindex(reindexName, reindexIsIndex, reindexSpace) => {
+                swapReloadedTable(self, e, step, backing);
+                if (reindexSpace !== "") { self.reindexMove(e, reindexName, reindexIsIndex, reindexSpace); }
+                commitBackingDdl(self, e, backing, step.policy, false);
+                committed = true;
+            }
+        }
+        return outRows;
+    } finally {
+        match (backing) {
+            StatementBacking.stored(actor0, _pol, _bud, _gr, _fin, _del, _con) => { storage = actor0; }
+        }
+        if (!committed) {
+            e.abandon(self.tx);
+            try { self.releaseStoredOps(storage); } catch {}
+            dropLoadingTable(
+                self, e, step.loadingTable, step.made, storage, step.policy, step.budget, reference, false
+            );
+        }
+    }
+}
+
+/** Single exit for a stepped DDL load (finalize, or drop loading table/OIDs/sequence on abort/cancel/error). */
+export function endDdlStep(
+    self: mut Conn, e: mut Engine, step: mut DdlStep, storage: mut StorageContext,
+    commit: bool, failure: Option<DbError>
+): Rows throws DbError {
+    if (step.ended) { return noRows(); }
+    step.ended = true;
+    let err: Option<DbError> = failure;
+    if (step.copy.stream !== undefined) {
+        let open = step.copy.stream!; step.copy.stream = undefined;
+        try { self.closeSource(open, storage); } catch (closeErr) {
+            err = err === undefined ? closeErr : withCleanup(err, closeErr.message);
+        }
+    }
+    let outcome = noRows();
+    try {
+        outcome = endCopyStep(self, e, step.copy, storage, commit, err, false);
+    } catch (copyErr) {
+        err = copyErr;
+    }
+    let rows = noRows();
+    try {
+        if (err !== undefined && step.uniqueError !== "" && sqlstate(err!) === "23505") {
+            err = dbError({ kind: "unique" }, step.uniqueError);
+        }
+        if (err !== undefined || !commit || !step.copy.done) {
+            if (step.construction !== undefined && e.failed === "") {
+                dropLoadingTable(
+                    self, e, step.loadingTable, step.made, storage, step.policy, step.budget,
+                    step.construction!, false
+                );
+            }
+        } else if (step.construction !== undefined) {
+            rows = finalizeDdlStep(self, e, step, outcome.affected, storage, step.construction!);
+        }
+    } catch (finErr) {
+        err = err === undefined ? finErr : withCleanup(err, finErr.message);
+    } finally {
+        if (step.construction !== undefined) {
+            const ref = step.construction!; step.construction = undefined;
+            releaseStepPrep(self, ref, storage);
+        }
+        self.loading = "";
+        self.draws = [];
+        self.deadline.at = 0;
+        try { self.releaseStoredOps(storage); } catch (opErr) {
+            self.leak(`stored operation cleanup failed: ${opErr.message}`);
+        }
+        self.resetImplicitTx(e, true, false);
+    }
+    if (err !== undefined) { throw err; }
+    return rows;
+}
