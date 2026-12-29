@@ -20,6 +20,7 @@ View the rendered [live tables on vok.sh](https://vok.sh/docs/operations/benchma
 | LLM on one RTX 5090 (`ai/serving/questions`) | Qwen4-35B-A3B on Vok and Basalt, 1 to 32 chats | [`ai/serving/questions.json`](https://github.com/vok-sh/vok/blob/main/bench/results/ai/serving/questions.json) | [`bench/ai/serving/questions/`](https://github.com/vok-sh/vok/tree/main/bench/ai/serving/questions/) |
 | Native compute (`compiler/langarena`) | The 50 programs of LangArena beside Goose, C and Rust, our own measurement | [`compiler/langarena.json`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/langarena.json) | [`bench/compiler/langarena/`](https://github.com/vok-sh/vok/tree/main/bench/compiler/langarena/) |
 | JS/TS VM (`compiler/js`) | Vok JS/TS compatibility VM vs Node.js and Bun | [`compiler/js.json`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/js.json) | [`bench/compiler/js/`](https://github.com/vok-sh/vok/tree/main/bench/compiler/js/) |
+| VM programs (`vm/programs`) | JavaScript and Python programs on Vok and the reference engines | [`vm/programs.json`](https://github.com/vok-sh/vok/blob/main/bench/results/vm/programs.json) | [`bench/vm/`](https://github.com/vok-sh/vok/tree/main/bench/vm/) |
 | Task scheduling (`runtime/tasks`) | 1M hot switches & 100k task memory beside Go and Rust (Tokio) ([VokBench](https://bench.vok.sh/languages/tasks)) | [`runtime/tasks.json`](https://github.com/vok-sh/vok/blob/main/bench/results/runtime/tasks.json) | [`bench/runtime/tasks/`](https://github.com/vok-sh/vok/tree/main/bench/runtime/tasks/) |
 | Whole web app (`app/todos`) | VokApp vs Next.js and Rust + React on identical todo app | [`app/todos.json`](https://github.com/vok-sh/vok/blob/main/bench/results/app/todos.json) | [`bench/app/`](https://github.com/vok-sh/vok/tree/main/bench/app/) |
 | HTTP server (`app/http`) | Vok beside nginx and Caddy across 8 HTTP/TLS workloads ([VokBench](https://bench.vok.sh/web/http)) | [`app/http.json`](https://github.com/vok-sh/vok/blob/main/bench/results/app/http.json) | [`bench/app/http/`](https://github.com/vok-sh/vok/tree/main/bench/app/http/) |
@@ -90,6 +91,14 @@ of the same tests ([README](https://github.com/vok-sh/vok/blob/main/bench/app/fr
 :::
 
 :::bench{suite="compiler/js"}
+:::
+
+### Virtual machine
+
+The Vok VM matched the reference output on 20 of 23 programs. The `chaos`, `go`, and `raytrace` Python programs exited
+with an error on Vok, so these rows show the CPython times only.
+
+:::bench{suite="vm/programs"}
 :::
 
 ### Localization

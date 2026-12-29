@@ -106,8 +106,8 @@ Every row below matches a recorded result. Across the 14 server-framework worklo
 
 | Area | Measured result & condition | Source |
 | --- | --- | --- |
-| Static release binary (no glibc) | **984 KiB** stripped static-pie ELF (`examples/start/main.vok`) | [`compiler/live.json`](bench/results/compiler/live.json) |
-| Live native reload (p50 edit to response) | **37 ms** at 800 lines, 154 ms at 12,500 lines, 680 ms at 100,000 lines; **1.86–1.96 s** production deploy (`migrated`, 2026-10-10) | [`compiler/live.json`](bench/results/compiler/live.json) |
+| Static release binary (no glibc) | **236 KiB** stripped static-pie ELF from the `start` template | [`compiler/live.json`](bench/results/compiler/live.json) |
+| Live native reload (p50 edit to response) | **79 ms** at 800 lines, 202 ms at 12,500 lines, and 908 ms at 100,000 lines. The October 10 production deploy measured 1.86–1.96 s. | [`compiler/live.json`](bench/results/compiler/live.json) |
 | Native compute (LangArena, 50 programs) | Total time on December 29 was **39.30 s** for Vok main, 46.91 s for Rust, 46.97 s for C, and **37.12 s** for Goose. Vok led 9 programs outright and Goose led 16. Vok's mean peak RSS was 35.0 MiB. | [VokBench](https://bench.vok.sh/languages) · [`compiler/langarena.json`](bench/results/compiler/langarena.json) |
 | HTTP server vs nginx & Caddy | Vok main led 6 of 8 workloads on December 29. Plaintext reached **667,662** req/s on Vok, 533,408 on nginx and 70,503 on Caddy. Caddy led on 1 MiB static files and gzip. | [VokBench](https://bench.vok.sh/web/http) · [`app/http.json`](bench/results/app/http.json) |
 | Cooperative tasks vs Go & Rust (Tokio) | One million switches took **34 ms** on Vok, 55 ms on Go 1.27.5 and **22.1 ms** on Rust/Tokio. Memory per task at 100,000 tasks was 4.57 KB, 2.61 KB and **0.41 KB**, respectively. | [VokBench](https://bench.vok.sh/languages/tasks) · [`runtime/tasks.json`](bench/results/runtime/tasks.json) |
