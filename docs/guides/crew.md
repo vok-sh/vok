@@ -28,6 +28,7 @@ A worker is one agent in one folder, and has the name of that folder. `show` lis
 
 ```sh
 vok crew read my-project                 # what is on its screen
+vok crew logs my-project --follow        # scrollback output, or stream live read-only
 vok crew send my-project -- "Run the tests first."
 vok crew attach my-project               # use its terminal; Ctrl-] leaves it running
 vok crew stop my-project                 # end the agent and its terminal; --force also while it works
