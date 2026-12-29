@@ -1,0 +1,109 @@
+---
+description: "Use vok crew: keep coding agents at work in your folders, see what each one does, and choose the account it uses."
+---
+# A crew of coding agents
+
+`vok crew` keeps several coding agents at work, each in a folder of its own. It starts them in terminals that stay when
+you close yours, shows what each one does and how much of your limits is left, and gives you one place to read and to
+answer them. It is a preview: its settings can still change.
+
+It runs the agents that you installed and signed in to: Codex, Claude Code, Antigravity and OpenCode. It changes nothing
+in them.
+
+## Start
+
+```sh
+cd my-project
+vok crew init
+vok crew show
+vok crew start my-project
+```
+
+`init` looks at the folder and writes the settings to `~/.config/vok/crew.json`; `--dry-run` only prints them. When the
+folder has no GitHub remote, or `gh` is not installed, it also writes a first task to `.crew/issues/001-first-task.md`.
+Read that task before you start: `start` tells the agent to do its most urgent task, run the tests and commit.
+
+A worker is one agent in one folder, and has the name of that folder. `show` lists the workers and changes nothing.
+
+```sh
+vok crew read my-project                 # what is on its screen
+vok crew send my-project -- "Run the tests first."
+vok crew attach my-project               # use its terminal; Ctrl-] leaves it running
+vok crew stop my-project                 # end the agent and its terminal; --force also while it works
+```
+
+## More folders
+
+```sh
+vok crew add ../my-website
+vok crew start my-website
+```
+
+For two agents in one project, give each its own copy: `git worktree add ../my-project-2`, then `vok crew add ../my-project-2`.
+To take a worker out, stop it and delete its entry under `workers` in `crew.json`.
+
+## Let it run
+
+```sh
+vok crew watch
+```
+
+`watch` waits until a worker needs you (a question, an error, a stop), prints what happened and ends; run it again to wait
+for the next one.
+
+`vok crew tick` does one pass: it starts a worker that has work and no terminal, wakes one that waits, and lets one rest
+when its limit is nearly used. On an account whose limit it cannot read, it starts and wakes nobody. To keep the crew at
+work, run it from a timer, such as this line of `crontab -e` with the full path of your `vok`:
+
+```
+*/5 * * * * /path/to/vok crew tick
+```
+
+`vok crew hold NAME` keeps a worker out of the passes for a few hours, and `vok crew free NAME` ends that.
+
+## Tasks
+
+The tasks are Markdown files or GitHub issues. The files of all workers are in one folder, `.crew/issues` of the project
+where you ran `init`; `worker` says whose a task is:
+
+```markdown
+---
+title: Fix the sum
+worker: my-project
+priority: P1
+status: open
+---
+sum.vok prints the wrong sum.
+```
+
+`priority` is P0 (first) to P3, and `status` is `open`, `doing` or `closed`. `show` warns about a task with an unknown
+worker or priority.
+
+With `vok crew init --issues github`, crew reads the open issues of the repository through `gh`. The labels
+`worker:NAME`, `priority:P0` to `priority:P3`, and `doing` say whose a task is, how urgent, and that it is under way.
+
+## Accounts
+
+A worker uses the account that you gave it, and stays there. When you have more than one subscription to a service, add
+them and choose:
+
+```sh
+vok crew accounts                        # your accounts, what is left, and when it returns
+vok crew accounts add claude             # sign in to one more
+vok crew account my-project claude2      # this worker uses it from now on
+```
+
+`account` opens the worker again on that account, also after you stopped it. The new account must be of the program that the worker runs. `vok crew move my-project claude` changes the program: it
+names an engine, which is an agent on one of your accounts. `init` makes one for each program that it finds, and
+`engines` of a worker in `crew.json` lists those it may use.
+
+At a limit, a worker can go on with another service of that list. It does not change to another account of
+the same service by itself, unless you allow that for the service with `vok crew accounts auto PROGRAM on`. The terms of
+each service apply to you, and some forbid getting around limits: read them first.
+
+## Terminals
+
+The terminal keeper holds the terminals of the workers. It starts with the first worker and runs until you stop it:
+`vok crew keeper status` and `vok crew keeper stop`, which refuses while a worker runs (`--force` ends them all). To use tmux instead, run `vok crew host use tmux --apply`.
+
+`vok crew help` lists all commands.
