@@ -153,8 +153,9 @@ TPC-H and ClickBench share that comparison in `bench/db/answer.vok`. A local res
 
 ### VokDB: typed records in a program
 
-One million typed records go in through `Db.insertAll` and come back through `Query`, with VokDB 0.6.1 in the program's
-process, in memory and on disk, beside DuckDB 2.0.1 on the same machine (`bench/db/records/README.md`).
+One million typed records go in through `Db.insertAll` and come back through `Query`, with VokDB main at `b8fe576b0` in
+the program's process, in memory and on disk, beside DuckDB 2.0.1 on the same machine (`bench/db/records/README.md`).
+DuckDB's in-memory open time is outside its timer. Its whole-millisecond timer rounds the in-memory `sum-range` to zero.
 
 :::bench{suite="db/records"}
 :::
