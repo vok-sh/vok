@@ -28,7 +28,7 @@ export type HolderMeta = { id: string; holderPid: i64; childPid: i64; cwd: strin
 /** Live status snapshot returned by a holder `status` probe or `attach` welcome. */
 export type HolderStatus = { id: string; holderPid: i64; childPid: i64; alive: bool; exitCode: i64; cols: i64; rows: i64; seq: i64; rssBytes: i64; writerEpoch: i64; };
 type HolderEvent = { kind: "data"; seq: i64; chunk: bytes; } | { kind: "gap"; droppedTo: i64; } | { kind: "exit"; code: i64; };
-type ActiveWriter = { epoch: i64; stream: Stream; disposed: Task.Atomic; ch: Task.Channel<HolderEvent>; gapped: Ref<bool>; };
+type ActiveWriter = { epoch: i64; evicted: Task.Atomic; ch: Task.Channel<HolderEvent>; gapped: Ref<bool>; };
 /** Running per-session PTY holder server owning one PTY master and single-writer socket. */
 export type HolderServer = {
     id: string; stateDir: string; socketPath: string; metaPath: string; listener: Listener; pty: Pty.PtyHandle;
@@ -49,7 +49,7 @@ export function holderMetaPath(stateDir: string, id: string): string { return `$
 function lockDo(lock: Task.Channel<i64>, fn: () => void): void { void Task.receive(lock); try { fn(); } finally { void Task.trySend(lock, 1); } }
 function withLock<T>(lock: Task.Channel<i64>, fn: () => T): T { void Task.receive(lock); try { return fn(); } finally { void Task.trySend(lock, 1); } }
 function sendJson(stream: Stream, payload: Json): bool { return writeFrame(stream, FRAME_CONTROL, utf8(stringify(payload))); }
-function disposeWriter(w: ActiveWriter): void { Task.close(w.ch); if (w.disposed.fetchAdd(1) === 0) { w.stream.dispose(); } }
+function evictWriter(w: ActiveWriter): void { w.evicted.store(1); Task.close(w.ch); }
 function clearWriter(srv: HolderServer, epoch: i64): void { lockDo(srv.lock, (): void => { if (Memory.load(srv.activeWriter)?.epoch === epoch) { Memory.store(srv.activeWriter, undefined); } }); }
 
 function statusJson(srv: HolderServer, extraKeys: Vec<string>, extraVals: Vec<Json>): Json {
@@ -108,61 +108,88 @@ function handleHolderClient(srv: HolderServer, stream: Stream): void {
     if (op === "close") { stopHolder(srv, true); void sendJson(stream, Json.object(["ok"], [Json.boolean(true)])); stream.dispose(); return; }
     if (op !== "attach") { void sendJson(stream, Json.object(["ok", "error"], [Json.boolean(false), Json.string(`unknown op: ${op}`)])); stream.dispose(); return; }
     const ch = Task.channel<HolderEvent>(HOLDER_SUB_CAP).lasting();
-    const myEpoch = srv.writerEpoch.fetchAdd(1) + 1;
-    const mine: ActiveWriter = { epoch: myEpoch, stream, disposed: Task.atomic(0), ch, gapped: Memory.create(false) };
     const snap = withLock(srv.lock, () => {
-        if (Memory.load(srv.stopped)) { return { stopped: true, prev: Option.none<ActiveWriter>(), replay: { data: b"", seq: 0, truncated: false }, alive: false, exitCode: 0 }; }
-        const prev = Memory.load(srv.activeWriter); const replay = srv.ring.since(req.field("sinceSeq").integerOr(0));
+        if (Memory.load(srv.stopped)) {
+            return { stopped: true, myEpoch: 0, mine: Option.none<ActiveWriter>(), prev: Option.none<ActiveWriter>(), replay: { data: b"", seq: 0, truncated: false }, head: Json.object([], []), alive: false, exitCode: 0 };
+        }
+        const myEpoch = srv.writerEpoch.fetchAdd(1) + 1;
+        const mine: ActiveWriter = { epoch: myEpoch, evicted: Task.atomic(0), ch, gapped: Memory.create(false) };
+        const prev = Memory.load(srv.activeWriter);
+        const replay = srv.ring.since(req.field("sinceSeq").integerOr(0));
+        const head = statusJson(srv, ["seq", "truncated", "replayBytes", "writerEpoch"], [ofInteger(replay.seq), Json.boolean(replay.truncated), ofInteger(replay.data.length), ofInteger(myEpoch)]);
         Memory.store(srv.activeWriter, Option.some(mine));
-        return { stopped: false, prev, replay, alive: Memory.load(srv.alive), exitCode: Memory.load(srv.exitCode) };
+        return { stopped: false, myEpoch, mine: Option.some(mine), prev, replay, head, alive: Memory.load(srv.alive), exitCode: Memory.load(srv.exitCode) };
     });
-    if (snap.stopped) { disposeWriter(mine); return; }
-    if (snap.prev !== undefined) { disposeWriter(snap.prev!); }
-    const okHead = sendJson(stream, statusJson(srv, ["seq", "truncated", "replayBytes", "writerEpoch"], [ofInteger(snap.replay.seq), Json.boolean(snap.replay.truncated), ofInteger(snap.replay.data.length), ofInteger(myEpoch)]));
-    if (!okHead || (snap.replay.data.length > 0 && !writeFrame(stream, FRAME_DATA, encodeDataPayload(snap.replay.seq, snap.replay.data)))) { clearWriter(srv, myEpoch); disposeWriter(mine); return; }
-    if (!snap.alive) { void sendJson(stream, Json.object(["event", "code"], [Json.string("exit"), ofInteger(snap.exitCode)])); clearWriter(srv, myEpoch); disposeWriter(mine); return; }
-    const pump = Task.spawn((): void => {
-        while (srv.writerEpoch.load() === myEpoch && !Memory.load(srv.stopped)) {
-            const evOpt = Task.receive(ch); if (evOpt === undefined || srv.writerEpoch.load() !== myEpoch) { break; }
-            const ev = evOpt!;
-            if (ev.kind === "data") { if (!writeFrame(stream, FRAME_DATA, encodeDataPayload(ev.seq, ev.chunk))) { break; } }
-            else if (ev.kind === "gap") { if (!sendJson(stream, Json.object(["event", "droppedTo"], [Json.string("gap"), ofInteger(ev.droppedTo)]))) { break; } }
-            else { void sendJson(stream, Json.object(["event", "code"], [Json.string("exit"), ofInteger(ev.code)])); break; }
-        }
-    });
+    if (snap.stopped || snap.mine === undefined) { Task.close(ch); stream.dispose(); return; }
+    const myEpoch = snap.myEpoch;
+    const mine = snap.mine!;
+    if (snap.prev !== undefined) { evictWriter(snap.prev!); }
     try {
-        while (!Memory.load(srv.stopped) && srv.writerEpoch.load() === myEpoch) {
-            const fOpt = readFrame(stream); if (fOpt === undefined || srv.writerEpoch.load() !== myEpoch) { break; }
-            const f = fOpt!;
-            if (f.kind === FRAME_INPUT) { Pty.writePty(srv.pty, f.payload); }
-            else if (f.kind === FRAME_RESIZE) {
-                const sz = decodeResizePayload(f.payload);
-                if (sz !== undefined) {
-                    const c = Pty.clampCols(sz!.cols); const r = Pty.clampRows(sz!.rows);
-                    const repaint = f.payload.length >= 5 && f.payload[4] !== 0u;
-                    lockDo(srv.lock, (): void => {
-                        const changed = c !== Memory.load(srv.cols) || r !== Memory.load(srv.rows);
-                        Memory.store(srv.cols, c); Memory.store(srv.rows, r);
-                        if (changed) { writeMeta(srv); }
-                    });
-                    Pty.resizePty(srv.pty, c, r, repaint);
+        if (mine.evicted.load() !== 0 || !sendJson(stream, snap.head)) { return; }
+        if (snap.replay.data.length > 0 && (mine.evicted.load() !== 0 || !writeFrame(stream, FRAME_DATA, encodeDataPayload(snap.replay.seq, snap.replay.data)))) { return; }
+        if (!snap.alive) { void sendJson(stream, Json.object(["event", "code"], [Json.string("exit"), ofInteger(snap.exitCode)])); return; }
+        const done = Task.channel<bool>(2);
+        const pump = Task.spawn((): void => {
+            try {
+                while (mine.evicted.load() === 0 && srv.writerEpoch.load() === myEpoch && !Memory.load(srv.stopped)) {
+                    const evOpt = Task.receive(ch);
+                    if (evOpt === undefined || mine.evicted.load() !== 0 || srv.writerEpoch.load() !== myEpoch) { break; }
+                    const ev = evOpt!;
+                    if (ev.kind === "data") { if (!writeFrame(stream, FRAME_DATA, encodeDataPayload(ev.seq, ev.chunk))) { break; } }
+                    else if (ev.kind === "gap") { if (!sendJson(stream, Json.object(["event", "droppedTo"], [Json.string("gap"), ofInteger(ev.droppedTo)]))) { break; } }
+                    else { void sendJson(stream, Json.object(["event", "code"], [Json.string("exit"), ofInteger(ev.code)])); break; }
                 }
-            } else if (f.kind === FRAME_CONTROL) {
-                const msg = parseBytes(f.payload).valueOr({ kind: "null" }); const sub = msg.field("op").text();
-                if (sub === "signal") { void Pty.signalPty(srv.pty, msg.field("signal").integerOr(15)); }
-                else if (sub === "rename") {
-                    const nextTitle = cleanSessionTitle(msg.field("title").text());
-                    const manualField = msg.field("manual");
-                    lockDo(srv.lock, (): void => {
-                        if (nextTitle !== "") { Memory.store(srv.title, nextTitle); }
-                        if (manualField.kind === "boolean") { Memory.store(srv.manual, manualField.boolean()); }
-                        writeMeta(srv);
-                    });
+            } finally { void Task.trySend(done, true); }
+        });
+        const reader = Task.spawn((): void => {
+            try {
+                while (mine.evicted.load() === 0 && !Memory.load(srv.stopped) && srv.writerEpoch.load() === myEpoch) {
+                    const fOpt = readFrame(stream);
+                    if (fOpt === undefined || mine.evicted.load() !== 0 || srv.writerEpoch.load() !== myEpoch) { break; }
+                    const f = fOpt!;
+                    if (f.kind === FRAME_INPUT) { Pty.writePty(srv.pty, f.payload); }
+                    else if (f.kind === FRAME_RESIZE) {
+                        const sz = decodeResizePayload(f.payload);
+                        if (sz !== undefined) {
+                            const c = Pty.clampCols(sz!.cols); const r = Pty.clampRows(sz!.rows);
+                            const repaint = f.payload.length >= 5 && f.payload[4] !== 0u;
+                            lockDo(srv.lock, (): void => {
+                                const changed = c !== Memory.load(srv.cols) || r !== Memory.load(srv.rows);
+                                Memory.store(srv.cols, c); Memory.store(srv.rows, r);
+                                if (changed) { writeMeta(srv); }
+                            });
+                            Pty.resizePty(srv.pty, c, r, repaint);
+                        }
+                    } else if (f.kind === FRAME_CONTROL) {
+                        const msg = parseBytes(f.payload).valueOr({ kind: "null" }); const sub = msg.field("op").text();
+                        if (sub === "signal") { void Pty.signalPty(srv.pty, msg.field("signal").integerOr(15)); }
+                        else if (sub === "rename") {
+                            const nextTitle = cleanSessionTitle(msg.field("title").text());
+                            const manualField = msg.field("manual");
+                            lockDo(srv.lock, (): void => {
+                                if (nextTitle !== "") { Memory.store(srv.title, nextTitle); }
+                                if (manualField.kind === "boolean") { Memory.store(srv.manual, manualField.boolean()); }
+                                writeMeta(srv);
+                            });
+                        }
+                        else if (sub === "close") { stopHolder(srv, true); break; }
+                    }
                 }
-                else if (sub === "close") { stopHolder(srv, true); break; }
-            }
-        }
-    } finally { clearWriter(srv, myEpoch); disposeWriter(mine); void Task.ended(pump); }
+            } finally { void Task.trySend(done, true); }
+        });
+        void Task.receive(done);
+        using _held = Task.shield();
+        evictWriter(mine);
+        Task.cancel(pump);
+        Task.cancel(reader);
+        void Task.ended(pump);
+        void Task.ended(reader);
+        Task.close(done);
+    } finally {
+        clearWriter(srv, myEpoch);
+        evictWriter(mine);
+        stream.dispose();
+    }
 }
 
 /** Starts a per-session PTY holder server bound to `<stateDir>/s/<id>.sock` with atomic metadata JSON. */
@@ -219,7 +246,7 @@ export function stopHolder(srv: HolderServer, killChild: bool = true): void {
         return { wasStopped, prev };
     });
     if (!res.wasStopped) { srv.listener.dispose(); }
-    if (res.prev !== undefined) { disposeWriter(res.prev!); }
+    if (res.prev !== undefined) { evictWriter(res.prev!); }
     if (killChild) { Pty.closePty(srv.pty); }
 }
 
