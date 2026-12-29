@@ -40,7 +40,7 @@ import {
 } from "./actor.vok";
 import {
     REWRITE_WAIT, dropTemporary, rewriteSealing, rewriteDetached, abortRewriteFor, abortActiveRewrite,
-    finishOrAbortActiveRewrite
+    finishOrAbortActiveRewrite, wakeRewriteWaiters, markRewriteUnclean
 } from "./rewritestep.vok";
 import {deferred, republish, SHIP_AHEAD, aheadEnd, commitShipped, viewForAnswer} from "./forward.vok";
 import {REMOTE_WAIT} from "../sql/catalog/foreigndata.vok";
@@ -523,7 +523,7 @@ export function syncHere(s: Server): bool {
     // A native commit (an app's Db) never syncs on the loop: the app's reads come at any moment, and one that came during
     // a slow sync waited for it with every other (a page's 504 under a busy disk).
     const ls = Memory.load(s.logSync);
-    if (!s.options.synchronousCommit || syncPending(s) !== undefined || s.e.open.size() > 0 || s.set.queued()
+    if (!s.options.synchronousCommit || syncPending(s) !== undefined || s.rewriting !== undefined || s.e.open.size() > 0 || s.set.queued()
         || s.dataReplies.length > 0 || ls.ckptWanted > ls.ckptPlanned) {
         return false;
     }
@@ -535,7 +535,7 @@ export function syncHere(s: Server): bool {
  * The task syncs through a handle of its own on the log file: a file handle takes one waiting operation at a time,
  * and the loop goes on writing the log (and a durable append syncs it) through its handle meanwhile. */
 export function startSync(s: mut Server): void {
-    if (syncPending(s) !== undefined) { return; }
+    if (syncPending(s) !== undefined || s.rewriting !== undefined) { return; }
     s.syncDue = false;
     const dirTarget = s.e.log.dirNeedsSync() ? s.e.log.dirVersion() : 0;
     const needFile = s.e.syncedEnd < s.e.log.end;
@@ -996,11 +996,59 @@ export function intentDecided(s: mut Server, i: i64): bool {
     s.clients[i].conn.intent = 0;
     return true;
 }
+function abandonImplicitCopyTx(s: mut Server, slot: i64): void {
+    if (!s.clients[slot].conn.explicit) { return; }
+    s.clients[slot].conn.dropStaged(s.e);
+    const actor = s.storage;
+    if (actor !== undefined) {
+        let storage = Memory.take(actor);
+        try { s.clients[slot].conn.endExplicitTx(s.e, Option.some(storage), false); }
+        finally { Memory.store(s.storage!, storage); }
+    } else {
+        s.clients[slot].conn.endExplicitTx(s.e, undefined, false);
+    }
+}
+/** Ends the implicit transaction opened for a streaming COPY without discarding its CopyInput state. */
+export function abandonCopyInputTx(s: mut Server, slot: i64): void {
+    const box = s.clients[slot].copyInput;
+    if (box === undefined) { return; }
+    let input = Memory.take(box);
+    const began = input.began;
+    if (began) { input.began = false; }
+    Memory.store(box, input);
+    if (began) { abandonImplicitCopyTx(s, slot); }
+}
+/** Single cleanup path for active COPY input (rolls back any implicit streaming tx and closes CopyInput). */
+export function discardCopyInput(s: mut Server, slot: i64): void {
+    abandonCopyInputTx(s, slot);
+    s.clients[slot].copying = [];
+    s.clients[slot].copyError = undefined;
+    try { closeCopyInput(s, slot); } catch (cleanup) {
+        s.clients[slot].conn.leak(`COPY staging cleanup failed: ${cleanup.message}`);
+    }
+}
 export function closePgState(s: mut Server, slot: i64, request: mut PgRequest, discard: bool): bool throws DbError {
     if (discard) { abortRewriteFor(s, slot); }
     match (request) {
         PgRequest.simple(unit) => {
             let owned = unit;
+            if (owned.copyFile !== undefined) {
+                const ref = owned.copyFile!; owned.copyFile = undefined;
+                let cf = Memory.take(ref);
+                if (cf.file !== undefined) { cf.file!.dispose(); cf.file = undefined; }
+                if (discard && !rewriteDetached(s, slot)) {
+                    if (cf.done !== undefined) {
+                        try { s.clients[slot].conn.closeCopied(); } catch (err) {
+                            s.clients[slot].conn.leak(`COPY input cleanup failed: ${err.message}`);
+                        }
+                        if (cf.done!.began) { abandonImplicitCopyTx(s, slot); }
+                        resetPgCancellation(s, slot);
+                    } else {
+                        s.clients[slot].conn.copied = undefined;
+                        discardCopyInput(s, slot);
+                    }
+                }
+            }
             match (owned.active) {
                 Option.none() => {}
                 Option.some(value) => {
@@ -1039,6 +1087,24 @@ export function closePgState(s: mut Server, slot: i64, request: mut PgRequest, d
                         }
                     }
                 }
+            }
+            return true;
+        }
+        PgRequest.copy_batch(started) => {
+            if (discard && !rewriteDetached(s, slot)) {
+                s.clients[slot].conn.copied = undefined;
+                discardCopyInput(s, slot);
+                resetPgCancellation(s, slot);
+            }
+            return true;
+        }
+        PgRequest.copy_done(state) => {
+            if (discard && !rewriteDetached(s, slot)) {
+                try { s.clients[slot].conn.closeCopied(); } catch (err) {
+                    s.clients[slot].conn.leak(`COPY input cleanup failed: ${err.message}`);
+                }
+                if (state.began) { abandonImplicitCopyTx(s, slot); }
+                resetPgCancellation(s, slot);
             }
             return true;
         }
@@ -1118,13 +1184,13 @@ export function disconnect(s: mut Server, slot: i64): void {
         return;
     }
     let clean = true;
-    try { closeCopyInput(s, slot); } catch (error) {
-        clean = false;
-        console.log(`vokdb: COPY staging cleanup failed: ${error.message}; its slot stays out of use`);
-    }
     try { closePgRequest(s, slot); } catch (error) {
         clean = false;
         console.log(`vokdb: PostgreSQL request cleanup failed: ${error.message}; its slot stays out of use`);
+    }
+    try { closeCopyInput(s, slot); } catch (error) {
+        clean = false;
+        console.log(`vokdb: COPY staging cleanup failed: ${error.message}; its slot stays out of use`);
     }
     try { closePortals(s, slot, false); } catch (error) {
         clean = false;
@@ -1202,6 +1268,7 @@ export function disconnect(s: mut Server, slot: i64): void {
     s.clients[slot].conn.txNotifies = []; s.clients[slot].conn.txNotifyBytes = 0;
     s.clients[slot].conn.readyNotifies = []; s.clients[slot].conn.readyNotifyBytes = 0;
     clearHeldState(s, slot);
+    if (detached && !clean) { markRewriteUnclean(s, slot); }
     if (clean && !detached) { s.clients[slot].portals = new Map<string, Portal>(); s.clients[slot].retired = []; s.free.push(slot); }
 }
 /** The folders above a COPY target, made when missing. */
@@ -1362,6 +1429,9 @@ export function settle(s: mut Server): void {
     wake(s);
     wakeStalled(s);
     wakeCheckpoints(s);
+    if (syncPending(s) === undefined && s.rewriting === undefined && !s.e.unsynced()) {
+        wakeRewriteWaiters(s);
+    }
 }
 /** Release only replies covered by this process's fresh, matching-history ACK. A voter that stepped down confirms no commit:
  * a standby still in the old term could hold one that the later term's leader, elected without it, cuts away. */

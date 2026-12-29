@@ -1,0 +1,550 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Stepped chunked COPY and staged COMMIT state machines: share ActiveRewrite and off-loop WAL
+// seal with RewriteStep so COPY and COMMIT yield between chunks and never sync on the engine loop.
+import {I64_MAX} from "vok/math";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import {Stream} from "vok/system";
+import {STAGED_COMMITS} from "../core/metrics.vok";
+import {Value} from "@vok/model/value";
+import {Engine, StorageContext, Ops, ChunkedTx, StagedLoad} from "../core/engine.vok";
+import {PendingSeal, PendingSyncWait, finishSyncWait, takeGroupSyncWait} from "../core/enginechunked.vok";
+import {WRITE_ROOM, requireRoom} from "../core/segment.vok";
+import {DbError, dbError, hasReason, CHUNKED_KEY_TWICE} from "@vok/model/error";
+import {Statement} from "@vok/model/sql/ast";
+import {Assignment, assignment, keeps} from "@vok/model/sql/types/types";
+import {X, Ctx, overdue} from "./exec/vm.vok";
+import {Rows, Batch} from "@vok/model/sql/batch";
+import {ExecutionBudget} from "./exec/execenv.vok";
+import {StatementBacking, StoredConstruction, beginStoredPreparation} from "./exec/stored.vok";
+import {Conn, DOOMED, noRows, riOff} from "./conn.vok";
+import {Table} from "../core/table.vok";
+import {Fk, foreignKeys} from "./catalog/keys.vok";
+import {ResourcePolicy} from "@vok/storage/disk";
+import {CopyPage, CopyFields, Converted, pageOf} from "./copy.vok";
+import {partitionBound, partitionKey, tableOf} from "./trigger.vok";
+import {foreignServer} from "./catalog/foreigndata.vok";
+import {positions, loadsByTable} from "./foreignkey.vok";
+import {hasGenerated, generatedKey, hasExclusion, routinesCalled} from "./write.vok";
+import {checkBulkPage, convertBulkPart} from "./writebulk.vok";
+import {} from "./writeinsert.vok";
+import {CHUNK_ROWS, stepSealPhase, finishChunkedSeal, finishChunkedStep, releaseStepPrep, finishStepPrep} from "./rewritestep.vok";
+
+const COPY_STEP_MS: i64 = 1;
+const COPY_STEP_BYTES: i64 = 4194304;
+
+export type CopyStep = {
+    t: Table;
+    targets: Vec<i64>;
+    checks: Vec<X>;
+    fks: Vec<Fk>;
+    ctx: Ctx;
+    key: i64;
+    hidden: bool;
+    next: i64;
+    generating: bool;
+    keep: Vec<i64>;
+    assigns: Vec<Assignment>;
+    column: Vec<i64>;
+    base: i64;
+    chunkRows: i64;
+    chunkWire: i64;
+    pending: Vec<CopyPage>;
+    rows: i64;
+    wal: i64;
+    count: i64;
+    pages: Vec<Converted>;
+    pageAt: i64;
+    curPage: Option<CopyPage>;
+    curAt: i64;
+    streamingBatch: bool;
+    streamed: bool;
+    pulledOnce: bool;
+    drained: bool;
+    phase: i64;
+    group: ChunkedTx;
+    deadlineAt: i64;
+    construction: Option<Ref<StoredConstruction>>;
+    syncWait: Option<PendingSyncWait>;
+    sealing: Option<PendingSeal>;
+    done: bool;
+    ended: bool;
+};
+
+export type StagedCommitStep = {
+    loads: Vec<StagedLoad>;
+    writes: Vec<Ops>;
+    policy: ResourcePolicy;
+    duplicate: string;
+    chain: bool;
+    isolation: string;
+    readOnly: bool;
+    deferrable: string;
+    phase: i64;
+    drained: bool;
+    fallback: bool;
+    group: Option<ChunkedTx>;
+    deadlineAt: i64;
+    construction: Option<Ref<StoredConstruction>>;
+    sealing: Option<PendingSeal>;
+    done: bool;
+    ended: bool;
+};
+
+function openCopyChunked(
+    self: mut Conn, e: mut Engine, t: Table, targets: Vec<i64>, checks: Vec<X>, fks: Vec<Fk>,
+    ctx: Ctx, streamingBatch: bool, storage: mut StorageContext, policy: ResourcePolicy
+): Option<CopyStep> throws DbError {
+    const name = t.schema.name;
+    const fresh = self.explicit;
+    let source = self.tx;
+    if (fresh) { source = e.beginWrite(); }
+    let begun: ChunkedTx | undefined = undefined;
+    e.wall = self.now / 1000;
+    try { begun = e.beginChunkedWithContext(source, name, storage, policy); } catch {}
+    if (fresh && begun === undefined) { e.abandon(source); }
+    if (begun === undefined) { return undefined; }
+    let group = begun!;
+    group.deferred = self.explicit;
+    const key = t.schema.keys[0];
+    const hidden = t.schema.columns[key].declared === "ROWID";
+    let next: i64 = 1;
+    for (const table of group.tables) { if (table.schema.name === name) { next = table.nextKey; } }
+    if (hidden && group.deferred) {
+        for (const load of self.staged) { if (load.table === name) { next += load.rows; } }
+    }
+    let cursor = Memory.take(self.copied!);
+    const carried = cursor.carry; cursor.carry = [];
+    Memory.store(self.copied!, cursor);
+    if (hidden) { for (const p of carried) { next += p.rows; } }
+    let keep: Vec<i64> = []; let assigns: Vec<Assignment> = [];
+    for (const c of targets) {
+        keep.push(keeps(t.schema.columns[c], self.dialect));
+        assigns.push(assignment(t.schema.columns[c], self.dialect));
+    }
+    let chunkRows = policy.queryBytes / 1024;
+    if (chunkRows > policy.queryRows) { chunkRows = policy.queryRows; }
+    if (chunkRows > CHUNK_ROWS) { chunkRows = CHUNK_ROWS; }
+    const chunkWire = policy.queryBytes / 16;
+    let column: Vec<i64> = new Array(t.schema.columns.length).fill(-1);
+    for (const j of range(0, targets.length)) { column[targets[j]] = j; }
+    let unnamed: i64 = 0; for (const j of column) { if (j < 0) { unnamed += 1; } }
+    let base = 8 + unnamed; if (hidden) { base += 10; }
+    let rows: i64 = 0; let wal: i64 = 0;
+    for (const p of carried) { rows += p.rows; for (const sz of p.sizes) { wal += sz; } }
+    return Option.some({
+        t, targets, checks, fks, ctx, key, hidden, next, generating: hasGenerated(checks),
+        keep, assigns, column, base, chunkRows, chunkWire, pending: carried, rows, wal, count: rows,
+        pages: [], pageAt: 0, curPage: undefined, curAt: 0, streamingBatch, streamed: false,
+        pulledOnce: false, drained: false, phase: 0, group, deadlineAt: self.deadline.at,
+        construction: undefined, syncWait: undefined, sealing: undefined, done: false, ended: false
+    });
+}
+
+/** Synchronous bulk COPY driver (Conn.tryBulkInsert) sharing the single CopyStep state machine. */
+export function Conn.bulkCopy(
+    self: mut Conn,
+    e: mut Engine,
+    t: Table,
+    targets: Vec<i64>,
+    checks: Vec<X>,
+    fks: Vec<Fk>,
+    ctx: Ctx,
+    backing: mut StatementBacking
+): Option<Rows> throws DbError {
+    if (self.explicit && self.tx.isolation !== "committed" && self.tx.snapshot !== e.clock) {
+        return undefined;
+    }
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            let storage = actor;
+            let opened: Option<CopyStep> = undefined;
+            try {
+                opened = openCopyChunked(self, e, t, targets, checks, fks, ctx, self.copyOpen(), storage, policy);
+            } finally {
+                backing = { kind: "stored", actor: storage, policy, budget, grant, finite, delivery, construction };
+            }
+            if (opened === undefined) { return undefined; }
+            let step = opened!;
+            let failure: Option<DbError> = undefined;
+            try {
+                while (!stepCopyChunk(self, e, step, storage, undefined)) {}
+            } catch (error) { failure = error; }
+            try {
+                return endCopyStep(self, e, step, storage, failure === undefined, failure);
+            } finally {
+                backing = { kind: "stored", actor: storage, policy, budget, grant, finite, delivery, construction };
+            }
+        }
+    }
+}
+
+/** Starts a stepped chunked COPY for the server loop, or returns undefined if the row path should run. */
+export function Conn.beginCopyStep(
+    self: mut Conn, e: mut Engine, s0: Statement, storage: mut StorageContext,
+    policy: ResourcePolicy, budget: ExecutionBudget, streamingBatch: bool
+): Option<CopyStep> throws DbError {
+    if (self.depth !== 0 || self.aborted || self.copied === undefined || s0.op !== "copy") {
+        return undefined;
+    }
+    const s = self.enterStepSession(e, s0);
+    if (self.readOnlyNow() || s.where.length > 0 || `\n${s.text}`.includes("\ndefault=")) { return undefined; }
+    if ((self.gucs.get("\u0001fkcheck") ?? "") !== "") { return undefined; }
+    if (self.explicit) {
+        if (self.tx.isolation === "committed" || (self.currvals.get("\u0001queried") ?? 0) === 0) {
+            try { e.refresh(self.tx, false); } catch { return undefined; }
+        }
+        if (self.tx.isolation !== "committed" && self.tx.snapshot !== e.clock) { return undefined; }
+    }
+    if (self.staged.length > 0 && self.stagedConflicts(e, s)) { return undefined; }
+    const resolved = self.physicalTable(e, s.table);
+    if (resolved === "") { return undefined; }
+    if (partitionKey(e, self.tx, resolved) !== "" || partitionBound(e, self.tx, resolved) !== "") { return undefined; }
+    if (self.remote !== undefined && foreignServer(e, self.tx, resolved) !== "") { return undefined; }
+    requireRoom(WRITE_ROOM);
+    const freshTx = !self.explicit;
+    if (freshTx) { self.tx = e.beginWrite(); self.tx.isolation = self.isolation; e.seed(self.tx, self.prior); }
+    let taken: Option<CopyStep> = undefined;
+    try {
+        const t = tableOf(e, self.tx, resolved);
+        let targets: Vec<i64> = [];
+        if (s.columns.length > 0) { targets = positions(t, s.columns); }
+        else { for (const i of range(0, t.schema.columns.length)) { if (t.schema.columns[i].declared !== "ROWID") { targets.push(i); } } }
+        let b = self.binder(e);
+        const checks = self.checks(e, t, b);
+        const reference = beginStoredPreparation(self.failedStored, storage, budget);
+        let backing: StatementBacking = {
+            kind: "stored", actor: storage, policy, budget, grant: Memory.load(reference).leases[1],
+            finite: true, delivery: undefined, construction: reference
+        };
+        try {
+            self.checkInsertPrivileges(e, t, s, targets, backing);
+            const guards = self.guards(e, t, "insert", b);
+            const views = self.viewChecks(t, s, b);
+            const fks = riOff(e, self.tx, t.schema.name) ? [] : foreignKeys(e, self.tx, t.schema.name);
+            const trigs = self.writing(e, t.schema.name, false);
+            const generates = hasGenerated(checks);
+            const defaulted = (generates && generatedKey(checks, t.schema))
+                || routinesCalled(b.calls) || b.subs.length > 0 || hasExclusion(checks);
+            if (!defaulted && self.bulkFits(e, t, targets, s, fks, guards.length + trigs.length + views.length, false)) {
+                const bulkCtx = self.ctx(e, b, []);
+                match (backing) {
+                    StatementBacking.stored(actor0, pol, bud, gr, fin, del, con) => {
+                        let actor = actor0;
+                        try { taken = openCopyChunked(self, e, t, targets, checks, fks, bulkCtx, streamingBatch, actor, policy); }
+                        finally { backing = StatementBacking.stored(actor, pol, bud, gr, fin, del, con); }
+                    }
+                }
+            }
+        } finally {
+            finishStepPrep(self, backing, reference, taken !== undefined, storage);
+        }
+        if (taken === undefined) { return undefined; }
+        self.markTemp(s0, s);
+        let step = taken!; step.construction = Option.some(reference);
+        return Option.some(step);
+    } finally {
+        if (taken === undefined && freshTx) {
+            e.abandon(self.tx); self.tx = e.begin(); self.tx.isolation = self.isolation; self.tx.loading = self.loading;
+        }
+    }
+}
+
+function pullCopyPages(self: mut Conn, step: mut CopyStep, bounded: bool): Option<Vec<Converted>> throws DbError {
+    const schema = step.t.schema; const targetCount = step.targets.length; const column = step.column;
+    const keep = step.keep; const assigns = step.assigns; const dialect = self.dialect;
+    const hidden = step.hidden; const base = step.base;
+    const convert = (part: CopyFields): Converted => {
+        try {
+            return {
+                kind: "page",
+                page: convertBulkPart(part, undefined, 0, 0, schema, targetCount, column, keep, assigns, dialect, hidden, base)
+            };
+        } catch (error) { return { kind: "failed", error }; }
+    };
+    let cursor = Memory.take(self.copied!);
+    const prevStep = cursor.stepBytes;
+    if (bounded) { cursor.stepBytes = COPY_STEP_BYTES; }
+    let parts: Option<Vec<Converted>> = undefined;
+    try { parts = cursor.nextPages(convert); } finally {
+        step.streamed = cursor.open();
+        step.pulledOnce = true;
+        cursor.stepBytes = prevStep;
+        Memory.store(self.copied!, cursor);
+    }
+    return parts;
+}
+
+/** Runs one bounded slice of COPY parsing, chunk staging, or off-loop WAL sealing; returns true when ready to finish. */
+export function stepCopyChunk(
+    self: mut Conn, e: mut Engine, step: mut CopyStep, storage: mut StorageContext, poke: Option<Stream> = undefined
+): bool throws DbError {
+    if (step.deadlineAt > 0) { self.deadline.at = step.deadlineAt; }
+    if (step.syncWait !== undefined) {
+        const w = step.syncWait!;
+        if (w.done.load() === 0) { return false; }
+        step.syncWait = undefined;
+        finishSyncWait(w);
+    }
+    if (step.phase > 0) {
+        let phase = step.phase;
+        let sealing = step.sealing;
+        step.sealing = undefined;
+        try { stepSealPhase(self, e, step.group, phase, sealing, storage, poke!); }
+        finally { step.phase = phase; step.sealing = sealing; }
+        if (step.phase === 0) { step.done = true; return true; }
+        return false;
+    }
+    const started = Task.now();
+    while (!step.drained) {
+        if (step.curPage !== undefined) {
+            overdue(self.deadline);
+            const page = step.curPage!;
+            let end = step.curAt;
+            while (end < page.rows) {
+                const taken = step.rows + end - step.curAt;
+                if (taken > 0 && (taken >= step.chunkRows || step.wal + page.sizes[end] > step.chunkWire)) { break; }
+                step.wal += page.sizes[end]; end += 1;
+            }
+            if (end > step.curAt) {
+                step.pending.push(page.slice(step.curAt, end));
+                step.rows += end - step.curAt; step.count += end - step.curAt; step.curAt = end;
+            }
+            if (step.curAt < page.rows) {
+                if (step.group.building.length >= 2) { e.attachOneBuild(step.group); return false; }
+                if (poke !== undefined) {
+                    const wait = takeGroupSyncWait(step.group, poke!);
+                    if (wait !== undefined) { step.syncWait = wait; return false; }
+                }
+                self.stageRegion(e, step.group, step.pending, step.fks, storage, step.t, undefined);
+                step.pending = []; step.rows = 0; step.wal = 0;
+                return false;
+            }
+            step.curPage = undefined; step.curAt = 0;
+            if (Task.now() - started >= COPY_STEP_MS) { return false; }
+            continue;
+        }
+        if (step.pageAt < step.pages.length) {
+            overdue(self.deadline);
+            let page = pageOf(step.pages[step.pageAt]); step.pageAt += 1;
+            if (step.hidden) {
+                if (page.rows > I64_MAX - step.next) {
+                    throw dbError({ kind: "limit" }, "integer key sequence exhausted");
+                }
+                let ids: Vec<i64> = new Array(page.rows).fill(0);
+                for (const i of range(0, page.rows)) { ids[i] = step.next + i; }
+                page.columns[step.key] = { kind: "int", values: ids, nulls: b"" };
+                step.next += page.rows;
+            }
+            page = checkBulkPage(page, step.checks, step.t, step.ctx, self.dialect, step.generating);
+            step.curPage = Option.some(page); step.curAt = 0;
+            if (Task.now() - started >= COPY_STEP_MS) { return false; }
+            continue;
+        }
+        if (step.streamingBatch && step.pulledOnce && step.streamed) { step.drained = true; break; }
+        overdue(self.deadline);
+        const parts = pullCopyPages(self, step, poke !== undefined);
+        if (parts === undefined) { step.drained = true; break; }
+        step.pages = parts!; step.pageAt = 0;
+        return false;
+    }
+    if (step.rows > 0) {
+        if (step.streamingBatch && Memory.load(self.copied!).open()) {
+            let cursor = Memory.take(self.copied!);
+            cursor.carry = step.pending;
+            Memory.store(self.copied!, cursor);
+            step.count -= step.rows; step.pending = []; step.rows = 0; step.wal = 0;
+        } else {
+            if (step.group.building.length >= 2) { e.attachOneBuild(step.group); return false; }
+            if (poke !== undefined) {
+                const wait = takeGroupSyncWait(step.group, poke!);
+                if (wait !== undefined) { step.syncWait = wait; return false; }
+            }
+            self.stageRegion(e, step.group, step.pending, step.fks, storage, step.t, undefined);
+            step.pending = []; step.rows = 0; step.wal = 0;
+            if (step.count > 0 && !step.group.deferred && poke !== undefined) {
+                self.lastId = step.next - 1; step.phase = 6; return false;
+            }
+        }
+    }
+    if (step.count > 0) { self.lastId = step.next - 1; }
+    if (step.count > 0 && step.group.deferred && poke !== undefined) {
+        const settled = e.stepSettleStaged(self.staged, step.group, poke!);
+        if (settled.pending) { step.syncWait = settled.wait; return false; }
+    }
+    if (step.count > 0 && !step.group.deferred && poke !== undefined) {
+        step.phase = 6; return false;
+    }
+    step.done = true;
+    return true;
+}
+
+/** Single exit for a stepped chunked COPY (commit, stage deferred, cancel, timeout, disconnect, shutdown, error). */
+export function endCopyStep(
+    self: mut Conn, e: mut Engine, step: mut CopyStep, storage: mut StorageContext,
+    commit: bool, failure: Option<DbError>
+): Rows throws DbError {
+    if (step.ended) { return noRows(); }
+    step.ended = true;
+    const ownedPrep = step.construction !== undefined;
+    let err: Option<DbError> = failure;
+    if (step.syncWait !== undefined) {
+        const w = step.syncWait!; step.syncWait = undefined;
+        try { finishSyncWait(w); } catch (waitErr) { if (err === undefined) { err = waitErr; } }
+    }
+    let outcome = noRows();
+    let sealing = step.sealing;
+    step.sealing = undefined;
+    let done = step.done;
+    try {
+        outcome = finishChunkedStep(
+            self, e, step.group, sealing, storage, step.t, "insert", step.count,
+            commit, step.drained, done, err, true, ownedPrep
+        );
+    } catch (finishErr) { err = finishErr; } finally {
+        step.sealing = sealing;
+        step.done = done;
+        if (step.construction !== undefined) {
+            const ref = step.construction!; step.construction = undefined;
+            releaseStepPrep(self, ref, storage);
+        }
+        if (ownedPrep) {
+            self.deadline.at = 0;
+            if (step.streamingBatch) { self.copied = undefined; }
+        }
+        if (!self.explicit) { self.tx = e.begin(); self.tx.isolation = self.isolation; self.tx.loading = self.loading; }
+    }
+    if (err !== undefined) { throw err; }
+    return outcome;
+}
+
+/** Starts a stepped COMMIT of self.staged (for explicit COMMIT or streaming COPY implicit COMMIT), else returns undefined. */
+export function Conn.beginStagedCommitStep(
+    self: mut Conn, e: mut Engine, chain: bool, storage: mut StorageContext,
+    policy: ResourcePolicy, budget: ExecutionBudget
+): Option<StagedCommitStep> throws DbError {
+    if (!self.explicit || self.aborted || self.staged.length === 0 || self.depth !== 0) { return undefined; }
+    if ((self.gucs.get(DOOMED) ?? "") !== "" || (self.gucs.get("\u0001ondrop") ?? "") !== ""
+        || (self.gucs.get("\u0001ondelete") ?? "") !== "" || (self.gucs.get("\u0001fkcheck") ?? "") !== "") {
+        return undefined;
+    }
+    if (self.remote !== undefined) {
+        const writers = self.remote!.writers;
+        if (writers().length > 0) { return undefined; }
+    }
+    if (e.failed !== "" || e.standby || e.unsynced() || e.committed !== e.clock) { return undefined; }
+    let names: Vec<string> = []; for (const load of self.staged) { names.push(load.table); }
+    if (!(self.tx.ops.length === 0 || self.truncatedOnly(e) || self.putsElsewhere(names))) { return undefined; }
+    const reference = beginStoredPreparation(self.failedStored, storage, budget);
+    const loads = loadsByTable(self.staged);
+    const writes = self.putWrites();
+    self.staged = [];
+    return Option.some({
+        loads, writes, policy, duplicate: "", chain, isolation: self.tx.isolation, readOnly: self.readOnly,
+        deferrable: self.gucs.get("\u0001deferrable") ?? "off", phase: 5, drained: false, fallback: false,
+        group: undefined, deadlineAt: self.deadline.at, construction: Option.some(reference),
+        sealing: undefined, done: false, ended: false
+    });
+}
+
+/** Runs one step of staged COMMIT (finish staged builds -> prepare ChunkedTx -> off-loop WAL seal). */
+export function stepStagedCommit(
+    self: mut Conn, e: mut Engine, step: mut StagedCommitStep, storage: mut StorageContext, poke: Option<Stream> = undefined
+): bool throws DbError {
+    if (step.deadlineAt > 0) { self.deadline.at = step.deadlineAt; }
+    if (step.phase === 5) {
+        overdue(self.deadline);
+        if (e.finishOneStagedBuild(step.loads)) { return false; }
+        e.wall = self.now / 1000;
+        let dup = step.duplicate;
+        let prepared: Option<ChunkedTx> = undefined;
+        try {
+            prepared = e.prepareStagedCommitWithContext(step.loads, step.writes, storage, step.policy, dup);
+        } finally { step.duplicate = dup; }
+        if (prepared === undefined) {
+            // Transient refusal (e.g. chunked memory pressure): restore loads for synchronous materializeStaged fallback.
+            self.staged = step.loads;
+            step.loads = [];
+            step.fallback = true;
+            step.done = true;
+            return true;
+        }
+        step.group = prepared; step.drained = true;
+        if (poke !== undefined) { step.phase = 6; return false; }
+        step.done = true; return true;
+    }
+    let group = step.group!;
+    step.group = undefined;
+    let phase = step.phase;
+    let sealing = step.sealing;
+    step.sealing = undefined;
+    try { stepSealPhase(self, e, group, phase, sealing, storage, poke!); }
+    finally { step.group = Option.some(group); step.phase = phase; step.sealing = sealing; }
+    if (step.phase === 0) { step.done = true; return true; }
+    return false;
+}
+
+/** Single exit for a stepped staged COMMIT (publish, fallback restore, or rollback/cleanup on error/cancel/disconnect). */
+export function endStagedCommitStep(
+    self: mut Conn, e: mut Engine, step: mut StagedCommitStep, storage: mut StorageContext,
+    commit: bool, failure: Option<DbError>
+): Rows throws DbError {
+    if (step.ended) { return noRows(); }
+    step.ended = true;
+    let err: Option<DbError> = failure;
+    try {
+        if (step.fallback && commit && err === undefined) {
+            // Loads were returned to self.staged; caller runs standard commitStmt -> materializeStaged.
+        } else if (step.group === undefined) {
+            for (const l of step.loads) { e.dropStaged(l); }
+            step.loads = [];
+            self.endExplicitTx(e, Option.some(storage), false);
+        } else {
+            let group = step.group!;
+            step.group = undefined;
+            let sealing = step.sealing;
+            step.sealing = undefined;
+            let done = step.done;
+            const ok = finishChunkedSeal(e, group, sealing, storage, commit, step.drained, done, err);
+            step.sealing = sealing;
+            step.done = done;
+            if (!ok) {
+                for (const l of step.loads) { e.dropSpillFiles(l.deletes); }
+                self.endExplicitTx(e, Option.some(storage), false);
+            } else {
+                try {
+                    e.commitChunkedWithContext(group, storage);
+                } catch (commitErr) {
+                    try { e.failChunkedWithContext(group, storage); } catch {}
+                    throw commitErr;
+                } finally {
+                    for (const l of step.loads) { e.dropSpillFiles(l.deletes); }
+                }
+                e.metrics.add(STAGED_COMMITS, 1);
+                self.endExplicitTx(e, Option.some(storage), true);
+                if (step.chain) { self.chain(e, step.isolation, step.readOnly, step.deferrable); }
+            }
+        }
+    } catch (finishErr) {
+        err = finishErr;
+        if (self.explicit) { self.endExplicitTx(e, Option.some(storage), false); }
+    } finally {
+        step.loads = [];
+        if (step.construction !== undefined) {
+            const ref = step.construction!; step.construction = undefined;
+            releaseStepPrep(self, ref, storage);
+        }
+        self.deadline.at = 0;
+    }
+    if (err !== undefined) {
+        if (hasReason(err, CHUNKED_KEY_TWICE) && step.duplicate !== "") {
+            let t: Table | undefined = undefined;
+            try { t = tableOf(e, self.tx, step.duplicate); } catch {}
+            if (t !== undefined) { throw self.uniqueError(t, ""); }
+        }
+        throw err;
+    }
+    return noRows();
+}

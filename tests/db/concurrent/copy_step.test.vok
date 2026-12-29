@@ -1,0 +1,1088 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Regression tests for stepped COPY and staged COMMIT on ActiveRewrite:
+// other sessions keep reading while COPY stages chunks or seals the WAL off-loop,
+// conflicting writes park cleanly, and seal-boundary interrupts preserve durability.
+import * as Task from "vok/task";
+import {Child, SpawnOptions, spawnOptions, IoError, CREATE} from "vok/system";
+import {writeU16BE, writeU32BE, unsigned} from "vok/text";
+import {describe, it, expect} from "vok/test";
+import {scratch, vokdb} from "@vok/tools/harness";
+import {defaultOptions} from "../../../db/server/server.vok";
+import {DiskLink} from "../../../db/server/actor.vok";
+import {Disk, DiskSpace, File, Entries} from "../../../storage/disk.vok";
+import {SyncGate, syncGate, armGate, waitGate, releaseGate, gatedDisk} from "../disk.vok";
+import {Raw, connectTo, cells, rawQuery, rawRead, rawStart, startedWith} from "../pg.vok";
+
+function tripSyncGate(g: SyncGate): void {
+    if (g.armed.load() === 0) { return; }
+    g.armed.store(0);
+    g.hit.store(1);
+    while (g.go.load() === 0) { const v = g.go.version(); if (g.go.load() === 0) { g.go.wait(v, 50); } }
+}
+
+type SyncProbeDisk = { inner: Disk; logSync: SyncGate; segSync: SyncGate; seal: SyncGate; };
+type SyncProbeFile = { inner: File; path: string; created: bool; logSync: SyncGate; segSync: SyncGate; };
+function SyncProbeFile.readMany(self: SyncProbeFile, parts: Vec<i64>): bytes throws IoError { return self.inner.readMany(parts); }
+function SyncProbeFile.readAt(self: SyncProbeFile, offset: i64, count: i64): bytes throws IoError { return self.inner.readAt(offset, count); }
+function SyncProbeFile.writeAt(self: SyncProbeFile, offset: i64, data: bytes): i64 throws IoError { return self.inner.writeAt(offset, data); }
+function SyncProbeFile.truncate(self: SyncProbeFile, length: i64): i64 throws IoError { return self.inner.truncate(length); }
+function SyncProbeFile.sync(self: SyncProbeFile): bool throws IoError {
+    if (self.path.startsWith("seg-")) { tripSyncGate(self.segSync); }
+    else if (!self.created && self.path.startsWith("log-")) { tripSyncGate(self.logSync); }
+    return self.inner.sync();
+}
+function SyncProbeFile.last(self: SyncProbeFile): bool { return self.inner.last(); }
+function SyncProbeFile.dispose(self: SyncProbeFile): bool { return self.inner.dispose(); }
+function SyncProbeFile.size(self: SyncProbeFile): i64 throws IoError { return self.inner.size(); }
+function SyncProbeDisk.list(self: SyncProbeDisk, path: string): Vec<string> throws IoError { return self.inner.list(path); }
+function SyncProbeDisk.entries(self: SyncProbeDisk, path: string): Entries throws IoError { return self.inner.entries(path); }
+function SyncProbeDisk.open(self: SyncProbeDisk, path: string, mode: i64): File throws IoError {
+    const f = self.inner.open(path, mode);
+    const w: SyncProbeFile = { inner: f, path, created: (mode & CREATE) !== 0, logSync: self.logSync, segSync: self.segSync };
+    return w;
+}
+function SyncProbeDisk.readFile(self: SyncProbeDisk, path: string): bytes throws IoError { return self.inner.readFile(path); }
+function SyncProbeDisk.replaceFile(self: SyncProbeDisk, path: string, data: bytes): i64 throws IoError { return self.inner.replaceFile(path, data); }
+function SyncProbeDisk.replaceRange(self: SyncProbeDisk, path: string, source: File, start: i64, length: i64, windowBytes: i64): i64 throws IoError {
+    return self.inner.replaceRange(path, source, start, length, windowBytes);
+}
+function SyncProbeDisk.remove(self: SyncProbeDisk, path: string): bool throws IoError { return self.inner.remove(path); }
+function SyncProbeDisk.link(self: SyncProbeDisk, from: string, to: string): bool throws IoError {
+    if (from.startsWith("seg-") && to.startsWith("log-")) { tripSyncGate(self.seal); }
+    return self.inner.link(from, to);
+}
+function SyncProbeDisk.sync(self: SyncProbeDisk): bool throws IoError { return self.inner.sync(); }
+function SyncProbeDisk.space(self: SyncProbeDisk): Option<DiskSpace> { return self.inner.space(); }
+
+type SyncProbeLink = { logSync: SyncGate; segSync: SyncGate; seal: SyncGate; };
+function SyncProbeLink.over(self: SyncProbeLink, inner: Disk): Disk {
+    const d: SyncProbeDisk = { inner, logSync: self.logSync, segSync: self.segSync, seal: self.seal };
+    return d;
+}
+
+function sessionAs(port: i64, user: string): Session {
+    const st = sys.connect("127.0.0.1", port)!;
+    st.timeout(5000)!;
+    let body = b""; writeU32BE(body, 196608u);
+    for (const f of ["user", user, "database", "app", ""]) { body += utf8(f); body.push(0u); }
+    let m = b""; writeU32BE(m, unsigned(body.length + 4, 32)); m += body;
+    st.write(m)!;
+    let raw: Raw = { st, buf: b"" };
+    let key = b"";
+    while (true) {
+        let at: i64 = 0;
+        while (at + 5 <= raw.buf.length && at + 1 + i64(raw.buf.readU32BE(at + 1)) <= raw.buf.length) {
+            const end = at + 1 + i64(raw.buf.readU32BE(at + 1));
+            if (raw.buf[at] === 75u) { key = raw.buf.slice(at + 5, end); }
+            if (raw.buf[at] === 90u) { raw.buf = raw.buf.slice(end, raw.buf.length); return { raw, key }; }
+            at = end;
+        }
+        const chunk = raw.st.read(65536)!;
+        if (chunk.length === 0) { return { raw, key }; }
+        raw.buf = raw.buf + chunk;
+    }
+}
+
+function sendParseSync(raw: mut Raw, name: string, sql: string): void {
+    let body = utf8(name) + b"\u0000" + utf8(sql) + b"\u0000";
+    writeU16BE(body, 0u);
+    let m = b"P"; writeU32BE(m, u64(body.length + 4)); m += body;
+    m += b"S"; writeU32BE(m, 4u);
+    raw.st.write(m)!;
+}
+
+function sendBindExecSync(raw: mut Raw, name: string): void {
+    let bBody = b"\u0000" + utf8(name) + b"\u0000";
+    writeU16BE(bBody, 0u); writeU16BE(bBody, 0u); writeU16BE(bBody, 0u);
+    let m = b"B"; writeU32BE(m, u64(bBody.length + 4)); m += bBody;
+    let eBody = b"\u0000"; writeU32BE(eBody, 0u);
+    m += b"E"; writeU32BE(m, u64(eBody.length + 4)); m += eBody;
+    m += b"S"; writeU32BE(m, 4u);
+    raw.st.write(m)!;
+}
+
+type GatedLink = { beforeSeal: SyncGate; duringSeal: SyncGate; afterSeal: SyncGate; };
+function GatedLink.over(self: GatedLink, inner: Disk): Disk {
+    return gatedDisk(inner, self.beforeSeal, self.duringSeal, self.afterSeal);
+}
+
+type Session = { raw: Raw; key: bytes; };
+
+function sessionAt(port: i64): Session {
+    let raw = rawStart(sys.connect("127.0.0.1", port)!);
+    let key = b"";
+    while (true) {
+        let at: i64 = 0;
+        while (at + 5 <= raw.buf.length && at + 1 + i64(raw.buf.readU32BE(at + 1)) <= raw.buf.length) {
+            const end = at + 1 + i64(raw.buf.readU32BE(at + 1));
+            if (raw.buf[at] === 75u) { key = raw.buf.slice(at + 5, end); }
+            if (raw.buf[at] === 90u) { raw.buf = b""; return { raw, key }; }
+            at = end;
+        }
+        raw.buf = raw.buf + raw.st.read(65536)!;
+    }
+}
+
+function probeSelect(port: i64, sql: string): string {
+    try {
+        const st = sys.connect("127.0.0.1", port);
+        st.timeout(1500);
+        let raw = rawStart(st);
+        let ready = false;
+        while (!ready) {
+            let at: i64 = 0;
+            while (at + 5 <= raw.buf.length && at + 1 + i64(raw.buf.readU32BE(at + 1)) <= raw.buf.length) {
+                const end = at + 1 + i64(raw.buf.readU32BE(at + 1));
+                if (raw.buf[at] === 90u) { ready = true; }
+                at = end;
+            }
+            if (!ready) {
+                const chunk = st.read(65536);
+                if (chunk.length === 0) { st.dispose(); return "EOF"; }
+                raw.buf = raw.buf + chunk;
+            }
+        }
+        raw.buf = b"";
+        const body = utf8(sql) + b"\u0000";
+        let m = b"Q"; writeU32BE(m, u64(body.length + 4)); m += body;
+        st.write(m);
+        let out = "";
+        while (true) {
+            let at: i64 = 0;
+            while (at + 5 <= raw.buf.length && at + 1 + i64(raw.buf.readU32BE(at + 1)) <= raw.buf.length) {
+                const tag = raw.buf[at];
+                const end = at + 1 + i64(raw.buf.readU32BE(at + 1));
+                if (tag === 67u) { out += "C " + string(raw.buf.slice(at + 5, end - 1)) + "\n"; }
+                if (tag === 90u) { st.dispose(); return out + "Z\n"; }
+                at = end;
+            }
+            const chunk = st.read(65536);
+            if (chunk.length === 0) { st.dispose(); return "EOF"; }
+            raw.buf = raw.buf + chunk;
+        }
+    } catch { return "TIMEOUT"; }
+}
+
+function sendQuery(raw: mut Raw, sql: string): void {
+    const body = utf8(sql) + b"\u0000";
+    let m = b"Q"; writeU32BE(m, u64(body.length + 4)); m += body;
+    raw.st.write(m)!;
+}
+
+function sendCancel(port: i64, key: bytes): void {
+    let m = b""; writeU32BE(m, 16u); writeU32BE(m, 80877102u); m += key;
+    const st = sys.connect("127.0.0.1", port)!; st.write(m)!; st.dispose();
+}
+
+function waitCopyIn(raw: mut Raw): bool {
+    while (true) {
+        let at: i64 = 0;
+        while (at + 5 <= raw.buf.length && at + 1 + i64(raw.buf.readU32BE(at + 1)) <= raw.buf.length) {
+            const tag = raw.buf[at];
+            const end = at + 1 + i64(raw.buf.readU32BE(at + 1));
+            at = end;
+            if (tag === 71u) { raw.buf = raw.buf.slice(at, raw.buf.length); return true; }
+            if (tag === 90u) { raw.buf = raw.buf.slice(at, raw.buf.length); return false; }
+        }
+        const chunk = raw.st.read(65536)!;
+        if (chunk.length === 0) { return false; }
+        raw.buf = raw.buf + chunk;
+    }
+}
+
+function sendCopyChunk(raw: mut Raw, data: bytes): void {
+    let m = b"d"; writeU32BE(m, u64(data.length + 4)); m += data;
+    raw.st.write(m)!;
+}
+
+function sendCopyDone(raw: mut Raw): void {
+    let m = b"c"; writeU32BE(m, 4u);
+    raw.st.write(m)!;
+}
+
+function makeTsv(from: i64, count: i64, pad: string): bytes {
+    let out = b"";
+    for (const i of range(from, from + count)) {
+        out += utf8(`${i}\t${i * 3}\t${pad}\n`);
+    }
+    return out;
+}
+
+function sortI64(xs: mut Vec<i64>): void {
+    for (const i of range(1, xs.length)) {
+        const k = xs[i];
+        let j = i - 1;
+        while (j >= 0 && xs[j] > k) { xs[j + 1] = xs[j]; j -= 1; }
+        xs[j + 1] = k;
+    }
+}
+
+/** Reads until ReadyForQuery and returns summary lines including the ReadyForQuery tx status byte (I, T, or E). */
+function rawReadStatus(raw: mut Raw): string {
+    let out = "";
+    while (true) {
+        let at: i64 = 0;
+        while (at + 5 <= raw.buf.length && at + 1 + i64(raw.buf.readU32BE(at + 1)) <= raw.buf.length) {
+            const tag = raw.buf[at];
+            const end = at + 1 + i64(raw.buf.readU32BE(at + 1));
+            if (tag === 67u) { out += "C " + string(raw.buf.slice(at + 5, end - 1)) + "\n"; }
+            if (tag === 69u) {
+                let p = at + 5;
+                while (p < end && raw.buf[p] !== 0u) {
+                    const kind = raw.buf[p];
+                    let q = p + 1;
+                    while (q < end && raw.buf[q] !== 0u) { q += 1; }
+                    if (kind === 67u) { out += "E " + string(raw.buf.slice(p + 1, q)) + "\n"; }
+                    p = q + 1;
+                }
+            }
+            if (tag === 90u) {
+                const status = string(raw.buf.slice(at + 5, at + 6));
+                raw.buf = raw.buf.slice(end, raw.buf.length);
+                return out + "Z " + status + "\n";
+            }
+            at = end;
+        }
+        const chunk = raw.st.read(65536)!;
+        if (chunk.length === 0) { return out + "EOF\n"; }
+        raw.buf = raw.buf + chunk;
+    }
+}
+
+function spawnServer(program: string, args: Vec<string>): Child {
+    const defaults = spawnOptions();
+    const options: SpawnOptions = {
+        ...defaults, stdin: { kind: "pipe" }, stdout: { kind: "ignore" }, stderr: { kind: "ignore" }
+    };
+    return sys.spawn(program, args, options)!;
+}
+
+function overSocket(run: string): Option<Raw> {
+    for (const i of range(0, 1200)) {
+        try {
+            const st = sys.connectUnix(`${run}/.s.PGSQL.5432`);
+            let r = rawStart(st);
+            if (rawRead(r) === "Z\n") { return r; }
+            st.dispose();
+        } catch { /* socket not yet ready */ }
+        Task.sleep(25);
+    }
+    return undefined;
+}
+
+describe("stepped COPY and staged COMMIT", () => {
+    it("answers another session while autocommit COPY FROM STDIN holds its WAL seal sync", () => {
+        const at = scratch();
+        const beforeSeal = syncGate();
+        const duringSeal = syncGate();
+        const afterSeal = syncGate();
+        const link: DiskLink = { beforeSeal, duringSeal, afterSeal } satisfies GatedLink;
+        const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: true, disk: link });
+        try {
+            const port = s.port;
+            const setup = connectTo(port);
+            cells(setup, "CREATE TABLE t(id bigint primary key, v bigint not null, pad text not null)", []);
+            cells(setup, "CREATE TABLE other(id bigint primary key, v bigint not null)", []);
+            cells(setup, "INSERT INTO other VALUES (1, 42)", []);
+            setup.dispose();
+
+            const payload = makeTsv(1, 20000, "aaaaaaaaaaaaaaaa");
+            let loader = sessionAt(port);
+            loader.raw.st.timeout(10000)!;
+            sendQuery(loader.raw, "COPY t FROM STDIN");
+            expect(waitCopyIn(loader.raw)).toBe(true);
+            armGate(duringSeal);
+            sendCopyChunk(loader.raw, payload);
+            sendCopyDone(loader.raw);
+            expect(waitGate(duringSeal)).toBe(true);
+
+            // While COPY is paused inside its off-loop WAL seal, another session must read immediately.
+            const answered = probeSelect(port, "SELECT v FROM other WHERE id = 1");
+            releaseGate(duringSeal);
+
+            expect(answered).toBe("C SELECT 1\nZ\n");
+            expect(rawRead(loader.raw)).toBe("C COPY 20000\nZ\n");
+            loader.raw.st.dispose();
+        } finally {
+            releaseGate(beforeSeal);
+            releaseGate(duringSeal);
+            releaseGate(afterSeal);
+            Task.cancel(s.task);
+            Task.ended(s.task);
+        }
+
+        const s2 = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+        try {
+            const check = connectTo(s2.port);
+            expect(cells(check, "SELECT count(*), min(id), max(id) FROM t", [])).toBe("20000|1|20000\n");
+            check.dispose();
+        } finally {
+            Task.cancel(s2.task);
+            Task.ended(s2.task);
+        }
+    });
+
+    it("answers another session while explicit BEGIN; COPY; COMMIT holds its WAL seal sync", () => {
+        const at = scratch();
+        const beforeSeal = syncGate();
+        const duringSeal = syncGate();
+        const afterSeal = syncGate();
+        const link: DiskLink = { beforeSeal, duringSeal, afterSeal } satisfies GatedLink;
+        const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: true, disk: link });
+        try {
+            const port = s.port;
+            const setup = connectTo(port);
+            cells(setup, "CREATE TABLE t(id bigint primary key, v bigint not null, pad text not null)", []);
+            cells(setup, "CREATE TABLE other(id bigint primary key, v bigint not null)", []);
+            cells(setup, "INSERT INTO other VALUES (1, 99)", []);
+            setup.dispose();
+
+            const payload = makeTsv(1, 20000, "bbbbbbbbbbbbbbbb");
+            let loader = sessionAt(port);
+            loader.raw.st.timeout(10000)!;
+            expect(rawQuery(loader.raw, "BEGIN")).toBe("C BEGIN\nZ\n");
+            sendQuery(loader.raw, "COPY t FROM STDIN");
+            expect(waitCopyIn(loader.raw)).toBe(true);
+            sendCopyChunk(loader.raw, payload);
+            sendCopyDone(loader.raw);
+            expect(rawRead(loader.raw)).toBe("C COPY 20000\nZ\n");
+
+            armGate(duringSeal);
+            sendQuery(loader.raw, "COMMIT");
+            expect(waitGate(duringSeal)).toBe(true);
+
+            const answered = probeSelect(port, "SELECT v FROM other WHERE id = 1");
+            releaseGate(duringSeal);
+
+            expect(answered).toBe("C SELECT 1\nZ\n");
+            expect(rawRead(loader.raw)).toBe("C COMMIT\nZ\n");
+            loader.raw.st.dispose();
+        } finally {
+            releaseGate(beforeSeal);
+            releaseGate(duringSeal);
+            releaseGate(afterSeal);
+            Task.cancel(s.task);
+            Task.ended(s.task);
+        }
+
+        const s2 = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+        try {
+            const check = connectTo(s2.port);
+            expect(cells(check, "SELECT count(*), min(id), max(id) FROM t", [])).toBe("20000|1|20000\n");
+            check.dispose();
+        } finally {
+            Task.cancel(s2.task);
+            Task.ended(s2.task);
+        }
+    });
+
+    it("answers another session while COPY FROM file holds its WAL seal sync", () => {
+        const at = scratch();
+        at.dir.makeDir("files")!;
+        const filesDir = sys.directory(`${at.path}/files`)!;
+        filesDir.writeFile("load.tsv", makeTsv(1, 20000, "cccccccccccccccc"))!;
+        filesDir.dispose();
+
+        const beforeSeal = syncGate();
+        const duringSeal = syncGate();
+        const afterSeal = syncGate();
+        const link: DiskLink = { beforeSeal, duringSeal, afterSeal } satisfies GatedLink;
+        const s = startedWith({
+            ...defaultOptions(at.path), files: `${at.path}/files`, threads: 1, synchronousCommit: true, disk: link
+        });
+        try {
+            const port = s.port;
+            const setup = connectTo(port);
+            cells(setup, "CREATE TABLE t(id bigint primary key, v bigint not null, pad text not null)", []);
+            cells(setup, "CREATE TABLE other(id bigint primary key, v bigint not null)", []);
+            cells(setup, "INSERT INTO other VALUES (1, 77)", []);
+            setup.dispose();
+
+            let loader = sessionAt(port);
+            loader.raw.st.timeout(10000)!;
+            armGate(duringSeal);
+            sendQuery(loader.raw, "COPY t FROM 'load.tsv'");
+            expect(waitGate(duringSeal)).toBe(true);
+
+            const answered = probeSelect(port, "SELECT v FROM other WHERE id = 1");
+            releaseGate(duringSeal);
+
+            expect(answered).toBe("C SELECT 1\nZ\n");
+            expect(rawRead(loader.raw)).toBe("C COPY 20000\nZ\n");
+            loader.raw.st.dispose();
+        } finally {
+            releaseGate(beforeSeal);
+            releaseGate(duringSeal);
+            releaseGate(afterSeal);
+            Task.cancel(s.task);
+            Task.ended(s.task);
+        }
+
+        const s2 = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+        try {
+            const check = connectTo(s2.port);
+            expect(cells(check, "SELECT count(*), min(id), max(id) FROM t", [])).toBe("20000|1|20000\n");
+            check.dispose();
+        } finally {
+            Task.cancel(s2.task);
+            Task.ended(s2.task);
+        }
+    });
+
+    it("serves point reads with bounded latency during a large COPY FROM STDIN on --threads 1", () => {
+        const at = scratch();
+        const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: true });
+        try {
+            const port = s.port;
+            const setup = connectTo(port);
+            cells(setup, "CREATE TABLE t(id bigint primary key, v bigint not null, pad text not null)", []);
+            cells(setup, "CREATE TABLE other(id bigint primary key, v bigint not null)", []);
+            cells(setup, "INSERT INTO other VALUES (1, 123)", []);
+            setup.dispose();
+
+            // Pre-build 400,000 rows (~20 MB) before starting the timer so we measure server COPY work.
+            let chunks: Vec<bytes> = [];
+            for (const b of range(0, 10)) {
+                chunks.push(makeTsv(b * 40000 + 1, 40000, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
+            }
+
+            const reader = connectTo(port);
+            expect(cells(reader, "SELECT v FROM other WHERE id = 1", [])).toBe("123\n");
+
+            const done = Task.cell<i64>(0);
+            const copyMs = Task.cell<i64>(0);
+            const loader = Task.spawn((): string => {
+                let wr = sessionAt(port);
+                wr.raw.st.timeout(30000)!;
+                sendQuery(wr.raw, "COPY t FROM STDIN");
+                if (!waitCopyIn(wr.raw)) { wr.raw.st.dispose(); done.store(1); return "NO_COPY_IN"; }
+                const t0 = Task.now();
+                for (const c of chunks) { sendCopyChunk(wr.raw, c); }
+                sendCopyDone(wr.raw);
+                const r = rawRead(wr.raw);
+                copyMs.store(Task.now() - t0);
+                done.store(1);
+                wr.raw.st.dispose();
+                return r;
+            });
+
+            let latencies: Vec<i64> = [];
+            let badVal = false;
+            Task.sleep(5);
+            while (done.load() === 0) {
+                const t0 = Task.now();
+                const out = cells(reader, "SELECT v FROM other WHERE id = 1", []);
+                latencies.push(Task.now() - t0);
+                if (out !== "123\n") { badVal = true; }
+            }
+            const res = Task.join(loader)!;
+            reader.dispose();
+
+            expect(res).toBe("C COPY 400000\nZ\n");
+            expect(badVal).toBe(false);
+            sortI64(latencies);
+            const n = latencies.length;
+            const total = copyMs.load();
+            expect(n >= 5).toBe(true);
+            expect(total > 0).toBe(true);
+            // Unstepped COPY freezes point reads for ~95% of wall time; stepped COPY keeps worst read well below half.
+            expect(latencies[n / 2] * 10 < total).toBe(true);
+            expect(latencies[n - 1] * 2 < total).toBe(true);
+        } finally {
+            Task.cancel(s.task);
+            Task.ended(s.task);
+        }
+    });
+
+    it("streams >32 MiB COPY through copy_batch, rolls back duplicate key to idle I, and commits clean stream", () => {
+        const at = scratch();
+        const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: true });
+        try {
+            const port = s.port;
+            const setup = connectTo(port);
+            cells(setup, "CREATE TABLE t(id bigint primary key, v bigint not null, pad text not null)", []);
+            setup.dispose();
+
+            // 180,000 rows x ~215 bytes ~= 38.7 MiB (>32 MiB streaming threshold -> triggers copy_batch + StagedCommitStep).
+            let pad = "";
+            for (const i of range(0, 200)) { pad += "p"; }
+            let chunks: Vec<bytes> = [];
+            for (const b of range(0, 9)) {
+                chunks.push(makeTsv(b * 20000 + 1, 20000, pad));
+            }
+
+            // 1. Autocommit streaming COPY with a cross-batch duplicate key (id = 1 in tail) must roll back to idle 'I'.
+            let dup = sessionAt(port);
+            dup.raw.st.timeout(30000)!;
+            sendQuery(dup.raw, "COPY t FROM STDIN");
+            expect(waitCopyIn(dup.raw)).toBe(true);
+            for (const c of chunks) { sendCopyChunk(dup.raw, c); }
+            sendCopyChunk(dup.raw, utf8(`1\t999\t${pad}\n`));
+            sendCopyDone(dup.raw);
+            expect(rawReadStatus(dup.raw)).toBe("E 23505\nZ I\n");
+            // Connection must be cleanly idle and usable for normal statements right away.
+            sendQuery(dup.raw, "SELECT count(*) FROM t");
+            expect(rawReadStatus(dup.raw)).toBe("C SELECT 1\nZ I\n");
+            dup.raw.st.dispose();
+
+            const check0 = connectTo(port);
+            expect(cells(check0, "SELECT count(*) FROM t", [])).toBe("0\n");
+            check0.dispose();
+
+            // 2. Clean >32 MiB streaming COPY must commit all 180,000 rows.
+            let ok = sessionAt(port);
+            ok.raw.st.timeout(30000)!;
+            sendQuery(ok.raw, "COPY t FROM STDIN");
+            expect(waitCopyIn(ok.raw)).toBe(true);
+            for (const c of chunks) { sendCopyChunk(ok.raw, c); }
+            sendCopyDone(ok.raw);
+            expect(rawReadStatus(ok.raw)).toBe("C COPY 180000\nZ I\n");
+            ok.raw.st.dispose();
+        } finally {
+            Task.cancel(s.task);
+            Task.ended(s.task);
+        }
+
+        const s2 = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+        try {
+            const check = connectTo(s2.port);
+            expect(cells(check, "SELECT count(*), min(id), max(id) FROM t", [])).toBe("180000|1|180000\n");
+            check.dispose();
+        } finally {
+            Task.cancel(s2.task);
+            Task.ended(s2.task);
+        }
+    });
+
+    it("preserves seal-boundary durability on disconnect and cancel and wakes parked writers", () => {
+        // 1. Disconnect during WAL seal of autocommit COPY: detached commit must complete and unblock parked writer.
+        const at1 = scratch();
+        const before1 = syncGate(); const during1 = syncGate(); const after1 = syncGate();
+        const link1: DiskLink = { beforeSeal: before1, duringSeal: during1, afterSeal: after1 } satisfies GatedLink;
+        const s1 = startedWith({ ...defaultOptions(at1.path), threads: 1, synchronousCommit: true, disk: link1 });
+        try {
+            const port = s1.port;
+            const setup = connectTo(port);
+            cells(setup, "CREATE TABLE t(id bigint primary key, v bigint not null, pad text not null)", []);
+            cells(setup, "CREATE TABLE other(id bigint primary key, v bigint not null)", []);
+            setup.dispose();
+
+            let loader = sessionAt(port);
+            loader.raw.st.timeout(10000)!;
+            sendQuery(loader.raw, "COPY t FROM STDIN");
+            expect(waitCopyIn(loader.raw)).toBe(true);
+            armGate(during1);
+            sendCopyChunk(loader.raw, makeTsv(1, 20000, "dddddddddddddddd"));
+            sendCopyDone(loader.raw);
+            expect(waitGate(during1)).toBe(true);
+
+            // Start a conflicting writer while COPY holds its off-loop seal; it must park on REWRITE_WAIT.
+            const parkedWriter = Task.spawn((): string => {
+                let w = sessionAt(port);
+                w.raw.st.timeout(10000)!;
+                const r = rawQuery(w.raw, "INSERT INTO other VALUES (1, 55)");
+                w.raw.st.dispose();
+                return r;
+            });
+            Task.sleep(25);
+            // Disconnect loader mid-seal -> detached ActiveRewrite must finish and wake parkedWriter.
+            loader.raw.st.dispose();
+            Task.sleep(25);
+            releaseGate(during1);
+
+            expect(Task.join(parkedWriter)!).toBe("C INSERT 0 1\nZ\n");
+            const live = connectTo(port);
+            expect(cells(live, "SELECT count(*) FROM t", [])).toBe("20000\n");
+            expect(cells(live, "SELECT v FROM other WHERE id = 1", [])).toBe("55\n");
+            live.dispose();
+        } finally {
+            releaseGate(before1); releaseGate(during1); releaseGate(after1);
+            Task.cancel(s1.task); Task.ended(s1.task);
+        }
+        const r1 = startedWith({ ...defaultOptions(at1.path), threads: 1, synchronousCommit: false });
+        try {
+            const check = connectTo(r1.port);
+            expect(cells(check, "SELECT count(*) FROM t", [])).toBe("20000\n");
+            expect(cells(check, "SELECT v FROM other WHERE id = 1", [])).toBe("55\n");
+            check.dispose();
+        } finally { Task.cancel(r1.task); Task.ended(r1.task); }
+
+        // 2. Cancel during WAL seal of explicit BEGIN; COPY; COMMIT: post-seal commits cleanly.
+        const at2 = scratch();
+        const before2 = syncGate(); const during2 = syncGate(); const after2 = syncGate();
+        const link2: DiskLink = { beforeSeal: before2, duringSeal: during2, afterSeal: after2 } satisfies GatedLink;
+        const s2 = startedWith({ ...defaultOptions(at2.path), threads: 1, synchronousCommit: true, disk: link2 });
+        try {
+            const port = s2.port;
+            const setup = connectTo(port);
+            cells(setup, "CREATE TABLE t(id bigint primary key, v bigint not null, pad text not null)", []);
+            setup.dispose();
+
+            let loader = sessionAt(port);
+            loader.raw.st.timeout(10000)!;
+            expect(rawQuery(loader.raw, "BEGIN")).toBe("C BEGIN\nZ\n");
+            sendQuery(loader.raw, "COPY t FROM STDIN");
+            expect(waitCopyIn(loader.raw)).toBe(true);
+            sendCopyChunk(loader.raw, makeTsv(1, 20000, "eeeeeeeeeeeeeeee"));
+            sendCopyDone(loader.raw);
+            expect(rawRead(loader.raw)).toBe("C COPY 20000\nZ\n");
+
+            armGate(during2);
+            sendQuery(loader.raw, "COMMIT");
+            expect(waitGate(during2)).toBe(true);
+            sendCancel(port, loader.key);
+            Task.sleep(25);
+            releaseGate(during2);
+            expect(rawReadStatus(loader.raw)).toBe("C COMMIT\nZ I\n");
+            loader.raw.st.dispose();
+        } finally {
+            releaseGate(before2); releaseGate(during2); releaseGate(after2);
+            Task.cancel(s2.task); Task.ended(s2.task);
+        }
+        const r2 = startedWith({ ...defaultOptions(at2.path), threads: 1, synchronousCommit: false });
+        try {
+            const check = connectTo(r2.port);
+            expect(cells(check, "SELECT count(*) FROM t", [])).toBe("20000\n");
+            check.dispose();
+        } finally { Task.cancel(r2.task); Task.ended(r2.task); }
+    });
+
+    it("routes partitioned COPY, counts n_tup_ins, and cleans up staged COMMIT serialization conflict", () => {
+        const at = scratch();
+        const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+        try {
+            const port = s.port;
+            const c = connectTo(port);
+            cells(c, "CREATE TABLE p(id bigint primary key, v bigint) PARTITION BY RANGE (id)", []);
+            cells(c, "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (1) TO (100)", []);
+            cells(c, "CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (100) TO (200)", []);
+            cells(c, "CREATE TABLE t(id bigint primary key, v bigint not null, pad text not null)", []);
+
+            // 1. Partitioned table COPY must still route rows into p1 and p2 (never bypass routeRows).
+            let pc = sessionAt(port);
+            sendQuery(pc.raw, "COPY p FROM STDIN");
+            expect(waitCopyIn(pc.raw)).toBe(true);
+            sendCopyChunk(pc.raw, utf8("10\t1\n150\t2\n"));
+            sendCopyDone(pc.raw);
+            expect(rawReadStatus(pc.raw)).toBe("C COPY 2\nZ I\n");
+            pc.raw.st.dispose();
+            expect(cells(c, "SELECT count(*) FROM p1", [])).toBe("1\n");
+            expect(cells(c, "SELECT count(*) FROM p2", [])).toBe("1\n");
+
+            // 2. Stepped COPY must increment n_tup_ins (not n_tup_del).
+            let sc = sessionAt(port);
+            sendQuery(sc.raw, "COPY t FROM STDIN");
+            expect(waitCopyIn(sc.raw)).toBe(true);
+            sendCopyChunk(sc.raw, makeTsv(1, 5000, "ffffffffffffffff"));
+            sendCopyDone(sc.raw);
+            expect(rawReadStatus(sc.raw)).toBe("C COPY 5000\nZ I\n");
+            sc.raw.st.dispose();
+            expect(cells(c, "SELECT n_tup_ins, n_tup_del FROM pg_stat_user_tables WHERE relname = 't'", [])).toBe("5000|0\n");
+
+            // 3. Explicit BEGIN; COPY; concurrent write to t; COMMIT -> serialization error 40001, idle I, clean drop.
+            let tx = sessionAt(port);
+            expect(rawQuery(tx.raw, "BEGIN")).toBe("C BEGIN\nZ\n");
+            sendQuery(tx.raw, "COPY t FROM STDIN");
+            expect(waitCopyIn(tx.raw)).toBe(true);
+            sendCopyChunk(tx.raw, makeTsv(10001, 5000, "gggggggggggggggg"));
+            sendCopyDone(tx.raw);
+            expect(rawReadStatus(tx.raw)).toBe("C COPY 5000\nZ T\n");
+            // Another session modifies t before tx commits -> prepareStagedCommitWithContext fails with conflict.
+            cells(c, "INSERT INTO t VALUES (99999, 1, 'conflict')", []);
+            sendQuery(tx.raw, "COMMIT");
+            expect(rawReadStatus(tx.raw)).toBe("E 40001\nZ I\n");
+            tx.raw.st.dispose();
+
+            expect(cells(c, "SELECT count(*) FROM t", [])).toBe("5001\n");
+            c.dispose();
+        } finally {
+            Task.cancel(s.task);
+            Task.ended(s.task);
+        }
+    });
+
+    it("recovers atomically after SIGKILL mid-COPY", () => {
+        const at = scratch();
+        at.dir.makeDir("data")!;
+        at.dir.makeDir("run")!;
+        const program = vokdb(at.path);
+        const args = ["--bind", "none", "--socket", `${at.path}/run`, "--dir", `${at.path}/data`, "--threads", "1"];
+        let first = spawnServer(program, args);
+        let c = overSocket(`${at.path}/run`)!;
+        expect(rawQuery(c, "CREATE TABLE t(id bigint primary key, v bigint not null, pad text not null)"))
+            .toBe("C CREATE TABLE\nZ\n");
+        let chunks: Vec<bytes> = [];
+        for (const b of range(0, 10)) {
+            chunks.push(makeTsv(b * 30000 + 1, 30000, "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
+        }
+        sendQuery(c, "COPY t FROM STDIN");
+        expect(waitCopyIn(c)).toBe(true);
+        for (const chunk of chunks) { sendCopyChunk(c, chunk); }
+        sendCopyDone(c);
+        Task.sleep(30);
+        first.kill(9)!;
+        first.wait()!;
+        first.dispose();
+        c.st.dispose();
+
+        let again = spawnServer(program, args);
+        let c2 = overSocket(`${at.path}/run`)!;
+        // Either 0 rows (killed before WAL seal) or all 300,000 rows (killed after WAL seal), never partial.
+        const r0 = rawQuery(c2, "SELECT 1 FROM t LIMIT 1");
+        let ok = false;
+        if (r0 === "C SELECT 0\nZ\n") {
+            ok = true;
+        } else {
+            expect(rawQuery(c2, "SELECT 1 FROM (SELECT count(*) AS n FROM t) x WHERE n = 300000")).toBe("C SELECT 1\nZ\n");
+            ok = true;
+        }
+        c2.st.dispose();
+        again.kill(15)!;
+        again.wait()!;
+        again.dispose();
+        expect(ok).toBe(true);
+    });
+
+    it("cancels copy_batch and COPY FROM file cleanly without wedging s.rewriting or crashing, and aborts explicit tx on file open error", () => {
+        const at = scratch();
+        at.dir.makeDir("files")!;
+        const filesDir = sys.directory(`${at.path}/files`)!;
+        let pad = "";
+        for (const i of range(0, 200)) { pad += "q"; }
+        // 1.4M compact rows (>10 * CHUNK_ROWS) guarantees >RUN_SYNCS (8) run files so COPY FROM file pauses on
+        // PendingSyncWait (before WAL seal) while segSync is held, making cancel before seal 100% deterministic.
+        let fileData = b"";
+        for (const b of range(0, 14)) {
+            fileData += makeTsv(b * 100000 + 1, 100000, "a");
+            Task.pause();
+        }
+        filesDir.writeFile("cancel.tsv", fileData)!;
+        filesDir.dispose();
+
+        const logSync = syncGate(); const segSync = syncGate(); const seal = syncGate();
+        const link: DiskLink = { logSync, segSync, seal } satisfies SyncProbeLink;
+        const s = startedWith({
+            ...defaultOptions(at.path), files: `${at.path}/files`, threads: 1, synchronousCommit: true, disk: link
+        });
+        try {
+            const port = s.port;
+            const steady = connectTo(port);
+            cells(steady, "CREATE TABLE t(id bigint primary key, v bigint not null, pad text not null)", []);
+            cells(steady, "CREATE TABLE other(id bigint primary key, v bigint not null)", []);
+
+            // 1. Cancel during streaming copy_batch while seg- sync is held: must abort cleanly without wedging s.rewriting.
+            // Use 26 chunks (~111 MiB, >3x COPY_BATCH) so copy_batch stages >2 builds and triggers runFile -> seg- sync while active.
+            let chunks: Vec<bytes> = [];
+            for (const b of range(0, 26)) {
+                chunks.push(makeTsv(b * 20000 + 1, 20000, pad));
+                if (b % 4 === 3) { Task.pause(); }
+            }
+            let loader = sessionAt(port);
+            loader.raw.st.timeout(15000)!;
+            sendQuery(loader.raw, "COPY t FROM STDIN");
+            expect(waitCopyIn(loader.raw)).toBe(true);
+            armGate(segSync);
+            const feeder = Task.spawn((): void => {
+                for (const c of chunks) {
+                    let m = b"d"; writeU32BE(m, u64(c.length + 4)); m += c;
+                    try { loader.raw.st.write(m); } catch { return; }
+                }
+            });
+            expect(waitGate(segSync)).toBe(true);
+            sendCancel(port, loader.key);
+            Task.sleep(80);
+            releaseGate(segSync);
+            Task.join(feeder);
+            const cancelStatus = rawReadStatus(loader.raw);
+            expect(cancelStatus).toBe("E 57014\nZ I\n");
+            loader.raw.st.dispose();
+
+            // Conflicting writer + CHECKPOINT must succeed immediately (s.rewriting cleared, s.e.changing === 0).
+            expect(cells(steady, "INSERT INTO other VALUES (1, 10)", [])).toBe("");
+            expect(cells(steady, "CHECKPOINT", [])).toBe("");
+
+            // 2. Cancel during COPY FROM 'cancel.tsv' while seg- sync is held: must not crash/reopen engine.
+            let fl = sessionAt(port);
+            fl.raw.st.timeout(15000)!;
+            armGate(segSync);
+            sendQuery(fl.raw, "COPY t FROM 'cancel.tsv'");
+            expect(waitGate(segSync)).toBe(true);
+            sendCancel(port, fl.key);
+            Task.sleep(80);
+            releaseGate(segSync);
+            expect(rawReadStatus(fl.raw)).toBe("E 57014\nZ I\n");
+            fl.raw.st.dispose();
+
+            // Standing connection must still be alive (no reopenEngine) and writes + CHECKPOINT work.
+            expect(cells(steady, "INSERT INTO other VALUES (2, 20)", [])).toBe("");
+            expect(cells(steady, "CHECKPOINT", [])).toBe("");
+            expect(cells(steady, "SELECT count(*) FROM other", [])).toBe("2\n");
+
+            // 3. COPY FROM 'missing.tsv' inside BEGIN must mark transaction aborted (Z E).
+            let tx = sessionAt(port);
+            sendQuery(tx.raw, "BEGIN");
+            expect(rawReadStatus(tx.raw)).toBe("C BEGIN\nZ T\n");
+            sendQuery(tx.raw, "COPY t FROM 'missing.tsv'");
+            const miss = rawReadStatus(tx.raw);
+            expect(miss.endsWith("Z E\n")).toBe(true);
+            sendQuery(tx.raw, "ROLLBACK");
+            expect(rawReadStatus(tx.raw)).toBe("C ROLLBACK\nZ I\n");
+            tx.raw.st.dispose();
+            steady.dispose();
+        } finally {
+            releaseGate(logSync); releaseGate(segSync); releaseGate(seal);
+            Task.cancel(s.task); Task.ended(s.task);
+        }
+    });
+
+    it("enforces INSERT privileges, RLS, role GUCs, post-REVOKE, and temp PREPARE restriction on first-statement COPY", () => {
+        const at = scratch();
+        const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+        try {
+            const port = s.port;
+            const su = connectTo(port);
+            cells(su, "CREATE ROLE u_nopriv LOGIN", []);
+            cells(su, "CREATE ROLE u_rls LOGIN", []);
+            cells(su, "CREATE ROLE u_ro LOGIN", []);
+            expect(cells(su, "ALTER ROLE u_ro SET default_transaction_read_only = on", [])).toBe("");
+            cells(su, "CREATE TABLE plain(id bigint primary key, v bigint not null)", []);
+            cells(su, "CREATE TABLE sec(id bigint primary key, v bigint not null)", []);
+            cells(su, "GRANT INSERT, SELECT ON plain TO u_rls, u_ro", []);
+            cells(su, "GRANT INSERT, SELECT ON sec TO u_rls", []);
+            cells(su, "ALTER TABLE sec ENABLE ROW LEVEL SECURITY", []);
+            cells(su, "ALTER TABLE sec FORCE ROW LEVEL SECURITY", []);
+            cells(su, "CREATE POLICY sec_pos ON sec FOR INSERT TO u_rls WITH CHECK (v > 0)", []);
+
+            // 1. Fresh non-superuser connection with no INSERT privilege: first statement COPY must fail with 42501.
+            let np = sessionAs(port, "u_nopriv");
+            sendQuery(np.raw, "COPY plain FROM STDIN");
+            expect(rawReadStatus(np.raw)).toBe("E 42501\nZ I\n");
+            np.raw.st.dispose();
+
+            // 2. Fresh non-superuser connection with RLS: first statement COPY violating policy must fail with 42501.
+            let rls = sessionAs(port, "u_rls");
+            sendQuery(rls.raw, "COPY sec FROM STDIN");
+            expect(waitCopyIn(rls.raw)).toBe(true);
+            sendCopyChunk(rls.raw, utf8("1\t-5\n"));
+            sendCopyDone(rls.raw);
+            expect(rawReadStatus(rls.raw)).toBe("E 42501\nZ I\n");
+            expect(cells(su, "SELECT count(*) FROM sec", [])).toBe("0\n");
+
+            // Valid row passes RLS.
+            sendQuery(rls.raw, "COPY sec FROM STDIN");
+            expect(waitCopyIn(rls.raw)).toBe(true);
+            sendCopyChunk(rls.raw, utf8("1\t5\n"));
+            sendCopyDone(rls.raw);
+            expect(rawReadStatus(rls.raw)).toBe("C COPY 1\nZ I\n");
+            expect(cells(su, "SELECT count(*) FROM sec", [])).toBe("1\n");
+
+            // 3. REVOKE INSERT on existing connection must take effect on next COPY.
+            cells(su, "REVOKE INSERT ON plain FROM u_rls", []);
+            sendQuery(rls.raw, "COPY plain FROM STDIN");
+            expect(rawReadStatus(rls.raw)).toBe("E 42501\nZ I\n");
+            rls.raw.st.dispose();
+
+            // 4. Fresh connection with ALTER ROLE ... SET default_transaction_read_only = on must reject first-statement COPY.
+            let ro = sessionAs(port, "u_ro");
+            sendQuery(ro.raw, "COPY plain FROM STDIN");
+            expect(waitCopyIn(ro.raw)).toBe(true);
+            sendCopyChunk(ro.raw, utf8("2\t10\n"));
+            sendCopyDone(ro.raw);
+            expect(rawReadStatus(ro.raw)).toBe("E 25006\nZ I\n");
+            ro.raw.st.dispose();
+
+            // 5. Explicit BEGIN + COPY into temp table must block PREPARE TRANSACTION with 0A000.
+            let tmp = sessionAt(port);
+            sendQuery(tmp.raw, "BEGIN");
+            expect(rawReadStatus(tmp.raw)).toBe("C BEGIN\nZ T\n");
+            sendQuery(tmp.raw, "CREATE TEMP TABLE t_tmp(id bigint primary key, v bigint not null)");
+            expect(rawReadStatus(tmp.raw)).toBe("C CREATE TABLE\nZ T\n");
+            sendQuery(tmp.raw, "COPY t_tmp FROM STDIN");
+            expect(waitCopyIn(tmp.raw)).toBe(true);
+            sendCopyChunk(tmp.raw, utf8("1\t1\n2\t2\n"));
+            sendCopyDone(tmp.raw);
+            expect(rawReadStatus(tmp.raw)).toBe("C COPY 2\nZ T\n");
+            sendQuery(tmp.raw, "PREPARE TRANSACTION 'g_copy_temp'");
+            expect(rawReadStatus(tmp.raw)).toBe("E 0A000\nZ I\n");
+            tmp.raw.st.dispose();
+            su.dispose();
+        } finally {
+            Task.cancel(s.task); Task.ended(s.task);
+        }
+    });
+
+    it("preserves CopyInput carry and ahead rows on mid-stream fallback and releases opLease on staged COMMIT", () => {
+        const at = scratch();
+        const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+        try {
+            const port = s.port;
+            const su = connectTo(port);
+            cells(su, "CREATE TABLE t(id bigint primary key, v bigint not null, pad text not null)", []);
+            cells(su, "CREATE TABLE t2(id bigint primary key, v bigint not null)", []);
+            cells(su, "CREATE TABLE other(id bigint primary key, v bigint not null)", []);
+            cells(su, "INSERT INTO t VALUES (0, 0, 'seed')", []);
+
+            // 1. Streaming COPY >32 MiB (~36.5 MiB) triggers copy_batch (producing carry/ahead), then foreign row lock
+            // forces CopyDone onto runCopyDoneFallback -> insertRowPath: zero rows may be lost.
+            let pad = "";
+            for (const i of range(0, 200)) { pad += "c"; }
+            let chunks: Vec<bytes> = [];
+            for (const b of range(0, 17)) { chunks.push(makeTsv(b * 10000 + 1, 10000, pad)); }
+            let loader = sessionAt(port);
+            loader.raw.st.timeout(30000)!;
+            sendQuery(loader.raw, "COPY t FROM STDIN");
+            expect(waitCopyIn(loader.raw)).toBe(true);
+            for (const c of chunks) { sendCopyChunk(loader.raw, c); }
+            Task.sleep(150);
+
+            // Acquire a row lock on t so CopyDone cannot open ChunkedTx and must take runCopyDoneFallback.
+            let locker = sessionAt(port);
+            expect(rawQuery(locker.raw, "BEGIN")).toBe("C BEGIN\nZ\n");
+            expect(rawQuery(locker.raw, "SELECT id FROM t WHERE id = 0 FOR UPDATE")).toBe("C SELECT 1\nZ\n");
+
+            sendCopyChunk(loader.raw, makeTsv(170001, 100, pad));
+            sendCopyDone(loader.raw);
+            expect(rawReadStatus(loader.raw)).toBe("C COPY 170100\nZ I\n");
+            loader.raw.st.dispose();
+            expect(rawQuery(locker.raw, "ROLLBACK")).toBe("C ROLLBACK\nZ\n");
+            locker.raw.st.dispose();
+            expect(cells(su, "SELECT count(*), min(id), max(id) FROM t", [])).toBe("170101|0|170100\n");
+
+            // 2. Staged COMMIT with putsElsewhere and TRUNCATE must commit and release opLease cleanly across cycles.
+            let sc = sessionAt(port);
+            for (const r of range(1, 4)) {
+                sendQuery(sc.raw, "BEGIN");
+                expect(rawReadStatus(sc.raw)).toBe("C BEGIN\nZ T\n");
+                sendQuery(sc.raw, `INSERT INTO other VALUES (${r}, ${r * 10})`);
+                expect(rawReadStatus(sc.raw)).toBe("C INSERT 0 1\nZ T\n");
+                sendQuery(sc.raw, "COPY t2 FROM STDIN");
+                expect(waitCopyIn(sc.raw)).toBe(true);
+                sendCopyChunk(sc.raw, utf8(`${r * 100}\t${r}\n${r * 100 + 1}\t${r}\n`));
+                sendCopyDone(sc.raw);
+                expect(rawReadStatus(sc.raw)).toBe("C COPY 2\nZ T\n");
+                sendQuery(sc.raw, "COMMIT");
+                expect(rawReadStatus(sc.raw)).toBe("C COMMIT\nZ I\n");
+            }
+            sendQuery(sc.raw, "BEGIN");
+            expect(rawReadStatus(sc.raw)).toBe("C BEGIN\nZ T\n");
+            sendQuery(sc.raw, "TRUNCATE t2");
+            expect(rawReadStatus(sc.raw)).toBe("C TRUNCATE TABLE\nZ T\n");
+            sendQuery(sc.raw, "COPY t2 FROM STDIN");
+            expect(waitCopyIn(sc.raw)).toBe(true);
+            sendCopyChunk(sc.raw, utf8("1\t99\n2\t100\n"));
+            sendCopyDone(sc.raw);
+            expect(rawReadStatus(sc.raw)).toBe("C COPY 2\nZ T\n");
+            sendQuery(sc.raw, "COMMIT");
+            expect(rawReadStatus(sc.raw)).toBe("C COMMIT\nZ I\n");
+            sc.raw.st.dispose();
+
+            expect(cells(su, "SELECT count(*) FROM t2", [])).toBe("2\n");
+            expect(cells(su, "SELECT count(*) FROM other", [])).toBe("3\n");
+            su.dispose();
+        } finally {
+            Task.cancel(s.task); Task.ended(s.task);
+        }
+    });
+
+    it("serializes COPY around in-flight LogSync, steps prepared COMMIT off-loop, and keeps loop responsive during >8 run syncs", () => {
+        const at = scratch();
+        const logSync = syncGate(); const segSync = syncGate(); const seal = syncGate();
+        const link: DiskLink = { logSync, segSync, seal } satisfies SyncProbeLink;
+        const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: true, disk: link });
+        try {
+            const port = s.port;
+            const setup = connectTo(port);
+            cells(setup, "CREATE TABLE t(id bigint primary key, v bigint not null, pad text not null)", []);
+            cells(setup, "CREATE TABLE other(id bigint primary key, v bigint not null)", []);
+            cells(setup, "INSERT INTO other VALUES (1, 11)", []);
+            setup.dispose();
+
+            // 1. Hold normal commit's LogSync (syncPending) while COPY starts: COPY parks cleanly and both commit.
+            // Open an explicit transaction on a second connection so syncHere() is false and submitSync runs off-loop.
+            const idle = connectTo(port);
+            cells(idle, "BEGIN", []);
+            armGate(logSync);
+            const normalWriter = Task.spawn((): string => {
+                let w = sessionAt(port);
+                w.raw.st.timeout(10000)!;
+                const res = rawQuery(w.raw, "INSERT INTO other VALUES (2, 22)");
+                w.raw.st.dispose();
+                return res;
+            });
+            expect(waitGate(logSync)).toBe(true);
+            const copyTask = Task.spawn((): string => {
+                let c = sessionAt(port);
+                c.raw.st.timeout(10000)!;
+                sendQuery(c.raw, "COPY t FROM STDIN");
+                if (!waitCopyIn(c.raw)) { c.raw.st.dispose(); return "NO_COPY"; }
+                sendCopyChunk(c.raw, makeTsv(1, 5000, "ssssssssssssssss"));
+                sendCopyDone(c.raw);
+                const r = rawRead(c.raw);
+                c.raw.st.dispose();
+                return r;
+            });
+            Task.sleep(40);
+            releaseGate(logSync);
+            expect(Task.join(normalWriter)!).toBe("C INSERT 0 1\nZ\n");
+            expect(Task.join(copyTask)!).toBe("C COPY 5000\nZ\n");
+            idle.dispose();
+
+            // 2. Prepared COMMIT (extended protocol hitting plainUnit) must route through StagedCommitStep off-loop seal.
+            let ext = sessionAt(port);
+            ext.raw.st.timeout(10000)!;
+            expect(rawQuery(ext.raw, "BEGIN")).toBe("C BEGIN\nZ\n");
+            sendQuery(ext.raw, "COPY t FROM STDIN");
+            expect(waitCopyIn(ext.raw)).toBe(true);
+            sendCopyChunk(ext.raw, makeTsv(10001, 5000, "pppppppppppppppp"));
+            sendCopyDone(ext.raw);
+            expect(rawReadStatus(ext.raw)).toBe("C COPY 5000\nZ T\n");
+            sendParseSync(ext.raw, "c1", "COMMIT");
+            expect(rawReadStatus(ext.raw)).toBe("Z T\n");
+            armGate(seal);
+            sendBindExecSync(ext.raw, "c1");
+            expect(waitGate(seal)).toBe(true);
+            const answeredSeal = probeSelect(port, "SELECT v FROM other WHERE id = 2");
+            releaseGate(seal);
+            expect(answeredSeal).toBe("C SELECT 1\nZ\n");
+            expect(rawReadStatus(ext.raw)).toBe("C COMMIT\nZ I\n");
+            ext.raw.st.dispose();
+
+            // 3. Large COPY (>8 runs -> hits takeGroupSyncWait off-loop) must keep serving readers while seg- sync is held.
+            let pad = "";
+            for (const i of range(0, 200)) { pad += "r"; }
+            let big = sessionAt(port);
+            big.raw.st.timeout(20000)!;
+            sendQuery(big.raw, "COPY t FROM STDIN");
+            expect(waitCopyIn(big.raw)).toBe(true);
+            armGate(segSync);
+            const bigSender = Task.spawn((): void => {
+                for (const b of range(0, 12)) { sendCopyChunk(big.raw, makeTsv(20001 + b * 6000, 6000, pad)); }
+                sendCopyDone(big.raw);
+            });
+            expect(waitGate(segSync)).toBe(true);
+            // Sleep briefly so COPY reaches PendingSyncWait on the 9th run; another session must still read immediately.
+            Task.sleep(50);
+            const answeredRun = probeSelect(port, "SELECT v FROM other WHERE id = 1");
+            releaseGate(segSync);
+            Task.join(bigSender);
+            expect(answeredRun).toBe("C SELECT 1\nZ\n");
+            expect(rawReadStatus(big.raw)).toBe("C COPY 72000\nZ I\n");
+            big.raw.st.dispose();
+        } finally {
+            releaseGate(logSync); releaseGate(segSync); releaseGate(seal);
+            Task.cancel(s.task); Task.ended(s.task);
+        }
+
+        const s2 = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+        try {
+            const check = connectTo(s2.port);
+            expect(cells(check, "SELECT count(*) FROM t", [])).toBe("82000\n");
+            expect(cells(check, "SELECT count(*) FROM other", [])).toBe("2\n");
+            check.dispose();
+        } finally {
+            Task.cancel(s2.task); Task.ended(s2.task);
+        }
+    });
+});
