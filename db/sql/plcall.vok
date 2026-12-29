@@ -3,14 +3,15 @@
 
 // Procedural code: query loops, calls and dynamic SQL.
 import {Value} from "@vok/model/value";
-import {Engine, StorageContext} from "../core/engine.vok";
+import {Engine} from "../core/engine.vok";
 import {DbError, dbError, ErrorKind} from "@vok/model/error";
 import {Expr, Statement, expr, select, statement} from "@vok/model/sql/ast";
 import {asInt, asText, arraySlices, arrayShape, isArrayType} from "@vok/model/sql/types/types";
 import {overdue} from "./exec/vm.vok";
 import {Rows} from "@vok/model/sql/batch";
 import {StatementBacking} from "./exec/stored.vok";
-import {Conn, PlVar, PlRun, recordVar, scalarVar, Cursor, noRows} from "./conn.vok";
+import {Conn, PlVar, PlRun, recordVar, scalarVar, noRows} from "./conn.vok";
+import {I64_MAX} from "vok/math";
 import {Routine, inOnly} from "@vok/model/sql/catalog/routine";
 import {compositeColumns} from "./catalog/pgcatalog.vok";
 import {parseI64} from "vok/text";
@@ -23,15 +24,14 @@ import {recordCells} from "./functions/fnjson.vok";
 import {collCount, isColl, collRow, collSet, collSetRow, collExtend, callParts} from "./plcoll.vok";
 import {typeDef} from "./types/collpack.vok";
 import {} from "./select.vok";
+import {} from "./sessioncursor.vok";
 import {
     NORMAL,
     EXIT,
     CONTINUE,
     RETURN,
-    closeCursorRead,
     GOTO,
     coerceTo,
-    cursorMove,
     shadowing,
     portalOf,
     orderedArguments,
@@ -115,19 +115,45 @@ function Conn.plForQuery(
             if (at < 0 || run.vars[at].cursor === "") {
                 throw dbError({ kind: "missing_column" }, `cursor "${s.text}" does not exist`);
             }
-            got = self.plCursor(e, run, id, at, s.texts, backing);
+            const spec = self.plCursorSpec(e, run, id, at, s.texts, backing);
             portal = self.portalName(run, run.vars[at]);
-            let made: Cursor = { ...new Cursor(got), flags: 2, created: self.now };
-            if (!run.vars[at].cursor.startsWith("\u0002") && run.key.asciiLowerCase().includes("current of")) {
-                try {
-                    const st = self.parse(run.vars[at].cursor); if (st.length === 1 && st[0].op === "select") {
-                        const q = substStatement(st[0], run.subst(self.shared())).query[0];
-                        self.cursorKeys(e, made, q, run.args(self.shared()), backing);
-                    }
-                } catch { /* a cursor text that does not parse has no keys */ }
-            }
-            self.cursors.set(portal, made); self.listCursors();
+            self.openPortalCursor(e, portal, spec.stmt, spec.args, false, "", "", backing);
             run.vars[at].value = { kind: "text", v: portal };
+            const cur = self.cursors.get(portal);
+            cols = cur !== undefined ? cur.rows.columns : [];
+            const mark = run.vars.length;
+            let record = false;
+            if (s.target.length === 1) {
+                const tat = run.find(s.target[0]);
+                if (tat < 0 || run.vars[tat].record) {
+                    record = op === "forq";
+                    let fs: Vec<string> = [];
+                    for (const c of cols) { fs.push(c.asciiLowerCase()); }
+                    run.vars.push(recordVar(s.target[0], fs, []));
+                }
+            }
+            let code = NORMAL;
+            let anyRow = false;
+            try {
+                while (true) {
+                    overdue(self.deadline);
+                    const step = self.stepCursor(e, portal, "forward", 1, false, false, backing);
+                    if (step.rows.rows.length === 0) { break; }
+                    anyRow = true;
+                    const row = step.rows.rows[0];
+                    if (record) { run.vars[mark].values = row; }
+                    else { self.plInto(run, s.target, cols, row); }
+                    const ran = self.plRun(e, run, s.kids[0], backing);
+                    const next = loopNext(run, ran, s.label);
+                    if (next === EXIT) { break; }
+                    if (next < 0) { code = -next; break; }
+                }
+            } finally {
+                if (self.cursors.has(portal)) { self.closePortalCursor(e, portal, backing); }
+                run.vars = run.vars.slice(0, mark);
+            }
+            run.setScalar("found", { kind: "boolean", v: anyRow });
+            return code;
         } else if (s.level === "execute") {
             got = self.plDynamic(e, run, id, s.text, s.texts, false, false, backing);
         }
@@ -150,27 +176,35 @@ function Conn.plForQuery(
     for (const k of range(0, rows.length)) {
         overdue(self.deadline);
         const row = rows[k];
-        if (portal !== "") {
-            const c2 = self.cursors.get(portal);
-            if (c2 !== undefined) { let moved = c2; moved.at = k + 1; self.cursors.set(portal, moved); }
-        }
         if (record) { run.vars[mark].values = row; }
         else { self.plInto(run, s.target, cols, row); }
-        let ran: i64 = NORMAL;
-        try { ran = self.plRun(e, run, s.kids[0], backing); } catch (error) {
-            if (portal !== "") { self.cursors.delete(portal); self.listCursors(); }
-            throw error;
-        }
+        const ran = self.plRun(e, run, s.kids[0], backing);
         const next = loopNext(run, ran, s.label);
         if (next === EXIT) { break; }
         if (next < 0) { code = -next; break; }
     }
-    if (portal !== "") { self.cursors.delete(portal); self.listCursors(); }
     run.vars = run.vars.slice(0, mark);
     run.setScalar("found", { kind: "boolean", v: rows.length > 0 });
     return code;
 }
-/** OPEN, FETCH, MOVE and CLOSE of a cursor variable. */
+/** Parses dynamic SQL (`OPEN cur FOR EXECUTE text USING ...`) into one statement and its parameter values. */
+function Conn.plDynamicSpec(
+    self: mut Conn, e: mut Engine, run: PlRun, id: string, text: string, using: Vec<string>,
+    backing: mut StatementBacking
+): { stmt: Statement; args: Vec<Value>; } throws DbError {
+    const sql = self.plValue(e, run, `${id}.sql`, text, backing);
+    let args: Vec<Value> = [];
+    for (const k of range(0, using.length)) {
+        args.push(self.plValue(e, run, `${id}.using${k}`, using[k], backing));
+    }
+    let query = asText(sql);
+    if (run.language === "plsql" && args.length > 0) { query = positionalBinds(query, args.length); }
+    let stmts: Vec<Statement> = [];
+    try { stmts = self.parse(query); } catch (m) { throw syntaxError(m); }
+    if (stmts.length !== 1) { throw dbError({ kind: "syntax" }, `one statement expected: ${query}`); }
+    return { stmt: stmts[0], args: args };
+}
+/** OPEN, FETCH, MOVE and CLOSE of a cursor variable — routed through the single streaming cursor owner. */
 function Conn.plCursorStmt(
     self: mut Conn, e: mut Engine, run: mut PlRun, s: Pl, backing: mut StatementBacking
 ): i64 throws DbError {
@@ -181,13 +215,10 @@ function Conn.plCursorStmt(
     const at = run.find(s.label);
     if (at < 0) { throw dbError({ kind: "missing_column" }, `cursor "${s.label}" does not exist`); }
     if (op === "open") {
-        let got = noRows();
-        if (s.names.length > 0) { got = self.plDynamic(e, run, id, s.text, s.texts, false, false, backing); }
-        else if (s.text !== "") {
-            got = self.plSql(e, run, id, s.text, backing);
-        } else {
-            got = self.plCursor(e, run, id, at, s.texts, backing);
-        }
+        let spec: { stmt: Statement; args: Vec<Value>; };
+        if (s.names.length > 0) { spec = self.plDynamicSpec(e, run, id, s.text, s.texts, backing); }
+        else if (s.text !== "") { spec = self.plParseStmt(e, run, id, s.text, backing); }
+        else { spec = self.plCursorSpec(e, run, id, at, s.texts, backing); }
         const v = run.vars[at];
         if (v.value.isNull() && v.constant) {
             throw dbError(
@@ -195,66 +226,43 @@ function Conn.plCursorStmt(
             );
         }
         const name = self.portalName(run, v);
-        let made: Cursor = {
-            ...new Cursor(got), forward: s.level === "no scroll" || v.ty === "no scroll", flags: 2, created: self.now
-        };
-        // WHERE CURRENT OF needs the key of each row: read only when the body says it.
-        let text = s.text;
-        if (text === "" && s.names.length === 0 && !v.cursor.startsWith("\u0002")) { text = v.cursor; }
-        if (text !== "" && s.names.length === 0 && run.key.asciiLowerCase().includes("current of")) {
-            try {
-                const st = self.parse(text); if (st.length === 1 && st[0].op === "select") {
-                    const q = substStatement(st[0], run.subst(self.shared())).query[0];
-                    self.cursorKeys(e, made, q, run.args(self.shared()), backing);
-                }
-            } catch { /* a cursor text that does not parse has no keys */ }
-        }
-        self.cursors.set(name, made); self.listCursors();
+        let method = "";
+        if (s.level === "no scroll" || v.ty === "no scroll") { method = "no scroll"; }
+        else if (s.level === "scroll" || v.ty === "scroll") { method = "scroll"; }
+        self.openPortalCursor(e, name, spec.stmt, spec.args, false, method, "", backing);
         run.vars[at].value = { kind: "text", v: name };
         run.setScalar(`${s.label}%isopen`, { kind: "boolean", v: true });
         run.setScalar(`${s.label}%rowcount`, { kind: "int", v: 0 });
         return NORMAL;
     }
     const name = portalOf(run.vars[at]);
-    let c: Cursor = new Cursor(noRows());
-    const found = self.cursors.get(name);
-    if (found !== undefined) { c = found; } else {
-        throw dbError({ kind: "missing_portal" }, `cursor "${name}" does not exist`);
-    }
     if (op === "close") {
-        let curStorage: Option<StorageContext> = undefined;
-        switch (backing.kind) { case "stored": { curStorage = Option.some(backing.actor); break; } }
-        closeCursorRead(c, e, curStorage);
-        self.cursors.delete(name); self.listCursors();
+        self.closePortalCursor(e, name, backing);
         if (run.language === "plsql") { run.vars[at].value = { kind: "null" }; }
         run.setScalar(`${s.label}%isopen`, { kind: "boolean", v: false });
         return NORMAL;
     }
-    const n = c.rows.rows.length;
+    const isAll = s.text === "all";
     let count: i64 = 1;
-    if (s.text === "all") { count = n + 1; }
-    else {
+    if (!isAll) {
         const matched2 = parseI64(s.text);
         switch (matched2.kind) {
             case "ok": { const k = matched2.value; count = k; break; }
-            case "overflow": { count = n + 1; break; }
+            case "overflow": { count = I64_MAX; break; }
             case "invalid": { count = asInt(self.plValue(e, run, id, s.text, backing)); break; }
         }
     }
-    const moved = cursorMove(c.at, n, s.level, count, s.text === "all", c.forward);
-    c.at = moved.at; self.cursors.set(name, c);
-    const has = moved.rows.length > 0;
+    const step = self.stepCursor(e, name, s.level, count, isAll, op === "move", backing);
+    const has = step.rows.affected > 0;
     if (op === "fetch" && s.opts.length > 0) {
-        let got: Vec<Vec<Value>> = []; for (const k of moved.rows) { got.push(c.rows.rows[k - 1]); }
-        self.plBulk(run, s.target, c.rows.columns, got);
+        self.plBulk(run, s.target, step.rows.columns, step.rows.rows);
     } else if (has && op === "fetch") {
-        self.plInto(run, s.target, c.rows.columns, c.rows.rows[moved.rows[moved.rows.length - 1] - 1]);
+        self.plInto(run, s.target, step.rows.columns, step.rows.rows[step.rows.rows.length - 1]);
     }
     run.setScalar("found", { kind: "boolean", v: has });
     run.setScalar(`${s.label}%found`, { kind: "boolean", v: has });
     run.setScalar(`${s.label}%notfound`, { kind: "boolean", v: !has });
-    let pos = c.at; if (pos > n) { pos = n; }
-    run.setScalar(`${s.label}%rowcount`, { kind: "int", v: pos });
+    run.setScalar(`${s.label}%rowcount`, { kind: "int", v: step.pos });
     return NORMAL;
 }
 /** CALL of a procedure: its INOUT and OUT arguments go back into the variables named. */
