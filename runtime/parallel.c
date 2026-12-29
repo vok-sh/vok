@@ -112,9 +112,12 @@ enum { POSTED = 64 };
 static Work *posted[POSTED];    /* the sections pool threads may join (under `lock`) */
 static uint64_t generation;     /* sections posted so far (written under `lock`, watched without it) */
 static int64_t pool;            /* pool threads started */
-/* Under `lock`: pool threads that wait for a section, the reclaims asked of them and the answers given (reclaim_waiting). */
+/* Under `lock`: pool threads waiting for work, threads currently outside `lock` running an idle sweep, and the
+ * generation-scoped reclaim handshake (reclaim_waiting). */
 static int64_t parked;
-static uint64_t reclaims, reclaimed;
+static int64_t sweeping;
+static uint64_t reclaims;
+static int64_t reclaim_pending;
 /* Under `lock`: Task.thread work (task.c start_thread) handed to waiting pool threads, so one set of OS threads runs
  * both; a thread whose work returned comes back to the pool, and one whose work faulted exits (vok_pool_run). */
 typedef struct Job { int (*run)(void *); void *argument; struct Job *next; } Job;
@@ -132,15 +135,10 @@ static void parallel_atfork_child(void) {
     pthread_cond_init(&finished, NULL);
     pthread_cond_init(&reclaim_done_cond, NULL);
     memset(posted, 0, sizeof posted);
-    pool = 0; parked = 0; jobs = NULL; jobs_queued = 0;
-    reclaims = 0; reclaimed = 0;
+    pool = 0; parked = 0; sweeping = 0; jobs = NULL; jobs_queued = 0;
+    reclaims = 0; reclaim_pending = 0;
     __atomic_store_n(&generation, 0, __ATOMIC_RELAXED);
 }
-static void parallel_setup(void) {
-    pthread_atfork(parallel_atfork_prepare, parallel_atfork_parent, parallel_atfork_child);
-}
-#else
-static void parallel_setup(void) {}
 #endif
 /* Under `lock`: wake up to NEED parked threads without causing a thundering herd across the entire idle pool. */
 static void wake_parked(int64_t need) {
@@ -148,22 +146,51 @@ static void wake_parked(int64_t need) {
     if (need >= parked) { pthread_cond_broadcast(&wake); return; }
     for (int64_t i = 0; i < need; i++) pthread_cond_signal(&wake);
 }
-/* Over the memory limit (memory.vok reclaim): each waiting pool thread gives back what it keeps, and this waits for them, at
- * most RECLAIM_WAIT_NS, so the next measure sees it. A thread that runs a section frees into its pages as it goes. */
+/* Over the memory limit (memory.vok reclaim): each waiting pool thread gives back what it keeps, and this waits for
+ * both parked workers and workers in an idle sweep, at most RECLAIM_WAIT_NS, so the next measure sees it. A thread
+ * that runs a section frees into its pages as it goes. */
 static void reclaim_waiting(void) {
     pthread_mutex_lock(&lock);
-    if (parked > 0) {
-        uint64_t want = reclaimed + (uint64_t)parked;
+    reclaim_pending = parked + sweeping;
+    if (reclaim_pending > 0) {
         reclaims++;
-        pthread_cond_broadcast(&wake);
-        struct timespec until; clock_gettime(CLOCK_REALTIME, &until);
-        until.tv_nsec += RECLAIM_WAIT_NS; if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
-        while (reclaimed < want) {
+        if (parked > 0) pthread_cond_broadcast(&wake);
+        struct timespec until;
+        int has_time = clock_gettime(CLOCK_REALTIME, &until) == 0;
+        if (has_time) {
+            until.tv_nsec += RECLAIM_WAIT_NS;
+            if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
+        }
+        while (reclaim_pending > 0) {
+            if (!has_time) break;
             int r = pthread_cond_timedwait(&reclaim_done_cond, &lock, &until);
             if (r != 0 && r != EINTR) break;
         }
     }
     pthread_mutex_unlock(&lock);
+}
+static void parallel_setup(void) {
+#ifndef _WIN32
+    pthread_atfork(parallel_atfork_prepare, parallel_atfork_parent, parallel_atfork_child);
+#endif
+    __atomic_store_n(&vok_memory_reclaim_waiting, reclaim_waiting, __ATOMIC_RELEASE);
+}
+/* Under `lock`: keep the worker in the reclaim snapshot from the start of its sweep until it can park again. */
+static int sweep_idle(int all, uint64_t asked) {
+    int has_pages;
+    uint64_t handled;
+    sweeping++;
+    do {
+        handled = reclaims;
+        pthread_mutex_unlock(&lock);
+        has_pages = vok_memory_idle(all);
+        pthread_mutex_lock(&lock);
+        /* A request arriving during a sweep may follow frees this sweep already missed. */
+        all = 1;
+    } while (handled != reclaims);
+    sweeping--;
+    if (handled != asked && --reclaim_pending == 0) pthread_cond_signal(&reclaim_done_cond);
+    return has_pages;
 }
 /* The fault report of FROM (its frames, lines and innermost arguments) into TO. */
 static void traced(Vok_Context *to, const Vok_Context *from) {
@@ -239,54 +266,83 @@ static int64_t posted_demand(void) {
     const int64_t cap = vok_cpus();
     return demand > cap ? cap : demand;
 }
-/* Under `lock`, which it holds again on return: JOB on this thread, outside the pool's count meanwhile; 0 when its
- * work faulted and the thread must exit. */
+/* Under `lock`, which it holds again on return: JOB on this thread, outside the pool's count meanwhile; -1 when its
+ * work faulted and the thread must exit, else 1/0 for whether this thread still owns slab pages after idle flush. */
 static int run_job(Job *job) {
     pool--;
     pthread_mutex_unlock(&lock);
     int ended = job->run(job->argument); free(job);
-    if (ended) return 0;
-    vok_memory_idle(1);
-    pthread_mutex_lock(&lock); pool++;
-    return 1;
+    pthread_mutex_lock(&lock);
+    if (ended) return -1;
+    int has_pages = sweep_idle(1, reclaims);
+    pool++;
+    return has_pages;
 }
-static void pool_loop(uint64_t seen) {
+static void pool_loop(uint64_t seen, int has_pages) {
     int did_work = 0;
+    int idle_sweeps = 0;
     for (;;) {
         /* Never let a long-lived Task.thread job take the last pool thread while posted parallel work awaits one:
          * a parked listening caller waiting on work->signal would deadlock forever if that Task.thread waits on it. */
         if (jobs && (pool > 1 || posted_demand() == 0)) {
             Job *job = jobs; jobs = job->next; jobs_queued--;
-            if (!run_job(job)) return;
+            int job_pages = run_job(job);
+            if (job_pages < 0) return;
             did_work = 0;
+            has_pages = job_pages;
+            idle_sweeps = 0;
             seen = __atomic_load_n(&generation, __ATOMIC_RELAXED); continue;
         }
         Work *work = joinable();
         if (!work) {
             if (did_work && __atomic_load_n(&generation, __ATOMIC_ACQUIRE) == seen) {
-                pthread_mutex_unlock(&lock);
+                uint64_t asked = reclaims;
+                int all = 0;
                 int64_t until = atomic_load_explicit(&section_gap, memory_order_relaxed) < SPIN_NS ? vok_clock_ns() + SPIN_NS : 0;
-                for (int turn = 1; until && __atomic_load_n(&generation, __ATOMIC_ACQUIRE) == seen; turn++) {
-                    RELAX();
-                    if ((turn & 255) == 0 && vok_clock_ns() >= until) break;
+                if (until) {
+                    sweeping++;
+                    pthread_mutex_unlock(&lock);
+                    for (int turn = 1; __atomic_load_n(&generation, __ATOMIC_ACQUIRE) == seen; turn++) {
+                        RELAX();
+                        if ((turn & 255) == 0 && vok_clock_ns() >= until) break;
+                    }
+                    pthread_mutex_lock(&lock);
+                    sweeping--;
+                    if (reclaims != asked) all = 1;
                 }
-                vok_memory_idle(0);
-                pthread_mutex_lock(&lock);
+                has_pages = sweep_idle(all, asked);
+                idle_sweeps = 0;
             }
             did_work = 0;
             while (__atomic_load_n(&generation, __ATOMIC_RELAXED) == seen && !jobs) {
                 uint64_t asked = reclaims;
+                int timed_out = 0;
+                struct timespec until;
+                int wait_timed = has_pages != 0 && clock_gettime(CLOCK_REALTIME, &until) == 0;
+                if (wait_timed) {
+                    until.tv_sec += idle_sweeps == 0 ? 1 : 5;
+                }
                 parked++;
-                while (__atomic_load_n(&generation, __ATOMIC_RELAXED) == seen && reclaims == asked && !jobs) pthread_cond_wait(&wake, &lock);
+                while (__atomic_load_n(&generation, __ATOMIC_RELAXED) == seen && reclaims == asked && !jobs) {
+                    if (wait_timed) {
+                        int r = pthread_cond_timedwait(&wake, &lock, &until);
+                        if (r == ETIMEDOUT) { timed_out = 1; break; }
+                        if (r != 0 && r != EINTR) { wait_timed = 0; }
+                    } else {
+                        pthread_cond_wait(&wake, &lock);
+                    }
+                }
                 parked--;
-                if (reclaims == asked) break;
-                pthread_mutex_unlock(&lock); vok_memory_idle(1); pthread_mutex_lock(&lock);
-                reclaimed++; pthread_cond_broadcast(&reclaim_done_cond);
+                if (reclaims == asked && !timed_out) break;
+                has_pages = sweep_idle(1, asked);
+                idle_sweeps = 1;
             }
             seen = __atomic_load_n(&generation, __ATOMIC_RELAXED);
             continue;
         }
         did_work = 1;
+        has_pages = 1;
+        idle_sweeps = 0;
         work->active++;
         const uint64_t joined = __atomic_load_n(&generation, __ATOMIC_RELAXED);
         seen = joined;
@@ -321,7 +377,7 @@ static void *pool_main(void *before) {
     vok_signal_stack();
     vok_profile_thread();
     pthread_mutex_lock(&lock);
-    pool_loop((uint64_t)(uintptr_t)before);
+    pool_loop((uint64_t)(uintptr_t)before, 0);
     pthread_mutex_unlock(&lock);
     return NULL;
 }
@@ -331,13 +387,13 @@ static void *job_main(void *first) {
     Job *job = first;
     int ended = job->run(job->argument); free(job);
     if (ended) return NULL;
-    vok_memory_idle(1);
     const int64_t max_idle = vok_cpus() * 2;
     pthread_mutex_lock(&lock);
     /* Keep finished Task.thread workers up to a bounded cap so thread bursts reuse threads without bloating the pool forever. */
     if (pool < max_idle || jobs || posted_demand() > 0) {
         pool++;
-        pool_loop(__atomic_load_n(&generation, __ATOMIC_RELAXED));
+        int has_pages = sweep_idle(1, reclaims);
+        pool_loop(__atomic_load_n(&generation, __ATOMIC_RELAXED), has_pages);
     }
     pthread_mutex_unlock(&lock);
     return NULL;
@@ -487,7 +543,6 @@ int32_t vok_parallel(Vok_Context *ctx, Vok_ParallelRun run, void *shared, int64_
     }
     if (!alone) {
         int64_t cpus = vok_cpus(), threads = cpus < count ? cpus : count;
-        __atomic_store_n(&vok_memory_reclaim_waiting, reclaim_waiting, __ATOMIC_RELEASE);
         /* The pool grows to what every posted section wants together, up to one thread per CPU (all cpus when the
          * caller suspends, else cpus - 1 since the caller runs indexes too). */
         int64_t max_pool = signal ? cpus : cpus - 1;

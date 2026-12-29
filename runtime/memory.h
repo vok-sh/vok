@@ -110,8 +110,9 @@ void vok_block_free_small(void *block, int64_t index);
 void vok_block_free_small_batch(int64_t page, int64_t head, int64_t tail, int64_t count, int64_t index);
 void *vok_block_resize(void *block, uint64_t old, uint64_t size);
 /* Before a thread waits: the blocks other threads freed into its inbox go back to its pages, and its empty pages go
- * back to the system, all of them when ALL (the thread may sleep long), else those empty for IDLE_MS. */
-void vok_memory_idle(int all);
+ * back to the system, all of them when ALL (the thread may sleep long), else those empty for IDLE_MS. Returns nonzero
+ * while this thread still owns slab pages (which other threads may still hold blocks in and free later). */
+int vok_memory_idle(int all);
 /* Set by the Task.parallel pool once it has threads (parallel.c): over the limit, the allocator asks the threads that wait for a
  * section to give back what they keep (vok_memory_idle(1)) and waits until they did. */
 extern void (*vok_memory_reclaim_waiting)(void);
