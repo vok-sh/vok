@@ -11,11 +11,11 @@ import * as Pty from "vok/pty";
 import {Listener, Stream, isWindows} from "vok/system";
 import * as Task from "vok/task";
 import * as Text from "vok/text";
-import {cleanSessionTitle, hostShell, launchedCommand, validSessionId} from "./engine.vok";
+import {KeeperEngine, PtyDriver, PtyLaunchReq, cleanSessionTitle, hostShell, launchedCommand, validSessionId} from "./engine.vok";
 import {bindEndpoint, launchDetachedScoped, probeEndpoint, validateSocketPath} from "./keeper.vok";
 import {
     DEFAULT_SCROLLBACK_CAP, FRAME_CONTROL, FRAME_DATA, FRAME_INPUT, FRAME_RESIZE, RingBuffer, WireFrame,
-    decodeResizePayload, encodeDataPayload, encodeResizePayload, newRingBuffer, readFrame, writeFrame
+    decodeResizePayload, decodeStreamEvent, encodeDataPayload, encodeResizePayload, newRingBuffer, readFrame, writeFrame
 } from "./state.vok";
 
 const DEFAULT_EXITED_GRACE_MS: i64 = 60000;
@@ -278,4 +278,112 @@ export function holdFromCli(ctx: Cli.Context): i64 {
     const raw = ctx.text("spec-b64");
     if (raw.trim() === "") { sys.printError("holder: --spec-b64 is required"); return 2; }
     try { return serveHolderForever(decodeHolderSpec(raw)); } catch (why) { sys.printError(why); return 2; }
+}
+
+function openHolderSession(
+    engine: KeeperEngine, sock: string, metaPath: string,
+    onData: (chunk: bytes) => void, onExit: (code: i64) => void
+): { status: HolderStatus; driver: PtyDriver; } throws string {
+    const ready = Task.channel<{ status: Option<HolderStatus>; driver: Option<PtyDriver>; err: string; }>(1).lasting();
+    void engine.spawnBg((): void => {
+        let connOpt: Option<HolderConn> = undefined;
+        try { connOpt = connectHolder(sock, 0); }
+        catch (why) { void Task.send(ready, { status: undefined, driver: undefined, err: why }); return; }
+        const conn = connOpt!;
+        const detaching = Task.atomic(0);
+        const closed = Task.atomic(0);
+        const finish = (killRemote: bool): void => {
+            detaching.store(1);
+            if (killRemote) { void closeHolder(sock); try { void sys.unlink(sock); } catch {} try { void sys.unlink(metaPath); } catch {} }
+            if (closed.fetchAdd(1) === 0) { conn.dispose(); }
+        };
+        const driver: PtyDriver = {
+            write: (data: bytes): bool => detaching.load() === 0 && closed.load() === 0 && conn.writeInput(data),
+            resize: (cols: i64, rows: i64, _repaint: bool): void => { if (detaching.load() === 0 && closed.load() === 0) { void conn.resize(cols, rows); } },
+            signal: (sig: i64): bool => detaching.load() === 0 && closed.load() === 0 && conn.signal(sig),
+            close: (): void => { finish(true); },
+            detach: (): void => { finish(false); }
+        };
+        let sawExit = false;
+        const handle = (f: WireFrame): bool => {
+            const ev = decodeStreamEvent(f);
+            if (ev.kind === "stdout") { if (ev.data.length > 0) { onData(ev.data); } return true; }
+            if (ev.kind === "exit") { sawExit = true; onExit(ev.code); return false; }
+            return true;
+        };
+        try {
+            if (conn.status.seq > 0) {
+                const first = conn.readFrame();
+                if (first !== undefined) { void handle(first!); }
+            }
+            void Task.send(ready, { status: Option.some(conn.status), driver: Option.some(driver), err: "" });
+            if (!conn.status.alive || sawExit) {
+                if (!sawExit) { onExit(conn.status.exitCode); }
+                return;
+            }
+            while (detaching.load() === 0) {
+                const fOpt = conn.readFrame();
+                if (fOpt === undefined) {
+                    if (detaching.load() === 0 && !sawExit) { onExit(-1); }
+                    break;
+                }
+                if (!handle(fOpt!)) { break; }
+            }
+        } finally {
+            if (closed.fetchAdd(1) === 0) { conn.dispose(); }
+        }
+    });
+    const res = Task.receive(ready);
+    Task.close(ready);
+    if (res === undefined) { throw `holder: connect canceled for ${sock}`; }
+    if (res!.status === undefined || res!.driver === undefined) { throw res!.err; }
+    return { status: res!.status!, driver: res!.driver! };
+}
+
+/** Enables opt-in per-session holder mode on ENGINE: new PTY sessions launch detached holders via LAUNCH_BIN/LAUNCH_ARGS. */
+export function enableHolderMode(engine: KeeperEngine, launchBin: string, launchArgs: Vec<string>, waitMs: i64 = 10000): void {
+    const dir = engine.stateDir;
+    engine.attachPtyLauncher(Option.some((req: PtyLaunchReq, onData: (chunk: bytes) => void, onExit: (code: i64) => void): { pid: i64; driver: PtyDriver; } throws string => {
+        if (dir.trim() === "") { throw "holder: engine stateDir is required"; }
+        const spec: HolderSpec = { stateDir: dir, id: req.id, cwd: req.cwd, cols: req.cols, rows: req.rows, title: req.title, manual: req.manual, argv: req.argv, scrollbackCap: engine.scrollbackCap };
+        const meta = spawnDetachedHolder(launchBin, launchArgs, spec, waitMs);
+        const sock = holderSocketPath(dir, req.id); const metaPath = holderMetaPath(dir, req.id);
+        const opened = openHolderSession(engine, sock, metaPath, onData, onExit);
+        return { pid: opened.status.childPid > 0 ? opened.status.childPid : meta.childPid, driver: opened.driver };
+    }));
+}
+
+/** Scans `<stateDir>/s/*.json` on keeper startup, reconnects to live holders (replaying buffered output), and registers dead holders as dead workers. */
+export function adoptHolders(engine: KeeperEngine, stateDir: string = ""): { adopted: i64; dead: i64; } {
+    const dir = stateDir.trim() !== "" ? stateDir : engine.stateDir;
+    if (dir.trim() === "") { return { adopted: 0, dead: 0 }; }
+    let adopted: i64 = 0; let dead: i64 = 0;
+    for (const meta of listHolderMetas(dir)) {
+        if (engine.get(meta.id) !== undefined) { continue; }
+        const sock = holderSocketPath(dir, meta.id); const metaPath = holderMetaPath(dir, meta.id);
+        const ext = engine.adoptExternal(meta.id, meta.cwd, meta.title, meta.manual, meta.command, meta.created, meta.cols, meta.rows, false, -1, meta.exitCode !== 0 ? meta.exitCode : -1, undefined);
+        let openedOpt: Option<{ status: HolderStatus; driver: PtyDriver; }> = undefined;
+        try { openedOpt = openHolderSession(engine, sock, metaPath, ext.onData, ext.onExit); } catch { openedOpt = undefined; }
+        if (openedOpt === undefined) {
+            try { void sys.unlink(sock); } catch {}
+            const deadDriver: PtyDriver = {
+                write: (_d: bytes): bool => false, resize: (_c: i64, _r: i64, _p: bool): void => {},
+                signal: (_s: i64): bool => false,
+                close: (): void => { try { void sys.unlink(sock); } catch {} try { void sys.unlink(metaPath); } catch {} },
+                detach: (): void => {}
+            };
+            Memory.store(ext.sess.driver, Option.some(deadDriver));
+            dead += 1;
+            continue;
+        }
+        const opened = openedOpt!;
+        Memory.store(ext.sess.driver, Option.some(opened.driver));
+        Memory.store(ext.sess.cols, opened.status.cols);
+        Memory.store(ext.sess.rows, opened.status.rows);
+        Memory.store(ext.sess.alive, opened.status.alive);
+        Memory.store(ext.sess.pid, opened.status.alive ? opened.status.childPid : -1);
+        Memory.store(ext.sess.exitCode, opened.status.exitCode);
+        if (opened.status.alive) { adopted += 1; } else { dead += 1; }
+    }
+    return { adopted, dead };
 }
