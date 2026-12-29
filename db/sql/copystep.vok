@@ -12,23 +12,23 @@ import {Value} from "@vok/model/value";
 import {Engine, StorageContext, Ops, ChunkedTx, StagedLoad} from "../core/engine.vok";
 import {PendingSeal, PendingSyncWait, finishSyncWait, takeGroupSyncWait} from "../core/enginechunked.vok";
 import {WRITE_ROOM, requireRoom} from "../core/segment.vok";
-import {DbError, dbError, hasReason, CHUNKED_KEY_TWICE} from "@vok/model/error";
+import {DbError, dbError, hasReason, withCleanup, CHUNKED_KEY_TWICE} from "@vok/model/error";
 import {Statement} from "@vok/model/sql/ast";
 import {Assignment, assignment, keeps} from "@vok/model/sql/types/types";
 import {X, Ctx, overdue} from "./exec/vm.vok";
-import {Rows, Batch} from "@vok/model/sql/batch";
-import {ExecutionBudget} from "./exec/execenv.vok";
+import {Rows} from "@vok/model/sql/batch";
+import {Data, emptyData, ExecutionBudget} from "./exec/execenv.vok";
 import {StatementBacking, StoredConstruction, beginStoredPreparation} from "./exec/stored.vok";
-import {Conn, DOOMED, noRows, riOff} from "./conn.vok";
+import {Conn, DOOMED, noRows, riOff, SourceStream} from "./conn.vok";
 import {Table} from "../core/table.vok";
 import {Fk, foreignKeys} from "./catalog/keys.vok";
 import {ResourcePolicy} from "@vok/storage/disk";
 import {CopyPage, CopyFields, Converted, pageOf} from "./copy.vok";
 import {partitionBound, partitionKey, tableOf} from "./trigger.vok";
 import {foreignServer} from "./catalog/foreigndata.vok";
-import {positions, loadsByTable} from "./foreignkey.vok";
+import {BulkConflict, positions, loadsByTable} from "./foreignkey.vok";
 import {hasGenerated, generatedKey, hasExclusion, routinesCalled} from "./write.vok";
-import {checkBulkPage, convertBulkPart} from "./writebulk.vok";
+import {SourcePart, GATHER_ROWS, checkBulkPage, convertBulkPart, runContainedConvert} from "./writebulk.vok";
 import {} from "./writeinsert.vok";
 import {CHUNK_ROWS, stepSealPhase, finishChunkedSeal, finishChunkedStep, releaseStepPrep, finishStepPrep} from "./rewritestep.vok";
 
@@ -36,11 +36,13 @@ const COPY_STEP_MS: i64 = 1;
 const COPY_STEP_BYTES: i64 = 4194304;
 
 export type CopyStep = {
+    isCopy: bool;
     t: Table;
     targets: Vec<i64>;
     checks: Vec<X>;
     fks: Vec<Fk>;
     ctx: Ctx;
+    conflict: Option<BulkConflict>;
     key: i64;
     hidden: bool;
     next: i64;
@@ -59,6 +61,12 @@ export type CopyStep = {
     pageAt: i64;
     curPage: Option<CopyPage>;
     curAt: i64;
+    given: Vec<Vec<Value>>;
+    givenAt: i64;
+    data: Data;
+    batchAt: i64;
+    stream: Option<SourceStream>;
+    streamDrained: bool;
     streamingBatch: bool;
     streamed: bool;
     pulledOnce: bool;
@@ -93,9 +101,11 @@ export type StagedCommitStep = {
     ended: bool;
 };
 
-function openCopyChunked(
+export function openLoadStep(
     self: mut Conn, e: mut Engine, t: Table, targets: Vec<i64>, checks: Vec<X>, fks: Vec<Fk>,
-    ctx: Ctx, streamingBatch: bool, storage: mut StorageContext, policy: ResourcePolicy,
+    ctx: Ctx, conflict: Option<BulkConflict>, given: Vec<Vec<Value>>, data: Data,
+    stream: Option<SourceStream>, isCopy: bool, streamingBatch: bool,
+    storage: mut StorageContext, policy: ResourcePolicy,
     construction: Option<Ref<StoredConstruction>> = undefined
 ): Option<CopyStep> throws DbError {
     const name = t.schema.name;
@@ -116,10 +126,18 @@ function openCopyChunked(
     if (hidden && group.deferred) {
         for (const load of self.staged) { if (load.table === name) { next += load.rows; } }
     }
-    let cursor = Memory.take(self.copied!);
-    const carried = cursor.carry; cursor.carry = [];
-    Memory.store(self.copied!, cursor);
-    if (hidden) { for (const p of carried) { next += p.rows; } }
+    let carried: Vec<CopyPage> = [];
+    if (isCopy) {
+        let cursor = Memory.take(self.copied!);
+        carried = cursor.carry; cursor.carry = [];
+        Memory.store(self.copied!, cursor);
+        if (hidden) { for (const p of carried) { next += p.rows; } }
+    }
+    let settled = conflict;
+    const p2 = conflict;
+    if (p2 !== undefined) {
+        let plan = p2; plan.checks = checks; plan.ctx = ctx; settled = plan;
+    }
     let keep: Vec<i64> = []; let assigns: Vec<Assignment> = [];
     for (const c of targets) {
         keep.push(keeps(t.schema.columns[c], self.dialect));
@@ -136,12 +154,23 @@ function openCopyChunked(
     let rows: i64 = 0; let wal: i64 = 0;
     for (const p of carried) { rows += p.rows; for (const sz of p.sizes) { wal += sz; } }
     return Option.some({
-        t, targets, checks, fks, ctx, key, hidden, next, generating: hasGenerated(checks),
-        keep, assigns, column, base, chunkRows, chunkWire, pending: carried, rows, wal, count: rows,
-        pages: [], pageAt: 0, curPage: undefined, curAt: 0, streamingBatch, streamed: false,
-        pulledOnce: false, drained: false, phase: 0, group, deadlineAt: self.deadline.at,
-        construction, syncWait: undefined, sealing: undefined, done: false, ended: false
+        isCopy, t, targets, checks, fks, ctx, conflict: settled, key, hidden, next,
+        generating: hasGenerated(checks), keep, assigns, column, base, chunkRows, chunkWire,
+        pending: carried, rows, wal, count: rows, pages: [], pageAt: 0, curPage: undefined, curAt: 0,
+        given, givenAt: 0, data, batchAt: 0, stream, streamDrained: false,
+        streamingBatch, streamed: false, pulledOnce: false, drained: false, phase: 0, group,
+        deadlineAt: self.deadline.at, construction, syncWait: undefined, sealing: undefined, done: false, ended: false
     });
+}
+
+function runCopyStepSync(
+    self: mut Conn, e: mut Engine, step: mut CopyStep, storage: mut StorageContext
+): Rows throws DbError {
+    let failure: Option<DbError> = undefined;
+    try {
+        while (!stepCopyChunk(self, e, step, storage, undefined)) {}
+    } catch (error) { failure = error; }
+    return endCopyStep(self, e, step, storage, failure === undefined, failure);
 }
 
 /** Synchronous bulk COPY driver (Conn.tryBulkInsert) sharing the single CopyStep state machine. */
@@ -163,19 +192,62 @@ export function Conn.bulkCopy(
             let storage = actor;
             let opened: Option<CopyStep> = undefined;
             try {
-                opened = openCopyChunked(self, e, t, targets, checks, fks, ctx, self.copyOpen(), storage, policy);
+                opened = openLoadStep(
+                    self, e, t, targets, checks, fks, ctx, undefined, [], emptyData([]), undefined,
+                    true, self.copyOpen(), storage, policy
+                );
             } finally {
                 backing = { kind: "stored", actor: storage, policy, budget, grant, finite, delivery, construction };
             }
             if (opened === undefined) { return undefined; }
             let step = opened!;
-            let failure: Option<DbError> = undefined;
+            try { return runCopyStepSync(self, e, step, storage); } finally {
+                backing = { kind: "stored", actor: storage, policy, budget, grant, finite, delivery, construction };
+            }
+        }
+    }
+}
+
+/** Synchronous bulk INSERT driver sharing the single CopyStep state machine with ActiveRewrite. */
+export function Conn.bulkLoad(
+    self: mut Conn,
+    e: mut Engine,
+    t: Table,
+    targets: Vec<i64>,
+    given: Vec<Vec<Value>>,
+    data: mut Data,
+    checks: Vec<X>,
+    fks: Vec<Fk>,
+    ctx: Ctx,
+    conflict: Option<BulkConflict>,
+    stream: mut Option<SourceStream>,
+    backing: mut StatementBacking
+): Option<Rows> throws DbError {
+    if (self.explicit && self.tx.isolation !== "committed" && self.tx.snapshot !== e.clock) {
+        return undefined;
+    }
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            let storage = actor;
+            let opened: Option<CopyStep> = undefined;
+            const movedData = data;
+            const movedStream = stream;
+            data = emptyData([]);
+            stream = undefined;
             try {
-                while (!stepCopyChunk(self, e, step, storage, undefined)) {}
-            } catch (error) { failure = error; }
-            try {
-                return endCopyStep(self, e, step, storage, failure === undefined, failure);
+                opened = openLoadStep(
+                    self, e, t, targets, checks, fks, ctx, conflict, given, movedData, movedStream,
+                    false, false, storage, policy
+                );
             } finally {
+                if (opened === undefined) { data = movedData; stream = movedStream; }
+                backing = { kind: "stored", actor: storage, policy, budget, grant, finite, delivery, construction };
+            }
+            if (opened === undefined) { return undefined; }
+            let step = opened!;
+            try { return runCopyStepSync(self, e, step, storage); } finally {
+                stream = step.stream;
+                step.stream = undefined;
                 backing = { kind: "stored", actor: storage, policy, budget, grant, finite, delivery, construction };
             }
         }
@@ -235,8 +307,9 @@ export function Conn.beginCopyStep(
                     StatementBacking.stored(actor0, pol, bud, gr, fin, del, con) => {
                         let actor = actor0;
                         try {
-                            taken = openCopyChunked(
-                                self, e, t, targets, checks, fks, bulkCtx, streamingBatch, actor, policy, Option.some(reference)
+                            taken = openLoadStep(
+                                self, e, t, targets, checks, fks, bulkCtx, undefined, [], emptyData([]), undefined,
+                                true, streamingBatch, actor, policy, Option.some(reference)
                             );
                         } finally { backing = StatementBacking.stored(actor, pol, bud, gr, fin, del, con); }
                     }
@@ -274,6 +347,42 @@ function pullCopyPages(self: mut Conn, step: mut CopyStep, bounded: bool): Optio
         Memory.store(self.copied!, cursor);
     }
     return parts;
+}
+
+function pullInsertPages(
+    self: mut Conn, e: mut Engine, step: mut CopyStep, storage: mut StorageContext, bounded: bool
+): Option<Vec<Converted>> throws DbError {
+    if (step.givenAt < step.given.length) {
+        const sliceRows: i64 = bounded ? 16384 : GATHER_ROWS;
+        const end = step.givenAt + sliceRows < step.given.length ? step.givenAt + sliceRows : step.given.length;
+        const page = step.given.slice(step.givenAt, end);
+        step.givenAt = end;
+        if (step.givenAt >= step.given.length) { step.given = []; }
+        return Option.some(runContainedConvert(
+            page, [], step.t.schema, step.targets.length, step.column,
+            step.keep, step.assigns, self.dialect, step.hidden, step.base
+        ));
+    }
+    let data = step.data;
+    let stream = step.stream;
+    let batchAt = step.batchAt;
+    let streamDrained = step.streamDrained;
+    step.data = emptyData([]);
+    step.stream = undefined;
+    let parts: Vec<SourcePart> = [];
+    try {
+        parts = self.gatherSourceParts(e, storage, data, stream, batchAt, streamDrained, bounded);
+    } finally {
+        step.data = data;
+        step.stream = stream;
+        step.batchAt = batchAt;
+        step.streamDrained = streamDrained;
+    }
+    if (parts.length === 0) { return undefined; }
+    return Option.some(runContainedConvert(
+        [], parts, step.t.schema, step.targets.length, step.column,
+        step.keep, step.assigns, self.dialect, step.hidden, step.base
+    ));
 }
 
 /** Runs one bounded slice of COPY parsing, chunk staging, or off-loop WAL sealing; returns true when ready to finish. */
@@ -317,7 +426,8 @@ export function stepCopyChunk(
                     const wait = takeGroupSyncWait(step.group, poke!);
                     if (wait !== undefined) { step.syncWait = wait; return false; }
                 }
-                self.stageRegion(e, step.group, step.pending, step.fks, storage, step.t, undefined);
+                const staged = self.stageRegion(e, step.group, step.pending, step.fks, storage, step.t, step.conflict);
+                if (step.conflict !== undefined) { step.count -= step.rows - staged; }
                 step.pending = []; step.rows = 0; step.wal = 0;
                 return false;
             }
@@ -342,15 +452,18 @@ export function stepCopyChunk(
             if (Task.now() - started >= COPY_STEP_MS) { return false; }
             continue;
         }
-        if (step.streamingBatch && step.pulledOnce && step.streamed) { step.drained = true; break; }
+        if (step.isCopy && step.streamingBatch && step.pulledOnce && step.streamed) { step.drained = true; break; }
         overdue(self.deadline);
-        const parts = pullCopyPages(self, step, poke !== undefined);
+        const parts = step.isCopy
+            ? pullCopyPages(self, step, poke !== undefined)
+            : pullInsertPages(self, e, step, storage, poke !== undefined);
         if (parts === undefined) { step.drained = true; break; }
         step.pages = parts!; step.pageAt = 0;
         return false;
     }
+    overdue(self.deadline);
     if (step.rows > 0) {
-        if (step.streamingBatch && Memory.load(self.copied!).open()) {
+        if (step.isCopy && step.streamingBatch && Memory.load(self.copied!).open()) {
             let cursor = Memory.take(self.copied!);
             cursor.carry = step.pending;
             Memory.store(self.copied!, cursor);
@@ -361,7 +474,8 @@ export function stepCopyChunk(
                 const wait = takeGroupSyncWait(step.group, poke!);
                 if (wait !== undefined) { step.syncWait = wait; return false; }
             }
-            self.stageRegion(e, step.group, step.pending, step.fks, storage, step.t, undefined);
+            const staged = self.stageRegion(e, step.group, step.pending, step.fks, storage, step.t, step.conflict);
+            if (step.conflict !== undefined) { step.count -= step.rows - staged; }
             step.pending = []; step.rows = 0; step.wal = 0;
             if (step.count > 0 && !step.group.deferred && poke !== undefined) {
                 self.lastId = step.next - 1; step.phase = 6; return false;
@@ -389,6 +503,12 @@ export function endCopyStep(
     step.ended = true;
     const ownedPrep = step.construction !== undefined;
     let err: Option<DbError> = failure;
+    if (ownedPrep && step.stream !== undefined) {
+        let open = step.stream!; step.stream = undefined;
+        try { self.closeSource(open, storage); } catch (closeErr) {
+            err = err === undefined ? closeErr : withCleanup(err, closeErr.message);
+        }
+    }
     if (step.syncWait !== undefined) {
         const w = step.syncWait!; step.syncWait = undefined;
         try { finishSyncWait(w); } catch (waitErr) { if (err === undefined) { err = waitErr; } }
@@ -411,7 +531,7 @@ export function endCopyStep(
         }
         if (ownedPrep) {
             self.deadline.at = 0;
-            if (step.streamingBatch) { self.copied = undefined; }
+            if (step.isCopy && step.streamingBatch) { self.copied = undefined; }
         }
         self.resetImplicitTx(e, false);
     }

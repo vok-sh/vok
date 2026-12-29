@@ -5,10 +5,10 @@
 import {UNORDERED_LOADS} from "../core/metrics.vok";
 import * as Memory from "vok/memory";
 import {Value, sameTuple, Schema} from "@vok/model/value";
-import {Engine, Tx, LOAD_ROWS} from "../core/engine.vok";
+import {Engine, StorageContext, Tx, LOAD_ROWS} from "../core/engine.vok";
 import {DbError, dbError, hinted, detailed, reasoned, COPY_UNSTREAMED} from "@vok/model/error";
-import {} from "../core/segment.vok";
-import {Select, From, Expr, Statement, expr} from "@vok/model/sql/ast";
+import {WRITE_ROOM, requireRoom} from "../core/segment.vok";
+import {Select, From, Expr, Statement, expr, exprAny, queryAny} from "@vok/model/sql/ast";
 import {truth, kept, assign, asText, assignment, Assignment, keeps, render, assignAs} from "@vok/model/sql/types/types";
 import {X, Ctx, evalRow, constX, CALL, colX, overdue} from "./exec/vm.vok";
 import {Rows, Batch, cell} from "@vok/model/sql/batch";
@@ -17,12 +17,14 @@ import {Rel, rel, out, labelOf, VALUES, Out, RoutineCall} from "./exec/plan.vok"
 import {binder, pgDeclared, nameOf, Binder } from "./bind.vok";
 import {drawAt, sequenceOf, sequenceText} from "@vok/model/sql/catalog/sequence";
 import {} from "./exec/exec.vok";
-import {Env, Data, emptyData, chargedBatch} from "./exec/execenv.vok";
+import {Env, Data, emptyData, chargedBatch, ExecutionBudget} from "./exec/execenv.vok";
 import {optimize} from "./exec/optimize.vok";
 import {aclOf, permitColumns} from "./catalog/acl.vok";
-import {StatementBacking, storedRowWork} from "./exec/stored.vok";
+import {StatementBacking, Planned, storedRowWork, beginStoredPreparation} from "./exec/stored.vok";
 import {Conn, colIndex, noRows, scopeOf, riOff, SourceStream, Guard} from "./conn.vok";
 import {Table} from "../core/table.vok";
+import {ResourcePolicy} from "@vok/storage/disk";
+import {foreignServer} from "./catalog/foreigndata.vok";
 import {AUTO} from "./catalog/pgcatalog.vok";
 import {relationOidIn} from "./catalog/reloid.vok";
 import {quoteLiteral} from "vok/text";
@@ -33,7 +35,7 @@ import {join} from "vok/task";
 import {COPY_DEFAULT} from "./copy.vok";
 import {pgIdent} from "./functions/fntext.vok";
 import {BULK_INSERT_ROWS, recursive} from "./select.vok";
-import {RowEvent, rowFields, tableOf} from "./trigger.vok";
+import {RowEvent, rowFields, tableOf, partitionBound, partitionKey} from "./trigger.vok";
 import {} from "./liveview.vok";
 import {BulkConflict, blobInto, picked, positions, setParts, targetInto} from "./foreignkey.vok";
 import {
@@ -44,10 +46,12 @@ import {
     DREW_KEY,
     appliedRow,
     routinesCalled,
+    ruleTable,
     targetColumnsRead
 } from "./write.vok";
 import {} from "./writebulk.vok";
-import {} from "./copystep.vok";
+import {CopyStep, openLoadStep} from "./copystep.vok";
+import {hasRewriteSideEffect, finishStepPrep} from "./rewritestep.vok";
 import {} from "./writerule.vok";
 
 /** The value of a column's DEFAULT for a new row. */
@@ -754,6 +758,209 @@ function Conn.insertRowPath(
     result.affected = count;
     return result;
 }
+function insertExprUnsafe(x: Expr): bool {
+    return x.op === "default" || x.query.length > 0 || hasRewriteSideEffect(x);
+}
+function insertValuesUnsafe(b: Binder, rows: Vec<Vec<Expr>>): bool {
+    for (const row of rows) {
+        for (const x of row) {
+            if (exprAny(x, insertExprUnsafe) || b.sessionReadsIn(x)) { return true; }
+        }
+    }
+    return false;
+}
+function Conn.insertStepEligible(self: mut Conn, e: mut Engine, s: Statement, policy: ResourcePolicy): bool {
+    if (self.readOnlyNow() || s.defaults || s.returning.length > 0 || s.or !== "" || s.where.length > 0
+        || `\n${s.text}`.includes("\ndefault=") || (self.gucs.get("\u0001fkcheck") ?? "") !== "") {
+        return false;
+    }
+    if (s.rows.length > 0 && ((s.rows.length < BULK_INSERT_ROWS && self.sql.byteLength < policy.queryBytes / 32)
+        || insertValuesUnsafe(self.binder(e), s.rows))) { return false; }
+    if (s.query.length > 0) {
+        const q0 = s.query[0];
+        if (q0.lock !== "" || (q0.from.length === 0 && q0.setOp === "")) { return false; }
+        if (queryAny(q0, hasRewriteSideEffect) || self.binder(e).sessionReads(q0)) { return false; }
+    }
+    if (self.explicit) {
+        if (!self.stages(s)) { return false; }
+        if (self.tx.isolation === "committed" || (self.currvals.get("\u0001queried") ?? 0) === 0) {
+            try { e.refresh(self.tx, false); } catch { return false; }
+        }
+        if (self.tx.isolation !== "committed" && self.tx.snapshot !== e.clock) { return false; }
+    }
+    if (self.staged.length > 0 && self.stagedConflicts(e, s)) { return false; }
+    const lower = s.table.asciiLowerCase(); const bare = lower.withoutPrefix("pg_catalog.");
+    if ((bare.startsWith("pg_") && e.schemaIn(self.tx, bare) === undefined)
+        || (s.method !== "\u0001rules" && e.objectIn(self.tx, "rules", ruleTable(s.table)) !== undefined)
+        || (e.objectIn(self.tx, "view default", lower) ?? "") !== ""
+        || (e.schemaIn(self.tx, lower) === undefined && e.objectIn(self.tx, "view", lower) !== undefined)
+        || (!self.stalled && e.stalled(lower))) {
+        return false;
+    }
+    let pre: Table | undefined = undefined;
+    try { pre = tableOf(e, self.tx, s.table); } catch { return false; }
+    if (self.dialect.oraErrors && (e.objectIn(self.tx, "read only", pre!.schema.name) !== undefined
+        || (e.objectIn(self.tx, "unusable", pre!.schema.name) ?? "") !== "")) { return false; }
+    if (partitionKey(e, self.tx, pre!.schema.name) !== "" || partitionBound(e, self.tx, pre!.schema.name) !== "") {
+        return false;
+    }
+    if (self.remote !== undefined && foreignServer(e, self.tx, pre!.schema.name) !== "") { return false; }
+    return true;
+}
+
+/** Starts a stepped chunked INSERT for ActiveRewrite, or returns undefined if the row path should run. */
+export function Conn.beginInsertStep(
+    self: mut Conn, e: mut Engine, s0: Statement, params: Vec<Value>, storage: mut StorageContext,
+    policy: ResourcePolicy, budget: ExecutionBudget
+): Option<CopyStep> throws DbError {
+    if (self.depth !== 0 || self.aborted || s0.op !== "insert") { return undefined; }
+    const s = self.enterStepSession(e, s0);
+    if (!self.insertStepEligible(e, s, policy)) { return undefined; }
+    requireRoom(WRITE_ROOM);
+    const freshTx = !self.explicit;
+    if (freshTx) { self.tx = e.beginWrite(); self.tx.isolation = self.isolation; e.seed(self.tx, self.prior); }
+    let taken: Option<CopyStep> = undefined;
+    try {
+        const t = tableOf(e, self.tx, s.table);
+        const name = t.schema.name;
+        let alias = s.alias; if (alias === "") { alias = name; }
+        let targets: Vec<i64> = [];
+        if (s.columns.length > 0) { targets = positions(t, s.columns); }
+        else { for (const i of range(0, t.schema.columns.length)) { if (t.schema.columns[i].declared !== "ROWID") { targets.push(i); } } }
+        const overridden = self.checkInsertIdentityAndGenerated(e, t, s, targets);
+        if (s.rows.length > 0) {
+            for (const row of s.rows) {
+                if (row.length !== s.rows[0].length) {
+                    throw dbError({ kind: "syntax" }, "VALUES lists must all be the same length");
+                }
+            }
+            if (self.dialect.name === "postgres" && s.columns.length === 0 && s.rows[0].length < targets.length) {
+                targets = targets.slice(0, s.rows[0].length);
+            }
+        }
+        let b = self.binder(e);
+        const reference = beginStoredPreparation(self.failedStored, storage, budget);
+        let backing: StatementBacking = {
+            kind: "stored", actor: storage, policy, budget, grant: Memory.load(reference).leases[1],
+            finite: true, delivery: undefined, construction: reference
+        };
+        let streamed: Option<SourceStream> = undefined;
+        let droppedOrder = false;
+        try {
+            let planned: Option<Planned> = undefined;
+            if (s.load === undefined && s.rows.length === 0) {
+                let q = s.query[0];
+                if (q.setOp === "" && q.items.length === targets.length) {
+                    for (const j of range(0, targets.length)) {
+                        const into = targetInto(q.items[j].expr, t.schema.columns[targets[j]]);
+                        q.items[j].expr = b.userRange(t.schema.columns[targets[j]].declared)
+                            ? castExpr(into, t.schema.columns[targets[j]].declared) : into;
+                    }
+                }
+                if (orderUnseen(e, self.tx, t, q, s, targets) && self.firing(e, name).length === 0) {
+                    q.orderBy = [];
+                    droppedOrder = true;
+                }
+                const p = self.queryPlan(e, q, params, backing);
+                if (p.seqs.length > 0 || p.locks.length > 0 || p.promotes || p.calls.length > 0) { return undefined; }
+                if (self.dialect.name === "postgres" && s.columns.length === 0 && p.rel.out.length < targets.length) {
+                    targets = targets.slice(0, p.rel.out.length);
+                }
+                if (p.rel.out.length !== targets.length) {
+                    throw dbError(
+                        { kind: "invalid" },
+                        `table ${name} has ${targets.length} columns but ${p.rel.out.length} values were supplied`
+                    );
+                }
+                planned = Option.some(p);
+            }
+            const sourceSubs = b.subs.length;
+            const checks = self.checks(e, t, b);
+            self.checkInsertPrivileges(e, t, s, targets, backing);
+            const guards = self.guards(e, t, "insert", b);
+            const views = self.viewChecks(t, s, b);
+            const fks = riOff(e, self.tx, name) ? [] : foreignKeys(e, self.tx, name);
+            const trigs = self.writing(e, name, false);
+            const boundSubs = b.subs.length;
+            let scope = scopeOf(t, alias);
+            for (const x of scopeOf(t, "excluded")) { scope.push(x); }
+            let conflict = ""; let sets: Vec<i64> = []; let setX: Vec<X> = []; let whereX: Vec<X> = [];
+            let conflictApply: Vec<Rel> = []; let updateUsing: Vec<Guard> = [];
+            let updateChecks: Vec<Guard> = []; let arbiters: Vec<string> = [];
+            if (s.conflict.length > 0) {
+                conflict = self.bindInsertConflict(
+                    e, b, t, s, scope, sets, setX, whereX, conflictApply, updateUsing, updateChecks, arbiters, backing
+                );
+            }
+            let upsert = s.conflict.length === 1 && (conflict === "update" || conflict === "nothing")
+                && fks.length === 0 && conflictApply.length === 0 && updateUsing.length === 0
+                && updateChecks.length === 0 && b.subs.length === boundSubs
+                && (arbiters.length === 0 || (arbiters.length === 1 && arbiters[0] === "primary"));
+            for (const d of t.schema.indexes) { if (d.unique) { upsert = false; } }
+            for (const c of sets) { if (t.schema.keys.includes(c)) { upsert = false; } }
+            const generates = hasGenerated(checks);
+            const badDefault = overridden.includes(true) || (generates && generatedKey(checks, t.schema))
+                || routinesCalled(b.calls) || b.seqs.length > 0 || b.subs.length > sourceSubs || hasExclusion(checks);
+            if (!badDefault && self.bulkFits(e, t, targets, s, fks, guards.length + trigs.length + views.length, upsert)) {
+                let source: Vec<Vec<Value>> = [];
+                let sourceData = emptyData([]);
+                let sourceCount: i64 = 0;
+                let hasDef = false;
+                if (s.load !== undefined) {
+                    sourceData = self.validateInsertLoad(s.load!, targets.length);
+                    sourceCount = s.load!.n;
+                } else if (s.rows.length > 0) {
+                    let isDefault: Vec<Vec<bool>> = [];
+                    self.evalInsertValues(e, b, t, s, targets, overridden, params, backing, source, isDefault);
+                    for (const ds of isDefault) { for (const d of ds) { if (d) { hasDef = true; } } }
+                    if (routinesCalled(b.calls) || b.seqs.length > 0 || b.subs.length > sourceSubs) { hasDef = true; }
+                } else if (planned !== undefined) {
+                    const p = planned!;
+                    if (backing.persisted() && !recursive(p.rel)) {
+                        streamed = self.openSource(e, p, params, sourceData, backing);
+                    } else {
+                        sourceData = self.runPlanned(e, p, params, backing);
+                    }
+                    for (const batch of sourceData.batches) { sourceCount += batch.n; }
+                }
+                const useBulk = !hasDef && (streamed !== undefined
+                    || source.length + sourceCount >= BULK_INSERT_ROWS
+                    || heavy(source, sourceData, backing));
+                if (useBulk) {
+                    const bulkCtx = self.ctx(e, b, params);
+                    const plan = conflictPlan(upsert, conflict, sets, setX, whereX, bulkCtx);
+                    match (backing) {
+                        StatementBacking.stored(actor0, pol, bud, gr, fin, del, con) => {
+                            let actor = actor0;
+                            const movedStream = streamed;
+                            streamed = undefined;
+                            try {
+                                taken = openLoadStep(
+                                    self, e, t, targets, checks, fks, bulkCtx, plan, source, sourceData, movedStream,
+                                    false, false, actor, policy, Option.some(reference)
+                                );
+                            } finally {
+                                if (taken === undefined) { streamed = movedStream; }
+                                backing = StatementBacking.stored(actor, pol, bud, gr, fin, del, con);
+                            }
+                        }
+                    }
+                }
+            }
+            if (taken !== undefined && droppedOrder) { e.metrics.add(UNORDERED_LOADS, 1); }
+        } finally {
+            if (streamed !== undefined) {
+                let open = streamed!; streamed = undefined;
+                try { self.sourceClose(open, backing); } catch { /* cleanup on fallback/error */ }
+            }
+            finishStepPrep(self, backing, reference, taken !== undefined, storage, s0, s);
+        }
+        return taken;
+    } finally {
+        if (taken === undefined && freshTx) { self.resetImplicitTx(e, true); }
+    }
+}
+
 export function Conn.insert(
     self: mut Conn, e: mut Engine, asked: Statement, params: Vec<Value>, backing: mut StatementBacking
 ): Rows throws DbError {

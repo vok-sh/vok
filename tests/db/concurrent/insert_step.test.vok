@@ -1,0 +1,645 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Regression tests for stepped bulk INSERT (INSERT ... SELECT, large INSERT ... VALUES,
+// INSERT ... ON CONFLICT, and explicit BEGIN/INSERT/COMMIT) on ActiveRewrite: other sessions
+// keep reading while bulk INSERT steps chunks or seals the WAL off-loop, conflicting writes park,
+// side-effecting expressions never double-evaluate on fallback, and aborts/SIGKILL recover atomically.
+import * as Task from "vok/task";
+import {Child, SpawnOptions, spawnOptions} from "vok/system";
+import {writeU32BE, unsigned} from "vok/text";
+import {describe, it, expect} from "vok/test";
+import {scratch, vokdb} from "@vok/tools/harness";
+import {defaultOptions} from "../../../db/server/server.vok";
+import {DiskLink} from "../../../db/server/actor.vok";
+import {Disk} from "../../../storage/disk.vok";
+import {SyncGate, syncGate, armGate, waitGate, releaseGate, gatedDisk} from "../disk.vok";
+import {Raw, connectTo, cells, rawQuery, rawRead, rawStart, startedWith} from "../pg.vok";
+
+type GatedLink = { beforeSeal: SyncGate; duringSeal: SyncGate; afterSeal: SyncGate; };
+function GatedLink.over(self: GatedLink, inner: Disk): Disk {
+    return gatedDisk(inner, self.beforeSeal, self.duringSeal, self.afterSeal);
+}
+
+type Session = { raw: Raw; key: bytes; };
+
+function sessionAt(port: i64): Session {
+    let raw = rawStart(sys.connect("127.0.0.1", port)!);
+    let key = b"";
+    while (true) {
+        let at: i64 = 0;
+        while (at + 5 <= raw.buf.length && at + 1 + i64(raw.buf.readU32BE(at + 1)) <= raw.buf.length) {
+            const end = at + 1 + i64(raw.buf.readU32BE(at + 1));
+            if (raw.buf[at] === 75u) { key = raw.buf.slice(at + 5, end); }
+            if (raw.buf[at] === 90u) { raw.buf = raw.buf.slice(end, raw.buf.length); return { raw, key }; }
+            at = end;
+        }
+        const chunk = raw.st.read(65536)!;
+        if (chunk.length === 0) { return { raw, key }; }
+        raw.buf = raw.buf + chunk;
+    }
+}
+
+function sessionAs(port: i64, user: string): Session {
+    const st = sys.connect("127.0.0.1", port)!;
+    st.timeout(15000)!;
+    let body = b""; writeU32BE(body, 196608u);
+    for (const f of ["user", user, "database", "app", ""]) { body += utf8(f); body.push(0u); }
+    let m = b""; writeU32BE(m, unsigned(body.length + 4, 32)); m += body;
+    st.write(m)!;
+    let raw: Raw = { st, buf: b"" };
+    let key = b"";
+    while (true) {
+        let at: i64 = 0;
+        while (at + 5 <= raw.buf.length && at + 1 + i64(raw.buf.readU32BE(at + 1)) <= raw.buf.length) {
+            const end = at + 1 + i64(raw.buf.readU32BE(at + 1));
+            if (raw.buf[at] === 75u) { key = raw.buf.slice(at + 5, end); }
+            if (raw.buf[at] === 90u) { raw.buf = raw.buf.slice(end, raw.buf.length); return { raw, key }; }
+            at = end;
+        }
+        const chunk = raw.st.read(65536)!;
+        if (chunk.length === 0) { return { raw, key }; }
+        raw.buf = raw.buf + chunk;
+    }
+}
+
+function sendQuery(raw: mut Raw, sql: string): void {
+    const payload = utf8(sql) + b"\u0000";
+    let m = b"Q"; writeU32BE(m, u64(payload.length + 4)); m += payload;
+    raw.st.write(m)!;
+}
+
+function sendCancel(port: i64, key: bytes): void {
+    const st = sys.connect("127.0.0.1", port)!;
+    let m = b""; writeU32BE(m, 16u); writeU32BE(m, 80877102u); m += key;
+    st.write(m)!;
+    st.dispose();
+}
+
+function sendExtendedExec(raw: mut Raw, sql: string, param: string): void {
+    const p = b"\u0000" + utf8(sql) + b"\u0000\u0000\u0000";
+    const val = utf8(param);
+    let b = b"\u0000\u0000\u0000\u0000\u0000\u0001";
+    writeU32BE(b, u64(val.length)); b += val;
+    b += b"\u0000\u0000";
+    const e = b"\u0000\u0000\u0000\u0000\u0000";
+    let m = b"P"; writeU32BE(m, u64(p.length + 4)); m += p;
+    m += b"B"; writeU32BE(m, u64(b.length + 4)); m += b;
+    m += b"E"; writeU32BE(m, u64(e.length + 4)); m += e;
+    m += b"S"; writeU32BE(m, 4u);
+    raw.st.write(m)!;
+}
+
+function probeSelect(port: i64, sql: string): string {
+    try {
+        const st = sys.connect("127.0.0.1", port);
+        st.timeout(1500);
+        let raw = rawStart(st);
+        let ready = false;
+        while (!ready) {
+            let at: i64 = 0;
+            while (at + 5 <= raw.buf.length && at + 1 + i64(raw.buf.readU32BE(at + 1)) <= raw.buf.length) {
+                const end = at + 1 + i64(raw.buf.readU32BE(at + 1));
+                if (raw.buf[at] === 90u) { ready = true; }
+                at = end;
+            }
+            if (!ready) {
+                const chunk = st.read(65536);
+                if (chunk.length === 0) { st.dispose(); return "EOF"; }
+                raw.buf = raw.buf + chunk;
+            }
+        }
+        raw.buf = b"";
+        const body = utf8(sql) + b"\u0000";
+        let m = b"Q"; writeU32BE(m, u64(body.length + 4)); m += body;
+        st.write(m);
+        let out = "";
+        while (true) {
+            let at: i64 = 0;
+            while (at + 5 <= raw.buf.length && at + 1 + i64(raw.buf.readU32BE(at + 1)) <= raw.buf.length) {
+                const tag = raw.buf[at];
+                const end = at + 1 + i64(raw.buf.readU32BE(at + 1));
+                if (tag === 67u) { out += "C " + string(raw.buf.slice(at + 5, end - 1)) + "\n"; }
+                if (tag === 90u) { st.dispose(); return out + "Z\n"; }
+                at = end;
+            }
+            const chunk = st.read(65536);
+            if (chunk.length === 0) { st.dispose(); return "EOF"; }
+            raw.buf = raw.buf + chunk;
+        }
+    } catch { return "TIMEOUT"; }
+}
+
+function spawnServer(program: string, args: Vec<string>): Child {
+    const defaults = spawnOptions();
+    const options: SpawnOptions = {
+        ...defaults, stdin: { kind: "pipe" }, stdout: { kind: "ignore" }, stderr: { kind: "inherit" }
+    };
+    return sys.spawn(program, args, options)!;
+}
+
+function overSocket(run: string): Option<Raw> {
+    for (const _ of range(0, 1200)) {
+        try {
+            const st = sys.connectUnix(`${run}/.s.PGSQL.5432`);
+            let r = rawStart(st);
+            if (rawRead(r) === "Z\n") { return r; }
+            st.dispose();
+        } catch { /* server may still be starting or restarting: retry until socket is ready */ }
+        Task.sleep(25);
+    }
+    return undefined;
+}
+
+function valuesSql(table: string, count: i64): string {
+    let parts: Vec<string> = [];
+    for (const i of range(1, count + 1)) {
+        parts.push(`(${i},${i * 3})`);
+    }
+    return `INSERT INTO ${table} VALUES ${parts.join(",")}`;
+}
+
+function checkInsertSealBoundary(action: string, phase: string): void {
+    const at = scratch();
+    const beforeSeal = syncGate();
+    const duringSeal = syncGate();
+    const afterSeal = syncGate();
+    const link: DiskLink = { beforeSeal, duringSeal, afterSeal } satisfies GatedLink;
+    const target = phase === "before" ? beforeSeal : phase === "during" ? duringSeal : afterSeal;
+    const expectCommit = phase !== "before";
+    const s0 = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+    try {
+        const setup = connectTo(s0.port);
+        cells(setup, "CREATE TABLE src(id bigint primary key, v bigint not null)", []);
+        cells(setup, "INSERT INTO src SELECT g, g FROM generate_series(1, 30000) g", []);
+        cells(setup, "CREATE TABLE dst(id bigint primary key, v bigint not null)", []);
+        cells(setup, "CREATE TABLE other(id bigint primary key, v bigint not null)", []);
+        cells(setup, "CHECKPOINT", []);
+        setup.dispose();
+    } finally {
+        Task.cancel(s0.task);
+        Task.ended(s0.task);
+    }
+
+    const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: true, disk: link });
+    try {
+        const port = s.port;
+
+        let writer = sessionAt(port);
+        writer.raw.st.timeout(15000)!;
+        const timeoutMs = phase === "before" ? 30 : 1500;
+        if (action === "timeout") {
+            expect(rawQuery(writer.raw, `SET statement_timeout = '${timeoutMs}ms'`)).toBe("C SET\nZ\n");
+        }
+        armGate(target);
+        sendQuery(writer.raw, "INSERT INTO dst SELECT id, v FROM src");
+        expect(waitGate(target)).toBe(true);
+
+        if (phase === "during") {
+            expect(probeSelect(port, "SELECT v FROM src WHERE id = 42")).toBe("C SELECT 1\nZ\n");
+        }
+
+        if (action === "disconnect") {
+            writer.raw.st.dispose();
+            Task.sleep(30);
+        } else if (action === "cancel") {
+            sendCancel(port, writer.key);
+            Task.sleep(30);
+        } else {
+            Task.sleep(timeoutMs + 50);
+        }
+        releaseGate(target);
+
+        if (action !== "disconnect") {
+            const reply = rawRead(writer.raw);
+            if (expectCommit) {
+                expect(reply).toBe("C INSERT 0 30000\nZ\n");
+            } else {
+                expect(reply).toBe("E 57014\nZ\n");
+            }
+            writer.raw.st.dispose();
+        }
+
+        let next = sessionAt(port);
+        next.raw.st.timeout(10000)!;
+        expect(rawQuery(next.raw, "INSERT INTO other VALUES (1, 7)")).toBe("C INSERT 0 1\nZ\n");
+        next.raw.st.dispose();
+        const liveCheck = connectTo(port);
+        const expectedCount = expectCommit ? "30000" : "0";
+        expect(cells(liveCheck, "SELECT count(*) FROM dst", [])).toBe(`${expectedCount}\n`);
+        liveCheck.dispose();
+    } finally {
+        releaseGate(beforeSeal);
+        releaseGate(duringSeal);
+        releaseGate(afterSeal);
+        Task.cancel(s.task);
+        Task.ended(s.task);
+    }
+
+    const s2 = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+    try {
+        const check = connectTo(s2.port);
+        const expectedCount = expectCommit ? "30000" : "0";
+        expect(cells(check, "SELECT count(*) FROM dst", [])).toBe(`${expectedCount}\n`);
+        expect(cells(check, "SELECT count(*), sum(v) FROM other", [])).toBe("1|7\n");
+        check.dispose();
+    } finally {
+        Task.cancel(s2.task);
+        Task.ended(s2.task);
+    }
+}
+
+describe("stepped bulk INSERT on ActiveRewrite", () => {
+    it("answers another session's SELECT and parks a concurrent writer while autocommit bulk INSERT ... SELECT seals off-loop", () => {
+        const at = scratch();
+        const beforeSeal = syncGate();
+        const duringSeal = syncGate();
+        const afterSeal = syncGate();
+        const link: DiskLink = { beforeSeal, duringSeal, afterSeal } satisfies GatedLink;
+        const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: true, disk: link });
+        try {
+            const port = s.port;
+            const setup = connectTo(port);
+            cells(setup, "CREATE TABLE src(id bigint primary key, v bigint not null, pad text not null)", []);
+            cells(setup, "INSERT INTO src SELECT g, g * 2, repeat('x', 48) FROM generate_series(1, 20000) g", []);
+            cells(setup, "CREATE TABLE dst(id bigint primary key, v bigint not null, pad text not null)", []);
+            cells(setup, "CREATE TABLE probe(id bigint primary key, v bigint not null)", []);
+            cells(setup, "INSERT INTO probe VALUES (1, 42)", []);
+            cells(setup, "CHECKPOINT", []);
+            setup.dispose();
+
+            let writer = sessionAt(port);
+            writer.raw.st.timeout(15000)!;
+            let parked = sessionAt(port);
+            parked.raw.st.timeout(15000)!;
+
+            armGate(duringSeal);
+            sendQuery(writer.raw, "INSERT INTO dst SELECT id, v, pad FROM src");
+            expect(waitGate(duringSeal)).toBe(true);
+
+            // Second session reads immediately while duringSeal is held on the 1-thread server.
+            const t0 = Task.now();
+            expect(probeSelect(port, "SELECT v FROM probe WHERE id = 1")).toBe("C SELECT 1\nZ\n");
+            expect(Task.now() - t0 < 1500).toBe(true);
+            // Snapshot read of dst sees pre-commit state (0 rows) while sealing.
+            expect(probeSelect(port, "SELECT 1 FROM (SELECT count(*) AS n FROM dst) x WHERE n = 0")).toBe("C SELECT 1\nZ\n");
+
+            // A concurrent writer parks on REWRITE_WAIT and succeeds after seal completes.
+            sendQuery(parked.raw, "INSERT INTO probe VALUES (2, 100)");
+            Task.sleep(20);
+            releaseGate(duringSeal);
+
+            expect(rawRead(writer.raw)).toBe("C INSERT 0 20000\nZ\n");
+            expect(rawRead(parked.raw)).toBe("C INSERT 0 1\nZ\n");
+            writer.raw.st.dispose();
+            parked.raw.st.dispose();
+
+            const verify = connectTo(port);
+            expect(cells(verify, "SELECT count(*), min(v), max(v) FROM dst", [])).toBe("20000|2|40000\n");
+            expect(cells(verify, "SELECT count(*), sum(v) FROM probe", [])).toBe("2|142\n");
+            verify.dispose();
+        } finally {
+            releaseGate(beforeSeal);
+            releaseGate(duringSeal);
+            releaseGate(afterSeal);
+            Task.cancel(s.task);
+            Task.ended(s.task);
+        }
+
+        const s2 = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+        try {
+            const check = connectTo(s2.port);
+            expect(cells(check, "SELECT count(*), min(v), max(v) FROM dst", [])).toBe("20000|2|40000\n");
+            expect(cells(check, "SELECT count(*), sum(v) FROM probe", [])).toBe("2|142\n");
+            check.dispose();
+        } finally {
+            Task.cancel(s2.task);
+            Task.ended(s2.task);
+        }
+    });
+
+    it("steps explicit BEGIN/INSERT/COMMIT with off-loop COMMIT seal and cleans up on ROLLBACK and cancel", () => {
+        const at = scratch();
+        const beforeSeal = syncGate();
+        const duringSeal = syncGate();
+        const afterSeal = syncGate();
+        const link: DiskLink = { beforeSeal, duringSeal, afterSeal } satisfies GatedLink;
+        const s0 = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+        try {
+            const setup = connectTo(s0.port);
+            cells(setup, "CREATE TABLE src(id bigint primary key, v bigint not null)", []);
+            cells(setup, "INSERT INTO src SELECT g, g * 5 FROM generate_series(1, 25000) g", []);
+            cells(setup, "CREATE TABLE dst(id bigint primary key, v bigint not null)", []);
+            cells(setup, "CREATE TABLE side(id bigint primary key, v bigint not null)", []);
+            cells(setup, "INSERT INTO side VALUES (1, 7)", []);
+            cells(setup, "CHECKPOINT", []);
+            setup.dispose();
+        } finally {
+            Task.cancel(s0.task);
+            Task.ended(s0.task);
+        }
+
+        const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: true, disk: link });
+        try {
+            const port = s.port;
+
+            // 1. Cancel explicit BEGIN; INSERT mid-run drops staged state cleanly.
+            let txCancel = sessionAt(port);
+            txCancel.raw.st.timeout(15000)!;
+            expect(rawQuery(txCancel.raw, "BEGIN")).toBe("C BEGIN\nZ\n");
+            armGate(beforeSeal);
+            sendQuery(txCancel.raw, "INSERT INTO dst SELECT id, v FROM src");
+            expect(waitGate(beforeSeal)).toBe(true);
+            sendCancel(port, txCancel.key);
+            Task.sleep(30);
+            releaseGate(beforeSeal);
+            expect(rawRead(txCancel.raw)).toBe("E 57014\nZ\n");
+            expect(rawQuery(txCancel.raw, "ROLLBACK")).toBe("C ROLLBACK\nZ\n");
+            txCancel.raw.st.dispose();
+
+            // 2. Explicit BEGIN; INSERT; ROLLBACK leaves dst empty.
+            let txRb = sessionAt(port);
+            txRb.raw.st.timeout(15000)!;
+            expect(rawQuery(txRb.raw, "BEGIN")).toBe("C BEGIN\nZ\n");
+            expect(rawQuery(txRb.raw, "INSERT INTO dst SELECT id, v FROM src")).toBe("C INSERT 0 25000\nZ\n");
+            expect(rawQuery(txRb.raw, "ROLLBACK")).toBe("C ROLLBACK\nZ\n");
+            txRb.raw.st.dispose();
+
+            const mid = connectTo(port);
+            expect(cells(mid, "SELECT count(*) FROM dst", [])).toBe("0\n");
+            mid.dispose();
+
+            // 3. Explicit BEGIN; INSERT; COMMIT seals off-loop while another session reads.
+            let txOk = sessionAt(port);
+            txOk.raw.st.timeout(15000)!;
+            expect(rawQuery(txOk.raw, "BEGIN")).toBe("C BEGIN\nZ\n");
+            expect(rawQuery(txOk.raw, "INSERT INTO dst SELECT id, v FROM src")).toBe("C INSERT 0 25000\nZ\n");
+            armGate(duringSeal);
+            sendQuery(txOk.raw, "COMMIT");
+            expect(waitGate(duringSeal)).toBe(true);
+            expect(probeSelect(port, "SELECT v FROM side WHERE id = 1")).toBe("C SELECT 1\nZ\n");
+            releaseGate(duringSeal);
+            expect(rawRead(txOk.raw)).toBe("C COMMIT\nZ\n");
+            txOk.raw.st.dispose();
+
+            const check = connectTo(port);
+            expect(cells(check, "SELECT count(*), min(v), max(v) FROM dst", [])).toBe("25000|5|125000\n");
+            check.dispose();
+        } finally {
+            releaseGate(beforeSeal);
+            releaseGate(duringSeal);
+            releaseGate(afterSeal);
+            Task.cancel(s.task);
+            Task.ended(s.task);
+        }
+
+        const s2 = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+        try {
+            const check = connectTo(s2.port);
+            expect(cells(check, "SELECT count(*), min(v), max(v) FROM dst", [])).toBe("25000|5|125000\n");
+            check.dispose();
+        } finally {
+            Task.cancel(s2.task);
+            Task.ended(s2.task);
+        }
+    });
+
+    it("steps large INSERT ... VALUES and ON CONFLICT DO NOTHING / DO UPDATE with off-loop WAL seal and preserves omitted defaults", () => {
+        const at = scratch();
+        const beforeSeal = syncGate();
+        const duringSeal = syncGate();
+        const afterSeal = syncGate();
+        const link: DiskLink = { beforeSeal, duringSeal, afterSeal } satisfies GatedLink;
+        const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: true, disk: link });
+        try {
+            const port = s.port;
+            const setup = connectTo(port);
+            cells(setup, "CREATE TABLE dst_v(id bigint primary key, v bigint not null)", []);
+            cells(setup, "CREATE TABLE dst_def(id bigint primary key, v bigint not null, d bigint not null default 77)", []);
+            cells(setup, "CREATE TABLE src(id bigint primary key, v bigint not null)", []);
+            cells(setup, "INSERT INTO src SELECT g, g FROM generate_series(1, 20000) g", []);
+            cells(setup, "CREATE TABLE dst_c(id bigint primary key, v bigint not null)", []);
+            cells(setup, "INSERT INTO dst_c SELECT g, g * 10 FROM generate_series(1, 5000) g", []);
+            cells(setup, "CREATE TABLE side(id bigint primary key, v bigint not null)", []);
+            cells(setup, "INSERT INTO side VALUES (1, 11)", []);
+            cells(setup, "CHECKPOINT", []);
+            setup.dispose();
+
+            // 1. Large INSERT ... VALUES (>= BULK_INSERT_ROWS) seals off-loop.
+            let w1 = sessionAt(port);
+            w1.raw.st.timeout(15000)!;
+            const bigValues = valuesSql("dst_v", 10500);
+            armGate(duringSeal);
+            sendQuery(w1.raw, bigValues);
+            expect(waitGate(duringSeal)).toBe(true);
+            expect(probeSelect(port, "SELECT v FROM side WHERE id = 1")).toBe("C SELECT 1\nZ\n");
+            releaseGate(duringSeal);
+            expect(rawRead(w1.raw)).toBe("C INSERT 0 10500\nZ\n");
+            w1.raw.st.dispose();
+
+            // 2. Large short-row INSERT ... VALUES omitting a column with DEFAULT falls back cleanly and populates DEFAULT.
+            let wDef = sessionAt(port);
+            wDef.raw.st.timeout(15000)!;
+            expect(rawQuery(wDef.raw, valuesSql("dst_def", 10200))).toBe("C INSERT 0 10200\nZ\n");
+            wDef.raw.st.dispose();
+
+            // 3. Bulk INSERT ... ON CONFLICT (id) DO NOTHING seals off-loop and skips existing 5000 keys.
+            let w2 = sessionAt(port);
+            w2.raw.st.timeout(15000)!;
+            armGate(duringSeal);
+            sendQuery(w2.raw, "INSERT INTO dst_c SELECT id, v FROM src ON CONFLICT (id) DO NOTHING");
+            expect(waitGate(duringSeal)).toBe(true);
+            expect(probeSelect(port, "SELECT v FROM side WHERE id = 1")).toBe("C SELECT 1\nZ\n");
+            releaseGate(duringSeal);
+            expect(rawRead(w2.raw)).toBe("C INSERT 0 15000\nZ\n");
+            w2.raw.st.dispose();
+
+            // 4. Bulk INSERT ... ON CONFLICT (id) DO UPDATE seals off-loop and updates all 20000 keys.
+            let w3 = sessionAt(port);
+            w3.raw.st.timeout(15000)!;
+            armGate(duringSeal);
+            sendQuery(w3.raw, "INSERT INTO dst_c SELECT id, v FROM src ON CONFLICT (id) DO UPDATE SET v = excluded.v + 100");
+            expect(waitGate(duringSeal)).toBe(true);
+            expect(probeSelect(port, "SELECT v FROM side WHERE id = 1")).toBe("C SELECT 1\nZ\n");
+            releaseGate(duringSeal);
+            expect(rawRead(w3.raw)).toBe("C INSERT 0 20000\nZ\n");
+            w3.raw.st.dispose();
+
+            const check = connectTo(port);
+            expect(cells(check, "SELECT count(*), min(v), max(v) FROM dst_v", [])).toBe("10500|3|31500\n");
+            expect(cells(check, "SELECT count(*), min(d), max(d) FROM dst_def", [])).toBe("10200|77|77\n");
+            expect(cells(check, "SELECT count(*), min(v), max(v) FROM dst_c", [])).toBe("20000|101|20100\n");
+            check.dispose();
+        } finally {
+            releaseGate(beforeSeal);
+            releaseGate(duringSeal);
+            releaseGate(afterSeal);
+            Task.cancel(s.task);
+            Task.ended(s.task);
+        }
+    });
+
+    it("keeps another session's point reads responsive during large autocommit and explicit INSERT ... SELECT on --threads 1", () => {
+        const at = scratch();
+        const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+        try {
+            const port = s.port;
+            const setup = connectTo(port);
+            cells(setup, "CREATE TABLE src(id bigint primary key, v bigint not null, pad text not null)", []);
+            cells(setup, "INSERT INTO src SELECT g, g, repeat('z', 48) FROM generate_series(1, 100000) g", []);
+            cells(setup, "CREATE TABLE dst(id bigint primary key, v bigint not null, pad text not null)", []);
+            cells(setup, "CREATE TABLE side(id bigint primary key, v bigint not null)", []);
+            cells(setup, "INSERT INTO side VALUES (1, 123)", []);
+            setup.dispose();
+
+            for (const mode of ["explicit", "autocommit"]) {
+                const done = Task.cell<i64>(0);
+                let readerCount: i64 = 0;
+                const writer = Task.spawn((): string => {
+                    let wr = sessionAt(port);
+                    wr.raw.st.timeout(30000)!;
+                    let r = "";
+                    if (mode === "explicit") {
+                        expect(rawQuery(wr.raw, "BEGIN")).toBe("C BEGIN\nZ\n");
+                        r = rawQuery(wr.raw, "INSERT INTO dst SELECT id, v, pad FROM src");
+                        expect(rawQuery(wr.raw, "ROLLBACK")).toBe("C ROLLBACK\nZ\n");
+                    } else {
+                        r = rawQuery(wr.raw, "INSERT INTO dst SELECT id, v, pad FROM src");
+                    }
+                    wr.raw.st.dispose();
+                    done.store(1);
+                    return r;
+                });
+                let rd = sessionAt(port);
+                rd.raw.st.timeout(5000)!;
+                while (done.load() === 0) {
+                    expect(rawQuery(rd.raw, "SELECT v FROM side WHERE id = 1")).toBe("C SELECT 1\nZ\n");
+                    readerCount += 1;
+                }
+                rd.raw.st.dispose();
+                expect(Task.join(writer)!).toBe("C INSERT 0 100000\nZ\n");
+                expect(readerCount >= 2).toBe(true);
+            }
+
+            const check = connectTo(port);
+            expect(cells(check, "SELECT count(*) FROM dst", [])).toBe("100000\n");
+            check.dispose();
+        } finally {
+            Task.cancel(s.task);
+            Task.ended(s.task);
+        }
+    });
+
+    it("enforces INSERT/SELECT privileges, RLS, read-only mode, side-effect non-duplication, and extended protocol", () => {
+        const at = scratch();
+        const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+        try {
+            const port = s.port;
+            const setup = connectTo(port);
+            cells(setup, "CREATE TABLE src(id bigint primary key, v bigint not null)", []);
+            cells(setup, "INSERT INTO src SELECT g, g FROM generate_series(1, 20000) g", []);
+            cells(setup, "CREATE TABLE dst(id bigint primary key, v bigint not null)", []);
+            cells(setup, "CREATE TABLE rls_dst(id bigint primary key, v bigint not null)", []);
+            cells(setup, "ALTER TABLE rls_dst ENABLE ROW LEVEL SECURITY", []);
+            cells(setup, "CREATE POLICY p_ins ON rls_dst FOR INSERT WITH CHECK (id <= 50)", []);
+            cells(setup, "CREATE TABLE col_dst(id bigint primary key, v bigint not null, secret bigint)", []);
+            cells(setup, "CREATE ROLE ins_only LOGIN", []);
+            cells(setup, "CREATE ROLE ins_read LOGIN", []);
+            cells(setup, "GRANT INSERT ON dst TO ins_only", []);
+            cells(setup, "GRANT INSERT (id, v) ON col_dst TO ins_only", []);
+            cells(setup, "GRANT INSERT, SELECT ON dst TO ins_read", []);
+            cells(setup, "GRANT SELECT ON src TO ins_read", []);
+            cells(setup, "GRANT INSERT, SELECT ON rls_dst TO ins_read", []);
+            setup.dispose();
+
+            // 1. INSERT ... SELECT without SELECT privilege on src is refused (42501).
+            let u1 = sessionAs(port, "ins_only");
+            expect(rawQuery(u1.raw, "INSERT INTO dst SELECT id, v FROM src").startsWith("E 42501\n")).toBe(true);
+            // 2. Column-level INSERT (id, v) succeeds for large short-row VALUES omitting secret.
+            expect(rawQuery(u1.raw, valuesSql("col_dst", 10200))).toBe("C INSERT 0 10200\nZ\n");
+            u1.raw.st.dispose();
+
+            // 3. default_transaction_read_only = on refuses bulk INSERT ... SELECT with 25006.
+            let u2 = sessionAs(port, "ins_read");
+            expect(rawQuery(u2.raw, "SET default_transaction_read_only = on")).toBe("C SET\nZ\n");
+            expect(rawQuery(u2.raw, "INSERT INTO dst SELECT id, v FROM src").startsWith("E 25006\n")).toBe(true);
+            expect(rawQuery(u2.raw, "SET default_transaction_read_only = off")).toBe("C SET\nZ\n");
+
+            // 4. RLS WITH CHECK refuses violating rows (falls back cleanly to row path).
+            expect(rawQuery(u2.raw, "INSERT INTO rls_dst SELECT id, v FROM src WHERE id <= 60").startsWith("E 42501\n")).toBe(true);
+            expect(rawQuery(u2.raw, "INSERT INTO rls_dst SELECT id, v FROM src WHERE id <= 50")).toBe("C INSERT 0 50\nZ\n");
+
+            // 5. Side-effecting SELECT (set_config) executes once (never double-evaluates on fallback).
+            let seqConn = connectTo(port);
+            cells(seqConn, "CREATE TABLE side_dst(id bigint primary key, v bigint not null)", []);
+            const bump = "INSERT INTO side_dst SELECT id, v FROM src WHERE id = 1 AND set_config('app.ins_k', (COALESCE(NULLIF(current_setting('app.ins_k', true), ''), '0')::int + 1)::text, false) IS NOT NULL";
+            expect(cells(seqConn, bump, [])).toBe("");
+            expect(cells(seqConn, "SELECT current_setting('app.ins_k')", [])).toBe("1\n");
+            seqConn.dispose();
+
+            // 6. Extended protocol parameterized bulk INSERT ... SELECT uses ActiveRewrite (bulk_loads increments).
+            const statBefore = connectTo(port);
+            const bulkBefore = cells(statBefore, "SELECT bulk_loads FROM pg_stat_vokdb", []);
+            expect(bulkBefore.startsWith("error")).toBe(false);
+            statBefore.dispose();
+            sendExtendedExec(u2.raw, "INSERT INTO dst SELECT id, v FROM src WHERE id > $1", "5000");
+            expect(rawRead(u2.raw)).toBe("C INSERT 0 15000\nZ\n");
+            const statAfter = connectTo(port);
+            expect(cells(statAfter, "SELECT bulk_loads FROM pg_stat_vokdb", []) !== bulkBefore).toBe(true);
+            statAfter.dispose();
+            u2.raw.st.dispose();
+
+            const check = connectTo(port);
+            expect(cells(check, "SELECT count(*) FROM dst", [])).toBe("15000\n");
+            expect(cells(check, "SELECT count(*) FROM col_dst", [])).toBe("10200\n");
+            expect(cells(check, "SELECT count(*) FROM rls_dst", [])).toBe("50\n");
+            expect(cells(check, "SELECT count(*) FROM side_dst", [])).toBe("1\n");
+            check.dispose();
+        } finally {
+            Task.cancel(s.task);
+            Task.ended(s.task);
+        }
+    });
+
+    it("handles disconnect, cancel, and timeout before, during, and after the INSERT WAL seal", () => {
+        checkInsertSealBoundary("disconnect", "before");
+        checkInsertSealBoundary("disconnect", "during");
+        checkInsertSealBoundary("disconnect", "after");
+        checkInsertSealBoundary("cancel", "before");
+        checkInsertSealBoundary("cancel", "during");
+        checkInsertSealBoundary("cancel", "after");
+        checkInsertSealBoundary("timeout", "before");
+        checkInsertSealBoundary("timeout", "during");
+        checkInsertSealBoundary("timeout", "after");
+    });
+
+    it("recovers atomically after SIGKILL mid-bulk-INSERT", () => {
+        const at = scratch();
+        at.dir.makeDir("data")!;
+        at.dir.makeDir("run")!;
+        const program = vokdb(at.path);
+        const args = ["--bind", "none", "--socket", `${at.path}/run`, "--dir", `${at.path}/data`, "--threads", "1"];
+        let first = spawnServer(program, args);
+        let c = overSocket(`${at.path}/run`)!;
+        expect(rawQuery(c, "CREATE TABLE src(id bigint primary key, v bigint not null)")).toBe("C CREATE TABLE\nZ\n");
+        expect(rawQuery(c, "INSERT INTO src SELECT g, g FROM generate_series(1, 150000) g")).toBe("C INSERT 0 150000\nZ\n");
+        expect(rawQuery(c, "CREATE TABLE dst(id bigint primary key, v bigint not null)")).toBe("C CREATE TABLE\nZ\n");
+        expect(rawQuery(c, "CHECKPOINT")).toBe("C CHECKPOINT\nZ\n");
+        sendQuery(c, "INSERT INTO dst SELECT id, v FROM src");
+        Task.sleep(20);
+        first.kill(9)!;
+        first.wait()!;
+        first.dispose();
+        c.st.dispose();
+
+        let again = spawnServer(program, args);
+        let c2 = overSocket(`${at.path}/run`)!;
+        const rZero = rawQuery(c2, "SELECT 1 FROM (SELECT count(*) AS n FROM dst) x WHERE n = 0");
+        const rFull = rawQuery(c2, "SELECT 1 FROM (SELECT count(*) AS n FROM dst) x WHERE n = 150000");
+        expect(rZero === "C SELECT 1\nZ\n" || rFull === "C SELECT 1\nZ\n").toBe(true);
+        c2.st.dispose();
+        again.kill(15)!;
+        again.wait()!;
+        again.dispose();
+    });
+});
