@@ -646,7 +646,9 @@ export function start(make, staleHeader) {
       for (const child of Array.from(host.children)) {
         if (child.id === "vok-progress-toast") continue;
         const ct = child.dataset ? child.dataset.tone : "";
-        if (tone === "ok" || tone === "info") {
+        if (tone === "ok") {
+          if (ct === "ok" || ct === "info" || ct === "bad") { child.remove(); removed = true; }
+        } else if (tone === "info") {
           if (ct === "ok" || ct === "info") { child.remove(); removed = true; }
         } else if (tone === "bad") {
           if (ct === "ok") { child.remove(); removed = true; }
@@ -695,6 +697,7 @@ export function start(make, staleHeader) {
     const showProgress = (active, text, pct) => {
       const existing = D.getElementById("vok-progress-toast");
       if (!active) { if (existing) existing.remove(); return; }
+      clearConflictingToasts("ok");
       const root = D.documentElement;
       if (!root) return;
       let host = D.getElementById("vok-toast-host");
