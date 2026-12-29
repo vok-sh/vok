@@ -145,8 +145,13 @@ prune_build() {
         [ -e "$stale" ] || [ -L "$stale" ] || continue
         rm -rf "$stale"
     done
-    # Keep only the current live host binary in runs/; drop per-test executables.
+    # Keep only the current live host binary and programs explicitly warmed in this run (runs/.warmed);
+    # drop stale or unrecorded per-test executables.
     if [ -d "$cache/runs" ]; then
+        warmed_list=""
+        if [ -f "$cache/runs/.warmed" ] && is_fresh "$cache/runs/.warmed" "$began"; then
+            warmed_list=$(cat "$cache/runs/.warmed")
+        fi
         for entry in "$cache/runs"/* "$cache/runs"/.*; do
             base=${entry##*/}
             case "$base" in ('.'|'..'|'*'|'.*') continue ;; esac
@@ -154,7 +159,16 @@ prune_build() {
             case "$base" in
                 (host-*)
                     if is_fresh "$entry" "$began"; then continue; fi ;;
+                (.warmed)
+                    if [ -n "$warmed_list" ]; then continue; fi ;;
             esac
+            if [ -n "$warmed_list" ]; then
+                stem=${base%%.*}
+                if printf '%s\n' "$warmed_list" | grep -Fxq -- "$stem" \
+                    && [ -e "$cache/runs/$stem" ] && is_fresh "$cache/runs/$stem" "$began"; then
+                    continue
+                fi
+            fi
             rm -rf "$entry"
         done
     fi
