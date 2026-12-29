@@ -15,6 +15,7 @@ const DEFAULT_POST_EDIT_TIMEOUT_S: i64 = 10;
 const MAX_POST_EDIT_TIMEOUT_S: i64 = 60;
 const MAX_POST_EDIT_OUTPUT_BYTES: i64 = 262144;
 const MAX_NEW_DIAG_LINES: i64 = 50;
+const MAX_PARALLEL_CHECKERS: i64 = 4;
 
 export const LINUX_SYSTEM_READS: Vec<string> = [
     "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/dev", "/proc", "/sys", "/run", "/opt"
@@ -421,7 +422,8 @@ function runProjectHook(
     resolved: ResolvedHook,
     absPath: string,
     approvals: Task.Cell<Vec<ApprovalCacheEntry>>,
-    deadlineMs: i64 = 0
+    deadlineMs: i64 = 0,
+    callOnFinish: bool = true
 ): HookRunResult {
     const hook = resolved.hook;
     const argv = buildHookArgv(hook, absPath);
@@ -472,10 +474,13 @@ function runProjectHook(
         };
     }
     if (decision.effect === "ask") {
+        if (cfg.approve === undefined) {
+            return { status: "skipped_policy", exitCode: -1, output: "", reason: sanitizeLabel(decision.reason, 120) };
+        }
         const cacheKey = `${hook.name}::${hook.command.join("\u001f")}`;
         let allowed = lookupApprovalCache(approvals, cacheKey);
         if (allowed === undefined) {
-            const granted = cfg.approve !== undefined && cfg.approve!(decision);
+            const granted = cfg.approve!(decision);
             storeApprovalCache(approvals, cacheKey, granted);
             allowed = granted;
         }
@@ -539,12 +544,79 @@ function runProjectHook(
         return { status: "ok", exitCode: ran.code, output: combined, reason: "" };
     } catch (err: IoError) {
         if (err.code === TIMED_OUT) {
-            return { status: "timed_out", exitCode: 124, output: "", reason: `timed out after ${timeoutMs / 1000}s` };
+            const dur = timeoutMs < 1000 ? `${timeoutMs}ms` : `${timeoutMs / 1000}s`;
+            return { status: "timed_out", exitCode: 124, output: "", reason: `timed out after ${dur}` };
         }
         return { status: "failed_spawn", exitCode: -1, output: "", reason: sanitizeLabel(err.message(), 120) };
     } finally {
+        if (callOnFinish && cfg.onFinish !== undefined) { cfg.onFinish!(); }
+    }
+}
+
+type PendingHookRun = {
+    file: string;
+    item: ResolvedHook;
+};
+
+type IndexedHookResult = {
+    idx: i64;
+    res: HookRunResult;
+};
+
+/** Runs matching checker hooks serially when <=1 or interactive approval is set, or with up to 4 concurrent tasks
+ * while preserving input order and invoking `cfg.onFinish` once after the batch finishes. */
+function runHooksBounded(
+    ctx: PostEditContext,
+    cfg: PostEditOptions,
+    runs: Vec<PendingHookRun>,
+    approvals: Task.Cell<Vec<ApprovalCacheEntry>>,
+    deadlineMs: i64
+): Vec<HookRunResult> {
+    if (runs.length === 0) { return []; }
+    if (runs.length === 1 || cfg.approve !== undefined) {
+        let out: Vec<HookRunResult> = [];
+        for (const r of runs) {
+            out.push(runProjectHook(ctx, cfg, r.item, r.file, approvals, deadlineMs, true));
+        }
+        return out;
+    }
+    const workers = Math.minI64(runs.length, MAX_PARALLEL_CHECKERS);
+    const nextIdx = Task.atomic(0);
+    let out: Vec<HookRunResult> = [];
+    for (const _r of runs) {
+        out.push({ status: "failed_spawn", exitCode: -1, output: "", reason: "checker task did not finish" });
+    }
+    let tasks: Vec<Task.Task<Vec<IndexedHookResult>>> = [];
+    let joined: i64 = 0;
+    try {
+        for (const _w of range(0, workers)) {
+            tasks.push(Task.spawn((): Vec<IndexedHookResult> => {
+                let local: Vec<IndexedHookResult> = [];
+                while (true) {
+                    const idx = nextIdx.fetchAdd(1);
+                    if (idx >= runs.length) { break; }
+                    const r = runs[idx];
+                    local.push({ idx, res: runProjectHook(ctx, cfg, r.item, r.file, approvals, deadlineMs, false) });
+                }
+                return local;
+            }));
+        }
+        while (joined < tasks.length) {
+            const t = tasks[joined];
+            const batch = Task.join(t).valueOr([]);
+            joined += 1;
+            for (const got of batch) {
+                out[got.idx] = got.res;
+            }
+        }
+    } finally {
+        for (let i: i64 = joined; i < tasks.length; i += 1) {
+            Task.cancel(tasks[i]);
+            void Task.ended(tasks[i]);
+        }
         if (cfg.onFinish !== undefined) { cfg.onFinish!(); }
     }
+    return out;
 }
 
 export function runPostEditFormatters(
@@ -586,26 +658,34 @@ export function snapshotPostEditDiagnostics(
     const cfg = ctx.postEdit!;
     const hooks = resolveProjectHooks(ctx);
     if (hooks.checkers.length === 0) { return emptyDiagSnapshot(); }
-    let entries: Vec<DiagEntry> = [];
+    let runs: Vec<PendingHookRun> = [];
+    let keys: Vec<string> = [];
     for (const file of files) {
+        const ck = ctx.canonicalKey(file);
         for (const item of hooks.checkers) {
             if (!hookMatchesFile(item.hook, file)) { continue; }
-            const res = runProjectHook(ctx, cfg, item, file, approvals, deadlineMs);
-            let counts = new Map<string, i64>();
-            if (res.status === "ok") {
-                // Capture diagnostic lines on both exit 0 (warnings) and non-zero (errors).
-                for (const line of extractDiagLines(res.output)) {
-                    const sig = normalizeDiagSignature(line);
-                    counts.set(sig, (counts.get(sig) ?? 0) + 1);
-                }
-            }
-            entries.push({
-                key: `${item.hook.name}::${ctx.canonicalKey(file)}`,
-                status: res.status,
-                reason: res.reason,
-                counts
-            });
+            runs.push({ file, item });
+            keys.push(`${item.hook.name}::${ck}`);
         }
+    }
+    const results = runHooksBounded(ctx, cfg, runs, approvals, deadlineMs);
+    let entries: Vec<DiagEntry> = [];
+    for (let i: i64 = 0; i < runs.length; i += 1) {
+        const res = results[i];
+        let counts = new Map<string, i64>();
+        if (res.status === "ok") {
+            // Capture diagnostic lines on both exit 0 (warnings) and non-zero (errors).
+            for (const line of extractDiagLines(res.output)) {
+                const sig = normalizeDiagSignature(line);
+                counts.set(sig, (counts.get(sig) ?? 0) + 1);
+            }
+        }
+        entries.push({
+            key: keys[i],
+            status: res.status,
+            reason: res.reason,
+            counts
+        });
     }
     return { entries };
 }
@@ -617,59 +697,74 @@ export function collectNewPostEditDiagnostics(
     const cfg = ctx.postEdit!;
     const hooks = resolveProjectHooks(ctx);
     if (hooks.checkers.length === 0) { return []; }
-    let notes: Vec<string> = [];
+    let slots: Vec<{ rel: string; name: string; pre?: DiagEntry; runIdx: i64; }> = [];
+    let runs: Vec<PendingHookRun> = [];
     for (const file of files) {
         const rel = ctx.relativePosixPath(ctx.root, file);
+        const ck = ctx.canonicalKey(file);
         for (const item of hooks.checkers) {
             if (!hookMatchesFile(item.hook, file)) { continue; }
             const name = sanitizeLabel(item.hook.name, 48);
-            const key = `${item.hook.name}::${ctx.canonicalKey(file)}`;
+            const key = `${item.hook.name}::${ck}`;
             const pre = lookupBeforeEntry(before, key);
-            // If pre-edit check already timed out, failed, or was skipped by policy, short-circuit to avoid 2x stall or false-new flood.
             if (pre !== undefined && pre.status !== "ok") {
-                notes.push(formatCheckerFailureNote(name, rel, pre.status, pre.reason));
-                continue;
+                slots.push({ rel, name, pre, runIdx: -1 });
+            } else {
+                const runIdx = runs.length;
+                runs.push({ file, item });
+                slots.push({ rel, name, pre, runIdx });
             }
-            const res = runProjectHook(ctx, cfg, item, file, approvals, deadlineMs);
-            if (res.status !== "ok") {
-                notes.push(formatCheckerFailureNote(name, rel, res.status, res.reason));
-                continue;
-            }
-            const afterLines = extractDiagLines(res.output);
-            if (res.exitCode !== 0 && afterLines.length === 0) {
-                notes.push(
-                    `[Post-edit check ${name} exited with code ${res.exitCode} on ${rel} with no diagnostic output]`
-                );
-                continue;
-            }
-            if (afterLines.length === 0) { continue; }
-            let remaining = new Map<string, i64>();
-            if (pre !== undefined) {
-                for (const k of [...pre.counts.keys()]) { remaining.set(k, pre.counts.get(k) ?? 0); }
-            }
-            let newLines: Vec<string> = [];
-            for (const line of afterLines) {
-                const sig = normalizeDiagSignature(line);
-                const prev = remaining.get(sig) ?? 0;
-                if (prev > 0) {
-                    remaining.set(sig, prev - 1);
-                } else {
-                    newLines.push(line);
-                }
-            }
-            if (newLines.length === 0) { continue; }
-            const shown = newLines.length > MAX_NEW_DIAG_LINES ? newLines.slice(0, MAX_NEW_DIAG_LINES) : newLines;
-            const cutSuffix = newLines.length > MAX_NEW_DIAG_LINES
-            ? `\n[Showing first ${MAX_NEW_DIAG_LINES} of ${newLines.length} new diagnostic lines]`
-            : "";
-            const wrapped = Jobs.wrapUntrustedOutput(
-                `check-${name}`, res.exitCode === 0 ? "warning" : "failed", res.exitCode, shown.join("\n") + cutSuffix
-            );
-            const heading = cfg.diffBaseline === false
-                ? `[Diagnostics from ${name} on ${rel} (${newLines.length})]`
-                : `[New diagnostics from ${name} on ${rel} (${newLines.length} new)]`;
-            notes.push(`${heading}\n${wrapped}`);
         }
+    }
+    const results = runHooksBounded(ctx, cfg, runs, approvals, deadlineMs);
+    let notes: Vec<string> = [];
+    for (const slot of slots) {
+        // If pre-edit check already timed out, failed, or was skipped by policy, short-circuit to avoid 2x stall or false-new flood.
+        if (slot.runIdx < 0) {
+            const pre = slot.pre!;
+            notes.push(formatCheckerFailureNote(slot.name, slot.rel, pre.status, pre.reason));
+            continue;
+        }
+        const res = results[slot.runIdx];
+        if (res.status !== "ok") {
+            notes.push(formatCheckerFailureNote(slot.name, slot.rel, res.status, res.reason));
+            continue;
+        }
+        const afterLines = extractDiagLines(res.output);
+        if (res.exitCode !== 0 && afterLines.length === 0) {
+            notes.push(
+                `[Post-edit check ${slot.name} exited with code ${res.exitCode} on ${slot.rel} with no diagnostic output]`
+            );
+            continue;
+        }
+        if (afterLines.length === 0) { continue; }
+        let remaining = new Map<string, i64>();
+        if (slot.pre !== undefined) {
+            const pre = slot.pre!;
+            for (const k of [...pre.counts.keys()]) { remaining.set(k, pre.counts.get(k) ?? 0); }
+        }
+        let newLines: Vec<string> = [];
+        for (const line of afterLines) {
+            const sig = normalizeDiagSignature(line);
+            const prev = remaining.get(sig) ?? 0;
+            if (prev > 0) {
+                remaining.set(sig, prev - 1);
+            } else {
+                newLines.push(line);
+            }
+        }
+        if (newLines.length === 0) { continue; }
+        const shown = newLines.length > MAX_NEW_DIAG_LINES ? newLines.slice(0, MAX_NEW_DIAG_LINES) : newLines;
+        const cutSuffix = newLines.length > MAX_NEW_DIAG_LINES
+        ? `\n[Showing first ${MAX_NEW_DIAG_LINES} of ${newLines.length} new diagnostic lines]`
+        : "";
+        const wrapped = Jobs.wrapUntrustedOutput(
+            `check-${slot.name}`, res.exitCode === 0 ? "warning" : "failed", res.exitCode, shown.join("\n") + cutSuffix
+        );
+        const heading = cfg.diffBaseline === false
+            ? `[Diagnostics from ${slot.name} on ${slot.rel} (${newLines.length})]`
+            : `[New diagnostics from ${slot.name} on ${slot.rel} (${newLines.length} new)]`;
+        notes.push(`${heading}\n${wrapped}`);
     }
     return notes;
 }
