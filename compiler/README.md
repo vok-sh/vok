@@ -10,7 +10,7 @@ bin/vok check FILE.vok
 ## Layout
 
 - `compiler/lexer.vok`, `compiler/tokens.vok`: UTF-8 tokenization, template and markup literal scanning, and token stream representation.
-- `compiler/parser.vok`, `compiler/markup.vok`: recursive-descent parser for Vok declarations, statements, expressions, `try`/`finally`/`using` lowering, and embedded `.vhtml` markup.
+- `compiler/parser.vok`, `compiler/parser_core.vok`, `compiler/parser_markup.vok`, `compiler/parser_test.vok`, `compiler/markup.vok`: recursive-descent parser for Vok declarations, statements, expressions, `try`/`finally`/`using` lowering, test syntax, and embedded `.vhtml`/JSX markup and directives.
 - `compiler/checker_types.vok`, `compiler/checker_places.vok`, `compiler/checker_builtins.vok`, `compiler/checker.vok`, `compiler/checker_calls.vok`, `compiler/checker_stmt.vok`, `compiler/checker_generics.vok`, `compiler/checker_program.vok`, `compiler/types.vok`, `compiler/builtins.vok`: type inference, generic instantiation, record/union inhabitation, place/mutation and exhaustiveness analysis, union narrowing, `T throws E` propagation, and effect verification.
 - `compiler/ownership.vok`, `compiler/managed.vok`: deterministic reference-counted buffer lifecycle (`vok_rc_retain` / `vok_rc_release`) and precise GC shadow-stack root frame emission for `Ref<T>`.
 - `compiler/llvm.vok`, `compiler/llvm_loops.vok`, `compiler/llvm_program.vok`, `compiler/emit.vok`, `compiler/ir.vok`, `compiler/runtimecall.vok`: LLVM IR generation, loop/tail-recursion lowering, program/library emission drivers, SIMD vector intrinsic lowering, and multi-target ABI emission (`x86-64`, `aarch64`, `riscv64`, `wasm32`, `avr`).
