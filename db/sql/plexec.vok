@@ -6,7 +6,7 @@
 // firing of triggers.
 import * as Memory from "vok/memory";
 import {Value, ColumnDef, storageType, Schema} from "@vok/model/value";
-import {Engine, Tx} from "../core/engine.vok";
+import {Engine, Tx, StorageContext} from "../core/engine.vok";
 import {COMMITS, ROLLBACKS} from "../core/metrics.vok";
 import {DbError, dbError, errorInfo, hinted, noColumn} from "@vok/model/error";
 import {Select, Expr, Statement, Item, Assign, Conflict, exprAny, exprOf, columnRef, lit, expr} from "@vok/model/sql/ast";
@@ -14,7 +14,7 @@ import {asInt, assign, asText} from "@vok/model/sql/types/types";
 import {Rows} from "@vok/model/sql/batch";
 import {setNamed, windowed, Updatable, updatableView, searchPathOf} from "./bind.vok";
 import {mustOwn, mayUse, ownerKey, ownerIn, mustOwnRoutine, mayOwn} from "./catalog/acl.vok";
-import {StatementBacking} from "./exec/stored.vok";
+import {StatementBacking, abandonRead, readHold} from "./exec/stored.vok";
 import {Conn, PlVar, PlRun, scalarVar, Cursor, PlScalar, colIndex, noRows, PlEntry} from "./conn.vok";
 import {
     Routine,
@@ -362,14 +362,48 @@ export function Conn.takeTemps(self: mut Conn): Vec<string> {
     self.temps = new Map<string, string>();
     return out;
 }
+/** Releases any open StoredRead held by cursor `c`. */
+export function closeCursorRead(c: mut Cursor, e: mut Engine, storage: Option<StorageContext>): void {
+    const ref = c.read;
+    if (ref === undefined) { return; }
+    c.read = undefined;
+    c.post = undefined;
+    const hold = readHold(ref);
+    if (storage !== undefined) {
+        let s = storage!;
+        let r = Memory.take(ref);
+        let failed = false;
+        try { r.close(e, s); } catch { failed = true; }
+        finally { Memory.store(ref, r); }
+        if (failed) { abandonRead(hold, e); }
+    } else {
+        abandonRead(hold, e);
+    }
+}
+/** Closes every open cursor on the connection (used by DISCARD ALL and connection teardown). */
+export function Conn.closeAllCursors(self: mut Conn, e: mut Engine, storage: Option<StorageContext>): void {
+    if (self.cursors.size() === 0) { return; }
+    for (const name of self.cursors.keys()) {
+        const c = self.cursors.get(name);
+        if (c !== undefined) { let owned = c; closeCursorRead(owned, e, storage); }
+    }
+    self.cursors = new Map<string, Cursor>();
+    self.listCursors();
+}
 /** Closes the cursors the transaction owns: all but those WITH HOLD, and those too when it does not commit (KEPT false)
  * and declared them (a cursor of an explicit transaction is created at the transaction's clock). */
-export function Conn.endCursors(self: mut Conn, kept: bool): void {
+export function Conn.endCursors(
+    self: mut Conn, e: mut Engine, storage: Option<StorageContext>, kept: bool
+): void {
     if (self.cursors.size() === 0) { return; }
     for (const name of self.cursors.keys()) {
         const c = self.cursors.get(name);
         if (c !== undefined) {
-            if (!c.hold || (!kept && c.created === self.dialect.clock)) { self.cursors.delete(name); }
+            if (!c.hold || (!kept && c.created === self.dialect.clock)) {
+                let owned = c;
+                closeCursorRead(owned, e, storage);
+                self.cursors.delete(name);
+            }
         }
     }
     self.listCursors();
@@ -421,6 +455,10 @@ export function cursorMove(
         if (to < 0) { to = 0; } if (to > n + 1) { to = n + 1; }
         if (to >= 1 && to <= n) { rows.push(to); }
         return { at: to, rows: rows };
+    }
+    if (!all && count === 0) {
+        if (at >= 1 && at <= n) { rows.push(at); }
+        return { at: at, rows: rows };
     }
     let forward = what === "forward";
     if (count < 0) { forward = !forward; count = -count; }
@@ -713,7 +751,7 @@ export function Conn.plScalar(self: Conn, e: Engine, x: Expr): Option<PlScalar> 
 export function Conn.portalName(self: Conn, run: PlRun, v: PlVar): string throws DbError {
     if (run.language !== "plsql" && !v.value.isNull()) {
         const name = asText(v.value);
-        if (self.cursors.get(name) !== undefined) {
+        if (self.cursors.get(name) !== undefined || self.wirePortals.has(name)) {
             throw dbError({ kind: "sqlstate", state: "42P03" }, `cursor "${name}" already in use`);
         }
         return name;
@@ -1115,13 +1153,36 @@ export function Conn.currentOf(self: Conn, s0: Statement): Statement throws DbEr
             `cursor "${name}" is not a simply updatable scan of table "${s.table.asciiLowerCase()}"`
         );
     }
-    if (c.at < 1 || c.at > c.keyRows.length) {
-        throw dbError({ kind: "sqlstate", state: "24000" }, `cursor "${name}" is not positioned on a row`);
+    let keyRow: Vec<Value> = [];
+    if (c.keyRows.length > 0) {
+        if (c.at < 1 || c.at > c.keyRows.length) {
+            throw dbError({ kind: "sqlstate", state: "24000" }, `cursor "${name}" is not positioned on a row`);
+        }
+        keyRow = c.keyRows[c.at - 1];
+    } else {
+        const idx = c.at - c.base;
+        if (c.at < 1 || idx < 0 || idx >= c.rows.rows.length) {
+            throw dbError({ kind: "sqlstate", state: "24000" }, `cursor "${name}" is not positioned on a row`);
+        }
+        const curRow = c.rows.rows[idx];
+        for (const k of c.keys) {
+            let colAt: i64 = -1;
+            const want = k.asciiLowerCase();
+            for (const ci of range(0, c.rows.columns.length)) {
+                if (c.rows.columns[ci].asciiLowerCase() === want) { colAt = ci; break; }
+            }
+            if (colAt < 0 || colAt >= curRow.length) {
+                throw dbError(
+                    { kind: "sqlstate", state: "24000" },
+                    `cursor "${name}" is not a simply updatable scan of table "${s.table.asciiLowerCase()}"`
+                );
+            }
+            keyRow.push(curRow[colAt]);
+        }
     }
-    const row = c.keyRows[c.at - 1];
-    let where = exprOf("=", [columnRef("", c.keys[0]), lit(row[0])]);
+    let where = exprOf("=", [columnRef("", c.keys[0]), lit(keyRow[0])]);
     for (const i of range(1, c.keys.length)) {
-        where = exprOf("and", [where, exprOf("=", [columnRef("", c.keys[i]), lit(row[i])])]);
+        where = exprOf("and", [where, exprOf("=", [columnRef("", c.keys[i]), lit(keyRow[i])])]);
     }
     s.where = [where];
     return s;
