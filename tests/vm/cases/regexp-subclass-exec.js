@@ -24,3 +24,9 @@ console.log("😀".match(re4).length);
 
 const re5 = new CountingRegExp("(?<k>a)", "g");
 console.log("ab".replace(re5, "[$<k>]"));
+
+const re6 = /a/;
+re6.exec = () => { const r = ["a"]; r.index = -5; return r; };
+const re7 = /a/;
+re7.exec = () => { const r = ["a"]; r.index = 99; return r; };
+console.log("ab".replace(re6, "Z"), "ab".replace(re7, "Z"));
