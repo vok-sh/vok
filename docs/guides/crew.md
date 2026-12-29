@@ -20,7 +20,8 @@ vok crew start my-project
 ```
 
 `init` looks at the folder and writes the settings to `~/.config/vok/crew.json`; `--dry-run` only prints them. When the
-folder has no GitHub remote, or `gh` is not installed, it also writes a first task to `.crew/issues/001-first-task.md`.
+folder has no GitHub remote, or `gh` is not installed or signed in, it also writes a first task to `.crew/issues/001-first-task.md`
+(excluded locally in `.git/info/exclude` so `git status` stays clean).
 Read that task before you start: `start` tells the agent to do its most urgent task, run the tests and commit.
 
 A worker is one agent in one folder, and has the name of that folder. `show` lists the workers and changes nothing.
