@@ -4,6 +4,7 @@
 // DDL: ALTER TABLE.
 import {Value, ColumnDef, storageType, Schema, encodeTuple, IndexDef} from "@vok/model/value";
 import {Engine, RENAME_KIND, SWAP_KIND, LOADING_KIND} from "../core/engine.vok";
+import {RELOID_KIND} from "../core/enginecatalog.vok";
 import {DbError, dbError, ErrorKind, hinted, detailed} from "@vok/model/error";
 import {Select, Expr, Statement, ColumnSpec, columnSpec, columnRef, expr, select, statement} from "@vok/model/sql/ast";
 import {truth, assign, castTo} from "@vok/model/sql/types/types";
@@ -13,6 +14,7 @@ import {out, Out} from "./exec/plan.vok";
 import {
     aclOf, schemasOwned,
     mustOwn,
+    ownerKey,
     nativeTableAccess,
     moveColumnGrants,
     policiesOf,
@@ -21,12 +23,13 @@ import {
     alterSecurity
 } from "./catalog/acl.vok";
 import {StatementBacking} from "./exec/stored.vok";
-import {Conn, colIndex, noRows, indexOwner, relOptions} from "./conn.vok";
+import {Conn, colIndex, noRows, indexOwner, relOptions, ownedSequences} from "./conn.vok";
 import {Table} from "../core/table.vok";
 import {Trigger, triggersText, cloneModeText, triggersOf} from "@vok/model/sql/catalog/routine";
-import {compositeColumns, emptyCatalog, hasToast, clonedTriggers, AUTO} from "./catalog/pgcatalog.vok";
+import {compositeColumns, emptyCatalog, hasToast, clonedTriggers, AUTO, primaryKeyName} from "./catalog/pgcatalog.vok";
+import {assignRelationOid, autoSequence, dropRelationOid, ensureRelationOid, moveRelationOid} from "./catalog/reloid.vok";
 import {join as joinText, quoteIdentifier} from "vok/text";
-import {parse, syntaxError, normalType, shownName} from "@vok/model/sql/parse";
+import {parse, syntaxError, normalType, shownName, bareName as storedBare, schemaOfName as storedSchema} from "@vok/model/sql/parse";
 import {parseExpr} from "./catalog/proc.vok";
 import {sqlstate} from "@vok/model/sql/errors";
 import {parseNumber} from "@vok/model/sql/catalog/gucs";
@@ -45,8 +48,8 @@ import {
 import {lex, IDENT, QUOTED} from "@vok/model/sql/lex";
 import {checksOf, checksText, partitionKeyRecord, ruleRecord, ruleText} from "@vok/model/sql/catalog/records";
 import {some} from "vok/collections";
-import {CLUSTERED, mayPlace, place} from "./catalog/tablespace.vok";
-import {columnPublished} from "./catalog/publication.vok";
+import {CLUSTERED, PLACED, mayPlace, place} from "./catalog/tablespace.vok";
+import {anyPublication, columnPublished, renamePublished} from "./catalog/publication.vok";
 import {
     foreignServer,
     notForForeign,
@@ -73,7 +76,8 @@ import {
     renamedTable,
     renamedQualifier,
     primaryOwner,
-    indexParent
+    indexParent,
+    indexPartitions
 } from "./ddl.vok";
 import {} from "./ddlindex.vok";
 import {} from "./ddlview.vok";
@@ -582,7 +586,11 @@ function Conn.alterReplicaIdentity(self: mut Conn, e: mut Engine, t: Table, s: S
     mustOwn(e, self.tx, self.roles, t.schema.name);
     let ident = s.text;
     if (ident.startsWith("i\u0001")) {
-        const name = ident.byteSlice(2, ident.byteLength); let found = false;
+        const rawName = ident.byteSlice(2, ident.byteLength);
+        const home = storedSchema(t.schema.name, "");
+        const name = !rawName.includes(".") && home !== "" && !home.startsWith("pg_") ? `${home}.${rawName}` : rawName;
+        ident = `i\u0001${name}`;
+        let found = false;
         const p2 = primaryOwner(e, self.tx, name);
         if (p2 !== undefined) { if (p2.schema.name === t.schema.name) { found = true; ident = ""; } }
         for (const ix of t.schema.indexes) {
@@ -649,6 +657,8 @@ function Conn.alterTableOptions(self: mut Conn, e: mut Engine, t: Table, s: Stat
         const dot = index.byteLastIndexOf(".");
         if (dot >= 0) { index = index.byteSlice(dot + 1, index.byteLength); }
         if (index !== "") {
+            const home = storedSchema(t.schema.name, "");
+            if (home !== "" && !home.startsWith("pg_")) { index = `${home}.${index}`; }
             let owned = false;
             const o2 = primaryOwner(e, self.tx, index);
             if (o2 !== undefined) { if (o2.schema.name === t.schema.name) { owned = true; } }
@@ -1055,9 +1065,12 @@ function Conn.dropColumn(
     // The table's own keys, indexes and checks on the column go with it (PostgreSQL's automatic dependencies); a foreign
     // key of another table on its key, a policy or a trigger needs CASCADE.
     const keyRemoved = schema.keys.includes(at);
+    const oldPk = keyRemoved && t.schema.keys.length > 0 && t.schema.columns[t.schema.keys[0]].declared !== "ROWID"
+        ? primaryKeyName(e, self.tx, t.schema) : "";
     let indexes: Vec<IndexDef> = [];
+    let droppedIndexes: Vec<string> = [];
     for (const index of schema.indexes) {
-        if (index.columns.includes(at)) { continue; }
+        if (index.columns.includes(at)) { droppedIndexes.push(index.name); continue; }
         let next = index; next.columns = shiftPositions(index.columns, at); indexes.push(next);
     }
     let checks: Vec<string> = []; let checkMap: Vec<i64> = [];
@@ -1142,7 +1155,22 @@ function Conn.dropColumn(
     schema.columns = columns; schema.indexes = indexes; schema.keys = shiftPositions(schema.keys, at);
     if (keyRemoved) { schema.keys = [hiddenKey(schema)]; }
     if (!keyRemoved) { self.defineSchema(e, schema, backing); }
-    else if (large) {
+    else { self.dropColumnRebuild(e, t, schema, all, at, large, backing); }
+    const checkText = checksText(checks);
+    e.setObject(self.tx, "check", schema.name, checkText);
+    e.setObject(self.tx, "constraint", schema.name, namedText(names));
+    e.setObject(self.tx, "policy", schema.name, policiesText(policies));
+    e.setObject(self.tx, "comment", `${schema.name}.${s.name.asciiLowerCase()}`, "");
+    for (const i of range(0, children.length)) { e.setObject(self.tx, "fk", children[i], records[i]); }
+    for (const ix of droppedIndexes) { dropRelationOid(e, self.tx, "i", ix); }
+    if (oldPk !== "") { dropRelationOid(e, self.tx, "i", oldPk); }
+    return noRows();
+}
+function Conn.dropColumnRebuild(
+    self: mut Conn, e: mut Engine, t: Table, schema: Schema, all: Rows, at: i64, large: bool,
+    backing: mut StatementBacking
+): void throws DbError {
+    if (large) {
         // The hidden row number is the copy's own: it numbers the rows as they load.
         let kept: Vec<string> = []; let order: Vec<string> = [];
         for (const c of schema.columns) { if (c.declared !== "ROWID") { kept.push(quoteIdentifier(c.name)); } }
@@ -1152,23 +1180,16 @@ function Conn.dropColumn(
         let select = `SELECT ${joinText(kept, ", ")} FROM ${quoteIdentifier(t.schema.name)}`;
         if (order.length > 0) { select += ` ORDER BY ${joinText(order, ", ")}`; }
         self.reload(e, schema, joinText(kept, ", "), select, schema.indexes, "", backing);
-    } else {
-        let rows: Vec<Vec<Value>> = []; let rowid: i64 = 0;
-        for (const row of all.rows) {
-            let next: Vec<Value> = [];
-            for (const i of range(0, row.length)) { if (i !== at) { next.push(row[i]); } }
-            if (keyRemoved && next.length < schema.columns.length) { rowid += 1; next.push({ kind: "int", v: rowid }); }
-            rows.push(next);
-        }
-        self.rewriteTable(e, t.schema.name, schema, rows, backing);
+        return;
     }
-    const checkText = checksText(checks);
-    e.setObject(self.tx, "check", schema.name, checkText);
-    e.setObject(self.tx, "constraint", schema.name, namedText(names));
-    e.setObject(self.tx, "policy", schema.name, policiesText(policies));
-    e.setObject(self.tx, "comment", `${schema.name}.${s.name.asciiLowerCase()}`, "");
-    for (const i of range(0, children.length)) { e.setObject(self.tx, "fk", children[i], records[i]); }
-    return noRows();
+    let rows: Vec<Vec<Value>> = []; let rowid: i64 = 0;
+    for (const row of all.rows) {
+        let next: Vec<Value> = [];
+        for (const i of range(0, row.length)) { if (i !== at) { next.push(row[i]); } }
+        if (next.length < schema.columns.length) { rowid += 1; next.push({ kind: "int", v: rowid }); }
+        rows.push(next);
+    }
+    self.rewriteTable(e, t.schema.name, schema, rows, backing);
 }
 export function Conn.alterColumn(
     self: mut Conn, e: mut Engine, t: Table, s: Statement, backing: mut StatementBacking
@@ -1373,7 +1394,149 @@ export function Conn.alterColumn(
             seen.set(key, true);
         }
     }
-    self.rewriteTable(e, schema.name, schema, converted, backing); return noRows();
+    self.rewriteTable(e, schema.name, schema, converted, backing);
+    if (
+        !hasToast(t.schema)
+            && hasToast(schema)
+            && partitionKey(e, self.tx, schema.name) === ""
+            && foreignServer(e, self.tx, schema.name) === ""
+    ) {
+        ensureRelationOid(e, self.tx, "t", schema.name);
+    }
+    return noRows();
+}
+function inTargetSchema(relName: string, targetSchema: string): string {
+    const bare = storedBare(relName);
+    return targetSchema === "public" ? bare : `${targetSchema}.${bare}`;
+}
+export function Conn.assertRelationFree(self: Conn, e: Engine, name: string): void throws DbError {
+    if (
+        e.schemaIn(self.tx, name) !== undefined
+            || e.objectIn(self.tx, "view", name) !== undefined
+            || e.objectIn(self.tx, "sequence", name) !== undefined
+            || indexOwner(e, self.tx, name) !== undefined
+            || primaryOwner(e, self.tx, name) !== undefined
+    ) {
+        throw dbError({ kind: "exists" }, `relation "${name}" already exists`);
+    }
+}
+/** Resolves the target name for ALTER VIEW / ALTER SEQUENCE RENAME TO or SET SCHEMA, rejecting pg_* and missing schemas. */
+export function Conn.renameTarget(self: Conn, e: Engine, oldName: string, s: Statement): string throws DbError {
+    let nextName = s.text.withoutPrefix("public.");
+    if (s.what === "SET SCHEMA") {
+        const targetSchema = storedSchema(nextName, "public");
+        if (targetSchema.startsWith("pg_")) {
+            throw dbError(
+                { kind: "sqlstate", state: "0A000" },
+                `cannot move objects into or out of system schema "${targetSchema}"`
+            );
+        }
+        if (!self.schemaExists(e, targetSchema)) {
+            throw dbError({ kind: "sqlstate", state: "3F000" }, `schema "${targetSchema}" does not exist`);
+        }
+        return nextName;
+    }
+    const sdot = oldName.byteIndexOf(".");
+    if (sdot > 0 && !nextName.includes(".")) { nextName = `${oldName.byteSlice(0, sdot + 1)}${nextName}`; }
+    return nextName;
+}
+function Conn.prepareSchemaMove(
+    self: Conn, e: Engine, schema: mut Schema, oldPk: string, ownedSeqs: Vec<string>, newSchema: string
+): bool throws DbError {
+    let changed = false;
+    if (oldPk !== "") {
+        const newPk = inTargetSchema(oldPk, newSchema);
+        if (newPk !== oldPk) { self.assertRelationFree(e, newPk); }
+    }
+    for (const i of range(0, schema.indexes.length)) {
+        const oldIx = schema.indexes[i].name;
+        const newIx = inTargetSchema(oldIx, newSchema);
+        if (newIx !== oldIx) {
+            self.assertRelationFree(e, newIx);
+            schema.indexes[i].name = newIx;
+            changed = true;
+        }
+    }
+    for (const oldSeq of ownedSeqs) {
+        const newSeq = inTargetSchema(oldSeq, newSchema);
+        if (newSeq !== oldSeq) {
+            self.assertRelationFree(e, newSeq);
+            const oldDef = `nextval('${oldSeq}')`;
+            const newDef = `nextval('${newSeq}')`;
+            for (const i of range(0, schema.columns.length)) {
+                if (schema.columns[i].default === oldDef) { schema.columns[i].default = newDef; changed = true; }
+            }
+        }
+    }
+    return changed;
+}
+export function Conn.moveIndexMetadata(self: mut Conn, e: mut Engine, oldIx: string, newIx: string, tableName: string): void {
+    if (oldIx === newIx) { return; }
+    for (const kind of ["reloptions", "index text", PLACED]) {
+        const val = e.objectIn(self.tx, kind, oldIx);
+        if (val !== undefined) { e.setObject(self.tx, kind, newIx, val); e.setObject(self.tx, kind, oldIx, ""); }
+    }
+    const commentVal = e.objectIn(self.tx, "comment", `index ${oldIx}`);
+    if (commentVal !== undefined) {
+        e.setObject(self.tx, "comment", `index ${newIx}`, commentVal);
+        e.setObject(self.tx, "comment", `index ${oldIx}`, "");
+    }
+    const parent = indexParent(e, self.tx, oldIx);
+    if (parent !== "") {
+        e.setObject(self.tx, "index parent", newIx, parent);
+        e.setObject(self.tx, "index parent", oldIx, "");
+    }
+    for (const k of indexPartitions(e, self.tx, oldIx)) { e.setObject(self.tx, "index parent", k, newIx); }
+    if ((e.objectIn(self.tx, CLUSTERED, tableName) ?? "") === oldIx) { e.setObject(self.tx, CLUSTERED, tableName, newIx); }
+    if ((e.objectIn(self.tx, "replident", tableName) ?? "") === `i\u0001${oldIx}`) {
+        e.setObject(self.tx, "replident", tableName, `i\u0001${newIx}`);
+    }
+    moveRelationOid(e, self.tx, "i", oldIx, newIx);
+}
+export function Conn.moveRelationRules(self: mut Conn, e: mut Engine, oldName: string, newName: string): void {
+    const ruleList = e.objectIn(self.tx, "rules", oldName);
+    if (ruleList === undefined) { return; }
+    for (const r of ruleList.split("\n")) {
+        if (r === "") { continue; }
+        const oldKey = `${r} on ${oldName}`;
+        const newKey = `${r} on ${newName}`;
+        const rVal = e.objectIn(self.tx, "pg rule", oldKey);
+        if (rVal !== undefined) { e.setObject(self.tx, "pg rule", newKey, rVal); e.setObject(self.tx, "pg rule", oldKey, ""); }
+        const rOwn = e.objectIn(self.tx, "owner", ownerKey("pg rule", oldKey));
+        if (rOwn !== undefined) {
+            e.setObject(self.tx, "owner", ownerKey("pg rule", newKey), rOwn);
+            e.setObject(self.tx, "owner", ownerKey("pg rule", oldKey), "");
+        }
+    }
+    e.setObject(self.tx, "rules", newName, ruleList);
+    e.setObject(self.tx, "rules", oldName, "");
+}
+function Conn.finishSchemaMove(
+    self: mut Conn, e: mut Engine, oldSchema: Schema, newSchemaObj: Schema, oldPk: string,
+    ownedSeqs: Vec<string>, newTable: string, newSchema: string
+): void {
+    if (oldPk !== "") { self.moveIndexMetadata(e, oldPk, inTargetSchema(oldPk, newSchema), newTable); }
+    for (const i of range(0, oldSchema.indexes.length)) {
+        self.moveIndexMetadata(e, oldSchema.indexes[i].name, newSchemaObj.indexes[i].name, newTable);
+    }
+    for (const oldSeq of ownedSeqs) {
+        const newSeq = inTargetSchema(oldSeq, newSchema);
+        if (newSeq === oldSeq) { continue; }
+        for (const kind of ["sequence", "acl"]) {
+            const val = e.objectIn(self.tx, kind, oldSeq);
+            if (val !== undefined) { e.setObject(self.tx, kind, newSeq, val); e.setObject(self.tx, kind, oldSeq, ""); }
+        }
+        const seqComment = e.objectIn(self.tx, "comment", `sequence ${oldSeq}`);
+        if (seqComment !== undefined) {
+            e.setObject(self.tx, "comment", `sequence ${newSeq}`, seqComment);
+            e.setObject(self.tx, "comment", `sequence ${oldSeq}`, "");
+        }
+        if (e.objectIn(self.tx, "sequence owner", oldSeq) !== undefined) {
+            e.setObject(self.tx, "sequence owner", newSeq, newTable);
+            e.setObject(self.tx, "sequence owner", oldSeq, "");
+        }
+        moveRelationOid(e, self.tx, "s", oldSeq, newSeq);
+    }
 }
 function Conn.renameTable(
     self: mut Conn, e: mut Engine, t: Table, s: Statement, backing: mut StatementBacking
@@ -1385,26 +1548,90 @@ function Conn.renameTable(
     } else if (!name.includes(".") && old.includes(".")) {
         name = old.byteSlice(0, old.byteIndexOf(".") + 1) + name;
     }
+    if (s.what === "SET SCHEMA") {
+        const targetSchema = storedSchema(name, "public");
+        if (targetSchema.startsWith("pg_")) {
+            throw dbError(
+                { kind: "sqlstate", state: "0A000" },
+                `cannot move objects into or out of system schema "${targetSchema}"`
+            );
+        }
+        if (!self.schemaExists(e, targetSchema)) {
+            throw dbError({ kind: "sqlstate", state: "3F000" }, `schema "${targetSchema}" does not exist`);
+        }
+    }
     if (name === old && s.what === "SET SCHEMA") { return noRows(); }
     nativeTableAccess(self.roles, name);
-    if (e.schemaIn(self.tx, name) !== undefined || e.objectIn(self.tx, "view", name) !== undefined) {
-        throw dbError({ kind: "exists" }, `relation ${name} already exists`);
-    }
-    if (t.schema.keys.length > 0 && t.schema.columns[t.schema.keys[0]].declared !== "ROWID") {
+    self.assertRelationFree(e, name);
+    const oldHasKey = t.schema.keys.length > 0 && t.schema.columns[t.schema.keys[0]].declared !== "ROWID";
+    const oldPk = oldHasKey ? primaryKeyName(e, self.tx, t.schema) : "";
+    if (oldHasKey) {
         let namedKey = false;
         const text = e.objectIn(self.tx, "constraint", old);
         if (text !== undefined) { for (const named of namedOf(text)) { if (named.kind === "p") { namedKey = true; } } }
-        if (!namedKey) { self.addNamed(e, old, {kind: "p", name: `${old}_pkey`, arg: ""}, backing); }
+        if (!namedKey) { self.addNamed(e, old, {kind: "p", name: `${storedBare(old)}_pkey`, arg: ""}, backing); }
     }
+    const oldSchema = storedSchema(old, "public");
+    const newSchema = storedSchema(name, "public");
+    const movingSchema = s.what === "SET SCHEMA" && oldSchema !== newSchema;
+    const ownedSeqs = movingSchema ? ownedSequences(e, self.tx, old) : [];
+    let schema = t.schema; schema.name = name;
+    const schemaChanged = movingSchema ? self.prepareSchemaMove(e, schema, oldPk, ownedSeqs, newSchema) : false;
+    const hadToast = foreignServer(e, self.tx, old) === ""
+        && (e.objectIn(self.tx, RELOID_KIND, `t:${old}`) !== undefined
+            || (partitionKey(e, self.tx, old) === "" && hasToast(t.schema)));
     // A committed table the transaction has not written is renamed in the catalog, in a transaction block too: its later
     // statements read it under the new name (Engine.movableIn). One it wrote or defined is written again under the new name.
-    if (e.movableIn(self.tx, old, name)) { self.moveSchema(e, RENAME_KIND, old, name, backing); }
-    else {
-        const all = self.ddlRows(e, scanAll(t), backing); let schema = t.schema; schema.name = name;
+    if (e.movableIn(self.tx, old, name)) {
+        self.moveSchema(e, RENAME_KIND, old, name, backing);
+        if (schemaChanged) { self.defineSchema(e, schema, backing); }
+        self.moveObjects(e, old, name, true);
+        moveRelationOid(e, self.tx, "r", old, name);
+    } else {
+        const all = self.ddlRows(e, scanAll(t), backing);
+        // Move published metadata and relation OID before rewriting rows so logical decoding sees the persistent OID on new rows.
+        self.moveObjects(e, old, name, true);
+        moveRelationOid(e, self.tx, "r", old, name);
         self.rewriteTable(e, old, schema, all.rows, backing);
     }
-    self.moveObjects(e, old, name, true);
+    if (hadToast) { moveRelationOid(e, self.tx, "t", old, name); }
+    for (const col of t.schema.columns) {
+        if (col.default !== AUTO) { continue; }
+        const oldSeq = autoSequence(old, col.name);
+        if (e.objectIn(self.tx, "sequence", oldSeq) === undefined) {
+            moveRelationOid(e, self.tx, "s", oldSeq, autoSequence(name, col.name));
+        }
+    }
+    if (movingSchema) { self.finishSchemaMove(e, t.schema, schema, oldPk, ownedSeqs, name, newSchema); }
     return noRows();
+}
+function Conn.moveInheritanceLinks(self: mut Conn, e: mut Engine, old: string, name: string): void {
+    const parents = e.objectIn(self.tx, "parents", old);
+    if (parents !== undefined) {
+        for (const p of parents.split("\n")) {
+            if (p === "") { continue; }
+            const kids = e.objectIn(self.tx, "children", p);
+            if (kids !== undefined) {
+                let updated: Vec<string> = [];
+                for (const c of kids.split("\n")) { if (c !== "") { updated.push(c === old ? name : c); } }
+                e.setObject(self.tx, "children", p, joinText(updated, "\n"));
+            }
+        }
+        e.setObject(self.tx, "parents", name, parents); e.setObject(self.tx, "parents", old, "");
+    }
+    const children = e.objectIn(self.tx, "children", old);
+    if (children !== undefined) {
+        for (const c of children.split("\n")) {
+            if (c === "") { continue; }
+            const ps = e.objectIn(self.tx, "parents", c);
+            if (ps !== undefined) {
+                let updated: Vec<string> = [];
+                for (const p of ps.split("\n")) { if (p !== "") { updated.push(p === old ? name : p); } }
+                e.setObject(self.tx, "parents", c, joinText(updated, "\n"));
+            }
+        }
+        e.setObject(self.tx, "children", name, children); e.setObject(self.tx, "children", old, "");
+    }
 }
 /** What the catalog holds about table OLD moves to NAME: constraints, checks, grants, policies, triggers, options, foreign keys, comments, the views that read it and the sequences it owns. */
 function Conn.moveObjects(
@@ -1412,7 +1639,8 @@ function Conn.moveObjects(
 ): bool throws DbError {
     for (
         const kind of [
-            "check", "exclude", "constraint", "acl", "policy", "trigger", "reloptions", "matview", TABLE_KIND
+            "check", "exclude", "constraint", "acl", "policy", "trigger", "reloptions", "matview",
+            "partkey", "partbound", "replident", "persistence", CLUSTERED, PLACED, TABLE_KIND
         ]
     ) {
         const text2 = e.objectIn(self.tx, kind, old);
@@ -1439,6 +1667,9 @@ function Conn.moveObjects(
             e.setObject(self.tx, kind, name, moved); e.setObject(self.tx, kind, old, "");
         }
     }
+    self.moveInheritanceLinks(e, old, name);
+    self.moveRelationRules(e, old, name);
+    if (anyPublication(e, self.tx)) { renamePublished(e, self.tx, old, name); }
     for (const child of e.objectNamesIn(self.tx, "fk")) {
         let keys = fksOf(child, e.objectIn(self.tx, "fk", child)!);
         for (const i of range(0, keys.length)) { if (keys[i].parent === old) { keys[i].parent = name; } }
@@ -1468,6 +1699,15 @@ function Conn.moveObjects(
     }
     return true;
 }
+function Conn.moveAutoSeqOids(self: mut Conn, e: mut Engine, schema: Schema, fromTable: string, toTable: string): void {
+    for (const col of schema.columns) {
+        if (col.default !== AUTO) { continue; }
+        const oldSeq = autoSequence(fromTable, col.name);
+        if (e.objectIn(self.tx, "sequence", oldSeq) === undefined) {
+            moveRelationOid(e, self.tx, "s", oldSeq, autoSequence(toTable, col.name));
+        }
+    }
+}
 /** ALTER TABLE a SWAP WITH b: the names of the two tables exchange at commit, with everything the catalog holds about them
  * (one atomic change: readers see the old tables or the new, never a missing one); views keep reading the names they read.
  * Outside a transaction block only: the
@@ -1492,17 +1732,42 @@ function Conn.swapTables(
             if (text !== undefined) {
                 for (const named of namedOf(text)) { if (named.kind === "p") { namedKey = true; } }
             }
-            if (!namedKey) { self.addNamed(e, n, {kind: "p", name: `${n}_pkey`, arg: ""}, backing); }
+            if (!namedKey) { self.addNamed(e, n, {kind: "p", name: `${storedBare(n)}_pkey`, arg: ""}, backing); }
         }
     }
     // The objects move through a name no relation has: a to it, b to a, it to b.
     const spare = `swap_${a}_${b}_spare`;
-    if (e.schemaIn(self.tx, spare) !== undefined || e.objectIn(self.tx, "view", spare) !== undefined) {
-        throw dbError({ kind: "exists" }, `relation ${spare} already exists`);
-    }
+    self.assertRelationFree(e, spare);
+    const aHasKey = t.schema.keys.length > 0 && t.schema.columns[t.schema.keys[0]].declared !== "ROWID";
+    const bHasKey = other.schema.keys.length > 0 && other.schema.columns[other.schema.keys[0]].declared !== "ROWID";
+    const aOldPk = aHasKey ? primaryKeyName(e, self.tx, t.schema) : "";
+    const bOldPk = bHasKey ? primaryKeyName(e, self.tx, other.schema) : "";
+    const aSch = storedSchema(a, "public");
+    const bSch = storedSchema(b, "public");
+    const aToast = foreignServer(e, self.tx, a) === ""
+        && (e.objectIn(self.tx, RELOID_KIND, `t:${a}`) !== undefined
+            || (partitionKey(e, self.tx, a) === "" && hasToast(t.schema)));
+    const bToast = foreignServer(e, self.tx, b) === ""
+        && (e.objectIn(self.tx, RELOID_KIND, `t:${b}`) !== undefined
+            || (partitionKey(e, self.tx, b) === "" && hasToast(other.schema)));
     self.moveObjects(e, a, spare, false);
+    moveRelationOid(e, self.tx, "r", a, spare);
+    if (aToast) { moveRelationOid(e, self.tx, "t", a, spare); }
+    self.moveAutoSeqOids(e, t.schema, a, spare);
     self.moveObjects(e, b, a, false);
+    moveRelationOid(e, self.tx, "r", b, a);
+    if (bToast) { moveRelationOid(e, self.tx, "t", b, a); }
+    self.moveAutoSeqOids(e, other.schema, b, a);
     self.moveObjects(e, spare, b, false);
+    moveRelationOid(e, self.tx, "r", spare, b);
+    if (aToast) { moveRelationOid(e, self.tx, "t", spare, b); }
+    self.moveAutoSeqOids(e, t.schema, spare, b);
+    if (aSch !== bSch) {
+        const sparePk = aOldPk !== "" ? `${spare}_pk` : "";
+        if (aOldPk !== "") { self.moveIndexMetadata(e, aOldPk, sparePk, b); }
+        if (bOldPk !== "") { self.moveIndexMetadata(e, bOldPk, inTargetSchema(bOldPk, aSch), a); }
+        if (aOldPk !== "") { self.moveIndexMetadata(e, sparePk, inTargetSchema(aOldPk, bSch), b); }
+    }
     self.moveSchema(e, SWAP_KIND, a, b, backing);
     return noRows();
 }
@@ -1553,7 +1818,7 @@ function Conn.addColumn(
         plain.primary = false;
         self.addColumn(e, s, plain, backing);
         const added = tableOf(e, self.tx, s.table);
-        return self.addPrimaryKey(e, added, [c.name], backing);
+        return self.addPrimaryKey(e, added, [c.name], "", "", backing);
     }
     if (c.primary) { throw dbError({ kind: "unsupported" }, "cannot add a PRIMARY KEY column"); }
     // A fill of more rows than the row path holds loads a copy of the table (Conn.addColumnByLoad), when nothing checks
@@ -1583,9 +1848,11 @@ function Conn.addColumn(
         );
     }
     schema.columns.push(def);
+    let uniqueIx = "";
     if (c.unique) {
         let iname = namedAs(c, "u").asciiLowerCase();
         if (iname === "") { iname = `${schema.name}_${c.name.asciiLowerCase()}_key`; }
+        uniqueIx = iname;
         schema.indexes.push(
             {
                 name: iname,
@@ -1608,6 +1875,15 @@ function Conn.addColumn(
         let created = ""; if (drawn && !seqBefore) { created = seq; }
         self.addColumnByLoad(e, schema, fill, created, backing);
     } else { self.defineSchema(e, schema, backing); }
+    if (uniqueIx !== "") { assignRelationOid(e, self.tx, "i", uniqueIx); }
+    if (
+        !hasToast(t.schema)
+            && hasToast(schema)
+            && partitionKey(e, self.tx, schema.name) === ""
+            && foreignServer(e, self.tx, schema.name) === ""
+    ) {
+        ensureRelationOid(e, self.tx, "t", schema.name);
+    }
     for (const x of c.named) {
         if (x.startsWith("n:")) {
             self.addNamed(
@@ -1689,9 +1965,12 @@ export function Conn.fillDefined(
         try { self.dropSchema(e, table, backing); } catch { dropped = false; }
         if (dropped) {
             e.setObject(self.tx, LOADING_KIND, table, "");
+            dropRelationOid(e, self.tx, "r", table);
+            dropRelationOid(e, self.tx, "t", table);
             if (made !== "") {
                 e.setObject(self.tx, "sequence", made, "");
                 e.setObject(self.tx, "sequence owner", made, "");
+                dropRelationOid(e, self.tx, "s", made);
             }
             try { finishBacking(e, self.tx, false, self.now, backing); } catch {}
         }
@@ -1783,7 +2062,8 @@ function Conn.addColumnByLoad(
  * without the hidden row number, in key order (a keyed load keeps key runs, not a map entry a row, and refuses a key
  * twice: UNIQUE is that refusal). */
 export function Conn.rekeyByLoad(
-    self: mut Conn, e: mut Engine, keyed: Schema, cols: Vec<string>, unique: string, backing: mut StatementBacking
+    self: mut Conn, e: mut Engine, keyed: Schema, cols: Vec<string>, unique: string,
+    pkName: string, pkConstraint: string, usingIx: string, backing: mut StatementBacking
 ): Rows throws DbError {
     let rowid: i64 = -1;
     for (const i of range(0, keyed.columns.length)) { if (keyed.columns[i].declared === "ROWID") { rowid = i; } }
@@ -1801,9 +2081,10 @@ export function Conn.rekeyByLoad(
         if (order !== "") { order += ", "; }
         order += quoteIdentifier(c);
     }
-    // The indexes at their positions without the hidden column.
+    // The indexes at their positions without the hidden column (omitting any USING INDEX adopted as the PK).
     let indexes: Vec<IndexDef> = [];
     for (const x of keyed.indexes) {
+        if (usingIx !== "" && x.name === usingIx) { continue; }
         let moved = x; moved.columns = [];
         for (const at of x.columns) { moved.columns.push(rowid >= 0 && at > rowid ? at - 1 : at); }
         indexes.push(moved);
@@ -1814,7 +2095,21 @@ export function Conn.rekeyByLoad(
     } catch (error) {
         if (sqlstate(error) === "23505") { throw dbError({ kind: "unique" }, unique); }
         throw error;
-    } finishBacking(e, self.tx, false, self.now, backing); self.tx = e.begin();
+    }
+    if (pkConstraint !== "") {
+        self.addNamed(e, keyed.name, { kind: "p", name: pkConstraint, arg: "" }, backing);
+    }
+    if (pkName !== "") {
+        if (usingIx !== "") {
+            self.moveIndexMetadata(e, usingIx, pkName, keyed.name);
+            if (e.objectIn(self.tx, "index text", pkName) !== undefined) {
+                e.setObject(self.tx, "index text", pkName, "");
+            }
+        } else {
+            assignRelationOid(e, self.tx, "i", pkName);
+        }
+    }
+    finishBacking(e, self.tx, false, self.now, backing); self.tx = e.begin();
     return noRows();
 }
 /** DROP OWNED: the tables, views, sequences and schemas `roles` own go, with what depends on them (CASCADE). */

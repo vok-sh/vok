@@ -3,6 +3,7 @@
 
 // The engine: the catalog of tables and objects.
 import {sort} from "vok/collections";
+import {parseI64} from "vok/text";
 import {Schema} from "@vok/model/value";
 import {ResourcePolicy} from "@vok/storage/disk";
 import {Table, WATCH_COL_MAX, newWatchColumn} from "./table.vok";
@@ -16,8 +17,55 @@ import {
     Engine,
     SWAP_KIND,
     LOADING_KIND,
+    FIRST_RELATION_OID,
     StorageContext
 } from "./engine.vok";
+
+/** The kind of the object that stores persistent pg_class OIDs ("<kind>:<name>" -> decimal OID). */
+export const RELOID_KIND = "reloid";
+/** The kind of the object that persists the monotonic relation OID high-water mark so dropped OIDs are not reused across restarts. */
+export const OID_NEXT_KIND = "reloid_next";
+/** The largest allocated relation OID (fits signed and unsigned 32-bit PostgreSQL OIDs). */
+export const MAX_RELATION_OID: i64 = 2147483647;
+/** The number of distinct OIDs in [FIRST_RELATION_OID, MAX_RELATION_OID]. */
+export const OID_SPAN: i64 = MAX_RELATION_OID - FIRST_RELATION_OID + 1;
+
+/** Returns the next relation OID in [FIRST_RELATION_OID, MAX_RELATION_OID], wrapping at MAX_RELATION_OID. */
+export function nextRelationOid(oid: i64): i64 {
+    return oid >= MAX_RELATION_OID || oid < FIRST_RELATION_OID ? FIRST_RELATION_OID : oid + 1;
+}
+/** Modular half-space comparison on [FIRST_RELATION_OID, MAX_RELATION_OID]: true when `a` is ahead of `b`. */
+export function oidAhead(a: i64, b: i64): bool {
+    if (a === b) { return false; }
+    const diff = a > b ? a - b : a - b + OID_SPAN;
+    return diff < OID_SPAN / 2;
+}
+/** Parses a persisted positive relation OID, returning 0 if invalid or out of range. */
+export function parseRelationOid(text: string): i64 {
+    if (text === "") { return 0; }
+    const parsed = parseI64(text);
+    if (parsed.kind === "ok" && parsed.value > 0 && parsed.value <= MAX_RELATION_OID) { return parsed.value; }
+    return 0;
+}
+/** Atomically advances the engine's relation OID allocator to `floor` when it is ahead in modular OID order. */
+export function Engine.bumpNextOid(self: Engine, floor: i64): void {
+    const target = floor < FIRST_RELATION_OID || floor > MAX_RELATION_OID ? FIRST_RELATION_OID : floor;
+    while (true) {
+        const cur = self.nextOid.load();
+        const curNorm = cur < FIRST_RELATION_OID || cur > MAX_RELATION_OID ? FIRST_RELATION_OID : cur;
+        if (curNorm === target || !oidAhead(target, curNorm)) { return; }
+        if (self.nextOid.compareExchange(cur, target)) { return; }
+    }
+}
+/** Atomically allocates the next relation OID in [FIRST_RELATION_OID, MAX_RELATION_OID]. */
+export function Engine.takeOid(self: Engine): i64 {
+    while (true) {
+        const cur = self.nextOid.load();
+        const oid = cur < FIRST_RELATION_OID || cur > MAX_RELATION_OID ? FIRST_RELATION_OID : cur;
+        const next = nextRelationOid(oid);
+        if (self.nextOid.compareExchange(cur, next)) { return oid; }
+    }
+}
 
 export function Engine.table(self: Engine, name: string): Option<i64> { return self.names.get(name); }
 /** The committed table `tx` reads as `name`: the one of that name, or the one it renamed to it (Own.base). */
@@ -96,6 +144,22 @@ export function Engine.schemaOf(self: Engine, name: string): Option<Schema> {
 export function Engine.takeObjects(self: mut Engine, objects: Map<string, string>): void {
     self.objects = objects;
     self.countLoads();
+    self.syncNextOid();
+}
+/** Restores nextOid from the persisted cursor (or scans persisted relation OIDs if no cursor exists yet). */
+function Engine.syncNextOid(self: Engine): void {
+    const nextText = self.objects.get(`${OID_NEXT_KIND}\u0001`) ?? "";
+    const nextVal = parseRelationOid(nextText);
+    if (nextVal >= FIRST_RELATION_OID) {
+        self.nextOid.store(nextVal);
+        return;
+    }
+    const prefix = `${RELOID_KIND}\u0001`;
+    for (const key of self.objects.keys()) {
+        if (!key.startsWith(prefix)) { continue; }
+        const oid = parseRelationOid(self.objects.get(key) ?? "");
+        if (oid >= FIRST_RELATION_OID) { self.bumpNextOid(nextRelationOid(oid)); }
+    }
 }
 /** Counts the LOADING_KIND marks again after the objects changed. */
 export function Engine.countLoads(self: mut Engine): void {
@@ -267,7 +331,39 @@ export function Engine.dropUnfinishedLoads(
     let tx = self.begin();
     for (const name of names) {
         tx.loading = name;
-        if (self.names.has(name)) {
+        const sc = self.schemaOf(name);
+        if (sc !== undefined) {
+            if (self.object(RELOID_KIND, `r:${name}`) !== undefined) { self.setObject(tx, RELOID_KIND, `r:${name}`, ""); }
+            if (self.object(RELOID_KIND, `t:${name}`) !== undefined) { self.setObject(tx, RELOID_KIND, `t:${name}`, ""); }
+            if (sc.keys.length > 0 && sc.columns[sc.keys[0]].declared !== "ROWID") {
+                let pkName = `${name}_pkey`;
+                const ctext = self.object("constraint", name);
+                if (ctext !== undefined) {
+                    const dot = name.byteIndexOf(".");
+                    const prefix = dot > 0 ? name.byteSlice(0, dot + 1) : "";
+                    for (const entry of ctext.split("\u0001")) {
+                        if (!entry.startsWith("p\u0002")) { continue; }
+                        const f = entry.split("\u0002");
+                        if (f.length >= 2 && f[1] !== "") {
+                            const bare = f[1].byteSlice(f[1].byteIndexOf(".") + 1, f[1].byteLength);
+                            pkName = prefix !== "" && !name.startsWith("pg_temp_") ? `${prefix}${bare}` : f[1];
+                        }
+                    }
+                }
+                if (self.object(RELOID_KIND, `i:${pkName}`) !== undefined) {
+                    self.setObject(tx, RELOID_KIND, `i:${pkName}`, "");
+                }
+            }
+            for (const ix of sc.indexes) {
+                if (self.object(RELOID_KIND, `i:${ix.name}`) !== undefined) { self.setObject(tx, RELOID_KIND, `i:${ix.name}`, ""); }
+            }
+            for (const col of sc.columns) {
+                if (col.default !== "\u0001auto") { continue; }
+                const seq = `${name}_${col.name}_seq`;
+                if (self.object("sequence", seq) === undefined && self.object(RELOID_KIND, `s:${seq}`) !== undefined) {
+                    self.setObject(tx, RELOID_KIND, `s:${seq}`, "");
+                }
+            }
             try { self.drop(tx, name); } catch (error) { self.abandon(tx); throw error; }
         }
         self.setObject(tx, LOADING_KIND, name, "");
