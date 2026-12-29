@@ -1831,8 +1831,8 @@ void vok_system_read_many(int32_t *status, Vok_Context *context, int64_t handle,
     char *data = NULL; Vok_Buffer *buffer = landing(context, (uint64_t)total, &data);
     if (!buffer) { *status = VOK_FAULT_MEMORY; return; }
     int64_t error = 0;
-    /* One batch when the ring takes it; else each part as readAt reads it (a pool read when not cached). */
-    int batched = ((uintptr_t)parts % 8) == 0 && !vok_services_fs_read_many_now(context->world_services, file->resource, buffer, (const int64_t *)parts, count, (uint64_t)total);
+    /* Use the blocking batch ring only for multiple ranges. A single cold range can suspend just the caller. */
+    int batched = count > 1 && ((uintptr_t)parts % 8) == 0 && !vok_services_fs_read_many_now(context->world_services, file->resource, buffer, (const int64_t *)parts, count, (uint64_t)total);
     int64_t at = 0;
     for (int64_t i = 0; !batched && i < count && !*status && !error; i++) {
         int64_t offset, size; memcpy(&offset, parts + 16 * i, 8); memcpy(&size, parts + 16 * i + 8, 8);
