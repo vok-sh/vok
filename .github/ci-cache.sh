@@ -8,6 +8,7 @@
 #   ci-cache.sh merge-passes PREV_ARCHIVE PARTS_DIR OUT_ARCHIVE [MAX_AGE_MINUTES] [MAX_FILES]
 #   ci-cache.sh prepare-build BEGAN CACHE_DIR
 #   ci-cache.sh prune-build BEGAN CACHE_DIR
+#   ci-cache.sh prune-units UNITS_DIR [MAX_KB]
 set -eu
 
 PRUNE_ENTRY_FOLDERS="compilers tools prebuilt libraries bare debug c components scripts doc-libraries rules lsp profile vm-entry profile-bin doc-ref release-python"
@@ -202,6 +203,20 @@ prune_build() {
     echo "build cache after prune: $(du -sh "$cache" 2>/dev/null | cut -f1)"
 }
 
+prune_units() {
+    dir=$1 max_kb=${2:-921600}
+    [ -d "$dir" ] || return 0
+    max_bytes=$((max_kb * 1024))
+    find "$dir" -type f -name '.*' -delete
+    if find "$dir" -maxdepth 0 -printf '' >/dev/null 2>&1; then
+        find "$dir" -type f -printf '%T@\t%s\t%P\n' | LC_ALL=C sort -rn | awk -F'\t' -v cap="$max_bytes" '
+            { sum += $2; if (sum > cap) print $3 }
+        ' | (cd "$dir" && while IFS= read -r rel; do [ -n "$rel" ] && rm -f -- "$rel"; done)
+    fi
+    find "$dir" -mindepth 1 -type d -empty -delete
+    echo "units cache after prune: $(du -sh "$dir" 2>/dev/null | cut -f1)"
+}
+
 cmd=${1:-}
 case "$cmd" in
     (restore-passes)
@@ -219,7 +234,10 @@ case "$cmd" in
     (prune-build)
         [ $# -eq 3 ] || { echo "usage: ci-cache.sh prune-build BEGAN CACHE_DIR" >&2; exit 2; }
         prune_build "$2" "$3" ;;
+    (prune-units)
+        [ $# -eq 2 ] || [ $# -eq 3 ] || { echo "usage: ci-cache.sh prune-units UNITS_DIR [MAX_KB]" >&2; exit 2; }
+        prune_units "$2" "${3:-921600}" ;;
     (*)
-        echo "usage: ci-cache.sh restore-passes|pack-passes|merge-passes|prepare-build|prune-build ..." >&2
+        echo "usage: ci-cache.sh restore-passes|pack-passes|merge-passes|prepare-build|prune-build|prune-units ..." >&2
         exit 2 ;;
 esac
