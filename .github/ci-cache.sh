@@ -5,7 +5,7 @@
 # revision and test passes are cached as a single archive instead of hundreds of thousands of loose files.
 #   ci-cache.sh restore-passes ARCHIVE CACHE_DIR
 #   ci-cache.sh pack-passes BEGAN CACHE_DIR OUT_ARCHIVE
-#   ci-cache.sh merge-passes PREV_ARCHIVE PARTS_DIR OUT_ARCHIVE [MAX_AGE_MINUTES]
+#   ci-cache.sh merge-passes PREV_ARCHIVE PARTS_DIR OUT_ARCHIVE [MAX_AGE_MINUTES] [MAX_FILES]
 #   ci-cache.sh prepare-build BEGAN CACHE_DIR
 #   ci-cache.sh prune-build BEGAN CACHE_DIR
 set -eu
@@ -48,7 +48,7 @@ pack_passes() {
 }
 
 merge_passes() {
-    prev=$1 parts_dir=$2 out=$3 max_age=${4:-2880}
+    prev=$1 parts_dir=$2 out=$3 max_age=${4:-1440} max_files=${5:-50000}
     stage=$(mktemp -d)
     list=$(mktemp)
     trap 'rm -rf "$stage" "$list" "$out.tmp"' EXIT
@@ -67,12 +67,25 @@ merge_passes() {
             tar --zstd -xf "$part" -C "$stage" || echo "ci-cache: skipping unreadable part $part" >&2
         done
     fi
+    if [ "$max_files" -gt 0 ]; then
+        count=$(find "$stage" -type f | wc -l | tr -d ' ')
+        if [ "$count" -gt "$max_files" ]; then
+            if find "$stage" -maxdepth 0 -printf '' >/dev/null 2>&1; then
+                find "$stage" -type f -printf '%T@\t%P\n' | sort -rn | tail -n "+$((max_files + 1))" | cut -f2- |
+                    (cd "$stage" && while IFS= read -r rel; do [ -n "$rel" ] && rm -f -- "$rel"; done)
+            else
+                (cd "$stage" && ls -1t) | tail -n "+$((max_files + 1))" |
+                    (cd "$stage" && while IFS= read -r rel; do [ -n "$rel" ] && rm -f -- "$rel"; done)
+            fi
+            find "$stage" -mindepth 1 -type d -empty -delete
+        fi
+    fi
     (cd "$stage" && find . -type f -print0 > "$list")
     if [ -s "$list" ]; then
         mkdir -p "$(dirname "$out")"
         (cd "$stage" && tar --zstd --null -T "$list" -cf "$out.tmp")
         mv "$out.tmp" "$out"
-        count=$(find "$stage" -type f | wc -l | tr -d ' ')
+        count=$(tr -dc '\0' < "$list" | wc -c | tr -d ' ')
         size=$(du -sh "$out" | cut -f1)
         echo "passes: $count files, $size"
     else
@@ -110,6 +123,9 @@ prepare_build() {
             [ -d "$cache/$folder" ] || continue
             find "$cache/$folder" \( -type f -o -type d \) -exec env TZ=UTC touch -t "$stamp" {} + 2>/dev/null || true
         done
+        if [ -d "$cache/runtime" ]; then
+            find "$cache/runtime" -maxdepth 1 -type f -name 'libvok_runtime-*.a' -exec env TZ=UTC touch -t "$stamp" {} + 2>/dev/null || true
+        fi
     fi
     # Set BEGAN 2 s in the past so immediate cache-hit touches are strictly newer even on 1-second filesystems.
     began_stamp=$(date -u -d '2 seconds ago' +%Y%m%d%H%M.%S 2>/dev/null || date -u -v-2S +%Y%m%d%H%M.%S)
@@ -119,7 +135,7 @@ prepare_build() {
 prune_build() {
     began=$1 cache=$2
     [ -e "$began" ] && [ -d "$cache" ] || return 0
-    # Drop pass outcomes (stored in their own passes-v2 archive) and ephemeral/local state.
+    # Drop pass outcomes (stored in their own passes-v3 archive) and ephemeral/local state.
     for folder in outcomes work live locks tests linked durations red sock edit-locks shared; do
         rm -rf "$cache/$folder"
     done
@@ -161,12 +177,13 @@ prune_build() {
             rm -rf "$temp"
         done
     fi
-    # Keep libuv source/archive in runtime/, dropping temporary build dirs and partial files.
+    # Keep libuv source/archive and the current revision's libvok_runtime archive in runtime/, dropping stale/temp files.
     if [ -d "$cache/runtime" ]; then
         for temp in "$cache/runtime"/libuv-build.* "$cache/runtime"/*.a.[0-9]* "$cache/runtime"/*.tar.gz.[0-9]*; do
             [ -e "$temp" ] || [ -L "$temp" ] || continue
             rm -rf "$temp"
         done
+        find "$cache/runtime" -maxdepth 1 -type f -name 'libvok_runtime-*.a' ! -newer "$began" -delete
     fi
     # Keep recent CPython builds (small, ~32 MB, not every job touches them) bounded to 7 days.
     if [ -d "$cache/python" ]; then
@@ -194,8 +211,8 @@ case "$cmd" in
         [ $# -eq 4 ] || { echo "usage: ci-cache.sh pack-passes BEGAN CACHE_DIR OUT_ARCHIVE" >&2; exit 2; }
         pack_passes "$2" "$3" "$4" ;;
     (merge-passes)
-        [ $# -eq 4 ] || [ $# -eq 5 ] || { echo "usage: ci-cache.sh merge-passes PREV_ARCHIVE PARTS_DIR OUT_ARCHIVE [MAX_AGE_MINUTES]" >&2; exit 2; }
-        merge_passes "$2" "$3" "$4" "${5:-2880}" ;;
+        [ $# -eq 4 ] || [ $# -eq 5 ] || [ $# -eq 6 ] || { echo "usage: ci-cache.sh merge-passes PREV_ARCHIVE PARTS_DIR OUT_ARCHIVE [MAX_AGE_MINUTES] [MAX_FILES]" >&2; exit 2; }
+        merge_passes "$2" "$3" "$4" "${5:-1440}" "${6:-50000}" ;;
     (prepare-build)
         [ $# -eq 3 ] || { echo "usage: ci-cache.sh prepare-build BEGAN CACHE_DIR" >&2; exit 2; }
         prepare_build "$2" "$3" ;;
