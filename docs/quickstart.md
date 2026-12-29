@@ -48,12 +48,13 @@ curl -fsSL "$URL" -o vok-installer
 echo "$SHA  vok-installer" | sha256sum -c -
 ```
 
-**Non-interactive CI / agent setup.** Core toolchain components (`compiler`, `native`, and `wasm` for `--wasm`) download on first build; optional components (`llm`, `db`, `vm`, `embedded`, etc.) prompt for `[y/N]` approval unless you pass `--yes` (`-y`) or set `VOK_YES=1`. Set `VOK_OFFLINE=1` to refuse all network access (including daily update checks) after setup:
+**Non-interactive CI / agent setup.** Core toolchain components (`compiler`, `native`, and `wasm` for `--wasm`) download on first build; optional components (`llm`, `db`, `vm`, `embedded`, etc.) prompt for `[y/N]` approval unless you pass `--yes` (`-y`) or set `VOK_YES=1`. Without an interactive terminal (CI, scripts, SSH, or background `vok serve`), set `VOK_YES=1` so component downloads do not stop at the prompt. Set `VOK_OFFLINE=1` to refuse all network access (including daily update checks) after setup:
 
 ```sh
 VOK_YES=1 vok component add --yes compiler native
-# Optional embedded VokDB:
+# Optional embedded VokDB or headless LLM serving:
 VOK_YES=1 vok component add --yes embedded
+VOK_YES=1 vok serve qwen3.5-0.8b
 ```
 
 **Plan for the first build.** On Linux x64, the core toolchain (`core`, `compiler`, and `native`) unpacks to ~370 MiB. The first `vok test` or
