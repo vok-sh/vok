@@ -182,48 +182,53 @@ int32_t vok_services_ref_return_mark(Vok_Heap *,void *object);
 #define OBJ_REMEMBERED_BIT 4
 #define OBJ_GIVEN_BIT 8
 #define HOLDS_BUFFERS_BIT 2
+#define GUARD_LENT_BIT 1ULL
+static inline int heap_addr_probe(char *heap,uint64_t reference){
+    uint64_t *table=*(uint64_t **)(heap+VOK_ABI_HEAP_ADDR_TABLE);
+    if(__builtin_expect(!table,0))return 0;
+    uint64_t mask=*(uint64_t *)(heap+VOK_ABI_HEAP_ADDR_MASK);
+    uint64_t bucket=(((reference>>4)*0x9E3779B97F4A7C15ULL)>>32)&mask;
+    return table[bucket]==reference;
+}
 int32_t vok_services_ref_lend(Vok_Context *context,Vok_Ref reference,const Vok_HeapType *type,void **payload){
     Vok_ServiceCall *call=innermost;
-    if(__builtin_expect(!payload||!call||&call->context!=context,0))
+    if(__builtin_expect(!payload||!call||&call->context!=context||reference==0||(reference&7ULL)!=0||!type||(((uintptr_t)type)&7ULL)!=0,0))
         return vok_services_ref_lend_slow(context,reference,type,payload);
     char *heap=(char *)call->world->heap;
     if(__builtin_expect(*(int64_t *)(heap+VOK_ABI_HEAP_TRACING)!=0,0))
         return vok_services_ref_lend_slow(context,reference,type,payload);
-    uint64_t index=(uint64_t)(uint32_t)reference-1ULL;
-    if(__builtin_expect(index>=*(uint64_t *)(heap+VOK_ABI_HEAP_USED),0))
+    if(__builtin_expect(!heap_addr_probe(heap,reference),0))
         return vok_services_ref_lend_slow(context,reference,type,payload);
-    char *slot=*(char **)(heap+VOK_ABI_HEAP_SLOTS)+(index<<4);
-    if(__builtin_expect(*(uint64_t *)(slot+VOK_ABI_HEAP_SLOT_STATE)!=reference,0))
-        return vok_services_ref_lend_slow(context,reference,type,payload);
-    char *obj=*(char **)slot;
-    if(__builtin_expect(*(const Vok_HeapType **)obj!=type,0))
+    char *obj=(char *)(uintptr_t)reference;
+    uint64_t want=(uint64_t)(uintptr_t)heap^(uint64_t)(uintptr_t)type;
+    if(__builtin_expect(*(uint64_t *)obj!=want,0))
         return vok_services_ref_lend_slow(context,reference,type,payload);
     uint8_t flags=*(uint8_t *)(obj+OBJ_FLAGS);
     if(__builtin_expect((flags&OBJ_OLD_MASK)==OBJ_OLD_BIT,0)){
         *(uint8_t *)(obj+OBJ_FLAGS)=(uint8_t)(flags|OBJ_REMEMBERED_BIT);
         int64_t count=*(int64_t *)(heap+HEAP_REMEMBERED_COUNT);
-        (*(uint32_t **)(heap+HEAP_REMEMBERED))[count]=(uint32_t)index;
+        uint32_t idx=(*(uint32_t *)(obj+VOK_ABI_HEAP_OBJECT_HANDLE))-1u;
+        (*(uint32_t **)(heap+HEAP_REMEMBERED))[count]=idx;
         *(int64_t *)(heap+HEAP_REMEMBERED_COUNT)=count+1;
     }
-    *(uint32_t *)(slot+VOK_ABI_HEAP_SLOT_STATE)=0xffffffffu;
+    *(uint64_t *)obj=want|GUARD_LENT_BIT;
     *payload=obj+VOK_ABI_HEAP_OBJECT_PAYLOAD;
     return 0;
 }
 int32_t vok_services_ref_return(Vok_Context *context,Vok_Ref reference){
     Vok_ServiceCall *call=innermost;
-    if(__builtin_expect(!call||&call->context!=context,0))
+    if(__builtin_expect(!call||&call->context!=context||reference==0||(reference&7ULL)!=0,0))
         return vok_services_ref_return_slow(context,reference);
     char *heap=(char *)call->world->heap;
     if(__builtin_expect(*(int64_t *)(heap+VOK_ABI_HEAP_TRACING)!=0,0))
         return vok_services_ref_return_slow(context,reference);
-    uint64_t index=(uint64_t)(uint32_t)reference-1ULL;
-    if(__builtin_expect(index>=*(uint64_t *)(heap+VOK_ABI_HEAP_USED),0))
+    if(__builtin_expect(!heap_addr_probe(heap,reference),0))
         return vok_services_ref_return_slow(context,reference);
-    char *slot=*(char **)(heap+VOK_ABI_HEAP_SLOTS)+(index<<4);
-    if(__builtin_expect(*(uint64_t *)(slot+VOK_ABI_HEAP_SLOT_STATE)!=(reference|0xffffffffULL),0))
+    char *obj=(char *)(uintptr_t)reference;
+    uint64_t guard=*(uint64_t *)obj;
+    if(__builtin_expect((guard&GUARD_LENT_BIT)==0,0))
         return vok_services_ref_return_slow(context,reference);
-    *(uint32_t *)(slot+VOK_ABI_HEAP_SLOT_STATE)=(uint32_t)reference;
-    char *obj=*(char **)slot;
+    *(uint64_t *)obj=guard&~GUARD_LENT_BIT;
     if(__builtin_expect((*(uint8_t *)(obj+OBJ_FLAGS)&OBJ_GIVEN_BIT)==0&&(*(uint8_t *)(obj+OBJ_HOLDS)&HOLDS_BUFFERS_BIT)!=0,0))
         return vok_services_ref_return_mark((Vok_Heap *)heap,obj);
     return 0;

@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include <string.h>
 
+extern uint64_t vok_heap_ref_handle(Vok_Heap *, Vok_Ref);
+extern Vok_Ref vok_heap_handle_ref(Vok_Heap *, uint64_t);
 extern void vok_value_forget(void);
 extern void *vok_services_create_with_limits(const void *);
 extern int32_t vok_services_destroy(void **);
@@ -29,7 +31,13 @@ uintptr_t heap_api(const char *name) {
     ENTRY(vok_heap_lend)
     ENTRY(vok_heap_return)
     ENTRY(vok_heap_payload)
-    ENTRY(vok_heap_same_type)
+    ENTRY(vok_heap_ref_same_type)
+    ENTRY(vok_heap_ref_handle)
+    ENTRY(vok_heap_handle_ref)
+    ENTRY(vok_heap_upgrade)
+    ENTRY(vok_heap_pin)
+    ENTRY(vok_heap_take)
+    ENTRY(vok_heap_collect)
     ENTRY(vok_heap_destroy)
     ENTRY(vok_heap_hold)
     ENTRY(vok_heap_release_hold)

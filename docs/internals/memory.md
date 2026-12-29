@@ -30,7 +30,7 @@ fails with fault 11 on the thread that asks (the table below).
 | Counting of owned values | `compiler/ownership.vok` (generated dup, drop, mark, unique) | The count is at data-16 and the capacity at data-8. Bit 62 of the capacity word is the ASCII mark: every byte of the text is ASCII, so `length`, `charAt` and `charCodeAt` read bytes (`llvm.vok` `emitAsciiMethod`). ASCII literals, concatenations and slices of marked text, and a `length` that finds only ASCII set it. Only generated code sets it, and every in-place write clears it (`vok_rc_unique_capacity`). Every reader of the capacity masks it (`vok_rc_capacity`, `runtime/memory.h` `vok_buffer_capacity`). `n > 0` is owned by one thread, `-1 - n` is shared between threads, `-1` is immortal. Count 0 is a live constant: data-24 points to its module's owner cell, and dup/drop retain/release that module instead of changing the constant. `runtime/value.vok` (`vok_value_retain`, `vok_value_drop`) does the same by layout, for the runtime. |
 | Lifetime of expression temporaries and their root slots | `compiler/managed.vok` `rootedExpression`, `compiler/emit.vok` `dropTemporaries` | A root slot holds only a value its frame owns (a temporary), never a borrow of a parameter, a local or a place of one: their binding roots them. A temporary's buffers and its root slot end together, where the temporary ends. |
 | Roots | `runtime/heap.vok` | Root frames (compiler, LIFO), parked frames of suspended tasks, holds (values outside every frame) and shared borrows. Nothing else is a root: no stack scan, no pins. |
-| Heap objects and their handles | `runtime/heap.vok` | The heap owns each object's slot, generation, block and value. A `Ref` is `(generation << 32) \| (slot + 1)`. Objects are not resources. |
+| Heap objects and their handles | `runtime/heap.vok` | The heap owns each object's slot, generation, block, live-address table and value. A `Ref` is the direct `HeapObject*` address (0 = no object); `Weak`, `pin`, `Boxed` and `flatten` use the generational handle `(generation << 32) \| (slot + 1)` cached in `HeapObject.handle` (`+8`). Objects are not resources. |
 | Collection | `runtime/heap.vok` `collectWith` | Two generations. A minor collection marks from the roots and the remembered set and sweeps the young objects; a major one marks and sweeps all. An edge to no live object fails the collection with `-40207` and sweeps nothing. |
 | Lifetimes | `Memory.region` (`runtime/heap.vok` regions) | A region's end frees what it made and did not keep. Web, DB and JS wrap their units (a request, a statement, a COPY batch, an exec) in it. |
 | A type's walks | `Vok_HeapType` `retain`, `drop`, `trace` (compiler, may be null) | The heap calls the type's own walk when it is set, else it walks the layout. |
@@ -48,9 +48,10 @@ fails with fault 11 on the thread that asks (the table below).
   buffer copy). A store gives the object the new value and drops the old one. A write to a
   loaded value copies only what it changes. A read of one field, `Memory.load(r).f` or a class
   instance's `obj.f`, loads only that field from the object's payload. A function resolves the
-  payload once (`vok_ref_at`, which the compiler puts in each module: generation, type, taken,
-  writer and lent; anything out of the ordinary goes to `vok_services_ref_payload`, which says what is
-  wrong) and its later reads of the same Ref load from it, up to the next call or join; after any
+  payload once (`vok_ref_at`, which the compiler puts in each module: checks the single-word
+  object header guard `(heap ^ schema) | state_bits` directly on the non-moving `HeapObject*`,
+  with pure read-only `vok_heap_ref_same_type` for cross-module equal schemas and `vok_services_ref_payload`
+  on fault) and its later reads of the same Ref load from it, up to the next call or join; after any
   call it resolves again. A context has a World only while the call that entered it runs, on the thread
   that owns the heap, so the resolve asks for no thread. A statement that only sets a non-faulting
   plain field of an object (`this.last = x`) writes to the resolved payload with no loan. A read is counted once per resolve. Its temporary holds
@@ -58,8 +59,11 @@ fails with fault 11 on the thread that asks (the table below).
   A read of one cell that needs no drop, `obj.f[i]`, releases the field at once, so a write to
   `obj.f` in the same statement finds its buffer unshared and does not copy it.
 - A Ref lives only in the heap that made it. No boundary admits a Ref: thread closures and
-  results, crossing channels and cells refuse one (`vok_value_transfer`). A Ref from another
-  heap names nothing, because each heap starts its generations at its own seed.
+  results, crossing channels and cells refuse one (`vok_value_transfer`). Because `guard` encodes
+  `heap ^ schema`, a Ref from another heap misses the guard check and fails validation in the
+  heap's live-address table (`addrTable`). `Memory.flatten` emits the generational handle
+  (`HeapObject.handle`) and `Memory.unflatten` resolves and validates handles back to live
+  `HeapObject*` addresses, so safe Vok cannot forge or leak raw heap pointers.
 - Collection happens only at a Ref allocation or store, or at `Memory.collect`. At these
   points the compiler roots every Ref it still holds. A buffer allocation never collects,
   because generated code holds Refs in registers between root slots.
@@ -129,10 +133,11 @@ fails with fault 11 on the thread that asks (the table below).
   fault goes on. A scope bounds its own task only: a task switch parks it (runtime/task.c).
   The caller's state is as `f` left it; a DB rolls back through its transaction.
 - `Memory.weak(r)` does not keep its object alive; `Memory.upgrade(w)` gives the Ref while the
-  object lives. A Weak is always the full 64-bit Ref (31-bit generation), never a boxed word's
-  short form, so a dead Weak never names a later object in its slot: a slot whose generation
-  would come back to its first is retired. `Memory.collections()` counts collections, so a
-  table of Weak values (an intern table) drops its dead entries when it changed.
+  object lives. A Weak stores the full 64-bit generational handle `(generation << 32) | (slot + 1)`
+  from `HeapObject.handle` (`_ref_bits`), never a boxed word's short form, so a dead Weak never
+  names a later object in its slot: a slot whose generation would come back to its first is retired.
+  `Memory.collections()` counts collections, so a table of Weak values (an intern table) drops its
+  dead entries when it changed.
 - `Memory.census(top)` says where the memory is, as text: the World's Ref objects by type (count and
   bytes with every buffer each holds, through its elements; a type by the names in its key, or its key words when it has none), the allocator's blocks of every thread by size class with
   the pages that hold them, the empty pages kept and given back, the first bytes of some live blocks of the classes that hold the most (`sample`: a block has no type, and its bytes say what it is), and the blocks past 64 KiB with the free ones kept for reuse and the largest of those (on Wasm its free large
@@ -145,8 +150,8 @@ fails with fault 11 on the thread that asks (the table below).
   `program.census(top)` (runtime/wasm.mjs); `vok games measure --profile DIR` keeps it at play in `census.txt`.
 - `Memory.pin(r)` gives a u64 word that keeps its object alive until `Memory.unpin(word)`, for a
   table outside the program's values (a VM's cache of compiled code per JS object, a native's
-  handle). The word is the Ref's own bits; `Memory.pinned<T>(word)` gives the Ref back, or
-  undefined for another type. A pinned object is a collection root, as an open borrow is. Each
+  handle). The word is the object's generational handle (`_ref_bits`); `Memory.pinned<T>(word)`
+  gives the Ref back, or undefined for another type. A pinned object is a collection root, as an open borrow is. Each
   pin needs its own unpin; an unpin of a word with no pin faults. A pin still held when the entry returns
   ends there, as the program's module state does, so it is no leak (`runtime/heap.vok`
   `vok_heap_unpin_all`).
@@ -197,4 +202,9 @@ An unlimited OS stack does not permit unbounded language recursion. Task stacks 
   its value alive; `Memory.upgrade` gives the Ref while the value lives. Cycles of Refs are collected. Cycles of counted buffers cannot form: a
   buffer cannot point to itself without a Ref.
 - **Sanitizers.** `vok test` has no ASan, UBSan or TSan build. Stress collection is the default of `vok test`, and a
-  bad edge fails with `-40207`.
+  bad edge fails with `-40207`. Every freed `HeapObject` poisons `guard = 0` before release, and under
+  `VOK_GC_STRESS` automatic sweeps hold up to 64 recently freed small blocks (`<= 4 KiB`) in a quarantine
+  ring (flushed on explicit `Memory.collect`, OOM recovery, and heap teardown) so compiler rooting bugs
+  fault with `-40208`/`-40207` instead of immediate LIFO ABA reuse; a rooting bug targeting a freed large
+  block (`> 4 KiB`) or recycled past the 64-slot window can still fault via unmapped access or alias a
+  later same-type allocation, whereas safe Vok cannot forge or dangle a `Ref<T>`.
