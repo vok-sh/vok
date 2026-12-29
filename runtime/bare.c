@@ -388,6 +388,12 @@ int64_t vok_system_directory(int32_t *status, Vok_Context *context, int64_t syst
 int64_t vok_system_open_path(int32_t *status, Vok_Context *context, int64_t system, int64_t address, int64_t length, int64_t mode) {
     (void)status; (void)context; (void)system; (void)address; (void)length; (void)mode; return BARE_NO_FILES;
 }
+void vok_system_path_info(int32_t *status, Vok_Context *context, int64_t system, int64_t address, int64_t length, SystemFileInfo *out) {
+    (void)status; (void)context; (void)system; (void)address; (void)length; memset(out, 0, sizeof *out); out->error = BARE_NO_FILES;
+}
+/* POSIX errno is positive: sdk/sys/system.vok errorOf negates it, so a negative value would turn statFs failures into success. */
+int32_t c_posix_errno(void) { return -BARE_NO_FILES; }
+int32_t c_posix_statfs(const char *path, uint8_t *out) { (void)path; (void)out; return -1; }
 static int64_t no_handle(int32_t *status) { *status = vok_fault_because(VOK_FAULT_OVERFLOW, "no file handle in a Wasm module"); return 0; }
 void vok_system_info(int32_t *status, Vok_Context *context, int64_t handle, int64_t address, int64_t length, bool file, SystemFileInfo *out) {
     (void)context; (void)handle; (void)address; (void)length; (void)file; memset(out, 0, sizeof *out); no_handle(status);
