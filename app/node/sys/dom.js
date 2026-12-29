@@ -663,8 +663,6 @@ export function start(make, staleHeader) {
       const key = t + ":" + msg;
       const now = Date.now();
       if (key === lastToastKey && now - lastToastAt < 4000) return;
-      lastToastKey = key;
-      lastToastAt = now;
       const root = D.documentElement;
       if (!root) return;
       let host = D.getElementById("vok-toast-host");
@@ -676,6 +674,8 @@ export function start(make, staleHeader) {
         root.appendChild(host);
       }
       clearConflictingToasts(t);
+      lastToastKey = key;
+      lastToastAt = now;
       const item = D.createElement("div");
       item.className = "vok-toast";
       item.dataset.tone = t;
@@ -697,7 +697,7 @@ export function start(make, staleHeader) {
     const showProgress = (active, text, pct) => {
       const existing = D.getElementById("vok-progress-toast");
       if (!active) { if (existing) existing.remove(); return; }
-      clearConflictingToasts("ok");
+      clearConflictingToasts("info");
       const root = D.documentElement;
       if (!root) return;
       let host = D.getElementById("vok-toast-host");
