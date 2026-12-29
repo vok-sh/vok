@@ -871,7 +871,7 @@ function checkDiskLimits(
  * When LEGACYOWNER is non-empty (exact prior grant ID of this same authenticated token) and matches the existing
  * record, atomically upgrades the owner record to OWNER so existing workspaces migrate cleanly to person-bound owners
  * without ever permitting a different person or grant. */
-function claimOwner(root: string, name: string, owner: string, legacyOwner: string = ""): string {
+function claimOwner(root: string, name: string, owner: string, legacyOwner: string = "", durable: bool = true): string {
     if (owner === "") { return ""; }
     const ownersDir = `${root}/.owners`;
     try { sys.makeDirectories(ownersDir); } catch (e) { return `cannot prepare ownership store: ${e.message()}`; }
@@ -884,7 +884,7 @@ function claimOwner(root: string, name: string, owner: string, legacyOwner: stri
         if (legacyOwner !== "" && existing === legacyOwner) {
             try {
                 using d = sys.directory(ownersDir);
-                void d.replaceSecret(name, utf8(`${owner}\n`));
+                void d.replaceSecret(name, utf8(`${owner}\n`), durable);
                 return "";
             } catch (e) {
                 return `cannot upgrade workspace owner: ${e.message()}`;
@@ -894,7 +894,7 @@ function claimOwner(root: string, name: string, owner: string, legacyOwner: stri
     }
     try {
         using d = sys.directory(ownersDir);
-        void d.replaceSecret(name, utf8(`${owner}\n`));
+        void d.replaceSecret(name, utf8(`${owner}\n`), durable);
         return "";
     } catch (e) {
         return `cannot record workspace owner: ${e.message()}`;
@@ -2195,18 +2195,24 @@ type DirectWorkspace = {
     jobs: Jobs.Table;
     tools: Map<string, Agent.Tool>;
     writeLock: Task.Lock;
-    used: i64;
-    busy: i64;
+};
+
+type DirectSlot = {
+    name: string;
+    initLock: Task.Lock;
+    ws?: DirectWorkspace;
     bashBusy: i64;
 };
 
 type DirectAnswer = {
     ws?: DirectWorkspace;
+    initLock?: Task.Lock;
     error: string;
 };
 
 type DirectRequest =
     | { kind: "take"; name: string; owner: string; legacyOwner: string; isWork: bool; reply: Task.Channel<DirectAnswer>; }
+    | { kind: "commit"; name: string; owner: string; legacyOwner: string; reply: Task.Channel<DirectAnswer>; }
     | { kind: "give"; name: string; isWork: bool; }
     | { kind: "close"; };
 
@@ -2215,8 +2221,10 @@ type DirectRequest =
 type HostPlans = {
     root: string;
     closed: Task.Cell<bool>;
+    durable: bool;
     lock: Task.Lock;
     tools: Ref<Map<string, Agent.Tool>>;
+    owners: Ref<Map<string, string>>;
 };
 
 const MAX_PLAN_FILE_BYTES: i64 = 524288;
@@ -2258,7 +2266,7 @@ function savePlanSnapshot(root: string, name: string, snap: Coding.PlanSnapshot)
         const encoded = utf8(`${Json.stringify(payload)}\n`);
         if (encoded.length > MAX_PLAN_FILE_BYTES) { return; }
         using d = sys.directory(plansDir);
-        void d.replaceSecret(fileName, encoded);
+        void d.replaceSecret(fileName, encoded, false);
     } catch { /* best-effort persistence; in-memory PlanState remains authoritative */ }
 }
 
@@ -2290,8 +2298,15 @@ function loadPlanSnapshot(root: string, name: string, plan: Coding.PlanState): v
     } catch (_e: Error) { /* ignore unreadable/corrupt plan file */ }
 }
 
-function openHostPlans(root: string, closed: Task.Cell<bool>): HostPlans {
-    return { root, closed, lock: Task.lock(), tools: Memory.create<Map<string, Agent.Tool>>(new Map<string, Agent.Tool>()) };
+function openHostPlans(root: string, closed: Task.Cell<bool>, durable: bool = true): HostPlans {
+    return {
+        root,
+        closed,
+        durable,
+        lock: Task.lock(),
+        tools: Memory.create<Map<string, Agent.Tool>>(new Map<string, Agent.Tool>()),
+        owners: Memory.create<Map<string, string>>(new Map<string, string>())
+    };
 }
 
 function runHostPlan(plans: HostPlans, owner: string, legacyOwner: string, arguments: string): string throws string {
@@ -2302,8 +2317,21 @@ function runHostPlan(plans: HostPlans, owner: string, legacyOwner: string, argum
     plans.lock.acquire();
     try {
         if (plans.closed.load()) { throw "the server is closing."; }
-        const ownerErr = claimOwner(plans.root, name, owner, legacyOwner);
-        if (ownerErr !== "") { throw ownerErr; }
+        const cachedOwner = Memory.load(plans.owners).get(name) ?? "";
+        const alreadyOwned = owner !== "" && cachedOwner === owner;
+        if (!alreadyOwned) {
+            if (owner !== "" && cachedOwner !== "" && legacyOwner !== cachedOwner) {
+                throw `workspace "${name}" belongs to another token.`;
+            }
+            const ownerErr = claimOwner(plans.root, name, owner, legacyOwner, plans.durable);
+            if (ownerErr !== "") { throw ownerErr; }
+            if (owner !== "") {
+                Memory.update(plans.owners, (m: mut Map<string, string>): bool => {
+                    m.set(name, owner);
+                    return true;
+                });
+            }
+        }
         let tool = Memory.load(plans.tools).get(name);
         if (tool === undefined) {
             const persistReady = Task.atomic(0);
@@ -2360,100 +2388,120 @@ function wrapToolsForOwner(
     return out;
 }
 
-/** Long-lived owner of open-mode workspaces so each workspace's `Jobs.Table` coordinator task lives for the host's
- * lifetime across all MCP sessions (never evicting job IDs while the server runs) and shuts down cleanly on close. */
+function findDirectSlot(slots: Vec<DirectSlot>, name: string): i64 {
+    for (let i: i64 = 0; i < slots.length; i += 1) {
+        if (slots[i].name === name) { return i; }
+    }
+    return -1;
+}
+
+/** Long-lived owner of open-mode workspaces so every `Jobs.Table`, `Task.Lock`, and workspace `Task.Cell` lives for
+ * the host's lifetime across all MCP sessions. Never runs `claimOwner` or directory creation inside this actor: callers
+ * perform `.owners` I/O outside under each slot's `initLock`, eliminating cross-workspace head-of-line stalls. */
 function keepDirect(root: string, maxJobs: i64, requests: Task.Channel<DirectRequest>): void {
-    let open: Vec<DirectWorkspace> = [];
+    let slots: Vec<DirectSlot> = [];
     while (true) {
         const got = Task.receive(requests);
         if (got === undefined || got.kind === "close") { break; }
         if (got.kind === "give") {
-            for (let i: i64 = 0; i < open.length; i += 1) {
-                if (open[i].name !== got.name) { continue; }
-                if (open[i].busy > 0) { open[i].busy -= 1; }
-                if (got.isWork && open[i].bashBusy > 0) { open[i].bashBusy -= 1; }
-                open[i].used = Task.now();
-                break;
-            }
+            const idx = findDirectSlot(slots, got.name);
+            if (idx >= 0 && got.isWork && slots[idx].bashBusy > 0) { slots[idx].bashBusy -= 1; }
             continue;
         }
-        let found: i64 = -1;
-        for (let i: i64 = 0; i < open.length; i += 1) {
-            if (open[i].name === got.name) { found = i; break; }
-        }
-        const cachedOwner = found >= 0 ? open[found].owner : "";
-        const alreadyOwned = found >= 0 && got.owner !== "" && cachedOwner === got.owner;
-        if (!alreadyOwned) {
-            if (found >= 0 && got.owner !== "" && cachedOwner !== "" && got.legacyOwner !== cachedOwner) {
-                void Task.send(got.reply, { error: `workspace "${got.name}" belongs to another token.` });
-                continue;
-            }
-            const ownerErr = claimOwner(root, got.name, got.owner, got.legacyOwner);
-            if (ownerErr !== "") {
-                void Task.send(got.reply, { error: ownerErr });
-                continue;
-            }
-            if (found >= 0 && got.owner !== "") {
-                open[found].owner = got.owner;
-            }
-        }
-        if (maxJobs > 0 && got.isWork) {
-            let activeOthers: i64 = 0;
-            for (let i: i64 = 0; i < open.length; i += 1) {
-                if (i === found) { continue; }
-                if (open[i].bashBusy > 0 || open[i].jobs.activeCount() > 0) { activeOthers += 1; }
-            }
-            if (activeOthers >= maxJobs) {
-                void Task.send(got.reply, { error: `${maxJobs} workspaces are busy; try again in a few minutes.` });
-                continue;
-            }
-        }
-        if (found < 0) {
-            const folder = `${root}/${got.name}`;
-            if (!sys.exists(folder)) {
-                try { sys.makeDirectories(folder); } catch (e) {
-                    void Task.send(got.reply, { error: `cannot make ${folder}: ${e.message()}` });
+        if (got.kind === "take") {
+            let idx = findDirectSlot(slots, got.name);
+            const curWs = idx >= 0 ? slots[idx].ws : undefined;
+            if (curWs !== undefined) {
+                const curOwner = curWs!.owner;
+                if (got.owner !== "" && curOwner !== "" && curOwner !== got.owner && got.legacyOwner !== curOwner) {
+                    void Task.send(got.reply, { error: `workspace "${got.name}" belongs to another token.` });
                     continue;
                 }
             }
-            try {
-                const jobs = Jobs.open({ cwd: folder });
-                let toolList: Vec<Agent.Tool> = [];
-                try {
-                    toolList = Coding.codingTools(
-                        jobs,
-                        { root: folder, restrictToRoot: false, requireReadBeforePatch: false, postEdit: vokCheckerPostEdit(folder, jobs, false) },
-                        { root: folder, restrictToRoot: false, maxWaitMs: OPEN_WAIT_MS },
-                        undefined,
-                        false
-                    );
-                } catch (why) {
-                    jobs.closeAll();
-                    throw why;
+            if (maxJobs > 0 && got.isWork) {
+                let activeOthers: i64 = 0;
+                for (let i: i64 = 0; i < slots.length; i += 1) {
+                    if (i === idx) { continue; }
+                    if (slots[i].bashBusy > 0 || (slots[i].ws !== undefined && slots[i].ws!.jobs.activeCount() > 0)) {
+                        activeOthers += 1;
+                    }
                 }
-                let toolMap = new Map<string, Agent.Tool>();
-                for (const t of toolList) { toolMap.set(t.name, t); }
-                open.push({ name: got.name, owner: got.owner, folder, jobs, tools: toolMap, writeLock: Task.lock(), used: Task.now(), busy: 0, bashBusy: 0 });
-                found = open.length - 1;
-            } catch (why) {
-                void Task.send(got.reply, { error: `cannot open the workspace: ${why}` });
+                if (activeOthers >= maxJobs) {
+                    void Task.send(got.reply, { error: `${maxJobs} workspaces are busy; try again in a few minutes.` });
+                    continue;
+                }
+            }
+            if (idx < 0) {
+                slots.push({ name: got.name, initLock: Task.lock(), bashBusy: 0 });
+                idx = slots.length - 1;
+            }
+            if (got.isWork) { slots[idx].bashBusy += 1; }
+            if (curWs !== undefined && (got.owner === "" || curWs!.owner === got.owner)) {
+                void Task.send(got.reply, { ws: curWs, error: "" });
+            } else {
+                void Task.send(got.reply, { initLock: slots[idx].initLock, error: "" });
+            }
+            continue;
+        }
+        // `commit`: called only after caller verified ownership and created the folder outside `keepDirect`.
+        const idx = findDirectSlot(slots, got.name);
+        if (idx < 0) {
+            void Task.send(got.reply, { error: "the server is closing." });
+            continue;
+        }
+        if (slots[idx].ws !== undefined) {
+            const cur = slots[idx].ws!;
+            if (got.owner === "" || cur.owner === got.owner) {
+                void Task.send(got.reply, { ws: cur, error: "" });
                 continue;
             }
+            if (cur.owner !== "" && got.legacyOwner !== cur.owner) {
+                void Task.send(got.reply, { error: `workspace "${got.name}" belongs to another token.` });
+                continue;
+            }
+            slots[idx].ws = { ...cur, owner: got.owner };
+            void Task.send(got.reply, { ws: slots[idx].ws, error: "" });
+            continue;
         }
-        open[found].busy += 1;
-        if (got.isWork) { open[found].bashBusy += 1; }
-        open[found].used = Task.now();
-        void Task.send(got.reply, { ws: open[found], error: "" });
+        const folder = `${root}/${got.name}`;
+        try {
+            const jobs = Jobs.open({ cwd: folder });
+            let toolList: Vec<Agent.Tool> = [];
+            try {
+                toolList = Coding.codingTools(
+                    jobs,
+                    { root: folder, restrictToRoot: false, requireReadBeforePatch: false, postEdit: vokCheckerPostEdit(folder, jobs, false) },
+                    { root: folder, restrictToRoot: false, maxWaitMs: OPEN_WAIT_MS },
+                    undefined,
+                    false
+                );
+            } catch (why) {
+                jobs.closeAll();
+                throw why;
+            }
+            let toolMap = new Map<string, Agent.Tool>();
+            for (const t of toolList) { toolMap.set(t.name, t); }
+            const ws: DirectWorkspace = { name: got.name, owner: got.owner, folder, jobs, tools: toolMap, writeLock: Task.lock() };
+            slots[idx].ws = ws;
+            void Task.send(got.reply, { ws, error: "" });
+        } catch (why) {
+            void Task.send(got.reply, { error: `cannot open the workspace: ${why}` });
+        }
     }
     Task.close(requests);
     while (true) {
         const stray = Task.tryReceive(requests);
         if (stray === undefined) { break; }
-        if (stray!.kind === "take") {
-            void Task.send(stray!.reply, { error: "the server is closing." });
+        const s = stray!;
+        if (s.kind === "take") {
+            void Task.send(s.reply, { error: "the server is closing." });
+        } else if (s.kind === "commit") {
+            void Task.send(s.reply, { error: "the server is closing." });
         }
     }
-    for (const ws of open) { ws.jobs.closeAll(); }
+    for (const s of slots) {
+        if (s.ws !== undefined) { s.ws!.jobs.closeAll(); }
+    }
 }
 
 function closeHostOnce(
@@ -2493,7 +2541,7 @@ function openDirectHost(options: Options): Host throws string {
     const closed = Task.cell(false);
     const closedOnce = Memory.create<bool>(false);
     const keepTask = Task.spawn((): bool => { keepDirect(root, maxJobs, requests); return true; });
-    const plans = openHostPlans(root, closed);
+    const plans = openHostPlans(root, closed, false);
     const templates = Coding.codingToolTemplates();
     const shownJobs = Memory.create<Vec<string>>([]);
     return {
@@ -2510,14 +2558,40 @@ function openDirectHost(options: Options): Host throws string {
                     throw "the server is closing.";
                 }
                 const ans = Task.receive(reply) ?? { error: "the server is closing." };
-                if (ans.ws === undefined) { throw ans.error; }
+                if (ans.error !== "") { throw ans.error; }
                 const isFileWrite = toolName === "edit" || toolName === "patch" || toolName === "write";
                 try {
-                    const tool = ans.ws!.tools.get(toolName);
+                    let wsOpt = ans.ws;
+                    if (wsOpt === undefined) {
+                        const initLock = ans.initLock!;
+                        initLock.acquire();
+                        try {
+                            if (closed.load()) { throw "the server is closing."; }
+                            const ownerErr = claimOwner(root, name, owner, legacy, false);
+                            if (ownerErr !== "") { throw ownerErr; }
+                            const folder = `${root}/${name}`;
+                            if (!sys.exists(folder)) {
+                                try { sys.makeDirectories(folder); } catch (e) {
+                                    throw `cannot make ${folder}: ${e.message()}`;
+                                }
+                            }
+                            const cReply = Task.channel<DirectAnswer>(1);
+                            if (!Task.send(requests, { kind: "commit", name, owner, legacyOwner: legacy, reply: cReply })) {
+                                throw "the server is closing.";
+                            }
+                            const cAns = Task.receive(cReply) ?? { error: "the server is closing." };
+                            if (cAns.ws === undefined) { throw cAns.error; }
+                            wsOpt = cAns.ws;
+                        } finally {
+                            initLock.release();
+                        }
+                    }
+                    const ws = wsOpt!;
+                    const tool = ws.tools.get(toolName);
                     if (tool === undefined) { throw `unknown tool "${toolName}".`; }
                     if (isFileWrite) {
-                        ans.ws!.writeLock.acquire();
-                        try { return tool!.run(workerArgs); } finally { ans.ws!.writeLock.release(); }
+                        ws.writeLock.acquire();
+                        try { return tool!.run(workerArgs); } finally { ws.writeLock.release(); }
                     }
                     return tool!.run(workerArgs);
                 } finally {
