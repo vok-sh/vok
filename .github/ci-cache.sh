@@ -118,13 +118,23 @@ prepare_build() {
     began=$1 cache=$2
     # Backdate restored build-cache entries past the 1-hour touch_stale/touchStale debounce so cache hits during
     # this CI run refresh mtimes past BEGAN and survive prune_build, while genuinely unused entries stay stale.
-    # Leave python/, testdata/, and runtime/ untouched so their own retention rules stay accurate.
+    # For units/, backdate only entries newer than 65 minutes so <1h hits refresh their mtime while older
+    # cross-run LRU timestamps stay intact. Leave python/, testdata/, and runtime/ untouched so their own
+    # retention rules stay accurate.
     if [ -d "$cache" ]; then
         stamp=$(date -u -d '2 hours ago' +%Y%m%d%H%M.%S 2>/dev/null || date -u -v-2H +%Y%m%d%H%M.%S)
         for folder in runs $PRUNE_ENTRY_FOLDERS $PRUNE_FILE_FOLDERS; do
+            [ "$folder" = units ] && continue
             [ -d "$cache/$folder" ] || continue
             find "$cache/$folder" \( -type f -o -type d \) -exec env TZ=UTC touch -t "$stamp" {} + 2>/dev/null || true
         done
+        if [ -d "$cache/units" ]; then
+            unit_stamp=$(date -u -d '65 minutes ago' +%Y%m%d%H%M.%S 2>/dev/null || date -u -v-65M +%Y%m%d%H%M.%S)
+            cutoff=$(mktemp)
+            env TZ=UTC touch -t "$unit_stamp" "$cutoff"
+            find "$cache/units" \( -type f -o -type d \) -newer "$cutoff" -exec env TZ=UTC touch -t "$unit_stamp" {} + 2>/dev/null || true
+            rm -f "$cutoff"
+        fi
         if [ -d "$cache/runtime" ]; then
             find "$cache/runtime" -maxdepth 1 -type f -name 'libvok_runtime-*.a' -exec env TZ=UTC touch -t "$stamp" {} + 2>/dev/null || true
         fi
@@ -222,7 +232,10 @@ prune_units() {
     dir=$1 max_kb=${2:-921600}
     [ -d "$dir" ] || return 0
     max_bytes=$((max_kb * 1024))
-    find "$dir" -type f -name '.*' -delete
+    # Drop temporary dot files and huge joined library objects (*-release.o ~678 MiB per generation, already kept
+    # in vok-v4 under libraries/<key>/unit.o and re-linkable from *-O1-unit.o in ~1 s) along with their .library
+    # records and un-gzipped *-library.ll dumps so incremental per-unit objects stay within the warm LRU budget.
+    find "$dir" -type f \( -name '.*' -o -name '*-release.o' -o -name '*-release.o.sha256' -o -name '*-library.ll' -o -name '*.library' \) -delete
     if find "$dir" -maxdepth 0 -printf '' >/dev/null 2>&1; then
         find "$dir" -type f -printf '%T@\t%s\t%P\n' | LC_ALL=C sort -rn | awk -F'\t' -v cap="$max_bytes" '
             { sum += $2; if (sum > cap) print $3 }
