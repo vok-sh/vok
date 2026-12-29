@@ -1,0 +1,281 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Minimal per-session PTY holder: owns one PTY master fd, a 256 KiB raw byte ring buffer, and a private 0700
+// single-writer Unix socket so workers survive both planned keeper upgrades and unexpected keeper crashes.
+import * as Cli from "vok/cli";
+import {Json, ofInteger, parse, parseBytes, stringify} from "vok/json";
+import * as Memory from "vok/memory";
+import * as Path from "vok/path";
+import * as Pty from "vok/pty";
+import {Listener, Stream, isWindows} from "vok/system";
+import * as Task from "vok/task";
+import * as Text from "vok/text";
+import {cleanSessionTitle, hostShell, launchedCommand, validSessionId} from "./engine.vok";
+import {bindEndpoint, launchDetachedScoped, probeEndpoint, validateSocketPath} from "./keeper.vok";
+import {
+    DEFAULT_SCROLLBACK_CAP, FRAME_CONTROL, FRAME_DATA, FRAME_INPUT, FRAME_RESIZE, RingBuffer, WireFrame,
+    decodeResizePayload, encodeDataPayload, encodeResizePayload, newRingBuffer, readFrame, writeFrame
+} from "./state.vok";
+
+const DEFAULT_EXITED_GRACE_MS: i64 = 60000;
+const HOLDER_SUB_CAP: i64 = 64;
+
+/** Launch specification for one per-session PTY holder process. */
+export type HolderSpec = { stateDir: string; id: string; cwd: string; cols: i64; rows: i64; title: string; manual: bool; argv: Vec<string>; scrollbackCap?: i64; exitedGraceMs?: i64; };
+/** Persisted metadata written beside a holder socket in `<stateDir>/s/<id>.json`. */
+export type HolderMeta = { id: string; holderPid: i64; childPid: i64; cwd: string; title: string; manual: bool; command: string; cols: i64; rows: i64; created: i64; alive: bool; exitCode: i64; };
+/** Live status snapshot returned by a holder `status` probe or `attach` welcome. */
+export type HolderStatus = { id: string; holderPid: i64; childPid: i64; alive: bool; exitCode: i64; cols: i64; rows: i64; seq: i64; rssBytes: i64; writerEpoch: i64; };
+type HolderEvent = { kind: "data"; seq: i64; chunk: bytes; } | { kind: "gap"; droppedTo: i64; } | { kind: "exit"; code: i64; };
+type ActiveWriter = { epoch: i64; stream: Stream; disposed: Task.Atomic; ch: Task.Channel<HolderEvent>; gapped: Ref<bool>; };
+/** Running per-session PTY holder server owning one PTY master and single-writer socket. */
+export type HolderServer = {
+    id: string; stateDir: string; socketPath: string; metaPath: string; listener: Listener; pty: Pty.PtyHandle;
+    ring: RingBuffer; cwd: string; title: string; manual: bool; command: string; created: i64;
+    cols: Ref<i64>; rows: Ref<i64>; alive: Ref<bool>; exitCode: Ref<i64>; exitedAt: Ref<i64>;
+    stopped: Ref<bool>; exitedGraceMs: i64; writerEpoch: Task.Atomic; activeWriter: Ref<Option<ActiveWriter>>; lock: Task.Channel<i64>;
+};
+/** Connected single-writer client handle to a running per-session PTY holder. */
+export type HolderConn = { stream: Stream; status: HolderStatus; truncated: bool; };
+
+function sep(): string { return isWindows() ? "\\" : "/"; }
+/** Private directory under STATE_DIR storing per-session holder sockets and metadata JSON files. */
+export function holderDir(stateDir: string): string { return `${stateDir.withoutSuffix("/").withoutSuffix("\\")}${sep()}s`; }
+/** Socket path for session ID under STATE_DIR (`<stateDir>/s/<id>.sock`). */
+export function holderSocketPath(stateDir: string, id: string): string { return `${holderDir(stateDir)}${sep()}${id}.sock`; }
+/** Metadata JSON path for session ID under STATE_DIR (`<stateDir>/s/<id>.json`). */
+export function holderMetaPath(stateDir: string, id: string): string { return `${holderDir(stateDir)}${sep()}${id}.json`; }
+function lockDo(lock: Task.Channel<i64>, fn: () => void): void { void Task.receive(lock); try { fn(); } finally { void Task.trySend(lock, 1); } }
+function withLock<T>(lock: Task.Channel<i64>, fn: () => T): T { void Task.receive(lock); try { return fn(); } finally { void Task.trySend(lock, 1); } }
+function sendJson(stream: Stream, payload: Json): bool { return writeFrame(stream, FRAME_CONTROL, utf8(stringify(payload))); }
+function disposeWriter(w: ActiveWriter): void { Task.close(w.ch); if (w.disposed.fetchAdd(1) === 0) { w.stream.dispose(); } }
+function clearWriter(srv: HolderServer, epoch: i64): void { lockDo(srv.lock, (): void => { if (Memory.load(srv.activeWriter)?.epoch === epoch) { Memory.store(srv.activeWriter, undefined); } }); }
+
+function statusJson(srv: HolderServer, extraKeys: Vec<string>, extraVals: Vec<Json>): Json {
+    return Json.object(
+        ["ok", "id", "holderPid", "childPid", "alive", "exitCode", "cols", "rows", ...extraKeys],
+        [Json.boolean(true), Json.string(srv.id), ofInteger(sys.processId()), ofInteger(Memory.load(srv.pty.pid)),
+         Json.boolean(Memory.load(srv.alive)), ofInteger(Memory.load(srv.exitCode)),
+         ofInteger(Memory.load(srv.cols)), ofInteger(Memory.load(srv.rows)), ...extraVals]
+    );
+}
+function writeMeta(srv: HolderServer): void {
+    const doc = statusJson(srv, ["cwd", "title", "manual", "command", "created"], [Json.string(srv.cwd), Json.string(srv.title), Json.boolean(srv.manual), Json.string(srv.command), ofInteger(srv.created)]);
+    try { void sys.replaceSecret(srv.metaPath, utf8(stringify(doc))); } catch {}
+}
+function parseStatus(j: Json): HolderStatus {
+    return { id: j.field("id").text(), holderPid: j.field("holderPid").integerOr(0), childPid: j.field("childPid").integerOr(-1), alive: j.field("alive").boolean(), exitCode: j.field("exitCode").integerOr(0), cols: j.field("cols").integerOr(100), rows: j.field("rows").integerOr(30), seq: j.field("seq").integerOr(0), rssBytes: j.field("rssBytes").integerOr(0), writerEpoch: j.field("writerEpoch").integerOr(0) };
+}
+/** Reads and parses one holder metadata JSON file at PATH, returning undefined when absent or invalid. */
+export function readHolderMeta(path: string): Option<HolderMeta> {
+    const raw = sys.readText(path).valueOr("");
+    if (raw.trim() === "") { return undefined; }
+    const j = parse(raw).valueOr({ kind: "null" });
+    const id = j.field("id").text().trim();
+    if (!validSessionId(id)) { return undefined; }
+    const st = parseStatus(j);
+    return { id, holderPid: st.holderPid, childPid: st.childPid, cwd: j.field("cwd").text(), title: j.field("title").text(), manual: j.field("manual").boolean(), command: j.field("command").text(), cols: st.cols, rows: st.rows, created: j.field("created").integerOr(0), alive: st.alive, exitCode: st.exitCode };
+}
+/** Lists all holder metadata records found in `<stateDir>/s/*.json`. */
+export function listHolderMetas(stateDir: string): Vec<HolderMeta> {
+    const dir = holderDir(stateDir);
+    if (!sys.exists(dir)) { return []; }
+    let out: Vec<HolderMeta> = [];
+    for (const e of sys.readDir(dir).valueOr([])) {
+        if (e.name.endsWith(".json")) { const m = readHolderMeta(`${dir}${sep()}${e.name}`); if (m !== undefined) { out.push(m!); } }
+    }
+    return out;
+}
+function pushEvent(w: ActiveWriter, ev: HolderEvent): void {
+    if (Task.trySend(w.ch, ev)) { if (ev.kind === "data") { Memory.store(w.gapped, false); } return; }
+    void Task.tryReceive(w.ch);
+    if (ev.kind === "data" && !Memory.load(w.gapped)) { Memory.store(w.gapped, true); void Task.trySend(w.ch, { kind: "gap", droppedTo: ev.seq }); }
+    else { void Task.trySend(w.ch, ev); }
+}
+function handleHolderClient(srv: HolderServer, stream: Stream): void {
+    const first = readFrame(stream);
+    if (first === undefined || first!.kind !== FRAME_CONTROL) { stream.dispose(); return; }
+    const req = parseBytes(first!.payload).valueOr({ kind: "null" });
+    const op = req.field("op").text();
+    if (op === "ping" || op === "status") {
+        const rss = sys.memoryOf(sys.processId()).maybe()?.residentBytes ?? 0;
+        void sendJson(stream, statusJson(srv, ["seq", "rssBytes", "writerEpoch"], [ofInteger(srv.ring.totalBytes()), ofInteger(rss), ofInteger(srv.writerEpoch.load())]));
+        stream.dispose(); return;
+    }
+    if (op === "close") { void sendJson(stream, Json.object(["ok"], [Json.boolean(true)])); stream.dispose(); stopHolder(srv, true); return; }
+    if (op !== "attach") { void sendJson(stream, Json.object(["ok", "error"], [Json.boolean(false), Json.string(`unknown op: ${op}`)])); stream.dispose(); return; }
+    const ch = Task.channel<HolderEvent>(HOLDER_SUB_CAP).lasting();
+    const myEpoch = srv.writerEpoch.fetchAdd(1) + 1;
+    const mine: ActiveWriter = { epoch: myEpoch, stream, disposed: Task.atomic(0), ch, gapped: Memory.create(false) };
+    const snap = withLock(srv.lock, () => {
+        const prev = Memory.load(srv.activeWriter); const replay = srv.ring.since(req.field("sinceSeq").integerOr(0));
+        Memory.store(srv.activeWriter, Option.some(mine));
+        return { prev, replay, alive: Memory.load(srv.alive), exitCode: Memory.load(srv.exitCode) };
+    });
+    if (snap.prev !== undefined) { disposeWriter(snap.prev!); }
+    const okHead = sendJson(stream, statusJson(srv, ["seq", "truncated", "writerEpoch"], [ofInteger(snap.replay.seq), Json.boolean(snap.replay.truncated), ofInteger(myEpoch)]));
+    if (!okHead || (snap.replay.data.length > 0 && !writeFrame(stream, FRAME_DATA, encodeDataPayload(snap.replay.seq, snap.replay.data)))) { clearWriter(srv, myEpoch); disposeWriter(mine); return; }
+    if (!snap.alive) { void sendJson(stream, Json.object(["event", "code"], [Json.string("exit"), ofInteger(snap.exitCode)])); clearWriter(srv, myEpoch); disposeWriter(mine); return; }
+    const pump = Task.spawn((): void => {
+        while (srv.writerEpoch.load() === myEpoch && !Memory.load(srv.stopped)) {
+            const evOpt = Task.receive(ch); if (evOpt === undefined || srv.writerEpoch.load() !== myEpoch) { break; }
+            const ev = evOpt!;
+            if (ev.kind === "data") { if (!writeFrame(stream, FRAME_DATA, encodeDataPayload(ev.seq, ev.chunk))) { break; } }
+            else if (ev.kind === "gap") { if (!sendJson(stream, Json.object(["event", "droppedTo"], [Json.string("gap"), ofInteger(ev.droppedTo)]))) { break; } }
+            else { void sendJson(stream, Json.object(["event", "code"], [Json.string("exit"), ofInteger(ev.code)])); break; }
+        }
+    });
+    try {
+        while (!Memory.load(srv.stopped) && srv.writerEpoch.load() === myEpoch) {
+            const fOpt = readFrame(stream); if (fOpt === undefined || srv.writerEpoch.load() !== myEpoch) { break; }
+            const f = fOpt!;
+            if (f.kind === FRAME_INPUT) { Pty.writePty(srv.pty, f.payload); }
+            else if (f.kind === FRAME_RESIZE) {
+                const sz = decodeResizePayload(f.payload);
+                if (sz !== undefined) { const c = Pty.clampCols(sz!.cols); const r = Pty.clampRows(sz!.rows); Memory.store(srv.cols, c); Memory.store(srv.rows, r); Pty.resizePty(srv.pty, c, r); writeMeta(srv); }
+            } else if (f.kind === FRAME_CONTROL) {
+                const msg = parseBytes(f.payload).valueOr({ kind: "null" }); const sub = msg.field("op").text();
+                if (sub === "signal") { void Pty.signalPty(srv.pty, msg.field("signal").integerOr(15)); }
+                else if (sub === "close") { stopHolder(srv, true); break; }
+            }
+        }
+    } finally { clearWriter(srv, myEpoch); disposeWriter(mine); void Task.ended(pump); }
+}
+
+/** Starts a per-session PTY holder server bound to `<stateDir>/s/<id>.sock` with atomic metadata JSON. */
+export function startHolder(spec: HolderSpec): HolderServer throws string {
+    const id = spec.id.trim();
+    if (!validSessionId(id)) { throw "holder: session id must be 1-63 of a-z 0-9 - _"; }
+    if (spec.stateDir.trim() === "") { throw "holder: stateDir is required"; }
+    const sock = holderSocketPath(spec.stateDir, id); const metaPath = holderMetaPath(spec.stateDir, id);
+    validateSocketPath(sock);
+    const cwd = spec.cwd.trim() !== "" ? sys.expandHome(spec.cwd.trim()) : sys.homeDirectory().valueOr(".");
+    if (spec.argv.length > 0 && sys.info(cwd).maybe()?.kind !== "directory") { throw `holder: cwd not found: ${cwd}`; }
+    const bound = bindEndpoint(sock);
+    const runCh = Task.channel<Pty.BgJob>(64).lasting();
+    void Task.spawn((): void => { while (true) { const j = Task.receive(runCh); if (j === undefined) { break; } const w = j!; void Task.spawn((): void => { w(); }); } });
+    const cols = Pty.clampCols(spec.cols); const rows = Pty.clampRows(spec.rows);
+    const shell = spec.argv.length > 0 ? [] : (hostShell("") ?? []);
+    const cmdName = spec.argv.length > 0 ? launchedCommand(spec.argv) : (shell.length > 0 ? Path.basename(shell[0]) : Pty.defaultShellCmd());
+    const cleanTitle = cleanSessionTitle(spec.title);
+    const lock = Task.channel<i64>(1).lasting(); void Task.send(lock, 1);
+    const ring = newRingBuffer(spec.scrollbackCap ?? DEFAULT_SCROLLBACK_CAP);
+    const aliveRef = Memory.create(true); const exitCodeRef = Memory.create(0); const exitedAtRef = Memory.create(0);
+    const activeWriter = Memory.create<Option<ActiveWriter>>(undefined); const srvRef = Memory.create<Option<HolderServer>>(undefined);
+    const ptyOpt = Pty.openPty(
+        cwd, cols, rows,
+        (chunk: bytes): void => { if (chunk.length > 0) { lockDo(lock, (): void => { const seq = ring.append(chunk); const w = Memory.load(activeWriter); if (w !== undefined) { pushEvent(w!, { kind: "data", seq, chunk }); } }); } },
+        (code: i64): void => { lockDo(lock, (): void => { Memory.store(aliveRef, false); Memory.store(exitCodeRef, code); Memory.store(exitedAtRef, Task.now()); const s = Memory.load(srvRef); if (s !== undefined) { writeMeta(s!); } const w = Memory.load(activeWriter); if (w !== undefined) { pushEvent(w!, { kind: "exit", code }); } }); },
+        (work: Pty.BgJob): bool => Task.trySend(runCh, work), spec.argv, shell
+    );
+    if (ptyOpt === undefined) { bound.listener.dispose(); try { void sys.unlink(sock); } catch {} throw spec.argv.length > 0 ? `holder: failed to start ${spec.argv[0]}` : "holder: failed to start shell"; }
+    const srv: HolderServer = {
+        id, stateDir: spec.stateDir, socketPath: sock, metaPath, listener: bound.listener, pty: ptyOpt!, ring, cwd,
+        title: cleanTitle !== "" ? cleanTitle : cmdName, manual: spec.manual, command: cmdName, created: sys.time() / 1000,
+        cols: Memory.create(cols), rows: Memory.create(rows), alive: aliveRef, exitCode: exitCodeRef, exitedAt: exitedAtRef,
+        stopped: Memory.create(false), exitedGraceMs: spec.exitedGraceMs ?? DEFAULT_EXITED_GRACE_MS,
+        writerEpoch: Task.atomic(0), activeWriter, lock
+    };
+    lockDo(lock, (): void => { Memory.store(srvRef, Option.some(srv)); writeMeta(srv); });
+    void Task.spawn((): void => { while (!Memory.load(srv.stopped)) { let conn: Option<Stream> = undefined; try { conn = srv.listener.accept(); } catch { break; } if (conn !== undefined) { const c = conn!; void Task.spawn((): void => { handleHolderClient(srv, c); }); } } });
+    return srv;
+}
+
+/** Stops SRV's listener and optionally terminates the held PTY and removes its socket/meta files. Idempotent. */
+export function stopHolder(srv: HolderServer, killChild: bool = true): void {
+    let wasStopped = false;
+    void Memory.update(srv.stopped, (v: mut bool): bool => { wasStopped = v; v = true; return true; });
+    if (!wasStopped) { srv.listener.dispose(); }
+    const prev = withLock(srv.lock, (): Option<ActiveWriter> => { const w = Memory.load(srv.activeWriter); Memory.store(srv.activeWriter, undefined); return w; });
+    if (prev !== undefined) { disposeWriter(prev!); }
+    if (killChild) { Pty.closePty(srv.pty); Memory.store(srv.alive, false); try { void sys.unlink(srv.socketPath); } catch {} try { void sys.unlink(srv.metaPath); } catch {} }
+}
+
+/** Runs one per-session PTY holder in the foreground until closed or exited past its grace window. */
+export function serveHolderForever(spec: HolderSpec): i64 {
+    let srvOpt: Option<HolderServer> = undefined;
+    try { srvOpt = startHolder(spec); } catch (why) { sys.printError(why); return 1; }
+    const srv = srvOpt!;
+    while (!Memory.load(srv.stopped)) {
+        Task.sleep(200);
+        if (Memory.load(srv.stopped) || !sys.exists(srv.stateDir)) { stopHolder(srv, true); break; }
+        if (!Memory.load(srv.alive) && Memory.load(srv.activeWriter) === undefined) { const ex = Memory.load(srv.exitedAt); if (ex > 0 && Task.now() - ex >= srv.exitedGraceMs) { stopHolder(srv, true); break; } }
+    }
+    return 0;
+}
+
+function holderRpc(socketPath: string, req: Json): Option<Json> {
+    if (!isWindows() && !sys.exists(socketPath)) { return undefined; }
+    let sOpt: Option<Stream> = undefined; try { sOpt = sys.connectUnix(socketPath); } catch { return undefined; }
+    const s = sOpt!;
+    try {
+        if (!sendJson(s, req)) { return undefined; }
+        const f = readFrame(s); if (f === undefined || f!.kind !== FRAME_CONTROL) { return undefined; }
+        const j = parseBytes(f!.payload); return j.field("ok").boolean() ? j : undefined;
+    } catch { return undefined; } finally { s.dispose(); }
+}
+/** Queries a holder's live status without disturbing any active writer; returns undefined if dead/unreachable. */
+export function holderStatus(socketPath: string): Option<HolderStatus> { const j = holderRpc(socketPath, Json.object(["op"], [Json.string("status")])); return j === undefined ? undefined : parseStatus(j!); }
+/** Terminates a live holder (and its child PTY if still running) via a control `close` request. */
+export function closeHolder(socketPath: string): bool { return holderRpc(socketPath, Json.object(["op"], [Json.string("close")])) !== undefined; }
+/** Attaches to a live holder as its sole active writer (evicting any prior writer) and requests replay from SINCE_SEQ. */
+export function connectHolder(socketPath: string, sinceSeq: i64 = 0): HolderConn throws string {
+    let s: Stream; try { s = sys.connectUnix(socketPath); } catch (e) { throw `holder: connect ${socketPath}: ${e.message()}`; }
+    try {
+        if (!sendJson(s, Json.object(["op", "sinceSeq"], [Json.string("attach"), ofInteger(sinceSeq)]))) { throw `holder: attach write failed for ${socketPath}`; }
+        const f = readFrame(s); if (f === undefined || f!.kind !== FRAME_CONTROL) { throw `holder: attach reply missing for ${socketPath}`; }
+        const j = parseBytes(f!.payload); if (!j.field("ok").boolean()) { throw `holder: ${j.field("error").text()}`; }
+        return { stream: s, status: parseStatus(j), truncated: j.field("truncated").boolean() };
+    } catch (why) { s.dispose(); throw why; }
+}
+/** Writes raw input bytes to the held PTY. */
+export function HolderConn.writeInput(self: HolderConn, data: bytes): bool { return writeFrame(self.stream, FRAME_INPUT, data); }
+/** Resizes the held PTY window. */
+export function HolderConn.resize(self: HolderConn, cols: i64, rows: i64): bool { return writeFrame(self.stream, FRAME_RESIZE, encodeResizePayload(cols, rows)); }
+/** Sends POSIX signal SIG to the held PTY process group. */
+export function HolderConn.signal(self: HolderConn, sig: i64): bool { return sendJson(self.stream, Json.object(["op", "signal"], [Json.string("signal"), ofInteger(sig)])); }
+/** Instructs the holder to terminate its child PTY and shut down. */
+export function HolderConn.closeRemote(self: HolderConn): bool { return sendJson(self.stream, Json.object(["op"], [Json.string("close")])); }
+/** Reads the next wire frame from the holder stream. */
+export function HolderConn.readFrame(self: HolderConn): Option<WireFrame> { return readFrame(self.stream); }
+/** Closes this client connection without affecting the holder or its child PTY. */
+export function HolderConn.dispose(self: HolderConn): void { self.stream.dispose(); }
+/** Encodes SPEC as base64 JSON for lossless CLI handoff via `--spec-b64`. */
+export function encodeHolderSpec(spec: HolderSpec): string {
+    return Text.base64Encode(utf8(stringify(Json.object(
+        ["stateDir", "id", "cwd", "cols", "rows", "title", "manual", "argv", "scrollbackCap", "exitedGraceMs"],
+        [Json.string(spec.stateDir), Json.string(spec.id), Json.string(spec.cwd), ofInteger(spec.cols), ofInteger(spec.rows),
+         Json.string(spec.title), Json.boolean(spec.manual), { kind: "array", items: spec.argv.map((a): Json => Json.string(a)) },
+         ofInteger(spec.scrollbackCap ?? DEFAULT_SCROLLBACK_CAP), ofInteger(spec.exitedGraceMs ?? DEFAULT_EXITED_GRACE_MS)]
+    ))));
+}
+/** Decodes a base64 JSON holder spec previously encoded with `encodeHolderSpec`. */
+export function decodeHolderSpec(rawB64: string): HolderSpec throws string {
+    const decoded = Text.base64Decode(rawB64.trim());
+    if (decoded === undefined) { throw "holder: invalid base64 --spec-b64"; }
+    const d = parseBytes(decoded!).valueOr({ kind: "null" });
+    if (d.kind !== "object") { throw "holder: invalid JSON in --spec-b64"; }
+    return { stateDir: d.field("stateDir").text(), id: d.field("id").text(), cwd: d.field("cwd").text(), cols: d.field("cols").integerOr(100), rows: d.field("rows").integerOr(30), title: d.field("title").text(), manual: d.field("manual").boolean(), argv: d.field("argv").texts(), scrollbackCap: d.field("scrollbackCap").integerOr(DEFAULT_SCROLLBACK_CAP), exitedGraceMs: d.field("exitedGraceMs").integerOr(DEFAULT_EXITED_GRACE_MS) };
+}
+/** Spawns a detached per-session holder process (isolated in its own systemd scope on Linux) and waits until live. */
+export function spawnDetachedHolder(launchBin: string, launchArgs: Vec<string>, spec: HolderSpec, waitMs: i64 = 5000): HolderMeta throws string {
+    const id = spec.id.trim(); if (!validSessionId(id)) { throw "holder: session id must be 1-63 of a-z 0-9 - _"; }
+    const sock = holderSocketPath(spec.stateDir, id); const metaPath = holderMetaPath(spec.stateDir, id);
+    validateSocketPath(sock);
+    if (probeEndpoint(sock) !== "live") {
+        if (launchBin.trim() === "") { throw `holder: launchBin is empty for ${sock}`; }
+        launchDetachedScoped(launchBin, launchArgs.concat(["--spec-b64", encodeHolderSpec(spec)]), sock, "vok-holder", waitMs);
+    }
+    const deadline = Task.now() + (waitMs > 0 ? waitMs : 5000);
+    while (Task.now() <= deadline) { const m = readHolderMeta(metaPath); if (m !== undefined && holderStatus(sock) !== undefined) { return m!; } Task.sleep(25); }
+    throw `holder: metadata missing at ${metaPath}`;
+}
+/** CLI options shared by `tools/crew/hold.vok`. */
+export function holderCliOptions(): Vec<Cli.Opt> { return [Cli.text("spec-b64", "Base64-encoded JSON holder specification.", { hidden: true })]; }
+/** Runs `serveHolderForever` from a parsed `Cli.Context` using `holderCliOptions`. */
+export function holdFromCli(ctx: Cli.Context): i64 {
+    const raw = ctx.text("spec-b64");
+    if (raw.trim() === "") { sys.printError("holder: --spec-b64 is required"); return 2; }
+    try { return serveHolderForever(decodeHolderSpec(raw)); } catch (why) { sys.printError(why); return 2; }
+}
