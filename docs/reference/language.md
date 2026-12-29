@@ -1616,7 +1616,7 @@ coefficient row of `parity`.
   standard input and output: `writePipe`, `closePipeStdin`, `signalPipe`, `closePipe`.
 - `openPtyPair()` gives the two descriptors of a new pair without a program (Linux only; -1 elsewhere), and
   `setWindowSize` sets the size of one.
-- A terminal must outlive the program that opened it? `vok tools/crew/keeper.vok` holds terminals and pipe programs behind
+- A terminal must outlive the program that opened it? `vok crew keeper serve` holds terminals and pipe programs behind
   a socket of the user, and `@vok/ai/crew/keeper/keeper` is its client.
 
 ### `vok/terminal`

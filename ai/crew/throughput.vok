@@ -1,0 +1,1170 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Per-model and per-account landed results (commits + closed items minus reverts and red tests)
+// over 24h and 7d, rates per million tokens and per hour, explicit unmeasured markers, and
+// grounded worker-count + model recommendations from existing local and repo records.
+import * as Git from "vok/git";
+import * as Json from "vok/json";
+import * as Path from "vok/path";
+import {Stdio, spawnOptions} from "vok/system";
+import * as Text from "vok/text";
+import * as Time from "vok/time";
+import {MILLISECONDS_PER_DAY as DAY, MILLISECONDS_PER_HOUR as HOUR, MILLISECONDS_PER_MINUTE as MINUTE} from "vok/time";
+import {CrewConfig} from "./config.vok";
+import {ClosedItem} from "./model.vok";
+import {closedItemWindows, overlapMs, sessionEndMs} from "./stats.vok";
+import {canonicalDir} from "./store.vok";
+import {matchWorkerDir, SessionUsage, WorkerDirEntry, workerDirEntries} from "./tokens.vok";
+import {parseIsoMs} from "./works.vok";
+
+const MIN_PROVEN_COMMITS: i64 = 10;
+const MIN_PROVEN_CLOSED: i64 = 5;
+const MIN_PROVEN_WITH_COMMITS_CLOSED: i64 = 2;
+const MATCH_TOLERANCE_MS: i64 = 5 * MINUTE;
+const MATCH_FALLBACK_MS: i64 = 30 * MINUTE;
+const GIT_TIMEOUT_MS: i64 = 10000;
+
+export type RepoRef = {
+    name: string;
+    dir: string;
+};
+
+export type CommitRecord = {
+    repo: string;
+    sha: string;
+    authorAt: i64;
+    commitAt: i64;
+    team: string;
+    subject: string;
+    isRevert: bool;
+    revertedShas: Vec<string>;
+};
+
+export type RedRunRecord = {
+    workflow: string;
+    runId: string;
+    sha: string;
+    at: i64;
+    conclusion: "success" | "failure" | "timed_out";
+    failedTests: Vec<string>;
+};
+
+export type CiRunsOut = {
+    runs: Vec<RedRunRecord>;
+    ok: bool;
+};
+
+export type RedBreak = {
+    workflow: string;
+    runId: string;
+    prevGreenSha: string;
+    failSha: string;
+    at: i64;
+    rangeShas: Vec<string>;
+};
+
+export type ThroughputRow = {
+    key: string;
+    commits: i64;
+    reverts: i64;
+    redTests: i64;
+    netCommits: i64;
+    closedItems: i64;
+    tokensM: f64;
+    activeHours: f64;
+    netPerMtok: Option<f64>;
+    netPerWallHour: f64;
+    netPerActiveHour: Option<f64>;
+    closedPerMtok: Option<f64>;
+    closedPerActiveHour: Option<f64>;
+    sampleStatus: "measured" | "low-sample" | "no-commits";
+};
+
+export type ConcurrencyBucket = {
+    label: string;
+    hours: i64;
+    commits: i64;
+    workerHours: i64;
+    tokensM: f64;
+    commitsPerHour: f64;
+    commitsPerWorkerHour: f64;
+    commitsPerMtok: Option<f64>;
+};
+
+export type WindowThroughput = {
+    label: string;
+    windowHours: f64;
+    totalCommits: i64;
+    attributedCommits: i64;
+    unattributedCommits: i64;
+    totalReverts: i64;
+    unattributedReverts: i64;
+    totalRedBreaks: i64;
+    attributedRedBreaks: i64;
+    unattributedRedBreaks: i64;
+    totalClosed: i64;
+    attributedClosed: i64;
+    unattributedClosed: i64;
+    excludedTokensM: f64;
+    byModel: Vec<ThroughputRow>;
+    byAccount: Vec<ThroughputRow>;
+    concurrency: Vec<ConcurrencyBucket>;
+    notMeasured: Vec<string>;
+};
+
+export type Recommendation = {
+    recommendedModels: Vec<string>;
+    recommendedWorkers: string;
+    summary: string;
+    caveats: Vec<string>;
+};
+
+export type ThroughputReport = {
+    generatedAt: i64;
+    repos: Vec<string>;
+    windows: Vec<WindowThroughput>;
+    recommendation: Recommendation;
+};
+
+type Interval = { lo: i64; hi: i64; };
+
+/** Extracts 7..40 hex commit SHAs referenced by `This reverts commit <sha>` in a commit body. */
+export function extractRevertedShas(body: string): Vec<string> {
+    const marker = "This reverts commit ";
+    let out: Vec<string> = [];
+    let pos: i64 = 0;
+    const raw = utf8(body);
+    while (pos < body.byteLength) {
+        const rest = body.byteSlice(pos, body.byteLength);
+        const found = rest.byteIndexOf(marker);
+        if (found < 0) break;
+        const start = pos + found + marker.byteLength;
+        let end = start;
+        while (end < raw.length && end - start < 40 && Text.digitValue(u64(raw[end]), 16) >= 0) end += 1;
+        if (end - start >= 7) {
+            const sha = body.byteSlice(start, end).toLowerCase();
+            if (!out.includes(sha)) out.push(sha);
+        }
+        pos = end > start ? end : start;
+    }
+    return out;
+}
+
+function isRevertCommit(subject: string, revertedShas: Vec<string>): bool {
+    if (revertedShas.length > 0) return true;
+    const low = subject.trim().toLowerCase();
+    return low.startsWith("revert ") || low.startsWith("revert:") || low.startsWith('revert"');
+}
+
+/** Parses `\x1e`-delimited, `\x1f`-fielded git log output (`%H %at %ct %s %trailer %b %note`). */
+export function parseGitLog(repoName: string, raw: string, resolveTeam: (name: string) => string): Vec<CommitRecord> {
+    let out: Vec<CommitRecord> = [];
+    for (const chunk of raw.split("\u001e")) {
+        const rec = chunk.trim();
+        if (rec === "") continue;
+        const parts = rec.split("\u001f");
+        if (parts.length < 7) continue;
+        const sha = parts[0].trim().toLowerCase();
+        const atSec = Text.parseI64(parts[1].trim()).valueOr(0);
+        const ctSec = Text.parseI64(parts[2].trim()).valueOr(0);
+        if (sha === "" || ctSec <= 0) continue;
+        const subject = parts[3].trim();
+        const trailer = parts[4].trim();
+        const body = parts[5];
+        const noteRaw = parts[6].trim();
+        const noteLine = noteRaw !== "" && noteRaw !== "END" ? noteRaw.split("\n")[0].trim() : "";
+        const trailerTeam = trailer !== "" ? trailer.split(",")[0].trim() : "";
+        const rawTeam = noteLine !== "" ? noteLine : trailerTeam;
+        const team = rawTeam !== "" ? resolveTeam(rawTeam) : "";
+        const revertedShas = extractRevertedShas(body);
+        const isRevert = isRevertCommit(subject, revertedShas);
+        out.push({
+            repo: repoName,
+            sha,
+            authorAt: (atSec > 0 ? atSec : ctSec) * 1000,
+            commitAt: ctSec * 1000,
+            team,
+            subject,
+            isRevert,
+            revertedShas,
+        });
+    }
+    return out;
+}
+
+/** Parses GitHub Actions workflow_runs JSON into completed RedRunRecords (ignoring cancelled/in-progress). */
+export function parseCiRunsJson(
+    workflow: string,
+    rawJson: string,
+    readFailedTests: Option<(runId: string) => Vec<string>> = undefined,
+): Vec<RedRunRecord> {
+    const doc = Json.parse(rawJson).valueOr({ kind: "null" });
+    if (doc.kind !== "object") return [];
+    let out: Vec<RedRunRecord> = [];
+    for (const run of doc.field("workflow_runs").list()) {
+        const rawConcl = run.field("conclusion").text().trim().toLowerCase();
+        if (rawConcl !== "success" && rawConcl !== "failure" && rawConcl !== "timed_out") continue;
+        const conclusion: "success" | "failure" | "timed_out" =
+            rawConcl === "success" ? "success" : (rawConcl === "timed_out" ? "timed_out" : "failure");
+        const idNum = run.field("id").integer();
+        const runId = idNum > 0 ? `${idNum}` : run.field("id").text().trim();
+        const sha = run.field("head_sha").text().trim().toLowerCase();
+        const at = parseIsoMs(run.field("created_at").text());
+        if (sha === "" || at <= 0) continue;
+        const failedTests = conclusion !== "success" && readFailedTests !== undefined && runId !== ""
+            ? readFailedTests!(runId)
+            : [];
+        out.push({ workflow, runId, sha, at, conclusion, failedTests });
+    }
+    return out;
+}
+
+function shaMatches(full: string, target: string): bool {
+    if (full === target) return true;
+    if (target.byteLength >= 7 && full.startsWith(target)) return true;
+    if (full.byteLength >= 7 && target.startsWith(full)) return true;
+    return false;
+}
+
+function findCommitIndex(ordered: Vec<CommitRecord>, sha: string): i64 {
+    if (sha === "") return -1;
+    for (let i: i64 = 0; i < ordered.length; i += 1) {
+        if (shaMatches(ordered[i].sha, sha)) return i;
+    }
+    return -1;
+}
+
+/** Detects distinct red-test break events (green->red transitions or newly failing tests) and their causal commit ranges. */
+export function detectRedBreaks(runs: Vec<RedRunRecord>, commits: Vec<CommitRecord>): Vec<RedBreak> {
+    if (runs.length === 0) return [];
+    const orderedCommits = commits.filter(c => !c.isRevert)
+        .toSorted((a, b) => a.commitAt < b.commitAt ? -1 : a.commitAt > b.commitAt ? 1 : 0);
+
+    let byWorkflow = new Map<string, Vec<RedRunRecord>>();
+    for (const r of runs) {
+        let list = byWorkflow.get(r.workflow) ?? [];
+        list.push(r);
+        byWorkflow.set(r.workflow, list);
+    }
+
+    let out: Vec<RedBreak> = [];
+    for (const [wf, list] of byWorkflow.entries()) {
+        const sorted = list.toSorted((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0));
+        let prevGreenSha = "";
+        let prevRunSha = "";
+        let prevWasRed = false;
+        let prevFailed = new Set<string>();
+        for (const r of sorted) {
+            if (r.conclusion === "success") {
+                prevGreenSha = r.sha;
+                prevRunSha = r.sha;
+                prevWasRed = false;
+                prevFailed = new Set<string>();
+                continue;
+            }
+            let isNewBreak = false;
+            let rangeStartSha = "";
+            if (!prevWasRed && prevGreenSha !== "") {
+                isNewBreak = true;
+                rangeStartSha = prevGreenSha;
+            } else if (prevWasRed && r.failedTests.length > 0 && prevFailed.size > 0) {
+                if (r.failedTests.some(t => !prevFailed.has(t))) {
+                    isNewBreak = true;
+                    rangeStartSha = prevRunSha;
+                }
+            }
+            if (isNewBreak) {
+                const startIdx = findCommitIndex(orderedCommits, rangeStartSha);
+                const endIdx = findCommitIndex(orderedCommits, r.sha);
+                let rangeShas: Vec<string> = [];
+                if (startIdx >= 0 && endIdx > startIdx) {
+                    for (let k = startIdx + 1; k <= endIdx; k += 1) {
+                        rangeShas.push(orderedCommits[k].sha);
+                    }
+                }
+                out.push({
+                    workflow: wf,
+                    runId: r.runId,
+                    prevGreenSha: rangeStartSha,
+                    failSha: r.sha,
+                    at: r.at,
+                    rangeShas,
+                });
+            }
+            prevWasRed = true;
+            prevRunSha = r.sha;
+            for (const t of r.failedTests) prevFailed.add(t);
+        }
+    }
+    return out.toSorted((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : 0);
+}
+
+function accountKeyOf(s: SessionUsage): string {
+    return s.scope !== "" ? `${s.account}/${s.scope}` : s.account;
+}
+
+function modelKeyOf(s: SessionUsage): string {
+    const m = s.model.trim();
+    return m !== "" && m !== "<synthetic>" ? m : "unknown";
+}
+
+function mergedDurationMs(ivs: Vec<Interval>): i64 {
+    if (ivs.length === 0) return 0;
+    const sorted = ivs.toSorted((a, b) => a.lo < b.lo ? -1 : a.lo > b.lo ? 1 : (a.hi < b.hi ? -1 : a.hi > b.hi ? 1 : 0));
+    let total: i64 = 0;
+    let curLo = sorted[0].lo;
+    let curHi = sorted[0].hi;
+    for (let i: i64 = 1; i < sorted.length; i += 1) {
+        if (sorted[i].lo <= curHi) {
+            if (sorted[i].hi > curHi) curHi = sorted[i].hi;
+        } else {
+            total += curHi - curLo;
+            curLo = sorted[i].lo;
+            curHi = sorted[i].hi;
+        }
+    }
+    return total + (curHi - curLo);
+}
+
+function resolveDirTeam(
+    dir: string,
+    workerDirs: Vec<WorkerDirEntry>,
+    teamsRootRaw: string,
+    teamsRootCanon: string,
+): string {
+    const matched = matchWorkerDir(dir, workerDirs);
+    if (matched !== "") return matched;
+    const raw = dir.withoutSuffix("/");
+    if (raw === "") return "";
+    const canon = canonicalDir(raw);
+    if (teamsRootCanon !== "" && canon.startsWith(`${teamsRootCanon}/`)) {
+        return canon.byteSlice(teamsRootCanon.byteLength + 1, canon.byteLength).split("/")[0];
+    }
+    if (teamsRootRaw !== "" && raw.startsWith(`${teamsRootRaw}/`)) {
+        const name = raw.byteSlice(teamsRootRaw.byteLength + 1, raw.byteLength).split("/")[0];
+        if (name !== "") {
+            const p = `${teamsRootRaw}/${name}`;
+            const rp = sys.realPath(p).valueOr("");
+            if (rp !== "" && Path.dirname(rp.withoutSuffix("/")) === teamsRootCanon) {
+                return Path.basename(rp.withoutSuffix("/"));
+            }
+            return name;
+        }
+    }
+    return "";
+}
+
+function matchDominantSession(cands: Vec<SessionUsage>, authorAt: i64, commitAt: i64): Option<SessionUsage> {
+    if (cands.length === 0) return undefined;
+    const times: Vec<i64> = authorAt === commitAt ? [authorAt] : [authorAt, commitAt];
+    for (const t of times) {
+        let best: Option<SessionUsage> = undefined;
+        let bestTok: i64 = -1;
+        for (const s of cands) {
+            if (t < s.startedAt - MATCH_TOLERANCE_MS || t > sessionEndMs(s) + MATCH_TOLERANCE_MS) continue;
+            const tok = s.inputTokens + s.outputTokens;
+            if (best === undefined || tok > bestTok || (tok === bestTok && s.calls > best!.calls) || (tok === bestTok && s.calls === best!.calls && s.endedAt > best!.endedAt)) {
+                best = s;
+                bestTok = tok;
+            }
+        }
+        if (best !== undefined) return best;
+    }
+    for (const t of times) {
+        let best: Option<SessionUsage> = undefined;
+        let bestTok: i64 = -1;
+        let bestGap: i64 = MATCH_FALLBACK_MS + 1;
+        for (const s of cands) {
+            const gap = t - sessionEndMs(s);
+            if (gap < 0 || gap > MATCH_FALLBACK_MS) continue;
+            const tok = s.inputTokens + s.outputTokens;
+            if (best === undefined || tok > bestTok || (tok === bestTok && gap < bestGap)) {
+                best = s;
+                bestTok = tok;
+                bestGap = gap;
+            }
+        }
+        if (best !== undefined) return best;
+    }
+    return undefined;
+}
+
+function configuredAccountKeys(config: CrewConfig): Vec<string> {
+    let keys: Vec<string> = [];
+    for (const e of config.engines) {
+        const k = e.engine.scope !== "" ? `${e.engine.account}/${e.engine.scope}` : e.engine.account;
+        if (k !== "" && !keys.includes(k)) keys.push(k);
+    }
+    for (const a of config.accounts) {
+        if (!keys.some(k => k === a.name || k.startsWith(`${a.name}/`))) keys.push(a.name);
+    }
+    return keys.toSorted((a, b) => a < b ? -1 : a > b ? 1 : 0);
+}
+
+function buildRows(
+    keys: Vec<string>,
+    commitsMap: Map<string, i64>,
+    revertsMap: Map<string, i64>,
+    redsMap: Map<string, i64>,
+    closedMap: Map<string, i64>,
+    tokensMap: Map<string, f64>,
+    ivsByKeyTeam: Map<string, Map<string, Vec<Interval>>>,
+    windowHours: f64,
+): Vec<ThroughputRow> {
+    let rows: Vec<ThroughputRow> = [];
+    for (const key of keys) {
+        const commits = commitsMap.get(key) ?? 0;
+        const reverts = revertsMap.get(key) ?? 0;
+        const redTests = redsMap.get(key) ?? 0;
+        const netCommits = commits - reverts - redTests;
+        const closedItems = closedMap.get(key) ?? 0;
+        const tokensM = (tokensMap.get(key) ?? 0.0) / 1000000.0;
+        let actMs: i64 = 0;
+        const byT = ivsByKeyTeam.get(key);
+        if (byT !== undefined) {
+            for (const ivs of byT!.values()) actMs += mergedDurationMs(ivs);
+        }
+        const activeHours = f64(actMs) / f64(HOUR);
+        if (commits === 0 && reverts === 0 && redTests === 0 && closedItems === 0 && tokensM < 0.05) continue;
+        const sampleStatus: "measured" | "low-sample" | "no-commits" =
+            commits === 0 && closedItems === 0 ? "no-commits"
+                : (((commits >= MIN_PROVEN_COMMITS && closedItems >= MIN_PROVEN_WITH_COMMITS_CLOSED) || closedItems >= MIN_PROVEN_CLOSED) ? "measured" : "low-sample");
+        rows.push({
+            key,
+            commits,
+            reverts,
+            redTests,
+            netCommits,
+            closedItems,
+            tokensM,
+            activeHours,
+            netPerMtok: tokensM > 0.001 ? Option.some(f64(netCommits) / tokensM) : undefined,
+            netPerWallHour: windowHours > 0.0 ? f64(netCommits) / windowHours : 0.0,
+            netPerActiveHour: activeHours > 0.01 ? Option.some(f64(netCommits) / activeHours) : undefined,
+            closedPerMtok: tokensM > 0.001 ? Option.some(f64(closedItems) / tokensM) : undefined,
+            closedPerActiveHour: activeHours > 0.01 ? Option.some(f64(closedItems) / activeHours) : undefined,
+            sampleStatus,
+        });
+    }
+    return rows.toSorted((a, b) =>
+        a.netCommits > b.netCommits ? -1
+            : a.netCommits < b.netCommits ? 1
+                : a.closedItems > b.closedItems ? -1
+                    : a.closedItems < b.closedItems ? 1
+                        : a.tokensM > b.tokensM ? -1
+                            : a.tokensM < b.tokensM ? 1
+                                : (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+}
+
+function buildConcurrency(
+    sessions: Vec<{ team: string; usage: SessionUsage; }>,
+    attributedCommitTimes: Vec<i64>,
+    winStart: i64,
+    now: i64,
+): Vec<ConcurrencyBucket> {
+    const numHours = Math.maxI64(1, (now - winStart) / HOUR);
+    const labels: Vec<string> = ["1-4", "5-10", "11-16", "17+"];
+    let hrs = new Map<string, i64>();
+    let cms = new Map<string, i64>();
+    let whs = new Map<string, i64>();
+    let toks = new Map<string, f64>();
+    for (const l of labels) { hrs.set(l, 0); cms.set(l, 0); whs.set(l, 0); toks.set(l, 0.0); }
+
+    for (let h: i64 = 0; h < numHours; h += 1) {
+        const h0 = winStart + h * HOUR;
+        const h1 = Math.minI64(now, h0 + HOUR);
+        let activeTeams = new Set<string>();
+        let hTok = 0.0;
+        for (const item of sessions) {
+            if (item.team === "") continue;
+            const s = item.usage;
+            const sEnd = sessionEndMs(s);
+            const ov = overlapMs(s.startedAt, sEnd, h0, h1);
+            if (ov <= 0) continue;
+            activeTeams.add(item.team);
+            const dur = Math.maxI64(1, sEnd - s.startedAt);
+            hTok += f64(s.inputTokens + s.outputTokens) * (f64(ov) / f64(dur));
+        }
+        const nW = activeTeams.size;
+        if (nW === 0) continue;
+        let hCm: i64 = 0;
+        for (const ct of attributedCommitTimes) {
+            if (ct >= h0 && ct < h1) hCm += 1;
+        }
+        const bucket = nW <= 4 ? "1-4" : (nW <= 10 ? "5-10" : (nW <= 16 ? "11-16" : "17+"));
+        hrs.set(bucket, (hrs.get(bucket) ?? 0) + 1);
+        cms.set(bucket, (cms.get(bucket) ?? 0) + hCm);
+        whs.set(bucket, (whs.get(bucket) ?? 0) + nW);
+        toks.set(bucket, (toks.get(bucket) ?? 0.0) + hTok / 1000000.0);
+    }
+
+    let out: Vec<ConcurrencyBucket> = [];
+    for (const l of labels) {
+        const hCount = hrs.get(l) ?? 0;
+        if (hCount === 0) continue;
+        const c = cms.get(l) ?? 0;
+        const wh = whs.get(l) ?? 0;
+        const tm = toks.get(l) ?? 0.0;
+        out.push({
+            label: l,
+            hours: hCount,
+            commits: c,
+            workerHours: wh,
+            tokensM: tm,
+            commitsPerHour: f64(c) / f64(hCount),
+            commitsPerWorkerHour: wh > 0 ? f64(c) / f64(wh) : 0.0,
+            commitsPerMtok: tm > 0.001 ? Option.some(f64(c) / tm) : undefined,
+        });
+    }
+    return out;
+}
+
+type CommitTally = {
+    totalCommits: i64;
+    attributedCommits: i64;
+    unattributedCommits: i64;
+    totalReverts: i64;
+    unattributedReverts: i64;
+    attributedCommitTimes: Vec<i64>;
+    modelCommits: Map<string, i64>;
+    acctCommits: Map<string, i64>;
+    modelReverts: Map<string, i64>;
+    acctReverts: Map<string, i64>;
+};
+
+type RedTally = {
+    totalRedBreaks: i64;
+    attributedRedBreaks: i64;
+    unattributedRedBreaks: i64;
+    modelReds: Map<string, i64>;
+    acctReds: Map<string, i64>;
+};
+
+type ClosedTally = {
+    totalClosed: i64;
+    attributedClosed: i64;
+    unattributedClosed: i64;
+    earliestClosed: i64;
+    modelClosed: Map<string, i64>;
+    acctClosed: Map<string, i64>;
+};
+
+function tallyWindowCommits(
+    allCommits: Vec<CommitRecord>,
+    commitSessionBySha: Map<string, SessionUsage>,
+    winStart: i64,
+    now: i64,
+    modelKeys: mut Set<string>,
+    accountKeys: mut Set<string>,
+): CommitTally {
+    let modelCommits = new Map<string, i64>();
+    let acctCommits = new Map<string, i64>();
+    let modelReverts = new Map<string, i64>();
+    let acctReverts = new Map<string, i64>();
+    let totalCommits: i64 = 0;
+    let attributedCommits: i64 = 0;
+    let unattributedCommits: i64 = 0;
+    let totalReverts: i64 = 0;
+    let unattributedReverts: i64 = 0;
+    let attributedCommitTimes: Vec<i64> = [];
+
+    for (const c of allCommits) {
+        if (c.commitAt < winStart || c.commitAt > now) continue;
+        if (c.isRevert) {
+            totalReverts += 1;
+            let blamed = false;
+            for (const targetSha of c.revertedShas) {
+                let targetSess: Option<SessionUsage> = commitSessionBySha.get(targetSha);
+                if (targetSess === undefined) {
+                    for (const [kSha, val] of commitSessionBySha.entries()) {
+                        if (shaMatches(kSha, targetSha)) { targetSess = val; break; }
+                    }
+                }
+                if (targetSess !== undefined) {
+                    const mk = modelKeyOf(targetSess!);
+                    const ak = accountKeyOf(targetSess!);
+                    modelKeys.add(mk); accountKeys.add(ak);
+                    modelReverts.set(mk, (modelReverts.get(mk) ?? 0) + 1);
+                    acctReverts.set(ak, (acctReverts.get(ak) ?? 0) + 1);
+                    blamed = true;
+                }
+            }
+            if (!blamed) {
+                const revSess = commitSessionBySha.get(c.sha);
+                if (revSess !== undefined) {
+                    const mk = modelKeyOf(revSess!);
+                    const ak = accountKeyOf(revSess!);
+                    modelKeys.add(mk); accountKeys.add(ak);
+                    modelReverts.set(mk, (modelReverts.get(mk) ?? 0) + 1);
+                    acctReverts.set(ak, (acctReverts.get(ak) ?? 0) + 1);
+                } else {
+                    unattributedReverts += 1;
+                }
+            }
+            continue;
+        }
+        totalCommits += 1;
+        const sess = commitSessionBySha.get(c.sha);
+        if (sess !== undefined) {
+            attributedCommits += 1;
+            attributedCommitTimes.push(c.commitAt);
+            const mk = modelKeyOf(sess!);
+            const ak = accountKeyOf(sess!);
+            modelKeys.add(mk); accountKeys.add(ak);
+            modelCommits.set(mk, (modelCommits.get(mk) ?? 0) + 1);
+            acctCommits.set(ak, (acctCommits.get(ak) ?? 0) + 1);
+        } else {
+            unattributedCommits += 1;
+        }
+    }
+    return {
+        totalCommits, attributedCommits, unattributedCommits, totalReverts, unattributedReverts,
+        attributedCommitTimes, modelCommits, acctCommits, modelReverts, acctReverts,
+    };
+}
+
+function tallyWindowRedBreaks(
+    redBreaks: Vec<RedBreak>,
+    commitSessionBySha: Map<string, SessionUsage>,
+    winStart: i64,
+    now: i64,
+    modelKeys: mut Set<string>,
+    accountKeys: mut Set<string>,
+): RedTally {
+    let modelReds = new Map<string, i64>();
+    let acctReds = new Map<string, i64>();
+    let totalRedBreaks: i64 = 0;
+    let attributedRedBreaks: i64 = 0;
+    let unattributedRedBreaks: i64 = 0;
+    for (const br of redBreaks) {
+        if (br.at < winStart || br.at > now) continue;
+        totalRedBreaks += 1;
+        let models = new Set<string>();
+        let accts = new Set<string>();
+        let allResolved = br.rangeShas.length > 0;
+        for (const sha of br.rangeShas) {
+            const s = commitSessionBySha.get(sha);
+            if (s === undefined) { allResolved = false; break; }
+            models.add(modelKeyOf(s!));
+            accts.add(accountKeyOf(s!));
+        }
+        let anyAttr = false;
+        if (allResolved && models.size === 1) {
+            const mk = [...models.values()][0];
+            modelKeys.add(mk);
+            modelReds.set(mk, (modelReds.get(mk) ?? 0) + 1);
+            anyAttr = true;
+        }
+        if (allResolved && accts.size === 1) {
+            const ak = [...accts.values()][0];
+            accountKeys.add(ak);
+            acctReds.set(ak, (acctReds.get(ak) ?? 0) + 1);
+            anyAttr = true;
+        }
+        if (anyAttr) attributedRedBreaks += 1;
+        else unattributedRedBreaks += 1;
+    }
+    return { totalRedBreaks, attributedRedBreaks, unattributedRedBreaks, modelReds, acctReds };
+}
+
+function tallyWindowClosed(
+    closed: Vec<ClosedItem>,
+    byTeamSessions: Map<string, Vec<SessionUsage>>,
+    winStart: i64,
+    now: i64,
+    modelKeys: mut Set<string>,
+    accountKeys: mut Set<string>,
+): ClosedTally {
+    const wClosed = closed.filter(it => it.closedAt >= winStart && it.closedAt <= now);
+    let closedByWorker = new Map<string, Vec<ClosedItem>>();
+    let earliestClosed: i64 = 0;
+    for (const it of wClosed) {
+        if (earliestClosed === 0 || it.closedAt < earliestClosed) earliestClosed = it.closedAt;
+        let list = closedByWorker.get(it.worker) ?? [];
+        list.push(it);
+        closedByWorker.set(it.worker, list);
+    }
+    let modelClosed = new Map<string, i64>();
+    let acctClosed = new Map<string, i64>();
+    let attributedClosed: i64 = 0;
+    let unattributedClosed: i64 = 0;
+    for (const [worker, items] of closedByWorker.entries()) {
+        const teamSess = worker !== "" ? (byTeamSessions.get(worker) ?? []) : [];
+        for (const cw of closedItemWindows(items)) {
+            let modelWeight = new Map<string, f64>();
+            let acctWeight = new Map<string, f64>();
+            for (const s of teamSess) {
+                const sEnd = sessionEndMs(s);
+                const ov = overlapMs(s.startedAt, sEnd, cw.start, cw.end);
+                if (ov <= 0) continue;
+                const w = f64(Math.maxI64(1, s.inputTokens + s.outputTokens)) * (f64(ov) / f64(Math.maxI64(1, sEnd - s.startedAt)));
+                const mk = modelKeyOf(s);
+                const ak = accountKeyOf(s);
+                modelWeight.set(mk, (modelWeight.get(mk) ?? 0.0) + w);
+                acctWeight.set(ak, (acctWeight.get(ak) ?? 0.0) + w);
+            }
+            if (modelWeight.size === 0) { unattributedClosed += 1; continue; }
+            attributedClosed += 1;
+            let bestM = ""; let bestMw = -1.0;
+            for (const [mk, w] of modelWeight.entries()) { if (w > bestMw) { bestMw = w; bestM = mk; } }
+            let bestA = ""; let bestAw = -1.0;
+            for (const [ak, w] of acctWeight.entries()) { if (w > bestAw) { bestAw = w; bestA = ak; } }
+            modelKeys.add(bestM); accountKeys.add(bestA);
+            modelClosed.set(bestM, (modelClosed.get(bestM) ?? 0) + 1);
+            acctClosed.set(bestA, (acctClosed.get(bestA) ?? 0) + 1);
+        }
+    }
+    return { totalClosed: wClosed.length, attributedClosed, unattributedClosed, earliestClosed, modelClosed, acctClosed };
+}
+
+function collectNotMeasured(
+    label: string,
+    winMs: i64,
+    winStart: i64,
+    config: CrewConfig,
+    ct: CommitTally,
+    rt: RedTally,
+    cl: ClosedTally,
+    excludedTok: f64,
+    extraNotMeasured: Vec<string>,
+): Vec<string> {
+    let out: Vec<string> = [];
+    for (const msg of extraNotMeasured) out.push(msg);
+    if (ct.unattributedCommits > 0) {
+        out.push(`${ct.unattributedCommits}/${ct.totalCommits} commits on main have no matching local worker session log (older host, batch land, or non-worker tree)`);
+    }
+    if (ct.unattributedReverts > 0) {
+        out.push(`${ct.unattributedReverts}/${ct.totalReverts} revert commit(s) could not be linked to an author session`);
+    }
+    if (rt.unattributedRedBreaks > 0) {
+        out.push(`${rt.unattributedRedBreaks}/${rt.totalRedBreaks} red-CI break(s) span multiple models/accounts or missing commits between green and red runs (not bisected)`);
+    }
+    if (cl.unattributedClosed > 0) {
+        out.push(`${cl.unattributedClosed}/${cl.totalClosed} closed work item(s) have no matching local session log`);
+    }
+    if (winMs > 2 * DAY && cl.earliestClosed > winStart + 2 * DAY && cl.totalClosed > 0) {
+        out.push(`closed work items only cover from ${Time.iso(cl.earliestClosed).byteSlice(0, 10)} (earlier ${label} items predate GitHub Issues migration)`);
+    }
+    if (excludedTok >= 1000000.0) {
+        out.push(`${(excludedTok / 1000000.0).toFixed(1)}M tokens from sessions outside configured worker trees (e.g. coordinator/scratch) excluded from worker rates`);
+    }
+    let zeroAccts: Vec<string> = [];
+    for (const ak of configuredAccountKeys(config)) {
+        if ((ct.acctCommits.get(ak) ?? 0) === 0 && (cl.acctClosed.get(ak) ?? 0) === 0) zeroAccts.push(ak);
+    }
+    if (zeroAccts.length > 0) {
+        out.push(`configured accounts with 0 attributed landed results: ${zeroAccts.join(", ")}`);
+    }
+    if (config.accounts.some(a => a.kind === "codex")) {
+        out.push("codex session logs do not separate individual Codex sub-accounts (aggregated under codex)");
+    }
+    out.push("reasoning effort tiers (e.g. high vs medium) and reopened work-item history are not recorded in local session/issue caches");
+    return out;
+}
+
+function buildWindow(
+    label: string,
+    winMs: i64,
+    config: CrewConfig,
+    taggedSessions: Vec<{ team: string; usage: SessionUsage; }>,
+    byTeamSessions: Map<string, Vec<SessionUsage>>,
+    allCommits: Vec<CommitRecord>,
+    commitSessionBySha: Map<string, SessionUsage>,
+    closed: Vec<ClosedItem>,
+    redBreaks: Vec<RedBreak>,
+    now: i64,
+    extraNotMeasured: Vec<string>,
+): WindowThroughput {
+    const winStart = now - winMs;
+    const windowHours = f64(winMs) / f64(HOUR);
+    let modelKeys = new Set<string>();
+    let accountKeys = new Set<string>();
+    let modelTok = new Map<string, f64>();
+    let acctTok = new Map<string, f64>();
+    let modelIvs = new Map<string, Map<string, Vec<Interval>>>();
+    let acctIvs = new Map<string, Map<string, Vec<Interval>>>();
+    let excludedTok = 0.0;
+
+    const addInterval = (root: mut Map<string, Map<string, Vec<Interval>>>, key: string, team: string, lo: i64, hi: i64): void => {
+        let byT = root.get(key) ?? new Map<string, Vec<Interval>>();
+        let list = byT.get(team) ?? [];
+        list.push({ lo, hi });
+        byT.set(team, list);
+        root.set(key, byT);
+    };
+
+    for (const item of taggedSessions) {
+        const s = item.usage;
+        const sEnd = sessionEndMs(s);
+        const lo = Math.maxI64(s.startedAt, winStart);
+        const hi = Math.minI64(sEnd, now);
+        if (hi <= lo) continue;
+        const totTok = f64(s.inputTokens + s.outputTokens) * (f64(hi - lo) / f64(Math.maxI64(1, sEnd - s.startedAt)));
+        if (item.team === "") { excludedTok += totTok; continue; }
+        const mk = modelKeyOf(s);
+        const ak = accountKeyOf(s);
+        modelKeys.add(mk); accountKeys.add(ak);
+        modelTok.set(mk, (modelTok.get(mk) ?? 0.0) + totTok);
+        acctTok.set(ak, (acctTok.get(ak) ?? 0.0) + totTok);
+        addInterval(modelIvs, mk, item.team, lo, hi);
+        addInterval(acctIvs, ak, item.team, lo, hi);
+    }
+
+    const ct = tallyWindowCommits(allCommits, commitSessionBySha, winStart, now, modelKeys, accountKeys);
+    const rt = tallyWindowRedBreaks(redBreaks, commitSessionBySha, winStart, now, modelKeys, accountKeys);
+    const cl = tallyWindowClosed(closed, byTeamSessions, winStart, now, modelKeys, accountKeys);
+    const byModel = buildRows([...modelKeys.values()], ct.modelCommits, ct.modelReverts, rt.modelReds, cl.modelClosed, modelTok, modelIvs, windowHours);
+    const byAccount = buildRows([...accountKeys.values()], ct.acctCommits, ct.acctReverts, rt.acctReds, cl.acctClosed, acctTok, acctIvs, windowHours);
+    const concurrency = buildConcurrency(taggedSessions, ct.attributedCommitTimes, winStart, now);
+    const notMeasured = collectNotMeasured(label, winMs, winStart, config, ct, rt, cl, excludedTok, extraNotMeasured);
+
+    return {
+        label, windowHours,
+        totalCommits: ct.totalCommits, attributedCommits: ct.attributedCommits, unattributedCommits: ct.unattributedCommits,
+        totalReverts: ct.totalReverts, unattributedReverts: ct.unattributedReverts,
+        totalRedBreaks: rt.totalRedBreaks, attributedRedBreaks: rt.attributedRedBreaks, unattributedRedBreaks: rt.unattributedRedBreaks,
+        totalClosed: cl.totalClosed, attributedClosed: cl.attributedClosed, unattributedClosed: cl.unattributedClosed,
+        excludedTokensM: excludedTok / 1000000.0,
+        byModel, byAccount, concurrency, notMeasured,
+    };
+}
+
+function buildRecommendation(windows: Vec<WindowThroughput>): Recommendation {
+    const primary = windows.length > 0 ? windows[0] : undefined;
+    if (primary === undefined) {
+        return { recommendedModels: [], recommendedWorkers: "insufficient data", summary: "Not enough measured data to recommend models or worker count.", caveats: [] };
+    }
+    const proven = primary!.byModel.filter(r => r.sampleStatus === "measured" && r.netCommits > 0);
+    const ranked = proven.toSorted((a, b) => {
+        const am = a.netPerMtok ?? 0.0;
+        const bm = b.netPerMtok ?? 0.0;
+        if (am > bm) return -1;
+        if (am < bm) return 1;
+        const ah = a.netPerActiveHour ?? 0.0;
+        const bh = b.netPerActiveHour ?? 0.0;
+        return ah > bh ? -1 : ah < bh ? 1 : 0;
+    });
+    const recommendedModels = ranked.map(r => r.key);
+
+    // Choose best observed concurrency bucket from 24h (preferring buckets with >= 2h observed if available, else all).
+    let recommendedWorkers = "insufficient concurrency data";
+    const buckets = primary!.concurrency;
+    if (buckets.length > 0) {
+        let best = buckets[0];
+        let bestScore = best.commitsPerHour * Math.sqrt(Math.max(0.01, best.commitsPerWorkerHour));
+        for (const b of buckets) {
+            const sc = b.commitsPerHour * Math.sqrt(Math.max(0.01, b.commitsPerWorkerHour));
+            if (sc > bestScore) { best = b; bestScore = sc; }
+        }
+        const high = buckets.find(b => b.label === "17+");
+        if (high !== undefined && best.label !== "17+" && high!.commitsPerWorkerHour < best.commitsPerWorkerHour * 0.75) {
+            recommendedWorkers = `${best.label} concurrent workers (${best.commitsPerHour.toFixed(1)} commits/h, ${best.commitsPerWorkerHour.toFixed(2)} commits/worker-h vs ${high!.commitsPerWorkerHour.toFixed(2)} at 17+)`;
+        } else {
+            recommendedWorkers = `${best.label} concurrent workers (${best.commitsPerHour.toFixed(1)} commits/h, ${best.commitsPerWorkerHour.toFixed(2)} commits/worker-h over ${best.hours}h observed)`;
+        }
+    }
+
+    let summary = "";
+    if (ranked.length > 0) {
+        const top = ranked[0];
+        const mtokStr = top.netPerMtok !== undefined ? `${top.netPerMtok!.toFixed(3)} net/Mtok` : "n/a";
+        const actStr = top.netPerActiveHour !== undefined ? `${top.netPerActiveHour!.toFixed(2)} net/worker-h` : "n/a";
+        summary = `Primary proven model: ${top.key} (${top.netCommits} net commits, ${top.closedItems} closed in ${primary!.label}; ${mtokStr}, ${actStr}); target ${recommendedWorkers}.`;
+    } else {
+        summary = `No model met the >=${MIN_PROVEN_COMMITS} commits or >=${MIN_PROVEN_CLOSED} closed-item sample threshold in ${primary!.label}; target ${recommendedWorkers}.`;
+    }
+
+    let caveats: Vec<string> = [];
+    const lowModels = primary!.byModel.filter(r => r.sampleStatus !== "measured" && (r.commits > 0 || r.tokensM >= 1.0)).map(r => `${r.key} (${r.commits} commits)`);
+    if (lowModels.length > 0) {
+        caveats.push(`Low-sample or review-only models excluded from ranking: ${lowModels.join(", ")}`);
+    }
+    if (primary!.unattributedCommits > 0) {
+        caveats.push(`${primary!.unattributedCommits}/${primary!.totalCommits} ${primary!.label} commits lacked local session logs`);
+    }
+    if (primary!.unattributedRedBreaks > 0) {
+        caveats.push(`${primary!.unattributedRedBreaks}/${primary!.totalRedBreaks} ${primary!.label} red-CI breaks were unbisected across multiple models/accounts`);
+    }
+    if (buckets.length < 3) {
+        caveats.push(`Only ${buckets.length} concurrency bucket(s) observed in ${primary!.label}; controlled low-concurrency runs are still unmeasured`);
+    }
+    return { recommendedModels, recommendedWorkers, summary, caveats };
+}
+
+/** Finds the majority parent directory across configured workers (e.g. `~/workspace/teams`), ignoring outlier singletons. */
+export function inferTeamsRoot(config: CrewConfig): string {
+    if (config.workers.length === 0) return "";
+    let counts = new Map<string, i64>();
+    let bestDir = "";
+    let bestCount: i64 = 0;
+    for (const w of config.workers) {
+        const parent = Path.dirname(w.dir.withoutSuffix("/")).withoutSuffix("/");
+        if (parent === "" || parent === "/") continue;
+        const c = (counts.get(parent) ?? 0) + 1;
+        counts.set(parent, c);
+        if (c > bestCount) { bestCount = c; bestDir = parent; }
+    }
+    return bestDir;
+}
+
+/** Builds 24h and 7d landed-results throughput tables per model and per account from existing local and repo records. */
+export function buildThroughput(
+    config: CrewConfig,
+    sessions: Vec<SessionUsage>,
+    commits: Vec<CommitRecord>,
+    closed: Vec<ClosedItem>,
+    redRuns: Vec<RedRunRecord>,
+    now: i64,
+    repos: Vec<string>,
+    extraNotMeasured: Vec<string> = [],
+): ThroughputReport {
+    const workerDirs = workerDirEntries(config);
+    const teamsRootRaw = inferTeamsRoot(config);
+    const teamsRootCanon = teamsRootRaw !== "" ? canonicalDir(teamsRootRaw) : "";
+
+    let taggedSessions: Vec<{ team: string; usage: SessionUsage; }> = [];
+    let byTeamSessions = new Map<string, Vec<SessionUsage>>();
+    for (const s of sessions) {
+        const team = resolveDirTeam(s.dir, workerDirs, teamsRootRaw, teamsRootCanon);
+        taggedSessions.push({ team, usage: s });
+        if (team !== "") {
+            let list = byTeamSessions.get(team) ?? [];
+            list.push(s);
+            byTeamSessions.set(team, list);
+        }
+    }
+
+    let commitSessionBySha = new Map<string, SessionUsage>();
+    for (const c of commits) {
+        if (c.team === "") continue;
+        const cands = byTeamSessions.get(c.team) ?? [];
+        const matched = matchDominantSession(cands, c.authorAt, c.commitAt);
+        if (matched !== undefined) commitSessionBySha.set(c.sha, matched!);
+    }
+
+    const redBreaks = detectRedBreaks(redRuns, commits);
+    const w24 = buildWindow("24h", DAY, config, taggedSessions, byTeamSessions, commits, commitSessionBySha, closed, redBreaks, now, extraNotMeasured);
+    const w7d = buildWindow("7d", 7 * DAY, config, taggedSessions, byTeamSessions, commits, commitSessionBySha, closed, redBreaks, now, extraNotMeasured);
+    const windows: Vec<WindowThroughput> = [w24, w7d];
+    const recommendation = buildRecommendation(windows);
+    return { generatedAt: now, repos, windows, recommendation };
+}
+
+function runGit(dir: string, args: Vec<string>, timeoutMs: i64 = GIT_TIMEOUT_MS): Option<string> {
+    const ran = Git.run(dir, args, { timeout: timeoutMs, limit: 32000000, readOnly: true });
+    return ran.code === 0 ? Option.some(ran.out) : undefined;
+}
+
+/** Discovers distinct git repositories (the current one and those that extensions name) from CWD, falling back to configured workers. */
+export function discoverRepos(config: CrewConfig, cwd: string): Vec<RepoRef> {
+    const probe = (paths: Vec<string>): Vec<RepoRef> => {
+        let seenCommon = new Set<string>();
+        let out: Vec<RepoRef> = [];
+        for (const cand of paths) {
+            if (!sys.exists(cand)) continue;
+            const commonRaw = runGit(cand, ["rev-parse", "--path-format=absolute", "--git-common-dir"], 3000);
+            if (commonRaw === undefined) continue;
+            const common = canonicalDir(commonRaw!.trim());
+            if (common === "" || seenCommon.has(common)) continue;
+            seenCommon.add(common);
+            const topRaw = runGit(cand, ["rev-parse", "--show-toplevel"], 3000);
+            const top = topRaw !== undefined ? topRaw!.trim() : cand;
+            out.push({ name: Path.basename(top.withoutSuffix("/")), dir: top });
+        }
+        return out;
+    };
+
+    const names = (config.extensions ?? []).flatMap(e => e.repos ?? []);
+    let cwdCands: Vec<string> = [];
+    if (cwd !== "") {
+        cwdCands.push(cwd);
+        const parent = Path.dirname(cwd.withoutSuffix("/"));
+        for (const base of [parent, cwd]) {
+            for (const name of names) { if (sys.exists(`${base}/${name}/.git`)) cwdCands.push(`${base}/${name}`); }
+        }
+    }
+    const fromCwd = probe(cwdCands);
+    if (fromCwd.length > 0) return fromCwd;
+
+    let workerCands: Vec<string> = [];
+    for (const w of config.workers) {
+        const wdir = w.dir.withoutSuffix("/");
+        for (const name of names) { if (sys.exists(`${wdir}/${name}/.git`)) workerCands.push(`${wdir}/${name}`); }
+        if (sys.exists(`${wdir}/.git`)) workerCands.push(wdir);
+        if (workerCands.length >= 2) break;
+    }
+    return probe(workerCands);
+}
+
+/** Collects git commits on `origin/main` (falling back to `HEAD`) since SINCEMS across REPOS. */
+export function collectGitCommits(repos: Vec<RepoRef>, sinceMs: i64, teamsRoot: string): Vec<CommitRecord> {
+    const canonRoot = teamsRoot !== "" ? canonicalDir(teamsRoot) : "";
+    const resolveTeam = (raw: string): string => {
+        const t = raw.trim();
+        if (t === "" || teamsRoot === "") return t;
+        const p = `${teamsRoot}/${t}`;
+        const rp = sys.realPath(p).valueOr("");
+        if (rp !== "" && Path.dirname(rp.withoutSuffix("/")) === canonRoot) {
+            return Path.basename(rp.withoutSuffix("/"));
+        }
+        return t;
+    };
+    const sinceSec = sinceMs > 0 ? sinceMs / 1000 : 0;
+    let out: Vec<CommitRecord> = [];
+    for (const r of repos) {
+        const hasOriginMain = runGit(r.dir, ["rev-parse", "-q", "--verify", "origin/main"], 3000) !== undefined;
+        const ref = hasOriginMain ? "origin/main" : "HEAD";
+        const hasNotes = runGit(r.dir, ["show-ref", "--verify", "--quiet", "refs/notes/team"], 3000) !== undefined;
+        const fmt = hasNotes
+            ? "%H%x1f%at%x1f%ct%x1f%s%x1f%(trailers:key=Team,valueonly,separator=,)%x1f%b%x1f%N%x1e"
+            : "%H%x1f%at%x1f%ct%x1f%s%x1f%(trailers:key=Team,valueonly,separator=,)%x1f%b%x1fEND%x1e";
+        let args: Vec<string> = ["log", ref, `--format=${fmt}`];
+        if (sinceSec > 0) args.push(`--since=${sinceSec}`);
+        if (hasNotes) args.push("--notes=team");
+        const raw = runGit(r.dir, args, GIT_TIMEOUT_MS);
+        if (raw === undefined) continue;
+        for (const c of parseGitLog(r.name, raw!, resolveTeam)) out.push(c);
+    }
+    return out;
+}
+
+/** Fetches completed CI workflow runs from GitHub Actions of GHREPO within TIMEOUTMS (non-fatal if offline). */
+export function collectRedCiRuns(
+    ghRepo: string,
+    workflows: Vec<string>,
+    sinceMs: i64,
+    cacheDir: string,
+    timeoutMs: i64 = 5000,
+): CiRunsOut {
+    if (ghRepo === "") return { runs: [], ok: false };
+    const readFailed = (runId: string): Vec<string> => {
+        const txt = sys.readText(`${cacheDir}/failed-${runId}`).valueOr("").trim();
+        if (txt === "") return [];
+        return txt.split("\n").map(l => l.trim()).filter(l => l !== "");
+    };
+    let runs: Vec<RedRunRecord> = [];
+    let anyOk = false;
+    for (const wf of workflows) {
+        const ran = sys.ranBounded(
+            "gh",
+            ["api", `repos/${ghRepo}/actions/workflows/${wf}.yml/runs?branch=main&status=completed&per_page=100`],
+            { ...spawnOptions(), stdin: Stdio.ignore() },
+            Option.none(),
+            { milliseconds: timeoutMs, outputBytes: 16000000 }
+        );
+        if (ran.code !== 0) continue;
+        anyOk = true;
+        for (const r of parseCiRunsJson(wf, ran.out, readFailed)) {
+            if (sinceMs <= 0 || r.at >= sinceMs - DAY) runs.push(r);
+        }
+    }
+    return { runs, ok: anyOk };
+}
+
+function fmtOpt(v: Option<f64>, decimals: i64): string {
+    return v !== undefined ? v!.toFixed(decimals) : "-";
+}
+
+function formatTable(title: string, rows: Vec<ThroughputRow>, wallLabel: string): Vec<string> {
+    let keyW: i64 = 20;
+    for (const r of rows) { if (r.key.length > keyW) keyW = r.key.length; }
+    let out: Vec<string> = [
+        title,
+        `  ${"name".padEnd(keyW)}  commits  rev  red  net  closed     Mtok   actH  net/Mtok  ${wallLabel.padStart(8)}  net/aH  cls/Mtok  status`,
+    ];
+    for (const r of rows) {
+        out.push(
+            `  ${r.key.padEnd(keyW)}  ${`${r.commits}`.padStart(7)}  ${`${r.reverts}`.padStart(3)}  ${`${r.redTests}`.padStart(3)}  ${`${r.netCommits}`.padStart(3)}  ${`${r.closedItems}`.padStart(6)}  ${r.tokensM.toFixed(1).padStart(7)}  ${r.activeHours.toFixed(1).padStart(5)}  ${fmtOpt(r.netPerMtok, 3).padStart(8)}  ${r.netPerWallHour.toFixed(2).padStart(8)}  ${fmtOpt(r.netPerActiveHour, 2).padStart(6)}  ${fmtOpt(r.closedPerMtok, 3).padStart(8)}  ${r.sampleStatus}`
+        );
+    }
+    return out;
+}
+
+export function formatThroughput(report: ThroughputReport): string {
+    let lines: Vec<string> = [];
+    for (const w of report.windows) {
+        if (lines.length > 0) lines.push("");
+        lines.push(`LANDED RESULTS (${w.label}) — repos: ${report.repos.length > 0 ? report.repos.join("+") : "none"}; commits ${w.attributedCommits}/${w.totalCommits} attributed, reverts ${w.totalReverts}, red-CI breaks ${w.totalRedBreaks} (${w.attributedRedBreaks} attributed), closed ${w.attributedClosed}/${w.totalClosed}`);
+        lines.push("");
+        for (const l of formatTable("BY MODEL", w.byModel, "net/wallH")) lines.push(l);
+        lines.push("");
+        for (const l of formatTable("BY ACCOUNT", w.byAccount, "net/wallH")) lines.push(l);
+        if (w.concurrency.length > 0) {
+            lines.push("");
+            lines.push("CONCURRENCY (observed active workers/hour)");
+            lines.push("  workers  hours  commits  cm/h  cm/wH  cm/Mtok");
+            for (const b of w.concurrency) {
+                lines.push(`  ${b.label.padEnd(7)}  ${`${b.hours}`.padStart(5)}  ${`${b.commits}`.padStart(7)}  ${b.commitsPerHour.toFixed(1).padStart(4)}  ${b.commitsPerWorkerHour.toFixed(2).padStart(5)}  ${fmtOpt(b.commitsPerMtok, 3).padStart(7)}`);
+            }
+        }
+        if (w.notMeasured.length > 0) {
+            lines.push("");
+            lines.push(`NOT MEASURED (${w.label})`);
+            for (const note of w.notMeasured) lines.push(`  - ${note}`);
+        }
+    }
+    lines.push("");
+    lines.push("RECOMMENDATION");
+    lines.push(`  ${report.recommendation.summary}`);
+    for (const c of report.recommendation.caveats) lines.push(`  caveat: ${c}`);
+    return lines.join("\n");
+}
+
+function rowJson(r: ThroughputRow): Json.Json {
+    return Json.Json.object(
+        ["key", "commits", "reverts", "redTests", "netCommits", "closedItems", "tokensM", "activeHours", "netPerMtok", "netPerWallHour", "netPerActiveHour", "closedPerMtok", "closedPerActiveHour", "sampleStatus"],
+        [
+            Json.Json.string(r.key), Json.ofInteger(r.commits), Json.ofInteger(r.reverts), Json.ofInteger(r.redTests),
+            Json.ofInteger(r.netCommits), Json.ofInteger(r.closedItems), Json.Json.number(r.tokensM), Json.Json.number(r.activeHours),
+            r.netPerMtok !== undefined ? Json.Json.number(r.netPerMtok!) : { kind: "null" },
+            Json.Json.number(r.netPerWallHour),
+            r.netPerActiveHour !== undefined ? Json.Json.number(r.netPerActiveHour!) : { kind: "null" },
+            r.closedPerMtok !== undefined ? Json.Json.number(r.closedPerMtok!) : { kind: "null" },
+            r.closedPerActiveHour !== undefined ? Json.Json.number(r.closedPerActiveHour!) : { kind: "null" },
+            Json.Json.string(r.sampleStatus),
+        ]
+    );
+}
+
+function bucketJson(b: ConcurrencyBucket): Json.Json {
+    return Json.Json.object(
+        ["label", "hours", "commits", "workerHours", "tokensM", "commitsPerHour", "commitsPerWorkerHour", "commitsPerMtok"],
+        [
+            Json.Json.string(b.label), Json.ofInteger(b.hours), Json.ofInteger(b.commits), Json.ofInteger(b.workerHours),
+            Json.Json.number(b.tokensM), Json.Json.number(b.commitsPerHour), Json.Json.number(b.commitsPerWorkerHour),
+            b.commitsPerMtok !== undefined ? Json.Json.number(b.commitsPerMtok!) : { kind: "null" },
+        ]
+    );
+}
+
+export function throughputJson(report: ThroughputReport): Json.Json {
+    const jWins = Json.Json.array(report.windows.map(w => Json.Json.object(
+        ["label", "windowHours", "totalCommits", "attributedCommits", "unattributedCommits", "totalReverts", "unattributedReverts", "totalRedBreaks", "attributedRedBreaks", "unattributedRedBreaks", "totalClosed", "attributedClosed", "unattributedClosed", "excludedTokensM", "byModel", "byAccount", "concurrency", "notMeasured"],
+        [
+            Json.Json.string(w.label), Json.Json.number(w.windowHours), Json.ofInteger(w.totalCommits),
+            Json.ofInteger(w.attributedCommits), Json.ofInteger(w.unattributedCommits),
+            Json.ofInteger(w.totalReverts), Json.ofInteger(w.unattributedReverts),
+            Json.ofInteger(w.totalRedBreaks), Json.ofInteger(w.attributedRedBreaks), Json.ofInteger(w.unattributedRedBreaks),
+            Json.ofInteger(w.totalClosed), Json.ofInteger(w.attributedClosed), Json.ofInteger(w.unattributedClosed),
+            Json.Json.number(w.excludedTokensM),
+            Json.Json.array(w.byModel.map(rowJson)),
+            Json.Json.array(w.byAccount.map(rowJson)),
+            Json.Json.array(w.concurrency.map(bucketJson)),
+            Json.Json.array(w.notMeasured.map(s => Json.Json.string(s))),
+        ]
+    )));
+    const jRec = Json.Json.object(
+        ["recommendedModels", "recommendedWorkers", "summary", "caveats"],
+        [
+            Json.Json.array(report.recommendation.recommendedModels.map(s => Json.Json.string(s))),
+            Json.Json.string(report.recommendation.recommendedWorkers),
+            Json.Json.string(report.recommendation.summary),
+            Json.Json.array(report.recommendation.caveats.map(s => Json.Json.string(s))),
+        ]
+    );
+    return Json.Json.object(
+        ["generatedAt", "repos", "windows", "recommendation"],
+        [Json.ofInteger(report.generatedAt), Json.Json.array(report.repos.map(s => Json.Json.string(s))), jWins, jRec]
+    );
+}

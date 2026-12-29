@@ -1,0 +1,174 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+import * as Account from "../account.vok";
+import * as Limits from "../account/limits.vok";
+import * as Http from "vok/http";
+import * as Json from "vok/json";
+import * as Task from "vok/task";
+import * as Text from "vok/text";
+import * as TLS from "vok/tls";
+import {AccountConfig} from "./config.vok";
+import {Meter} from "./model.vok";
+
+export const PROBE_TIMEOUT_MS: i64 = 5000;
+/** Per-account meter probe budget: handles 7-12s agy usage latency under load while leaving headroom under tick's <= 20s cap. */
+export const METER_PROBE_TIMEOUT_MS: i64 = 14000;
+const PROBE_MAX_BYTES: i64 = 1048576;
+
+/** Per-account meter timeout derived from PROBETIMEOUTMS: at least METER_PROBE_TIMEOUT_MS in production, preserving small test bounds. */
+export function meterProbeTimeoutMsFor(probeTimeoutMs: i64): i64 {
+    return probeTimeoutMs >= PROBE_TIMEOUT_MS ? Math.maxI64(METER_PROBE_TIMEOUT_MS, probeTimeoutMs) : probeTimeoutMs;
+}
+
+function withinProbe<T>(timeoutMs: i64, work: () => T, fallback: () => T): T {
+    try {
+        return Task.within(timeoutMs, () => work());
+    } catch {
+        return fallback();
+    }
+}
+
+function unknownAccountMeters(acc: AccountConfig, now: i64): Vec<Meter> {
+    if (acc.kind === "local" || acc.read !== undefined) return [{ account: acc.name, scope: "", kind: "local", windows: [], state: "off", seen: now }];
+    if (acc.kind === "api") return [apiBudgetMeter(acc, now)];
+    return [{ account: acc.name, scope: "", kind: "subscription", windows: [], state: "unknown", seen: now }];
+}
+
+function safeMeter(m: Meter): Meter {
+    return { ...m, account: Limits.displayName(m.account, m.account), scope: Limits.displayName(m.scope, m.scope) };
+}
+
+/** Runs an agy CLI command bounded directly by TIMEOUTMS at the subprocess level, parsing stdout via `@vok/ai/account/limits`. */
+export function readAgyAccount(command: Vec<string>, account: string, now: i64, timeoutMs: i64 = METER_PROBE_TIMEOUT_MS): Vec<Meter> {
+    return Limits.readAgy(command, account, now, timeoutMs).map(safeMeter);
+}
+
+function readCodexAccount(acc: AccountConfig, pool: Http.Pool, now: i64, timeoutMs: i64): Vec<Meter> {
+    if (timeoutMs <= 0) return unknownAccountMeters(acc, now);
+    const path = acc.path !== "" ? acc.path : `${sys.homeDirectory().valueOr("")}/.codex/auth.json`;
+    const info = sys.info(path).valueOr({ size: 0, modified: 0, kind: "", mode: 0 });
+    if (info.kind === "directory") {
+        // Per-file requests inside codexLimitsFromDir enforce timeoutMs; the outer guard adds margin for aggregation
+        // while staying below probeTick's outer meter budget.
+        const dirGuardMs = timeoutMs + Math.minI64(2000, Math.maxI64(500, timeoutMs / 4));
+        return withinProbe(dirGuardMs,
+            () => Account.codexLimitsFromDir(path, acc.name, pool, now, timeoutMs).map(safeMeter),
+            () => unknownAccountMeters(acc, now));
+    }
+    const reading = withinProbe(timeoutMs, () => Account.codexLimitsFromFile(path, acc.name, pool, now),
+        () => Limits.subscription(acc.name, "", [], now));
+    return [safeMeter(reading)];
+}
+
+type ProbeReply = { status: i64; body: string; elapsedMs: i64; };
+
+function probeHttpText(pool: Http.Pool, rawUrl: string, timeoutMs: i64): Option<ProbeReply> {
+    const parsed = Http.url(rawUrl);
+    if (parsed === undefined) return undefined;
+    const start = sys.time();
+    return withinProbe<Option<ProbeReply>>(timeoutMs, (): Option<ProbeReply> => {
+        try {
+            const req: Http.Request = { method: "GET", path: parsed.target, headers: [], body: b"" };
+            const reply = parsed.secure
+                ? pool.fetch({ secure: true, host: parsed.host, port: parsed.port }, req)
+                : Http.fetchUpTo(parsed.host, parsed.port, req, PROBE_MAX_BYTES, timeoutMs);
+            return Option.some({ status: reply.status, body: string(reply.body), elapsedMs: sys.time() - start });
+        } catch {
+            return Option.none();
+        }
+    }, () => Option.none());
+}
+
+function readLocalServer(acc: AccountConfig, pool: Http.Pool, now: i64, timeoutMs: i64): Meter {
+    if (acc.url === "") return { account: acc.name, scope: "", kind: "local", windows: [], state: "off", seen: now };
+    const base = acc.url.withoutSuffix("/");
+    const modelsUrl = base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
+    const modelsTask = Task.spawn((): Option<ProbeReply> => probeHttpText(pool, modelsUrl, timeoutMs));
+    let metricsTask: Option<Task.Task<Option<ProbeReply>>> = Option.none();
+    if (acc.metricsUrl !== "") {
+        const mUrl = acc.metricsUrl;
+        metricsTask = Option.some(Task.spawn((): Option<ProbeReply> => probeHttpText(pool, mUrl, timeoutMs)));
+    }
+    const modelsReply = Task.join(modelsTask).valueOr(Option.none());
+    const metricsReply = metricsTask !== undefined ? Task.join(metricsTask!).valueOr(Option.none()) : Option.none();
+    if (modelsReply === undefined || modelsReply!.status < 200 || modelsReply!.status >= 300) {
+        return { account: acc.name, scope: "", kind: "local", windows: [], state: "off", seen: now };
+    }
+    const modelsJson = Json.parse(modelsReply!.body).valueOr({ kind: "null" });
+    const slow = acc.maxLatencyMs > 0 && modelsReply!.elapsedMs > acc.maxLatencyMs;
+    const waiting = metricsReply !== undefined && metricsReply!.status >= 200 && metricsReply!.status < 300
+        ? Limits.waitingRequests(metricsReply!.body) : 0;
+    return safeMeter(Limits.openAiServer(modelsJson, acc.name, acc.model, now, waiting, slow));
+}
+
+/** Reads an API-budget meter directly from settings (budget <= 0 means disabled/off). */
+export function apiBudgetMeter(acc: AccountConfig, now: i64): Meter {
+    if (!(acc.budget > 0.0)) {
+        return { account: acc.name, scope: "", kind: "api", windows: [], state: "off", seen: now };
+    }
+    const left = Math.max(0.0, Math.min(100.0, (acc.budget - acc.spent) * 100.0 / acc.budget));
+    return {
+        account: acc.name,
+        scope: "",
+        kind: "api",
+        windows: [{ minutes: 43200, left, resets: acc.resets }],
+        state: left <= 0.0 ? "spent" : "ready",
+        seen: now,
+    };
+}
+
+/** Reads live limits for one configured account within TIMEOUTMS. */
+export function readAccountMeters(acc: AccountConfig, pool: Http.Pool, now: i64, timeoutMs: i64 = METER_PROBE_TIMEOUT_MS): Vec<Meter> {
+    if (acc.kind === "api") return [apiBudgetMeter(acc, now)];
+    if (acc.kind === "codex") return readCodexAccount(acc, pool, now, timeoutMs);
+    if (acc.kind === "agy") {
+        const cmd = acc.command.length > 0 ? acc.command : ["agy"];
+        return readAgyAccount(cmd, acc.name, now, timeoutMs);
+    }
+    if (timeoutMs <= 0) return unknownAccountMeters(acc, now);
+    if (acc.read !== undefined) return withinProbe(timeoutMs, () => acc.read!(acc, now, timeoutMs), () => unknownAccountMeters(acc, now));
+    return withinProbe(timeoutMs, (): Vec<Meter> => {
+        if (acc.kind === "claude") {
+            const path = acc.path !== "" ? acc.path : `${sys.homeDirectory().valueOr("")}/.claude/rate-limits.json`;
+            return [safeMeter(Limits.readClaude(path, acc.name, now))];
+        }
+        return [readLocalServer(acc, pool, now, timeoutMs)];
+    }, () => unknownAccountMeters(acc, now));
+}
+
+/** Collects meters concurrently via READER, isolating any single account task fault to unknownAccountMeters. */
+export function collectMetersWith(
+    accounts: Vec<AccountConfig>,
+    now: i64,
+    reader: (acc: AccountConfig, now: i64) => Vec<Meter>,
+): Vec<Meter> {
+    const tasks = accounts.map(acc => Task.spawn((): Vec<Meter> => reader(acc, now)));
+    const out: Vec<Meter> = [];
+    for (let i: i64 = 0; i < tasks.length; i += 1) {
+        const list = Task.join(tasks[i]).valueOr(unknownAccountMeters(accounts[i], now));
+        for (const m of list) out.push(m);
+    }
+    return out;
+}
+
+/** Collects live meters for every configured account concurrently, each bounded by TIMEOUTMS. */
+export function collectMeters(accounts: Vec<AccountConfig>, now: i64, timeoutMs: i64 = METER_PROBE_TIMEOUT_MS): Vec<Meter> {
+    using pool = TLS.pool(Http.poolDefaults());
+    return collectMetersWith(accounts, now, (acc, at) => readAccountMeters(acc, pool, at, timeoutMs));
+}
+
+/** Reads available system memory in GiB from /proc/meminfo, or Option.none() if unavailable. */
+export function readMemoryGiB(): Option<f64> {
+    let text = "";
+    try { text = string(sys.readFile("/proc/meminfo")); } catch { return undefined; }
+    for (const line of text.split("\n")) {
+        if (!line.startsWith("MemAvailable:")) continue;
+        const parts = line.split(" ").filter(p => p.trim() !== "");
+        if (parts.length >= 2) {
+            const kb = Text.parseI64(parts[1].trim()).valueOr(-1);
+            if (kb >= 0) return f64(kb) / 1048576.0;
+        }
+    }
+    return undefined;
+}

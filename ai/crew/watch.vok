@@ -1,0 +1,661 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+import {MILLISECONDS_PER_DAY as DAY, MILLISECONDS_PER_MINUTE as MINUTE} from "vok/time";
+import * as Path from "vok/path";
+import * as Text from "vok/text";
+import {ScreenState} from "./agents.vok";
+import {Background, jobText} from "./background.vok";
+import {isPreviewServerCommand, Proc} from "./jobs.vok";
+import {acceptsGrade, Alarm, ApprovalRecord, Hold, Home, keepsAccount, Meter, ReportCursor, Settings, State, Work} from "./model.vok";
+
+export type SessionCapInfo = {
+    tree: string;
+    sessionId: string;
+    contextTokens: i64;
+    capTokens: i64;
+    warnedAt: i64;
+};
+
+export type WatchTerminal = {
+    tree: string;
+    handle: string;
+    alive: bool;
+    screenState: ScreenState;
+    lastOutputAt: i64;
+    unchangedSince?: i64;
+    engine?: string;
+    handoverWritten?: bool;
+    emptyQueue?: bool;
+};
+
+export type RolloverStatus = {
+    tree: string;
+    newHandle: string;
+    rolledAt: i64;
+    pendingRollover: bool;
+};
+
+export type ExtraAgent = {
+    id: string;
+    label: string;
+};
+
+/** Dirty files for one worker tree; callers should repo-qualify paths (such as `api/main.go`). */
+export type TreeChanges = {
+    tree: string;
+    files: Vec<string>;
+};
+
+export type WatchSnapshot = {
+    terminals: Vec<WatchTerminal>;
+    works: Vec<Work>;
+    extraAgents: Vec<ExtraAgent>;
+    dirtyTrees: Vec<TreeChanges>;
+    lastTickAt: i64;
+    jobs?: Background;
+    listFailed?: bool;
+    holds?: Vec<Hold>;
+    rollovers?: Vec<RolloverStatus>;
+};
+
+export type WatchLimits = {
+    staleMs: i64;
+    tickStaleMs: i64;
+    ignoreOverlaps?: Vec<string>;
+    ignoreHandles?: Vec<string>;
+    /** True for a file that many workers change all the time, so that a collision means nothing. */
+    shared?: (file: string) => bool;
+};
+
+export const DEFAULT_WATCH_LIMITS: WatchLimits = {
+    staleMs: 30 * MINUTE,
+    tickStaleMs: 15 * MINUTE,
+};
+
+function normalizePath(raw: string): string {
+    let clean = raw.trim();
+    while (clean.startsWith("./")) clean = clean.byteSlice(2, clean.byteLength);
+    return clean;
+}
+
+function allPairsIgnored(trees: Vec<string>, allowed: Vec<string>): bool {
+    if (allowed.length === 0) return false;
+    for (let i: i64 = 0; i < trees.length; i += 1) {
+        for (let j: i64 = i + 1; j < trees.length; j += 1) {
+            const p1 = `${trees[i]}+${trees[j]}`;
+            const p2 = `${trees[j]}+${trees[i]}`;
+            if (!allowed.includes(p1) && !allowed.includes(p2)) return false;
+        }
+    }
+    return true;
+}
+
+function isClaimLine(line: string): bool {
+    return /^([-*] +)?([0-9]{2,4}-[0-9]{2}(-[0-9]{2})? +)?([0-9]{1,2}:[0-9]{2}(:[0-9]{2})? +)?(맡음|claimed\b)/i.test(line);
+}
+
+/** True for immediate-ring report lines: blocked, question, approval, alarm, crew callouts (and Korean equivalents). */
+export function isUrgentBellLine(line: string): bool {
+    if (line === "" || isClaimLine(line)) return false;
+    if (line.includes("막힘") || line.includes("승인 요청") || line.includes("공개 준비")
+        || line.includes("질문") || line.includes("경보")) return true;
+    if (/\b(blocked|approval|question|alarm)\b/i.test(line)) return true;
+    return /^([-*] +)?([0-9]{2,4}-[0-9]{2}(-[0-9]{2})? +)?([0-9]{1,2}:[0-9]{2}(:[0-9]{2})? +)?(\[crew\]|crew([ :]|$))/i.test(line)
+        || /(^| )crew:/i.test(line);
+}
+
+/** True for done/finished report lines collected into the periodic digest batch. */
+function isDoneBellLine(line: string): bool {
+    if (line === "" || isClaimLine(line)) return false;
+    if (line.includes("준비됨")) return true;
+    if (/^([-*] +)?([0-9]{2,4}-[0-9]{2}(-[0-9]{2})? +)?([0-9]{1,2}:[0-9]{2}(:[0-9]{2})? *)?끝/.test(line)) return true;
+    return /\b(finished|done)\b/i.test(line);
+}
+
+function isReportBellLine(line: string): bool {
+    return isUrgentBellLine(line) || isDoneBellLine(line);
+}
+
+/** Collects done/finished report bells and releases them at most once per BATCHMS (or piggybacked on an urgent wake). */
+export function batchDoneBells(
+    urgentAlarms: Vec<Alarm>,
+    newDoneBells: Vec<Alarm>,
+    prevPending: Vec<Alarm>,
+    lastDoneBellAt: i64,
+    now: i64,
+    batchMs: i64 = 10 * MINUTE,
+): { emit: Vec<Alarm>; pending: Vec<Alarm>; lastDoneBellAt: i64; } {
+    let allPending: Vec<Alarm> = [...prevPending, ...newDoneBells];
+    if (allPending.length > 100) allPending = allPending.slice(allPending.length - 100);
+    if (allPending.length === 0) return { emit: urgentAlarms, pending: [], lastDoneBellAt };
+    const effectiveLast = lastDoneBellAt > 0 ? lastDoneBellAt : now;
+    if (urgentAlarms.length > 0 || now - effectiveLast >= batchMs) {
+        return { emit: [...urgentAlarms, ...allPending], pending: [], lastDoneBellAt: now };
+    }
+    return { emit: [], pending: allPending, lastDoneBellAt: effectiveLast };
+}
+
+/** Scans report markdown files past per-file line cursors for leader bell lines (Korean & English). */
+export function scanReportBells(
+    files: Vec<{ name: string; content: string; }>,
+    cursors: Vec<ReportCursor>,
+    seedMissing: bool = false,
+): { alarms: Vec<Alarm>; cursors: Vec<ReportCursor>; } {
+    let nextCursors: Vec<ReportCursor> = cursors.slice(0);
+    let alarms: Vec<Alarm> = [];
+    for (const f of files) {
+        const rawLines = f.content === "" ? [] : f.content.split("\n");
+        const lineCount = f.content === "" ? 0 : (f.content.endsWith("\n") ? rawLines.length - 1 : rawLines.length);
+        const prev = cursors.find(c => c.file === f.name);
+        const start = prev !== undefined ? (prev!.lines <= lineCount ? prev!.lines : 0) : (seedMissing ? lineCount : 0);
+        const target = f.name.endsWith(".md") ? f.name.byteSlice(0, f.name.byteLength - 3) : f.name;
+        for (let i: i64 = start; i < lineCount; i += 1) {
+            const line = rawLines[i].trim();
+            if (isReportBellLine(line)) alarms.push({ kind: "report-bell", target, detail: line });
+        }
+        nextCursors = nextCursors.filter(c => c.file !== f.name);
+        nextCursors.push({ file: f.name, lines: lineCount });
+    }
+    return { alarms, cursors: nextCursors };
+}
+
+/** True for informational watch alarms that piggyback on real wakes but never end `vok crew watch` alone. */
+export function isWatchQuietAlarm(a: Alarm): bool {
+    return a.kind === "file-collision" || a.kind === "unknown-agent";
+}
+
+/** Deduplicates waits-approval alarms across restarts so the same item never fires twice (default cooldownMs = 0). */
+export function filterDailyApprovals(
+    alarms: Vec<Alarm>,
+    prev: Vec<ApprovalRecord>,
+    now: i64,
+    cooldownMs: i64 = 0,
+): { fresh: Vec<Alarm>; notified: Vec<ApprovalRecord>; } {
+    const activeIds = new Set<string>();
+    for (const a of alarms) {
+        if (a.kind === "waits-approval") activeIds.add(a.target);
+    }
+    const retentionMs = 30 * DAY;
+    let notified: Vec<ApprovalRecord> = prev.filter(r => activeIds.has(r.id) || now - r.at < retentionMs);
+    let fresh: Vec<Alarm> = [];
+    for (const a of alarms) {
+        if (a.kind !== "waits-approval") continue;
+        const rec = notified.find(r => r.id === a.target);
+        if (rec !== undefined && (cooldownMs <= 0 || now - rec!.at < cooldownMs)) continue;
+        fresh.push(a);
+        notified = notified.filter(r => r.id !== a.target);
+        notified.push({ id: a.target, at: now });
+    }
+    if (notified.length > 500) notified = notified.slice(notified.length - 500);
+    return { fresh, notified };
+}
+
+const NON_WATCH_BINS: Vec<string> = [
+    "git", "rg", "grep", "egrep", "fgrep", "cat", "head", "tail", "less", "more", "sed", "awk", "diff",
+    "ls", "cp", "mv", "rm", "mkdir", "chmod", "chown", "touch", "find", "xargs", "sort", "wc",
+    "cargo", "rustc", "gcc", "g++", "clang", "make", "cmake", "ninja", "pytest", "vitest", "jest", "sleep",
+];
+const SCRIPT_RUNNERS: Vec<string> = ["sh", "bash", "dash", "zsh", "python", "python3", "node", "bun", "deno", "ruby", "perl"];
+const SHELL_RUNNERS: Vec<string> = ["sh", "bash", "dash", "zsh"];
+const VOK_NON_WATCH_SUBS: Vec<string> = ["test", "check", "build", "fmt", "lint", "structure", "work", "init", "clean", "doc", "docs", "help"];
+
+function stripOuterPunct(raw: string): string {
+    let s = raw.trim();
+    while (s.byteLength > 0 && (s.startsWith("'") || s.startsWith("\"") || s.startsWith("("))) {
+        s = s.byteSlice(1, s.byteLength);
+    }
+    while (s.byteLength > 0 && (s.endsWith("'") || s.endsWith("\"") || s.endsWith(";") || s.endsWith(")") || s.endsWith("&") || s.endsWith("|"))) {
+        s = s.byteSlice(0, s.byteLength - 1);
+    }
+    return s;
+}
+
+function isWatchScriptName(base: string): bool {
+    if (base === "" || base.includes(".test.")) return false;
+    return base === "watch" || base.startsWith("watch-") || base.startsWith("watch_")
+        || base.endsWith("-watch") || base.endsWith("_watch")
+        || /(^|[-_])watch[0-9]*\.(sh|py|vok|js|ts|mjs)$/.test(base);
+}
+
+const SHELL_KEYWORDS: Vec<string> = ["do", "then", "else", "elif", "!"];
+
+function isWatchSegment(rawSeg: string): bool {
+    let toks: Vec<string> = [];
+    for (const part of rawSeg.split(" ")) {
+        const clean = stripOuterPunct(part);
+        if (clean !== "") toks.push(clean);
+    }
+    let idx: i64 = 0;
+    while (idx < toks.length) {
+        const b = Path.basename(toks[idx]);
+        if (SHELL_KEYWORDS.includes(toks[idx])) { idx += 1; continue; }
+        if (toks[idx].includes("=") && !toks[idx].startsWith("-")) { idx += 1; continue; }
+        if (b === "env" || b === "nohup" || b === "exec" || b === "nice") { idx += 1; continue; }
+        if (b === "timeout") {
+            idx += 1;
+            while (idx < toks.length && toks[idx].startsWith("-")) idx += 1;
+            if (idx < toks.length) idx += 1; // skip duration
+            continue;
+        }
+        break;
+    }
+    if (idx >= toks.length) return false;
+    const bin = Path.basename(toks[idx]);
+    if (NON_WATCH_BINS.includes(bin)) return false;
+    if (bin === "watch" || isWatchScriptName(bin)) return true;
+
+    // Collect up to 3 non-flag positional args after the executable, rejecting explicit test flags like `--test`.
+    let args: Vec<string> = [];
+    let j: i64 = idx + 1;
+    while (j < toks.length && args.length < 3) {
+        if (toks[j] === "--test" || toks[j] === "-test") return false;
+        if (!toks[j].startsWith("-")) args.push(toks[j]);
+        j += 1;
+    }
+    if (args.length > 0 && args[0] === "test") return false;
+    if (bin === "vok") {
+        if (args.length === 0 || VOK_NON_WATCH_SUBS.includes(args[0])) return false;
+        if (args[0] === "run") {
+            return (args.length >= 2 && isWatchScriptName(Path.basename(args[1])))
+                || (args.length >= 3 && args[2] === "watch");
+        }
+        return args[0] === "watch" || isWatchScriptName(Path.basename(args[0]))
+            || (args.length >= 2 && args[1] === "watch");
+    }
+    if (SCRIPT_RUNNERS.includes(bin)) {
+        if (args.length === 0) return false;
+        const scriptBase = Path.basename(args[0]);
+        if (scriptBase.includes(".test.") || scriptBase === "pytest" || scriptBase === "unittest") return false;
+        if (isWatchScriptName(scriptBase)) return true;
+        return (args.length >= 2 && args[1] === "watch") || (args.length >= 3 && args[2] === "watch");
+    }
+    return (args.length >= 1 && args[0] === "watch") || (args.length >= 2 && args[1] === "watch");
+}
+
+/** True when PROC is a running watch script/command (including `sh -c` compound wrappers), excluding tests/builds/editors. */
+export function isWatchJob(proc: Proc): bool {
+    const cmd = proc.command.trim().toLowerCase();
+    if (cmd === "") return false;
+    let body = cmd;
+    const firstSpace = cmd.byteIndexOf(" ");
+    const firstBin = Path.basename(firstSpace >= 0 ? cmd.byteSlice(0, firstSpace) : cmd);
+    if (SHELL_RUNNERS.includes(firstBin) && firstSpace >= 0) {
+        const rest = cmd.byteSlice(firstSpace + 1, cmd.byteLength).trim();
+        for (const flag of ["-c ", "-lc ", "-ec ", "-cl "]) {
+            if (rest.startsWith(flag)) {
+                body = stripOuterPunct(rest.byteSlice(flag.byteLength, rest.byteLength));
+                break;
+            }
+        }
+    }
+    const splitBody = body.replaceAll("&&", ";").replaceAll("||", ";").replaceAll("|", ";").replaceAll("\n", ";");
+    for (const seg of splitBody.split(";")) {
+        if (isWatchSegment(seg)) return true;
+    }
+    return false;
+}
+
+/** Filters alarms to those not already in SEEN (by kind+target); retains keys in HOLDKEYS if already seen for hysteresis. */
+export function dedupAlarms(alarms: Vec<Alarm>, seen: Vec<string>, holdKeys: Vec<string> = []): { fresh: Vec<Alarm>; nextSeen: Vec<string>; } {
+    let fresh: Vec<Alarm> = [];
+    let nextSeen: Vec<string> = [];
+    for (const a of alarms) {
+        const key = `${a.kind}:${a.target}`;
+        if (!nextSeen.includes(key)) nextSeen.push(key);
+        if (!seen.includes(key)) fresh.push(a);
+    }
+    for (const key of holdKeys) {
+        if (seen.includes(key) && !nextSeen.includes(key)) nextSeen.push(key);
+    }
+    return { fresh, nextSeen };
+}
+
+function windowLabel(minutes: i64): string {
+    return minutes === 10080 ? "week" : minutes % 60 === 0 ? `${minutes / 60}h` : `${minutes}m`;
+}
+
+function formatResetIn(resets: i64, now: i64): string {
+    if (resets <= now) return "";
+    const mins = (resets - now + MINUTE - 1) / MINUTE;
+    if (mins >= 60) return ` (resets in ${mins / 60}h${mins % 60}m)`;
+    return ` (resets in ${mins}m)`;
+}
+
+function isWorkerResting(workerAlways: bool, home: Option<Home>): bool {
+    return !workerAlways && (
+        home === undefined
+        || (home!.restedAt !== undefined && (home!.wokeAt === undefined || home!.restedAt! >= home!.wokeAt!))
+    );
+}
+
+function pushHoldKeysForUnknownMeter(settings: Settings, m: Meter, holdKeys: mut Vec<string>): void {
+    const engines = settings.engines.filter(e => e.account === m.account && (m.scope === "" || e.scope === m.scope));
+    for (const e of engines) {
+        const key = e.scope !== "" ? `${e.account}/${e.scope}` : e.account;
+        if (!holdKeys.includes(`limit-empty:${key}`)) holdKeys.push(`limit-empty:${key}`);
+        if (!holdKeys.includes(`unused-refill:${key}`)) holdKeys.push(`unused-refill:${key}`);
+    }
+}
+
+/** Checks active (non-reserved/non-off) configured meter pools for empty limits and unused refilled capacity. */
+export function evaluateMeters(
+    settings: Settings,
+    state: State,
+    terminals: Vec<WatchTerminal>,
+    works: Vec<Work>,
+    meters: Vec<Meter>,
+    now: i64,
+    holds: Vec<Hold> = [],
+    listFailed: bool = false,
+): { alarms: Vec<Alarm>; holdKeys: Vec<string>; } {
+    let alarms: Vec<Alarm> = [];
+    let holdKeys: Vec<string> = [];
+    for (const m of meters) {
+        if (m.state === "off") continue;
+        if (m.state === "unknown") {
+            pushHoldKeysForUnknownMeter(settings, m, holdKeys);
+            continue;
+        }
+        const poolEngines = settings.engines.filter(e => e.account === m.account && e.scope === m.scope);
+        if (poolEngines.length === 0) continue;
+        const target = m.scope !== "" ? `${m.account}/${m.scope}` : m.account;
+        const emptyWins = m.windows.filter(w => w.left <= 0.0);
+        if (m.state === "spent" || emptyWins.length > 0) {
+            const detail = emptyWins.length > 0
+                ? emptyWins.map(w => `${windowLabel(w.minutes)} 0%${formatResetIn(w.resets, now)}`).join(", ")
+                : "spent";
+            alarms.push({ kind: "limit-empty", target, detail });
+            continue;
+        }
+        if (m.windows.some(w => w.left <= 5.0)) holdKeys.push(`limit-empty:${target}`);
+        if (m.state !== "ready" || m.kind === "api") continue;
+        if (listFailed) {
+            holdKeys.push(`unused-refill:${target}`);
+            continue;
+        }
+
+        const runnableEngines = poolEngines.filter(e => (e.maxParallel ?? 1) > 0);
+        if (runnableEngines.length === 0) continue;
+        const maxReserve = runnableEngines.reduce((best, e) => e.reserve > best ? e.reserve : best, 5.0);
+        const need = maxReserve > 20.0 ? maxReserve : 20.0;
+        const hasHeadroom = m.windows.length === 0 || m.windows.every(w => w.left >= need);
+        const inHoldBand = !hasHeadroom && m.windows.length > 0 && m.windows.every(w => w.left >= maxReserve);
+
+        let liveOnPool: i64 = 0;
+        let waiting: Vec<string> = [];
+        for (const w of settings.workers) {
+            const liveTerms = terminals.filter(t => t.tree === w.tree && t.alive);
+            const home = state.homes.find(h => h.tree === w.tree);
+            const resting = isWorkerResting(w.always, home);
+            const curEngine = liveTerms.length > 0 && (liveTerms[0].engine ?? "") !== ""
+                ? liveTerms[0].engine!
+                : (home !== undefined ? home.engine : w.engine);
+            const allSpent = liveTerms.length > 0 && liveTerms.every(t => t.screenState === "spent");
+            const activeHere = liveTerms.length > 0 && !allSpent && (!resting || liveTerms.some(t => t.screenState === "busy"));
+            if (activeHere && poolEngines.some(e => e.name === curEngine)) liveOnPool += 1;
+
+            const matchingEngines = runnableEngines.filter(pe => w.engines.includes(pe.name)
+                && keepsAccount(settings.engines, w, curEngine, home?.chosen ?? "", pe));
+            if (matchingEngines.length === 0 || holds.some(h => h.tree === w.tree && h.until > now)) continue;
+            const needsSeat = !activeHere;
+            const hasDemand = w.always || works.some(item =>
+                item.worker === w.tree && item.waits === ""
+                && matchingEngines.some(e => acceptsGrade(e, item.grade ?? "normal")));
+            if (needsSeat && hasDemand) waiting.push(w.tree);
+        }
+        if (liveOnPool === 0 && waiting.length > 0) {
+            if (hasHeadroom) {
+                const summary = m.windows.length > 0
+                    ? m.windows.map(w => `${windowLabel(w.minutes)} ${i64(Math.round(w.left))}%`).join(", ")
+                    : "ready";
+                alarms.push({ kind: "unused-refill", target, detail: `${summary}; 0 active, can run ${waiting.join(", ")}` });
+            } else if (inHoldBand) {
+                holdKeys.push(`unused-refill:${target}`);
+            }
+        }
+    }
+    return { alarms, holdKeys };
+}
+
+function findHungRestingJobs(
+    settings: Settings,
+    state: State,
+    snapshot: WatchSnapshot,
+    now: i64,
+    staleMs: i64,
+    standsStillTrees: Set<string>,
+    runawayPids: Set<i64>,
+    runawayTrees: Set<string>,
+): Vec<Alarm> {
+    if (snapshot.jobs === undefined) return [];
+    let out: Vec<Alarm> = [];
+    for (const worker of settings.workers) {
+        if (standsStillTrees.has(worker.tree) || runawayTrees.has(worker.tree)) continue;
+        const home = state.homes.find(h => h.tree === worker.tree);
+        if (!isWorkerResting(worker.always, home)) continue;
+        const restedLongEnough = home === undefined
+            || home!.restedAt === undefined
+            || home!.restedAt! <= 0
+            || now - home!.restedAt! >= staleMs;
+        if (!restedLongEnough) continue;
+        if ((snapshot.holds ?? []).some(h => h.tree === worker.tree && h.until > now)) continue;
+        const found = snapshot.jobs!.trees.find(t => t.tree === worker.tree);
+        if (found === undefined || found!.living.length === 0) continue;
+        if (found!.living.some(p => runawayPids.has(p.pid))) continue;
+        const hung = found!.living.filter(p =>
+            p.seconds * 1000 >= staleMs
+            && !isWatchJob(p)
+            && !isPreviewServerCommand(p.command)
+        );
+        if (hung.length === 0) continue;
+        let oldest = hung[0];
+        for (const p of hung) {
+            if (p.seconds > oldest.seconds) oldest = p;
+        }
+        const extra = hung.length > 1 ? ` (+${hung.length - 1} more)` : "";
+        out.push({
+            kind: "job-hung",
+            target: worker.tree,
+            detail: `resting lane has living job: ${jobText(oldest)}${extra}`,
+        });
+    }
+    return out;
+}
+
+/** Pure watch check over one snapshot of terminals, work items, processes, and tree changes. */
+export function look(
+    settings: Settings,
+    state: State,
+    snapshot: WatchSnapshot,
+    now: i64,
+    limits: WatchLimits = DEFAULT_WATCH_LIMITS,
+): Vec<Alarm> {
+    const alarms: Vec<Alarm> = [];
+
+    if (snapshot.lastTickAt > 0 && now - snapshot.lastTickAt > limits.tickStaleMs) {
+        const mins = (now - snapshot.lastTickAt) / MINUTE;
+        alarms.push({ kind: "tick-stopped", target: "tick", detail: `last tick was ${mins}m ago` });
+    }
+
+    const knownTrees = new Set<string>();
+    for (const worker of settings.workers) knownTrees.add(worker.tree);
+    const standsStillTrees = new Set<string>();
+
+    if (snapshot.listFailed !== true) {
+        for (const worker of settings.workers) {
+            const home = state.homes.find(h => h.tree === worker.tree);
+            const isResting = isWorkerResting(worker.always, home);
+
+            const terms = snapshot.terminals.filter(t => t.tree === worker.tree);
+            const live = terms.filter(t => t.alive);
+            if (live.length === 0) {
+                if (!isResting) {
+                    const detail = terms.length === 0 ? "terminal absent" : `terminal ${terms[0].handle} exited`;
+                    alarms.push({ kind: "worker-gone", target: worker.tree, detail });
+                }
+                continue;
+            }
+
+            for (const term of live) {
+                if (term.screenState === "error" || term.screenState === "trust" || term.screenState === "spent") {
+                    alarms.push({ kind: "agent-error", target: worker.tree,
+                        detail: term.screenState === "trust" ? "waiting for folder trust confirmation"
+                            : term.screenState === "spent" ? "stands at the spent limit of its agent" : "agent screen shows an error" });
+                    break;
+                }
+            }
+
+            // Handover/rollover check: suppress idle-work while waiting for next tick rollover or within 2m of a new rolled-over session;
+            // report if a rolled-over session is still not working after 2 minutes (including lanes that always run).
+            const isHeld = (snapshot.holds ?? []).some(h => h.tree === worker.tree && h.until > now);
+            const foundForIdle = snapshot.jobs?.trees.find(t => t.tree === worker.tree);
+            const hasLivingJob = foundForIdle !== undefined && foundForIdle!.living.length > 0;
+            const roll = (snapshot.rollovers ?? []).find(r => r.tree === worker.tree);
+            const isHandoverIdle = live.some(t => t.handoverWritten === true);
+            const pendingRoll = (roll !== undefined && roll!.pendingRollover) || isHandoverIdle;
+            const recentlyRolled = roll !== undefined && roll!.rolledAt > 0 && now - roll!.rolledAt < 2 * MINUTE;
+            const rolloverCheckDue = roll !== undefined && roll!.rolledAt > 0
+                && now - roll!.rolledAt >= 2 * MINUTE && now - roll!.rolledAt < 30 * MINUTE
+                && (roll!.newHandle === "" || live.some(t => t.handle === roll!.newHandle));
+            const urgent = snapshot.works.filter(w =>
+                w.worker === worker.tree && w.waits === "" && (w.doing || w.level === "P0" || w.level === "P1"));
+            const isEmptyQueue = live.some(t => t.emptyQueue === true);
+            const hasUrgentOrAlways = urgent.length > 0 || (worker.always && !isEmptyQueue);
+
+            if (!isResting && !isHeld && !hasLivingJob && rolloverCheckDue && hasUrgentOrAlways && live.every(t => t.screenState === "idle")) {
+                const mins = (now - roll!.rolledAt) / MINUTE;
+                alarms.push({
+                    kind: "idle-work",
+                    target: worker.tree,
+                    detail: `new session did not start working ${mins}m after rollover`,
+                });
+            } else if (!isResting && !isHeld && !hasLivingJob && !pendingRoll && !recentlyRolled && live.every(t => t.screenState === "idle")) {
+                const urgentP01 = snapshot.works.filter(w =>
+                    w.worker === worker.tree && w.waits === "" && (w.level === "P0" || w.level === "P1"));
+                if (urgentP01.length > 0) {
+                    const p0Doing = urgentP01.find(w => w.level === "P0" && w.doing);
+                    const p0Open = urgentP01.find(w => w.level === "P0");
+                    const p1Doing = urgentP01.find(w => w.doing);
+                    const top = p0Doing !== undefined ? p0Doing!
+                        : p0Open !== undefined ? p0Open!
+                        : p1Doing !== undefined ? p1Doing! : urgentP01[0];
+                    alarms.push({
+                        kind: "idle-work",
+                        target: worker.tree,
+                        detail: `idle with open ${top.level} work (${top.id})`,
+                    });
+                }
+            }
+
+            // Flag stands-still when a live terminal is actively busy (even if restedAt was set) or when a non-resting worker has claimed `doing` ready work.
+            const isBusy = live.some(t => t.screenState === "busy");
+            const hasDoingWork = snapshot.works.some(w => w.worker === worker.tree && w.waits === "" && w.doing);
+            const expectsOutput = isBusy || (!isResting && hasDoingWork);
+            if (expectsOutput) {
+                const latestOutput = live.reduce((best, t) => Math.maxI64(best, t.lastOutputAt), 0);
+                const outputStale = latestOutput > 0 && now - latestOutput > limits.staleMs;
+                const frozenAt = live.reduce((best, t) => {
+                    const u = t.unchangedSince ?? 0;
+                    return u > 0 ? (best === 0 ? u : Math.maxI64(best, u)) : best;
+                }, 0);
+                const screenStale = frozenAt > 0 && now - frozenAt > limits.staleMs;
+                if (outputStale || screenStale) {
+                    const found = snapshot.jobs?.trees.find(t => t.tree === worker.tree);
+                    const exemptWatch = found !== undefined && found.living.some(isWatchJob);
+                    const exemptRestedPreview = isResting && found !== undefined && found.living.length > 0
+                        && found.living.every(p => isPreviewServerCommand(p.command));
+                    if (!exemptWatch && !exemptRestedPreview) {
+                        const refAt = outputStale ? latestOutput : frozenAt;
+                        const mins = (now - refAt) / MINUTE;
+                        const why = outputStale ? `no terminal output for ${mins}m` : `screen unchanged for ${mins}m`;
+                        const cause = found === undefined || !found.agent ? ""
+                            : found.living.length === 0 ? "; no job of its own lives: it ended unnoticed"
+                            : `; its job runs: ${jobText(found.living[0])}`;
+                        standsStillTrees.add(worker.tree);
+                        alarms.push({ kind: "stands-still", target: worker.tree, detail: `${why}${cause}` });
+                    }
+                }
+            }
+        }
+
+        // Any live terminal whose tree is not registered in settings is also an unknown agent (unless ignored as not-mine).
+        const ignoredHandles = limits.ignoreHandles ?? [];
+        for (const term of snapshot.terminals) {
+            if (term.alive && !knownTrees.has(term.tree) && !ignoredHandles.includes(term.handle)) {
+                alarms.push({ kind: "unknown-agent", target: term.handle !== "" ? term.handle : term.tree,
+                    detail: `untracked live terminal for ${term.tree}` });
+            }
+        }
+    }
+    const ignoredExtra = limits.ignoreHandles ?? [];
+    for (const extra of snapshot.extraAgents) {
+        if (ignoredExtra.includes(extra.id)) continue;
+        alarms.push({ kind: "unknown-agent", target: extra.id, detail: extra.label });
+    }
+
+    const runawayPids = new Set<i64>();
+    const runawayTrees = new Set<string>();
+    for (const job of snapshot.jobs?.stray ?? []) {
+        if (job.kind !== "runaway") continue;
+        runawayPids.add(job.proc.pid);
+        runawayTrees.add(job.tree);
+        const base = Path.basename(job.tree);
+        if (base !== "") runawayTrees.add(base);
+        alarms.push({ kind: "job-runaway", target: `${job.proc.pid}`, detail: `${jobText(job.proc)} in ${job.tree}` });
+    }
+    for (const found of snapshot.jobs?.trees ?? []) {
+        for (const one of found.twice) {
+            alarms.push({ kind: "job-twice", target: found.tree, detail: `the same command runs twice: ${jobText(one)}` });
+        }
+    }
+    for (const alarm of findHungRestingJobs(settings, state, snapshot, now, limits.staleMs, standsStillTrees, runawayPids, runawayTrees)) {
+        alarms.push(alarm);
+    }
+
+    for (const work of snapshot.works) {
+        if (work.waits.toLowerCase() === "approval") {
+            const who = work.worker !== "" ? work.worker : "unassigned";
+            alarms.push({ kind: "waits-approval", target: work.id, detail: `${who} waits for approval` });
+        }
+    }
+
+    // Group dirty files across trees to flag any repository path edited concurrently by two or more trees.
+    const owners = new Map<string, Vec<string>>();
+    const fileOrder: Vec<string> = [];
+    for (const change of snapshot.dirtyTrees) {
+        for (const rawFile of change.files) {
+            const file = normalizePath(rawFile);
+            if (file === "" || (limits.shared !== undefined && limits.shared!(file))) continue;
+            let list = owners.get(file) ?? [];
+            if (!owners.has(file)) fileOrder.push(file);
+            if (!list.includes(change.tree)) list.push(change.tree);
+            owners.set(file, list);
+        }
+    }
+    const allowed = limits.ignoreOverlaps ?? [];
+    for (const file of fileOrder) {
+        const trees = owners.get(file) ?? [];
+        if (trees.length >= 2 && !allPairsIgnored(trees, allowed)) {
+            alarms.push({ kind: "file-collision", target: file, detail: `changed in ${trees.join(", ")}` });
+        }
+    }
+
+    return alarms;
+}
+
+/** Emits a session-cap alarm when a worker stays at/above its token cap for >= GRACEMS after being warned. */
+export function evaluateSessionCaps(infos: Vec<SessionCapInfo>, now: i64, graceMs: i64 = 30 * MINUTE): Vec<Alarm> {
+    let alarms: Vec<Alarm> = [];
+    for (const info of infos) {
+        if (info.capTokens <= 0 || info.contextTokens < info.capTokens) continue;
+        if (info.warnedAt <= 0 || now - info.warnedAt < graceMs) continue;
+        const mins = (now - info.warnedAt) / MINUTE;
+        alarms.push({
+            kind: "session-cap",
+            target: info.tree,
+            detail: `context ${info.contextTokens / 1000}k/${info.capTokens / 1000}k tokens (warned ${mins}m ago; still not rolled over)`,
+        });
+    }
+    return alarms;
+}

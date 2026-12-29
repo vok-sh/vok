@@ -1,0 +1,610 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+import * as Path from "vok/path";
+import * as Task from "vok/task";
+import * as Agents from "./agents.vok";
+import {CrewConfig, CrewState, EngineConfig, HostConfig, TerminalRecord, WorkerConfig} from "./config.vok";
+import {HOST_PROBE_CONCURRENCY, Host, HostTerminal, isAgentTerminal, mapBounded, Screen} from "./host.vok";
+import {keeper, keeperAt} from "./hosts/keeper.vok";
+import {tmux} from "./hosts/tmux.vok";
+import {meterProbeTimeoutMsFor} from "./meters.vok";
+import {Terminal} from "./model.vok";
+import {agentIn, inTreeDir, resolveNotMine} from "./store.vok";
+import {WorkerEngineHint} from "./tokens.vok";
+import {ExtraAgent, WatchTerminal} from "./watch.vok";
+import {WORKS_TIMEOUT_MS} from "./works.vok";
+
+export const PROBE_TIMEOUT_MS: i64 = 5000;
+
+export function boundedProbe<T>(timeoutMs: i64, work: () => T, fallback: () => T): T {
+    try { return Task.within(timeoutMs, () => work()); }
+    catch { return fallback(); }
+}
+
+export type Observed = {
+    terminals: Vec<Terminal>;
+    watchTerminals: Vec<WatchTerminal>;
+    extraAgents: Vec<ExtraAgent>;
+    records: Vec<TerminalRecord>;
+    screenHashes?: Vec<{ tree: string; hash: string; transientError: bool; }>;
+    titles?: Vec<{ handle: string; title: string; }>;
+    spentMenus?: Vec<{ tree: string; handle: string; engine: string; }>;
+    listFailed?: bool;
+    timedOutHandles?: Vec<string>;
+};
+
+export function isRememberedSpent(cs: CrewState, tree: string, handle: string, now: i64): bool {
+    return (cs.spent ?? []).some(s => s.tree === tree && s.handle === handle && s.until > now);
+}
+
+export function findEngine(config: CrewConfig, name: string): Option<EngineConfig> {
+    return config.engines.find(e => e.engine.name === name);
+}
+
+export function findWorker(config: CrewConfig, tree: string): Option<WorkerConfig> {
+    return config.workers.find(w => w.worker.tree === tree);
+}
+
+export function classifyAdopted(config: CrewConfig, wc: WorkerConfig, defaultEngine: string, snap: Screen): { state: Agents.ScreenState; engine: string; } {
+    if (!snap.rendered || !snap.alive) return { state: "unknown", engine: defaultEngine };
+    const defaultEc = findEngine(config, defaultEngine);
+    const defaultAgent = defaultEc !== undefined ? agentIn(config, defaultEc.engine.agent) : undefined;
+    if (defaultAgent !== undefined) {
+        const st = Agents.screenState(defaultAgent, snap.text);
+        if (st !== "unknown") return { state: st, engine: defaultEngine };
+    }
+    let candidateEngines: Vec<EngineConfig> = [];
+    for (const name of wc.worker.engines) {
+        const ec = findEngine(config, name);
+        if (ec !== undefined && !candidateEngines.some(e => e.engine.name === ec.engine.name)) candidateEngines.push(ec);
+    }
+    const pool = candidateEngines.length > 0 ? candidateEngines : config.engines;
+    let seenAgents = new Set<string>();
+    let matchedAgents: Vec<{ name: string; state: Agents.ScreenState; }> = [];
+    for (const ec of pool) {
+        const agentName = ec.engine.agent;
+        if (seenAgents.has(agentName) || (defaultEc !== undefined && agentName === defaultEc.engine.agent)) continue;
+        seenAgents.add(agentName);
+        const agent = agentIn(config, agentName);
+        if (agent === undefined) continue;
+        const st = Agents.screenState(agent, snap.text);
+        if (st !== "unknown") matchedAgents.push({ name: agentName, state: st });
+    }
+    if (matchedAgents.length === 0) return { state: "unknown", engine: defaultEngine };
+    if (matchedAgents.length === 1) {
+        const matchingEngines = pool.filter(ec => ec.engine.agent === matchedAgents[0].name);
+        if (matchingEngines.length === 1) {
+            return { state: matchedAgents[0].state, engine: matchingEngines[0].engine.name };
+        }
+    }
+    return { state: matchedAgents[0].state, engine: defaultEngine };
+}
+
+function isNonSpentLiveState(state: Agents.ScreenState): bool {
+    return state === "busy" || state === "idle" || state === "trust";
+}
+
+function candidateRank(state: Agents.ScreenState): i64 {
+    if (state === "busy") return 4;
+    if (state === "idle") return 3;
+    if (state === "trust") return 2;
+    if (state === "spent" || state === "error") return 1;
+    return 0;
+}
+
+export function effectiveScreenState(
+    crewState: CrewState,
+    tree: string,
+    handle: string,
+    snap: Screen,
+    rawState: Agents.ScreenState,
+    isTimedOut: bool,
+    now: i64,
+): Agents.ScreenState {
+    if (!snap.alive || isTimedOut) return "unknown";
+    if (snap.rendered && Agents.isSpentMenu(snap.text)) return "spent";
+    if (snap.rendered && rawState !== "busy" && isRememberedSpent(crewState, tree, handle, now)) return "spent";
+    return rawState;
+}
+
+type AdoptedCandidate = {
+    terminal: HostTerminal;
+    snap: Screen;
+    state: Agents.ScreenState;
+    engine: string;
+};
+
+type SelectedTerminal = {
+    terminal?: HostTerminal;
+    snap?: Screen;
+    state: Agents.ScreenState;
+    engine: string;
+    savedDropped: bool;
+};
+
+function fetchScreens(host: Host, handles: Vec<string>, cache: mut Map<string, Screen>, timedOut: mut Set<string>, timeoutMs: i64): void {
+    const needed: Vec<string> = [];
+    for (const h of handles) {
+        if (h !== "" && !cache.has(h) && !needed.includes(h)) needed.push(h);
+    }
+    if (needed.length === 0) return;
+    const results = mapBounded(needed, HOST_PROBE_CONCURRENCY, (h): Option<Screen> =>
+        boundedProbe<Option<Screen>>(timeoutMs, () => Option.some(host.screen(h)), () => Option.none()));
+    for (let i: i64 = 0; i < needed.length; i += 1) {
+        const res = results[i];
+        if (res === undefined || res!.failed === true) {
+            timedOut.add(needed[i]);
+            // A timed-out or failed read must be treated as alive=true, rendered=false (unknown), NOT absent/dead.
+            cache.set(needed[i], { text: "", rendered: false, alive: true, failed: true });
+        } else {
+            cache.set(needed[i], res!);
+        }
+    }
+}
+
+export function listTerminals(host: Host, probeTimeoutMs: i64): Option<Vec<HostTerminal>> {
+    return boundedProbe<Option<Vec<HostTerminal>>>(
+        probeTimeoutMs,
+        () => host.listStatus !== undefined ? host.listStatus!() : Option.some(host.list()),
+        () => Option.none(),
+    );
+}
+
+function classifySavedScreen(
+    config: CrewConfig,
+    crewState: CrewState,
+    wc: WorkerConfig,
+    savedEngName: string,
+    handle: string,
+    snap: Screen,
+    isTimedOut: bool,
+    now: i64,
+): { state: Agents.ScreenState; recognized: bool; } {
+    if (!snap.alive || !snap.rendered || isTimedOut) {
+        return { state: "unknown", recognized: false };
+    }
+    const classified = classifyAdopted(config, wc, savedEngName, snap);
+    const effState = effectiveScreenState(crewState, wc.worker.tree, handle, snap, classified.state, false, now);
+    return { state: effState, recognized: classified.state !== "unknown" || effState !== "unknown" };
+}
+
+function pickLiveCandidate(
+    config: CrewConfig,
+    crewState: CrewState,
+    wc: WorkerConfig,
+    defaultEngine: string,
+    candidates: Vec<HostTerminal>,
+    screenOf: (handle: string) => Screen,
+    timedOut: Set<string>,
+    now: i64,
+    requireNonSpentLive: bool,
+): Option<AdoptedCandidate> {
+    let best: Option<AdoptedCandidate> = undefined;
+    let bestRank: i64 = -1;
+    for (const cand of candidates) {
+        const snap = screenOf(cand.handle);
+        if (!snap.alive) continue;
+        const candTimedOut = timedOut.has(cand.handle);
+        const classified = classifyAdopted(config, wc, defaultEngine, snap);
+        const effState = effectiveScreenState(crewState, wc.worker.tree, cand.handle, snap, classified.state, candTimedOut, now);
+        if (requireNonSpentLive && (candTimedOut || !snap.rendered || !isNonSpentLiveState(effState))) continue;
+        const rank = candTimedOut ? -1 : candidateRank(effState);
+        if (best === undefined || rank > bestRank) {
+            best = { terminal: cand, snap, state: effState, engine: classified.engine };
+            bestRank = rank;
+            if (effState === "busy") break;
+        }
+    }
+    return best;
+}
+
+function selectWorkerTerminal(
+    config: CrewConfig,
+    crewState: CrewState,
+    wc: WorkerConfig,
+    defaultEngine: string,
+    savedEntry: Option<HostTerminal>,
+    savedEngName: string,
+    candidates: Vec<HostTerminal>,
+    screenOf: (handle: string) => Screen,
+    timedOut: Set<string>,
+    now: i64,
+): SelectedTerminal {
+    let savedAliveAgent = false;
+    let savedSnap: Option<Screen> = undefined;
+    let savedState: Agents.ScreenState = "unknown";
+    let savedDropped = false;
+    if (savedEntry !== undefined && savedEntry.alive) {
+        const snap = screenOf(savedEntry.handle);
+        const savedTimedOut = timedOut.has(savedEntry.handle);
+        const cls = classifySavedScreen(config, crewState, wc, savedEngName, savedEntry.handle, snap, savedTimedOut, now);
+        if (snap.alive && (isAgentTerminal(savedEntry) || cls.recognized || savedTimedOut)) {
+            savedAliveAgent = true;
+            savedSnap = snap;
+            savedState = cls.state;
+            if (savedTimedOut || isNonSpentLiveState(cls.state)) {
+                return { terminal: savedEntry, snap, state: cls.state, engine: savedEngName, savedDropped: false };
+            }
+        } else {
+            savedDropped = true;
+        }
+    }
+    const adopted = pickLiveCandidate(config, crewState, wc, defaultEngine, candidates, screenOf, timedOut, now, savedAliveAgent);
+    if (adopted !== undefined) {
+        return { terminal: adopted.terminal, snap: adopted.snap, state: adopted.state, engine: adopted.engine, savedDropped };
+    }
+    if (savedAliveAgent && savedEntry !== undefined) {
+        return { terminal: savedEntry, snap: savedSnap, state: savedState, engine: savedEngName, savedDropped: false };
+    }
+    if (savedEntry !== undefined && !savedDropped) {
+        return { terminal: savedEntry, snap: undefined, state: "unknown", engine: savedEngName, savedDropped: false };
+    }
+    return { terminal: undefined, snap: undefined, state: "unknown", engine: defaultEngine, savedDropped };
+}
+
+/** Syncs crewState.terminals, homes, and (optionally) spent when observeWorker adopts a different terminal handle or engine for TREE. */
+export function syncAdoptedWorkerState(
+    crewState: CrewState,
+    tree: string,
+    prevRec: Option<TerminalRecord>,
+    nextRec: Option<TerminalRecord>,
+    records: Vec<TerminalRecord>,
+    pruneSpent: bool = true,
+): CrewState {
+    let next = { ...crewState, terminals: records };
+    if (nextRec === undefined) return next;
+    const handleChanged = prevRec === undefined || prevRec!.handle !== nextRec!.handle;
+    if (pruneSpent && handleChanged) {
+        next = { ...next, spent: (next.spent ?? []).filter(s => s.tree !== tree || s.handle === nextRec!.handle) };
+    }
+    if (nextRec!.engine !== "") {
+        const home = next.state.homes.find(h => h.tree === tree);
+        if (home !== undefined && home!.engine !== nextRec!.engine) {
+            const syncedHomes = next.state.homes.map(h => h.tree === tree ? { ...h, engine: nextRec!.engine } : h);
+            next = { ...next, state: { ...next.state, homes: syncedHomes } };
+        }
+    }
+    return next;
+}
+
+/** Resolves the matching agent for REC on screen S, falling back to a unique matching agent in WC's engine list. */
+export function resolveSendAgent(config: CrewConfig, wc: Option<WorkerConfig>, rec: TerminalRecord, s: Screen): Option<Agents.Agent> {
+    const base = agentIn(config, findEngine(config, rec.engine)?.engine.agent ?? "");
+    if (!s.alive || !s.rendered) return base;
+    if (base !== undefined && Agents.screenState(base!, s.text) !== "unknown") return base;
+    if (wc === undefined) return base;
+    let matched: Vec<Agents.Agent> = [];
+    for (const name of wc!.worker.engines) {
+        const ag = agentIn(config, findEngine(config, name)?.engine.agent ?? "");
+        if (ag === undefined || matched.some(m => m.name === ag!.name)) continue;
+        if (Agents.screenState(ag!, s.text) !== "unknown") matched.push(ag!);
+    }
+    return matched.length === 1 ? matched[0] : base;
+}
+
+export type SendTarget = {
+    crewState: CrewState;
+    rec?: TerminalRecord;
+    snap: Screen;
+    agent?: Agents.Agent;
+    state: Agents.ScreenState;
+    menu: bool;
+    spentNow: bool;
+    remembered: bool;
+    checkNow: i64;
+};
+
+/** Resolves the live target terminal for safeSend, adopting a live non-spent agent in wc.dir when the saved terminal is missing, dead, spent, unknown, or error. */
+export function resolveSendTarget(
+    config: CrewConfig,
+    host: Host,
+    crewState: CrewState,
+    tree: string,
+    clockNow: () => i64,
+): SendTarget {
+    const notMine = resolveNotMine(config);
+    const wc = findWorker(config, tree);
+    let workCs = crewState;
+    let rec = workCs.terminals.find(r => r.tree === tree && !notMine.handles.has(r.handle));
+    if (rec === undefined) {
+        const refreshed = observeWorker(config, workCs, host, tree, PROBE_TIMEOUT_MS, clockNow());
+        const adopted = refreshed.find(r => r.tree === tree && !notMine.handles.has(r.handle));
+        if (adopted === undefined) {
+            return { crewState: workCs, rec: undefined, snap: { text: "", rendered: false, alive: false }, agent: undefined, state: "unknown", menu: false, spentNow: false, remembered: false, checkNow: clockNow() };
+        }
+        workCs = syncAdoptedWorkerState(workCs, tree, rec, adopted, refreshed);
+        rec = adopted;
+    }
+    const readTarget = (cs: CrewState, r: TerminalRecord): SendTarget => {
+        const snap = host.screen(r.handle);
+        const checkNow = clockNow();
+        const agent = resolveSendAgent(config, wc, r, snap);
+        const state: Agents.ScreenState = snap.alive && snap.rendered && agent !== undefined ? Agents.screenState(agent!, snap.text) : "unknown";
+        const menu = snap.alive && snap.rendered && Agents.isSpentMenu(snap.text);
+        const spentNow = snap.alive && snap.rendered && (menu || state === "spent");
+        const remembered = snap.alive && snap.rendered && isRememberedSpent(cs, tree, r.handle, checkNow) && state !== "busy";
+        return { crewState: cs, rec: r, snap, agent, state, menu, spentNow, remembered, checkNow };
+    };
+    let cur = readTarget(workCs, rec!);
+    if (cur.snap.failed !== true && (!cur.snap.alive || !cur.snap.rendered || cur.menu || cur.spentNow || cur.remembered || cur.state === "unknown" || cur.state === "error")) {
+        const refreshed = observeWorker(config, workCs, host, tree, PROBE_TIMEOUT_MS, cur.checkNow);
+        const adopted = refreshed.find(r => r.tree === tree && !notMine.handles.has(r.handle));
+        if (adopted !== undefined && adopted!.handle !== rec!.handle) {
+            workCs = syncAdoptedWorkerState(workCs, tree, rec, adopted, refreshed);
+            cur = readTarget(workCs, adopted!);
+        }
+    }
+    return cur;
+}
+
+/** Inspects other agent terminals in WC.dir before opening a replacement window: ignores proven-dead terminals and
+ * proven-spent leftover terminals alongside an alive saved agent, failing closed on any other untracked live terminal. */
+export function inspectOtherLiveTerminals(
+    config: CrewConfig,
+    crewState: CrewState,
+    host: Host,
+    wc: WorkerConfig,
+    tree: string,
+    oldEngineName: string,
+    oldAlive: bool,
+    otherCandidates: Vec<HostTerminal>,
+    probeTimeoutMs: i64,
+    now: i64,
+): { blocker: string; ignoredHandles: Vec<string>; ignoredSpentCount: i64; } {
+    let ignoredHandles: Vec<string> = [];
+    let ignoredSpentCount: i64 = 0;
+    for (const other of otherCandidates) {
+        const otherSnapOpt = boundedProbe<Option<Screen>>(probeTimeoutMs, () => Option.some(host.screen(other.handle)), () => Option.none());
+        if (otherSnapOpt !== undefined && otherSnapOpt!.failed !== true && !otherSnapOpt!.alive) {
+            ignoredHandles.push(other.handle);
+            continue;
+        }
+        if (oldAlive && otherSnapOpt !== undefined && otherSnapOpt!.failed !== true && otherSnapOpt!.rendered) {
+            const otherClass = classifyAdopted(config, wc, oldEngineName, otherSnapOpt!);
+            const otherEff = effectiveScreenState(crewState, tree, other.handle, otherSnapOpt!, otherClass.state, false, now);
+            if (otherEff === "spent") {
+                ignoredHandles.push(other.handle);
+                ignoredSpentCount += 1;
+                continue;
+            }
+        }
+        return { blocker: other.handle, ignoredHandles, ignoredSpentCount };
+    }
+    return { blocker: "", ignoredHandles, ignoredSpentCount };
+}
+
+/** Matches live host terminals to configured workers in parallel within PROBETIMEOUTMS and classifies each rendered screen via the agent table.
+ * Excludes any terminal handle configured under `notMine` and prefers a live non-spent agent over a spent/unknown/dead saved handle. */
+export function observeTerminals(config: CrewConfig, crewState: CrewState, host: Host, probeTimeoutMs: i64 = PROBE_TIMEOUT_MS, now: i64 = sys.time()): Observed {
+    const notMine = resolveNotMine(config);
+    const liveOpt = listTerminals(host, probeTimeoutMs);
+    const listFailed = liveOpt === undefined;
+    const live = (liveOpt ?? []).filter(t => !notMine.handles.has(t.handle));
+    let terminals: Vec<Terminal> = [];
+    let watchTerminals: Vec<WatchTerminal> = [];
+    let extraAgents: Vec<ExtraAgent> = [];
+    let records: Vec<TerminalRecord> = [];
+    let screenHashes: Vec<{ tree: string; hash: string; transientError: bool; }> = [];
+    let titles: Vec<{ handle: string; title: string; }> = live.filter(t => t.alive).map(t => ({ handle: t.handle, title: t.title }));
+    let spentMenus: Vec<{ tree: string; handle: string; engine: string; }> = [];
+    let matchedHandles = new Set<string>();
+    let deadSavedHandles = new Set<string>();
+    let timedOut = new Set<string>();
+
+    // Pre-reserve all live saved handles (excluding notMine) so fallback inTreeDir matching cannot steal another worker's opened terminal.
+    const reservedSaved = new Set<string>();
+    for (const wc of config.workers) {
+        const saved = crewState.terminals.find(t => t.tree === wc.worker.tree && !notMine.handles.has(t.handle));
+        if (saved === undefined) continue;
+        const entry = live.find(t => t.handle === saved.handle && t.alive);
+        if (entry !== undefined) reservedSaved.add(entry.handle);
+    }
+
+    // Batch 1: read all live saved handles plus adoption candidates for workers lacking a live saved agent handle, concurrently.
+    let screens = new Map<string, Screen>();
+    const batch1: Vec<string> = [];
+    for (const wc of config.workers) {
+        const saved = crewState.terminals.find(t => t.tree === wc.worker.tree && !notMine.handles.has(t.handle));
+        const savedLive = saved !== undefined ? live.find(t => t.handle === saved.handle && t.alive) : undefined;
+        if (savedLive !== undefined) {
+            batch1.push(savedLive.handle);
+        }
+        if (savedLive === undefined || !isAgentTerminal(savedLive)) {
+            for (const cand of live) {
+                if (cand.alive && isAgentTerminal(cand) && !reservedSaved.has(cand.handle) && inTreeDir(cand.dir, wc.dir)) batch1.push(cand.handle);
+            }
+        }
+    }
+    fetchScreens(host, batch1, screens, timedOut, probeTimeoutMs);
+
+    // Batch 2 (rare): if any saved handle's screen proved exited/dead, plain shell, or degraded (spent/unknown/error, not timed out), prefetch adoption candidates in parallel.
+    const batch2: Vec<string> = [];
+    for (const wc of config.workers) {
+        const saved = crewState.terminals.find(t => t.tree === wc.worker.tree && !notMine.handles.has(t.handle));
+        const savedLive = saved !== undefined ? live.find(t => t.handle === saved.handle && t.alive) : undefined;
+        if (savedLive === undefined || timedOut.has(savedLive.handle)) continue;
+        const snap = screens.get(savedLive.handle);
+        if (snap === undefined) continue;
+        const home = crewState.state.homes.find(h => h.tree === wc.worker.tree);
+        const savedEngName = saved!.engine !== "" ? saved!.engine : (home !== undefined ? home.engine : wc.worker.engine);
+        const cls = classifySavedScreen(config, crewState, wc, savedEngName, savedLive.handle, snap, false, now);
+        if (snap.alive && (isAgentTerminal(savedLive) || cls.recognized) && isNonSpentLiveState(cls.state)) continue;
+        for (const cand of live) {
+            if (cand.alive && isAgentTerminal(cand) && !reservedSaved.has(cand.handle) && inTreeDir(cand.dir, wc.dir)) batch2.push(cand.handle);
+        }
+    }
+    fetchScreens(host, batch2, screens, timedOut, probeTimeoutMs);
+
+    const screenOf = (handle: string): Screen => screens.get(handle) ?? { text: "", rendered: false, alive: false };
+
+    for (const wc of config.workers) {
+        const tree = wc.worker.tree;
+        const home = crewState.state.homes.find(h => h.tree === tree);
+        let engineName = home !== undefined ? home.engine : wc.worker.engine;
+        const saved = crewState.terminals.find(t => t.tree === tree && !notMine.handles.has(t.handle));
+        const savedEngName = saved !== undefined && saved!.engine !== "" ? saved!.engine : engineName;
+
+        if (listFailed) {
+            if (saved !== undefined) records.push(saved);
+            terminals.push({ tree, engine: savedEngName, status: "unknown" });
+            continue;
+        }
+
+        // Prefer saved handle when it is a healthy live non-spent agent (or timed out); otherwise prefer a live non-spent agent in wc.dir.
+        const savedEntry = saved !== undefined ? live.find(t => t.handle === saved.handle && !matchedHandles.has(t.handle)) : undefined;
+        const candidates = live.filter(t => t.alive && isAgentTerminal(t) && !matchedHandles.has(t.handle) && !reservedSaved.has(t.handle) && inTreeDir(t.dir, wc.dir));
+        const picked = selectWorkerTerminal(config, crewState, wc, engineName, savedEntry, savedEngName, candidates, screenOf, timedOut, now);
+        if (picked.savedDropped && savedEntry !== undefined) deadSavedHandles.add(savedEntry.handle);
+        const found = picked.terminal;
+        const foundSnap = picked.snap;
+        const foundState = picked.state;
+        engineName = picked.engine;
+        if (found === undefined) {
+            terminals.push({ tree, engine: engineName, status: "absent" });
+            continue;
+        }
+        matchedHandles.add(found.handle);
+        records.push({ tree, handle: found.handle, engine: engineName });
+
+        if (!found.alive) {
+            terminals.push({ tree, engine: engineName, status: "absent" });
+            watchTerminals.push({ tree, handle: found.handle, alive: false, screenState: "unknown", lastOutputAt: found.lastOutputAt, engine: engineName });
+            continue;
+        }
+
+        const eng = findEngine(config, engineName);
+        const agent = eng !== undefined ? agentIn(config, eng.engine.agent) : undefined;
+        const snap = foundSnap ?? screenOf(found.handle);
+        const menuSpent = snap.alive && snap.rendered && Agents.isSpentMenu(snap.text);
+        if (menuSpent) spentMenus.push({ tree, handle: found.handle, engine: engineName });
+        let sState: Agents.ScreenState = menuSpent ? "spent"
+            : foundSnap !== undefined ? foundState
+            : (snap.rendered && snap.alive && agent !== undefined ? Agents.screenState(agent, snap.text) : "unknown");
+        // After Escape dismisses agy's spent menu, the screen no longer says spent; remember spent until reset time unless the worker became busy.
+        // Require a rendered screen so unrendered live terminals stay `unknown` rather than scheduling a move that replaceWindow rejects.
+        if (snap.alive && snap.rendered && !timedOut.has(found.handle) && sState !== "busy" && isRememberedSpent(crewState, tree, found.handle, now)) {
+            sState = "spent";
+        }
+        const status: "idle" | "busy" | "spent" | "absent" | "unknown" = !snap.alive ? "absent"
+            : timedOut.has(found.handle) ? "unknown"
+            : sState === "busy" ? "busy"
+            : sState === "spent" ? "spent"
+            : sState === "idle" ? "idle" : "unknown";
+        const curHash = snap.rendered ? `${Agents.normalizeScreenForStillness(snap.text).hash()}` : "";
+        const prevHash = (crewState.screenHashes ?? []).find(h => h.tree === tree);
+        const unchangedSince: Option<i64> = curHash !== "" && prevHash !== undefined && prevHash!.hash === curHash ? prevHash!.since : undefined;
+        if (snap.alive && curHash !== "") {
+            screenHashes.push({ tree, hash: curHash, transientError: sState !== "busy" && sState !== "spent" && !menuSpent && Agents.isTransientError(snap.text) });
+        }
+        const handoverWritten = snap.alive && snap.rendered && sState === "idle" && Agents.screenShowsHandover(snap.text);
+        const emptyQueue = snap.alive && snap.rendered && sState === "idle" && Agents.screenShowsEmptyQueue(snap.text);
+        terminals.push({ tree, engine: engineName, status });
+        watchTerminals.push({ tree, handle: found.handle, alive: snap.alive, screenState: sState, lastOutputAt: found.lastOutputAt, unchangedSince, engine: engineName, handoverWritten, emptyQueue });
+    }
+
+    // Report any live agent host terminals not matched to a configured worker as extraAgents for watch.vok (ignoring plain agentless shells).
+    for (const item of live) {
+        if (!item.alive || !isAgentTerminal(item) || matchedHandles.has(item.handle) || deadSavedHandles.has(item.handle)) continue;
+        if ((config.extensions ?? []).some(e => (e.agents ?? []).some(a => a.remote === true && a.name === item.agent))) continue;
+        const place = Path.basename(item.dir.withoutSuffix("/"));
+        extraAgents.push({ id: item.handle, label: `untracked live terminal in ${place !== "" ? place : item.dir}` });
+    }
+    return { terminals, watchTerminals, extraAgents, records, screenHashes, titles, spentMenus, listFailed, timedOutHandles: [...timedOut] };
+}
+
+/** Observes only TREE (preserving all other workers' saved terminal records) so single-worker commands never probe the whole fleet. */
+export function observeWorker(config: CrewConfig, crewState: CrewState, host: Host, tree: string, probeTimeoutMs: i64 = PROBE_TIMEOUT_MS, now: i64 = sys.time()): Vec<TerminalRecord> {
+    const wc = findWorker(config, tree);
+    if (wc === undefined) return crewState.terminals;
+    const notMine = resolveNotMine(config);
+    const liveOpt = listTerminals(host, probeTimeoutMs);
+    if (liveOpt === undefined) return crewState.terminals.filter(r => r.tree !== tree || !notMine.handles.has(r.handle));
+    const live = liveOpt!.filter(t => !notMine.handles.has(t.handle));
+    const reservedOther = new Set<string>();
+    for (const rec of crewState.terminals) {
+        if (rec.tree === tree || notMine.handles.has(rec.handle)) continue;
+        if (live.some(t => t.handle === rec.handle && t.alive)) reservedOther.add(rec.handle);
+    }
+    const home = crewState.state.homes.find(h => h.tree === tree);
+    const defaultEngine = home !== undefined ? home.engine : wc.worker.engine;
+    const saved = crewState.terminals.find(t => t.tree === tree && !notMine.handles.has(t.handle));
+    const savedEntry = saved !== undefined ? live.find(t => t.handle === saved.handle) : undefined;
+    const savedEngName = saved !== undefined && saved!.engine !== "" ? saved!.engine : defaultEngine;
+    let screens = new Map<string, Screen>();
+    let timedOut = new Set<string>();
+    let needsCandidates = savedEntry === undefined || !savedEntry.alive;
+    if (savedEntry !== undefined && savedEntry.alive) {
+        fetchScreens(host, [savedEntry.handle], screens, timedOut, probeTimeoutMs);
+        const snap = screens.get(savedEntry.handle)!;
+        const savedTimedOut = timedOut.has(savedEntry.handle);
+        const cls = classifySavedScreen(config, crewState, wc, savedEngName, savedEntry.handle, snap, savedTimedOut, now);
+        needsCandidates = !savedTimedOut && (!snap.alive || (!isAgentTerminal(savedEntry) && !cls.recognized) || !isNonSpentLiveState(cls.state));
+    }
+    const candidates = needsCandidates
+        ? live.filter(t => t.alive && isAgentTerminal(t) && !reservedOther.has(t.handle) && (savedEntry === undefined || t.handle !== savedEntry.handle) && inTreeDir(t.dir, wc.dir))
+        : [];
+    if (candidates.length > 0) {
+        fetchScreens(host, candidates.map(c => c.handle), screens, timedOut, probeTimeoutMs);
+    }
+    const screenOf = (handle: string): Screen => screens.get(handle) ?? { text: "", rendered: false, alive: false };
+    const picked = selectWorkerTerminal(config, crewState, wc, defaultEngine, savedEntry, savedEngName, candidates, screenOf, timedOut, now);
+    let kept = crewState.terminals.filter(r => r.tree !== tree);
+    if (picked.terminal !== undefined) kept.push({ tree, handle: picked.terminal!.handle, engine: picked.engine });
+    return kept;
+}
+
+/** The terminal host that CONFIG names, with the terminals that extensions put beside it. KNOWNDIRS are folders the host may ask about. */
+export function buildCrewHost(config: CrewConfig, knownDirs: Vec<string> = [], cs: Option<CrewState> = undefined): Host {
+    const extensions = config.extensions ?? [];
+    const added = extensions.flatMap(e => e.hosts ?? []).find(k => k.kind === config.host.kind);
+    let host = added !== undefined ? added!.open(config, knownDirs, cs)
+        : config.host.kind === "tmux" ? tmux(config.host.socket, config.host.session) : keeper(keeperAt(config.host.socket, extensions));
+    for (const e of extensions) { if (e.cover !== undefined) host = e.cover!(config, cs, host); }
+    return host;
+}
+
+/** HOST with the screens of all live terminals already read, concurrently within TIMEOUTMS: for looking only, never for acting. */
+export function prefetched(host: Host, timeoutMs: i64 = PROBE_TIMEOUT_MS): Host {
+    const live = boundedProbe(timeoutMs, () => host.list(), () => []);
+    const handles = live.filter(t => t.alive).map(t => t.handle);
+    const dead: Screen = { text: "", rendered: false, alive: false };
+    const screens = mapBounded(handles, HOST_PROBE_CONCURRENCY, (handle): Screen => boundedProbe(timeoutMs, () => host.screen(handle), () => dead));
+    const read = new Map<string, Screen>();
+    for (let i: i64 = 0; i < handles.length; i += 1) read.set(handles[i], screens[i]);
+    return { ...host, list: () => live, listStatus: () => Option.some(live), screen: (handle: string): Screen => read.get(handle) ?? host.screen(handle) };
+}
+
+/** Outer timeout for meter probes during tick: leaves 6 s headroom above per-account meterProbeTimeoutMsFor (14 s -> 20 s)
+ * and 4 s above directory-backed Codex dirGuardMs (16 s) so slow/hung accounts isolate per-account while keeping tick <= 20 s. */
+export function meterTimeoutMsFor(probeTimeoutMs: i64, overrideMs: i64 = 0): i64 {
+    if (overrideMs > 0) return overrideMs;
+    if (probeTimeoutMs < PROBE_TIMEOUT_MS) return probeTimeoutMs;
+    return meterProbeTimeoutMsFor(probeTimeoutMs) + 6000;
+}
+
+/** Outer timeout for GitHub works probes during tick: leaves 2 s headroom above WORKS_TIMEOUT_MS (12 s -> 14 s)
+ * so transient GitHub jitter under parallel tick load does not fall back to stale cached works while staying <= 20 s. */
+export function worksTimeoutMsFor(probeTimeoutMs: i64): i64 {
+    if (probeTimeoutMs < PROBE_TIMEOUT_MS) return probeTimeoutMs;
+    return WORKS_TIMEOUT_MS + 2000;
+}
+
+export const SESSIONS_TIMEOUT_MS: i64 = 12000;
+
+/** Timeout for local session-token probing during tick/watch: allows 12 s in production (in parallel with works/meters)
+ * so heavy build CPU load does not silently drop enforceSessionCaps, while preserving small test bounds (< PROBE_TIMEOUT_MS). */
+export function sessionsTimeoutMsFor(probeTimeoutMs: i64): i64 {
+    if (probeTimeoutMs < PROBE_TIMEOUT_MS) return probeTimeoutMs;
+    return SESSIONS_TIMEOUT_MS;
+}
+
+/** Active engine hints per worker from saved terminal/home records so latestSessionsByWorker can early-exit per account. */
+export function workerEngineHints(config: CrewConfig, cs: CrewState): Vec<WorkerEngineHint> {
+    return config.workers.map((wc): WorkerEngineHint => {
+        const rec = cs.terminals.find(t => t.tree === wc.worker.tree);
+        if (rec !== undefined && rec!.engine !== "") return { tree: wc.worker.tree, engine: rec!.engine };
+        const home = cs.state.homes.find(h => h.tree === wc.worker.tree);
+        return { tree: wc.worker.tree, engine: home !== undefined ? home!.engine : wc.worker.engine };
+    });
+}

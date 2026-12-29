@@ -1,0 +1,674 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Baseline metrics per closed work item: input/output/peak tokens, >200k call share, lead time, and
+// interval token-weighted weekly limit share grouped by item size and primary engine (target: 30 proven items).
+import * as Json from "vok/json";
+import * as Path from "vok/path";
+import {APPEND, CREATE, WRITE} from "vok/system";
+import {MILLISECONDS_PER_MINUTE as MINUTE} from "vok/time";
+import {CrewConfig} from "./config.vok";
+import {ClosedItem, History, Meter, Sample, Window} from "./model.vok";
+import {share as windowShare, windowAt, windowDrop} from "./pace.vok";
+import {inTreeDir} from "./store.vok";
+import {SessionUsage} from "./tokens.vok";
+import {FileIssue, labelValue} from "./works.vok";
+
+const TARGET_PROVEN: i64 = 30;
+const FALLBACK_WEEK_PER_SHORT: f64 = 0.24;
+const MAX_METER_LOG_BYTES: i64 = 8000000;
+/** Weighted cost units measured for 1% of the weekly quota of an Antigravity Ultra plan; an estimate until the meters of the account say more. */
+export const AGY_ULTRA_COST_PER_PCT: f64 = 11700000.0;
+const REFILL_JUMP_PCT: f64 = 5.0;
+
+/** Weekly quota drop split between the agy use that this computer recorded and all other use of the account. */
+export type MeterShare = {
+    account: string; scope: string; cycleStartAt: i64; cycleEndAt: i64;
+    startLeftPct: f64; endLeftPct: f64; totalDropPct: f64;
+    ourCost: f64; costPerPct: f64; ourRawPct: f64; ourPct: f64; otherPct: f64;
+    ourSharePct: f64; otherSharePct: f64; sessions: i64;
+};
+
+export type ItemStats = {
+    item: ClosedItem;
+    engine: string;
+    primaryEngine: string;
+    sessions: i64;
+    calls: i64;
+    inputTokens: i64;
+    cachedTokens: i64;
+    uncachedTokens: i64;
+    outputTokens: i64;
+    peakContext: i64;
+    over200kCalls: i64;
+    leadMinutes: i64;
+    limitSharePct: Option<f64>;
+};
+
+export type GroupStats = {
+    key: string;
+    items: i64;
+    measured: i64;
+    avgInput: f64;
+    avgOutput: f64;
+    avgPeak: f64;
+    avgOver200kPct: f64;
+    avgLeadMin: f64;
+    limitSamples: i64;
+    avgLimitPct: Option<f64>;
+};
+
+export type StatsReport = {
+    total: i64;
+    measured: i64;
+    target: i64;
+    bySize: Vec<GroupStats>;
+    byEngine: Vec<GroupStats>;
+    items: Vec<ItemStats>;
+};
+
+/** The size that a `size:` label names. */
+export function sizeOf(labels: Vec<string>): "S" | "M" | "L" | "-" {
+    const raw = labelValue(labels, "size:").toUpperCase();
+    if (raw === "S") return "S";
+    if (raw === "M") return "M";
+    if (raw === "L") return "L";
+    return "-";
+}
+
+/** Extracts completed (non-dropped) closed items from local file-backed issues closed at or after SINCEMS. */
+export function closedItemsFromFiles(issues: Vec<FileIssue>, sinceMs: i64 = 0): Vec<ClosedItem> {
+    let out: Vec<ClosedItem> = [];
+    for (const f of issues) {
+        if (f.status !== "closed") continue;
+        if (sinceMs > 0 && f.closedAt < sinceMs) continue;
+        out.push({
+            id: f.id, number: f.number, title: f.title, worker: f.worker,
+            size: f.size, createdAt: f.createdAt, closedAt: f.closedAt,
+        });
+    }
+    return out;
+}
+
+/** Appends one compact meter-reading line to LOGPATH for 14-day stats history (rotating above 2 MiB). */
+export function appendMeterSnapshot(logPath: string, meters: Vec<Meter>, now: i64): void {
+    const usable = meters.filter(m => (m.state === "ready" || m.state === "spent") && m.windows.length > 0 && m.seen > 0);
+    if (usable.length === 0) return;
+    sys.makeDirectories(Path.dirname(logPath)).maybe();
+    const size = sys.info(logPath).valueOr({ size: 0, modified: 0, kind: "", mode: 0 }).size;
+    if (size >= MAX_METER_LOG_BYTES) {
+        sys.rename(logPath, `${logPath}.1`).maybe();
+    }
+    const jMeters = Json.Json.array(usable.map(m => Json.Json.object(
+        ["a", "s", "t", "w"],
+        [
+            Json.Json.string(m.account), Json.Json.string(m.scope), Json.ofInteger(m.seen),
+            Json.Json.array(m.windows.map(w => Json.Json.object(
+                ["m", "l", "r"],
+                [Json.ofInteger(w.minutes), Json.Json.number(w.left), Json.ofInteger(w.resets)]
+            ))),
+        ]
+    )));
+    const line = `${Json.stringify(Json.Json.object(["at", "m"], [Json.ofInteger(now), jMeters]))}\n`;
+    try {
+        using file = sys.open(logPath, WRITE | CREATE | APPEND);
+        void file.write(utf8(line));
+    } catch {
+        // Non-fatal: meter log write must never disrupt a tick.
+    }
+}
+
+function readMeterLogFile(path: string, sinceMs: i64, byKey: mut Map<string, Vec<Sample>>): void {
+    const text = sys.readText(path).valueOr("");
+    if (text === "") return;
+    for (const raw of text.split("\n")) {
+        const line = raw.trim();
+        if (line === "") continue;
+        const doc = Json.parse(line).valueOr({ kind: "null" });
+        if (doc.kind !== "object") continue;
+        const fallbackAt = doc.field("at").integer();
+        if (sinceMs > 0 && fallbackAt > 0 && fallbackAt < sinceMs) continue;
+        for (const m of doc.field("m").list()) {
+            const acc = m.field("a").text();
+            const scope = m.field("s").text();
+            const at = m.field("t").integer() > 0 ? m.field("t").integer() : fallbackAt;
+            if (acc === "" || at <= 0 || (sinceMs > 0 && at < sinceMs)) continue;
+            let wins: Vec<Window> = [];
+            for (const w of m.field("w").list()) {
+                const left = w.field("l").asNumber();
+                const mins = w.field("m").integer();
+                if (left === undefined || mins <= 0) continue;
+                wins.push({ minutes: mins, left: left!, resets: w.field("r").integer() });
+            }
+            if (wins.length === 0) continue;
+            const key = `${acc}\u0000${scope}`;
+            let list = byKey.get(key) ?? [];
+            list.push({ at, windows: wins });
+            byKey.set(key, list);
+        }
+    }
+}
+
+/** Loads persisted meter snapshots from LOGPATH (and rotated `.1`) since SINCEMS into History records. */
+export function loadMeterLog(logPath: string, sinceMs: i64 = 0): Vec<History> {
+    let byKey = new Map<string, Vec<Sample>>();
+    readMeterLogFile(`${logPath}.1`, sinceMs, byKey);
+    readMeterLogFile(logPath, sinceMs, byKey);
+    let out: Vec<History> = [];
+    for (const [key, samples] of byKey.entries()) {
+        const sep = key.byteIndexOf("\u0000");
+        const account = sep >= 0 ? key.byteSlice(0, sep) : key;
+        const scope = sep >= 0 ? key.byteSlice(sep + 1, key.byteLength) : "";
+        out.push({ account, scope, samples, changed: 0 });
+    }
+    return out;
+}
+
+/** Merges short-term state meter histories with longer-term logged meter snapshots, deduplicated by timestamp. */
+export function mergeHistories(primary: Vec<History>, extra: Vec<History>): Vec<History> {
+    let byKey = new Map<string, { account: string; scope: string; changed: i64; byAt: Map<i64, Sample>; }>();
+    const ingest = (list: Vec<History>): void => {
+        for (const h of list) {
+            const key = `${h.account}\u0000${h.scope}`;
+            let cur = byKey.get(key) ?? { account: h.account, scope: h.scope, changed: h.changed, byAt: new Map<i64, Sample>() };
+            if (h.changed > cur.changed) cur.changed = h.changed;
+            for (const s of h.samples) cur.byAt.set(s.at, s);
+            byKey.set(key, cur);
+        }
+    };
+    ingest(extra);
+    ingest(primary);
+    let out: Vec<History> = [];
+    for (const cur of byKey.values()) {
+        const samples = [...cur.byAt.values()].toSorted((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : 0);
+        out.push({ account: cur.account, scope: cur.scope, samples, changed: cur.changed });
+    }
+    return out;
+}
+
+function effectiveTokens(s: SessionUsage): f64 {
+    const uncached = Math.maxI64(0, s.inputTokens - s.cachedTokens);
+    const score = f64(uncached) + 0.1 * f64(s.cachedTokens) + 4.0 * f64(s.outputTokens);
+    return score > 1.0 ? score : 1.0;
+}
+
+/** Computes agy quota cost units: fresh_input + 0.1 * cached_input + 6 * output. */
+export function agyCostUnits(inputTokens: i64, cachedTokens: i64, outputTokens: i64): f64 {
+    const inp = Math.maxI64(0, inputTokens);
+    const cached = Math.maxI64(0, Math.minI64(inp, cachedTokens));
+    return f64(Math.maxI64(0, inp - cached)) + 0.1 * f64(cached) + 6.0 * f64(Math.maxI64(0, outputTokens));
+}
+
+/** True when ACCOUNT/SCOPE is a shared agy meter pool (kind "agy" with a configured maxParallel > 0 engine). */
+export function isSharedAgyPool(config: CrewConfig, account: string, scope: string): bool {
+    const acc = config.accounts.find(a => a.name === account);
+    return acc !== undefined && acc!.kind === "agy" && config.engines.some(e =>
+        e.engine.account === account && e.engine.scope === scope && e.engine.maxParallel !== undefined && e.engine.maxParallel! > 0);
+}
+
+type WeeklyPoint = { at: i64; left: f64; resets: i64; };
+type WeeklyCycle = { startAt: i64; endAt: i64; startLeft: f64; endLeft: f64; };
+
+function weeklyCycleRange(history: Option<History>, liveMeter: Option<Meter>): Option<WeeklyCycle> {
+    let maxAt: i64 = 0;
+    let livePoint: Option<WeeklyPoint> = Option.none();
+    if (liveMeter !== undefined) {
+        const m = liveMeter!;
+        const w = (m.state === "ready" || m.state === "spent") && m.seen > 0 ? m.windows.find(x => x.minutes === 10080) : undefined;
+        if (w === undefined || !(w!.left >= 0.0 && w!.left <= 100.0)) return Option.none();
+        maxAt = m.seen;
+        livePoint = Option.some({ at: m.seen, left: w!.left, resets: w!.resets });
+    }
+    let byAt = new Map<i64, WeeklyPoint>();
+    for (const s of history?.samples ?? []) {
+        if (s.at <= 0 || (maxAt > 0 && s.at > maxAt)) continue;
+        const w = windowAt(s, 10080);
+        if (w !== undefined && w!.left >= 0.0 && w!.left <= 100.0) byAt.set(s.at, { at: s.at, left: w!.left, resets: w!.resets });
+    }
+    if (livePoint !== undefined) byAt.set(livePoint!.at, livePoint!);
+    if (byAt.size === 0) return Option.none();
+    const pts = [...byAt.values()].toSorted((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : 0);
+    let startIdx: i64 = 0;
+    for (let i: i64 = pts.length - 1; i >= 1; i -= 1) {
+        const prev = pts[i - 1];
+        const cur = pts[i];
+        // A 0 -> nonzero reset transition with non-increasing left is the first usage starting the new cycle clock, not a new reset.
+        const resetChanged = (prev.resets > 0 && cur.resets > 0 && Math.absI64(prev.resets - cur.resets) > 10 * MINUTE)
+            || (prev.resets > 0 && cur.resets === 0)
+            || (prev.resets === 0 && cur.resets > 0 && cur.left > prev.left);
+        if (resetChanged || cur.left - prev.left >= REFILL_JUMP_PCT) { startIdx = i; break; }
+    }
+    const first = pts[startIdx];
+    const last = pts[pts.length - 1];
+    // A single mid-cycle reading (< 100%) has no baseline interval; only report 0.0%p when freshly at 100%.
+    if (startIdx === pts.length - 1 && first.left < 99.95) return Option.none();
+    return Option.some({ startAt: first.at, endAt: last.at, startLeft: first.left, endLeft: last.left });
+}
+
+/** Returns the earliest current-cycle start timestamp across configured shared agy pools, clamped to FALLBACKSINCEMS. */
+export function earliestSharedAgyCycleStart(config: CrewConfig, histories: Vec<History>, fallbackSinceMs: i64, liveMeters: Vec<Meter> = []): i64 {
+    let seen = new Set<string>();
+    let earliest: i64 = 0;
+    for (const ec of config.engines) {
+        const key = `${ec.engine.account}\u0000${ec.engine.scope}`;
+        if (seen.has(key) || !isSharedAgyPool(config, ec.engine.account, ec.engine.scope)) continue;
+        seen.add(key);
+        const hist = histories.find(h => h.account === ec.engine.account && h.scope === ec.engine.scope);
+        const live = liveMeters.find(m => m.account === ec.engine.account && m.scope === ec.engine.scope);
+        const cycle = weeklyCycleRange(hist, live);
+        if (cycle === undefined) return fallbackSinceMs;
+        if (earliest === 0 || cycle!.startAt < earliest) earliest = cycle!.startAt;
+    }
+    return earliest > 0 ? Math.maxI64(fallbackSinceMs, earliest - MINUTE) : fallbackSinceMs;
+}
+
+/** Splits each shared agy meter's current weekly-cycle drop into our recorded share vs others using COSTPERPCT (default 11.7M = 1%). */
+export function computeMeterShares(
+    config: CrewConfig,
+    meters: Vec<Meter>,
+    histories: Vec<History>,
+    sessions: Vec<SessionUsage>,
+    costPerPct: f64 = AGY_ULTRA_COST_PER_PCT,
+    visibleAccounts: Option<Vec<string>> = undefined,
+): Vec<MeterShare> {
+    const unitCost = costPerPct > 0.0 ? costPerPct : AGY_ULTRA_COST_PER_PCT;
+    let out: Vec<MeterShare> = [];
+    let seen = new Set<string>();
+    for (const m of meters) {
+        const key = `${m.account}\u0000${m.scope}`;
+        if (seen.has(key) || !isSharedAgyPool(config, m.account, m.scope)) continue;
+        seen.add(key);
+        if (visibleAccounts !== undefined && !visibleAccounts!.includes(m.account)) continue;
+        const cycle = weeklyCycleRange(histories.find(h => h.account === m.account && h.scope === m.scope), Option.some(m));
+        if (cycle === undefined) continue;
+        const c = cycle!;
+        let ourCost = 0.0;
+        let matchedSessions: i64 = 0;
+        if (c.endAt > c.startAt) {
+            for (const s of sessions) {
+                if (s.agent !== "agy" || s.account !== m.account || s.scope !== m.scope) continue;
+                const sEnd = sessionEndMs(s);
+                const ov = overlapMs(s.startedAt, sEnd, c.startAt, c.endAt);
+                if (ov <= 0) continue;
+                ourCost += agyCostUnits(s.inputTokens, s.cachedTokens, s.outputTokens) * (f64(ov) / f64(Math.maxI64(1, sEnd - s.startedAt)));
+                matchedSessions += 1;
+            }
+        }
+        const totalDropPct = Math.max(0.0, c.startLeft - c.endLeft);
+        const ourRawPct = ourCost / unitCost;
+        const ourPct = Math.min(totalDropPct, Math.max(0.0, ourRawPct));
+        const otherPct = Math.max(0.0, totalDropPct - ourPct);
+        const ourSharePct = totalDropPct > 0.0 ? Math.min(100.0, Math.max(0.0, 100.0 * ourPct / totalDropPct)) : 0.0;
+        const otherSharePct = totalDropPct > 0.0 ? Math.max(0.0, 100.0 - ourSharePct) : 0.0;
+        out.push({
+            account: m.account, scope: m.scope, cycleStartAt: c.startAt, cycleEndAt: c.endAt,
+            startLeftPct: c.startLeft, endLeftPct: c.endLeft, totalDropPct,
+            ourCost, costPerPct: unitCost, ourRawPct, ourPct, otherPct, ourSharePct, otherSharePct,
+            sessions: matchedSessions,
+        });
+    }
+    return out;
+}
+
+export function overlapMs(a0: i64, a1: i64, b0: i64, b1: i64): i64 {
+    const lo = Math.maxI64(a0, b0);
+    const hi = Math.minI64(a1, b1);
+    return hi > lo ? hi - lo : 0;
+}
+
+export function sessionEndMs(s: SessionUsage): i64 {
+    return s.endedAt > s.startedAt ? s.endedAt : s.startedAt + 1;
+}
+
+function sessionWeightIn(s: SessionUsage, t0: i64, t1: i64): f64 {
+    const sEnd = sessionEndMs(s);
+    const ov = overlapMs(s.startedAt, sEnd, t0, t1);
+    if (ov <= 0) return 0.0;
+    const dur = Math.maxI64(1, sEnd - s.startedAt);
+    return effectiveTokens(s) * (f64(ov) / f64(dur));
+}
+
+function bracketingSamples(sortedAll: Vec<Sample>, startMs: i64, endMs: i64): Vec<Sample> {
+    let lo: i64 = 0;
+    let hi: i64 = sortedAll.length - 1;
+    for (let i: i64 = 0; i < sortedAll.length; i += 1) {
+        if (sortedAll[i].at <= startMs) lo = i;
+        else break;
+    }
+    for (let i: i64 = sortedAll.length - 1; i >= lo; i -= 1) {
+        if (sortedAll[i].at >= endMs) hi = i;
+        else break;
+    }
+    return hi >= lo ? sortedAll.slice(lo, hi + 1) : [];
+}
+
+/** Estimates weekly limit % consumed by SESSION via interval-integrated, token-weighted attribution across concurrent sessions. */
+export function estimateLimitShare(histories: Vec<History>, allSessions: Vec<SessionUsage>, session: SessionUsage): Option<f64> {
+    let hist = histories.find(h => h.account === session.account && h.scope === session.scope);
+    let unscopedFallback = false;
+    if (hist === undefined) {
+        hist = histories.find(h => h.account === session.account && h.scope === "");
+        unscopedFallback = hist !== undefined;
+    }
+    if (hist === undefined || hist!.samples.length < 2) return undefined;
+
+    const sortedAll = hist!.samples.toSorted((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : 0);
+    const ratio = windowShare(sortedAll, 300, 10080, true) ?? FALLBACK_WEEK_PER_SHORT;
+    const sEnd = sessionEndMs(session);
+    const relevant = bracketingSamples(sortedAll, session.startedAt, sEnd);
+    if (relevant.length < 2) return undefined;
+
+    const peers = allSessions.filter(other => other.account === session.account && (unscopedFallback || other.scope === session.scope));
+    let observedIntervals: i64 = 0;
+    let totalShare = 0.0;
+    for (let i: i64 = 1; i < relevant.length; i += 1) {
+        const a = relevant[i - 1];
+        const b = relevant[i];
+        if (b.at <= a.at) continue;
+        const myWeight = sessionWeightIn(session, a.at, b.at);
+        if (myWeight <= 0.0) continue;
+        const wDrop = windowDrop(a, b, 10080);
+        const sDrop = windowDrop(a, b, 300);
+        if (wDrop === undefined && sDrop === undefined) continue;
+        observedIntervals += 1;
+        // Only fall back to short*ratio when the weekly window is absent/reset (never when weekly is present and 0.0).
+        const delta = wDrop !== undefined ? wDrop! : ((sDrop ?? 0.0) > 0.0 ? sDrop! * ratio : 0.0);
+        if (delta <= 0.0) continue;
+
+        let sumWeight = 0.0;
+        let sawSelf = false;
+        for (const other of peers) {
+            const w = sessionWeightIn(other, a.at, b.at);
+            if (w > 0.0) {
+                sumWeight += w;
+                if (other.id === session.id && other.startedAt === session.startedAt) sawSelf = true;
+            }
+        }
+        if (!sawSelf) sumWeight += myWeight;
+        if (sumWeight > 0.0) totalShare += delta * (myWeight / sumWeight);
+    }
+    return observedIntervals > 0 ? Option.some(totalShare) : undefined;
+}
+
+function engineLabel(config: CrewConfig, session: SessionUsage): string {
+    const exact = config.engines.find(e => e.engine.account === session.account && e.engine.scope === session.scope);
+    if (exact !== undefined) return exact!.engine.name;
+    const byAcc = config.engines.find(e => e.engine.account === session.account);
+    if (byAcc !== undefined) return byAcc!.engine.name;
+    return session.scope !== "" ? `${session.account}/${session.scope}` : session.account;
+}
+
+function summarize(key: string, rows: Vec<ItemStats>): GroupStats {
+    let measured: i64 = 0;
+    let sumIn = 0.0;
+    let sumOut = 0.0;
+    let sumPeak = 0.0;
+    let sumLead = 0.0;
+    let totalCalls: i64 = 0;
+    let totalOver200k: i64 = 0;
+    let limitSamples: i64 = 0;
+    let sumLimit = 0.0;
+    for (const r of rows) {
+        sumLead += f64(r.leadMinutes);
+        if (r.sessions > 0) {
+            measured += 1;
+            sumIn += f64(r.inputTokens);
+            sumOut += f64(r.outputTokens);
+            sumPeak += f64(r.peakContext);
+            totalCalls += r.calls;
+            totalOver200k += r.over200kCalls;
+        }
+        if (r.limitSharePct !== undefined) {
+            limitSamples += 1;
+            sumLimit += r.limitSharePct!;
+        }
+    }
+    return {
+        key,
+        items: rows.length,
+        measured,
+        avgInput: measured > 0 ? sumIn / f64(measured) : 0.0,
+        avgOutput: measured > 0 ? sumOut / f64(measured) : 0.0,
+        avgPeak: measured > 0 ? sumPeak / f64(measured) : 0.0,
+        avgOver200kPct: totalCalls > 0 ? 100.0 * f64(totalOver200k) / f64(totalCalls) : 0.0,
+        avgLeadMin: rows.length > 0 ? sumLead / f64(rows.length) : 0.0,
+        limitSamples,
+        avgLimitPct: limitSamples > 0 ? sumLimit / f64(limitSamples) : undefined,
+    };
+}
+
+/** Non-overlapping per-worker attribution window for a closed item. */
+export type ClosedWindow = { idx: i64; item: ClosedItem; start: i64; end: i64; };
+
+/** Builds non-overlapping per-worker attribution windows sorted by `closedAt` ascending. */
+export function closedItemWindows(items: Vec<ClosedItem>): Vec<ClosedWindow> {
+    let order: Vec<i64> = [];
+    for (let i: i64 = 0; i < items.length; i += 1) order.push(i);
+    order.sort((a, b) => items[a].closedAt < items[b].closedAt || (items[a].closedAt === items[b].closedAt && a < b));
+    let prevEnd: i64 = 0;
+    let out: Vec<ClosedWindow> = [];
+    for (const idx of order) {
+        const item = items[idx];
+        const start = Math.maxI64(prevEnd, item.createdAt - 10 * MINUTE);
+        const end = Math.maxI64(start + MINUTE, item.closedAt + 2 * MINUTE);
+        out.push({ idx, item, start, end });
+        prevEnd = item.closedAt;
+    }
+    return out;
+}
+
+/** Attributes sessions and weekly limit shares to closed items without double-counting shared sessions. */
+export function buildStats(config: CrewConfig, histories: Vec<History>, closed: Vec<ClosedItem>, sessions: Vec<SessionUsage>): StatsReport {
+    let itemAcc = new Map<i64, ItemStats>();
+    let engineWeights = new Map<i64, Map<string, i64>>();
+    let indexed: Vec<{ slot: i64; item: ClosedItem; }> = [];
+    for (let slot: i64 = 0; slot < closed.length; slot += 1) {
+        const item = closed[slot];
+        indexed.push({ slot, item });
+        const leadMinutes = Math.maxI64(0, (item.closedAt - item.createdAt) / MINUTE);
+        itemAcc.set(slot, {
+            item, engine: "-", primaryEngine: "-", sessions: 0, calls: 0,
+            inputTokens: 0, cachedTokens: 0, uncachedTokens: 0, outputTokens: 0,
+            peakContext: 0, over200kCalls: 0, leadMinutes, limitSharePct: undefined,
+        });
+        engineWeights.set(slot, new Map<string, i64>());
+    }
+
+    // Build non-overlapping time windows per worker (sorted by closedAt ascending), keyed by unique item slot.
+    let byWorker = new Map<string, Vec<{ slot: i64; start: i64; end: i64; }>>();
+    for (const wc of config.workers) {
+        const mine = indexed.filter(c => c.item.worker === wc.worker.tree);
+        byWorker.set(wc.worker.tree, closedItemWindows(mine.map(c => c.item)).map(w => ({ slot: mine[w.idx].slot, start: w.start, end: w.end })));
+    }
+
+    for (const session of sessions) {
+        const wc = config.workers.find(w => inTreeDir(session.dir, w.dir));
+        if (wc === undefined) continue;
+        const wins = byWorker.get(wc!.worker.tree) ?? [];
+        let hits: Vec<{ slot: i64; weight: i64; }> = [];
+        let totalWeight: i64 = 0;
+        const sEnd = sessionEndMs(session);
+        for (const w of wins) {
+            const ov = overlapMs(session.startedAt, sEnd, w.start, w.end);
+            if (ov > 0) { hits.push({ slot: w.slot, weight: ov }); totalWeight += ov; }
+        }
+        if (hits.length === 0 || totalWeight <= 0) continue;
+        const share = estimateLimitShare(histories, sessions, session);
+        const eng = engineLabel(config, session);
+
+        let remIn = session.inputTokens;
+        let remCached = session.cachedTokens;
+        let remOut = session.outputTokens;
+        let remCalls = session.calls;
+        let remOver = session.over200kCalls ?? 0;
+        for (let idx: i64 = 0; idx < hits.length; idx += 1) {
+            const h = hits[idx];
+            const isLast = idx === hits.length - 1;
+            const frac = f64(h.weight) / f64(totalWeight);
+            const addIn = isLast ? remIn : Math.minI64(remIn, i64(Math.round(f64(session.inputTokens) * frac)));
+            const addCached = isLast ? remCached : Math.minI64(remCached, i64(Math.round(f64(session.cachedTokens) * frac)));
+            const addOut = isLast ? remOut : Math.minI64(remOut, i64(Math.round(f64(session.outputTokens) * frac)));
+            const addCalls = isLast ? remCalls : Math.minI64(remCalls, i64(Math.round(f64(session.calls) * frac)));
+            const addOver = isLast ? remOver : Math.minI64(remOver, i64(Math.round(f64(session.over200kCalls ?? 0) * frac)));
+            remIn -= addIn;
+            remCached -= addCached;
+            remOut -= addOut;
+            remCalls -= addCalls;
+            remOver -= addOver;
+
+            let ew = engineWeights.get(h.slot)!;
+            ew.set(eng, (ew.get(eng) ?? 0) + Math.maxI64(1, addIn + addOut));
+            engineWeights.set(h.slot, ew);
+            const cur = itemAcc.get(h.slot)!;
+            const nextLimit: Option<f64> = share !== undefined
+                ? Option.some((cur.limitSharePct !== undefined ? cur.limitSharePct! : 0.0) + share! * frac)
+                : cur.limitSharePct;
+            const totalIn = cur.inputTokens + Math.maxI64(0, addIn);
+            const totalCached = cur.cachedTokens + Math.maxI64(0, addCached);
+            itemAcc.set(h.slot, {
+                ...cur,
+                sessions: cur.sessions + 1,
+                calls: cur.calls + Math.maxI64(0, addCalls),
+                inputTokens: totalIn,
+                cachedTokens: totalCached,
+                uncachedTokens: Math.maxI64(0, totalIn - totalCached),
+                outputTokens: cur.outputTokens + Math.maxI64(0, addOut),
+                peakContext: Math.maxI64(cur.peakContext, session.maxContextTokens),
+                over200kCalls: cur.over200kCalls + Math.maxI64(0, addOver),
+                limitSharePct: nextLimit,
+            });
+        }
+    }
+
+    // Finalize canonical sorted engine lists and primary engine per item.
+    for (const [num, cur] of itemAcc.entries()) {
+        const ew = engineWeights.get(num)!;
+        if (ew.size === 0) continue;
+        const names = [...ew.keys()].toSorted((a, b) => a < b ? -1 : a > b ? 1 : 0);
+        let primary = names[0];
+        let bestW: i64 = -1;
+        for (const n of names) {
+            const w = ew.get(n) ?? 0;
+            if (w > bestW) { bestW = w; primary = n; }
+        }
+        itemAcc.set(num, { ...cur, engine: names.join("+"), primaryEngine: primary });
+    }
+
+    const items = [...itemAcc.values()].toSorted((a, b) =>
+        a.item.closedAt > b.item.closedAt ? -1 : a.item.closedAt < b.item.closedAt ? 1 : 0);
+    const measured = items.filter(i => i.sessions > 0).length;
+
+    let bySize: Vec<GroupStats> = [];
+    for (const sz of ["S", "M", "L", "-"]) {
+        const rows = items.filter(i => i.item.size === sz);
+        if (rows.length > 0) bySize.push(summarize(sz, rows));
+    }
+
+    let engineNames: Vec<string> = [];
+    for (const it of items) {
+        if (!engineNames.includes(it.primaryEngine)) engineNames.push(it.primaryEngine);
+    }
+    let byEngine: Vec<GroupStats> = engineNames.map(name => summarize(name, items.filter(i => i.primaryEngine === name)));
+    byEngine = byEngine.toSorted((a, b) => a.items > b.items ? -1 : a.items < b.items ? 1 : a.key < b.key ? -1 : 1);
+
+    return { total: items.length, measured, target: TARGET_PROVEN, bySize, byEngine, items };
+}
+
+function fmtTokens(n: f64): string {
+    if (n >= 1000000.0) return `${(n / 1000000.0).toFixed(1)}M`;
+    if (n >= 1000.0) return `${(n / 1000.0).toFixed(0)}k`;
+    return `${i64(Math.round(n))}`;
+}
+
+function fmtPct(v: Option<f64>): string {
+    return v !== undefined ? `${v!.toFixed(2)}%` : "-";
+}
+
+function fmtLead(mins: f64): string {
+    if (mins >= 1440.0) return `${(mins / 1440.0).toFixed(1)}d`;
+    if (mins >= 60.0) return `${(mins / 60.0).toFixed(1)}h`;
+    return `${i64(Math.round(mins))}m`;
+}
+
+export function formatStats(report: StatsReport): string {
+    let engWidth: i64 = 16;
+    for (const g of report.byEngine) {
+        if (g.key.length > engWidth) engWidth = g.key.length;
+    }
+    let lines: Vec<string> = [
+        `BASELINE (${report.total} proven items, ${report.measured} with token records; target ${report.target})`,
+        "",
+        "BY SIZE",
+        "  size  items  measured  avg-in    avg-out   avg-peak   >200k   lead  avg-limit",
+    ];
+    for (const g of report.bySize) {
+        const over = g.measured > 0 ? `${g.avgOver200kPct.toFixed(0)}%` : "-";
+        lines.push(`  ${g.key.padEnd(4)}  ${`${g.items}`.padStart(5)}  ${`${g.measured}`.padStart(8)}  ${(g.measured > 0 ? fmtTokens(g.avgInput) : "-").padStart(8)}  ${(g.measured > 0 ? fmtTokens(g.avgOutput) : "-").padStart(8)}  ${(g.measured > 0 ? fmtTokens(g.avgPeak) : "-").padStart(8)}  ${over.padStart(6)}  ${fmtLead(g.avgLeadMin).padStart(5)}  ${fmtPct(g.avgLimitPct).padStart(9)}`);
+    }
+    lines.push("");
+    lines.push("BY ENGINE (primary)");
+    lines.push(`  ${"engine".padEnd(engWidth)}  items  measured  avg-in    avg-out   avg-peak   >200k   lead  avg-limit`);
+    for (const g of report.byEngine) {
+        const over = g.measured > 0 ? `${g.avgOver200kPct.toFixed(0)}%` : "-";
+        lines.push(`  ${g.key.padEnd(engWidth)}  ${`${g.items}`.padStart(5)}  ${`${g.measured}`.padStart(8)}  ${(g.measured > 0 ? fmtTokens(g.avgInput) : "-").padStart(8)}  ${(g.measured > 0 ? fmtTokens(g.avgOutput) : "-").padStart(8)}  ${(g.measured > 0 ? fmtTokens(g.avgPeak) : "-").padStart(8)}  ${over.padStart(6)}  ${fmtLead(g.avgLeadMin).padStart(5)}  ${fmtPct(g.avgLimitPct).padStart(9)}`);
+    }
+    if (report.items.length > 0) {
+        lines.push("");
+        lines.push("ITEMS");
+        for (const r of report.items) {
+            const over = r.calls > 0 ? `>200k ${i64(Math.round(100.0 * f64(r.over200kCalls) / f64(r.calls)))}%` : ">200k -";
+            const tok = r.sessions > 0
+                ? `in ${fmtTokens(f64(r.inputTokens))}  out ${fmtTokens(f64(r.outputTokens))}  peak ${fmtTokens(f64(r.peakContext))}  ${over}  lim ${fmtPct(r.limitSharePct)}`
+                : "no token record";
+            const tail = r.item.id !== "" && r.item.id !== `#${r.item.number}` ? r.item.id : r.item.title;
+            lines.push(`  #${`${r.item.number}`.padEnd(4)} ${r.item.size}  ${(r.item.worker !== "" ? r.item.worker : "-").padEnd(14)} ${r.primaryEngine.padEnd(12)} ${tok}  ${tail}`);
+        }
+    }
+    return lines.join("\n");
+}
+
+function groupJson(g: GroupStats): Json.Json {
+    return Json.Json.object(
+        ["key", "items", "measured", "avgInput", "avgOutput", "avgPeak", "avgOver200kPct", "avgLeadMin", "limitSamples", "avgLimitPct"],
+        [
+            Json.Json.string(g.key), Json.ofInteger(g.items), Json.ofInteger(g.measured),
+            Json.Json.number(g.avgInput), Json.Json.number(g.avgOutput), Json.Json.number(g.avgPeak),
+            Json.Json.number(g.avgOver200kPct), Json.Json.number(g.avgLeadMin),
+            Json.ofInteger(g.limitSamples),
+            g.avgLimitPct !== undefined ? Json.Json.number(g.avgLimitPct!) : { kind: "null" },
+        ]
+    );
+}
+
+export function statsJson(
+    report: StatsReport,
+    throughput: Option<Json.Json> = undefined,
+    codeLines: Option<Json.Json> = undefined,
+): string {
+    const jItems = Json.Json.array(report.items.map(r => Json.Json.object(
+        ["number", "id", "size", "worker", "engine", "primaryEngine", "sessions", "calls", "inputTokens", "cachedTokens", "uncachedTokens", "outputTokens", "peakContext", "over200kCalls", "leadMinutes", "limitSharePct"],
+        [
+            Json.ofInteger(r.item.number), Json.Json.string(r.item.id), Json.Json.string(r.item.size),
+            Json.Json.string(r.item.worker), Json.Json.string(r.engine), Json.Json.string(r.primaryEngine),
+            Json.ofInteger(r.sessions), Json.ofInteger(r.calls), Json.ofInteger(r.inputTokens),
+            Json.ofInteger(r.cachedTokens), Json.ofInteger(r.uncachedTokens),
+            Json.ofInteger(r.outputTokens), Json.ofInteger(r.peakContext),
+            Json.ofInteger(r.over200kCalls), Json.ofInteger(r.leadMinutes),
+            r.limitSharePct !== undefined ? Json.Json.number(r.limitSharePct!) : { kind: "null" },
+        ]
+    )));
+    let keys: Vec<string> = ["total", "measured", "target", "bySize", "byEngine", "items"];
+    let vals: Vec<Json.Json> = [
+        Json.ofInteger(report.total), Json.ofInteger(report.measured), Json.ofInteger(report.target),
+        Json.Json.array(report.bySize.map(groupJson)), Json.Json.array(report.byEngine.map(groupJson)), jItems,
+    ];
+    if (throughput !== undefined) {
+        keys.push("throughput");
+        vals.push(throughput!);
+    }
+    if (codeLines !== undefined) {
+        keys.push("codeLines");
+        vals.push(codeLines!);
+    }
+    return Json.stringify(Json.Json.object(keys, vals));
+}

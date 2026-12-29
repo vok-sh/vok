@@ -1,0 +1,633 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Locked tick orchestration: concurrent probing, trust/spent/nudge maintenance, planned act execution, and preview cleanup.
+import * as Local from "vok/local";
+import * as Path from "vok/path";
+import * as Task from "vok/task";
+import * as Time from "vok/time";
+import {MILLISECONDS_PER_MINUTE as MINUTE} from "vok/time";
+import {clearRefilledHolds, engineSpentReason, ESCAPE_KEY, executeAct, expandText, holdSpent, mergeLastMeters, reserveHeld, snapIsSpent, spentUntil, upsertSpent} from "./actions.vok";
+import * as Agents from "./agents.vok";
+import {Background, JOB_ENDED_TEXT, jobText} from "./background.vok";
+import {CrewConfig, CrewState, NudgeRecord, PreviewServerRecord, ScreenHashRecord, SpentRecord} from "./config.vok";
+import {HOST_PROBE_CONCURRENCY, Host, mapBounded} from "./host.vok";
+import {isPreviewServerCommand, PREVIEW_IDLE_MS, PreviewActivity, Proc, readPreviewActivity, readProcs, stopLost, stopPid} from "./jobs.vok";
+import {Hold, Meter, Plan, Stuck, WorkItem, WorksPort, World} from "./model.vok";
+import {checkWatch, workerJobs} from "./monitor.vok";
+import {boundedProbe, findEngine, findWorker, isRememberedSpent, meterTimeoutMsFor, Observed, observeTerminals, PROBE_TIMEOUT_MS, sessionsTimeoutMsFor, workerEngineHints, worksTimeoutMsFor} from "./observe.vok";
+import {plan} from "./plan.vok";
+import {annotateOverCapAct, enforceSessionCaps, markRolloversStarted, overCapSendReason, renewIdleWorkers, ROLLOVER_GAP_MS} from "./rollover.vok";
+import {Safety, workerSafetyWithProcs} from "./safety.vok";
+import {maskReservedMeters, prepareShimDir, reservedAccountMessage, reservedPrograms} from "./shims.vok";
+import {writeTeamFile} from "./show.vok";
+import {appendMeterSnapshot} from "./stats.vok";
+import {agentIn, agentsRoot, appendLog, loadCrewState, lockPathFor, logPathFor, meterLogPathFor, resolveNotMine, saveCrewState, sessionsCachePathFor, shimDirFor, toSettings, treeFolders} from "./store.vok";
+import {latestSessionsByWorker, WorkerSession} from "./tokens.vok";
+import {titleForWorker, toModelWorks} from "./works.vok";
+
+export type TickResult = {
+    plan: Plan;
+    applied: Vec<string>;
+    crewState: CrewState;
+};
+
+const NUDGE_TEXT: string = "From crew: the model server gave a passing error. Go on from where you were.";
+const MAX_NUDGES_PER_HOUR: i64 = 3;
+
+/** Tells once each worker whose job ended without its notice: it holds an item, no job lives and its screen stays still.
+ * Re-reads the live screen right before pressing Enter so a late-arriving spent/purchase menu is dismissed with Escape instead. */
+function tellEnded(config: CrewConfig, host: Host, cs: CrewState, obs: Observed, items: Vec<WorkItem>, jobs: Background,
+    acted: Vec<string>, told: mut Set<string>, meters: Vec<Meter>, now: i64, sessions: Vec<WorkerSession> = []): { spent: Vec<SpentRecord>; lines: Vec<string>; toldTrees: Vec<string>; } {
+    let lines: Vec<string> = [];
+    let toldTrees: Vec<string> = [];
+    let spent: Vec<SpentRecord> = (cs.spent ?? []).slice(0);
+    const meterSource = mergeLastMeters(meters, cs.lastMeters ?? []);
+    for (const term of obs.watchTerminals) {
+        const item = items.find(w => w.worker === term.tree && w.doing && w.waits === "");
+        const found = jobs.trees.find(t => t.tree === term.tree);
+        const home = cs.state.homes.find(h => h.tree === term.tree);
+        const record = cs.terminals.find(t => t.tree === term.tree);
+        if (item === undefined || found === undefined || record === undefined || !found.agent || found.living.length > 0) continue;
+        if ((home !== undefined && home.restedAt !== undefined) || acted.includes(term.tree) || term.lastOutputAt <= 0 || !term.alive) continue;
+        if (isRememberedSpent({ ...cs, spent }, term.tree, record.handle, now)) continue;
+        if (engineSpentReason(config, record.engine, meterSource, now) !== undefined) continue;
+        if (overCapSendReason(config, cs, record, sessions, term.tree) !== "") continue;
+        const key = `ended ${term.tree} ${item.id}`;
+        const agent = agentIn(config, findEngine(config, record.engine)?.engine.agent ?? "");
+        if (told.has(key) || agent === undefined) continue;
+        const initialLimit = term.screenState === "idle" ? 10 * MINUTE : term.screenState === "busy" ? config.staleMinutes * MINUTE : 0;
+        if (initialLimit === 0 || now - term.lastOutputAt < initialLimit) continue;
+        // Re-read live screen right before sending Enter to prevent hitting a spent/purchase menu that appeared mid-tick.
+        const snap = host.screen(record.handle);
+        if (!snap.alive || !snap.rendered) continue;
+        if (Agents.isSpentMenu(snap.text) || snapIsSpent(snap, agent)) {
+            const until = spentUntil(config, meterSource, record.engine, now);
+            spent = upsertSpent(spent, term.tree, record.handle, record.engine, until, now);
+            if (Agents.isSpentMenu(snap.text)) {
+                void host.send(record.handle, ESCAPE_KEY, false);
+                lines.push(`dismissed spent menu on ${term.tree} with Escape instead of job-ended notice`);
+            }
+            continue;
+        }
+        if (Agents.hasMenuHint(snap.text)) continue;
+        const liveState = Agents.screenState(agent, snap.text);
+        const limit = liveState === "idle" ? 10 * MINUTE : liveState === "busy" ? config.staleMinutes * MINUTE : 0;
+        if (limit === 0 || now - term.lastOutputAt < limit) continue;
+        if (!host.send(record.handle, JOB_ENDED_TEXT, true)) continue;
+        told.add(key);
+        toldTrees.push(term.tree);
+        lines.push(`told ${term.tree} that its background job ended`);
+    }
+    return { spent, lines, toldTrees };
+}
+
+type TrustOutcome = { tree: string; line: string; spent?: SpentRecord; };
+
+/** Confirms folder-trust prompts concurrently on live terminals of configured non-held trees, re-verifying trust right before Enter.
+ * If a spent/purchase menu replaced the trust prompt, dismisses it with Escape and returns a SpentRecord so it stays remembered. */
+function confirmTrust(config: CrewConfig, host: Host, cs: CrewState, obs: Observed, meters: Vec<Meter>, now: i64, waitMs: i64): { lines: Vec<string>; spent: Vec<SpentRecord>; actedTrees: Vec<string>; } {
+    const meterSource = mergeLastMeters(meters, cs.lastMeters ?? []);
+    let tasks: Vec<Task.Task<TrustOutcome>> = [];
+    for (const term of obs.watchTerminals) {
+        if (!term.alive || term.screenState !== "trust") continue;
+        if ((cs.holds ?? []).some(h => h.tree === term.tree && h.until > now)) continue;
+        const wc = findWorker(config, term.tree);
+        const rec = cs.terminals.find(t => t.tree === term.tree);
+        if (wc === undefined || rec === undefined) continue;
+        const ec = findEngine(config, rec.engine);
+        if (ec === undefined || reservedAccountMessage(config, ec!.engine.account, now) !== undefined) continue;
+        const agent = agentIn(config, ec!.engine.agent);
+        if (agent === undefined) continue;
+        const home = cs.state.homes.find(h => h.tree === term.tree);
+        const resting = !wc.worker.always && home !== undefined && home.restedAt !== undefined;
+        const engineSpent = engineSpentReason(config, rec.engine, meterSource, now) !== undefined;
+        const startText = expandText(config.texts.wake, term.tree);
+        const handle = rec.handle;
+        const engineName = rec.engine;
+        const tree = term.tree;
+        tasks.push(Task.spawn((): TrustOutcome => {
+            // Re-read the live screen right before pressing Enter so a menu that replaced trust is never confirmed.
+            const pre = host.screen(handle);
+            if (!pre.alive || !pre.rendered) return { tree: "", line: "" };
+            if (Agents.isSpentMenu(pre.text)) {
+                void host.send(handle, ESCAPE_KEY, false);
+                const until = spentUntil(config, meterSource, engineName, now);
+                return {
+                    tree,
+                    line: `dismissed spent menu on ${tree} with Escape instead of trust confirm`,
+                    spent: { tree, handle, engine: engineName, until },
+                };
+            }
+            if (Agents.screenState(agent, pre.text) !== "trust") return { tree: "", line: "" };
+            if (!host.send(handle, "", true)) return { tree: "", line: "" };
+            const deadline = sys.time() + Math.minI64(waitMs, PROBE_TIMEOUT_MS);
+            let resent = false;
+            while (sys.time() < deadline) {
+                const snap = host.screen(handle);
+                if (!snap.alive) break;
+                if (snap.rendered) {
+                    const st = Agents.screenState(agent, snap.text);
+                    if (st === "busy") break;
+                    if (st === "idle") {
+                        if (!resting && !engineSpent && startText !== "") resent = host.send(handle, startText, true);
+                        break;
+                    }
+                    if (st === "error" || st === "spent") {
+                        if (Agents.isSpentMenu(snap.text)) {
+                            void host.send(handle, ESCAPE_KEY, false);
+                            const until = spentUntil(config, meterSource, engineName, now);
+                            return {
+                                tree,
+                                line: `confirmed trust for ${tree}; dismissed spent menu with Escape`,
+                                spent: { tree, handle, engine: engineName, until },
+                            };
+                        }
+                        break;
+                    }
+                }
+                Task.sleep(150);
+            }
+            return { tree, line: `confirmed trust for ${tree}${resent ? " and sent start text" : ""}` };
+        }));
+    }
+    let lines: Vec<string> = [];
+    let actedTrees: Vec<string> = [];
+    let spent: Vec<SpentRecord> = (cs.spent ?? []).slice(0);
+    for (const task of tasks) {
+        const res = Task.join(task)!;
+        if (res.line !== "") lines.push(res.line);
+        if (res.tree !== "") actedTrees.push(res.tree);
+        if (res.spent !== undefined) {
+            const s = res.spent!;
+            spent = upsertSpent(spent, s.tree, s.handle, s.engine, s.until, now);
+        }
+    }
+    return { lines, spent, actedTrees };
+}
+
+/** Dismisses live spent/purchase menus with Escape (never pressing Enter) and maintains remembered spent records until reset time. */
+function handleSpentMenus(
+    config: CrewConfig,
+    host: Host,
+    cs: CrewState,
+    obs: Observed,
+    meters: Vec<Meter>,
+    now: i64,
+): { spent: Vec<SpentRecord>; lines: Vec<string>; } {
+    const meterSource = mergeLastMeters(meters, cs.lastMeters ?? []);
+    let spent: Vec<SpentRecord> = [];
+    const timedOut = obs.timedOutHandles ?? [];
+    // Retain unexpired remembered spent records unless proven gone/replaced, busy, or past reset time.
+    // A list() or screen() timeout must NEVER erase spent memory.
+    for (const s of cs.spent ?? []) {
+        if (s.until <= now) continue;
+        if (obs.listFailed === true || timedOut.includes(s.handle)) {
+            spent.push(s);
+            continue;
+        }
+        const rec = obs.records.find(r => r.tree === s.tree && r.handle === s.handle);
+        const term = obs.terminals.find(t => t.tree === s.tree);
+        if (rec === undefined || term === undefined || term.status === "absent" || term.status === "busy") continue;
+        spent.push(s);
+    }
+    let lines: Vec<string> = [];
+    for (const m of obs.spentMenus ?? []) {
+        const until = spentUntil(config, meterSource, m.engine, now);
+        spent = upsertSpent(spent, m.tree, m.handle, m.engine, until, now);
+        if (!(cs.holds ?? []).some(h => h.tree === m.tree && h.until > now)) {
+            if (host.send(m.handle, ESCAPE_KEY, false)) {
+                lines.push(`dismissed spent menu on ${m.tree} with Escape (spent until ${Time.iso(until)})`);
+            }
+        }
+    }
+    for (const term of obs.terminals) {
+        if (term.status !== "spent") continue;
+        const rec = obs.records.find(r => r.tree === term.tree);
+        if (rec === undefined) continue;
+        if (!spent.some(s => s.tree === term.tree && s.handle === rec.handle && s.until > now)) {
+            const until = spentUntil(config, meterSource, term.engine, now);
+            spent = upsertSpent(spent, term.tree, rec.handle, term.engine, until, now);
+        }
+    }
+    return { spent, lines };
+}
+
+/** Nudges live non-held, non-resting, non-spent workers hit by a transient model-server error (at most 3 times per hour each).
+ * Re-checks the live rendered screen before sending; refuses unreadable screens and dismisses any spent/purchase menu with Escape. */
+function nudgeTransient(config: CrewConfig, host: Host, cs: CrewState, obs: Observed, meters: Vec<Meter>, now: i64, sessions: Vec<WorkerSession> = []): { nudges: Vec<NudgeRecord>; spent: Vec<SpentRecord>; lines: Vec<string>; } {
+    let nudges: Vec<NudgeRecord> = (cs.nudges ?? []).filter(n => now - n.at < 60 * MINUTE);
+    let spent: Vec<SpentRecord> = (cs.spent ?? []).slice(0);
+    let lines: Vec<string> = [];
+    const meterSource = mergeLastMeters(meters, cs.lastMeters ?? []);
+    for (const sh of obs.screenHashes ?? []) {
+        if (!sh.transientError) continue;
+        if ((cs.holds ?? []).some(h => h.tree === sh.tree && h.until > now)) continue;
+        const wc = findWorker(config, sh.tree);
+        const rec = cs.terminals.find(t => t.tree === sh.tree);
+        if (wc === undefined || rec === undefined) continue;
+        if (isRememberedSpent({ ...cs, spent }, sh.tree, rec!.handle, now)) continue;
+        if (engineSpentReason(config, rec!.engine, meterSource, now) !== undefined) continue;
+        if (overCapSendReason(config, cs, rec, sessions, sh.tree) !== "") continue;
+        const home = cs.state.homes.find(h => h.tree === sh.tree);
+        if (!wc!.worker.always && home !== undefined && home!.restedAt !== undefined) continue;
+        const recent = nudges.filter(n => n.tree === sh.tree).length;
+        if (recent >= MAX_NUDGES_PER_HOUR) continue;
+        // Re-check live rendered screen right before pressing Enter: fail closed when unrendered or showing any menu.
+        const snap = host.screen(rec!.handle);
+        const agent = agentIn(config, findEngine(config, rec!.engine)?.engine.agent ?? "");
+        if (!snap.alive || !snap.rendered) continue;
+        if (Agents.isSpentMenu(snap.text) || snapIsSpent(snap, agent)) {
+            const until = spentUntil(config, meterSource, rec!.engine, now);
+            spent = upsertSpent(spent, sh.tree, rec!.handle, rec!.engine, until, now);
+            if (Agents.isSpentMenu(snap.text)) {
+                void host.send(rec!.handle, ESCAPE_KEY, false);
+                lines.push(`dismissed spent menu on ${sh.tree} with Escape instead of nudging`);
+            }
+            continue;
+        }
+        const liveState = agent !== undefined ? Agents.screenState(agent, snap.text) : "unknown";
+        if (liveState === "busy" || liveState === "trust" || Agents.hasMenuHint(snap.text) || !Agents.isTransientError(snap.text)) continue;
+        if (!host.send(rec!.handle, NUDGE_TEXT, true)) continue;
+        nudges.push({ tree: sh.tree, at: now });
+        lines.push(`nudged ${sh.tree} after transient server error (${recent + 1}/${MAX_NUDGES_PER_HOUR} in last hour)`);
+    }
+    return { nudges, spent, lines };
+}
+
+function nextScreenHashes(prev: Vec<ScreenHashRecord>, obs: Observed, now: i64): Vec<ScreenHashRecord> {
+    let out: Vec<ScreenHashRecord> = [];
+    for (const sh of obs.screenHashes ?? []) {
+        const old = prev.find(p => p.tree === sh.tree);
+        out.push({ tree: sh.tree, hash: sh.hash, since: old !== undefined && old!.hash === sh.hash ? old!.since : now });
+    }
+    return out;
+}
+
+function probeTick(
+    config: CrewConfig,
+    cs: CrewState,
+    host: Host,
+    worksPort: WorksPort,
+    readMeters: (now: i64) => Vec<Meter>,
+    readProcesses: () => Vec<Proc>,
+    readSessions: Option<(now: i64) => Vec<WorkerSession>>,
+    at: i64,
+    probeTimeoutMs: i64,
+    meterTimeoutMs: i64 = 0,
+    sessionsCachePath: string = "",
+): { obs: Observed; liveItems: Option<Vec<WorkItem>>; metersOpt: Option<Vec<Meter>>; procsOpt: Option<Vec<Proc>>; sessionsOpt: Option<Vec<WorkerSession>>; } {
+    const meterOuterMs = meterTimeoutMsFor(probeTimeoutMs, meterTimeoutMs);
+    const worksOuterMs = worksTimeoutMsFor(probeTimeoutMs);
+    const sessionsOuterMs = sessionsTimeoutMsFor(probeTimeoutMs);
+    // Launch async subprocess/network probes first so synchronous /proc and session-file walks never delay their start.
+    const metersTask = Task.spawn((): Option<Vec<Meter>> => boundedProbe<Option<Vec<Meter>>>(meterOuterMs, () => Option.some(readMeters(at)), () => Option.none()));
+    const worksTask = Task.spawn((): Option<Vec<WorkItem>> => boundedProbe<Option<Vec<WorkItem>>>(worksOuterMs, () => worksPort.open(), () => Option.none()));
+    const obsTask = Task.spawn((): Observed => observeTerminals(config, cs, host, probeTimeoutMs, at));
+    const procsTask = Task.spawn((): Option<Vec<Proc>> => boundedProbe<Option<Vec<Proc>>>(probeTimeoutMs, () => Option.some(readProcesses()), () => Option.none()));
+    const sessionsTask = Task.spawn((): Option<Vec<WorkerSession>> =>
+        boundedProbe<Option<Vec<WorkerSession>>>(
+            sessionsOuterMs,
+            () => Option.some(readSessions !== undefined ? readSessions!(at) : latestSessionsByWorker(config, at, "", "", workerEngineHints(config, cs), sessionsCachePath, true)),
+            () => Option.none(),
+        ));
+    return {
+        obs: Task.join(obsTask)!,
+        liveItems: Task.join(worksTask)!,
+        metersOpt: Task.join(metersTask)!,
+        procsOpt: Task.join(procsTask)!,
+        sessionsOpt: Task.join(sessionsTask)!,
+    };
+}
+
+/** Logs new tick-level alarms (idle-work, job-runaway, job-twice, job-hung) to LINES and returns the updated dedup set for cs.told. */
+function recordTickAlarms(
+    config: CrewConfig,
+    cs: CrewState,
+    obs: Observed,
+    items: Option<Vec<WorkItem>>,
+    jobs: Background,
+    actedNow: Vec<string>,
+    told: Set<string>,
+    tickAt: i64,
+    lines: mut Vec<string>,
+    sessions: Vec<WorkerSession> = [],
+): Vec<string> {
+    let present: Vec<string> = [];
+    for (const alarm of checkWatch(config, cs, obs, items, [], tickAt, jobs, [], agentsRoot(config), sessions)) {
+        if (alarm.kind === "idle-work") {
+            if (actedNow.includes(alarm.target)) continue;
+            const key = `idle-work ${alarm.target}`;
+            present.push(key);
+            if (!told.has(key)) lines.push(`alarm ${alarm.kind} ${alarm.target}: ${alarm.detail}`);
+            continue;
+        }
+        if (alarm.kind !== "job-runaway" && alarm.kind !== "job-twice" && alarm.kind !== "job-hung") continue;
+        const key = alarm.kind === "job-runaway" ? `${alarm.kind} ${alarm.target}` : `${alarm.kind} ${alarm.target} ${alarm.detail.slice(0, alarm.detail.indexOf(","))}`;
+        present.push(key);
+        if (!told.has(key)) lines.push(`alarm ${alarm.kind} ${alarm.target}: ${alarm.detail}`);
+    }
+    const kept = [...told].filter(key => !key.startsWith("ended ") || items === undefined
+        || items!.some(w => w.doing && key === `ended ${w.worker} ${w.id}`));
+    let toldNow = kept.filter(key => (!key.startsWith("job-") && !key.startsWith("idle-work ")) || present.includes(key));
+    for (const key of present) { if (!toldNow.includes(key)) toldNow.push(key); }
+    return toldNow;
+}
+
+/** Summarizes terminal, meter, session, process, and works probe failures for one tick's log lines. */
+function probeDiagnosticLines(
+    config: CrewConfig,
+    obs: Observed,
+    meters: Vec<Meter>,
+    metersTimedOut: bool,
+    sessionsTimedOut: bool,
+    usedCache: bool,
+    procsFailed: bool = false,
+): Vec<string> {
+    let out: Vec<string> = [];
+    if (obs.listFailed === true) {
+        out.push("terminals: list failed");
+    } else if ((obs.timedOutHandles ?? []).length > 0) {
+        let names: Vec<string> = [];
+        for (const h of obs.timedOutHandles ?? []) {
+            const rec = obs.records.find(r => r.handle === h);
+            const label = rec !== undefined ? rec!.tree : h;
+            if (!names.includes(label)) names.push(label);
+        }
+        const shown = names.length > 8 ? `${names.slice(0, 8).join(", ")}, +${names.length - 8} more` : names.join(", ");
+        out.push(`terminals: ${names.length} screen read(s) timed out (${shown})`);
+    }
+    if (metersTimedOut) {
+        out.push("meters: probe timed out");
+    } else {
+        let unknownAccounts: Vec<string> = [];
+        for (const acc of config.accounts) {
+            if (acc.kind === "api" || acc.kind === "local") continue;
+            const group = meters.filter(m => m.account === acc.name);
+            if (group.length > 0 && group.every(m => m.state === "unknown") && !unknownAccounts.includes(acc.name)) {
+                unknownAccounts.push(acc.name);
+            }
+        }
+        if (unknownAccounts.length > 0) {
+            out.push(`meters: unknown accounts (${unknownAccounts.join(", ")})`);
+        }
+    }
+    if (sessionsTimedOut) out.push("sessions: probe timed out");
+    if (procsFailed) out.push("procs: probe failed");
+    if (usedCache) out.push("works: GitHub unreachable; using cached works");
+    return out;
+}
+
+/** Tracks listening preview servers inside worker trees and ends any unused for IDLEMS (default 6 h) with one log line and no alarm. */
+export function reapIdlePreviewServers(
+    jobs: Background,
+    prev: Vec<PreviewServerRecord>,
+    now: i64,
+    readActivity: (pids: Vec<i64>) => Map<i64, PreviewActivity> = readPreviewActivity,
+    stopServer: (pid: i64) => bool = (pid: i64) => stopPid(pid),
+    idleMs: i64 = PREVIEW_IDLE_MS,
+): { records: Vec<PreviewServerRecord>; lines: Vec<string>; } {
+    let candidates: Vec<{ tree: string; proc: Proc; }> = [];
+    const seenPids = new Set<i64>();
+    for (const found of jobs.trees) {
+        for (const proc of found.living) {
+            if (seenPids.has(proc.pid) || !isPreviewServerCommand(proc.command)) continue;
+            seenPids.add(proc.pid);
+            candidates.push({ tree: found.tree, proc });
+        }
+    }
+    if (candidates.length === 0) return { records: [], lines: [] };
+
+    const actMap = readActivity(candidates.map(c => c.proc.pid));
+    let records: Vec<PreviewServerRecord> = [];
+    let lines: Vec<string> = [];
+    for (const cand of candidates) {
+        const info = actMap.get(cand.proc.pid);
+        if (info === undefined || info!.ports.length === 0) continue;
+        const activity = info!.ioBytes + info!.cpuTicks;
+        const old = prev.find(r => r.pid === cand.proc.pid && r.tree === cand.tree && r.command === cand.proc.command);
+        if (old === undefined || info!.connected || old!.activity !== activity) {
+            records.push({ pid: cand.proc.pid, tree: cand.tree, command: cand.proc.command, activity, lastActiveAt: now });
+            continue;
+        }
+        const idleFor = now - old!.lastActiveAt;
+        if (idleFor >= idleMs && cand.proc.seconds * 1000 >= idleMs) {
+            if (stopServer(cand.proc.pid)) {
+                const hours = idleFor / 3600000;
+                const prog = Path.basename(cand.proc.command.split(" ")[0]);
+                lines.push(`ended idle preview server pid ${cand.proc.pid} (${prog}, port ${info!.ports[0]}) in ${cand.tree} (unused for ${hours}h)`);
+                continue;
+            }
+        }
+        records.push(old!);
+    }
+    return { records, lines };
+}
+
+/** Runs one complete locked tick: probes terminals, works, meters, and processes concurrently within PROBETIMEOUTMS, plans, acts, updates changed titles, logs. */
+export function runTick(
+    config: CrewConfig,
+    host: Host,
+    worksPort: WorksPort,
+    readMeters: (now: i64) => Vec<Meter>,
+    readMemory: () => Option<f64>,
+    statePath: string,
+    clock: () => i64 = () => sys.time(),
+    moveWaitMs: i64 = 60000,
+    safety: Option<(dir: string) => Safety> = undefined,
+    readProcesses: () => Vec<Proc> = readProcs,
+    probeTimeoutMs: i64 = PROBE_TIMEOUT_MS,
+    readSessions: Option<(now: i64) => Vec<WorkerSession>> = undefined,
+    meterTimeoutMs: i64 = 0,
+    rollGapMsOverride: i64 = -1,
+    readPreview: (pids: Vec<i64>) => Map<i64, PreviewActivity> = readPreviewActivity,
+    stopPreview: (pid: i64) => bool = (pid: i64) => stopPid(pid),
+): TickResult throws string {
+    return Local.withLock(lockPathFor(statePath), (): TickResult throws string => {
+        const tickAt = clock();
+        let cs = loadCrewState(statePath);
+        // Run all independent probes concurrently, launching async subprocess/network probes before sync /proc and session walks.
+        const sessCache = statePath !== "" ? sessionsCachePathFor(statePath) : "";
+        const probed = probeTick(config, cs, host, worksPort, readMeters, readProcesses, readSessions, tickAt, probeTimeoutMs, meterTimeoutMs, sessCache);
+        const sessionsTimedOut = probed.sessionsOpt === undefined;
+        const sessionsNow: Vec<WorkerSession> = probed.sessionsOpt ?? [];
+        let obs = probed.obs;
+        const liveItems = probed.liveItems;
+        const metersTimedOut = probed.metersOpt === undefined;
+        const meters: Vec<Meter> = probed.metersOpt ?? [];
+        const procsFailed = probed.procsOpt === undefined;
+        const procs: Vec<Proc> = probed.procsOpt ?? [];
+        const notMine = resolveNotMine(config);
+        // Fail closed when process probing failed/timed out so a spent worker with a running job is never closed.
+        const planSafety = safety ?? ((dir: string): Safety => procsFailed
+            ? { held: "process list unavailable", uncommitted: [], unlanded: [] }
+            : workerSafetyWithProcs(dir, procs, notMine.pids, config.ignoreJobs ?? [], treeFolders(config)));
+        // Before actually executing a move/close, re-read fresh processes rather than relying on the tick-start snapshot.
+        const actSafety = safety ?? ((dir: string): Safety => {
+            const fresh = boundedProbe<Option<Vec<Proc>>>(probeTimeoutMs, () => Option.some(readProcesses()), () => Option.none());
+            if (fresh === undefined) return { held: "process list unavailable", uncommitted: [], unlanded: [] };
+            return workerSafetyWithProcs(dir, fresh!, resolveNotMine(config).pids, config.ignoreJobs ?? [], treeFolders(config));
+        });
+
+        let adoptedLines: Vec<string> = [];
+        let adoptedHomes = cs.state.homes.slice(0);
+        let adoptedSpent = (cs.spent ?? []).slice(0);
+        for (const rec of obs.records) {
+            const wt = obs.watchTerminals.find(w => w.tree === rec.tree);
+            if (wt === undefined || !wt.alive) continue;
+            const prev = cs.terminals.find(t => t.tree === rec.tree);
+            if (prev !== undefined && prev.handle === rec.handle) continue;
+            const term = obs.terminals.find(t => t.tree === rec.tree);
+            const isBusy = term !== undefined && term.status === "busy";
+            const oldHome = adoptedHomes.find(h => h.tree === rec.tree);
+            const changedEngine = prev === undefined || prev.engine !== rec.engine;
+            adoptedLines.push(`adopted ${rec.tree} (${rec.handle}${changedEngine ? ` on ${rec.engine}` : ""})`);
+            adoptedSpent = adoptedSpent.filter(s => s.tree !== rec.tree || s.handle === rec.handle);
+            if (oldHome === undefined || oldHome.engine !== rec.engine || (isBusy && oldHome.restedAt !== undefined)) {
+                adoptedHomes = adoptedHomes.filter(h => h.tree !== rec.tree);
+                adoptedHomes.push({
+                    tree: rec.tree,
+                    engine: rec.engine,
+                    restedAt: isBusy ? undefined : oldHome?.restedAt,
+                    wokeAt: isBusy ? tickAt : oldHome?.wokeAt,
+                });
+            }
+        }
+        const startedCapRecords = markRolloversStarted(config, cs.capRecords ?? [], obs, sessionsNow, tickAt);
+        const clearedHolds = !metersTimedOut && meters.length > 0
+            ? clearRefilledHolds(config, { ...cs, state: { ...cs.state, homes: adoptedHomes } }, meters, tickAt)
+            : { holds: cs.holds ?? [], lines: [] };
+        cs = { ...cs, holds: clearedHolds.holds, terminals: obs.records, spent: adoptedSpent, capRecords: startedCapRecords, state: { ...cs.state, homes: adoptedHomes } };
+        const trusted = confirmTrust(config, host, cs, obs, meters, tickAt, moveWaitMs);
+        cs = { ...cs, spent: trusted.spent };
+        const trustLines = trusted.lines;
+        if (trustLines.length > 0) obs = observeTerminals(config, cs, host, probeTimeoutMs, tickAt);
+        const spentHandled = handleSpentMenus(config, host, cs, obs, meters, tickAt);
+        cs = { ...cs, spent: spentHandled.spent };
+        const nudged = nudgeTransient(config, host, cs, obs, meters, tickAt, sessionsNow);
+        cs = { ...cs, spent: nudged.spent };
+        const hashesNow = nextScreenHashes(cs.screenHashes ?? [], obs, tickAt);
+        const usedCache = liveItems === undefined && (cs.lastWorks ?? []).length > 0;
+        const items: Option<Vec<WorkItem>> = liveItems !== undefined ? liveItems : (usedCache ? Option.some(cs.lastWorks!) : Option.none());
+        const settings = toSettings(config);
+        const nudgedTrees = nudged.nudges.filter(n => n.at === tickAt).map(n => n.tree);
+        const memGiB = readMemory();
+        const world: World = {
+            meters: maskReservedMeters(config, meters, tickAt),
+            works: items !== undefined ? Option.some(toModelWorks(items!)) : Option.none(),
+            terminals: reserveHeld(holdSpent(config, obs.terminals, cs.stuck, planSafety, tickAt, probeTimeoutMs), cs.holds ?? [], tickAt),
+            memoryGiB: memGiB,
+        };
+        const planned = plan(settings, world, cs.state, tickAt);
+        cs = { ...cs, state: planned.state };
+        saveCrewState(statePath, cs);
+
+        // One line when a spent worker starts to stay, or stays for another reason.
+        let stuck = planned.stuck.map((s): Stuck => {
+            const old = cs.stuck.find(o => o.tree === s.tree);
+            return old !== undefined && old.why === s.why ? old : s;
+        });
+        const stays = stuck.filter(s => !cs.stuck.some(o => o.tree === s.tree && o.why === s.why));
+        let applied: Vec<string> = [];
+        let succeededActs: Vec<string> = [];
+        const activeShimDir = prepareShimDir(shimDirFor(statePath), reservedPrograms(config, tickAt));
+        const effectiveMeters = mergeLastMeters(meters, cs.lastMeters ?? []);
+        for (const act of planned.acts) {
+            const wc = findWorker(config, act.tree);
+            const title = items !== undefined && wc !== undefined ? titleForWorker(items!, act.tree, wc.worker.role) : (wc?.worker.role ?? act.tree);
+            const prevRec = cs.terminals.find(t => t.tree === act.tree);
+            const prevTerm = obs.terminals.find(t => t.tree === act.tree);
+            const liveRec = prevTerm !== undefined && prevTerm!.status !== "absent" ? prevRec : undefined;
+            const effectiveAct = annotateOverCapAct(config, cs, liveRec, sessionsNow, act);
+            const done = executeAct(config, host, cs, effectiveAct, title, tickAt, moveWaitMs, actSafety, probeTimeoutMs, activeShimDir, effectiveMeters, readProcesses);
+            cs = done.crewState;
+            const nextRec = cs.terminals.find(t => t.tree === act.tree);
+            const termChanged = prevRec?.handle !== nextRec?.handle || prevRec?.engine !== nextRec?.engine;
+            applied.push(done.ok ? done.note : `SKIP ${done.note}`);
+            if (done.ok) succeededActs.push(act.tree);
+            if (done.ok || termChanged) saveCrewState(statePath, cs);
+            if (!done.ok && act.spent === true) stuck.push({ tree: act.tree, why: "its last move failed", failedAt: tickAt });
+        }
+
+        const jobs = workerJobs(config, procs);
+        let told = new Set<string>();
+        for (const key of cs.told ?? []) told.add(key);
+        const memOk = (memGiB ?? -1.0) >= config.memoryFloorGiB;
+        const rollGapMs = rollGapMsOverride >= 0 ? rollGapMsOverride : (probeTimeoutMs >= PROBE_TIMEOUT_MS ? ROLLOVER_GAP_MS : 0);
+        const baseSkip = [...planned.acts.map(a => a.tree), ...nudgedTrees, ...trusted.actedTrees];
+        const capped = enforceSessionCaps(
+            config, host, cs, obs, items, sessionsNow, baseSkip,
+            actSafety, tickAt, moveWaitMs, probeTimeoutMs, activeShimDir, memOk,
+            effectiveMeters, rollGapMs, Option.some(jobs), statePath, readProcesses,
+        );
+        cs = capped.crewState;
+
+        let jobLines: Vec<string> = [];
+        for (const pid of stopLost(jobs.stray)) {
+            const job = jobs.stray.find(j => j.proc.pid === pid)!;
+            jobLines.push(`ended lost job ${jobText(job.proc)} in ${job.tree}`);
+        }
+        const reapedPreviews = reapIdlePreviewServers(jobs, cs.previewServers ?? [], tickAt, readPreview, stopPreview);
+        jobLines.push(...reapedPreviews.lines);
+        let toldThisTick: Vec<string> = [];
+        if (items !== undefined) {
+            const ended = tellEnded(config, host, cs, obs, items!, jobs, [...baseSkip, ...capped.actedTrees, ...(cs.holds ?? []).filter(h => h.until > tickAt).map(h => h.tree)], told, meters, tickAt, sessionsNow);
+            cs = { ...cs, spent: ended.spent };
+            jobLines.push(...ended.lines);
+            toldThisTick = ended.toldTrees;
+        }
+        const renewed = renewIdleWorkers(
+            config, host, cs, obs, items, [...baseSkip, ...capped.actedTrees, ...toldThisTick],
+            actSafety, tickAt, moveWaitMs, probeTimeoutMs, activeShimDir, memOk,
+            effectiveMeters, rollGapMs, capped.rolledCount, Option.some(jobs), statePath, readProcesses,
+        );
+        cs = renewed.crewState;
+        const actedNow = [...succeededActs, ...nudgedTrees, ...trusted.actedTrees, ...capped.actedTrees, ...toldThisTick, ...renewed.actedTrees];
+        const toldNow = recordTickAlarms(config, cs, obs, items, jobs, actedNow, told, tickAt, jobLines, sessionsNow);
+
+        if (items !== undefined) {
+            let currentTitles = new Map<string, string>();
+            for (const t of obs.titles ?? []) currentTitles.set(t.handle, t.title);
+            let pendingTitles: Vec<{ handle: string; title: string; }> = [];
+            for (const rec of cs.terminals) {
+                if (notMine.handles.has(rec.handle)) continue;
+                const wc = findWorker(config, rec.tree);
+                if (wc === undefined) continue;
+                const desired = titleForWorker(items!, rec.tree, wc.worker.role);
+                const existing = currentTitles.get(rec.handle);
+                // Only rename terminals whose title actually changed (newly opened handles already received desired title at open()).
+                if (existing === undefined || existing === desired) continue;
+                pendingTitles.push({ handle: rec.handle, title: desired });
+            }
+            void mapBounded(pendingTitles, HOST_PROBE_CONCURRENCY, (t): bool =>
+                boundedProbe(probeTimeoutMs, () => host.title(t.handle, t.title), () => false));
+        }
+
+        cs = {
+            ...cs, holds: (cs.holds ?? []).filter((hold: Hold): bool => hold.until > tickAt), stuck, told: toldNow,
+            lastTickAt: tickAt, lastMeters: metersTimedOut ? cs.lastMeters : mergeLastMeters(meters, cs.lastMeters ?? []),
+            lastWorks: liveItems !== undefined ? liveItems! : cs.lastWorks,
+            nudges: nudged.nudges, screenHashes: hashesNow, previewServers: reapedPreviews.records,
+        };
+        saveCrewState(statePath, cs);
+        if (!metersTimedOut && meters.length > 0) appendMeterSnapshot(meterLogPathFor(statePath), meters, tickAt);
+        writeTeamFile(config, cs, obs, items, tickAt, sessionsNow);
+        const probeLines = probeDiagnosticLines(config, obs, meters, metersTimedOut, sessionsTimedOut, usedCache, procsFailed);
+        const logLines = [
+            ...adoptedLines,
+            ...clearedHolds.lines,
+            ...trustLines,
+            ...spentHandled.lines,
+            ...nudged.lines,
+            ...capped.lines,
+            ...renewed.lines,
+            ...probeLines,
+            ...planned.why.map(r => `pace ${r.account}${r.scope !== "" ? `/${r.scope}` : ""}: ${r.text}`),
+            ...applied.map(a => `act ${a}`),
+            ...stays.map(s => `stays ${s.tree} at its spent limit: ${s.why}`),
+            ...jobLines,
+        ];
+        appendLog(logPathFor(statePath), tickAt, logLines);
+        return { plan: planned, applied, crewState: cs };
+    });
+}

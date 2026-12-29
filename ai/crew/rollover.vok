@@ -1,0 +1,628 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Session token-cap tracking, rollover enforcement, idle worker renewal, and rollover status checks.
+import * as Task from "vok/task";
+import {MILLISECONDS_PER_MINUTE as MINUTE} from "vok/time";
+import {engineSpentReason, ESCAPE_KEY, replaceWindow, snapIsSpent, spentUntil, upsertCapRecord, upsertSpent} from "./actions.vok";
+import * as Agents from "./agents.vok";
+import {Background} from "./background.vok";
+import {CrewConfig, CrewState, SessionCapRecord, TerminalRecord, WorkerConfig} from "./config.vok";
+import {Host, Screen} from "./host.vok";
+import {Proc, readProcs} from "./jobs.vok";
+import {Act, Grade, Home, Meter, resolveModel, WorkItem} from "./model.vok";
+import {boundedProbe, findEngine, isRememberedSpent, Observed} from "./observe.vok";
+import {Safety} from "./safety.vok";
+import {reservedAccountMessage} from "./shims.vok";
+import {agentIn, saveCrewState} from "./store.vok";
+import {DEFAULT_HANDOVER_TOKENS, DEFAULT_SESSION_CAP_TOKENS, defaultSessionThresholds, SessionUsage, WorkerSession} from "./tokens.vok";
+import {RolloverStatus, SessionCapInfo} from "./watch.vok";
+import {titleForWorker} from "./works.vok";
+
+const CAP_ROLL_RETRY_MS: i64 = 30 * MINUTE;
+const IDLE_RENEW_COOLDOWN_MS: i64 = 10 * MINUTE;
+export const ROLLOVER_GAP_MS: i64 = 5000;
+
+/** Effective session hard-cap tokens for ENGINE (engine.maxTokens or model-aware default: 400k Gemini/Claude 1M, 260k Codex, 350k fallback). */
+export function sessionCapFor(config: CrewConfig, engineName: string): i64 {
+    const ec = findEngine(config, engineName);
+    if (ec === undefined) return DEFAULT_SESSION_CAP_TOKENS;
+    if (ec!.engine.maxTokens !== undefined) return ec!.engine.maxTokens!;
+    return defaultSessionThresholds(ec!.engine.agent, ec!.engine.scope, ec!.engine.model).capTokens;
+}
+
+/** Soft idle-handover threshold for ENGINE (engine.handoverTokens, 60% of custom maxTokens, or model-aware default: 300k Gemini/Claude 1M, 200k Codex, 250k fallback). */
+export function sessionHandoverFor(config: CrewConfig, engineName: string): i64 {
+    const ec = findEngine(config, engineName);
+    if (ec === undefined) return DEFAULT_HANDOVER_TOKENS;
+    const cap = sessionCapFor(config, engineName);
+    if (cap <= 0) return 0;
+    if (ec!.engine.handoverTokens !== undefined) {
+        const custom = ec!.engine.handoverTokens!;
+        return custom < cap ? custom : (cap * 3) / 5;
+    }
+    if (ec!.engine.maxTokens !== undefined) return (cap * 3) / 5;
+    return defaultSessionThresholds(ec!.engine.agent, ec!.engine.scope, ec!.engine.model).handoverTokens;
+}
+
+export type WorkerContext = {
+    session: SessionUsage;
+    contextTokens: i64;
+    handoverTokens: i64;
+    capTokens: i64;
+};
+
+/** Returns active session context for TREE given its live TerminalRecord, matching agent/account and excluding rolled-over or pre-wake sessions. */
+export function activeWorkerContextForRecord(
+    config: CrewConfig,
+    cs: CrewState,
+    rec: Option<TerminalRecord>,
+    sessions: Vec<WorkerSession>,
+    tree: string,
+): Option<WorkerContext> {
+    if (rec === undefined) return undefined;
+    const ec = findEngine(config, rec!.engine);
+    if (ec === undefined) return undefined;
+    const matched = sessions.find(ws => ws.tree === tree && ws.session.agent === ec!.engine.agent
+        && (ws.session.agent !== "agy" || ws.session.account === ec!.engine.account));
+    if (matched === undefined) return undefined;
+    const s = matched!.session;
+    const rolled = (cs.capRecords ?? []).some(c => c.tree === tree && c.sessionId === s.id && c.rolledAt > 0);
+    if (rolled) return undefined;
+    const home = cs.state.homes.find(h => h.tree === tree);
+    if (home !== undefined && home!.wokeAt !== undefined && home!.wokeAt! > 0 && s.endedAt < home!.wokeAt! - MINUTE) {
+        return undefined;
+    }
+    const ctx = (s.lastContextTokens ?? 0) > 0 ? s.lastContextTokens! : s.maxContextTokens;
+    return { session: s, contextTokens: ctx, handoverTokens: sessionHandoverFor(config, rec!.engine), capTokens: sessionCapFor(config, rec!.engine) };
+}
+
+/** Returns active session context for TREE if its live terminal matches the session's agent/account and it has not been rolled over. */
+export function activeWorkerContext(
+    config: CrewConfig,
+    cs: CrewState,
+    obs: Observed,
+    sessions: Vec<WorkerSession>,
+    tree: string,
+): Option<WorkerContext> {
+    const term = obs.terminals.find(t => t.tree === tree);
+    const rec = obs.records.find(r => r.tree === tree);
+    if (term === undefined || rec === undefined || term!.status === "absent") return undefined;
+    return activeWorkerContextForRecord(config, cs, rec, sessions, tree);
+}
+
+/** Returns a non-empty refusal message when TREE's active session is at or above its engine hard token cap. */
+export function overCapSendReason(
+    config: CrewConfig,
+    cs: CrewState,
+    rec: Option<TerminalRecord>,
+    sessions: Vec<WorkerSession>,
+    tree: string,
+): string {
+    const ctx = activeWorkerContextForRecord(config, cs, rec, sessions, tree);
+    if (ctx === undefined || ctx!.capTokens <= 0 || ctx!.contextTokens < ctx!.capTokens) return "";
+    return `session at ${ctx!.contextTokens / 1000}k/${ctx!.capTokens / 1000}k tokens (refusing new job above ${ctx!.capTokens / 1000}k; rotate via "vok crew wake ${tree}" or pass "vok crew send --force ${tree} ...")`;
+}
+
+/** Marks a wake Act as over-cap when TREE's live terminal has an active session at or above its engine handover or hard-cap threshold. */
+export function annotateOverCapAct(
+    config: CrewConfig,
+    cs: CrewState,
+    rec: Option<TerminalRecord>,
+    sessions: Vec<WorkerSession>,
+    act: Act,
+): Act {
+    if (act.kind !== "wake") return act;
+    const ctx = activeWorkerContextForRecord(config, cs, rec, sessions, act.tree);
+    if (ctx === undefined) return act;
+    const atHardCap = ctx!.capTokens > 0 && ctx!.contextTokens >= ctx!.capTokens;
+    const atHandover = !atHardCap && ctx!.handoverTokens > 0 && ctx!.contextTokens >= ctx!.handoverTokens;
+    if (!atHardCap && !atHandover) return act;
+    const label = atHardCap
+        ? `session cap ${ctx!.contextTokens / 1000}k/${ctx!.capTokens / 1000}k`
+        : `session handover ${ctx!.contextTokens / 1000}k/${ctx!.handoverTokens / 1000}k`;
+    return {
+        ...act,
+        overCap: true,
+        overCapSessionId: ctx!.session.id,
+        why: `${act.why}; ${label}`,
+    };
+}
+
+function softHandoverText(contextTokens: i64, handoverTokens: i64, capTokens: i64): string {
+    return `From crew: this session reached ${handoverTokens / 1000}k/${capTokens / 1000}k tokens (${contextTokens / 1000}k). Write a short handover, land or commit your proven work, and stop cleanly so crew can start a fresh session.`;
+}
+
+function capHandoverText(contextTokens: i64, capTokens: i64): string {
+    return `From crew: this session reached the ${capTokens / 1000}k token cap (${contextTokens / 1000}k). Land your proven part now, open any remaining work as a new issue, and stop cleanly so crew can start a fresh session.`;
+}
+
+function workerIsResting(wc: WorkerConfig, home: Option<Home>): bool {
+    return !wc.worker.always && (home === undefined || home!.restedAt !== undefined);
+}
+
+function activeGradeFor(items: Option<Vec<WorkItem>>, tree: string): Grade {
+    const mine = (items ?? []).filter(w => w.worker === tree && w.waits === "");
+    const doing = mine.find(w => w.doing);
+    if (doing !== undefined) return doing!.grade;
+    return mine.length > 0 ? mine[0].grade : "normal";
+}
+
+function trySaveState(savePath: string, state: CrewState): void {
+    if (savePath === "") return;
+    try { saveCrewState(savePath, state); } catch {}
+}
+
+function rolloverPriority(config: CrewConfig, wc: WorkerConfig, items: Option<Vec<WorkItem>>): i64 {
+    if ((config.extensions ?? []).some(e => (e.first ?? []).includes(wc.worker.tree))) return 0;
+    const mine = (items ?? []).filter(w => w.worker === wc.worker.tree && w.waits === "");
+    if (mine.some(w => w.level === "P0")) return 1;
+    if (wc.worker.always) return 2;
+    if (mine.some(w => w.doing || w.level === "P1")) return 3;
+    return 4;
+}
+
+function rolloverOrder(config: CrewConfig, items: Option<Vec<WorkItem>>): Vec<WorkerConfig> {
+    let ranked = config.workers.map((wc, idx) => ({ wc, prio: rolloverPriority(config, wc, items), idx }));
+    ranked.sort((a, b) => a.prio !== b.prio ? a.prio < b.prio : a.idx < b.idx);
+    return ranked.map(r => r.wc);
+}
+
+function workerHasUrgentOrOpenWork(wc: WorkerConfig, items: Option<Vec<WorkItem>>, requireUrgent: bool = false): bool {
+    if (wc.worker.always) return true;
+    if (items === undefined) return false;
+    return items!.some(w => w.worker === wc.worker.tree && w.waits === ""
+        && (!requireUrgent || w.doing || w.level === "P0" || w.level === "P1"));
+}
+
+function probeLiveScreenForCap(
+    config: CrewConfig,
+    host: Host,
+    cs: CrewState,
+    tree: string,
+    rec: TerminalRecord,
+    agent: Agents.Agent,
+    meters: Vec<Meter>,
+    now: i64,
+    probeTimeoutMs: i64,
+    savePath: string,
+): { crewState: CrewState; snap: Option<Screen>; spent: bool; } {
+    const snap = boundedProbe<Option<Screen>>(probeTimeoutMs, () => Option.some(host.screen(rec.handle)), () => Option.none());
+    if (snap === undefined || snap!.failed === true || !snap!.alive || !snap!.rendered) {
+        return { crewState: cs, snap: Option.none(), spent: false };
+    }
+    if (Agents.isSpentMenu(snap!.text) || snapIsSpent(snap!, agent)) {
+        if (Agents.isSpentMenu(snap!.text)) void host.send(rec.handle, ESCAPE_KEY, false);
+        const until = spentUntil(config, meters.length > 0 ? meters : (cs.lastMeters ?? []), rec.engine, now);
+        const nextCs = { ...cs, spent: upsertSpent(cs.spent ?? [], tree, rec.handle, rec.engine, until, now) };
+        trySaveState(savePath, nextCs);
+        return { crewState: nextCs, snap: Option.none(), spent: true };
+    }
+    return { crewState: cs, snap, spent: false };
+}
+
+/** Enforces per-engine session token thresholds: at handoverTokens rotates cleanly when idle or instructs once at turn-end
+ * (never interrupting mid-turn); at capTokens rotates idle workers immediately (including dirty/unlanded once warned or showing handover)
+ * and warns busy workers once. Re-checks warned workers that were busy at tick start. */
+export function enforceSessionCaps(
+    config: CrewConfig,
+    host: Host,
+    cs: CrewState,
+    obs: Observed,
+    items: Option<Vec<WorkItem>>,
+    sessions: Vec<WorkerSession>,
+    skipTrees: Vec<string>,
+    actSafety: (dir: string) => Safety,
+    now: i64,
+    moveWaitMs: i64,
+    probeTimeoutMs: i64,
+    activeShimDir: string,
+    memoryOk: bool = true,
+    meters: Vec<Meter> = [],
+    rollGapMs: i64 = ROLLOVER_GAP_MS,
+    jobs: Option<Background> = undefined,
+    savePath: string = "",
+    readProcesses: () => Vec<Proc> = readProcs,
+): { crewState: CrewState; lines: Vec<string>; actedTrees: Vec<string>; rolledCount: i64; } {
+    let nextCs = cs;
+    let lines: Vec<string> = [];
+    let actedTrees: Vec<string> = [];
+    let rolledCount: i64 = 0;
+    if (obs.listFailed === true) return { crewState: nextCs, lines, actedTrees, rolledCount };
+    const timedOut = obs.timedOutHandles ?? [];
+    const ordered = rolloverOrder(config, items);
+    let warnedBusyToRecheck: Vec<WorkerConfig> = [];
+
+    const tryWorker = (wc: WorkerConfig, isRecheck: bool): void => {
+        const tree = wc.worker.tree;
+        if (skipTrees.includes(tree) || actedTrees.includes(tree)) return;
+        if ((nextCs.holds ?? []).some(h => h.tree === tree && h.until > now)) return;
+        const term = obs.terminals.find(t => t.tree === tree);
+        const rec = obs.records.find(r => r.tree === tree);
+        if (term === undefined || rec === undefined || term!.status === "absent" || term!.status === "spent" || term!.status === "unknown") return;
+        if (timedOut.includes(rec!.handle) || isRememberedSpent(nextCs, tree, rec!.handle, now)) return;
+        const home = nextCs.state.homes.find(h => h.tree === tree);
+        if (workerIsResting(wc, home)) return;
+        const ec = findEngine(config, rec!.engine);
+        if (ec === undefined || reservedAccountMessage(config, ec!.engine.account, now) !== undefined) return;
+        const agent = agentIn(config, ec!.engine.agent);
+        if (agent === undefined) return;
+
+        const ctx = activeWorkerContext(config, nextCs, obs, sessions, tree);
+        if (ctx === undefined) return;
+        const atHardCap = ctx!.capTokens > 0 && ctx!.contextTokens >= ctx!.capTokens;
+        const atHandover = !atHardCap && ctx!.handoverTokens > 0 && ctx!.contextTokens >= ctx!.handoverTokens;
+        if (!atHardCap && !atHandover) return;
+        // Never roll over or warn a worker whose engine is already spent in meters.
+        if (engineSpentReason(config, rec!.engine, meters, now) !== undefined) return;
+        const hasLivingJob = jobs !== undefined && jobs!.trees.some(j => j.tree === tree && j.living.length > 0);
+
+        const sid = ctx!.session.id;
+        const existing = (nextCs.capRecords ?? []).find(c => c.tree === tree && c.sessionId === sid);
+        const alreadyWarned = existing !== undefined && existing!.warnedAt > 0;
+        const alreadyHandoverWarned = existing !== undefined && (existing!.handoverWarnedAt ?? 0) > 0;
+        const anyWarned = alreadyWarned || alreadyHandoverWarned;
+        let latestFailedAt: i64 = existing?.failedAt ?? 0;
+        const rollBackoff = latestFailedAt > 0 && now - latestFailedAt < CAP_ROLL_RETRY_MS;
+        let canRollIdle = false;
+        let canPromptHandover = false;
+        const shouldProbeIdle = term!.status === "idle" || (anyWarned && term!.status === "busy");
+        if (shouldProbeIdle) {
+            const probed = probeLiveScreenForCap(config, host, nextCs, tree, rec!, agent!, meters, now, probeTimeoutMs, savePath);
+            nextCs = probed.crewState;
+            if (probed.spent) return;
+            const liveIdle = probed.snap !== undefined && Agents.screenState(agent!, probed.snap!.text) === "idle";
+            if (!liveIdle && anyWarned && !isRecheck) {
+                warnedBusyToRecheck.push(wc);
+            }
+            if (liveIdle && memoryOk && !hasLivingJob && !rollBackoff) {
+                const handover = Agents.screenShowsHandover(probed.snap!.text);
+                const asksQ = !anyWarned && !handover && Agents.screenAsksQuestion(probed.snap!.text);
+                if (!asksQ) {
+                    const safe = actSafety(wc.dir);
+                    const allowDirty = anyWarned || handover;
+                    if (safe.held === "") {
+                        if (allowDirty || (safe.uncommitted.length === 0 && safe.unlanded.length === 0)) {
+                            canRollIdle = true;
+                        } else if (atHandover && !anyWarned) {
+                            canPromptHandover = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (canRollIdle) {
+            if (rolledCount > 0 && rollGapMs > 0) Task.sleep(rollGapMs);
+            const title = items !== undefined ? titleForWorker(items!, tree, wc.worker.role) : wc.worker.role;
+            const chosen = resolveModel(ec!.engine, activeGradeFor(items, tree));
+            const reasonTag = atHardCap
+                ? `session cap ${ctx!.contextTokens / 1000}k/${ctx!.capTokens / 1000}k`
+                : `session handover ${ctx!.contextTokens / 1000}k/${ctx!.handoverTokens / 1000}k`;
+            const act: Act = {
+                kind: "wake", tree, from: rec!.engine, engine: rec!.engine,
+                why: reasonTag,
+                model: chosen.model, effort: chosen.effort,
+                overCap: true, overCapSessionId: sid,
+            };
+            const done = replaceWindow(config, host, nextCs, wc, rec, act, title, config.texts.wake, false, now, moveWaitMs, actSafety, probeTimeoutMs, activeShimDir, meters, readProcesses);
+            nextCs = done.crewState;
+            if (done.ok) {
+                rolledCount += 1;
+                actedTrees.push(tree);
+                const newHandle = nextCs.terminals.find(t => t.tree === tree)?.handle ?? "";
+                const caps = upsertCapRecord(nextCs.capRecords ?? [], {
+                    tree, sessionId: sid, warnedAt: existing?.warnedAt ?? 0, handoverWarnedAt: existing?.handoverWarnedAt,
+                    rolledAt: now, failedAt: 0, newHandle,
+                }, now);
+                nextCs = { ...nextCs, capRecords: caps };
+                lines.push(`${atHardCap ? "cap" : "handover"} rollover ${tree}: ${ctx!.contextTokens / 1000}k/${(atHardCap ? ctx!.capTokens : ctx!.handoverTokens) / 1000}k (${done.note})`);
+                trySaveState(savePath, nextCs);
+                return;
+            }
+            latestFailedAt = now;
+            actedTrees.push(tree);
+            const caps = upsertCapRecord(nextCs.capRecords ?? [], {
+                tree, sessionId: sid, warnedAt: existing?.warnedAt ?? 0, handoverWarnedAt: existing?.handoverWarnedAt,
+                rolledAt: 0, failedAt: latestFailedAt,
+            }, now);
+            nextCs = { ...nextCs, capRecords: caps };
+            lines.push(`SKIP ${atHardCap ? "cap" : "handover"} rollover ${tree}: ${done.note}`);
+            trySaveState(savePath, nextCs);
+            // At 150k (or after discovering a spent limit), never fall through to sending a handover prompt.
+            if (atHandover || isRememberedSpent(nextCs, tree, rec!.handle, now)) return;
+        }
+
+        if (isRecheck) return;
+        // At 150k (soft handover threshold): NEVER interrupt a busy worker mid-turn; re-probe live right before sending.
+        if (atHandover) {
+            if (!canPromptHandover) return;
+            const fresh = probeLiveScreenForCap(config, host, nextCs, tree, rec!, agent!, meters, now, probeTimeoutMs, savePath);
+            nextCs = fresh.crewState;
+            if (fresh.spent || fresh.snap === undefined) return;
+            if (Agents.hasMenuHint(fresh.snap!.text) || Agents.screenState(agent!, fresh.snap!.text) !== "idle") return;
+            if (!Agents.screenShowsHandover(fresh.snap!.text) && Agents.screenAsksQuestion(fresh.snap!.text)) return;
+            if (host.send(rec!.handle, softHandoverText(ctx!.contextTokens, ctx!.handoverTokens, ctx!.capTokens), true)) {
+                const caps = upsertCapRecord(nextCs.capRecords ?? [], {
+                    tree, sessionId: sid, warnedAt: existing?.warnedAt ?? 0, handoverWarnedAt: now,
+                    rolledAt: 0, failedAt: latestFailedAt,
+                }, now);
+                nextCs = { ...nextCs, capRecords: caps };
+                actedTrees.push(tree);
+                lines.push(`handover warn ${tree}: ${ctx!.contextTokens / 1000}k/${ctx!.handoverTokens / 1000}k (idle)`);
+                trySaveState(savePath, nextCs);
+            }
+            return;
+        }
+        // Warn at most ONCE per (tree, sessionId) at 200k so firstWarnedAt stays monotonic for watch's 30m grace alarm.
+        if (alreadyWarned) return;
+        const live = probeLiveScreenForCap(config, host, nextCs, tree, rec!, agent!, meters, now, probeTimeoutMs, savePath);
+        nextCs = live.crewState;
+        if (live.spent || live.snap === undefined || Agents.hasMenuHint(live.snap!.text)) return;
+        const liveState = Agents.screenState(agent!, live.snap!.text);
+        if (liveState !== "idle" && liveState !== "busy") return;
+        if (host.send(rec!.handle, capHandoverText(ctx!.contextTokens, ctx!.capTokens), true)) {
+            const caps = upsertCapRecord(nextCs.capRecords ?? [], {
+                tree, sessionId: sid, warnedAt: now, handoverWarnedAt: existing?.handoverWarnedAt,
+                rolledAt: 0, failedAt: latestFailedAt,
+            }, now);
+            nextCs = { ...nextCs, capRecords: caps };
+            actedTrees.push(tree);
+            lines.push(`cap warn ${tree}: ${ctx!.contextTokens / 1000}k/${ctx!.capTokens / 1000}k (${liveState})`);
+            trySaveState(savePath, nextCs);
+        }
+    };
+
+    for (const wc of ordered) tryWorker(wc, false);
+    // If other rollovers took time, re-check warned workers that may have just finished their handover during this tick.
+    if (rolledCount > 0 && warnedBusyToRecheck.length > 0) {
+        for (const wc of warnedBusyToRecheck) tryWorker(wc, true);
+    }
+    return { crewState: nextCs, lines, actedTrees, rolledCount };
+}
+
+/** Renews idle workers below the 200k cap that have ready open work or wrote a handover and are NOT asking a question.
+ * Handover-written idle workers roll over immediately at the next tick even with uncommitted/unlanded changes (safe.held still blocks). */
+export function renewIdleWorkers(
+    config: CrewConfig,
+    host: Host,
+    cs: CrewState,
+    obs: Observed,
+    items: Option<Vec<WorkItem>>,
+    skipTrees: Vec<string>,
+    actSafety: (dir: string) => Safety,
+    now: i64,
+    moveWaitMs: i64,
+    probeTimeoutMs: i64,
+    activeShimDir: string,
+    memoryOk: bool,
+    meters: Vec<Meter>,
+    rollGapMs: i64,
+    initialRolledCount: i64,
+    jobs: Option<Background> = undefined,
+    savePath: string = "",
+    readProcesses: () => Vec<Proc> = readProcs,
+): { crewState: CrewState; lines: Vec<string>; actedTrees: Vec<string>; } {
+    let nextCs = cs;
+    let lines: Vec<string> = [];
+    let actedTrees: Vec<string> = [];
+    if (obs.listFailed === true || !memoryOk) return { crewState: nextCs, lines, actedTrees };
+    const timedOut = obs.timedOutHandles ?? [];
+    let rolledCount = initialRolledCount;
+
+    for (const wc of rolloverOrder(config, items)) {
+        const tree = wc.worker.tree;
+        if (skipTrees.includes(tree)) continue;
+        if ((nextCs.holds ?? []).some(h => h.tree === tree && h.until > now)) continue;
+        const term = obs.terminals.find(t => t.tree === tree);
+        const rec = obs.records.find(r => r.tree === tree);
+        if (term === undefined || rec === undefined || term!.status !== "idle") continue;
+        if (timedOut.includes(rec!.handle) || isRememberedSpent(nextCs, tree, rec!.handle, now)) continue;
+        const home = nextCs.state.homes.find(h => h.tree === tree);
+        if (workerIsResting(wc, home)) continue;
+        const ec = findEngine(config, rec!.engine);
+        if (ec === undefined || reservedAccountMessage(config, ec!.engine.account, now) !== undefined) continue;
+        if (engineSpentReason(config, rec!.engine, meters, now) !== undefined) continue;
+        const agent = agentIn(config, ec!.engine.agent);
+        if (agent === undefined) continue;
+        if (jobs !== undefined && jobs!.trees.some(j => j.tree === tree && j.living.length > 0)) continue;
+        const hasOpenWork = workerHasUrgentOrOpenWork(wc, items, false);
+        const hasUrgentOrClaimed = workerHasUrgentOrOpenWork(wc, items, true);
+        if (!hasOpenWork) continue;
+        const failRec = (nextCs.capRecords ?? []).find(c => c.tree === tree && c.sessionId === "idle-renew");
+        if (failRec !== undefined && (failRec!.failedAt ?? 0) > 0 && now - (failRec!.failedAt ?? 0) < CAP_ROLL_RETRY_MS) continue;
+        const snapOpt = boundedProbe<Option<Screen>>(probeTimeoutMs, () => Option.some(host.screen(rec!.handle)), () => Option.none());
+        if (snapOpt === undefined || snapOpt!.failed === true || !snapOpt!.alive || !snapOpt!.rendered) continue;
+        if (Agents.isSpentMenu(snapOpt!.text) || snapIsSpent(snapOpt!, agent)) {
+            if (Agents.isSpentMenu(snapOpt!.text)) void host.send(rec!.handle, ESCAPE_KEY, false);
+            const until = spentUntil(config, meters.length > 0 ? meters : (nextCs.lastMeters ?? []), rec!.engine, now);
+            nextCs = { ...nextCs, spent: upsertSpent(nextCs.spent ?? [], tree, rec!.handle, rec!.engine, until, now) };
+            trySaveState(savePath, nextCs);
+            continue;
+        }
+        if (Agents.hasMenuHint(snapOpt!.text)) continue;
+        if (Agents.screenState(agent!, snapOpt!.text) !== "idle") continue;
+        if (Agents.screenShowsEmptyQueue(snapOpt!.text)) continue;
+        const recentlyRolledThisHandle = (nextCs.capRecords ?? []).some(c =>
+            c.tree === tree && c.rolledAt > 0 && now - c.rolledAt < IDLE_RENEW_COOLDOWN_MS
+            && (c.newHandle ?? "") === rec!.handle);
+        if (recentlyRolledThisHandle) continue;
+        const handover = Agents.screenShowsHandover(snapOpt!.text);
+        if (!handover) {
+            if (items === undefined || !items!.some(w => w.worker === tree && w.waits === "")) continue;
+            if (home !== undefined && home!.wokeAt !== undefined && now - home!.wokeAt! < IDLE_RENEW_COOLDOWN_MS) continue;
+            if (Agents.screenAsksQuestion(snapOpt!.text)) continue;
+        } else if (!hasUrgentOrClaimed) {
+            continue;
+        }
+        const safe = actSafety(wc.dir);
+        if (safe.held !== "") continue;
+        if (!handover && (safe.uncommitted.length > 0 || safe.unlanded.length > 0)) continue;
+
+        if (rolledCount > 0 && rollGapMs > 0) Task.sleep(rollGapMs);
+        const title = items !== undefined ? titleForWorker(items!, tree, wc.worker.role) : wc.worker.role;
+        const chosen = resolveModel(ec!.engine, activeGradeFor(items, tree));
+        const act: Act = {
+            kind: "wake", tree, from: rec!.engine, engine: rec!.engine,
+            why: handover ? "handover written (fresh session)" : "idle with open work (fresh session)",
+            model: chosen.model, effort: chosen.effort,
+            overCap: handover ? true : undefined,
+        };
+        const done = replaceWindow(config, host, nextCs, wc, rec, act, title, config.texts.wake, false, now, moveWaitMs, actSafety, probeTimeoutMs, activeShimDir, meters, readProcesses);
+        nextCs = done.crewState;
+        if (done.ok) {
+            rolledCount += 1;
+            actedTrees.push(tree);
+            const newHandle = nextCs.terminals.find(t => t.tree === tree)?.handle ?? "";
+            const caps = upsertCapRecord(nextCs.capRecords ?? [], { tree, sessionId: "idle-renew", warnedAt: 0, rolledAt: now, failedAt: 0, newHandle }, now);
+            nextCs = { ...nextCs, capRecords: caps };
+            lines.push(`idle renew ${tree}: ${done.note}`);
+        } else {
+            const caps = upsertCapRecord(nextCs.capRecords ?? [], { tree, sessionId: "idle-renew", warnedAt: 0, rolledAt: 0, failedAt: now }, now);
+            nextCs = { ...nextCs, capRecords: caps };
+            lines.push(`SKIP idle renew ${tree}: ${done.note}`);
+        }
+        trySaveState(savePath, nextCs);
+    }
+    return { crewState: nextCs, lines, actedTrees };
+}
+
+export function collectCapInfos(
+    config: CrewConfig,
+    obsCs: CrewState,
+    capRecords: Vec<SessionCapRecord>,
+    obs: Observed,
+    sessions: Vec<WorkerSession>,
+    now: i64,
+): Vec<SessionCapInfo> {
+    if (obs.listFailed === true) return [];
+    const timedOut = obs.timedOutHandles ?? [];
+    let out: Vec<SessionCapInfo> = [];
+    for (const wc of config.workers) {
+        const tree = wc.worker.tree;
+        if ((obsCs.holds ?? []).some(h => h.tree === tree && h.until > now)) continue;
+        const home = obsCs.state.homes.find(h => h.tree === tree);
+        if (workerIsResting(wc, home)) continue;
+        const term = obs.terminals.find(t => t.tree === tree);
+        const rec = obs.records.find(r => r.tree === tree);
+        if (term === undefined || rec === undefined || term!.status === "absent" || term!.status === "spent" || term!.status === "unknown") continue;
+        if (timedOut.includes(rec!.handle) || isRememberedSpent(obsCs, tree, rec!.handle, now)) continue;
+        const ec = findEngine(config, rec!.engine);
+        if (ec === undefined || reservedAccountMessage(config, ec!.engine.account, now) !== undefined) continue;
+        const ctx = activeWorkerContext(config, { ...obsCs, capRecords }, obs, sessions, tree);
+        if (ctx === undefined) continue;
+        const capRec = capRecords.find(c => c.tree === tree && c.sessionId === ctx!.session.id);
+        out.push({
+            tree, sessionId: ctx!.session.id, contextTokens: ctx!.contextTokens, capTokens: ctx!.capTokens,
+            warnedAt: capRec?.warnedAt ?? 0,
+        });
+    }
+    return out;
+}
+
+function hasPostRolloverSession(
+    config: CrewConfig,
+    obs: Observed,
+    sessions: Vec<WorkerSession>,
+    tree: string,
+    rolledSessionId: string,
+    rolledAt: i64,
+): bool {
+    if (rolledAt <= 0 || sessions.length === 0) return false;
+    const rec = obs.records.find(r => r.tree === tree);
+    const ec = rec !== undefined ? findEngine(config, rec!.engine) : undefined;
+    for (const ws of sessions) {
+        if (ws.tree !== tree) continue;
+        if (ec !== undefined) {
+            if (ws.session.agent !== ec!.engine.agent) continue;
+            if (ws.session.agent === "agy" && ws.session.account !== ec!.engine.account) continue;
+        }
+        if (ws.session.id === rolledSessionId) continue;
+        if (ws.session.startedAt >= rolledAt - 10000 && (ws.session.calls > 0 || ws.session.inputTokens > 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function rolloverRecordObservedStarted(
+    config: CrewConfig,
+    allRecs: Vec<SessionCapRecord>,
+    obs: Observed,
+    sessions: Vec<WorkerSession>,
+    c: SessionCapRecord,
+): bool {
+    if (c.rolledAt <= 0) return false;
+    if ((c.startedAt ?? 0) > 0) return true;
+    const handle = c.newHandle ?? "";
+    const wt = obs.watchTerminals.find(t => t.tree === c.tree && t.alive && (handle === "" || t.handle === handle));
+    if (wt !== undefined && (wt!.screenState === "busy" || wt!.handoverWritten === true)) return true;
+    if (allRecs.some(other => other.tree === c.tree && Math.maxI64(other.warnedAt, other.handoverWarnedAt ?? 0) > c.rolledAt)) return true;
+    return hasPostRolloverSession(config, obs, sessions, c.tree, c.sessionId, c.rolledAt);
+}
+
+/** Stamps startedAt on rolled-over SessionCapRecords once the new session is proven to have started working. */
+export function markRolloversStarted(
+    config: CrewConfig,
+    capRecords: Vec<SessionCapRecord>,
+    obs: Observed,
+    sessions: Vec<WorkerSession>,
+    now: i64,
+): Vec<SessionCapRecord> {
+    if (capRecords.length === 0) return capRecords;
+    let changed = false;
+    let out: Vec<SessionCapRecord> = [];
+    for (const c of capRecords) {
+        if (c.rolledAt > 0 && (c.startedAt ?? 0) === 0 && rolloverRecordObservedStarted(config, capRecords, obs, sessions, c)) {
+            changed = true;
+            out.push({ ...c, startedAt: now });
+        } else {
+            out.push(c);
+        }
+    }
+    return changed ? out : capRecords;
+}
+
+export function collectRolloverStatuses(
+    config: CrewConfig,
+    cs: CrewState,
+    obs: Observed,
+    now: i64,
+    sessions: Vec<WorkerSession> = [],
+): Vec<RolloverStatus> {
+    let out: Vec<RolloverStatus> = [];
+    const recs = cs.capRecords ?? [];
+    for (const wc of config.workers) {
+        const tree = wc.worker.tree;
+        let latestRoll: Option<SessionCapRecord> = undefined;
+        let latestWarnedAt: i64 = 0;
+        let pending = false;
+        for (const c of recs) {
+            if (c.tree !== tree) continue;
+            if (c.rolledAt > 0 && (latestRoll === undefined || c.rolledAt > latestRoll!.rolledAt)) {
+                latestRoll = c;
+            }
+            const warnAt = Math.maxI64(c.warnedAt, c.handoverWarnedAt ?? 0);
+            if (warnAt > 0 && c.rolledAt === 0 && (c.failedAt ?? 0) === 0 && now - warnAt < 30 * MINUTE) {
+                pending = true;
+                if (warnAt > latestWarnedAt) latestWarnedAt = warnAt;
+            }
+        }
+        const latestRolledAt = latestRoll?.rolledAt ?? 0;
+        const latestHandle = latestRoll?.newHandle ?? "";
+        const wt = obs.watchTerminals.find(t => t.tree === tree && t.alive);
+        const handoverNow = wt !== undefined && wt!.handoverWritten === true;
+        if (handoverNow) pending = true;
+        // Once a rollover has happened, only clear an OLDER pre-rollover warning when the live handle is the newly rolled handle;
+        // never clear a newer warning (warnedAt > latestRolledAt) or handover belonging to the new session itself!
+        if (latestRolledAt > 0 && wt !== undefined && latestHandle !== "" && wt!.handle === latestHandle
+            && latestWarnedAt <= latestRolledAt && !handoverNow) {
+            pending = false;
+        }
+        const alreadyStarted = latestRoll !== undefined && rolloverRecordObservedStarted(config, recs, obs, sessions, latestRoll!);
+        const activeRolledAt = alreadyStarted ? 0 : latestRolledAt;
+        if (activeRolledAt > 0 || pending) {
+            out.push({ tree, newHandle: latestHandle, rolledAt: activeRolledAt, pendingRollover: pending });
+        }
+    }
+    return out;
+}

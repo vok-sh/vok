@@ -1,0 +1,376 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Watch pass orchestration, dirty-tree / report-bell / background-job monitoring.
+import {sha256} from "vok/crypto";
+import * as Local from "vok/local";
+import * as Path from "vok/path";
+import {DIRENT_DIR, DIRENT_FILE, DIRENT_LINK, DIRENT_UNKNOWN} from "vok/system";
+import * as Task from "vok/task";
+import * as Text from "vok/text";
+import {MILLISECONDS_PER_HOUR as HOUR, MILLISECONDS_PER_MINUTE as MINUTE} from "vok/time";
+import {mergeLastMeters} from "./actions.vok";
+import {background, Background} from "./background.vok";
+import {CrewConfig, CrewState, WatchLook, WatchPart, WorkerConfig} from "./config.vok";
+import {Host} from "./host.vok";
+import {AGENT_PROGRAMS, commandProgram, appAgents, extractBrowserProfile, ORPHAN_BROWSER_SECONDS, orphanTestBrowsers, Proc, readProcs, strayAgents} from "./jobs.vok";
+import {Alarm, Home, Meter, ReportCursor, WorkItem, WorksPort} from "./model.vok";
+import {boundedProbe, Observed, observeTerminals, PROBE_TIMEOUT_MS, sessionsTimeoutMsFor, workerEngineHints} from "./observe.vok";
+import {collectCapInfos, collectRolloverStatuses, markRolloversStarted} from "./rollover.vok";
+import {treeDirtyFiles} from "./safety.vok";
+import {maskReservedMeters} from "./shims.vok";
+import {agentsRoot, appendLog, canonicalDir, loadCrewState, lockPathFor, logPathFor, resolveNotMine, saveCrewState, sessionsCachePathFor, toSettings, treeFolders} from "./store.vok";
+import {latestSessionsByWorker, WorkerSession} from "./tokens.vok";
+import {batchDoneBells, dedupAlarms, evaluateMeters, evaluateSessionCaps, filterDailyApprovals, isUrgentBellLine, isWatchQuietAlarm, look, scanReportBells, TreeChanges, WatchSnapshot} from "./watch.vok";
+import {toModelWorks} from "./works.vok";
+
+/** Reads uncommitted files per worker tree, repo-qualified to avoid cross-repo false collisions. */
+export function readDirtyTrees(workers: Vec<WorkerConfig>, folders: Vec<string> = []): Vec<TreeChanges> {
+    const trees = workers.map(wc => wc.worker.tree);
+    const dirs = workers.map(wc => wc.dir);
+    const reading = dirs.map(dir => Task.spawn((): Vec<string> => treeDirtyFiles(dir, folders)));
+    const found = reading.map(task => Task.join(task)!);
+    const out: Vec<TreeChanges> = [];
+    for (let i: i64 = 0; i < trees.length; i += 1) {
+        if (found[i].length > 0) out.push({ tree: trees[i], files: found[i] });
+    }
+    return out;
+}
+
+export function workerJobs(config: CrewConfig, procs: Vec<Proc>): Background {
+    return background(procs, config.workers.map(w => w.worker.tree), config.workers.map(w => w.dir), resolveNotMine(config).pids, config.ignoreJobs ?? []);
+}
+
+/** Reads report markdown files in REPORTSDIR and scans for new bell lines past CURSORS. */
+export function readReportBells(reportsDir: string, cursors: Vec<ReportCursor>, seedMissing: bool = false): { alarms: Vec<Alarm>; cursors: Vec<ReportCursor>; } {
+    if (reportsDir === "") return { alarms: [], cursors };
+    let files: Vec<{ name: string; content: string; }> = [];
+    for (const entry of sys.readDir(reportsDir).valueOr([])) {
+        if (!entry.name.endsWith(".md")) continue;
+        const content = sys.readText(`${reportsDir}/${entry.name}`).maybe();
+        if (content === undefined) continue;
+        files.push({ name: entry.name, content: content! });
+    }
+    return scanReportBells(files, cursors, seedMissing);
+}
+
+/** Collects a watch snapshot and runs Watch.look without mutating state. */
+export function checkWatch(
+    config: CrewConfig,
+    cs: CrewState,
+    obs: Observed,
+    works: Option<Vec<WorkItem>>,
+    dirtyTrees: Vec<TreeChanges>,
+    now: i64,
+    jobs: Option<Background> = undefined,
+    procs: Vec<Proc> = [],
+    appRoot: string = agentsRoot(config),
+    sessions: Vec<WorkerSession> = [],
+): Vec<Alarm> {
+    const notMine = resolveNotMine(config);
+    let extraAgents = obs.extraAgents.filter(e => !notMine.handles.has(e.id));
+    let appOrphans: Vec<Alarm> = [];
+    if (procs.length > 0) {
+        const trees = config.workers.map(w => canonicalDir(w.dir));
+        for (const p of strayAgents(procs, trees, AGENT_PROGRAMS, notMine.pids, appRoot)) {
+            extraAgents.push({ id: `pid:${p.pid}`, label: `unregistered agent process (${commandProgram(p.command)}) in ${p.dir}` });
+        }
+        const app = appAgents(procs, AGENT_PROGRAMS, notMine.pids, appRoot);
+        for (const p of app.deleted) {
+            appOrphans.push({
+                kind: "app-orphan",
+                target: `pid:${p.pid}`,
+                detail: `App agent process (${commandProgram(p.command)}) has deleted folder ${p.dir}`,
+            });
+        }
+        for (const p of orphanTestBrowsers(procs, ORPHAN_BROWSER_SECONDS, notMine.pids, config.ignoreJobs ?? [])) {
+            const prof = extractBrowserProfile(p.command);
+            const label = prof !== "" ? prof : p.command.slice(0, 90);
+            appOrphans.push({
+                kind: "orphan-browser",
+                target: `pid:${p.pid}`,
+                detail: `ownerless test browser (${p.seconds / 3600}h ${p.seconds / 60 % 60}m, ${p.mib} MiB): ${label}`,
+            });
+        }
+    }
+    const snap: WatchSnapshot = {
+        jobs,
+        terminals: obs.watchTerminals,
+        works: works !== undefined ? toModelWorks(works!) : [],
+        extraAgents,
+        dirtyTrees,
+        lastTickAt: cs.lastTickAt,
+        listFailed: obs.listFailed,
+        holds: cs.holds,
+        rollovers: collectRolloverStatuses(config, cs, obs, now, sessions),
+    };
+    const base = look(toSettings(config), cs.state, snap, now, {
+        staleMs: config.staleMinutes * MINUTE,
+        tickStaleMs: config.tickStaleMinutes * MINUTE,
+        ignoreOverlaps: config.ignoreOverlaps ?? [],
+        ignoreHandles: [...notMine.handles],
+        shared: (file: string): bool => (config.extensions ?? []).some(e => e.shared !== undefined && e.shared!(file)),
+    });
+    return [...base, ...appOrphans];
+}
+
+function terminalHoldKeys(seen: Vec<string>): Vec<string> {
+    return seen.filter(k =>
+        k.startsWith("worker-gone:") || k.startsWith("stands-still:")
+        || k.startsWith("agent-error:") || k.startsWith("unknown-agent:")
+        || k.startsWith("unused-refill:") || k.startsWith("session-cap:")
+        || k.startsWith("idle-work:"));
+}
+
+function homesChanged(before: Vec<Home>, after: Vec<Home>): bool {
+    if (before.length !== after.length) return true;
+    for (const b of before) {
+        const a = after.find(h => h.tree === b.tree);
+        if (a === undefined || a!.engine !== b.engine || a!.restedAt !== b.restedAt || a!.wokeAt !== b.wokeAt) return true;
+    }
+    return false;
+}
+
+function commitWatchPass(
+    config: CrewConfig,
+    obsCs: CrewState,
+    cur: CrewState,
+    obs: Observed,
+    items: Option<Vec<WorkItem>>,
+    dirty: Vec<TreeChanges>,
+    procs: Vec<Proc>,
+    meters: Vec<Meter>,
+    persist: bool,
+    now: i64,
+    sessionsOpt: Option<Vec<WorkerSession>>,
+    probes: Vec<(current: CrewState) => WatchPart>,
+): { emit: Vec<Alarm>; logs: Vec<string>; nextState: CrewState; } {
+    // Evaluate obs against obsCs.state (the snapshot obs was observed against) so concurrent tick/wake cannot cause split-brain alarms.
+    const stateShifted = cur.lastTickAt !== obsCs.lastTickAt || homesChanged(obsCs.state.homes, cur.state.homes);
+    const updatedCapRecords = markRolloversStarted(config, cur.capRecords ?? [], obs, sessionsOpt ?? [], now);
+    const evalCs: CrewState = { ...cur, state: obsCs.state, capRecords: updatedCapRecords };
+    const baseAlarms = checkWatch(config, evalCs, obs, items, dirty, now, workerJobs(config, procs), procs, agentsRoot(config), sessionsOpt ?? []);
+    const approvalAlarms = baseAlarms.filter(a => a.kind === "waits-approval");
+    const otherBaseAlarms = baseAlarms.filter(a => a.kind !== "waits-approval");
+    const seedReports = persist && (cur.watchStartedAt ?? 0) === 0 && (cur.reportCursors ?? []).length === 0;
+    const bells = readReportBells(config.reportsDir ?? "", cur.reportCursors ?? [], seedReports);
+    const meterRes = evaluateMeters(
+        toSettings(config), obsCs.state, obs.watchTerminals,
+        items !== undefined ? toModelWorks(items!) : [], maskReservedMeters(config, meters, now), now,
+        cur.holds ?? [], obs.listFailed === true || stateShifted,
+    );
+    let extended = cur;
+    let parts: Vec<WatchPart> = [];
+    for (const probe of probes) {
+        const part = probe(extended);
+        extended = part.state;
+        parts.push(part);
+    }
+
+    let holdKeys: Vec<string> = [...meterRes.holdKeys, ...parts.flatMap(p => p.holdKeys)];
+    if (obs.listFailed === true) {
+        for (const k of terminalHoldKeys(cur.seenAlarms ?? [])) holdKeys.push(k);
+    }
+    if (sessionsOpt === undefined) {
+        for (const k of (cur.seenAlarms ?? []).filter(x => x.startsWith("session-cap:"))) holdKeys.push(k);
+    }
+    const capAlarms = sessionsOpt !== undefined
+        ? evaluateSessionCaps(collectCapInfos(config, obsCs, cur.capRecords ?? [], obs, sessionsOpt!, now), now)
+        : [];
+    const stateAlarms = [...otherBaseAlarms, ...meterRes.alarms, ...parts.flatMap(p => p.alarms), ...capAlarms];
+    const deduped = persist ? dedupAlarms(stateAlarms, cur.seenAlarms ?? [], holdKeys) : { fresh: stateAlarms, nextSeen: cur.seenAlarms ?? [] };
+    const approvalRes = persist
+        ? filterDailyApprovals(approvalAlarms, cur.approvalNotified ?? [], now)
+        : { fresh: approvalAlarms, notified: cur.approvalNotified ?? [] };
+    const urgentBells = bells.alarms.filter(a => isUrgentBellLine(a.detail));
+    const doneBells = bells.alarms.filter(a => !isUrgentBellLine(a.detail));
+    const wakeFresh = persist ? deduped.fresh.filter(a => !isWatchQuietAlarm(a)) : deduped.fresh;
+    const quietFresh = persist ? deduped.fresh.filter(isWatchQuietAlarm) : [] as Vec<Alarm>;
+    const urgentAll = [...wakeFresh, ...approvalRes.fresh, ...urgentBells, ...parts.flatMap(p => p.events)];
+    const doneBatchMs = (config.watchDoneBatchMinutes ?? 10) * MINUTE;
+    const prevDoneAt = (cur.lastDoneBellAt ?? 0) > 0 ? cur.lastDoneBellAt! : ((cur.watchStartedAt ?? 0) > 0 ? cur.watchStartedAt! : now);
+    const batched = persist
+        ? batchDoneBells(urgentAll, doneBells, cur.pendingDoneBells ?? [], prevDoneAt, now, doneBatchMs)
+        : { emit: [...urgentAll, ...doneBells], pending: cur.pendingDoneBells ?? [], lastDoneBellAt: cur.lastDoneBellAt ?? 0 };
+    const emit: Vec<Alarm> = persist
+        ? (batched.emit.length > 0 ? [...batched.emit, ...quietFresh] : [])
+        : batched.emit;
+    const quietLogs: Vec<string> = persist && batched.emit.length === 0
+        ? quietFresh.map(a => `watch quiet [${a.kind}] ${a.target}: ${a.detail}`)
+        : [];
+    const nextState: CrewState = {
+        ...extended,
+        capRecords: updatedCapRecords,
+        reportCursors: bells.cursors,
+        seenAlarms: deduped.nextSeen,
+        watchStartedAt: (cur.watchStartedAt ?? 0) > 0 ? cur.watchStartedAt : now,
+        approvalNotified: approvalRes.notified,
+        pendingDoneBells: batched.pending,
+        lastDoneBellAt: batched.lastDoneBellAt > 0 ? batched.lastDoneBellAt : prevDoneAt,
+    };
+    return { emit, logs: [...parts.flatMap(p => p.logs), ...quietLogs], nextState };
+}
+
+/** Runs one complete watch pass (lanes, overlaps, reports, limits, and what extensions look at) with locked persisted dedup. */
+export function runWatchOnce(
+    config: CrewConfig,
+    host: Host,
+    worksPort: WorksPort,
+    probeMeters: (now: i64) => Vec<Meter>,
+    statePath: string,
+    persist: bool = true,
+    now: i64 = sys.time(),
+    readDirty: () => Vec<TreeChanges> = () => readDirtyTrees(config.workers, treeFolders(config)),
+    readProcesses: () => Vec<Proc> = readProcs,
+    probeTimeoutMs: i64 = PROBE_TIMEOUT_MS,
+    readSessions: Option<(now: i64) => Vec<WorkerSession>> = undefined,
+): Vec<Alarm> throws string {
+    const cs = loadCrewState(statePath);
+    const keptMeters = cs.lastMeters ?? [];
+    const age = now - cs.lastTickAt;
+    const useTickMeters = keptMeters.length > 0 && age >= 0 && age < config.tickStaleMinutes * MINUTE;
+
+    const obsTask = Task.spawn(() => observeTerminals(config, cs, host, probeTimeoutMs, now));
+    const itemsTask = Task.spawn(() => worksPort.open());
+    const dirtyTask = Task.spawn((): Vec<TreeChanges> => readDirty());
+    const procsTask = Task.spawn(() => readProcesses());
+    const look: WatchLook = { config, state: cs, statePath, persist, now, probeTimeoutMs };
+    const partTasks = (config.extensions ?? []).filter(e => e.watch !== undefined).map(e => Task.spawn(() => e.watch!(look)));
+    const watchSessCache = statePath !== "" ? sessionsCachePathFor(statePath) : "";
+    const sessionsTask = Task.spawn((): Option<Vec<WorkerSession>> =>
+        boundedProbe<Option<Vec<WorkerSession>>>(
+            sessionsTimeoutMsFor(probeTimeoutMs),
+            () => Option.some(readSessions !== undefined ? readSessions!(now) : latestSessionsByWorker(config, now, "", "", workerEngineHints(config, cs), watchSessCache, false)),
+            () => Option.none(),
+        ));
+    let metersTask: Option<Task.Task<Vec<Meter>>> = Option.none();
+    if (!useTickMeters) metersTask = Option.some(Task.spawn((): Vec<Meter> => probeMeters(now)));
+
+    const obs = Task.join(obsTask)!;
+    const liveItems = Task.join(itemsTask)!;
+    const dirty = Task.join(dirtyTask)!;
+    const procs = Task.join(procsTask)!;
+    // An extension that fails adds nothing: the alarms of the others still ring.
+    const probes = partTasks.map(t => Task.join(t).valueOr((current: CrewState): WatchPart => ({ alarms: [], events: [], holdKeys: [], logs: ["watch: an extension failed"], state: current })));
+    const sessionsOpt = Task.join(sessionsTask)!;
+    const meters = useTickMeters ? keptMeters : mergeLastMeters(Task.join(metersTask!)!, keptMeters);
+
+    if (!persist) {
+        const items: Option<Vec<WorkItem>> = liveItems !== undefined ? liveItems : ((cs.lastWorks ?? []).length > 0 ? Option.some(cs.lastWorks!) : Option.none());
+        return commitWatchPass(config, cs, cs, obs, items, dirty, procs, meters, false, now, sessionsOpt, probes).emit;
+    }
+    return Local.withLock(lockPathFor(statePath), (): Vec<Alarm> throws string => {
+        const cur = loadCrewState(statePath);
+        const items: Option<Vec<WorkItem>> = liveItems !== undefined ? liveItems : ((cur.lastWorks ?? []).length > 0 ? Option.some(cur.lastWorks!) : Option.none());
+        const done = commitWatchPass(config, cs, cur, obs, items, dirty, procs, meters, true, now, sessionsOpt, probes);
+        saveCrewState(statePath, done.nextState);
+        if (done.logs.length > 0) appendLog(logPathFor(statePath), now, done.logs);
+        return done.emit;
+    });
+}
+
+const MAX_SOURCE_WALK_DEPTH: i64 = 8;
+
+/** Content fingerprint of one watched `.vok` source file. */
+export type SourceFileStamp = {
+    path: string;
+    size: i64;
+    sha256: string;
+};
+
+/** Sorted snapshot of all watched `.vok` source files captured at service startup. */
+export type SourceSnapshot = {
+    roots: Vec<string>;
+    files: Vec<SourceFileStamp>;
+};
+
+function stampSourceFile(path: string, seen: mut Set<string>, out: mut Vec<SourceFileStamp>): void {
+    if (!path.endsWith(".vok") || seen.has(path)) return;
+    const bytes = sys.readFile(path).maybe();
+    if (bytes === undefined) return;
+    seen.add(path);
+    out.push({ path, size: bytes!.length, sha256: Text.hexEncode(sha256(bytes!)) });
+}
+
+function walkSourceDir(dir: string, depth: i64, seen: mut Set<string>, out: mut Vec<SourceFileStamp>): void {
+    if (depth > MAX_SOURCE_WALK_DEPTH) return;
+    for (const entry of sys.readDir(dir).valueOr([])) {
+        if (entry.name.startsWith(".")) continue;
+        const full = `${dir}/${entry.name}`;
+        if (entry.kind === DIRENT_DIR) {
+            walkSourceDir(full, depth + 1, seen, out);
+        } else if (entry.kind === DIRENT_FILE) {
+            stampSourceFile(full, seen, out);
+        } else if (entry.kind === DIRENT_LINK) {
+            const st = sys.stat(full, true).maybe();
+            if (st !== undefined && (st!.mode & 61440) === 32768) stampSourceFile(full, seen, out);
+        } else if (entry.kind === DIRENT_UNKNOWN) {
+            const st = sys.stat(full, false).maybe();
+            if (st === undefined) continue;
+            const ftype = st!.mode & 61440;
+            if (ftype === 16384) walkSourceDir(full, depth + 1, seen, out);
+            else if (ftype === 32768) stampSourceFile(full, seen, out);
+        }
+    }
+}
+
+/** Captures a sorted content-hash snapshot of every `.vok` file under ROOTS (directories recursively, plus individual `.vok` files). */
+export function captureSourceSnapshot(roots: Vec<string>): SourceSnapshot {
+    let seen = new Set<string>();
+    let files: Vec<SourceFileStamp> = [];
+    for (const root of roots) {
+        if (root === "") continue;
+        const st = sys.stat(root, true).maybe();
+        if (st === undefined) continue;
+        const ftype = st!.mode & 61440;
+        if (ftype === 16384) walkSourceDir(root, 0, seen, files);
+        else if (ftype === 32768) stampSourceFile(root, seen, files);
+    }
+    files.sort((a, b) => a.path < b.path);
+    return { roots: roots.slice(0), files };
+}
+
+function shortSourceLabel(path: string): string {
+    const base = Path.basename(path);
+    const parent = Path.basename(Path.dirname(path));
+    return parent !== "" && parent !== "." && parent !== "/" ? `${parent}/${base}` : base;
+}
+
+/** Compares CURRENT against BASELINE and returns a concise change summary when any watched `.vok` file was modified, added, or removed. */
+export function sourceChangeSummary(baseline: SourceSnapshot, current: SourceSnapshot): Option<string> {
+    if (baseline.files.length === 0) return Option.none();
+    let curMap = new Map<string, SourceFileStamp>();
+    for (const f of current.files) curMap.set(f.path, f);
+    let baseSet = new Set<string>();
+    let changes: Vec<string> = [];
+    for (const b of baseline.files) {
+        baseSet.add(b.path);
+        const c = curMap.get(b.path);
+        if (c === undefined) changes.push(`removed ${shortSourceLabel(b.path)}`);
+        else if (c!.size !== b.size || c!.sha256 !== b.sha256) changes.push(`modified ${shortSourceLabel(b.path)}`);
+    }
+    for (const c of current.files) {
+        if (!baseSet.has(c.path)) changes.push(`added ${shortSourceLabel(c.path)}`);
+    }
+    if (changes.length === 0) return Option.none();
+    if (changes.length <= 3) return Option.some(changes.join(", "));
+    return Option.some(`${changes.slice(0, 3).join(", ")} (+${changes.length - 3} more)`);
+}
+
+/** Runs STEP repeatedly with SLEEP between passes until STEP returns an exit code or CHECKSOURCES detects a source change (exiting 0 between passes). */
+export function runLoopUntilSourceChange(
+    step: () => Option<i64> throws string,
+    sleep: () => void,
+    checkSources: () => Option<string>,
+    onSourceChange: (summary: string) => void,
+): i64 throws string {
+    while (true) {
+        const code = step();
+        if (code !== undefined) return code!;
+        const afterPass = checkSources();
+        if (afterPass !== undefined) { onSourceChange(afterPass!); return 0; }
+        sleep();
+        const afterSleep = checkSources();
+        if (afterSleep !== undefined) { onSourceChange(afterSleep!); return 0; }
+    }
+}

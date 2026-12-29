@@ -1,0 +1,1386 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Reads agent conversation token usage from local agent stores (agy SQLite DBs, Codex JSONL, and Claude JSONL).
+// Never prints or stores emails, credentials, or prompt contents.
+import * as Json from "vok/json";
+import * as Path from "vok/path";
+import * as Sqlite from "vok/sql/sqlite";
+import {DIRENT_DIR, DIRENT_FILE, READ} from "vok/system";
+import * as Task from "vok/task";
+import * as Text from "vok/text";
+import {MILLISECONDS_PER_DAY as DAY, MILLISECONDS_PER_HOUR as HOUR} from "vok/time";
+import {AccountConfig, CrewConfig} from "./config.vok";
+import {canonicalDir, inTreeDir} from "./store.vok";
+import {parseIsoMs} from "./works.vok";
+
+export const OVER_200K_THRESHOLD: i64 = 200000;
+export const DEFAULT_HANDOVER_TOKENS: i64 = 250000;
+export const DEFAULT_SESSION_CAP_TOKENS: i64 = 350000;
+export const GEMINI_HANDOVER_TOKENS: i64 = 300000;
+export const GEMINI_SESSION_CAP_TOKENS: i64 = 400000;
+export const CODEX_HANDOVER_TOKENS: i64 = 200000;
+export const CODEX_SESSION_CAP_TOKENS: i64 = 260000;
+export const CLAUDE_HANDOVER_TOKENS: i64 = 300000;
+export const CLAUDE_SESSION_CAP_TOKENS: i64 = 400000;
+
+/** Default idle-handover and hard-cap context thresholds by agent/scope/model, grounded in provider pricing tiers, auto-compaction points, and live session efficiency. */
+export function defaultSessionThresholds(agent: string, scope: string = "", model: string = ""): { handoverTokens: i64; capTokens: i64; } {
+    const sc = scope.toLowerCase();
+    const m = model.toLowerCase();
+    if (agent === "claude" || m.includes("claude")) {
+        return { handoverTokens: CLAUDE_HANDOVER_TOKENS, capTokens: CLAUDE_SESSION_CAP_TOKENS };
+    }
+    if (agent === "codex" || m.startsWith("gpt-") || m.includes("codex")) {
+        return { handoverTokens: CODEX_HANDOVER_TOKENS, capTokens: CODEX_SESSION_CAP_TOKENS };
+    }
+    if (agent === "agy" && sc === "claude-gpt") {
+        return { handoverTokens: CLAUDE_HANDOVER_TOKENS, capTokens: CLAUDE_SESSION_CAP_TOKENS };
+    }
+    if (agent === "agy" || sc === "gemini" || m.includes("gemini")) {
+        return { handoverTokens: GEMINI_HANDOVER_TOKENS, capTokens: GEMINI_SESSION_CAP_TOKENS };
+    }
+    return { handoverTokens: DEFAULT_HANDOVER_TOKENS, capTokens: DEFAULT_SESSION_CAP_TOKENS };
+}
+const PARALLEL_BATCH: i64 = 8;
+const AGY_PROBE_THREADS: i64 = 4;
+const AGY_THREAD_CHUNK: i64 = 8;
+const ADOPT_SCAN_HEAD: i64 = 16;
+const CACHE_RETENTION_MS: i64 = 30 * DAY;
+const LATEST_SESSION_WINDOW_MS: i64 = 24 * HOUR;
+const LATEST_CACHE_RETENTION_MS: i64 = 48 * HOUR;
+const PER_ACCOUNT_AGY_CAP: i64 = 200;
+const LATEST_JSONL_CAP: i64 = 256;
+const MAX_WRAPPER_SCRIPT_BYTES: i64 = 65536;
+
+export type SessionUsage = {
+    id: string;
+    agent: "agy" | "codex" | "claude";
+    account: string;
+    scope: string;
+    model: string;
+    dir: string;
+    startedAt: i64;
+    endedAt: i64;
+    calls: i64;
+    inputTokens: i64;
+    cachedTokens: i64;
+    outputTokens: i64;
+    maxContextTokens: i64;
+    over200kCalls?: i64;
+    lastContextTokens?: i64;
+};
+
+type CacheEntry = {
+    key: string;
+    mtimeSec: i64;
+    size: i64;
+    usage: SessionUsage;
+};
+
+type FileJob = {
+    agent: "agy" | "codex" | "claude";
+    account: string;
+    path: string;
+    key: string;
+    mtimeSec: i64;
+    size: i64;
+};
+
+type UsageCounts = { uncached: i64; cached: i64; output: i64; found: bool; };
+
+function readVarintRange(buf: bytes, start: i64, end: i64): { value: i64; next: i64; ok: bool; } {
+    let val: i64 = 0;
+    let shift: i64 = 0;
+    let i = start;
+    while (i < end && shift <= 63) {
+        const b = i64(buf[i]);
+        i += 1;
+        val = val | ((b & 127) << shift);
+        if ((b & 128) === 0) return { value: val, next: i, ok: true };
+        shift += 7;
+    }
+    return { value: 0, next: end, ok: false };
+}
+
+function skipWireValue(buf: bytes, wire: i64, pos: i64, end: i64): i64 {
+    if (wire === 0) {
+        const v = readVarintRange(buf, pos, end);
+        return v.ok ? v.next : end;
+    }
+    if (wire === 2) {
+        const ln = readVarintRange(buf, pos, end);
+        if (!ln.ok || ln.value < 0 || ln.next + ln.value > end) return end;
+        return ln.next + ln.value;
+    }
+    if (wire === 1) return pos + 8 <= end ? pos + 8 : end;
+    if (wire === 5) return pos + 4 <= end ? pos + 4 : end;
+    return end;
+}
+
+function stripFileUri(raw: string): string {
+    return raw.startsWith("file://") ? raw.byteSlice(7, raw.byteLength) : raw;
+}
+
+type LenField = { field: i64; start: i64; end: i64; next: i64; ok: bool; };
+
+function nextLenField(buf: bytes, start: i64, end: i64, wantedField: i64 = 0): LenField {
+    let i = start;
+    while (i < end) {
+        const tag = readVarintRange(buf, i, end);
+        if (!tag.ok || tag.value <= 0) break;
+        const field = tag.value >> 3;
+        const wire = tag.value & 7;
+        i = tag.next;
+        if (wire !== 2 || (wantedField > 0 && field !== wantedField)) {
+            i = skipWireValue(buf, wire, i, end);
+            continue;
+        }
+        const ln = readVarintRange(buf, i, end);
+        if (!ln.ok || ln.value < 0 || ln.next + ln.value > end) break;
+        return { field, start: ln.next, end: ln.next + ln.value, next: ln.next + ln.value, ok: true };
+    }
+    return { field: 0, start: end, end, next: end, ok: false };
+}
+
+/** Decodes workspace folder and creation timestamp from an agy trajectory_metadata_blob row without copying skipped fields. */
+export function parseAgyTrajectoryMeta(blob: bytes): { dir: string; startedAt: i64; } {
+    let dir = "";
+    let startedAt: i64 = 0;
+    let i: i64 = 0;
+    const end = blob.length;
+    while (i < end) {
+        const f = nextLenField(blob, i, end);
+        if (!f.ok) break;
+        i = f.next;
+        if (f.field === 1 && dir === "") {
+            const inner = nextLenField(blob, f.start, f.end, 1);
+            if (inner.ok) dir = stripFileUri(string(blob.slice(inner.start, inner.end)));
+        } else if (f.field === 7 && dir === "") {
+            dir = stripFileUri(string(blob.slice(f.start, f.end)));
+        } else if (f.field === 2 && startedAt === 0) {
+            let j = f.start;
+            while (j < f.end) {
+                const st = readVarintRange(blob, j, f.end);
+                if (!st.ok || st.value <= 0) break;
+                const sf = st.value >> 3;
+                const sw = st.value & 7;
+                j = st.next;
+                if (sf === 1 && sw === 0) {
+                    const sv = readVarintRange(blob, j, f.end);
+                    if (sv.ok && sv.value > 0) startedAt = sv.value * 1000;
+                    break;
+                }
+                j = skipWireValue(blob, sw, j, f.end);
+            }
+        }
+    }
+    return { dir, startedAt };
+}
+
+function readUsageRange(buf: bytes, start: i64, end: i64): UsageCounts {
+    let uncached: i64 = 0;
+    let cached: i64 = 0;
+    let output: i64 = 0;
+    let found = false;
+    let i = start;
+    while (i < end) {
+        const tag = readVarintRange(buf, i, end);
+        if (!tag.ok || tag.value <= 0) break;
+        const field = tag.value >> 3;
+        const wire = tag.value & 7;
+        i = tag.next;
+        if (wire === 0) {
+            const v = readVarintRange(buf, i, end);
+            if (!v.ok) break;
+            i = v.next;
+            if (field === 2) { uncached = v.value; found = true; }
+            else if (field === 3) { output = v.value; found = true; }
+            else if (field === 5) { cached = v.value; found = true; }
+        } else {
+            i = skipWireValue(buf, wire, i, end);
+        }
+    }
+    return { uncached, cached, output, found };
+}
+
+/** Decodes one LLM call's token counts and model name from an agy gen_metadata row with zero-copy skipping of prompt payloads. */
+export function parseAgyGenMeta(blob: bytes): { uncached: i64; cached: i64; output: i64; model: string; found: bool; } {
+    let uncached: i64 = 0;
+    let cached: i64 = 0;
+    let output: i64 = 0;
+    let model = "";
+    let found = false;
+    let i: i64 = 0;
+    const end = blob.length;
+    while (i < end) {
+        const outer = nextLenField(blob, i, end, 1);
+        if (!outer.ok) break;
+        i = outer.next;
+        let j = outer.start;
+        while (j < outer.end) {
+            const sf = nextLenField(blob, j, outer.end);
+            if (!sf.ok) break;
+            j = sf.next;
+            if (sf.field === 4 && !found) {
+                const u = readUsageRange(blob, sf.start, sf.end);
+                if (u.found) { uncached = u.uncached; cached = u.cached; output = u.output; found = true; }
+            } else if (sf.field === 17 && !found) {
+                const inner = nextLenField(blob, sf.start, sf.end, 2);
+                if (inner.ok) {
+                    const u = readUsageRange(blob, inner.start, inner.end);
+                    if (u.found) { uncached = u.uncached; cached = u.cached; output = u.output; found = true; }
+                }
+            } else if (sf.field === 19 && model === "" && sf.end - sf.start <= 256) {
+                model = string(blob.slice(sf.start, sf.end)).trim();
+            }
+        }
+    }
+    return { uncached, cached, output, model, found };
+}
+
+function parseAgyGenMetaTail(tail: bytes): { uncached: i64; cached: i64; output: i64; model: string; found: bool; } {
+    // Field 17 (wire type 2) encodes as varint tag 0x8a 0x01 near the end of field 1, immediately followed by field 19 (model).
+    for (let start: i64 = 0; start + 4 < tail.length; start += 1) {
+        if (tail[start] !== 138u || tail[start + 1] !== 1u) continue;
+        const sl = readVarintRange(tail, start + 2, tail.length);
+        if (!sl.ok || sl.value <= 0 || sl.value > 1024 || sl.next + sl.value > tail.length) continue;
+        const subStart = sl.next;
+        const subEnd = subStart + sl.value;
+        let k = subStart;
+        let validInner = true;
+        let usage: UsageCounts = { uncached: 0, cached: 0, output: 0, found: false };
+        while (k < subEnd) {
+            const it = readVarintRange(tail, k, subEnd);
+            if (!it.ok || it.value <= 0) { validInner = false; break; }
+            const innerField = it.value >> 3;
+            const inw = it.value & 7;
+            k = it.next;
+            if (innerField === 2 && inw === 2) {
+                const il = readVarintRange(tail, k, subEnd);
+                if (!il.ok || il.value <= 0 || il.next + il.value > subEnd) { validInner = false; break; }
+                usage = readUsageRange(tail, il.next, il.next + il.value);
+                k = il.next + il.value;
+                continue;
+            }
+            const nextK = skipWireValue(tail, inw, k, subEnd);
+            if (nextK <= k || nextK > subEnd) { validInner = false; break; }
+            k = nextK;
+        }
+        if (!validInner || k !== subEnd || !usage.found || usage.uncached + usage.cached <= 0) continue;
+        // Strictly validate sibling fields from subEnd to end of blob so random prompt bytes can never false-match.
+        let j = subEnd;
+        let model = "";
+        let validTail = true;
+        while (j < tail.length) {
+            const st = readVarintRange(tail, j, tail.length);
+            if (!st.ok || st.value <= 0) { validTail = false; break; }
+            const sf = st.value >> 3;
+            const sw = st.value & 7;
+            j = st.next;
+            if (sw === 2) {
+                const fl = readVarintRange(tail, j, tail.length);
+                if (!fl.ok || fl.value < 0 || fl.next + fl.value > tail.length) { validTail = false; break; }
+                if (sf === 19 && model === "" && fl.value <= 256) {
+                    model = string(tail.slice(fl.next, fl.next + fl.value)).trim();
+                }
+                j = fl.next + fl.value;
+            } else {
+                const nextJ = skipWireValue(tail, sw, j, tail.length);
+                if (nextJ <= j || nextJ > tail.length) { validTail = false; break; }
+                j = nextJ;
+            }
+        }
+        if (validTail && j === tail.length) {
+            return { uncached: usage.uncached, cached: usage.cached, output: usage.output, model, found: true };
+        }
+    }
+    return { uncached: 0, cached: 0, output: 0, model: "", found: false };
+}
+
+function readLatestGenMeta(db: Sqlite.Database): { uncached: i64; cached: i64; output: i64; model: string; found: bool; } throws Sqlite.SqliteError {
+    const fastRows = db.readOnly(
+        "SELECT length(data), CASE WHEN length(data) <= 8192 THEN hex(data) ELSE hex(substr(data, length(data) - 4095, 4096)) END FROM gen_metadata ORDER BY idx DESC LIMIT 1",
+        [],
+    );
+    if (fastRows.rows.length === 0 || fastRows.rows[0].length < 2 || fastRows.rows[0][0] === undefined || fastRows.rows[0][1] === undefined) {
+        return { uncached: 0, cached: 0, output: 0, model: "", found: false };
+    }
+    const blobLen = Text.parseI64(fastRows.rows[0][0]!).valueOr(0);
+    const bytesChunk = Text.hexDecode(fastRows.rows[0][1]!.trim()) ?? b"";
+    if (blobLen <= 8192) return parseAgyGenMeta(bytesChunk);
+    const tailParsed = parseAgyGenMetaTail(bytesChunk);
+    if (tailParsed.found) return tailParsed;
+    const fullRows = db.readOnly("SELECT hex(data) FROM gen_metadata ORDER BY idx DESC LIMIT 1", []);
+    if (fullRows.rows.length === 0 || fullRows.rows[0].length === 0 || fullRows.rows[0][0] === undefined) {
+        return { uncached: 0, cached: 0, output: 0, model: "", found: false };
+    }
+    return parseAgyGenMeta(Text.hexDecode(fullRows.rows[0][0]!.trim()) ?? b"");
+}
+
+function agyScopeForModel(model: string): string {
+    const lower = model.toLowerCase();
+    return lower.includes("claude") || lower.includes("gpt") ? "claude-gpt" : "gemini";
+}
+
+function stripExt(path: string, ext: string): string {
+    const base = Path.basename(path);
+    return base.endsWith(ext) ? base.byteSlice(0, base.byteLength - ext.byteLength) : base;
+}
+
+/** Reads token usage for one agy SQLite conversation database. Returns none when unreadable or empty. */
+export function readAgyDb(path: string, account: string): Option<SessionUsage> {
+    const stamp = dbModStamp(path);
+    if (stamp === undefined || stamp!.size <= 0) return undefined;
+    try {
+        using db = Sqlite.open(path);
+        void db.readOnly("PRAGMA query_only = ON", []);
+        void db.readOnly("PRAGMA busy_timeout = 200", []);
+        const metaRows = db.readOnly("SELECT hex(data) FROM trajectory_metadata_blob LIMIT 1", []);
+        let dir = "";
+        let startedAt: i64 = 0;
+        if (metaRows.rows.length > 0 && metaRows.rows[0].length > 0 && metaRows.rows[0][0] !== undefined) {
+            const meta = parseAgyTrajectoryMeta(Text.hexDecode(metaRows.rows[0][0]!.trim()) ?? b"");
+            dir = meta.dir;
+            startedAt = meta.startedAt;
+        }
+        const genRows = db.readOnly(
+            "SELECT idx, length(data), CASE WHEN length(data) <= 8192 THEN hex(data) ELSE hex(substr(data, length(data) - 4095, 4096)) END FROM gen_metadata ORDER BY idx ASC",
+            [],
+        );
+        let calls: i64 = 0;
+        let inputTokens: i64 = 0;
+        let cachedTokens: i64 = 0;
+        let outputTokens: i64 = 0;
+        let maxContextTokens: i64 = 0;
+        let lastContextTokens: i64 = 0;
+        let over200kCalls: i64 = 0;
+        let model = "";
+        for (const row of genRows.rows) {
+            if (row.length < 3 || row[0] === undefined || row[1] === undefined || row[2] === undefined) continue;
+            const blobLen = Text.parseI64(row[1]!).valueOr(0);
+            const bytesChunk = Text.hexDecode(row[2]!.trim()) ?? b"";
+            let g = blobLen <= 8192 ? parseAgyGenMeta(bytesChunk) : parseAgyGenMetaTail(bytesChunk);
+            if (!g.found && blobLen > 8192) {
+                const fullRows = db.readOnly("SELECT hex(data) FROM gen_metadata WHERE idx = ? LIMIT 1", [row[0]!]);
+                if (fullRows.rows.length > 0 && fullRows.rows[0].length > 0 && fullRows.rows[0][0] !== undefined) {
+                    g = parseAgyGenMeta(Text.hexDecode(fullRows.rows[0][0]!.trim()) ?? b"");
+                }
+            }
+            if (!g.found) continue;
+            const callIn = g.uncached + g.cached;
+            calls += 1;
+            inputTokens += callIn;
+            cachedTokens += g.cached;
+            outputTokens += g.output;
+            lastContextTokens = callIn;
+            if (callIn > maxContextTokens) maxContextTokens = callIn;
+            if (callIn > OVER_200K_THRESHOLD) over200kCalls += 1;
+            if (g.model !== "") model = g.model;
+        }
+        if (calls === 0) return undefined;
+        const mtime = stamp!.mtimeSec * 1000;
+        const start = startedAt > 0 ? startedAt : mtime;
+        return {
+            id: stripExt(path, ".db"), agent: "agy", account, scope: agyScopeForModel(model), model, dir,
+            startedAt: start, endedAt: Math.maxI64(start, mtime),
+            calls, inputTokens, cachedTokens, outputTokens, maxContextTokens, over200kCalls, lastContextTokens,
+        };
+    } catch {
+        return undefined;
+    }
+}
+
+/** Parses one Codex session JSONL log into a SessionUsage record. */
+export function parseCodexSession(text: string, id: string, account: string, fallbackEndAt: i64): Option<SessionUsage> {
+    let dir = "";
+    let model = "";
+    let startedAt: i64 = 0;
+    let endedAt: i64 = 0;
+    let calls: i64 = 0;
+    let inputTokens: i64 = 0;
+    let cachedTokens: i64 = 0;
+    let outputTokens: i64 = 0;
+    let maxContextTokens: i64 = 0;
+    let lastContextTokens: i64 = 0;
+    let over200kCalls: i64 = 0;
+    let lastTotal: i64 = -1;
+
+    for (const rawLine of text.split("\n")) {
+        const line = rawLine.trim();
+        if (line === "") continue;
+        if (!line.includes("session_meta") && !line.includes("token_count") && !line.includes("turn_context")) continue;
+        const doc = Json.parse(line).valueOr({ kind: "null" });
+        if (doc.kind !== "object") continue;
+        const ts = parseIsoMs(doc.field("timestamp").text());
+        if (ts > 0 && (startedAt === 0 || ts < startedAt)) startedAt = ts;
+        if (ts > endedAt) endedAt = ts;
+        const kind = doc.field("type").text();
+        const payload = doc.field("payload");
+        if (kind === "session_meta") {
+            const cwd = payload.field("cwd").text().trim();
+            if (cwd !== "") dir = cwd;
+        } else if (kind === "turn_context") {
+            const m = payload.field("model").text().trim();
+            if (m !== "") model = m;
+        } else if (kind === "event_msg" && payload.field("type").text() === "token_count") {
+            const info = payload.field("info");
+            if (info.kind !== "object") continue;
+            const tot = info.field("total_token_usage");
+            const last = info.field("last_token_usage");
+            const curTotal = tot.field("total_tokens").integer();
+            if (curTotal > lastTotal && curTotal > 0) {
+                calls += 1;
+                lastTotal = curTotal;
+                inputTokens = tot.field("input_tokens").integer();
+                cachedTokens = tot.field("cached_input_tokens").integer();
+                outputTokens = tot.field("output_tokens").integer();
+                const lastIn = last.field("input_tokens").integer();
+                lastContextTokens = lastIn;
+                if (lastIn > maxContextTokens) maxContextTokens = lastIn;
+                if (lastIn > OVER_200K_THRESHOLD) over200kCalls += 1;
+            }
+        }
+    }
+    if (calls === 0) return undefined;
+    const end = endedAt > 0 ? endedAt : fallbackEndAt;
+    const start = startedAt > 0 ? startedAt : end;
+    return {
+        id, agent: "codex", account, scope: "", model, dir, startedAt: start, endedAt: Math.maxI64(start, end),
+        calls, inputTokens, cachedTokens, outputTokens, maxContextTokens, over200kCalls, lastContextTokens,
+    };
+}
+
+type ClaudeMsgUsage = { input: i64; cached: i64; output: i64; };
+
+/** Parses one Claude Code session JSONL log, deduplicating streaming chunks by message.id. */
+export function parseClaudeSession(text: string, id: string, account: string, fallbackEndAt: i64): Option<SessionUsage> {
+    let dir = "";
+    let model = "";
+    let startedAt: i64 = 0;
+    let endedAt: i64 = 0;
+    let byMsg = new Map<string, ClaudeMsgUsage>();
+    let msgOrder: Vec<string> = [];
+    let anonSeq: i64 = 0;
+
+    for (const rawLine of text.split("\n")) {
+        const line = rawLine.trim();
+        if (line === "" || (!line.includes('"usage"') && !line.includes('"cwd"'))) continue;
+        const doc = Json.parse(line).valueOr({ kind: "null" });
+        if (doc.kind !== "object") continue;
+        const cwd = doc.field("cwd").text().trim();
+        if (cwd !== "" && dir === "") dir = cwd;
+        const ts = parseIsoMs(doc.field("timestamp").text());
+        if (ts > 0 && (startedAt === 0 || ts < startedAt)) startedAt = ts;
+        if (ts > endedAt) endedAt = ts;
+        if (doc.field("type").text() !== "assistant") continue;
+        const msg = doc.field("message");
+        if (msg.kind !== "object") continue;
+        const usage = msg.field("usage");
+        if (usage.kind !== "object") continue;
+        const m = msg.field("model").text().trim();
+        if (m !== "" && m !== "<synthetic>") model = m;
+        const rawIn = usage.field("input_tokens").integer();
+        const cacheCreate = usage.field("cache_creation_input_tokens").integer();
+        const cacheRead = usage.field("cache_read_input_tokens").integer();
+        const outTok = usage.field("output_tokens").integer();
+        const callIn = rawIn + cacheCreate + cacheRead;
+        if (callIn <= 0 && outTok <= 0) continue;
+        const msgId = msg.field("id").text().trim();
+        const key = msgId !== "" ? msgId : `#${anonSeq}`;
+        if (msgId === "") anonSeq += 1;
+        const prev = byMsg.get(key);
+        if (prev === undefined) {
+            msgOrder.push(key);
+            byMsg.set(key, { input: callIn, cached: cacheRead, output: outTok });
+        } else if (outTok >= prev!.output || callIn > prev!.input) {
+            byMsg.set(key, { input: Math.maxI64(callIn, prev!.input), cached: Math.maxI64(cacheRead, prev!.cached), output: Math.maxI64(outTok, prev!.output) });
+        }
+    }
+    if (msgOrder.length === 0) return undefined;
+    let inputTokens: i64 = 0;
+    let cachedTokens: i64 = 0;
+    let outputTokens: i64 = 0;
+    let maxContextTokens: i64 = 0;
+    let lastContextTokens: i64 = 0;
+    let over200kCalls: i64 = 0;
+    for (const key of msgOrder) {
+        const u = byMsg.get(key)!;
+        inputTokens += u.input;
+        cachedTokens += u.cached;
+        outputTokens += u.output;
+        lastContextTokens = u.input;
+        if (u.input > maxContextTokens) maxContextTokens = u.input;
+        if (u.input > OVER_200K_THRESHOLD) over200kCalls += 1;
+    }
+    const end = endedAt > 0 ? endedAt : fallbackEndAt;
+    const start = startedAt > 0 ? startedAt : end;
+    return {
+        id, agent: "claude", account, scope: "", model, dir, startedAt: start, endedAt: Math.maxI64(start, end),
+        calls: msgOrder.length, inputTokens, cachedTokens, outputTokens, maxContextTokens, over200kCalls, lastContextTokens,
+    };
+}
+
+/** Reads a small shell wrapper script (at most 64 KiB) to extract a `.gemini/antigravity-cli*` bind target; skips binaries and large files. */
+export function readAgyWrapperDir(wrapperPath: string, home: string): string {
+    const st = sys.stat(wrapperPath, true).maybe();
+    if (st === undefined || (st!.mode & 61440) !== 32768 || st!.size <= 0 || st!.size > MAX_WRAPPER_SCRIPT_BYTES) return "";
+    const wrapper = sys.readText(wrapperPath).valueOr("");
+    if (wrapper === "" || wrapper.includes("\u0000")) return "";
+    const marker = ".gemini/antigravity-cli";
+    const at = wrapper.byteIndexOf(marker);
+    if (at < 0) return "";
+    let end = at + marker.byteLength;
+    const b = utf8(wrapper);
+    while (end < b.length && b[end] > 32u && b[end] !== 34u && b[end] !== 39u && b[end] !== 47u && b[end] !== 58u && b[end] !== 59u && b[end] !== 41u && b[end] !== 125u) end += 1;
+    return `${home}/${wrapper.byteSlice(at, end)}/conversations`;
+}
+
+/** Resolves the conversations directory for an agy AccountConfig from path, wrapper script bind, or standard naming. */
+export function agyConversationsDir(acc: AccountConfig): string {
+    const home = sys.homeDirectory().valueOr("");
+    if (acc.path !== "") {
+        const p = acc.path.withoutSuffix("/");
+        return p.endsWith("/conversations") ? p : `${p}/conversations`;
+    }
+    const cmd = acc.command.length > 0 ? Path.basename(acc.command[0]) : acc.name;
+    const fromWrapper = readAgyWrapperDir(`${home}/.local/bin/${cmd}`, home);
+    if (fromWrapper !== "") return fromWrapper;
+    if (cmd === "agy" || cmd === "agy1") return `${home}/.gemini/antigravity-cli/conversations`;
+    if (cmd.startsWith("agy") && cmd.byteLength > 3) {
+        return `${home}/.gemini/antigravity-cli-${cmd.byteSlice(3, cmd.byteLength)}/conversations`;
+    }
+    return `${home}/.gemini/antigravity-cli/conversations`;
+}
+
+function normalizeMountPath(raw: string): string {
+    const unescaped = raw
+        .replaceAll("\\040", " ")
+        .replaceAll("\\011", "\t")
+        .replaceAll("\\012", "\n")
+        .replaceAll("\\134", "\\")
+        .withoutSuffix("/");
+    return unescaped === "" ? "/" : unescaped;
+}
+
+function isRedirectingBind(root: string, mountPoint: string): bool {
+    if (root === "" || root === "/" || mountPoint === root) return false;
+    return !(root.startsWith("/") && mountPoint.endsWith(root));
+}
+
+/** Returns true when DIR (or its immediate agy data root parent) is overlaid by a redirecting bind mount in MOUNTINFO. */
+export function isBindShadowedByMount(dir: string, mountInfo: string): bool {
+    if (dir === "" || mountInfo === "") return false;
+    const cleanDir = dir.withoutSuffix("/");
+    const parentDir = Path.dirname(cleanDir).withoutSuffix("/");
+    const canonDir = canonicalDir(cleanDir).withoutSuffix("/");
+    const canonParent = canonicalDir(parentDir).withoutSuffix("/");
+    let dirMatch: Option<{ root: string; mp: string; }> = Option.none();
+    let parentMatch: Option<{ root: string; mp: string; }> = Option.none();
+    for (const raw of mountInfo.split("\n")) {
+        const line = raw.trim();
+        if (line === "") continue;
+        const fields = line.split(" ");
+        if (fields.length < 5) continue;
+        const root = normalizeMountPath(fields[3]);
+        const mp = normalizeMountPath(fields[4]);
+        if (mp === cleanDir || mp === canonDir) {
+            dirMatch = Option.some({ root, mp });
+        } else if (parentDir !== "" && parentDir !== "/" && (mp === parentDir || mp === canonParent)) {
+            parentMatch = Option.some({ root, mp });
+        }
+    }
+    if (dirMatch !== undefined) return isRedirectingBind(dirMatch!.root, dirMatch!.mp);
+    if (parentMatch !== undefined) return isRedirectingBind(parentMatch!.root, parentMatch!.mp);
+    return false;
+}
+
+/** Resolves configured agy account conversation directories, skipping bind-shadowed mounts and deduplicating physical (dev, ino) aliases. */
+export function resolveAgyAccountDirs(
+    accounts: Vec<AccountConfig>,
+    mountInfo: Option<string> = undefined,
+): Vec<{ account: string; dir: string; }> {
+    const mounts = mountInfo !== undefined ? mountInfo! : sys.readText("/proc/self/mountinfo").valueOr("");
+    let out: Vec<{ account: string; dir: string; }> = [];
+    let seenPhys = new Set<string>();
+    for (const acc of accounts) {
+        if (acc.kind !== "agy") continue;
+        const dir = agyConversationsDir(acc);
+        if (isBindShadowedByMount(dir, mounts)) continue;
+        const st = sys.stat(dir, true).maybe();
+        const physKey = st !== undefined && st!.ino !== 0 ? `id:${st!.dev}:${st!.ino}` : `path:${canonicalDir(dir)}`;
+        if (seenPhys.has(physKey)) continue;
+        seenPhys.add(physKey);
+        out.push({ account: acc.name, dir });
+    }
+    return out;
+}
+
+/** Returns combined mtime/size for a SQLite DB plus its optional `-wal` sidecar so active WAL writes invalidate caches. */
+export function dbModStamp(path: string): Option<{ mtimeSec: i64; size: i64; }> {
+    return dbModStampKnown(path, true);
+}
+
+function dbModStampKnown(path: string, checkWal: bool): Option<{ mtimeSec: i64; size: i64; }> {
+    const info = sys.stat(path, true).maybe();
+    if (info === undefined) return undefined;
+    let mtimeSec = info!.mtimeSec;
+    let size = info!.size;
+    if (checkWal) {
+        const wal = sys.stat(`${path}-wal`, true).maybe();
+        if (wal !== undefined) {
+            if (wal!.mtimeSec > mtimeSec) mtimeSec = wal!.mtimeSec;
+            size += wal!.size;
+        }
+    }
+    return { mtimeSec, size };
+}
+
+type FileStamp = { path: string; mtimeSec: i64; size: i64; };
+
+function scanAgyDirStamps(cdir: string, sinceMs: i64): Vec<FileStamp> {
+    const entries = sys.readDir(cdir).valueOr([]);
+    let walNames = new Set<string>();
+    for (const entry of entries) {
+        if (entry.name.endsWith(".db-wal")) walNames.add(entry.name);
+    }
+    let out: Vec<FileStamp> = [];
+    for (const entry of entries) {
+        if (!entry.name.endsWith(".db")) continue;
+        const full = `${cdir}/${entry.name}`;
+        const stamp = dbModStampKnown(full, walNames.has(`${entry.name}-wal`));
+        if (stamp !== undefined && stamp!.mtimeSec * 1000 >= sinceMs) {
+            out.push({ path: full, mtimeSec: stamp!.mtimeSec, size: stamp!.size });
+        }
+    }
+    return out;
+}
+
+function walkJsonl(dir: string, sinceMs: i64, out: mut Vec<FileStamp>): void {
+    for (const entry of sys.readDir(dir).valueOr([])) {
+        if (entry.kind === DIRENT_FILE && !entry.name.endsWith(".jsonl")) continue;
+        const full = `${dir}/${entry.name}`;
+        if (entry.kind === DIRENT_DIR) {
+            walkJsonl(full, sinceMs, out);
+            continue;
+        }
+        const info = sys.stat(full, true).maybe();
+        if (info === undefined) continue;
+        if ((info!.mode & 61440) === 16384) {
+            walkJsonl(full, sinceMs, out);
+        } else if (entry.name.endsWith(".jsonl") && info!.mtimeSec * 1000 >= sinceMs) {
+            out.push({ path: full, mtimeSec: info!.mtimeSec, size: info!.size });
+        }
+    }
+}
+
+function usageToJson(u: SessionUsage): Json.Json {
+    return Json.Json.object(
+        ["id", "agent", "account", "scope", "model", "dir", "startedAt", "endedAt", "calls", "inputTokens", "cachedTokens", "outputTokens", "maxContextTokens", "over200kCalls", "lastContextTokens"],
+        [
+            Json.Json.string(u.id), Json.Json.string(u.agent), Json.Json.string(u.account), Json.Json.string(u.scope),
+            Json.Json.string(u.model), Json.Json.string(u.dir), Json.ofInteger(u.startedAt), Json.ofInteger(u.endedAt),
+            Json.ofInteger(u.calls), Json.ofInteger(u.inputTokens), Json.ofInteger(u.cachedTokens),
+            Json.ofInteger(u.outputTokens), Json.ofInteger(u.maxContextTokens),
+            Json.ofInteger(u.over200kCalls ?? 0), Json.ofInteger(u.lastContextTokens ?? 0),
+        ]
+    );
+}
+
+function usageFromJson(j: Json.Json): Option<SessionUsage> {
+    if (j.kind !== "object") return undefined;
+    const rawAgent = j.field("agent").text();
+    const agent: "agy" | "codex" | "claude" = rawAgent === "codex" ? "codex" : rawAgent === "claude" ? "claude" : "agy";
+    const id = j.field("id").text();
+    if (id === "") return undefined;
+    return {
+        id, agent, account: j.field("account").text(), scope: j.field("scope").text(),
+        model: j.field("model").text(), dir: j.field("dir").text(),
+        startedAt: j.field("startedAt").integer(), endedAt: j.field("endedAt").integer(),
+        calls: j.field("calls").integer(), inputTokens: j.field("inputTokens").integer(),
+        cachedTokens: j.field("cachedTokens").integer(), outputTokens: j.field("outputTokens").integer(),
+        maxContextTokens: j.field("maxContextTokens").integer(),
+        over200kCalls: j.field("over200kCalls").integer(), lastContextTokens: j.field("lastContextTokens").integer(),
+    };
+}
+
+function loadSessionCache(cachePath: string): Map<string, CacheEntry> {
+    let map = new Map<string, CacheEntry>();
+    if (cachePath === "" || !sys.exists(cachePath)) return map;
+    const doc = Json.parse(sys.readText(cachePath).valueOr("")).valueOr({ kind: "null" });
+    if (doc.kind !== "object") return map;
+    for (const item of doc.field("entries").list()) {
+        const key = item.field("key").text();
+        const usage = usageFromJson(item.field("usage"));
+        if (key === "" || usage === undefined) continue;
+        map.set(key, { key, mtimeSec: item.field("mtimeSec").integer(), size: item.field("size").integer(), usage: usage! });
+    }
+    return map;
+}
+
+function saveSessionCache(cachePath: string, map: Map<string, CacheEntry>, now: i64): void {
+    if (cachePath === "") return;
+    const cutoff = now - CACHE_RETENTION_MS;
+    let arr: Vec<Json.Json> = [];
+    for (const e of map.values()) {
+        if (e.mtimeSec * 1000 < cutoff) continue;
+        arr.push(Json.Json.object(
+            ["key", "mtimeSec", "size", "usage"],
+            [Json.Json.string(e.key), Json.ofInteger(e.mtimeSec), Json.ofInteger(e.size), usageToJson(e.usage)]
+        ));
+    }
+    sys.makeDirectories(Path.dirname(cachePath)).maybe();
+    const payload = Json.stringify(Json.Json.object(["entries"], [Json.Json.array(arr)]));
+    try { sys.replaceSecret(cachePath, utf8(`${payload}\n`)); } catch { /* non-fatal cache write */ }
+}
+
+function parseJob(job: FileJob): Option<SessionUsage> {
+    if (job.agent === "agy") return readAgyDb(job.path, job.account);
+    const text = sys.readText(job.path).valueOr("");
+    if (text === "") return undefined;
+    const id = stripExt(job.path, ".jsonl");
+    if (job.agent === "claude") return parseClaudeSession(text, id, job.account, job.mtimeSec * 1000);
+    return parseCodexSession(text, id, job.account, job.mtimeSec * 1000);
+}
+
+/** Collects conversation token usage from configured agy, codex, and claude accounts modified at or after SINCEMS. */
+export function collectSessions(
+    config: CrewConfig,
+    sinceMs: i64 = 0,
+    codexRoot: string = "",
+    claudeRoot: string = "",
+    cachePath: string = "",
+    mountInfo: Option<string> = undefined,
+): Vec<SessionUsage> {
+    let jobs: Vec<FileJob> = [];
+    let codexAccount = "";
+    let claudeAccount = "";
+
+    for (const spec of resolveAgyAccountDirs(config.accounts, mountInfo)) {
+        for (const f of scanAgyDirStamps(spec.dir, sinceMs)) {
+            jobs.push({ agent: "agy", account: spec.account, path: f.path, key: `agy:${spec.account}:${f.path.hash()}`, mtimeSec: f.mtimeSec, size: f.size });
+        }
+    }
+    for (const acc of config.accounts) {
+        if (acc.kind === "codex" && codexAccount === "") {
+            codexAccount = acc.name;
+        } else if (acc.kind === "claude" && claudeAccount === "") {
+            claudeAccount = acc.name;
+        }
+    }
+    const home = sys.homeDirectory().valueOr("");
+    if (codexAccount !== "") {
+        const root = codexRoot !== "" ? codexRoot : `${home}/.codex/sessions`;
+        let files: Vec<FileStamp> = [];
+        walkJsonl(root, sinceMs, files);
+        for (const f of files) {
+            jobs.push({ agent: "codex", account: codexAccount, path: f.path, key: `codex:${codexAccount}:${f.path.hash()}`, mtimeSec: f.mtimeSec, size: f.size });
+        }
+    }
+    if (claudeAccount !== "") {
+        const root = claudeRoot !== "" ? claudeRoot : `${home}/.claude/projects`;
+        let files: Vec<FileStamp> = [];
+        walkJsonl(root, sinceMs, files);
+        for (const f of files) {
+            jobs.push({ agent: "claude", account: claudeAccount, path: f.path, key: `claude:${claudeAccount}:${f.path.hash()}`, mtimeSec: f.mtimeSec, size: f.size });
+        }
+    }
+
+    let cache = loadSessionCache(cachePath);
+    let out: Vec<SessionUsage> = [];
+    let misses: Vec<FileJob> = [];
+    for (const job of jobs) {
+        const hit = cache.get(job.key);
+        if (hit !== undefined && hit!.mtimeSec === job.mtimeSec && hit!.size === job.size) {
+            out.push(hit!.usage);
+        } else {
+            misses.push(job);
+        }
+    }
+
+    let i: i64 = 0;
+    while (i < misses.length) {
+        const end = Math.minI64(misses.length, i + PARALLEL_BATCH);
+        let tasks: Vec<Task.Task<Option<SessionUsage>>> = [];
+        for (let j = i; j < end; j += 1) {
+            const job = misses[j];
+            tasks.push(Task.spawn((): Option<SessionUsage> => parseJob(job)));
+        }
+        for (let j = i; j < end; j += 1) {
+            const parsed = Task.join(tasks[j - i]).valueOr(Option.none());
+            if (parsed !== undefined) {
+                out.push(parsed!);
+                const job = misses[j];
+                cache.set(job.key, { key: job.key, mtimeSec: job.mtimeSec, size: job.size, usage: parsed! });
+            }
+        }
+        i = end;
+    }
+
+    if (cachePath !== "" && misses.length > 0) saveSessionCache(cachePath, cache, sys.time());
+    return out;
+}
+
+/** Result of read-only agy conversation token collection for selected accounts. */
+export type AgySessionsResult = { sessions: Vec<SessionUsage>; visibleAccounts: Vec<string>; };
+
+function parseAgyMissesOnThreads(misses: Vec<FileJob>, out: mut Vec<SessionUsage>, failedAccounts: mut Set<string>): void {
+    if (misses.length === 0) return;
+    const threadCount = Math.minI64(AGY_PROBE_THREADS, (misses.length + AGY_THREAD_CHUNK - 1) / AGY_THREAD_CHUNK);
+    const perThread = (misses.length + threadCount - 1) / threadCount;
+    let threads: Vec<{ lo: i64; hi: i64; th: Task.Thread<Vec<Option<SessionUsage>>>; }> = [];
+    for (let ti: i64 = 0; ti < threadCount; ti += 1) {
+        const lo = ti * perThread;
+        const hi = Math.minI64(misses.length, lo + perThread);
+        if (lo >= hi) break;
+        const chunk = misses.slice(lo, hi);
+        threads.push({ lo, hi, th: Task.thread((): Vec<Option<SessionUsage>> => chunk.map(j => readAgyDb(j.path, j.account))) });
+    }
+    for (const t of threads) {
+        let chunk: Vec<Option<SessionUsage>> = [];
+        let ok = true;
+        try { chunk = t.th.join(); } catch { ok = false; }
+        if (!ok || chunk.length !== t.hi - t.lo) {
+            for (let idx = t.lo; idx < t.hi; idx += 1) failedAccounts.add(misses[idx].account);
+            continue;
+        }
+        for (const item of chunk) { if (item !== undefined) out.push(item!); }
+    }
+}
+
+/** Collects full-session agy token usage for ACCOUNTS modified at or after SINCEMS on OS threads,
+ * reusing CACHEPATH (stats-cache.json format) strictly read-only. */
+export function collectAgySessionsForAccounts(
+    accounts: Vec<AccountConfig>,
+    sinceMs: i64,
+    cachePath: string = "",
+    mountInfo: Option<string> = undefined,
+): AgySessionsResult {
+    const agySpecs = resolveAgyAccountDirs(accounts, mountInfo);
+    if (agySpecs.length === 0) return { sessions: [], visibleAccounts: [] };
+    const dirThreads = agySpecs.map(spec => {
+        const dir = spec.dir;
+        return Task.thread((): Vec<FileStamp> => scanAgyDirStamps(dir, sinceMs));
+    });
+    const cacheThread: Option<Task.Thread<Map<string, CacheEntry>>> = cachePath !== ""
+        ? Option.some(Task.thread((): Map<string, CacheEntry> => loadSessionCache(cachePath))) : Option.none();
+    let cache = new Map<string, CacheEntry>();
+    if (cacheThread !== undefined) { try { cache = cacheThread!.join(); } catch { cache = new Map<string, CacheEntry>(); } }
+    let failedAccounts = new Set<string>();
+    let out: Vec<SessionUsage> = [];
+    let misses: Vec<FileJob> = [];
+    for (let i: i64 = 0; i < agySpecs.length; i += 1) {
+        const spec = agySpecs[i];
+        let files: Vec<FileStamp> = [];
+        try { files = dirThreads[i].join(); } catch { failedAccounts.add(spec.account); continue; }
+        for (const f of files) {
+            const key = `agy:${spec.account}:${f.path.hash()}`;
+            const hit = cache.get(key);
+            if (hit !== undefined && hit!.mtimeSec === f.mtimeSec && hit!.size === f.size) out.push(hit!.usage);
+            else misses.push({ agent: "agy", account: spec.account, path: f.path, key, mtimeSec: f.mtimeSec, size: f.size });
+        }
+    }
+    parseAgyMissesOnThreads(misses, out, failedAccounts);
+    return { sessions: out, visibleAccounts: agySpecs.map(s => s.account).filter(a => !failedAccounts.has(a)) };
+}
+
+export type WorkerSession = {
+    tree: string;
+    session: SessionUsage;
+};
+
+function readBytesRange(path: string, offset: i64, count: i64): bytes {
+    if (count <= 0) return b"";
+    try {
+        using file = sys.open(path, READ);
+        let out = b"";
+        let pos = offset;
+        let rem = count;
+        while (rem > 0) {
+            const chunk = file.readAt(pos, rem);
+            if (chunk.length === 0) break;
+            out += chunk;
+            pos += chunk.length;
+            rem -= chunk.length;
+        }
+        return out;
+    } catch {
+        return b"";
+    }
+}
+
+function readHeadAndTail(path: string): string {
+    const info = sys.stat(path, true).maybe();
+    if (info === undefined || info!.size <= 0) return "";
+    const size = info!.size;
+    if (size <= 294912) return sys.readText(path).valueOr("");
+    const head = string(Text.trimUtf8End(readBytesRange(path, 0, 32768)));
+    const tailBytes = readBytesRange(path, size - 262144, 262144);
+    let nl: i64 = 0;
+    while (nl < tailBytes.length && tailBytes[nl] !== 10u) nl += 1;
+    const tail = nl + 1 < tailBytes.length
+        ? string(Text.trimUtf8End(Text.trimUtf8Start(tailBytes.slice(nl + 1, tailBytes.length)))) : "";
+    return `${head}\n${tail}`;
+}
+
+function extractCwdFromHead(head: string): string {
+    for (const raw of head.split("\n")) {
+        const line = raw.trim();
+        if (line === "" || !line.includes('"cwd"')) continue;
+        const doc = Json.parse(line).valueOr({ kind: "null" });
+        if (doc.kind === "object") {
+            const top = doc.field("cwd").text().trim();
+            if (top !== "") return top;
+            const inner = doc.field("payload").field("cwd").text().trim();
+            if (inner !== "") return inner;
+        }
+        // Fallback when line 1 (e.g. Codex session_meta with large base_instructions) exceeded head slice.
+        const idx = line.byteIndexOf('"cwd"');
+        if (idx >= 0) {
+            const rest = line.byteSlice(idx + 5, line.byteLength).trim();
+            if (rest.startsWith(":")) {
+                const afterColon = rest.byteSlice(1, rest.byteLength).trim();
+                if (afterColon.startsWith("\"")) {
+                    let end: i64 = 1;
+                    const rb = utf8(afterColon);
+                    while (end < rb.length) {
+                        if (rb[end] === 92u && end + 1 < rb.length) { end += 2; continue; }
+                        if (rb[end] === 34u) break;
+                        end += 1;
+                    }
+                    if (end < rb.length) {
+                        const parsed = Json.parse(afterColon.byteSlice(0, end + 1)).valueOr({ kind: "null" });
+                        if (parsed.kind === "string" && parsed.text().trim() !== "") return parsed.text().trim();
+                    }
+                }
+            }
+        }
+    }
+    return "";
+}
+
+/** Precomputed raw and canonical directory entry for matching paths to a configured worker tree. */
+export type WorkerDirEntry = { tree: string; raw: string; canon: string; };
+
+/** Builds precomputed WorkerDirEntry records for every configured worker in CONFIG. */
+export function workerDirEntries(config: CrewConfig): Vec<WorkerDirEntry> {
+    return config.workers.map((w): WorkerDirEntry => ({ tree: w.worker.tree, raw: w.dir.withoutSuffix("/"), canon: canonicalDir(w.dir) }));
+}
+
+type LatestCacheEntry = {
+    key: string;
+    mtimeSec: i64;
+    size: i64;
+    dir: string;
+    probedUsage: bool;
+    usage: Option<SessionUsage>;
+};
+
+type AgyProbeHit = {
+    path: string;
+    mtimeSec: i64;
+    size: i64;
+    dir: string;
+    tree: string;
+    probedUsage: bool;
+    usage: Option<SessionUsage>;
+    valid: bool;
+};
+
+function loadLatestCacheEntries(cachePath: string): Vec<LatestCacheEntry> {
+    let out: Vec<LatestCacheEntry> = [];
+    if (cachePath === "" || !sys.exists(cachePath)) return out;
+    const doc = Json.parse(sys.readText(cachePath).valueOr("")).valueOr({ kind: "null" });
+    if (doc.kind !== "object") return out;
+    for (const item of doc.field("entries").list()) {
+        const key = item.field("key").text();
+        if (key === "") continue;
+        const uField = item.field("usage");
+        const usage = uField.kind === "object" ? usageFromJson(uField) : Option.none();
+        out.push({
+            key,
+            mtimeSec: item.field("mtimeSec").integer(),
+            size: item.field("size").integer(),
+            dir: item.field("dir").text(),
+            probedUsage: item.field("probedUsage").boolean(),
+            usage,
+        });
+    }
+    return out;
+}
+
+function writeLatestCacheEntries(cachePath: string, entries: Vec<LatestCacheEntry>): void {
+    let arr: Vec<Json.Json> = [];
+    for (const e of entries) {
+        const uJson: Json.Json = e.usage !== undefined ? usageToJson(e.usage!) : { kind: "null" };
+        arr.push(Json.Json.object(
+            ["key", "mtimeSec", "size", "dir", "probedUsage", "usage"],
+            [
+                Json.Json.string(e.key), Json.ofInteger(e.mtimeSec), Json.ofInteger(e.size),
+                Json.Json.string(e.dir), Json.Json.boolean(e.probedUsage), uJson,
+            ]
+        ));
+    }
+    sys.makeDirectories(Path.dirname(cachePath)).maybe();
+    const payload = Json.stringify(Json.Json.object(["entries"], [Json.Json.array(arr)]));
+    try { sys.replaceSecret(cachePath, utf8(`${payload}\n`)); } catch { /* non-fatal cache write */ }
+}
+
+function saveLatestCache(cachePath: string, map: Map<string, LatestCacheEntry>, now: i64): void {
+    if (cachePath === "") return;
+    const cutoff = now - LATEST_CACHE_RETENTION_MS;
+    const kept = [...map.values()].filter(e => e.mtimeSec * 1000 >= cutoff);
+    try { Task.blocking((): void => writeLatestCacheEntries(cachePath, kept)); } catch { /* non-fatal cache write */ }
+}
+
+/** Returns the worker tree name whose directory contains DIR (raw or canonical), or "". */
+export function matchWorkerDir(dir: string, workerDirs: Vec<WorkerDirEntry>): string {
+    const clean = dir.withoutSuffix("/");
+    if (clean === "") return "";
+    for (const w of workerDirs) {
+        if (clean === w.raw || clean.startsWith(`${w.raw}/`)) return w.tree;
+    }
+    const canon = canonicalDir(clean);
+    for (const w of workerDirs) {
+        if (canon === w.canon || canon.startsWith(`${w.canon}/`)) return w.tree;
+    }
+    return "";
+}
+
+function probeAgySinglePass(path: string, mtimeSec: i64, size: i64, account: string, wantedDirs: Vec<WorkerDirEntry>): AgyProbeHit {
+    const miss: AgyProbeHit = { path, mtimeSec, size, dir: "", tree: "", probedUsage: false, usage: undefined, valid: false };
+    if (size <= 0) return miss;
+    try {
+        using db = Sqlite.open(path);
+        void db.readOnly("PRAGMA query_only = ON", []);
+        void db.readOnly("PRAGMA busy_timeout = 100", []);
+        const metaRows = db.readOnly("SELECT hex(data) FROM trajectory_metadata_blob LIMIT 1", []);
+        if (metaRows.rows.length === 0 || metaRows.rows[0].length === 0 || metaRows.rows[0][0] === undefined) {
+            return miss;
+        }
+        const meta = parseAgyTrajectoryMeta(Text.hexDecode(metaRows.rows[0][0]!.trim()) ?? b"");
+        const tree = matchWorkerDir(meta.dir, wantedDirs);
+        if (tree === "") return { path, mtimeSec, size, dir: meta.dir, tree: "", probedUsage: false, usage: undefined, valid: true };
+        const mtime = mtimeSec * 1000;
+        const start = meta.startedAt > 0 ? meta.startedAt : mtime;
+        const g = readLatestGenMeta(db);
+        if (!g.found) return { path, mtimeSec, size, dir: meta.dir, tree, probedUsage: true, usage: undefined, valid: true };
+        const callIn = g.uncached + g.cached;
+        return {
+            path, mtimeSec, size, dir: meta.dir, tree, probedUsage: true, valid: true,
+            usage: {
+                id: stripExt(path, ".db"), agent: "agy", account, scope: agyScopeForModel(g.model), model: g.model, dir: meta.dir,
+                startedAt: start, endedAt: Math.maxI64(start, mtime),
+                calls: 1, inputTokens: callIn, cachedTokens: g.cached, outputTokens: g.output,
+                maxContextTokens: callIn, over200kCalls: callIn > OVER_200K_THRESHOLD ? 1 : 0, lastContextTokens: callIn,
+            },
+        };
+    } catch {
+        return miss;
+    }
+}
+
+export type WorkerEngineHint = {
+    tree: string;
+    engine: string;
+};
+
+function probeAgyMisses(misses: Vec<FileStamp>, account: string, remaining: Vec<WorkerDirEntry>): Vec<AgyProbeHit> {
+    if (misses.length === 0) return [];
+    const threadCount = Math.minI64(AGY_PROBE_THREADS, (misses.length + AGY_THREAD_CHUNK - 1) / AGY_THREAD_CHUNK);
+    const perThread = (misses.length + threadCount - 1) / threadCount;
+    let threads: Vec<Task.Thread<Vec<AgyProbeHit>>> = [];
+    for (let ti: i64 = 0; ti < threadCount; ti += 1) {
+        const lo = ti * perThread;
+        const hi = Math.minI64(misses.length, lo + perThread);
+        if (lo >= hi) break;
+        const chunk = misses.slice(lo, hi);
+        const dirsCopy = remaining.map((w): WorkerDirEntry => ({ tree: w.tree, raw: w.raw, canon: w.canon }));
+        const accCopy = account;
+        threads.push(Task.thread((): Vec<AgyProbeHit> =>
+            chunk.map((f): AgyProbeHit => probeAgySinglePass(f.path, f.mtimeSec, f.size, accCopy, dirsCopy))));
+    }
+    let out: Vec<AgyProbeHit> = [];
+    for (const th of threads) {
+        let chunk: Vec<AgyProbeHit> = [];
+        try { chunk = th.join(); } catch { chunk = []; }
+        for (const h of chunk) out.push(h);
+    }
+    return out;
+}
+
+function scanAgyAccountSessions(
+    account: string,
+    files: Vec<FileStamp>,
+    workerDirs: Vec<WorkerDirEntry>,
+    preferred: Vec<WorkerDirEntry>,
+    hasHints: bool,
+    cache: mut Map<string, LatestCacheEntry>,
+    record: (tree: string, u: SessionUsage) => void,
+): bool {
+    let dirty = false;
+    let matchedForAcc = new Set<string>();
+    const agyCap = Math.minI64(files.length, PER_ACCOUNT_AGY_CAP);
+    const waveSize = AGY_PROBE_THREADS * AGY_THREAD_CHUNK;
+    let ai: i64 = 0;
+    while (ai < agyCap) {
+        const preferOnly = hasHints && ai >= ADOPT_SCAN_HEAD;
+        const pool = preferOnly ? preferred : workerDirs;
+        const remaining = pool.filter(w => !matchedForAcc.has(w.tree));
+        if (remaining.length === 0) break;
+        const end = Math.minI64(agyCap, ai + (ai < ADOPT_SCAN_HEAD ? Math.minI64(ADOPT_SCAN_HEAD - ai, waveSize) : waveSize));
+        let waveHits: Vec<AgyProbeHit> = [];
+        let missPos: Vec<i64> = [];
+        let misses: Vec<FileStamp> = [];
+        let waveKnownMatched = new Set<string>();
+        for (let j = ai; j < end; j += 1) {
+            const f = files[j];
+            const key = `agy:${account}:${f.path}`;
+            const cached = cache.get(key);
+            if (cached !== undefined && cached!.mtimeSec === f.mtimeSec && cached!.size === f.size) {
+                const tree = matchWorkerDir(cached!.dir, remaining);
+                if (tree === "" || waveKnownMatched.has(tree)) {
+                    waveHits.push({ path: f.path, mtimeSec: f.mtimeSec, size: f.size, dir: cached!.dir, tree: "", probedUsage: cached!.probedUsage, usage: undefined, valid: true });
+                    continue;
+                }
+                if (cached!.probedUsage) {
+                    waveKnownMatched.add(tree);
+                    waveHits.push({ path: f.path, mtimeSec: f.mtimeSec, size: f.size, dir: cached!.dir, tree, probedUsage: true, usage: cached!.usage, valid: true });
+                    continue;
+                }
+            }
+            missPos.push(j - ai);
+            misses.push(f);
+            waveHits.push({ path: f.path, mtimeSec: f.mtimeSec, size: f.size, dir: "", tree: "", probedUsage: false, usage: undefined, valid: false });
+        }
+        const probed = probeAgyMisses(misses, account, remaining);
+        for (let k: i64 = 0; k < probed.length; k += 1) {
+            const hit = probed[k];
+            waveHits[missPos[k]] = hit;
+            if (hit.valid) {
+                const key = `agy:${account}:${hit.path}`;
+                cache.set(key, { key, mtimeSec: hit.mtimeSec, size: hit.size, dir: hit.dir, probedUsage: hit.probedUsage, usage: hit.usage });
+                dirty = true;
+            }
+        }
+        for (const hit of waveHits) {
+            if (hit.tree === "" || matchedForAcc.has(hit.tree)) continue;
+            // Even a brand-new 0-call DB marks this (worker, account) matched so older over-cap DBs cannot bleed through.
+            matchedForAcc.add(hit.tree);
+            if (hit.usage !== undefined) record(hit.tree, hit.usage!);
+        }
+        ai = end;
+    }
+    return dirty;
+}
+
+function listJsonlStamps(root: string, sinceMs: i64): Vec<FileStamp> {
+    let files: Vec<FileStamp> = [];
+    walkJsonl(root, sinceMs, files);
+    return files;
+}
+
+type JsonlProbeHit = {
+    cwd: string;
+    tree: string;
+    probedUsage: bool;
+    usage: Option<SessionUsage>;
+};
+
+function probeJsonlMiss(
+    agentKind: "codex" | "claude",
+    account: string,
+    path: string,
+    mtimeSec: i64,
+    workerDirs: Vec<WorkerDirEntry>,
+    matchedTrees: Vec<string>,
+): JsonlProbeHit {
+    const head = string(Text.trimUtf8End(readBytesRange(path, 0, 32768)));
+    const cwd = extractCwdFromHead(head);
+    const tree = matchWorkerDir(cwd, workerDirs);
+    if (tree === "" || matchedTrees.includes(tree)) {
+        return { cwd, tree: "", probedUsage: false, usage: Option.none() };
+    }
+    const text = readHeadAndTail(path);
+    const id = stripExt(path, ".jsonl");
+    const hit = agentKind === "codex"
+        ? parseCodexSession(text, id, account, mtimeSec * 1000)
+        : parseClaudeSession(text, id, account, mtimeSec * 1000);
+    const resolved: Option<SessionUsage> = hit !== undefined ? Option.some({ ...hit!, dir: hit!.dir !== "" ? hit!.dir : cwd }) : Option.none();
+    return { cwd: resolved !== undefined ? resolved!.dir : cwd, tree, probedUsage: true, usage: resolved };
+}
+
+function scanJsonlSessions(
+    agentKind: "codex" | "claude",
+    account: string,
+    files: mut Vec<FileStamp>,
+    workerDirs: Vec<WorkerDirEntry>,
+    preferred: Vec<WorkerDirEntry>,
+    hasHints: bool,
+    cache: mut Map<string, LatestCacheEntry>,
+    record: (tree: string, u: SessionUsage) => void,
+): bool {
+    let dirty = false;
+    files.sort((a, b) => a.mtimeSec > b.mtimeSec);
+    let matched = new Set<string>();
+    const cap = Math.minI64(files.length, LATEST_JSONL_CAP);
+    for (let i: i64 = 0; i < cap; i += 1) {
+        if (matched.size >= workerDirs.length) break;
+        if (hasHints && i >= ADOPT_SCAN_HEAD && preferred.every(w => matched.has(w.tree))) break;
+        const f = files[i];
+        const key = `${agentKind}:${account}:${f.path}`;
+        const cached = cache.get(key);
+        if (cached !== undefined && cached!.mtimeSec === f.mtimeSec && cached!.size === f.size) {
+            const tree = matchWorkerDir(cached!.dir, workerDirs);
+            if (tree === "" || matched.has(tree)) continue;
+            if (cached!.probedUsage) {
+                matched.add(tree);
+                if (cached!.usage !== undefined) record(tree, cached!.usage!);
+                continue;
+            }
+        }
+        const matchedSnap = [...matched];
+        const dirsCopy = workerDirs.map((w): WorkerDirEntry => ({ tree: w.tree, raw: w.raw, canon: w.canon }));
+        let probed: Option<JsonlProbeHit> = Option.none();
+        try {
+            probed = Option.some(Task.blocking((): JsonlProbeHit =>
+                probeJsonlMiss(agentKind, account, f.path, f.mtimeSec, dirsCopy, matchedSnap)));
+        } catch {
+            continue;
+        }
+        const hit = probed!;
+        if (!hit.probedUsage) {
+            if (hit.cwd !== "") {
+                cache.set(key, { key, mtimeSec: f.mtimeSec, size: f.size, dir: hit.cwd, probedUsage: false, usage: Option.none() });
+                dirty = true;
+            }
+            continue;
+        }
+        // Mark matched even if 0 token_count events yet so a brand-new session does not fall through to an older over-cap log.
+        matched.add(hit.tree);
+        cache.set(key, { key, mtimeSec: f.mtimeSec, size: f.size, dir: hit.cwd, probedUsage: true, usage: hit.usage });
+        dirty = true;
+        if (hit.usage !== undefined) record(hit.tree, hit.usage!);
+    }
+    return dirty;
+}
+
+/** Single-pass fleet lookup returning the newest active session per (worker, agent, account) modified in the last 24 hours.
+ * Scans each agy account independently (parallelized across a small OS thread pool) and optionally reuses a persistent
+ * (mtimeSec, size) cache at CACHEPATH so unchanged DB/JSONL files skip reopening. When WRITECACHE is false (e.g. `show`),
+ * reads CACHEPATH without writing it. */
+export function latestSessionsByWorker(
+    config: CrewConfig,
+    now: i64,
+    codexRoot: string = "",
+    claudeRoot: string = "",
+    activeEngines: Vec<WorkerEngineHint> = [],
+    cachePath: string = "",
+    writeCache: bool = true,
+    mountInfo: Option<string> = undefined,
+): Vec<WorkerSession> {
+    if (config.workers.length === 0) return [];
+    const sinceMs = now - LATEST_SESSION_WINDOW_MS;
+    const workerDirs = workerDirEntries(config);
+    const engineByName = new Map<string, { account: string; agent: string; }>();
+    for (const ec of config.engines) {
+        engineByName.set(ec.engine.name, { account: ec.engine.account, agent: ec.engine.agent });
+    }
+    const hintByTree = new Map<string, string>();
+    for (const h of activeEngines) hintByTree.set(h.tree, h.engine);
+
+    const anyConfiguredFor = (accName: string, agentKind: string): bool => {
+        for (const w of config.workers) {
+            for (const en of [w.worker.engine, ...w.worker.engines]) {
+                const info = engineByName.get(en);
+                if (info !== undefined && info!.agent === agentKind && (agentKind !== "agy" || info!.account === accName)) return true;
+            }
+        }
+        return false;
+    };
+    const preferredDirsFor = (accName: string, agentKind: string): Vec<WorkerDirEntry> => {
+        let out: Vec<WorkerDirEntry> = [];
+        for (let i: i64 = 0; i < config.workers.length; i += 1) {
+            const w = config.workers[i];
+            const names = activeEngines.length > 0 ? [hintByTree.get(w.worker.tree) ?? w.worker.engine] : [w.worker.engine, ...w.worker.engines];
+            const ok = names.some(en => {
+                const info = engineByName.get(en);
+                return info !== undefined && info!.agent === agentKind && (agentKind !== "agy" || info!.account === accName);
+            });
+            if (ok) out.push(workerDirs[i]);
+        }
+        return out;
+    };
+
+    let bestByKey = new Map<string, WorkerSession>();
+    const record = (tree: string, u: SessionUsage): void => {
+        const key = u.agent === "agy" ? `${tree}\u0000${u.agent}\u0000${u.account}` : `${tree}\u0000${u.agent}`;
+        const prev = bestByKey.get(key);
+        if (prev === undefined || u.endedAt > prev!.session.endedAt) {
+            bestByKey.set(key, { tree, session: u });
+        }
+    };
+
+    const agySpecs = resolveAgyAccountDirs(config.accounts, mountInfo)
+        .filter(spec => anyConfiguredFor(spec.account, "agy"));
+    let codexAccount = "";
+    let claudeAccount = "";
+    const hasHints = activeEngines.length > 0;
+    for (const acc of config.accounts) {
+        if (acc.kind === "codex" && codexAccount === "") {
+            codexAccount = acc.name;
+        } else if (acc.kind === "claude" && claudeAccount === "") {
+            claudeAccount = acc.name;
+        }
+    }
+    const home = sys.homeDirectory().valueOr("");
+    const codexDir = codexAccount !== "" && anyConfiguredFor(codexAccount, "codex")
+        ? (codexRoot !== "" ? codexRoot : `${home}/.codex/sessions`) : "";
+    const claudeDir = claudeAccount !== "" && anyConfiguredFor(claudeAccount, "claude")
+        ? (claudeRoot !== "" ? claudeRoot : `${home}/.claude/projects`) : "";
+
+    // Overlap blocking directory/stat walks and cache load on OS threads so the World event loop stays responsive.
+    const agyThreads = agySpecs.map(spec => {
+        const dir = spec.dir;
+        return Task.thread((): Vec<FileStamp> => scanAgyDirStamps(dir, sinceMs));
+    });
+    const codexThread: Option<Task.Thread<Vec<FileStamp>>> = codexDir !== ""
+        ? Option.some(Task.thread((): Vec<FileStamp> => listJsonlStamps(codexDir, sinceMs))) : Option.none();
+    const claudeThread: Option<Task.Thread<Vec<FileStamp>>> = claudeDir !== ""
+        ? Option.some(Task.thread((): Vec<FileStamp> => listJsonlStamps(claudeDir, sinceMs))) : Option.none();
+    const cacheThread: Option<Task.Thread<Vec<LatestCacheEntry>>> = cachePath !== ""
+        ? Option.some(Task.thread((): Vec<LatestCacheEntry> => loadLatestCacheEntries(cachePath))) : Option.none();
+
+    let cache = new Map<string, LatestCacheEntry>();
+    if (cacheThread !== undefined) {
+        let entries: Vec<LatestCacheEntry> = [];
+        try { entries = cacheThread!.join(); } catch { entries = []; }
+        for (const e of entries) cache.set(e.key, e);
+    }
+    let cacheDirty = false;
+    for (let i: i64 = 0; i < agySpecs.length; i += 1) {
+        let files: Vec<FileStamp> = [];
+        try { files = agyThreads[i].join(); } catch { files = []; }
+        files.sort((a, b) => a.mtimeSec > b.mtimeSec);
+        const accName = agySpecs[i].account;
+        if (scanAgyAccountSessions(accName, files, workerDirs, preferredDirsFor(accName, "agy"), hasHints, cache, record)) {
+            cacheDirty = true;
+        }
+    }
+    if (codexThread !== undefined) {
+        let files: Vec<FileStamp> = [];
+        try { files = codexThread!.join(); } catch { files = []; }
+        if (scanJsonlSessions("codex", codexAccount, files, workerDirs, preferredDirsFor(codexAccount, "codex"), hasHints, cache, record)) {
+            cacheDirty = true;
+        }
+    }
+    if (claudeThread !== undefined) {
+        let files: Vec<FileStamp> = [];
+        try { files = claudeThread!.join(); } catch { files = []; }
+        if (scanJsonlSessions("claude", claudeAccount, files, workerDirs, preferredDirsFor(claudeAccount, "claude"), hasHints, cache, record)) {
+            cacheDirty = true;
+        }
+    }
+    if (writeCache && cachePath !== "" && cacheDirty) saveLatestCache(cachePath, cache, now);
+    return [...bestByKey.values()];
+}

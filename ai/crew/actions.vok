@@ -1,0 +1,1113 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Terminal lifecycle actions, window replacement, spent/meter resolution, and verified messaging.
+import * as Task from "vok/task";
+import * as Time from "vok/time";
+import {MILLISECONDS_PER_HOUR as HOUR, MILLISECONDS_PER_MINUTE as MINUTE} from "vok/time";
+import * as Agents from "./agents.vok";
+import {CrewConfig, CrewState, SendRecord, SessionCapRecord, SpentRecord, TerminalRecord, WorkerConfig} from "./config.vok";
+import {Host, HostTerminal, isAgentTerminal, Screen} from "./host.vok";
+import {Proc, readProcs} from "./jobs.vok";
+import {Act, Hold, Home, keepsAccount, Meter, Stuck, Terminal} from "./model.vok";
+import {boundedProbe, findEngine, findWorker, inspectOtherLiveTerminals, isRememberedSpent, listTerminals, PROBE_TIMEOUT_MS, resolveSendAgent, resolveSendTarget} from "./observe.vok";
+import {isMeterValid} from "./pace.vok";
+import {confirm} from "./plan.vok";
+import {capHandoverNote, handoverNote, liveAgentProcsIn, Safety, workerSafetyWithProcs} from "./safety.vok";
+import {prepareShimDir, reservedAccountMessage, reservedPrograms, wrapWithShimPath} from "./shims.vok";
+import {agentIn, canonicalDir, inTreeDir, resolveNotMine, toSettings, treeFolders} from "./store.vok";
+
+export const ESCAPE_KEY: string = "\u001b";
+const DEFAULT_SPENT_MS: i64 = 5 * HOUR;
+const CAP_RECORD_TTL_MS: i64 = 7 * 24 * HOUR;
+
+/** Keeps prior non-unknown meters for any account whose fresh probe returned a single unscoped unknown (timeout/outage). */
+export function mergeLastMeters(fresh: Vec<Meter>, prev: Vec<Meter>): Vec<Meter> {
+    if (fresh.length === 0) return prev;
+    let out: Vec<Meter> = [];
+    let handled = new Set<string>();
+    for (const m of fresh) {
+        if (handled.has(m.account)) continue;
+        const group = fresh.filter(x => x.account === m.account);
+        handled.add(m.account);
+        const isTimeoutFallback = group.length > 0 && group.every(g => g.state === "unknown");
+        const kept = isTimeoutFallback ? prev.filter(p => p.account === m.account && p.state !== "unknown") : [];
+        if (kept.length > 0) {
+            for (const k of kept) out.push(k);
+        } else {
+            for (const g of group) out.push(g);
+        }
+    }
+    return out;
+}
+
+/** Reset deadline for a spent worker on ENGINE: latest depleted window reset, else soonest future window reset, else +5h. */
+export function spentUntil(config: CrewConfig, meters: Vec<Meter>, engineName: string, now: i64): i64 {
+    const ec = findEngine(config, engineName);
+    if (ec !== undefined) {
+        const meter = meters.find(m => m.account === ec!.engine.account && m.scope === ec!.engine.scope);
+        if (meter !== undefined) {
+            let latestDepleted: i64 = 0;
+            let soonestAny: i64 = 0;
+            for (const w of meter!.windows) {
+                if (w.resets <= now) continue;
+                if (w.left <= 0.0 && w.resets > latestDepleted) latestDepleted = w.resets;
+                if (soonestAny === 0 || w.resets < soonestAny) soonestAny = w.resets;
+            }
+            if (latestDepleted > now) return latestDepleted;
+            if (soonestAny > now) return soonestAny;
+        }
+    }
+    return now + DEFAULT_SPENT_MS;
+}
+
+export function upsertSpent(prev: Vec<SpentRecord>, tree: string, handle: string, engine: string, until: i64, now: i64): Vec<SpentRecord> {
+    let next = prev.filter(s => s.tree !== tree && s.until > now);
+    if (until > now) next.push({ tree, handle, engine, until });
+    return next;
+}
+
+export function upsertCapRecord(prev: Vec<SessionCapRecord>, rec: SessionCapRecord, now: i64): Vec<SessionCapRecord> {
+    let out = prev.filter(c => (c.tree !== rec.tree || c.sessionId !== rec.sessionId)
+        && now - Math.maxI64(Math.maxI64(c.warnedAt, c.handoverWarnedAt ?? 0), Math.maxI64(c.rolledAt, c.failedAt ?? 0)) < CAP_RECORD_TTL_MS);
+    out.push(rec);
+    return out;
+}
+
+export function expandText(template: string, tree: string): string {
+    return template.replaceAll("{tree}", tree).replaceAll("{key}", tree);
+}
+
+function upsertTerminal(records: Vec<TerminalRecord>, tree: string, handle: string, engine: string): Vec<TerminalRecord> {
+    let next = records.filter(r => r.tree !== tree);
+    next.push({ tree, handle, engine });
+    return next;
+}
+
+function upsertHome(homes: Vec<Home>, tree: string, engine: string, now: i64): Vec<Home> {
+    const chosen = homes.find(h => h.tree === tree)?.chosen;
+    let next = homes.filter(h => h.tree !== tree);
+    next.push({ tree, engine, restedAt: undefined, wokeAt: now, chosen });
+    return next;
+}
+
+function waitForTakeover(host: Host, handle: string, agent: Agents.Agent, firstText: string, waitMs: i64, retryAfterTrust: string = ""): bool {
+    const startAt = sys.time();
+    let deadline = startAt + waitMs;
+    const hardDeadline = startAt + waitMs + 15000;
+    let sentFirst = firstText === "";
+    let pendingText = firstText;
+    let answeredTrust = false;
+    let sentRetry = false;
+    let beforeSend = "";
+    let lastTrustEnter: i64 = 0;
+    let trustAttempts: i64 = 0;
+    while (sys.time() < deadline) {
+        const snap = host.screen(handle);
+        if (!snap.alive) {
+            // A transient CLI/read timeout must not kill a healthy booting terminal; only exit early when proven absent/exited.
+            if (snap.failed === true) { Task.sleep(250); continue; }
+            return false;
+        }
+        if (snap.rendered) {
+            const st = Agents.screenState(agent, snap.text);
+            if (st === "trust") {
+                const now = sys.time();
+                if (trustAttempts < 2 && now - lastTrustEnter >= 1000) {
+                    if (host.send(handle, "", true)) {
+                        trustAttempts += 1;
+                        lastTrustEnter = now;
+                        answeredTrust = true;
+                        deadline = Math.minI64(hardDeadline, Math.maxI64(deadline, sys.time() + 3000));
+                    }
+                }
+            } else if (st === "error" || st === "spent") {
+                if (Agents.isSpentMenu(snap.text)) void host.send(handle, ESCAPE_KEY, false);
+                return false;
+            } else if (st === "busy" && sentFirst) {
+                return true;
+            } else if (st === "idle") {
+                if (!sentFirst) {
+                    beforeSend = snap.text;
+                    sentFirst = host.send(handle, pendingText, true);
+                    // Allow post-send screen recheck even if a Codex/Claude render-settle send took up to 12s.
+                    if (sentFirst) deadline = Math.minI64(hardDeadline, Math.maxI64(deadline, sys.time() + 3000));
+                } else if (answeredTrust && !sentRetry && retryAfterTrust !== "") {
+                    // After answering a trust dialog, agy may drop its launch prompt and land idle; send the start text again.
+                    beforeSend = snap.text;
+                    sentRetry = host.send(handle, retryAfterTrust, true);
+                    pendingText = retryAfterTrust;
+                    if (sentRetry) deadline = Math.minI64(hardDeadline, Math.maxI64(deadline, sys.time() + 3000));
+                } else if (pendingText === "" || snap.text !== beforeSend) {
+                    // For delivered text, require either busy or a visible screen change to prove receipt.
+                    return true;
+                }
+            }
+        }
+        Task.sleep(150);
+    }
+    return false;
+}
+
+function snapIsIdle(snap: Screen, agent: Option<Agents.Agent>): bool {
+    if (!snap.alive) return true;
+    // Fail closed: require a rendered screen explicitly classified as idle before closing a live terminal.
+    return snap.rendered && agent !== undefined && Agents.screenState(agent, snap.text) === "idle";
+}
+
+export function snapIsSpent(snap: Screen, agent: Option<Agents.Agent>): bool {
+    return snap.alive && snap.rendered && (Agents.isSpentMenu(snap.text) || (agent !== undefined && Agents.screenState(agent, snap.text) === "spent"));
+}
+
+/** Marks the workers whose tree is reserved at NOW. */
+export function reserveHeld(terminals: Vec<Terminal>, holds: Vec<Hold>, now: i64): Vec<Terminal> {
+    return terminals.map((t): Terminal => ({ ...t, reserved: holds.some(h => h.tree === t.tree && h.until > now) }));
+}
+
+function isWordChar(c: u8): bool {
+    return (c >= 48u && c <= 57u) || (c >= 65u && c <= 90u) || (c >= 97u && c <= 122u) || c === 95u;
+}
+
+function isNameChar(c: u8): bool {
+    return isWordChar(c) || c === 45u;
+}
+
+function mentionsWord(haystackLower: string, needleLower: string): bool {
+    if (needleLower === "") return false;
+    const hb = utf8(haystackLower);
+    const nlen = needleLower.byteLength;
+    let pos: i64 = 0;
+    while (pos <= hb.length - nlen) {
+        const at = haystackLower.byteIndexOf(needleLower, pos);
+        if (at < 0) return false;
+        const leftOk = at === 0 || !isWordChar(hb[at - 1]);
+        const rightOk = at + nlen >= hb.length || !isWordChar(hb[at + nlen]);
+        if (leftOk && rightOk) return true;
+        pos = at + 1;
+    }
+    return false;
+}
+
+function mentionsName(haystackLower: string, needleLower: string): bool {
+    if (needleLower === "") return false;
+    const hb = utf8(haystackLower);
+    const nlen = needleLower.byteLength;
+    let pos: i64 = 0;
+    while (pos <= hb.length - nlen) {
+        const at = haystackLower.byteIndexOf(needleLower, pos);
+        if (at < 0) return false;
+        const leftOk = at === 0 || !isNameChar(hb[at - 1]);
+        const rightOk = at + nlen >= hb.length || !isNameChar(hb[at + nlen]);
+        if (leftOk && rightOk) return true;
+        pos = at + 1;
+    }
+    return false;
+}
+
+/** True when a hold reason indicates an account limit, quota, or spent-capacity pause rather than a manual workspace lock. */
+export function isQuotaHoldReason(why: string, config: Option<CrewConfig> = undefined): bool {
+    const low = why.trim().toLowerCase();
+    if (low === "") return false;
+    if (/\b(quota|refill|refilled|exhausted|depleted)\b/.test(low)) return true;
+    if (low.includes("한도") || low.includes("소진") || low.includes("충전")
+        || low.includes("리필") || low.includes("예산") || low.includes("절약")) return true;
+    if (/^(limit|limits|spent|budget|conserve)$/.test(low)) return true;
+    if (/\b(limit|limits)\s+(spent|hit|reached|empty|wait|waiting|pause|paused|hold|full|out)\b/.test(low)) return true;
+    if (/\b(spent|hit|reached|out\s+of|over|at)\s+(the\s+)?(limit|limits|budget)\b/.test(low)) return true;
+    if (/\b(weekly|5h|daily|account|api|token)\s+(limit|limits|budget|spent)\b/.test(low)) return true;
+    if (/\b(conserve|saving)\s+(quota|limit|limits|budget|credits)\b/.test(low)) return true;
+    if (config !== undefined && /\b(limit|limits|spent|budget|conserve)\b/.test(low)) {
+        for (const ec of config!.engines) {
+            if (mentionsName(low, ec.engine.name.toLowerCase()) || mentionsWord(low, ec.engine.account.toLowerCase())) return true;
+        }
+    }
+    return false;
+}
+
+function engineRefilled(config: CrewConfig, cs: CrewState, engineName: string, meters: Vec<Meter>, now: i64): bool {
+    const ec = findEngine(config, engineName);
+    if (ec === undefined || ec!.engine.maxParallel === 0 || reservedAccountMessage(config, ec!.engine.account, now) !== undefined) return false;
+    const meter = meters.find(m => m.account === ec!.engine.account && m.scope === ec!.engine.scope);
+    if (meter === undefined || meter!.state !== "ready" || !isMeterValid(meter!, now)) return false;
+    const hist = cs.state.meters.find(h => h.account === meter!.account && h.scope === meter!.scope);
+    if (hist !== undefined && hist!.samples.length > 0 && meter!.seen < hist!.samples[hist!.samples.length - 1].at) return false;
+    if (meter!.kind === "local") return true;
+    const poolReserve = config.engines
+        .filter(e => e.engine.account === ec!.engine.account && e.engine.scope === ec!.engine.scope)
+        .reduce((most, e) => Math.max(most, e.engine.reserve), ec!.engine.reserve);
+    return meter!.windows.every(w => w.left > poolReserve);
+}
+
+function scopeMatchesToken(engineScope: string, engineName: string, account: string, scopeToken: string): bool {
+    const sl = engineScope.toLowerCase();
+    const tok = scopeToken.toLowerCase();
+    if (sl === tok) return true;
+    if (sl.startsWith(`${tok}-`)) return true;
+    return engineName.toLowerCase() === `${account.toLowerCase()}-${tok}`;
+}
+
+function holdTargetEngines(config: CrewConfig, wc: WorkerConfig, cs: CrewState, why: string): Vec<string> {
+    const low = why.toLowerCase();
+    const hb = utf8(low);
+    const homeRec = cs.state.homes.find(h => h.tree === wc.worker.tree);
+    const homeEngine = homeRec !== undefined ? homeRec!.engine : wc.worker.engine;
+    const accountNames = new Set<string>();
+    for (const acc of config.accounts) accountNames.add(acc.name.toLowerCase());
+    for (const ec of config.engines) accountNames.add(ec.engine.account.toLowerCase());
+
+    let targets: Vec<string> = [];
+    let sawExplicit = false;
+    let scopedAccounts = new Set<string>();
+    const addTarget = (name: string): void => {
+        if (!targets.includes(name)) targets.push(name);
+    };
+
+    // 1) Explicit engine names (e.g. `agy1-gemini`, `agy1-claude`) take priority over bare account names.
+    for (const ec of config.engines) {
+        const ename = ec.engine.name.toLowerCase();
+        const aname = ec.engine.account.toLowerCase();
+        if (ename !== aname && mentionsName(low, ename)) {
+            sawExplicit = true;
+            scopedAccounts.add(aname);
+            addTarget(ec.engine.name);
+        }
+    }
+
+    // 2) Account tokens: distinguish `account/scope` (e.g. `agy1/gemini`, `agy1/claude`) from `account/otherAccount` (e.g. `agy1/agy2`) and bare `account` (e.g. `codex-limit`).
+    for (const accLower of accountNames) {
+        const nlen = accLower.byteLength;
+        if (nlen === 0) continue;
+        let pos: i64 = 0;
+        let bareHit = false;
+        while (pos <= hb.length - nlen) {
+            const at = low.byteIndexOf(accLower, pos);
+            if (at < 0) break;
+            const leftOk = at === 0 || !isWordChar(hb[at - 1]);
+            const end = at + nlen;
+            const rightOk = end >= hb.length || !isWordChar(hb[end]);
+            pos = at + 1;
+            if (!leftOk || !rightOk) continue;
+            // Skip occurrences that are the prefix of an already-matched `account-suffix` engine name.
+            if (end < hb.length && hb[end] === 45u) {
+                let nameEnd = end + 1;
+                while (nameEnd < hb.length && isNameChar(hb[nameEnd])) nameEnd += 1;
+                const fullName = low.byteSlice(at, nameEnd);
+                if (config.engines.some(e => e.engine.name.toLowerCase() === fullName)) continue;
+            }
+            if (end + 1 < hb.length && hb[end] === 47u && isWordChar(hb[end + 1])) {
+                let sEnd = end + 1;
+                while (sEnd < hb.length && isNameChar(hb[sEnd])) sEnd += 1;
+                const afterSlash = low.byteSlice(end + 1, sEnd);
+                if (!accountNames.has(afterSlash)) {
+                    sawExplicit = true;
+                    scopedAccounts.add(accLower);
+                    for (const ec of config.engines) {
+                        if (ec.engine.account.toLowerCase() !== accLower) continue;
+                        if (scopeMatchesToken(ec.engine.scope, ec.engine.name, ec.engine.account, afterSlash)) {
+                            addTarget(ec.engine.name);
+                        }
+                    }
+                    continue;
+                }
+            }
+            bareHit = true;
+        }
+        if (bareHit && !scopedAccounts.has(accLower)) {
+            sawExplicit = true;
+            const accEngines = config.engines.filter(e => e.engine.account.toLowerCase() === accLower);
+            const usable = accEngines.filter(e =>
+                e.engine.name === homeEngine || (wc.worker.engines.includes(e.engine.name) && e.engine.moves && e.engine.maxParallel !== 0));
+            for (const ec of (usable.length > 0 ? usable : accEngines)) addTarget(ec.engine.name);
+        }
+    }
+
+    if (sawExplicit) return targets;
+    return [homeEngine];
+}
+
+/** Auto-clears quota/spent holds whose target account meter has refilled (`state === "ready"`, valid, strictly above pool reserve). */
+export function clearRefilledHolds(config: CrewConfig, cs: CrewState, meters: Vec<Meter>, now: i64): { holds: Vec<Hold>; lines: Vec<string>; } {
+    const prev = cs.holds ?? [];
+    if (prev.length === 0 || meters.length === 0) return { holds: prev, lines: [] };
+    let kept: Vec<Hold> = [];
+    let lines: Vec<string> = [];
+    for (const h of prev) {
+        if (h.until <= now) continue;
+        if (!isQuotaHoldReason(h.why, Option.some(config))) { kept.push(h); continue; }
+        const wc = findWorker(config, h.tree);
+        if (wc === undefined) { kept.push(h); continue; }
+        const targets = holdTargetEngines(config, wc!, cs, h.why);
+        const refilled = targets.find(e => engineRefilled(config, cs, e, meters, now));
+        if (refilled !== undefined) {
+            lines.push(`auto-cleared quota hold on ${h.tree} (${h.why}): ${refilled!} refilled`);
+            continue;
+        }
+        kept.push(h);
+    }
+    return { holds: kept, lines };
+}
+
+/** Marks why a worker at its spent limit may not be replaced now (probing spent workers concurrently). A failed move is held for half an hour. */
+export function holdSpent(config: CrewConfig, terminals: Vec<Terminal>, before: Vec<Stuck>, safety: (dir: string) => Safety, now: i64, probeTimeoutMs: i64 = PROBE_TIMEOUT_MS): Vec<Terminal> {
+    const checks: Vec<{ index: i64; task: Task.Task<string>; }> = [];
+    const results = new Map<i64, string>();
+    for (let i: i64 = 0; i < terminals.length; i += 1) {
+        const t = terminals[i];
+        const wc = findWorker(config, t.tree);
+        if (t.status !== "spent" || wc === undefined) continue;
+        const failed = before.find(s => s.tree === t.tree && s.failedAt !== undefined && now - s.failedAt! < 30 * MINUTE);
+        if (failed !== undefined) {
+            results.set(i, failed.why);
+            continue;
+        }
+        const dir = wc.dir;
+        checks.push({ index: i, task: Task.spawn((): string => boundedProbe(probeTimeoutMs, () => safety(dir).held, () => "safety check timed out")) });
+    }
+    for (const c of checks) results.set(c.index, Task.join(c.task)!);
+    return terminals.map((t, i): Terminal => {
+        const held = results.get(i);
+        return held !== undefined ? { ...t, held } : t;
+    });
+}
+
+/** Returns a non-empty reason if ENGINE is reserved, off, signed-out, or spent in METERS; none when usable or unknown. */
+export function engineSpentReason(config: CrewConfig, engineName: string, meters: Vec<Meter>, now: i64): Option<string> {
+    const ec = findEngine(config, engineName);
+    if (ec === undefined) return Option.some(`unknown engine "${engineName}"`);
+    const reservedMsg = reservedAccountMessage(config, ec!.engine.account, now);
+    if (reservedMsg !== undefined) return Option.some(reservedMsg!);
+    let meter = meters.find(m => m.account === ec!.engine.account && m.scope === ec!.engine.scope);
+    // Scoped agy accounts emit an unscoped meter (scope === "") when signed-out/off/spent at the account level.
+    if (meter === undefined && ec!.engine.scope !== "") {
+        meter = meters.find(m => m.account === ec!.engine.account && m.scope === "" && (m.state === "signed-out" || m.state === "off" || m.state === "spent"));
+    }
+    if (meter === undefined) return Option.none();
+    if (meter!.state === "signed-out" || meter!.state === "off") {
+        return Option.some(`${engineName} is ${meter!.state}`);
+    }
+    const activeWindows = meter!.windows.filter(w => w.resets === 0 || w.resets > now);
+    if (activeWindows.some(w => w.left <= 0.0)) {
+        return Option.some(`${engineName} limit is spent (0% left)`);
+    }
+    if (meter!.state === "spent" && !meter!.windows.some(w => w.left <= 0.0 && w.resets > 0 && w.resets <= now)) {
+        return Option.some(`${engineName} is spent`);
+    }
+    return Option.none();
+}
+
+function engineReadyInMeters(config: CrewConfig, engineName: string, meters: Vec<Meter>, now: i64): bool {
+    const ec = findEngine(config, engineName);
+    if (ec === undefined || reservedAccountMessage(config, ec!.engine.account, now) !== undefined) return false;
+    const meter = meters.find(m => m.account === ec!.engine.account && m.scope === ec!.engine.scope);
+    if (meter === undefined || meter!.state !== "ready") return false;
+    if (meter!.kind === "local") return true;
+    if (meter!.windows.length === 0) return false;
+    return meter!.windows.every(w => (w.resets > 0 && w.resets <= now) || w.left > 0.0);
+}
+
+/** Chooses the engine for `crew wake`: keeps FROMENGINE if not spent/reserved, else picks the next ready engine in
+ * WC.worker.engines that keeps the person's account (keepsAccount). CHOSEN is the engine that the person last assigned. */
+export function pickWakeEngine(
+    config: CrewConfig,
+    wc: WorkerConfig,
+    fromEngine: string,
+    meters: Vec<Meter>,
+    now: i64,
+    fromForceSpent: bool = false,
+    chosen: string = "",
+): { ok: bool; engine: string; note: string; } {
+    const reason: Option<string> = fromForceSpent ? Option.some(`${fromEngine} terminal is spent`) : engineSpentReason(config, fromEngine, meters, now);
+    if (reason === undefined) return { ok: true, engine: fromEngine, note: "" };
+    const engines = config.engines.map(e => e.engine);
+    for (const cand of wc.worker.engines) {
+        if (cand === fromEngine) continue;
+        if (!keepsAccount(engines, wc.worker, fromEngine, chosen, engines.find(e => e.name === cand)!)) continue;
+        if (engineReadyInMeters(config, cand, meters, now)) {
+            return { ok: true, engine: cand, note: `${reason!}; using ${cand}` };
+        }
+    }
+    return {
+        ok: false,
+        engine: "",
+        note: `wake ${wc.worker.tree}: ${reason!} and no other engine that it may use by itself has room; "vok crew account ${wc.worker.tree} ACCOUNT" assigns another account`,
+    };
+}
+
+function closeWithRetry(host: Host, handle: string): bool {
+    if (handle === "") return true;
+    if (host.close(handle)) return true;
+    Task.sleep(150);
+    return host.close(handle);
+}
+
+/** Waits until HANDLE is no longer alive AND no owned interactive OS agent process lives in DIR. */
+function waitForTerminalExit(
+    host: Host,
+    handle: string,
+    dir: string,
+    readProcesses: () => Vec<Proc>,
+    waitMs: i64,
+    probeTimeoutMs: i64,
+    excludePids: Vec<i64> = [],
+): bool {
+    const deadline = sys.time() + Math.maxI64(300, Math.minI64(waitMs, 5000));
+    while (true) {
+        const snapOpt = boundedProbe<Option<Screen>>(probeTimeoutMs, () => Option.some(host.screen(handle)), () => Option.none());
+        const termGone = snapOpt !== undefined && snapOpt!.failed !== true && !snapOpt!.alive;
+        if (termGone) {
+            const procsOpt = boundedProbe<Option<Vec<Proc>>>(probeTimeoutMs, () => Option.some(readProcesses()), () => Option.none());
+            if (procsOpt !== undefined && liveAgentProcsIn(procsOpt!, dir, excludePids).length === 0) return true;
+        }
+        if (sys.time() >= deadline) return false;
+        Task.sleep(150);
+    }
+}
+
+function otherTrackedHandlesForDistinctDirs(config: CrewConfig, crewState: CrewState, tree: string, dir: string): Set<string> {
+    const myCanon = canonicalDir(dir);
+    let out = new Set<string>();
+    for (const rec of crewState.terminals) {
+        if (rec.tree === tree || rec.handle === "") continue;
+        const otherWc = findWorker(config, rec.tree);
+        if (otherWc !== undefined && canonicalDir(otherWc!.dir) !== myCanon) {
+            out.add(rec.handle);
+        }
+    }
+    return out;
+}
+
+/** Opens a terminal via HOST.open and, if open fails/times out after creating a window in DIR, locates any newly created handle
+ * (preferring exact TITLE matches, but still catching OSC-renamed terminals) so the caller can adopt or close it without leaving orphans. */
+function openOrRecover(
+    host: Host,
+    dir: string,
+    title: string,
+    argv: Vec<string>,
+    excludeHandles: Vec<string>,
+    probeTimeoutMs: i64,
+    preList: Option<Vec<HostTerminal>> = undefined,
+): { handle: string; err: string; recovered: bool; ambiguous: bool; } {
+    const beforeOpt: Option<Vec<HostTerminal>> = preList !== undefined ? Option.some(preList!) : listTerminals(host, probeTimeoutMs);
+    if (beforeOpt === undefined) {
+        return { handle: "", err: "host list failed before open", recovered: false, ambiguous: false };
+    }
+    let before = new Set<string>();
+    for (const h of excludeHandles) { if (h !== "") before.add(h); }
+    for (const t of beforeOpt!) {
+        if (t.alive && inTreeDir(t.dir, dir)) before.add(t.handle);
+    }
+    try {
+        const handle = host.open(dir, title, argv);
+        return { handle, err: "", recovered: false, ambiguous: false };
+    } catch (openErr) {
+        const errLower = openErr.toLowerCase();
+        const isTimeout = errLower.includes("stopped after") || errLower.includes("timed out") || errLower.includes("timeout");
+        const isProd = probeTimeoutMs >= PROBE_TIMEOUT_MS;
+        const pollAttempts: i64 = isTimeout && isProd ? 25 : 5;
+        const pollGapMs: i64 = isProd ? 500 : Math.minI64(500, Math.maxI64(50, probeTimeoutMs / 4));
+        const maxRecoverMs: i64 = isProd ? 15000 : Math.maxI64(probeTimeoutMs, 500);
+        const recoverDeadline = sys.time() + maxRecoverMs;
+        let exact: Vec<string> = [];
+        let other: Vec<string> = [];
+        let listEverFailed = false;
+        // Poll up to 25 times (capped at 15 s wall-clock) on production open timeouts so a window that a slow terminal host opens late is adopted instead of becoming an orphan.
+        for (const attempt of range(0, pollAttempts)) {
+            if (attempt > 0) {
+                if (sys.time() >= recoverDeadline) break;
+                Task.sleep(pollGapMs);
+                if (sys.time() >= recoverDeadline) break;
+            }
+            const afterOpt = listTerminals(host, probeTimeoutMs);
+            if (afterOpt === undefined) { listEverFailed = true; continue; }
+            for (const t of afterOpt!) {
+                if (!t.alive || !inTreeDir(t.dir, dir) || before.has(t.handle)) continue;
+                if (exact.includes(t.handle) || other.includes(t.handle)) continue;
+                if (title !== "" && t.title === title) exact.push(t.handle);
+                else other.push(t.handle);
+            }
+            if (exact.length > 0 || other.length > 0) break;
+        }
+        const found = [...exact, ...other];
+        if (found.length > 0) {
+            for (let i: i64 = 1; i < found.length; i += 1) void closeWithRetry(host, found[i]);
+            return { handle: found[0], err: openErr, recovered: true, ambiguous: false };
+        }
+        const ambiguous = listEverFailed || isTimeout;
+        return { handle: "", err: openErr, recovered: false, ambiguous };
+    }
+}
+
+/** Starts a worker on ENGINE (refusing if any live agent terminal or live OS agent process already exists in its folder), proves takeover, and updates home state. */
+export function startWorker(
+    config: CrewConfig,
+    host: Host,
+    crewState: CrewState,
+    tree: string,
+    engineName: string,
+    title: string,
+    text: string,
+    now: i64,
+    model: string = "",
+    effort: string = "",
+    startWaitMs: i64 = 15000,
+    shimDir: string = "",
+    probeTimeoutMs: i64 = PROBE_TIMEOUT_MS,
+    readProcesses: () => Vec<Proc> = readProcs,
+): { handle: string; crewState: CrewState; } throws string {
+    const wc = findWorker(config, tree);
+    if (wc === undefined) throw `unknown worker "${tree}"`;
+    const chosenEngine = engineName !== "" ? engineName : wc.worker.engine;
+    const ec = findEngine(config, chosenEngine);
+    if (ec === undefined) throw `unknown engine "${chosenEngine}"`;
+    const reservedMsg = reservedAccountMessage(config, ec.engine.account, now);
+    if (reservedMsg !== undefined) throw `engine "${chosenEngine}" cannot start: ${reservedMsg!}`;
+    const agent = agentIn(config, ec.engine.agent);
+    if (agent === undefined) throw `unknown agent "${ec.engine.agent}"`;
+    const remote = agent.remote === true;
+
+    const notMine = resolveNotMine(config);
+    const otherWorkerHandles = otherTrackedHandlesForDistinctDirs(config, crewState, tree, wc.dir);
+    const existing = crewState.terminals.find(t => t.tree === tree && !notMine.handles.has(t.handle));
+    if (existing !== undefined && host.screen(existing.handle).alive) {
+        throw `worker "${tree}" already has a live terminal (${existing.handle})`;
+    }
+    const liveOpt = listTerminals(host, probeTimeoutMs);
+    if (liveOpt === undefined) throw `cannot start "${tree}": host list failed`;
+    const liveInDir = liveOpt!.find(t => t.alive && !notMine.handles.has(t.handle) && !otherWorkerHandles.has(t.handle) && isAgentTerminal(t) && inTreeDir(t.dir, wc.dir));
+    if (liveInDir !== undefined) {
+        throw `worker "${tree}" already has a live terminal in ${wc.dir} (${liveInDir.handle})`;
+    }
+    if (!remote) {
+        const procsOpt = boundedProbe<Option<Vec<Proc>>>(probeTimeoutMs, () => Option.some(readProcesses()), () => Option.none());
+        if (procsOpt === undefined) throw `cannot start "${tree}": process list unavailable`;
+        const agentProcs = liveAgentProcsIn(procsOpt!, wc.dir, notMine.pids);
+        if (agentProcs.length > 0) {
+            throw `worker "${tree}" already has a live agent process in ${wc.dir} (pid ${agentProcs[0].pid})`;
+        }
+    }
+
+    const useModel = model !== "" ? model : ec.engine.model;
+    const useEffort = effort !== "" ? effort : ec.engine.effort;
+    const expandedText = expandText(text, tree);
+    const launched = Agents.launch(agent, useModel, useEffort, "", expandedText, ec.command);
+    const activeShim = !remote && shimDir !== "" ? prepareShimDir(shimDir, reservedPrograms(config, now)) : "";
+    const launchArgv = remote ? launched.argv : wrapWithShimPath(launched.argv, activeShim);
+    const opened = openOrRecover(host, wc.dir, title !== "" ? title : wc.worker.role, launchArgv, [...notMine.handles], probeTimeoutMs, liveOpt);
+    if (opened.handle === "") throw opened.err !== "" ? opened.err : `worker "${tree}" failed to open on ${chosenEngine}`;
+    if (!waitForTakeover(host, opened.handle, agent, launched.firstText, startWaitMs, expandedText)) {
+        const closed = closeWithRetry(host, opened.handle);
+        const closeDetail = closed ? `closed orphan terminal ${opened.handle}` : `WARNING: failed to close orphan terminal ${opened.handle}`;
+        throw opened.err !== ""
+            ? `${opened.err} (${closeDetail})`
+            : `worker "${tree}" did not become ready on ${chosenEngine}${closed ? "" : ` (${closeDetail})`}`;
+    }
+    const nextRecords = upsertTerminal(crewState.terminals, tree, opened.handle, chosenEngine);
+    const nextHomes = upsertHome(crewState.state.homes, tree, chosenEngine, now);
+    let next: CrewState = { ...crewState, terminals: nextRecords, state: { ...crewState.state, homes: nextHomes } };
+    if (remote && !liveOpt!.some(t => t.handle === opened.handle)) {
+        for (const e of config.extensions ?? []) { if (e.opened !== undefined) next = e.opened!(next, now); }
+    }
+    return { handle: opened.handle, crewState: next };
+}
+
+/** Unified path for wake and move: checks live agent terminals & OS agent processes by cwd before opening.
+ * For wake on an existing idle window: closes it first (waiting for exit) when clean before opening a fresh window,
+ * or reuses the existing window when dirty (fallbackToOld = true) so two agents never coexist in one tree. */
+export function replaceWindow(
+    config: CrewConfig,
+    host: Host,
+    crewState: CrewState,
+    wc: WorkerConfig,
+    saved: Option<TerminalRecord>,
+    act: Act,
+    title: string,
+    text: string,
+    fallbackToOld: bool,
+    now: i64,
+    waitMs: i64,
+    safety: (dir: string) => Safety,
+    probeTimeoutMs: i64 = PROBE_TIMEOUT_MS,
+    shimDir: string = "",
+    meters: Vec<Meter> = [],
+    readProcesses: () => Vec<Proc> = readProcs,
+): { ok: bool; crewState: CrewState; note: string; } {
+    const settings = toSettings(config);
+    const notMine = resolveNotMine(config);
+    const otherWorkerHandles = otherTrackedHandlesForDistinctDirs(config, crewState, act.tree, wc.dir);
+    const effSaved: Option<TerminalRecord> = saved !== undefined && !notMine.handles.has(saved.handle) ? saved : undefined;
+    // Derive oldAgent from the live terminal's actual recorded engine, falling back to act.from only if absent.
+    const oldEngineName = effSaved !== undefined && effSaved.engine !== "" ? effSaved.engine : act.from;
+    const oldEc = findEngine(config, oldEngineName);
+    const oldSnapOpt: Option<Screen> = effSaved !== undefined
+        ? boundedProbe<Option<Screen>>(probeTimeoutMs, () => Option.some(host.screen(effSaved.handle)), () => Option.none())
+        : Option.none();
+    if (effSaved !== undefined && (oldSnapOpt === undefined || oldSnapOpt!.failed === true)) {
+        return { ok: false, crewState, note: `${act.kind} ${act.tree}: old terminal screen timed out` };
+    }
+    const oldSnap: Option<Screen> = oldSnapOpt;
+    const oldAlive = oldSnap !== undefined && oldSnap!.alive;
+    const oldAgent = effSaved !== undefined && oldSnap !== undefined
+        ? resolveSendAgent(config, Option.some(wc), { ...effSaved, engine: oldEngineName }, oldSnap!)
+        : (oldEc !== undefined ? agentIn(config, oldEc.engine.agent) : undefined);
+
+    // Never wake a live terminal whose recorded engine does not match act.engine (fail closed on missing or mismatched engine).
+    if (act.kind === "wake" && oldAlive && effSaved !== undefined && effSaved.engine !== act.engine) {
+        return { ok: false, crewState, note: `wake ${act.tree}: live terminal is on ${effSaved.engine !== "" ? effSaved.engine : "unknown"}, not ${act.engine}` };
+    }
+    // Refuse to open a second window if host list fails OR any untracked live non-spent agent terminal (ignoring plain shells, notMine handles, other workers' tracked handles, dead terminals, and leftover spent terminals alongside a live saved agent) occupies wc.dir.
+    const curLiveOpt = listTerminals(host, probeTimeoutMs);
+    if (curLiveOpt === undefined) {
+        return { ok: false, crewState, note: `${act.kind} ${act.tree}: host list failed before open` };
+    }
+    const otherCandidates = curLiveOpt!.filter(t => t.alive && !notMine.handles.has(t.handle) && !otherWorkerHandles.has(t.handle) && isAgentTerminal(t) && inTreeDir(t.dir, wc.dir) && (!oldAlive || effSaved === undefined || t.handle !== effSaved!.handle));
+    const inspectedOther = inspectOtherLiveTerminals(config, crewState, host, wc, act.tree, oldEngineName, oldAlive, otherCandidates, probeTimeoutMs, now);
+    if (inspectedOther.blocker !== "") {
+        return { ok: false, crewState, note: `${act.kind} ${act.tree}: untracked live terminal ${inspectedOther.blocker} already in ${wc.dir}` };
+    }
+    const ignoredOtherHandles = inspectedOther.ignoredHandles;
+    const ignoredSpentCount = inspectedOther.ignoredSpentCount;
+    // Also check live OS agent processes by cwd (excluding notMine PIDs and their descendants): refuse if any unaccounted interactive agent process already runs in wc.dir.
+    const procsOpt = boundedProbe<Option<Vec<Proc>>>(probeTimeoutMs, () => Option.some(readProcesses()), () => Option.none());
+    if (procsOpt === undefined) {
+        return { ok: false, crewState, note: `${act.kind} ${act.tree}: process list unavailable before open` };
+    }
+    const agentProcs = liveAgentProcsIn(procsOpt!, wc.dir, notMine.pids);
+    if (!oldAlive && agentProcs.length > 0) {
+        return { ok: false, crewState, note: `${act.kind} ${act.tree}: live agent process pid ${agentProcs[0].pid} already runs in ${wc.dir}` };
+    }
+    if (oldAlive && agentProcs.length > 1 + ignoredSpentCount) {
+        const pids = agentProcs.map(p => `${p.pid}`).join(", ");
+        return { ok: false, crewState, note: `${act.kind} ${act.tree}: ${agentProcs.length} live agent processes already run in ${wc.dir} (pids ${pids})` };
+    }
+    // A window at its spent limit is not idle: it is replaced only while no job runs and git is at rest.
+    // Fail closed on unreadable screens or missing agent definitions: never treat `!rendered` or unknown agent as non-busy remembered-spent.
+    let nextState = crewState;
+    const rememberedSpent = effSaved !== undefined && isRememberedSpent(crewState, act.tree, effSaved.handle, now);
+    const oldRendered = oldAlive && oldSnap !== undefined && oldSnap!.rendered;
+    const oldBusy = oldRendered && oldAgent !== undefined && Agents.screenState(oldAgent, oldSnap!.text) === "busy";
+    const menuOnScreen = oldRendered && Agents.isSpentMenu(oldSnap!.text);
+    const spentOnScreen = oldAlive && oldSnap !== undefined && snapIsSpent(oldSnap!, oldAgent);
+    if (menuOnScreen && effSaved !== undefined) {
+        void host.send(effSaved.handle, ESCAPE_KEY, false);
+    }
+    if ((menuOnScreen || spentOnScreen) && effSaved !== undefined) {
+        const until = spentUntil(config, crewState.lastMeters ?? [], oldEngineName, now);
+        nextState = { ...crewState, spent: upsertSpent(crewState.spent ?? [], act.tree, effSaved.handle, oldEngineName, until, now) };
+    }
+    const spent = oldAlive && oldRendered && (spentOnScreen || (rememberedSpent && oldAgent !== undefined && !oldBusy));
+    let note = "";
+    if (spent) {
+        // Never close a spent worker and reopen it on the same spent engine (e.g. during a wake or cap rollover).
+        if (act.engine === oldEngineName && act.spent !== true) {
+            return { ok: false, crewState: nextState, note: `${act.kind} ${act.tree}: old terminal hit spent limit on ${oldEngineName}` };
+        }
+        const safe = safety(wc.dir);
+        if (safe.held !== "") return { ok: false, crewState: nextState, note: `${act.kind} ${act.tree}: ${safe.held}` };
+        note = handoverNote(safe);
+    } else if (act.spent === true) {
+        return { ok: false, crewState: nextState, note: `${act.kind} ${act.tree}: it left the spent limit` };
+    } else if (oldAlive && oldSnap !== undefined && !snapIsIdle(oldSnap!, oldAgent)) {
+        const st = oldRendered && oldAgent !== undefined ? Agents.screenState(oldAgent!, oldSnap!.text) : "unknown";
+        const why = st === "trust" ? "waiting for folder trust"
+            : st === "error" ? "screen shows an error"
+            : "already works";
+        return { ok: false, crewState: nextState, note: `${act.kind} ${act.tree}: ${why}` };
+    }
+
+    const dstEc = findEngine(config, act.engine);
+    const dstAgent = dstEc !== undefined ? agentIn(config, dstEc.engine.agent) : undefined;
+    if (dstEc === undefined || dstAgent === undefined) {
+        return { ok: false, crewState: nextState, note: `${act.kind} ${act.tree}: unknown destination engine ${act.engine}` };
+    }
+    const dstReserved = reservedAccountMessage(config, dstEc.engine.account, now);
+    if (dstReserved !== undefined) {
+        return { ok: false, crewState: nextState, note: `${act.kind} ${act.tree}: ${dstReserved!}` };
+    }
+    const dstSpent = engineSpentReason(config, act.engine, meters, now);
+    if (dstSpent !== undefined) {
+        return { ok: false, crewState: nextState, note: `${act.kind} ${act.tree}: ${dstSpent!}` };
+    }
+
+    let activeShim = "";
+    try { activeShim = shimDir !== "" ? prepareShimDir(shimDir, reservedPrograms(config, now)) : ""; }
+    catch (err) { return { ok: false, crewState: nextState, note: `${act.kind} ${act.tree}: ${err}` }; }
+
+    let oldClosedFirst = false;
+    if (act.kind === "wake" && oldAlive && effSaved !== undefined && !spent) {
+        const safe = safety(wc.dir);
+        const isClean = safe.held === "" && safe.uncommitted.length === 0 && safe.unlanded.length === 0;
+        if (act.overCap === true) {
+            if (safe.held !== "") {
+                return { ok: false, crewState: nextState, note: `wake ${act.tree}: ${safe.held} (over-cap session; not reusing window)` };
+            }
+            note = capHandoverNote(safe);
+        } else if (!isClean) {
+            if (fallbackToOld && effSaved.engine === act.engine) {
+                if (Agents.hasMenuHint(oldSnap!.text) || !snapIsIdle(oldSnap!, oldAgent)) {
+                    return { ok: false, crewState: nextState, note: `wake ${act.tree}: already works` };
+                }
+                const reuseText = expandText(text, act.tree) + note;
+                if (!host.send(effSaved.handle, reuseText, true)) {
+                    return { ok: false, crewState: nextState, note: `wake ${act.tree}: failed to send to existing window ${effSaved.handle}` };
+                }
+                return {
+                    ok: true,
+                    crewState: { ...nextState, state: confirm(settings, nextState.state, act, now) },
+                    note: `wake ${act.tree} on ${act.engine} (reused existing window; ${act.why})`,
+                };
+            }
+            const whyDirty = safe.held !== "" ? safe.held : "tree has uncommitted or unlanded changes";
+            return { ok: false, crewState: nextState, note: `wake ${act.tree}: ${whyDirty}` };
+        }
+        // Close the idle window FIRST and wait for exit before opening a fresh one so two agents never coexist in wc.dir.
+        if (!closeWithRetry(host, effSaved.handle)) {
+            return { ok: false, crewState: nextState, note: `wake ${act.tree}: failed to close old terminal ${effSaved.handle} before reopening` };
+        }
+        if (!waitForTerminalExit(host, effSaved.handle, wc.dir, readProcesses, waitMs, probeTimeoutMs, notMine.pids)) {
+            return { ok: false, crewState: nextState, note: `wake ${act.tree}: old terminal ${effSaved.handle} did not exit before reopening` };
+        }
+        nextState = { ...nextState, terminals: nextState.terminals.filter(r => r.tree !== act.tree) };
+        oldClosedFirst = true;
+    }
+
+    const promptText = expandText(spent ? config.texts.move : text, act.tree) + note;
+    const launched = Agents.launch(dstAgent, act.model ?? dstEc.engine.model, act.effort ?? dstEc.engine.effort, "", promptText, dstEc.command);
+    const dstLaunchArgv = dstAgent.remote === true ? launched.argv : wrapWithShimPath(launched.argv, activeShim);
+
+    const oldStillAlive = oldAlive && !oldClosedFirst;
+    let exclude: Vec<string> = [...notMine.handles, ...ignoredOtherHandles];
+    if (oldStillAlive && effSaved !== undefined) exclude.push(effSaved!.handle);
+    const opened = openOrRecover(host, wc.dir, title !== "" ? title : wc.worker.role, dstLaunchArgv, exclude, probeTimeoutMs, oldClosedFirst ? Option.none() : curLiveOpt);
+    const newHandle = opened.handle;
+    const openErr = opened.err;
+
+    const ready = newHandle !== "" && waitForTakeover(host, newHandle, dstAgent, launched.firstText, waitMs, promptText);
+    if (!ready) {
+        // Always close newHandle (including an orphan recovered after a timed-out open); fail closed on fallback if close fails
+        // OR if open timed out ambiguously without recovering a handle (so a late window cannot duplicate the old agent).
+        const closedNew = closeWithRetry(host, newHandle);
+        if (newHandle !== "" && !closedNew && !oldStillAlive) {
+            // Never keep a stale/dead handle in state when the newly opened terminal remains open.
+            nextState = { ...nextState, terminals: upsertTerminal(nextState.terminals, act.tree, newHandle, act.engine) };
+        }
+        const safeFallback = closedNew && (newHandle !== "" || !opened.ambiguous);
+        if (safeFallback && fallbackToOld && act.overCap !== true && oldStillAlive && effSaved !== undefined && effSaved.engine === act.engine && !spent) {
+            const fb = boundedProbe<Option<Screen>>(probeTimeoutMs, () => Option.some(host.screen(effSaved.handle)), () => Option.none());
+            if (fb !== undefined && fb!.failed !== true && fb!.alive && fb!.rendered && snapIsIdle(fb!, oldAgent) && host.send(effSaved.handle, promptText, true)) {
+                return {
+                    ok: true,
+                    crewState: { ...nextState, state: confirm(settings, nextState.state, act, now) },
+                    note: `wake ${act.tree} on ${act.engine} (reused old window; ${act.why})`,
+                };
+            }
+        }
+        const reason = !closedNew ? `failed to close unready new terminal ${newHandle}`
+            : openErr !== "" ? (opened.recovered ? `${openErr} (closed orphan terminal ${newHandle})` : openErr)
+            : "new terminal did not prove takeover";
+        return { ok: false, crewState: nextState, note: `${act.kind} ${act.tree}: ${reason}` };
+    }
+
+    if (oldStillAlive && effSaved !== undefined) {
+        // Distinguish a slow/timed-out or failed screen read from an exited terminal so a read failure never leaves two agents in one tree.
+        const recheckOpt = boundedProbe<Option<Screen>>(probeTimeoutMs, () => Option.some(host.screen(effSaved.handle)), () => Option.none());
+        if (recheckOpt === undefined || recheckOpt!.failed === true) {
+            const rolled = closeWithRetry(host, newHandle);
+            return { ok: false, crewState: nextState, note: `${act.kind} ${act.tree}: old terminal screen timed out during handoff${rolled ? "" : ` (failed to close ${newHandle})`}` };
+        }
+        const recheck = recheckOpt!;
+        const recheckBusy = recheck.alive && recheck.rendered && oldAgent !== undefined && Agents.screenState(oldAgent, recheck.text) === "busy";
+        const stillClosable = spent
+            ? (!recheck.alive || (recheck.rendered && (snapIsSpent(recheck, oldAgent) || ((rememberedSpent || menuOnScreen || spentOnScreen) && oldAgent !== undefined && !recheckBusy))))
+            : snapIsIdle(recheck, oldAgent);
+        if (!stillClosable) {
+            const rolled = closeWithRetry(host, newHandle);
+            return { ok: false, crewState: nextState, note: `${act.kind} ${act.tree}: old terminal left idle state during handoff${rolled ? "" : ` (failed to close ${newHandle})`}` };
+        }
+        if (recheck.alive && !closeWithRetry(host, effSaved.handle)) {
+            const rolled = closeWithRetry(host, newHandle);
+            return { ok: false, crewState: nextState, note: `${act.kind} ${act.tree}: failed to close old terminal ${effSaved.handle}${rolled ? "" : ` (also failed to close ${newHandle})`}` };
+        }
+    }
+
+    let capRecords = nextState.capRecords ?? [];
+    if (act.overCap === true && (act.overCapSessionId ?? "") !== "") {
+        const sid = act.overCapSessionId!;
+        const existing = capRecords.find(c => c.tree === act.tree && c.sessionId === sid);
+        capRecords = upsertCapRecord(capRecords, {
+            tree: act.tree,
+            sessionId: sid,
+            warnedAt: existing?.warnedAt ?? 0,
+            handoverWarnedAt: existing?.handoverWarnedAt,
+            rolledAt: now,
+            failedAt: 0,
+            newHandle,
+        }, now);
+    }
+    const updated = {
+        ...nextState,
+        terminals: upsertTerminal(nextState.terminals, act.tree, newHandle, act.engine),
+        spent: (nextState.spent ?? []).filter(s => s.tree !== act.tree),
+        capRecords,
+        state: confirm(settings, nextState.state, act, now),
+    };
+    const verb = act.kind === "move" ? `move ${act.tree} ${act.from} -> ${act.engine}`
+        : oldAlive ? `wake ${act.tree} on ${act.engine} (new session${act.overCap === true ? ", cap rollover" : ""})` : `start ${act.tree} on ${act.engine}`;
+    return { ok: true, crewState: updated, note: `${verb} (${act.why})` };
+}
+
+/** Executes one planned act against HOST and confirms state ONLY after host proof succeeds. */
+export function executeAct(
+    config: CrewConfig,
+    host: Host,
+    crewState: CrewState,
+    act: Act,
+    title: string,
+    now: i64,
+    moveWaitMs: i64 = 60000,
+    safety: Option<(dir: string) => Safety> = undefined,
+    probeTimeoutMs: i64 = PROBE_TIMEOUT_MS,
+    shimDir: string = "",
+    meters: Vec<Meter> = [],
+    readProcesses: () => Vec<Proc> = readProcs,
+): { ok: bool; crewState: CrewState; note: string; } {
+    const settings = toSettings(config);
+    const notMine = resolveNotMine(config);
+    const wc = findWorker(config, act.tree);
+    if (wc === undefined) return { ok: false, crewState, note: `unknown worker ${act.tree}` };
+    const saved = crewState.terminals.find(t => t.tree === act.tree && !notMine.handles.has(t.handle));
+    const effectiveSafety: (dir: string) => Safety = safety ?? ((dir: string): Safety =>
+        workerSafetyWithProcs(dir, readProcesses(), notMine.pids, config.ignoreJobs ?? [], treeFolders(config)));
+
+    if (act.kind === "rest") {
+        const snap = saved !== undefined ? host.screen(saved.handle) : undefined;
+        const held = saved === undefined ? undefined
+            : snap !== undefined ? resolveSendAgent(config, Option.some(wc), saved, snap!)
+            : agentIn(config, findEngine(config, saved.engine)?.engine.agent ?? "");
+        if (saved === undefined || snap === undefined || !snap!.alive) {
+            return { ok: false, crewState, note: `rest ${act.tree}: terminal absent` };
+        }
+        // Fail closed: never press Enter on an unreadable screen (could be a purchase/credits menu).
+        if (!snap!.rendered) {
+            return { ok: false, crewState, note: `rest ${act.tree}: screen not rendered (refusing Enter)` };
+        }
+        // Enter on the spent-limit menu would choose one of its offers (e.g. 'Add AI credits').
+        if (snapIsSpent(snap!, held) || isRememberedSpent(crewState, act.tree, saved.handle, now)) {
+            let nextCs = crewState;
+            if (Agents.isSpentMenu(snap!.text)) void host.send(saved.handle, ESCAPE_KEY, false);
+            if (snapIsSpent(snap!, held)) {
+                const until = spentUntil(config, crewState.lastMeters ?? [], saved.engine, now);
+                nextCs = { ...crewState, spent: upsertSpent(crewState.spent ?? [], act.tree, saved.handle, saved.engine, until, now) };
+            }
+            return { ok: false, crewState: nextCs, note: `rest ${act.tree}: terminal is at spent limit` };
+        }
+        const st = held !== undefined ? Agents.screenState(held, snap!.text) : "unknown";
+        if (st === "trust" || Agents.hasMenuHint(snap!.text)) {
+            return { ok: false, crewState, note: `rest ${act.tree}: interactive menu on screen (refusing Enter)` };
+        }
+        if (!host.send(saved.handle, expandText(config.texts.rest, act.tree), true)) {
+            return { ok: false, crewState, note: `rest ${act.tree}: send failed` };
+        }
+        return { ok: true, crewState: { ...crewState, state: confirm(settings, crewState.state, act, now) }, note: `rest ${act.tree} (${act.why})` };
+    }
+
+    if (act.kind === "wake") {
+        return replaceWindow(config, host, crewState, wc, saved, act, title, config.texts.wake, true, now, moveWaitMs, effectiveSafety, probeTimeoutMs, shimDir, meters, readProcesses);
+    }
+
+    return replaceWindow(config, host, crewState, wc, saved, act, title, config.texts.move, false, now, moveWaitMs, effectiveSafety, probeTimeoutMs, shimDir, meters, readProcesses);
+}
+
+export type SendVerifyOpts = {
+    verifyTimeoutMs: i64;
+    minSpacingMs: i64;
+    pollMs: i64;
+    busySettleMs: i64;
+};
+
+export const DEFAULT_SEND_VERIFY: SendVerifyOpts = {
+    verifyTimeoutMs: 4000,
+    minSpacingMs: 1000,
+    pollMs: 150,
+    busySettleMs: 600,
+};
+
+function upsertLastSend(prev: Vec<SendRecord>, tree: string, handle: string, at: i64): Vec<SendRecord> {
+    let next = prev.filter(s => s.handle !== handle && at - s.at < 5 * MINUTE && s.at <= at + MINUTE);
+    next.push({ tree, handle, at });
+    return next;
+}
+
+/** Safely sends TEXT + Enter to TREE: fails closed on unreadable screens, trust prompts, and interactive/purchase menus,
+ * enforces minimum per-handle send spacing, and verifies post-send TUI delivery/ingest before returning ok.
+ * When a spent/purchase menu (e.g. 'Add AI credits') shows, never presses Enter; presses Escape and marks TREE spent until reset time. */
+export function safeSend(
+    config: CrewConfig,
+    host: Host,
+    crewState: CrewState,
+    tree: string,
+    text: string,
+    now: i64,
+    meters: Vec<Meter> = [],
+    verify: SendVerifyOpts = DEFAULT_SEND_VERIFY,
+    overCapCheck: Option<(cs: CrewState, rec: TerminalRecord) => string> = undefined,
+): { ok: bool; crewState: CrewState; note: string; } {
+    const wallStart = sys.time();
+    const clockNow = (): i64 => now + Math.maxI64(0, sys.time() - wallStart);
+    const resolved = resolveSendTarget(config, host, crewState, tree, clockNow);
+    const workCs = resolved.crewState;
+    if (resolved.rec === undefined) return { ok: false, crewState: workCs, note: `no live terminal for ${tree}` };
+    const target = resolved.rec!;
+    const snap = resolved.snap;
+    const checkNow = resolved.checkNow;
+    const agent = resolved.agent;
+    const st = resolved.state;
+    const menu = resolved.menu;
+    const spentNow = resolved.spentNow;
+    const remembered = resolved.remembered;
+    if (!snap.alive) {
+        return {
+            ok: false,
+            crewState: workCs,
+            note: snap.failed === true ? `send ${tree}: terminal screen read failed (refusing Enter)` : `no live terminal for ${tree}`,
+        };
+    }
+    if (!snap.rendered) return { ok: false, crewState: workCs, note: `send ${tree}: screen not rendered (refusing Enter)` };
+    if (menu || spentNow || remembered) {
+        if (menu) void host.send(target.handle, ESCAPE_KEY, false);
+        const existing = (workCs.spent ?? []).find(s => s.tree === tree && s.handle === target.handle && s.until > checkNow);
+        const until = menu || spentNow
+            ? spentUntil(config, meters.length > 0 ? meters : (workCs.lastMeters ?? []), target.engine, checkNow)
+            : existing!.until;
+        const nextSpent = upsertSpent(workCs.spent ?? [], tree, target.handle, target.engine, until, checkNow);
+        const detail = menu
+            ? `spent menu on ${tree}: pressed Escape and marked spent until ${Time.iso(until)} (not sent)`
+            : `${tree} is spent until ${Time.iso(until)} (not sent)`;
+        return { ok: false, crewState: { ...workCs, spent: nextSpent }, note: detail };
+    }
+    if (st === "trust" || Agents.hasMenuHint(snap.text)) {
+        return { ok: false, crewState: workCs, note: `send ${tree}: interactive menu or trust prompt on screen (refusing Enter)` };
+    }
+    if (overCapCheck !== undefined) {
+        const capBlock = overCapCheck!(workCs, target);
+        if (capBlock !== "") {
+            return { ok: false, crewState: workCs, note: `send ${tree}: ${capBlock}` };
+        }
+    }
+
+    // Enforce minimum spacing between sends to the same terminal handle so back-to-back sends never collide in TUI ingest.
+    const prevSend = (workCs.lastSends ?? []).find(s => s.handle === target.handle);
+    if (prevSend !== undefined && verify.minSpacingMs > 0) {
+        const curAt = clockNow();
+        if (prevSend!.at <= curAt && curAt - prevSend!.at < verify.minSpacingMs) {
+            Task.sleep(verify.minSpacingMs - (curAt - prevSend!.at));
+        }
+    }
+
+    const sentAt = clockNow();
+    if (!host.send(target.handle, text, true)) {
+        return { ok: false, crewState: workCs, note: `failed to send to ${tree} (${target.handle})` };
+    }
+    let nextCs: CrewState = {
+        ...workCs,
+        lastSends: upsertLastSend(workCs.lastSends ?? [], tree, target.handle, sentAt),
+    };
+    if (verify.verifyTimeoutMs > 0) {
+        const verifyStart = sys.time();
+        const deadline = verifyStart + verify.verifyTimeoutMs;
+        const pollMs = Math.maxI64(25, verify.pollMs);
+        let sawChanged = false;
+        let changedAt: i64 = 0;
+        let sawComposerDraft = false;
+        let verified = false;
+        let failNote = "";
+        while (true) {
+            const afterSnap = host.screen(target.handle);
+            if (!afterSnap.alive && afterSnap.failed !== true) {
+                failNote = `send ${tree}: terminal exited during delivery`;
+                break;
+            }
+            if (afterSnap.failed === true || !afterSnap.rendered) {
+                if (sys.time() >= deadline) {
+                    failNote = `send ${tree}: terminal screen unreadable after send (delivery unconfirmed)`;
+                    break;
+                }
+                Task.sleep(pollMs);
+                continue;
+            }
+            const afterMenu = Agents.isSpentMenu(afterSnap.text);
+            if (afterMenu || snapIsSpent(afterSnap, agent)) {
+                if (afterMenu) void host.send(target.handle, ESCAPE_KEY, false);
+                const nowAfter = clockNow();
+                const until = spentUntil(config, meters.length > 0 ? meters : (workCs.lastMeters ?? []), target.engine, nowAfter);
+                nextCs = { ...nextCs, spent: upsertSpent(nextCs.spent ?? [], tree, target.handle, target.engine, until, nowAfter) };
+                failNote = `send ${tree}: hit spent limit during delivery (not confirmed)`;
+                break;
+            }
+            const afterState: Agents.ScreenState = agent !== undefined ? Agents.screenState(agent, afterSnap.text) : "unknown";
+            if (afterState === "trust" || Agents.hasMenuHint(afterSnap.text)) {
+                failNote = `send ${tree}: interactive menu appeared during delivery (delivery unconfirmed)`;
+                break;
+            }
+            const stuckInComposer = agent !== undefined && text.trim() !== "" && Agents.composerHoldsText(agent, afterSnap.text, text, snap.text);
+            if (stuckInComposer) {
+                sawComposerDraft = true;
+                if (sys.time() >= deadline) {
+                    failNote = `send ${tree}: message remained unsubmitted in composer after ${verify.verifyTimeoutMs} ms`;
+                    break;
+                }
+                Task.sleep(pollMs);
+                continue;
+            }
+            const changed = afterSnap.text !== snap.text;
+            if (changed && !sawChanged) {
+                sawChanged = true;
+                changedAt = sys.time();
+            }
+            const echoed = text.trim() !== "" && agent !== undefined && Agents.screenShowsDelivered(agent, afterSnap.text, snap.text, text);
+            const wentBusy = st !== "busy" && afterState === "busy";
+            const composerCleared = sawComposerDraft && !stuckInComposer;
+            if (st !== "busy") {
+                if (wentBusy || echoed || composerCleared || (changed && (text.trim() === "" || agent === undefined))) {
+                    verified = true;
+                    break;
+                }
+                if (changed && sys.time() - changedAt >= verify.busySettleMs) {
+                    verified = true;
+                    break;
+                }
+            } else {
+                if (echoed || composerCleared) {
+                    verified = true;
+                    break;
+                }
+                if (changed && sys.time() - verifyStart >= verify.busySettleMs) {
+                    verified = true;
+                    break;
+                }
+            }
+            if (sys.time() >= deadline) {
+                failNote = `send ${tree}: delivery not confirmed within ${verify.verifyTimeoutMs} ms (${!sawChanged ? "screen unchanged" : "unconfirmed"})`;
+                break;
+            }
+            Task.sleep(pollMs);
+        }
+        if (!verified) {
+            return { ok: false, crewState: nextCs, note: failNote };
+        }
+    }
+    if (text.trim() !== "") {
+        const home = nextCs.state.homes.find(h => h.tree === tree);
+        const engineName = target.engine !== "" ? target.engine : (home?.engine ?? findWorker(config, tree)?.worker.engine ?? "");
+        const wasResting = home === undefined || home.restedAt !== undefined;
+        const engineChanged = home !== undefined && home.engine !== engineName;
+        if (wasResting || engineChanged) {
+            let nextHomes = nextCs.state.homes.filter(h => h.tree !== tree);
+            nextHomes.push({ tree, engine: engineName, restedAt: undefined, wokeAt: now, paceUsed: undefined, chosen: home?.chosen });
+            const ec = findEngine(config, engineName);
+            const nextMeters = nextCs.state.meters.map(m =>
+                ec !== undefined && m.account === ec!.engine.account && m.scope === ec!.engine.scope ? { ...m, changed: now } : m);
+            nextCs = { ...nextCs, state: { homes: nextHomes, meters: nextMeters } };
+        }
+    }
+    return { ok: true, crewState: nextCs, note: `sent to ${tree}` };
+}
