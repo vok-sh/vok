@@ -2800,12 +2800,19 @@ void vok_system_peer(int32_t *status, Vok_Context *context, int64_t handle, Vok_
 }
 /* The client address of a connection behind a proxy, set once from its PROXY header: 1 when set, 0 when it was set before. */
 int64_t vok_system_fix_peer(int32_t *status, Vok_Context *context, int64_t handle, int64_t address, int64_t length) {
-    (void)context; Stream *stream = find(status, handle, 1u << TCP_STREAM);
+    Stream *stream = find(status, handle, 1u << TCP_STREAM);
     if (!stream || stream->peer_fixed || !vok_span_ok(address, length)
         || length >= SENDER_BYTES) return 0;
+    Vok_OwnedSlice copy = {0, 0};
+    if (length > 0) {
+        /* Copy into an RC-backed buffer: inline SSO strings unpack onto a caller stack buffer with no RC header. */
+        owned(context, status, (const char *)(uintptr_t)address, length, &copy);
+        if (*status || copy.length <= 0) return 0;
+        bytes_hold(copy.address);
+        bytes_drop(copy.address);
+    }
     if (stream->peer_text) bytes_drop(stream->peer_text);
-    stream->peer_text = 0; stream->peer_length = length; stream->peer_fixed = 1;
-    if (length > 0) { bytes_hold((uint64_t)address); stream->peer_text = (uint64_t)address; }
+    stream->peer_text = copy.address; stream->peer_length = copy.length; stream->peer_fixed = 1;
     return 1;
 }
 /* Whether the listener of a Ready set expects a PROXY header at the start of each connection. */
