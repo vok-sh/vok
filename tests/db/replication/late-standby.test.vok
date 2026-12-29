@@ -1,0 +1,228 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// A standby that joins late — after the primary has run a multi-file bulk load, updates, deletes, and CHECKPOINT that
+// pruned pre-checkpoint WAL files — must bootstrap via REPLICATION BASE while concurrent writes proceed, catch up
+// cleanly across secondary and unique indexes, survive an offline restart/rejoin, and pass vok db verify.
+import * as Pg from "vok/sql/postgres";
+import * as Task from "vok/task";
+import {expect, test} from "vok/test";
+import {scratch} from "@vok/tools/harness";
+import {diskOf} from "../../../storage/disk.vok";
+import {startOf} from "../../../db/core/log.vok";
+import {verify} from "../../../db/server/verify.vok";
+import {Options, defaultOptions, serveUntilStopped} from "../../../db/server/server.vok";
+
+type ServerNode = { port: i64; stop: Task.Cell<i64>; task: Task.Task<i64>; error: Task.Cell<string>; };
+
+function startServer(options: Options): ServerNode {
+    const bound = Task.cell<i64>(0);
+    const stop = Task.cell<i64>(0);
+    const error = Task.cell<string>("");
+    const task = Task.spawn((): i64 => {
+        try { serveUntilStopped(options, undefined, bound, stop); } catch (m) {
+            error.store(m);
+            if (bound.load() === 0) { bound.store(-1); }
+        }
+        return 0;
+    });
+    let seen = bound.version();
+    const deadline = Task.now() + 45000;
+    while (bound.load() === 0 && Task.now() < deadline) { seen = bound.wait(seen, 200); }
+    const port = bound.load();
+    const err = error.load();
+    if (err !== "" || port <= 0) { stop.store(1); Task.join(task); }
+    expect(err).toBe("");
+    expect(port > 0).toBe(true);
+    return { port, stop, task, error };
+}
+
+function stopServer(n: ServerNode): void { n.stop.store(1); Task.join(n.task); }
+
+function dial(port: i64): Pg.Connection {
+    const opts: Pg.Options = { host: "127.0.0.1", port, user: "postgres", password: "", database: "postgres" };
+    for (const _ of range(0, 200)) {
+        try { return Pg.connect(opts); } catch { Task.sleep(10); }
+    }
+    return Pg.connect(opts)!;
+}
+
+function formatRows(rs: Pg.Rows): string {
+    const lines: Vec<string> = [];
+    for (const row of rs.rows) {
+        const cols: Vec<string> = [];
+        for (const cell of row) { cols.push(cell ?? "NULL"); }
+        lines.push(cols.join("|"));
+    }
+    return lines.join("\n");
+}
+
+function queryText(c: Pg.Connection, sql: string): string {
+    return formatRows(c.query(sql, [])!);
+}
+
+function waitQuery(c: Pg.Connection, sql: string, want: string, timeoutMs: i64): string {
+    const deadline = Task.now() + timeoutMs;
+    let last = "";
+    while (Task.now() < deadline) {
+        try {
+            last = formatRows(c.query(sql, []));
+            if (last === want) { return last; }
+        } catch { /* transient error while standby finishes base copy or catches up */ }
+        Task.sleep(25);
+    }
+    return last;
+}
+
+function waitLsn(c: Pg.Connection, want: string, timeoutMs: i64): string {
+    const deadline = Task.now() + timeoutMs;
+    let last = "";
+    while (Task.now() < deadline) {
+        try {
+            last = c.query("REPLICATION STATUS", []).rows[0][1] ?? "";
+            if (last === want) { return last; }
+        } catch { /* transient error while standby catches up */ }
+        Task.sleep(25);
+    }
+    return last;
+}
+
+function logFiles(dir: string): Vec<string> {
+    using folder = sys.directory(dir)!;
+    const out: Vec<string> = [];
+    for (const name of folder.list("")!) { if (name.startsWith("log-")) { out.push(name); } }
+    out.sort((a, b) => { return a < b; });
+    return out;
+}
+
+test("late standby joins after multi-file bulk load and pruned WAL with concurrent writes and restart", { timeout: 120000 }, () => {
+    const at = scratch();
+    at.dir.makeDir("primary")!;
+    at.dir.makeDir("standby")!;
+    const pDir = `${at.path}/primary`;
+    const sDir = `${at.path}/standby`;
+    let p: Option<ServerNode> = undefined;
+    let s: Option<ServerNode> = undefined;
+    try {
+        const pNode = startServer({ ...defaultOptions(pDir), threads: 2 });
+        p = pNode;
+        using pc = dial(pNode.port);
+        pc.query("CREATE TABLE t (id integer PRIMARY KEY, v integer, tag text)", [])!;
+        pc.query("CREATE INDEX t_v ON t(v)", [])!;
+        pc.query("CREATE UNIQUE INDEX t_tag ON t(tag)", [])!;
+        pc.query("CREATE TABLE items (k text PRIMARY KEY, n integer)", [])!;
+
+        // Multi-file bulk load + updates + deletes + CHECKPOINT so pre-checkpoint WAL files are pruned on disk.
+        pc.query("INSERT INTO t SELECT g, g * 7, 'base-' || g FROM generate_series(1, 25000) g", [])!;
+        pc.query("UPDATE t SET v = 999991, tag = 'changed-7' WHERE id = 7", [])!;
+        pc.query("DELETE FROM t WHERE id IN (8, 9, 10)", [])!;
+        pc.query("INSERT INTO items SELECT 'k-' || g, g * 3 FROM generate_series(1, 200) g", [])!;
+        pc.query("CHECKPOINT", [])!;
+        pc.query("INSERT INTO t VALUES (25001, 175007, 'post-cp-1')", [])!;
+        pc.query("CHECKPOINT", [])!;
+
+        // Prove old WAL files starting at 0 were pruned: a late standby must bootstrap from REPLICATION BASE.
+        const pLogs = logFiles(pDir);
+        expect(pLogs.length >= 1).toBe(true);
+        const oldestStart = startOf(pLogs[0]) ?? 0;
+        expect(oldestStart > 0).toBe(true);
+
+        // Drive concurrent writes on the primary while the late standby copies the base backup and starts following.
+        const writerDone = Task.cell<bool>(false);
+        const writerErr = Task.cell<string>("");
+        const pPort = pNode.port;
+        const writer = Task.spawn((): i64 => {
+            try {
+                using wc = dial(pPort);
+                for (const i of range(0, 40)) {
+                    const id = 30001 + i;
+                    wc.query(`INSERT INTO t VALUES (${id}, ${id * 7}, 'live-${i}')`, []);
+                    if (i % 5 === 0) {
+                        wc.query(`UPDATE t SET v = ${888000 + i} WHERE id = ${100 + i}`, []);
+                        wc.query(`INSERT INTO items VALUES ('live-${i}', ${i})`, []);
+                    }
+                    Task.sleep(5);
+                }
+                wc.query("DELETE FROM t WHERE id = 30005", []);
+            } catch (e) { writerErr.store(`${e.message}`); } finally { writerDone.store(true); }
+            return 0;
+        });
+
+        const sNode = startServer({
+            ...defaultOptions(sDir),
+            threads: 2,
+            primary: `127.0.0.1:${pNode.port}`,
+            node: "127.0.0.1:29941"
+        });
+        s = sNode;
+        Task.join(writer);
+        expect(writerErr.load()).toBe("");
+        expect(writerDone.load()).toBe(true);
+
+        const summarySql = "SELECT count(*), sum(v), min(id), max(id) FROM t";
+        const itemsSql = "SELECT count(*), sum(n) FROM items";
+        const wantSummary = queryText(pc, summarySql);
+        const wantItems = queryText(pc, itemsSql);
+
+        {
+            using sc = dial(sNode.port);
+            expect(queryText(sc, "SELECT pg_is_in_recovery()")).toBe("t");
+            expect(waitQuery(sc, summarySql, wantSummary, 30000)).toBe(wantSummary);
+            expect(waitQuery(sc, itemsSql, wantItems, 15000)).toBe(wantItems);
+
+            // Secondary and unique index lookups on standby must match primary exactly.
+            expect(queryText(sc, "SELECT id, tag FROM t WHERE v = 999991")).toBe("7|changed-7");
+            expect(queryText(sc, "SELECT id FROM t WHERE tag = 'base-8'")).toBe("");
+            expect(queryText(sc, "SELECT id, v FROM t WHERE tag = 'live-20'")).toBe("30021|210147");
+            expect(queryText(sc, "SELECT id FROM t WHERE v = 888015")).toBe("115");
+            expect(queryText(sc, "SELECT id FROM t WHERE id = 30005")).toBe("");
+            const pLsn = pc.query("REPLICATION STATUS", [])!.rows[0][1] ?? "";
+            expect(waitLsn(sc, pLsn, 15000)).toBe(pLsn);
+            const st = sc.query("REPLICATION STATUS", [])!;
+            expect(st.rows[0][4] ?? "").toBe("");
+        }
+
+        // Stop standby, commit more writes + CHECKPOINT on primary (slot retains WAL), restart standby and verify catch-up.
+        stopServer(sNode);
+        s = undefined;
+        pc.query("INSERT INTO t VALUES (40001, 280007, 'after-offline')", [])!;
+        pc.query("UPDATE t SET v = 999992 WHERE id = 7", [])!;
+        pc.query("DELETE FROM items WHERE k = 'k-1'", [])!;
+        pc.query("CHECKPOINT", [])!;
+        const wantAfterRestart = queryText(pc, summarySql);
+        const wantItemsAfterRestart = queryText(pc, itemsSql);
+
+        const sNode2 = startServer({
+            ...defaultOptions(sDir),
+            threads: 2,
+            primary: `127.0.0.1:${pNode.port}`,
+            node: "127.0.0.1:29941"
+        });
+        s = sNode2;
+        {
+            using sc2 = dial(sNode2.port);
+            expect(waitQuery(sc2, summarySql, wantAfterRestart, 30000)).toBe(wantAfterRestart);
+            expect(waitQuery(sc2, itemsSql, wantItemsAfterRestart, 15000)).toBe(wantItemsAfterRestart);
+            expect(queryText(sc2, "SELECT id, v FROM t WHERE tag = 'after-offline'")).toBe("40001|280007");
+            expect(queryText(sc2, "SELECT id FROM t WHERE v = 999992")).toBe("7");
+            expect(queryText(sc2, "SELECT count(*) FROM items WHERE k = 'k-1'")).toBe("0");
+            const pLsn2 = pc.query("REPLICATION STATUS", [])!.rows[0][1] ?? "";
+            expect(waitLsn(sc2, pLsn2, 15000)).toBe(pLsn2);
+            const st2 = sc2.query("REPLICATION STATUS", [])!;
+            expect(st2.rows[0][4] ?? "").toBe("");
+        }
+
+        stopServer(sNode2);
+        s = undefined;
+        stopServer(pNode);
+        p = undefined;
+
+        // Standby data directory must pass vok db verify with 0 problems (indexes, zone maps, text ranges, log).
+        using sFolder = at.dir.sub("standby")!;
+        expect(verify(diskOf(sFolder)).problems.join("\n")).toBe("");
+    } finally {
+        if (s !== undefined) { stopServer(s); }
+        if (p !== undefined) { stopServer(p); }
+        at.dir.dispose();
+    }
+});
