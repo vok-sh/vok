@@ -1,21 +1,25 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// What a person does to one worker, with the checks and the records of crew: `vok crew send`, `stop`, and `account`,
-// and any screen that offers the same.
+// What a person does to one worker, with the checks and the records of crew: `vok crew send`, `stop`, `wake`, `rest`, `move`,
+// `hold`, `free`, and `account`, and any screen that offers the same.
 
 import * as Local from "vok/local";
 import * as Task from "vok/task";
-import {DEFAULT_SEND_VERIFY, executeAct, safeSend, SendVerifyOpts} from "./actions.vok";
+import {DEFAULT_SEND_VERIFY, executeAct, mergeLastMeters, pickWakeEngine, safeSend, SendVerifyOpts, spentUntil} from "./actions.vok";
 import * as Agents from "./agents.vok";
-import {CliOpts, CrewConfig, CrewState, TerminalRecord, WorkerConfig} from "./config.vok";
+import {CrewConfig, CrewState, TerminalRecord, WorkerConfig} from "./config.vok";
 import {Host} from "./host.vok";
-import {Engine, engineOnAccount, Home} from "./model.vok";
+import {Proc, readProcs} from "./jobs.vok";
+import {collectMeters, meterProbeTimeoutMsFor} from "./meters.vok";
+import {Act, Engine, engineOnAccount, Home, Meter, WorkItem} from "./model.vok";
 import {boundedProbe, buildCrewHost, observeWorker, PROBE_TIMEOUT_MS, syncAdoptedWorkerState, workerEngineHints} from "./observe.vok";
-import {overCapSendReason} from "./rollover.vok";
+import {annotateOverCapAct, isRecordFrozenBusy, overCapSendReason} from "./rollover.vok";
+import {Safety} from "./safety.vok";
 import {reservedAccountMessage} from "./shims.vok";
 import {agentIn, appendLog, loadCrewState, lockPathFor, logPathFor, saveCrewState, sessionsCachePathFor, shimDirFor} from "./store.vok";
 import {latestSessionsByWorker, WorkerSession} from "./tokens.vok";
+import {openWorks, titleForWorker} from "./works.vok";
 
 function workerOf(config: CrewConfig, tree: string): WorkerConfig throws string {
     const wc = config.workers.find(w => w.worker.tree === tree);
@@ -156,6 +160,177 @@ export function holdWorker(config: CrewConfig, statePath: string, tree: string, 
 /** Releases any active hold on worker TREE under the state lock. */
 export function freeWorker(config: CrewConfig, statePath: string, tree: string, waitMs: i64 = -1): string throws string {
     return updateWorkerHold(config, statePath, tree, false, "", 0, waitMs);
+}
+
+/** Result of one manual `wake`, `rest`, or `move` action on a worker. */
+export type WorkerActionResult = { ok: bool; note: string; };
+
+/** Executes a manual wake, rest, or move action for TREE under the caller's state lock, probing single-worker sessions concurrently on wake. */
+export function runWorkerActionLocked(
+    statePath: string,
+    cfg: CrewConfig,
+    wc: WorkerConfig,
+    host: Host,
+    kind: "wake" | "rest" | "move",
+    tree: string,
+    dst: string = "",
+    nowOverride: i64 = 0,
+    readWorks: Option<() => Option<Vec<WorkItem>>> = undefined,
+    readMeters: Option<(now: i64) => Vec<Meter>> = undefined,
+    readSessions: Option<(now: i64) => Vec<WorkerSession>> = undefined,
+    safety: Option<(dir: string) => Safety> = undefined,
+    readProcesses: () => Vec<Proc> = readProcs,
+    moveWaitMs: i64 = 60000,
+    probeTimeoutMs: i64 = PROBE_TIMEOUT_MS,
+): WorkerActionResult throws string {
+    const now = nowOverride > 0 ? nowOverride : sys.time();
+    let cs = loadCrewState(statePath);
+    let worksTask: Option<Task.Task<Option<Vec<WorkItem>>>> = Option.none();
+    if (kind !== "rest") {
+        worksTask = Option.some(Task.spawn((): Option<Vec<WorkItem>> =>
+            readWorks !== undefined ? readWorks!() : openWorks(cfg, 2500).open()));
+    }
+    let metersTask: Option<Task.Task<Vec<Meter>>> = Option.none();
+    let sessionsTask: Option<Task.Task<Vec<WorkerSession>>> = Option.none();
+    const keptMeters = cs.lastMeters ?? [];
+    if (kind === "wake") {
+        metersTask = Option.some(Task.spawn((): Vec<Meter> =>
+            readMeters !== undefined ? readMeters!(now) : collectMeters(cfg.accounts, now, meterProbeTimeoutMsFor(probeTimeoutMs))));
+        const singleCfg: CrewConfig = { ...cfg, workers: [wc] };
+        sessionsTask = Option.some(Task.spawn((): Vec<WorkerSession> =>
+            boundedProbe(probeTimeoutMs, () => readSessions !== undefined ? readSessions!(now)
+                : latestSessionsByWorker(singleCfg, now, "", "", workerEngineHints(singleCfg, cs), sessionsCachePathFor(statePath), false), () => [])));
+    }
+    const initialRec = cs.terminals.find(t => t.tree === tree);
+    const initialSpent = (cs.spent ?? []).find(s => s.tree === tree);
+    const recs = observeWorker(cfg, cs, host, tree, probeTimeoutMs, now);
+    const rec = recs.find(r => r.tree === tree);
+    // Keep any prior handle's spent memory until after executeAct so replaceWindow can recognize a superseded spent handle, then prune below.
+    cs = syncAdoptedWorkerState(cs, tree, initialRec, rec, recs, false);
+    const home = cs.state.homes.find(h => h.tree === tree);
+    const from = rec !== undefined && rec!.engine !== "" ? rec!.engine : (home !== undefined ? home.engine : wc.worker.engine);
+    const items = worksTask !== undefined ? (Task.join(worksTask!)! ?? cs.lastWorks ?? []) : [];
+    const wakeMeters: Vec<Meter> = kind === "wake" ? mergeLastMeters(Task.join(metersTask!)!, keptMeters) : [];
+    const wakeSessions: Vec<WorkerSession> = sessionsTask !== undefined ? Task.join(sessionsTask!)! : [];
+    let actKind = kind;
+    let targetEngine = kind === "move" ? dst : from;
+    let actWhy = "manual command";
+    if (kind === "wake") {
+        let liveSpent = rec !== undefined && (cs.spent ?? []).some(s => s.tree === tree && s.handle === rec!.handle && s.until > now);
+        if (!liveSpent && rec !== undefined) {
+            const snap = host.screen(rec!.handle);
+            const ec = cfg.engines.find(e => e.engine.name === rec!.engine);
+            const agent = ec !== undefined ? agentIn(cfg, ec!.engine.agent) : undefined;
+            if (snap.alive && snap.rendered && (Agents.isSpentMenu(snap.text) || (agent !== undefined && Agents.screenState(agent!, snap.text) === "spent"))) {
+                liveSpent = true;
+                if (Agents.isSpentMenu(snap.text)) void host.send(rec!.handle, "\u001b", false);
+                const until = spentUntil(cfg, wakeMeters, rec!.engine, now);
+                const nextSpent = [...(cs.spent ?? []).filter(s => s.tree !== tree && s.until > now), { tree, handle: rec!.handle, engine: rec!.engine, until }];
+                cs = { ...cs, spent: nextSpent };
+            }
+        }
+        const picked = pickWakeEngine(cfg, wc, from, wakeMeters, now, liveSpent, home?.chosen ?? "");
+        if (!picked.ok) {
+            if (liveSpent) saveCrewState(statePath, cs);
+            appendLog(logPathFor(statePath), now, [`manual SKIP ${picked.note}`]);
+            return { ok: false, note: picked.note };
+        }
+        targetEngine = picked.engine;
+        if (picked.engine !== from) {
+            actKind = "move";
+            actWhy = `manual wake: ${picked.note}`;
+        }
+    }
+    const baseAct: Act = { kind: actKind, tree, from, engine: targetEngine, why: actWhy };
+    const overAct = kind === "wake" ? annotateOverCapAct(cfg, cs, rec, wakeSessions, baseAct) : baseAct;
+    const act = kind === "wake" && isRecordFrozenBusy(cfg, host, cs, rec, now, probeTimeoutMs, moveWaitMs > 5000 ? 300 : 0)
+        ? { ...overAct, staleStill: true } : overAct;
+    const done = executeAct(
+        cfg, host, cs, act, titleForWorker(items, tree, wc.worker.role), now,
+        moveWaitMs, safety, probeTimeoutMs, shimDirFor(statePath), wakeMeters, readProcesses,
+    );
+    const finalRec = done.crewState.terminals.find(t => t.tree === tree);
+    const prunedSpent = finalRec !== undefined
+        ? (done.crewState.spent ?? []).filter(s => s.tree !== tree || s.handle === finalRec!.handle)
+        : (done.crewState.spent ?? []);
+    const moved = done.crewState.state;
+    const homes = kind === "move" && done.ok
+        ? moved.homes.map((h): Home => h.tree === tree ? { ...h, chosen: dst } : h) : moved.homes;
+    const finalCs = { ...done.crewState, spent: prunedSpent, state: { ...moved, homes } };
+    const nextSpent = prunedSpent.find(s => s.tree === tree);
+    const spentUpdated = initialSpent?.handle !== nextSpent?.handle || initialSpent?.until !== nextSpent?.until;
+    const terminalsChanged = initialRec?.handle !== finalRec?.handle || initialRec?.engine !== finalRec?.engine;
+    if (done.ok || spentUpdated || terminalsChanged) {
+        saveCrewState(statePath, finalCs);
+    }
+    appendLog(logPathFor(statePath), now, [`manual ${done.ok ? done.note : `SKIP ${done.note}`}`]);
+    return { ok: done.ok, note: done.note };
+}
+
+function runWorkerActionChecked(
+    config: CrewConfig,
+    statePath: string,
+    kind: "wake" | "rest" | "move",
+    tree: string,
+    dst: string,
+    waitMs: i64,
+    moveWaitMs: i64,
+    probeTimeoutMs: i64,
+    readWorks: Option<() => Option<Vec<WorkItem>>> = undefined,
+    readMeters: Option<(now: i64) => Vec<Meter>> = undefined,
+    readSessions: Option<(now: i64) => Vec<WorkerSession>> = undefined,
+): string throws string {
+    requireKnownHost(config);
+    const wc = workerOf(config, tree);
+    requireKnownAgent(config, wc, dst);
+    const res = Local.withLock(lockPathFor(statePath), (): WorkerActionResult throws string => {
+        const cs = loadCrewState(statePath);
+        requireKnownAgent(config, wc, cs.terminals.find(t => t.tree === tree)?.engine ?? "");
+        const host = buildCrewHost(config, [wc.dir], Option.some(cs));
+        return runWorkerActionLocked(statePath, config, wc, host, kind, tree, dst, 0, readWorks, readMeters, readSessions, undefined, readProcs, moveWaitMs, probeTimeoutMs);
+    }, waitMs);
+    if (!res.ok) throw res.note;
+    return res.note;
+}
+
+/** Wakes or starts worker TREE under the crew state lock, matching `vok crew wake TREE`. */
+export function wakeWorker(
+    config: CrewConfig,
+    statePath: string,
+    tree: string,
+    waitMs: i64 = -1,
+    moveWaitMs: i64 = 60000,
+    probeTimeoutMs: i64 = PROBE_TIMEOUT_MS,
+    readWorks: Option<() => Option<Vec<WorkItem>>> = undefined,
+    readMeters: Option<(now: i64) => Vec<Meter>> = undefined,
+    readSessions: Option<(now: i64) => Vec<WorkerSession>> = undefined,
+): string throws string {
+    return runWorkerActionChecked(config, statePath, "wake", tree, "", waitMs, moveWaitMs, probeTimeoutMs, readWorks, readMeters, readSessions);
+}
+
+/** Sends the rest instruction to worker TREE and records `restedAt` under the crew state lock, matching `vok crew rest TREE`. */
+export function restWorker(
+    config: CrewConfig,
+    statePath: string,
+    tree: string,
+    waitMs: i64 = -1,
+    probeTimeoutMs: i64 = PROBE_TIMEOUT_MS,
+): string throws string {
+    return runWorkerActionChecked(config, statePath, "rest", tree, "", waitMs, 60000, probeTimeoutMs);
+}
+
+/** Safely moves worker TREE to ENGINE under the crew state lock, matching `vok crew move TREE ENGINE`. */
+export function moveWorker(
+    config: CrewConfig,
+    statePath: string,
+    tree: string,
+    engine: string,
+    waitMs: i64 = -1,
+    moveWaitMs: i64 = 60000,
+    probeTimeoutMs: i64 = PROBE_TIMEOUT_MS,
+): string throws string {
+    if (engine.trim() === "") throw "target engine is required";
+    return runWorkerActionChecked(config, statePath, "move", tree, engine.trim(), waitMs, moveWaitMs, probeTimeoutMs);
 }
 
 /** Result of assigning another account to one worker. */
