@@ -25,3 +25,12 @@ class Sub extends ProxiedBase {
 const s = new Sub(10, "hi");
 console.log(s.getVal(), s.extra, s instanceof Sub, s instanceof Base);
 console.log(log.join("|"));
+
+for (const badProto of [Symbol(), 1n]) {
+  try {
+    class Bad extends new Proxy(function () {}, { get(t, k) { return k === "prototype" ? badProto : t[k]; } }) {}
+    console.log("badProto-miss", typeof badProto);
+  } catch (e) {
+    console.log("badProto:", typeof badProto, e instanceof TypeError);
+  }
+}

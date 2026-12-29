@@ -14,3 +14,13 @@ console.log(replaced, re.calls);
 const re2 = new CountingRegExp("[a-z]+", "g");
 const matched = "a1b22c333".match(re2);
 console.log(matched.join(","), re2.calls);
+
+const re3 = /(a)(b)/;
+re3.exec = () => { const r = ["ab", "X", "Y"]; r.index = 0; return r; };
+console.log("ab".replace(re3, "$1-$2"));
+
+const re4 = new CountingRegExp("", "gu");
+console.log("😀".match(re4).length);
+
+const re5 = new CountingRegExp("(?<k>a)", "g");
+console.log("ab".replace(re5, "[$<k>]"));

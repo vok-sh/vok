@@ -22,3 +22,6 @@ console.log('utf16le', s2, s2 === 'A😀Z');
 // hex
 const hex = new StringDecoder('hex');
 console.log('hex', hex.write(Buffer.from([0xde, 0xad])) + hex.end(Buffer.from([0xbe, 0xef])));
+
+const u16odd = new StringDecoder('utf16le');
+console.log('u16odd:', JSON.stringify(u16odd.write(Buffer.from([0x3D, 0xD8, 0x41]))), JSON.stringify(u16odd.end()));

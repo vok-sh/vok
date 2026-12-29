@@ -15,3 +15,13 @@ const p = new Proxy({ a: 1 }, {
 });
 p.b = 2;
 console.log(log.join(","));
+
+const target2 = Object.defineProperty({}, "x", { value: 1, writable: false, configurable: true });
+const defLog = [];
+const p2 = new Proxy(target2, { defineProperty(t, k, d) { defLog.push(k); return true; } });
+console.log("readonly:", Reflect.set({}, "x", 2, p2), defLog.join(","));
+
+const target3 = Object.defineProperty({}, "y", { get() { return 1; }, configurable: true });
+const defLog3 = [];
+const p3 = new Proxy(target3, { defineProperty(t, k, d) { defLog3.push(k); return true; } });
+console.log("accessor:", Reflect.set({}, "y", 2, p3), defLog3.join(","));

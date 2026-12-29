@@ -10,6 +10,9 @@ const r = cp.spawnSync('/bin/echo', ['sync-to-fd'], { stdio: ['ignore', fd1, 'ig
 fs.closeSync(fd1);
 console.log('sync', r.status, fs.readFileSync(f1, 'utf8').trim());
 
+const bad = cp.spawnSync('/bin/true', [], { stdio: ['ignore', 99999, 'ignore'] });
+console.log('badfd', bad.error && bad.error.code, bad.status);
+
 const f2 = path.join(d, 'async.txt');
 const fd2 = fs.openSync(f2, 'w');
 const child = cp.spawn('/bin/echo', ['async-to-fd'], { stdio: ['ignore', fd2, 'ignore'] });
