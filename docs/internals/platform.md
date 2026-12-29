@@ -70,5 +70,6 @@ The table below is generated and verified by `bin/vok structure --doc` from `str
 | `Local state` | `sdk/core/local.vok` | User home and XDG/platform app folders, atomic mode-0600 private files, verified mode-0700 state directories, OS flock locks, and owner-tokened directory locks with process-identity dead-owner detection | `userHome`, `userFolder`, `writePrivateFile`, `openPrivateDir`, `readPrivateFile`, `OwnerLease`, `selfOwnerLease`, `parseOwnerLease`, `isOwnerLeaseDead`, `acquireDirLock`, `releaseDirLock` |
 | `Bounded cache` | `sdk/core/cache.vok` | Bounded in-memory key-value map caches with optional TTL expiry, expired pruning before oldest-entry eviction, and predicate invalidation | `BoundedCache` |
 | `Random hex` | `sdk/core/crypto/provider.vok`, `sdk/core/crypto.vok` | Cryptographically random lowercase hexadecimal tokens from the OS CSPRNG (panicking and fallible forms) | `randHex`, `randomHex`, `tryRandomHex` |
+| `Control characters` | `sdk/core/text.vok` | Detection of ASCII C0, DEL, UTF-8 C1 (U+0080..U+009F), and optional space control characters | `hasControlChars`, `hasControlBytes` |
 
 <!-- /structure:concepts -->
