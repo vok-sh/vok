@@ -721,6 +721,168 @@ const JIT_PENDING_BYTES: i64 = 4194304;
 export type Parts = {objects: Vec<string>; links: Vec<string>; globals: string; pending: Vec<PartCompile>;};
 /** A file that partObjects cannot read, as the failure of a step that ran: its message on stderr. */
 export function failedRead(e: IoError): Ran { return { code: 1, out: "", err: e.message() }; }
+/** Clang compile flags for split IR units at OPTIMIZATION for TRIPLE. */
+function partCompileFlags(
+    triple: string, optimization: string, release: bool, sized: bool, batched: bool,
+    hasLibrary: bool, backendFlags: Vec<string>
+): Vec<string> {
+    let compile = [optimization];
+    // A Wasm module is fetched before it runs, so releaseFlagsFor returns none for it.
+    if (release) { for (const flag of releaseFlagsFor(triple)) { compile.push(flag); } }
+    if (sized && !triple.startsWith("wasm")) {
+        compile.push("-fno-addrsig");
+        if ((setting("VOK_LTO") ?? "") === "thin") { compile.push("-flto=thin"); }
+    }
+    for (const flag of backendFlags) { compile.push(flag); }
+    if (triple.startsWith("aarch64") && triple.includes("linux")) { compile.push("-mno-outline-atomics"); }
+    // Keep sections separate so that the final ELF/Mach-O/PE link can collect unused code and data.
+    if (
+        batched
+            || hasLibrary
+            || ((release || sized) && (triple.includes("-linux") || triple.includes("-windows") || triple.includes("-mingw")))
+    ) {
+        if (!compile.includes("-ffunction-sections")) { compile.push("-ffunction-sections"); }
+        if (!compile.includes("-fdata-sections")) { compile.push("-fdata-sections"); }
+    }
+    for (const flag of ["-w", "-c", "-x", "ir"]) { compile.push(flag); }
+    return compile;
+}
+/** Resolve keyed units for a live build without a packed unit index. */
+function resolveLegacyKeys(
+    env: Env, keys: Vec<string>, work: string, held: Map<string, bytes>,
+    unitToolchain: string, level: string, machO: bool, jit: bool, library: Option<LibraryUnits>,
+    objects: mut Vec<string>, keyedUnits: mut Set<string>,
+    linked: mut Vec<PartCompile>, linkedIrs: mut Set<string>, signed: mut Vec<string>
+): Set<string> throws Ran {
+    const fetched = fetchLegacyKeys(env, keys, work, held, unitToolchain, level, machO, jit);
+    for (const line of keys) {
+        const words = line.split(" "); const unit = `${work}/unit-${words[2]}.ll`;
+        const object = `${env.cache}/units/k${words[3]}-${unitToolchain}${level}.o`;
+        const data = held.get(unit);
+        // A unit that the library's build reads is a part by its bytes (LibraryUnits): the loop below takes it.
+        if (library !== undefined && data !== undefined && library.read(data)) { continue; }
+        objects.push(object);
+        let localPresent = filled(object) && (!machO || validMachOObject(object));
+        if (!localPresent && machO && sys.exists(object)) { remove(object); remove(`${object}.sha256`); }
+        const present = localPresent
+            || (!jit && sharedFile(`units/${Path.basename(object)}`, `units/${Path.basename(object)}`, object));
+        // Every emitted unit is compiled as a part by its IR bytes, for the linker and for the JIT, and the name of its
+        // key is a hard link to that object (below): a change of the compiler, the SDK or the runtime interface that
+        // leaves a unit's IR as it was compiles nothing. The JIT's units were kept by their keys alone: each compiler
+        // change compiled every unit of every test again, and 4 of 5 objects had the old bytes (2026-12-24).
+        if (!present && data !== undefined) {
+            try { sys.replaceFile(`${object}.needs`, utf8(unitNeeds(data)), false); }
+            catch (e: IoError) { throw { code: 1, out: "", err: `vok: ${e.message()}\n` }; }
+            linked.push({ir: unit, object: object}); linkedIrs.add(unit);
+            if (library === undefined) { signed.push(object); }
+            continue;
+        }
+        if (data !== undefined) { keyedUnits.add(unit); }
+        if (present) {
+            touch(object);
+            if (data !== undefined && !filled(`${object}.needs`)) {
+                try { sys.replaceFile(`${object}.needs`, utf8(unitNeeds(data)), false); }
+                catch (e: IoError) { throw { code: 1, out: "", err: `vok: ${e.message()}\n` }; }
+            }
+            continue;
+        }
+        // The compiler left it out, and it is neither here nor on a trusted machine.
+        throw { code: 1, out: "", err: `vok: unit ${words[2]} (${words[3]}) is neither emitted nor compiled\n` };
+    }
+    return fetched;
+}
+/** Hash unkeyed units and queue compile commands for cache misses. */
+function planUnkeyedUnits(
+    env: Env, backend: PartBackend, optimization: string, compile: Vec<string>, machO: bool, jit: bool,
+    parts: Vec<string>, held: Map<string, bytes>, keyedUnits: Set<string>, linkedIrs: Set<string>,
+    objects: mut Vec<string>, objectOf: mut Map<string, string>,
+    pending: mut Vec<PartCompile>, jitted: mut Vec<ToolCommand>,
+    commands: mut Vec<ToolCommand>, irBytes: mut Map<string, i64>
+): void throws Ran {
+    const partPrefix = utf8(`${backend.key}\n${placedFlags(env, compile)}\n`);
+    let unkeyedParts: Vec<string> = [];
+    let unkeyedData: Vec<bytes> = [];
+    for (const part of parts) {
+        if (keyedUnits.has(part)) { continue; }
+        unkeyedParts.push(part);
+        unkeyedData.push(held.get(part)!);
+    }
+    let partKeys: Vec<string> = [];
+    if (unkeyedData.length > 1 && backend.jobs > 1) {
+        const unkeyed = unkeyedData;
+        partKeys = Task.parallel(unkeyed.length, (i): string => {
+            let partHash = new Sha256();
+            partHash.update(partPrefix);
+            partHash.update(unkeyed[i]);
+            return hexEncode(partHash.digest()).byteSlice(0, 40);
+        });
+    } else {
+        for (const data of unkeyedData) {
+            let partHash = new Sha256();
+            partHash.update(partPrefix);
+            partHash.update(data);
+            partKeys.push(hexEncode(partHash.digest()).byteSlice(0, 40));
+        }
+    }
+    for (const idx of range(0, unkeyedParts.length)) {
+        const part = unkeyedParts[idx];
+        const data = unkeyedData[idx];
+        const key = partKeys[idx];
+        const object = `${env.cache}/units/${key}${optimization}-${backend.suffix}.o`;
+        // A library's keyed unit is in the list under its key's name already.
+        if (!linkedIrs.has(part)) { objects.push(object); }
+        objectOf.set(part, object);
+        if (filled(object) && (!machO || validMachOObject(object))) { touch(object); } else {
+            if (machO && sys.exists(object)) { remove(object); remove(`${object}.sha256`); }
+            writePath(part, data);
+            const temporary = staged(object);
+            let args: Vec<string>= [];
+            for (const flag of compile) { args.push(flag); }
+            for (const flag of [part, "-o", `${temporary}.tmp`]) { args.push(flag); }
+            const command: ToolCommand = {
+                program: backend.clang, output: temporary, destination: object, args: args, cwd: ""
+            };
+            if (jit) {
+                pending.push({ir: part, object: object});
+                jitted.push(command);
+            } else {
+                commands.push(command);
+            }
+            irBytes.set(object, data.length);
+        }
+    }
+}
+/** Promote oversized JIT batches to parallel clang compiles and persist remaining pending IR files. */
+function stageJitPending(
+    jitLink: Option<i64>, objectCount: i64, irBytes: Map<string, i64>,
+    jitted: Vec<ToolCommand>, given: Vec<PartCompile>, commands: mut Vec<ToolCommand>
+): Vec<PartCompile> throws Ran {
+    let pending = given;
+    let bytes: i64 = 0; for (const unit of pending) { bytes += irBytes.get(unit.object) ?? 0; }
+    // More units than cores also go here: the host compiles one after another, the cores compile a round at once,
+    // and the store may hold them. A first run of a game on a desktop compiled its misses in the host, silent for
+    // minutes (2026-11-18). Large standalone programs (jitLink) link all objects into one ELF .so once instead of
+    // paying RuntimeDyld relocation on every launch.
+    if (
+        bytes > JIT_PENDING_BYTES
+            || pending.length > slotCores()
+            || (jitLink !== undefined && objectCount >= jitLink)
+    ) {
+        for (const command of jitted) { commands.push(command); } pending = [];
+    }
+    // Manifests outlive a test or live build. Misses belong beside their keyed objects in the unit store.
+    let stored: Vec<PartCompile> = [];
+    for (const unit of pending) {
+        const storedIr = `${unit.object}.ll`;
+        if (!sys.exists(storedIr)) {
+            const irData = sys.readFile(unit.ir).mapErr(failedRead);
+            try { sys.replaceFile(storedIr, irData, false); }
+            catch (e: IoError) { throw { code: 1, out: "", err: `vok: ${e.message()}\n` }; }
+        }
+        touch(storedIr); stored.push({ir: storedIr, object: unit.object});
+    }
+    return stored;
+}
 /** The one way IR becomes cached objects (programs, SDK modules, library units, toolchain programs, live
  * generations): the compiler's units (split.vok: `; vok-unit: N`, each function by its name, and the base and data
  * units), each compiled at OPTIMIZATION once and kept in the units store by its bytes and flags. An edit keeps every
@@ -793,25 +955,7 @@ export function partObjects(env: Env, request: PartRequest): Parts throws Ran {
     }
     module = b"";
     notes = undefined;
-    let compile = [optimization];
-    // A Wasm module is fetched before it runs, so releaseFlagsFor returns none for it.
-    if (release) { for (const flag of releaseFlagsFor(triple)) { compile.push(flag); } }
-    if (sized && !triple.startsWith("wasm")) {
-        compile.push("-fno-addrsig");
-        if ((setting("VOK_LTO") ?? "") === "thin") { compile.push("-flto=thin"); }
-    }
-    for (const flag of backend.flags) { compile.push(flag); }
-    if (triple.startsWith("aarch64") && triple.includes("linux")) { compile.push("-mno-outline-atomics"); }
-    // Keep sections separate so that the final ELF/Mach-O/PE link can collect unused code and data.
-    if (
-        batched
-            || library !== undefined
-            || (optimized && (triple.includes("-linux") || triple.includes("-windows") || triple.includes("-mingw")))
-    ) {
-        if (!compile.includes("-ffunction-sections")) { compile.push("-ffunction-sections"); }
-        if (!compile.includes("-fdata-sections")) { compile.push("-fdata-sections"); }
-    }
-    for (const flag of ["-w", "-c", "-x", "ir"]) { compile.push(flag); }
+    const compile = partCompileFlags(triple, optimization, release, sized, batched, library !== undefined, backend.flags);
     let objects: Vec<string>= []; let commands: Vec<ToolCommand>= []; makeFolders(`${env.cache}/units`);
     let irBytes = new Map<string, i64>();
     // A live generation's keyed unit is the object of its key: from this store, a trusted machine's
@@ -824,7 +968,7 @@ export function partObjects(env: Env, request: PartRequest): Parts throws Ran {
     // Keyed units this host lacks come from the build store before any is compiled: one the compiler left out is
     // compiled nowhere else.
     const machO = isMachOTarget(triple, compile);
-    const level = partLevel(env, optimization, jit); let unitToolchain = ""; let fetched = new Set<string>();
+    const level = partLevel(env, optimization, jit); let fetched = new Set<string>();
     const indexPath = request.indexPath ?? "";
     const packedIndex = live && indexPath !== "" && (library !== undefined || usePackedUnitIndex());
     let nextIndex = new Map<string, UnitIndexEntry>();
@@ -835,129 +979,24 @@ export function partObjects(env: Env, request: PartRequest): Parts throws Ran {
             objects, keyedUnits, nextIndex, indexedEmitted
         );
     } else if (live) {
-        unitToolchain = library !== undefined ? library.tag : liveUnitToolchain(env);
-        fetched = fetchLegacyKeys(env, keys, work, held, unitToolchain, level, machO, jit);
-        for (const line of keys) {
-            const words = line.split(" "); const unit = `${work}/unit-${words[2]}.ll`;
-            const object = `${env.cache}/units/k${words[3]}-${unitToolchain}${level}.o`;
-            const data = held.get(unit);
-            // A unit that the library's build reads is a part by its bytes (LibraryUnits): the loop below takes it.
-            if (library !== undefined && data !== undefined && library.read(data)) { continue; }
-            objects.push(object);
-            let localPresent = filled(object) && (!machO || validMachOObject(object));
-            if (!localPresent && machO && sys.exists(object)) { remove(object); remove(`${object}.sha256`); }
-            const present = localPresent
-                || (!jit && sharedFile(`units/${Path.basename(object)}`, `units/${Path.basename(object)}`, object));
-            // Every emitted unit is compiled as a part by its IR bytes, for the linker and for the JIT, and the name of its
-            // key is a hard link to that object (below): a change of the compiler, the SDK or the runtime interface that
-            // leaves a unit's IR as it was compiles nothing. The JIT's units were kept by their keys alone: each compiler
-            // change compiled every unit of every test again, and 4 of 5 objects had the old bytes (2026-12-24).
-            if (!present && data !== undefined) {
-                try { sys.replaceFile(`${object}.needs`, utf8(unitNeeds(data)), false); }
-                catch (e: IoError) { throw { code: 1, out: "", err: `vok: ${e.message()}\n` }; }
-                linked.push({ir: unit, object: object}); linkedIrs.add(unit);
-                if (library === undefined) { signed.push(object); }
-                continue;
-            }
-            if (data !== undefined) { keyedUnits.add(unit); }
-            if (present) {
-                touch(object);
-                if (data !== undefined && !filled(`${object}.needs`)) {
-                    try { sys.replaceFile(`${object}.needs`, utf8(unitNeeds(data)), false); }
-                    catch (e: IoError) { throw { code: 1, out: "", err: `vok: ${e.message()}\n` }; }
-                }
-                continue;
-            }
-            // The compiler left it out, and it is neither here nor on a trusted machine.
-            throw { code: 1, out: "", err: `vok: unit ${words[2]} (${words[3]}) is neither emitted nor compiled\n` };
-        }
+        const unitToolchain = library !== undefined ? library.tag : liveUnitToolchain(env);
+        fetched = resolveLegacyKeys(
+            env, keys, work, held, unitToolchain, level, machO, jit, library,
+            objects, keyedUnits, linked, linkedIrs, signed
+        );
     }
     if (parts.length === 0 && objects.length === 0) {
         throw { code: 1, out: "", err: `vok: split ${source} gave no units\n` };
     }
     let objectOf = new Map<string, string>();
-    const partPrefix = utf8(`${backend.key}\n${placedFlags(env, compile)}\n`);
-    let unkeyedParts: Vec<string> = [];
-    let unkeyedData: Vec<bytes> = [];
-    for (const part of parts) {
-        if (keyedUnits.has(part)) { continue; }
-        unkeyedParts.push(part);
-        unkeyedData.push(held.get(part)!);
-    }
-    let partKeys: Vec<string> = [];
-    if (unkeyedData.length > 1 && backend.jobs > 1) {
-        const unkeyed = unkeyedData;
-        partKeys = Task.parallel(unkeyed.length, (i): string => {
-            let partHash = new Sha256();
-            partHash.update(partPrefix);
-            partHash.update(unkeyed[i]);
-            return hexEncode(partHash.digest()).byteSlice(0, 40);
-        });
-    } else {
-        for (const data of unkeyedData) {
-            let partHash = new Sha256();
-            partHash.update(partPrefix);
-            partHash.update(data);
-            partKeys.push(hexEncode(partHash.digest()).byteSlice(0, 40));
-        }
-    }
-    for (const idx of range(0, unkeyedParts.length)) {
-        const part = unkeyedParts[idx];
-        const data = unkeyedData[idx];
-        const key = partKeys[idx];
-        const object = `${env.cache}/units/${key}${optimization}-${backend.suffix}.o`;
-        // A library's keyed unit is in the list under its key's name already.
-        if (!linkedIrs.has(part)) { objects.push(object); }
-        objectOf.set(part, object);
-        if (filled(object) && (!machO || validMachOObject(object))) { touch(object); } else {
-            if (machO && sys.exists(object)) { remove(object); remove(`${object}.sha256`); }
-            writePath(part, data);
-            const temporary = staged(object);
-            let args: Vec<string>= [];
-            for (const flag of compile) { args.push(flag); }
-            for (const flag of [part, "-o", `${temporary}.tmp`]) { args.push(flag); }
-            const command: ToolCommand = {
-                program: backend.clang, output: temporary, destination: object, args: args, cwd: ""
-            };
-            if (jit) {
-                pending.push({ir: part, object: object});
-                jitted.push(command);
-            } else {
-                commands.push(command);
-            }
-            irBytes.set(object, data.length);
-        }
-    }
+    planUnkeyedUnits(
+        env, backend, optimization, compile, machO, jit, parts, held, keyedUnits, linkedIrs,
+        objects, objectOf, pending, jitted, commands, irBytes
+    );
     // The JIT compiles in its host, one unit after another, while the program's time runs: right for an edit's few units,
     // not for a cold generation's. Golden cases of ai/ timed out (20 s) compiling the library's units on a fresh host
     // (2026-11-16). Past JIT_PENDING_BYTES they are compiled here, on every core and through the store, as for native.
-    if (jit) {
-        let bytes: i64 = 0; for (const unit of pending) { bytes += irBytes.get(unit.object) ?? 0; }
-        // More units than cores also go here: the host compiles one after another, the cores compile a round at once,
-        // and the store may hold them. A first run of a game on a desktop compiled its misses in the host, silent for
-        // minutes (2026-11-18). Large standalone programs (jitLink) link all objects into one ELF .so once instead of
-        // paying RuntimeDyld relocation on every launch.
-        const linkAt = request.jitLink;
-        if (
-            bytes > JIT_PENDING_BYTES
-                || pending.length > slotCores()
-                || (linkAt !== undefined && objects.length >= linkAt)
-        ) {
-            for (const command of jitted) { commands.push(command); } pending = [];
-        }
-        // Manifests outlive a test or live build. Misses belong beside their keyed objects in the unit store.
-        let stored: Vec<PartCompile> = [];
-        for (const unit of pending) {
-            const storedIr = `${unit.object}.ll`;
-            if (!sys.exists(storedIr)) {
-                const irData = sys.readFile(unit.ir).mapErr(failedRead);
-                try { sys.replaceFile(storedIr, irData, false); }
-                catch (e: IoError) { throw { code: 1, out: "", err: `vok: ${e.message()}\n` }; }
-            }
-            touch(storedIr); stored.push({ir: storedIr, object: unit.object});
-        }
-        pending = stored;
-    }
+    if (jit) { pending = stageJitPending(request.jitLink, objects.length, irBytes, jitted, pending, commands); }
     // What another host compiled is fetched from the build store first (storeFetch), and what is compiled here is sent.
     // A live edit's few units are its own: no host has them, and none will want them. The store's fetch and send were
     // 400 ms of a 1 s edit of a 100,000-line program (2026-10-22); a live build uses it only for more than four rounds
