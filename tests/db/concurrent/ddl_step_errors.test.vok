@@ -1,0 +1,219 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Boundary, privilege, error, and GC regression tests for stepped DDL table reloads
+// (split from tests/db/concurrent/ddl_step.test.vok).
+import * as Task from "vok/task";
+import {describe, it, expect} from "vok/test";
+import {scratch} from "@vok/tools/harness";
+import {defaultOptions, serveUntilStopped} from "../../../db/server/server.vok";
+import {DiskLink} from "../../../db/server/actor.vok";
+import {resourcePolicy} from "../../../storage/disk.vok";
+import {syncGate, armGate, waitGate, releaseGate} from "../disk.vok";
+import {connectTo, cells, rawQuery, rawRead, startedWith} from "../pg.vok";
+import {
+    GatedLink,
+    startedWithPolicy,
+    sessionAt,
+    sessionAs,
+    sendQuery,
+    sendCancel,
+    sendExtendedExec,
+    checkCtasSealBoundary
+} from "./ddl_step_shared.vok";
+
+describe("stepped DDL table reloads boundaries, privileges, and GC", () => {
+    it("handles disconnect, cancel, and timeout before, during, and after the CTAS WAL seal and cleans up aborted ADD COLUMN sequence", () => {
+        checkCtasSealBoundary("disconnect", "before");
+        checkCtasSealBoundary("disconnect", "during");
+        checkCtasSealBoundary("disconnect", "after");
+        checkCtasSealBoundary("cancel", "before");
+        checkCtasSealBoundary("cancel", "during");
+        checkCtasSealBoundary("cancel", "after");
+        checkCtasSealBoundary("timeout", "before");
+        checkCtasSealBoundary("timeout", "during");
+        checkCtasSealBoundary("timeout", "after");
+
+        // Cancel ALTER TABLE ADD COLUMN SERIAL before seal: drops spare table AND made sequence cleanly.
+        const at = scratch();
+        const beforeSeal = syncGate();
+        const duringSeal = syncGate();
+        const afterSeal = syncGate();
+        const link: DiskLink = { beforeSeal, duringSeal, afterSeal } satisfies GatedLink;
+        const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: true, disk: link });
+        try {
+            const port = s.port;
+            const setup = connectTo(port);
+            cells(setup, "CREATE TABLE t(id bigint primary key, v bigint not null)", []);
+            cells(setup, "INSERT INTO t SELECT g, g FROM generate_series(1, 100000) g", []);
+            cells(setup, "CHECKPOINT", []);
+            setup.dispose();
+
+            let writer = sessionAt(port);
+            writer.raw.st.timeout(15000)!;
+            armGate(beforeSeal);
+            sendQuery(writer.raw, "ALTER TABLE t ADD COLUMN s serial");
+            expect(waitGate(beforeSeal)).toBe(true);
+            sendCancel(port, writer.key);
+            Task.sleep(30);
+            releaseGate(beforeSeal);
+            expect(rawRead(writer.raw)).toBe("E 57014\nZ\n");
+            writer.raw.st.dispose();
+
+            const check = connectTo(port);
+            expect(cells(check, "SELECT count(*) FROM pg_class WHERE relname LIKE '%reload%'", [])).toBe("0\n");
+            expect(cells(check, "SELECT count(*) FROM pg_class WHERE relname = 't_s_seq'", [])).toBe("0\n");
+            expect(cells(check, "SELECT count(*) FROM t", [])).toBe("100000\n");
+            // Subsequent ADD COLUMN with the same name succeeds because the sequence was cleaned up.
+            cells(check, "ALTER TABLE t ADD COLUMN s serial", []);
+            expect(cells(check, "SELECT min(s), max(s) FROM t", [])).toBe("1|100000\n");
+            check.dispose();
+        } finally {
+            releaseGate(beforeSeal);
+            releaseGate(duringSeal);
+            releaseGate(afterSeal);
+            Task.cancel(s.task);
+            Task.ended(s.task);
+        }
+    });
+
+    it("enforces privileges, read-only mode, small CTAS skip, extended protocol, mid-load errors, and 23505 cleanup", () => {
+        const at = scratch();
+        const s = startedWithPolicy(
+            { ...defaultOptions(at.path), threads: 1, synchronousCommit: false },
+            resourcePolicy(67108864, 1073741824)!
+        );
+        try {
+            const port = s.port;
+            const setup = connectTo(port);
+            cells(setup, "CREATE TABLE src(id bigint primary key, v bigint not null)", []);
+            cells(setup, "INSERT INTO src SELECT g, g FROM generate_series(1, 20000) g", []);
+            cells(setup, "CREATE TABLE big(id bigint primary key, v bigint not null)", []);
+            cells(setup, "INSERT INTO big SELECT g, g FROM generate_series(1, 100000) g", []);
+            cells(setup, "CREATE TABLE dup_pk(id bigint not null, v bigint not null)", []);
+            cells(setup, "INSERT INTO dup_pk SELECT CASE WHEN g = 65000 THEN 1 ELSE g END, g FROM generate_series(1, 70000) g", []);
+            cells(setup, "CREATE ROLE reader_only LOGIN", []);
+            cells(setup, "CREATE ROLE no_read LOGIN", []);
+            cells(setup, "GRANT SELECT ON src TO reader_only", []);
+            cells(setup, "GRANT CREATE ON SCHEMA public TO reader_only", []);
+            cells(setup, "GRANT CREATE ON SCHEMA public TO no_read", []);
+            setup.dispose();
+
+            // 1. CTAS without SELECT on src is refused (42501) with zero leftover table.
+            let uNoRead = sessionAs(port, "no_read");
+            expect(rawQuery(uNoRead.raw, "CREATE TABLE bad_ctas AS SELECT id, v FROM src").startsWith("E 42501\n")).toBe(true);
+            uNoRead.raw.st.dispose();
+
+            // 2. Non-owner ALTER TABLE / REINDEX is refused (42501).
+            let uReader = sessionAs(port, "reader_only");
+            expect(rawQuery(uReader.raw, "ALTER TABLE big DROP COLUMN id").startsWith("E 42501\n")).toBe(true);
+
+            // 3. default_transaction_read_only = on refuses permanent CTAS (25006) but allows TEMP CTAS.
+            expect(rawQuery(uReader.raw, "SET default_transaction_read_only = on")).toBe("C SET\nZ\n");
+            expect(rawQuery(uReader.raw, "CREATE TABLE ro_ctas AS SELECT id, v FROM src").startsWith("E 25006\n")).toBe(true);
+            expect(rawQuery(uReader.raw, "CREATE TEMP TABLE ro_tmp AS SELECT id, v FROM src")).toBe("C SELECT 20000\nZ\n");
+            expect(rawQuery(uReader.raw, "SET default_transaction_read_only = off")).toBe("C SET\nZ\n");
+
+            // 4. Small CTAS skips ActiveRewrite (bulk_loads unchanged) while extended protocol large CTAS uses ActiveRewrite.
+            const statConn = connectTo(port);
+            const bulk0 = cells(statConn, "SELECT bulk_loads FROM pg_stat_vokdb", []);
+            expect(rawQuery(uReader.raw, "CREATE TABLE small_ctas AS SELECT id, v FROM src WHERE id <= 5")).toBe("C SELECT 5\nZ\n");
+            expect(cells(statConn, "SELECT bulk_loads FROM pg_stat_vokdb", [])).toBe(bulk0);
+            sendExtendedExec(uReader.raw, "CREATE TABLE ext_ctas AS SELECT id, v FROM src WHERE id > $1", "5000");
+            expect(rawRead(uReader.raw)).toBe("C SELECT 15000\nZ\n");
+            expect(cells(statConn, "SELECT bulk_loads FROM pg_stat_vokdb", []) !== bulk0).toBe(true);
+            uReader.raw.st.dispose();
+            statConn.dispose();
+
+            // 5. Mid-load expression error (division by zero past probe batch) cleans up reload table cleanly.
+            let adm = sessionAt(port);
+            adm.raw.st.timeout(30000)!;
+            expect(
+                rawQuery(adm.raw, "ALTER TABLE big ADD COLUMN bad_g bigint GENERATED ALWAYS AS (1000 / (id - 25000)) STORED")
+                    .startsWith("E 22012\n")
+            ).toBe(true);
+
+            // 6. Duplicate key during large ADD PRIMARY KEY returns 23505 and cleans up reload table cleanly.
+            expect(rawQuery(adm.raw, "ALTER TABLE dup_pk ADD PRIMARY KEY (id)").startsWith("E 23505\n")).toBe(true);
+            adm.raw.st.dispose();
+
+            const verify = connectTo(port);
+            expect(cells(verify, "SELECT count(*) FROM pg_class WHERE relname IN ('bad_ctas', 'ro_ctas')", [])).toBe("0\n");
+            expect(cells(verify, "SELECT count(*) FROM pg_class WHERE relname LIKE '%reload%'", [])).toBe("0\n");
+            expect(cells(verify, "SELECT count(*) FROM small_ctas", [])).toBe("5\n");
+            expect(cells(verify, "SELECT count(*) FROM ext_ctas", [])).toBe("15000\n");
+            expect(cells(verify, "SELECT count(*) FROM big", [])).toBe("100000\n");
+            expect(cells(verify, "SELECT count(*) FROM dup_pk", [])).toBe("70000\n");
+            verify.dispose();
+        } finally {
+            Task.cancel(s.task);
+            Task.ended(s.task);
+        }
+    });
+
+    it("leaks zero tx snapshots on clean shutdown and CHECKPOINT segment GC after stepped DDL success and error", () => {
+        const at = scratch();
+        const bound = Task.cell<i64>(0);
+        const stop = Task.cell<i64>(0);
+        const opts = { ...defaultOptions(at.path), threads: 1, synchronousCommit: false };
+        const serverTask = Task.spawn((): string => {
+            try { serveUntilStopped(opts, undefined, bound, stop); return ""; }
+            catch (err) { if (bound.load() === 0) { bound.store(-1); } return err; }
+        });
+        let stopErr = "";
+        try {
+            let ver = bound.version();
+            const startDeadline = Task.now() + 15000;
+            while (bound.load() === 0 && Task.now() < startDeadline) { ver = bound.wait(ver, 50); }
+            const port = bound.load();
+            expect(port > 0).toBe(true);
+            const c = connectTo(port);
+            try {
+                cells(c, "CREATE TABLE src(id bigint primary key, v bigint not null)", []);
+                cells(c, "INSERT INTO src SELECT g, g FROM generate_series(1, 20000) g", []);
+                cells(c, "CREATE TABLE col_t(id bigint primary key, v bigint not null)", []);
+                cells(c, "INSERT INTO col_t SELECT g, g * 2 FROM generate_series(1, 100000) g", []);
+                cells(c, "CREATE TABLE ridx_t(a bigint not null, b bigint not null, v bigint not null, PRIMARY KEY (a, b))", []);
+                cells(c, "INSERT INTO ridx_t SELECT g / 100, g % 100, g FROM generate_series(1, 20000) g", []);
+                cells(c, "CREATE TABLE probe(id bigint primary key, v bigint not null)", []);
+                cells(c, "CHECKPOINT", []);
+
+                // Success paths across CTAS, ADD COLUMN, DROP COLUMN, and REINDEX.
+                cells(c, "CREATE TABLE ctas_gc AS SELECT id, v FROM src", []);
+                cells(c, "ALTER TABLE col_t ADD COLUMN seq_c serial", []);
+                cells(c, "ALTER TABLE col_t DROP COLUMN id", []);
+                cells(c, "REINDEX TABLE ridx_t", []);
+
+                // Error path (mid-load division by zero -> dropLoadingTable).
+                expect(
+                    cells(c, "ALTER TABLE col_t ADD COLUMN bad_g bigint GENERATED ALWAYS AS (1000 / (seq_c - 25000)) STORED", [])
+                        .startsWith("error")
+                ).toBe(true);
+
+                // CHECKPOINT twice with an intervening write must garbage-collect retired segments from all
+                // reloaded/aborted tables (no pinned Engine.oldest), leaving 1 segment per live table (5).
+                cells(c, "CHECKPOINT", []);
+                cells(c, "INSERT INTO probe VALUES (1, 9)", []);
+                cells(c, "CHECKPOINT", []);
+                let segs: i64 = 0;
+                for (const e of sys.readDir(at.path)!) { if (e.name.startsWith("seg-")) { segs += 1; } }
+                expect(segs).toBe(5);
+                expect(cells(c, "SELECT count(*) FROM ctas_gc", [])).toBe("20000\n");
+                expect(cells(c, "SELECT count(*) FROM col_t", [])).toBe("100000\n");
+                expect(cells(c, "SELECT count(*) FROM ridx_t", [])).toBe("20000\n");
+                // Dropping ctas_gc + two CHECKPOINTs (first retires from MANIFEST, second sweeps retired)
+                // must immediately reclaim its segment as well (5 -> 4), proving Engine.oldest is unpinned.
+                cells(c, "DROP TABLE ctas_gc", []);
+                cells(c, "CHECKPOINT", []);
+                cells(c, "CHECKPOINT", []);
+                let segsAfterDrop: i64 = 0;
+                for (const e of sys.readDir(at.path)!) { if (e.name.startsWith("seg-")) { segsAfterDrop += 1; } }
+                expect(segsAfterDrop).toBe(4);
+            } finally { c.dispose(); }
+        } finally {
+            stop.store(1);
+            stopErr = Task.join(serverTask)!;
+        }
+        expect(stopErr).toBe("");
+    });
+});
