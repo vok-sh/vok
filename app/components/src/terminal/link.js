@@ -94,6 +94,13 @@ export class Control extends EventTarget {
   async retry() { this.failures++; await sleep(Math.min(15000, 500 * 2 ** Math.min(this.failures, 5))); if (!this.stopped && !this.ws) this.connect(); }
   /** Reconnect now (the page came back, the network did). */
   poke() { if (!this.stopped && !this.ws) { this.failures = 0; this.connect(); } }
+  /** Ask the Computer for the current session list now, or reconnect if the control socket is down. */
+  refresh() {
+    if (this.ws && this.ws.readyState === 1) {
+      try { this.ws.send(JSON.stringify({ op: "list" })); return; } catch { /* reconnect below */ }
+    }
+    this.poke();
+  }
   request(op, fields = {}, ms = 20000) {
     if (!this.ws || this.ws.readyState !== 1) return Promise.reject(new Error("not connected to the Computer"));
     const id = this.next++;

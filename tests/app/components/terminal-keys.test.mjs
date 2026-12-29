@@ -4,6 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { keyBytes, typed, Modifiers, pasteData, shellQuote, wheelBytes, dragLines, clipboardWrite, tabTitles, newSessionId } from "../../../app/components/src/terminal/keys.js";
+import { Control, NoControl } from "../../../app/components/src/terminal/link.js";
 
 test("arrows follow the program's cursor mode and carry modifiers", () => {
   assert.equal(keyBytes("ArrowUp"), "\x1b[A");
@@ -67,4 +68,24 @@ test("tabs with the same name are numbered", () => {
   const s = [{ cwd: "/home/user/api" }, { cwd: "/srv/api" }, { cwd: "/home/user", command: "bash" }, { title: "build", cwd: "/x" }];
   assert.deepEqual(tabTitles(s), ["api", "api 2", "bash", "build"]);
   assert.match(newSessionId(), /^t-[a-z0-9]{8}$/);
+});
+
+test("Control.refresh asks for the session list when open and reconnects when down", () => {
+  const ctl = new Control("wss://example.test", "desktop", null);
+  const sent = [];
+  let poked = 0;
+  ctl.poke = () => { poked += 1; };
+
+  ctl.ws = { readyState: 1, send: (msg) => sent.push(msg) };
+  ctl.open = true;
+  ctl.refresh();
+  assert.deepEqual(sent, [JSON.stringify({ op: "list" })]);
+  assert.equal(poked, 0);
+
+  ctl.ws = null;
+  ctl.open = false;
+  ctl.refresh();
+  assert.equal(poked, 1);
+
+  assert.doesNotThrow(() => new NoControl().refresh());
 });
