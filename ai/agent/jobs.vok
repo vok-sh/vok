@@ -1087,13 +1087,6 @@ function handleStart(
     // Independent per-job random token prevents prefix collisions (job-1 vs job-10) and cross-job prediction.
     const token = `vokjob-${Text.radix(sys.entropy(), 16)}-${Text.radix(sys.entropy(), 16)}`;
     const logPath = joinPath(tempDir, `${id}.log`);
-    try {
-        // Ephemeral per-job log in tempDir keeps mode 0600 + atomic rename while omitting fsync stalls inside serveTable.
-        void(sys.replaceSecret(logPath, b"", false));
-    } catch (err: IoError) {
-        void(reply.fail(`Could not create job log file: ${err.message()}`));
-        return;
-    }
     const now = Task.now();
     const initialSnap: Snapshot = {
         status: "running",
@@ -1144,19 +1137,31 @@ function runJobTask(
     requests: Task.Channel<Request>, closed: Task.Atomic, pendingStarts: Task.Atomic, pendingCell: Task.Cell<i64>,
     pendingClaimed: Task.Atomic, startReply: Task.Reply<StartedHandle, string>
 ): void {
+    const runningReleased = Task.atomic(0);
     try {
-        runJobTaskBody(cfg, entry, opts, myPid, bus, requests, closed, pendingStarts, pendingCell, pendingClaimed, startReply);
+        runJobTaskBody(
+            cfg, entry, opts, myPid, runningCount, runningReleased, bus, requests, closed,
+            pendingStarts, pendingCell, pendingClaimed, startReply
+        );
     } finally {
         releasePendingStart(pendingStarts, pendingCell, pendingClaimed);
-        void(runningCount.fetchAdd(-1));
+        if (runningReleased.compareExchange(0, 1)) { void(runningCount.fetchAdd(-1)); }
     }
 }
 
 function runJobTaskBody(
-    cfg: Config, entry: Entry, opts: StartOptions, myPid: i64, bus: WatchBus, requests: Task.Channel<Request>,
-    closed: Task.Atomic, pendingStarts: Task.Atomic, pendingCell: Task.Cell<i64>, pendingClaimed: Task.Atomic,
-    startReply: Task.Reply<StartedHandle, string>
+    cfg: Config, entry: Entry, opts: StartOptions, myPid: i64, runningCount: Task.Atomic, runningReleased: Task.Atomic,
+    bus: WatchBus, requests: Task.Channel<Request>, closed: Task.Atomic, pendingStarts: Task.Atomic,
+    pendingCell: Task.Cell<i64>, pendingClaimed: Task.Atomic, startReply: Task.Reply<StartedHandle, string>
 ): void {
+    try {
+        // Create the ephemeral mode-0600 log outside serveTable before spawn/commitStart so handleStart stays non-blocking.
+        void(sys.replaceSecret(entry.logPath, b"", false));
+    } catch (err: IoError) {
+        void(entry.reaped.store(1));
+        void(startReply.fail(`Could not create job log file: ${err.message()}`));
+        return;
+    }
     const wrapped = opts.argv ?? [];
     const prog = wrapped.length > 0 ? wrapped[0] : resolveShell(cfg.shell);
     const baseArgs = wrapped.length > 0 ? wrapped.slice(1) : shellArgs(prog, opts.command);
@@ -1221,22 +1226,7 @@ function runJobTaskBody(
         }
     }
     if (!committed) {
-        using held = Task.shield();
-        void(entry.cancelledByCaller.store(1));
-        const outP = child.stdout();
-        const errP = child.stderr();
-        if (outP !== undefined) { void(outP!.dispose()); }
-        if (errP !== undefined) { void(errP!.dispose()); }
-        killEntryTree(entry, myPid);
-        try { void(child.wait()); } catch {}
-        const jobHandle = entry.winJob.load();
-        if (jobHandle !== 0 && entry.winJob.compareExchange(jobHandle, 0)) { closeWindowsHandle(jobHandle); }
-        void(child.dispose());
-        void(entry.reaped.store(1));
-        void(entry.doneCell.store(2));
-        try { void(sys.unlink(entry.logPath)); } catch {}
-        if (!replyAlreadyFailed) { void(startReply.fail("Job table is closed.")); }
-        releasePendingStart(pendingStarts, pendingCell, pendingClaimed);
+        abortUncommittedChild(entry, child, myPid, startReply, replyAlreadyFailed, pendingStarts, pendingCell, pendingClaimed);
         return;
     }
 
@@ -1336,11 +1326,35 @@ function runJobTaskBody(
             finishedAt: Task.now(),
             pid
         }));
+        if (runningReleased.compareExchange(0, 1)) { void(runningCount.fetchAdd(-1)); }
         void(entry.doneCell.store(2));
         if (entry.background.load() !== 0) {
             bumpWake(bus);
         }
     }
+}
+
+/** Reaps a child spawned while the table was closing and releases its pending-start reservation. */
+function abortUncommittedChild(
+    entry: Entry, child: Child, myPid: i64, startReply: Task.Reply<StartedHandle, string>, replyAlreadyFailed: bool,
+    pendingStarts: Task.Atomic, pendingCell: Task.Cell<i64>, pendingClaimed: Task.Atomic
+): void {
+    using held = Task.shield();
+    void(entry.cancelledByCaller.store(1));
+    const outP = child.stdout();
+    const errP = child.stderr();
+    if (outP !== undefined) { void(outP!.dispose()); }
+    if (errP !== undefined) { void(errP!.dispose()); }
+    killEntryTree(entry, myPid);
+    try { void(child.wait()); } catch {}
+    const jobHandle = entry.winJob.load();
+    if (jobHandle !== 0 && entry.winJob.compareExchange(jobHandle, 0)) { closeWindowsHandle(jobHandle); }
+    void(child.dispose());
+    void(entry.reaped.store(1));
+    void(entry.doneCell.store(2));
+    try { void(sys.unlink(entry.logPath)); } catch {}
+    if (!replyAlreadyFailed) { void(startReply.fail("Job table is closed.")); }
+    releasePendingStart(pendingStarts, pendingCell, pendingClaimed);
 }
 
 /** Captures OS process start stamp (and Windows Job handle) right after spawn so reused PIDs are never killed.
@@ -1892,8 +1906,9 @@ function collectEntriesPosixTargets(specs: Vec<PosixTargetSpec>, myPid: i64): Ve
             groupToSpecs.set(rootPid, list);
         }
         if (s.entry.token !== "") { tokenToSpec.set(s.entry.token, idx); }
-        // Fail closed for rootPid if start stamp was never recorded or changed (PID reuse).
-        if (rootStart > 0 && sys.processAlive(rootPid, rootStart)) {
+        // Fail closed for rootPid if start stamp was never recorded or changed (PID reuse);
+        // skip the /proc/<pid>/stat check once child.wait() has already reaped rootPid.
+        if (s.entry.reaped.load() === 0 && rootStart > 0 && sys.processAlive(rootPid, rootStart)) {
             directRoots.push({ pid: rootPid, start: rootStart, preserve: s.preserveDetached });
         }
     }
