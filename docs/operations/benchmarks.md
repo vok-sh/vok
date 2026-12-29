@@ -153,7 +153,7 @@ process, in memory and on disk, beside DuckDB 2.0.1 on the same machine (`bench/
 ### VokDB: transactions and durability
 
 The December 29 pgbench run used a ZFS scratch directory. The December 26 run used ext4. With both VokDB builds run
-on ZFS, the median 16-client throughput was 773 tps for 0.6.1 and 559 tps for main at `b8fe576b04`. PostgreSQL 19.0
+on ZFS, the median 16-client throughput was 773 tps for 0.6.1 and {{bench.db-pgbench.tpcb16.vokdb}} for main at `b8fe576b04`. PostgreSQL 19.0
 measured 355 and 363 tps in those two runs.
 
 :::bench{suite="db/pgbench"}
