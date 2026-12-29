@@ -87,7 +87,8 @@ A suite folder whose `budget` file holds a positive number of seconds gets that 
   keeps from tests (accounts, keys, models, stores and releases: `withheld` in `tools/cli/settings.vok`, applied by
   `shellWords` in `tools/cli/test.vok`). A value the runner gives a test is kept. `tests/tools/test-environment` checks both.
 - A test takes at most 10 s (`TEST_MOST_SECONDS` in `runtime/process.c`) of both time and its own CPU time, so the
-  tests beside it do not make it fail; one that waits (a hang) has six times that. A slower one fails as `over` and
+  tests beside it do not make it fail; one that waits without CPU progress (a hang) has six times that, and wall time
+  is capped at twelve times the limit so slow polling loops cannot run indefinitely. A slower one fails as `over` and
   stops its worker, on every host and in a live run. Split a slow test; a scenario suite (`run.vok`) is for
   a tool or system end to end, not for many checks in one program.
   A machine slower than our hosts says so with `VOK_TEST_SLOWER=N`: each limit is N times longer (the hosted CI: 4).

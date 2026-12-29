@@ -1133,8 +1133,9 @@ static void read_test_slower(void) {
 /* Pointer to the main test thread's TLS vok_test_limit_ms so SIGALRM delivered to any worker thread still sees it. */
 static _Atomic(int64_t *) test_limit_slot;
 /* Each second: a test's own limit is set as it runs, and may be shorter than the default. A test is over when its own
- * CPU time passes the limit (once wall time also passes it), or when it makes no CPU progress for 6 times the limit
- * (a hang or endless sleep); not by the wall clock alone while it still works. */
+ * CPU time passes the limit (once wall time also passes it), when it makes no CPU progress for 6 times the limit
+ * (a hang or endless sleep), or when its wall time passes 12 times the limit (a slow polling loop that burns >= 1 ms
+ * of CPU per poll without finishing). */
 static void over(int signal_number) {
     (void)signal_number;
     const int64_t cpu_now=process_cpu_ns();
@@ -1147,9 +1148,12 @@ static void over(int signal_number) {
     }
     int64_t *slot=atomic_load_explicit(&test_limit_slot,memory_order_acquire);
     const int64_t ms=slot?__atomic_load_n(slot,__ATOMIC_RELAXED):vok_test_limit_ms;
-    const int64_t limit=test_slower*(ms>0?ms*1000000:(int64_t)TEST_MOST_SECONDS*1000000000);
+    const int64_t base=ms>0?(ms<=INT64_MAX/1000000?ms*1000000:INT64_MAX):(int64_t)TEST_MOST_SECONDS*1000000000;
+    const int64_t limit=base<=INT64_MAX/test_slower?test_slower*base:INT64_MAX;
+    const int64_t idle_cap=limit<=INT64_MAX/6?6*limit:INT64_MAX;
+    const int64_t wall_cap=limit<=INT64_MAX/12?12*limit:INT64_MAX;
     const int64_t idle=spent-test_last_progress_ns;
-    if((spent<limit||worked<limit)&&idle<6*limit){
+    if((spent<limit||worked<limit)&&idle<idle_cap&&spent<wall_cap){
         test_handler_cpu_ns+=process_cpu_ns()-cpu_now;
         alarm(1);return;
     }
