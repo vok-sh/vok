@@ -131,6 +131,9 @@ import {
     descSegments,
     descTiles,
     descLive,
+    DESC_PACK_MAX,
+    DESC_PACK_SLOTS,
+    descPack,
     descTokens,
     descTree,
     descWanted,
@@ -258,6 +261,50 @@ function layerNorm(
         scalar >= 0 ? m.deviceSmall[scalar].address() : 0u, linear
     );
 }
+/** Scatters packed descriptor slices from the W_DESC tail into their offsets in one 1-CTA launch. */
+function descScatterKernel(): Kernel {
+    let k = K.kernel("desc_scatter", 256);
+    const dst = k.buffer("dst", K.E_F32);
+    const src = k.buffer("src", K.E_F32);
+    const t = k.tid();
+    const count = loadI64(k, src, k.long(0));
+    const r = k.repeat(k.long(0), count, k.long(1));
+    const meta = k.add(k.long(1), k.mul(r, k.long(3)));
+    const off = loadI64(k, src, meta);
+    const len = loadI64(k, src, k.add(meta, k.long(1)));
+    const pos = loadI64(k, src, k.add(meta, k.long(2)));
+    const i = k.repeat(t, len, k.long(256));
+    k.store(dst, k.add(off, i), k.load(src, k.add(pos, i)));
+    k.next();
+    k.next();
+    return k;
+}
+/** Uploads `W_DESC` regions as one H2D transfer + 1-CTA scatter when small, else individual writes. */
+function writeDescRegions(g: Gpu, d: Buffer, packAt: i64, regions: Vec<{ at: i64; data: Vec<f32>; }>): void {
+    let total: i64 = 0; let maxAt: i64 = 0;
+    for (const r of regions) {
+        total += r.data.length;
+        if (r.at > maxAt) { maxAt = r.at; }
+    }
+    if (regions.length > 1 && regions.length <= DESC_PACK_SLOTS && total <= DESC_PACK_MAX && maxAt < 16_000_000) {
+        let pack: Vec<f32> = [f64(regions.length)];
+        let cursor: i64 = 1 + 3 * regions.length;
+        for (const r of regions) {
+            pack.push(f64(r.at));
+            pack.push(f64(r.data.length));
+            pack.push(f64(cursor));
+            cursor += r.data.length;
+        }
+        for (const r of regions) {
+            for (const x of r.data) { pack.push(x); }
+        }
+        g.write(d, pack, packAt);
+        const kernel = g.compile("llm desc scatter", descScatterKernel);
+        g.launch(kernel, 1, 256, [d.address(), addressAt(d, packAt)])!;
+        return;
+    }
+    for (const r of regions) { g.write(d, r.data, r.at); }
+}
 /** Writes a step's descriptor (W_DESC): per row its slot and position, the sequences (segments: slot, first row and
  * rows each) with their drafts, the rotary table, the wanted rows, the tiles and the rotary table of the rows' groups
  * (`starts`, Rows.starts); returns the tiles. */
@@ -274,10 +321,11 @@ export function describe(
     starts: Vec<i64> = []
 ): Tiles {
     const a = e.model.arch; const big = e.rows; const d = e.device.work[W_DESC];
+    let regions: Vec<{ at: i64; data: Vec<f32>; }> = [];
     // Each part goes as long as the step's rows use it: the whole descriptor of 2048 rows is 2 MB.
     let rows: Vec<f32> = [];
     for (const i of range(0, slots.length)) { rows.push(f64(slots[i])); rows.push(f64(positions[i])); }
-    g.write(d, rows);
+    if (rows.length > 0) { regions.push({ at: 0, data: rows }); }
     if (e.device.hiSink.length > 0) {
         let meta: Vec<f32> = [];
         for (const x of hiWindow(e, slots, positions)) { meta.push(f64(x)); }
@@ -292,14 +340,19 @@ export function describe(
     }
     // A prompt step of one sequence has the row of its mark after it (delta.vok cutOf).
     if (e.queue.checkpoint !== 0) { assert(drafts.length === 1); segs.push(f64(Math.maxI64(e.queue.checkpoint, 0))); }
-    if (segs.length > 0) { g.write(d, segs, descSegments(big)); }
+    if (segs.length > 0) { regions.push({ at: descSegments(big), data: segs }); }
     const el = e.long;
     const long = slots.map(s => s >= 0 ? el[s] : false);
-    g.write(d, ropeTable(a, ropes, grid, GLOBAL, long), descRope(big));
-    if (a.local.length > 0) { g.write(d, ropeTable(a, ropes, grid, LOCAL), descLocal(a, big)); }
+    const rope = ropeTable(a, ropes, grid, GLOBAL, long);
+    if (rope.length > 0) { regions.push({ at: descRope(big), data: rope }); }
+    if (a.local.length > 0) {
+        const localRope = ropeTable(a, ropes, grid, LOCAL);
+        if (localRope.length > 0) { regions.push({ at: descLocal(a, big), data: localRope }); }
+    }
     // The table of each row's group start (Rows.starts: a position, or with a grid the three of its place there).
     if (starts.length > 0) {
-        g.write(d, startsTable(a, positions, starts, grid.length > 0, long), descStarts(a, big));
+        const st = startsTable(a, positions, starts, grid.length > 0, long);
+        if (st.length > 0) { regions.push({ at: descStarts(a, big), data: st }); }
     }
     // The block drafter's own rotary table (its context keys turn by it: Block.writeContext).
     if (e.block !== undefined) {
@@ -309,12 +362,12 @@ export function describe(
         if (isTree) {
             let tm: Vec<f32> = [];
             for (const msk of e.draft.tree!.masks) { tm.push(f64(msk)); }
-            g.write(d, tm, descTree(a, big));
+            if (tm.length > 0) { regions.push({ at: descTree(a, big), data: tm }); }
         }
     }
     let want: Vec<f32> = [];
     for (const w of wanted) { want.push(f64(w)); }
-    if (want.length > 0) { g.write(d, want, descWanted(a, big)); }
+    if (want.length > 0) { regions.push({ at: descWanted(a, big), data: want }); }
     let runs: Vec<f32> = []; let i: i64 = 0; let most: i64 = 2; let fewest: i64 = 0; let longest: i64 = 0;
     let padded = false;
     while (i < slots.length) {
@@ -340,7 +393,8 @@ export function describe(
     // short tiles fill the end of the grid (no long tail).
     let order: Vec<f32> = [];
     for (let j = runs.length - 2; j >= 0; j -= 2) { order.push(runs[j]); order.push(runs[j + 1]); }
-    g.write(d, order, descTiles(a, big));
+    if (order.length > 0) { regions.push({ at: descTiles(a, big), data: order }); }
+    writeDescRegions(g, d, descPack(a, big), regions);
     if (Profile.recording()) { Profile.counter("llm context tokens", longest); }
     return attentionTiles(g.arch, slots.length, runs.length / 2, most, fewest, longest);
 }
