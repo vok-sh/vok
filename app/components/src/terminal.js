@@ -42,10 +42,19 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const coarse = () => matchMedia("(pointer: coarse)").matches;
 
 class VokTerminal extends HTMLElement {
+  static observedAttributes = ["data-session"];
+
   connectedCallback() {
     if (this.started) return;
     this.started = true;
     try { this.start(); } catch (e) { console.error(e); this.replaceChildren(h("p.gt-fail", { role: "alert", text: `The terminal could not start: ${e.message}` })); }
+  }
+
+  attributeChangedCallback(name, oldVal, newVal) {
+    if (name !== "data-session" || oldVal === newVal || !this.started) return;
+    const next = /^[a-z0-9_-]{1,63}$/.test(newVal || "") ? newVal : "";
+    this.explicit = next;
+    if (next && next !== this.active && this.sessions.some((s) => s.id === next)) this.openSession(next);
   }
 
   disconnectedCallback() { this.stop(); }
@@ -57,7 +66,8 @@ class VokTerminal extends HTMLElement {
     this.unit = d.name; this.base = d.cell;
     this.home = d.home || "/home/user";
     this.scope = `${this.unit}:`;
-    this.fallback = /^[a-z0-9_-]{1,63}$/.test(d.session || "") ? d.session : /^[a-z0-9_-]{1,63}$/.test(this.unit) ? this.unit : "main";
+    this.explicit = /^[a-z0-9_-]{1,63}$/.test(d.session || "") ? d.session : "";
+    this.fallback = this.explicit || (/^[a-z0-9_-]{1,63}$/.test(this.unit) ? this.unit : "main");
     this.font = Math.min(SIZE.max, Math.max(SIZE.min, +load("font", SIZE.first)));
     this.theme = load("theme", "console");
     this.keysPref = load("keys", null);
@@ -241,7 +251,7 @@ class VokTerminal extends HTMLElement {
 
   openFirst(sessions) {
     this.opening = true;
-    const wanted = [...this.hashIds(), load("last", "", this.scope), this.fallback].find((id) => id && sessions.some((s) => s.id === id));
+    const wanted = [this.explicit, ...this.hashIds(), load("last", "", this.scope), this.fallback].find((id) => id && sessions.some((s) => s.id === id));
     const id = wanted || sessions[0]?.id;
     if (id) { const second = this.hashIds()[1]; this.openSession(id); if (second && second !== id && sessions.some((s) => s.id === second)) this.openSession(second, 1); return; }
     // Nothing exists yet: the first terminal is the Computer's own.
