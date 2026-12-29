@@ -520,6 +520,7 @@ const functionIds = new WeakMap(); let functionCount = 0;
 export function _fn_bits(f) { if (!functionIds.has(f)) { functionIds.set(f, ++functionCount); } return functionIds.get(f); }
 export function prefetch() { return true; }
 export function _read_u64(b, at) {
+    if (typeof b === "string") { b = utf8(b); }
     if (at < 0 || at + 8 > b.length) { fault("R001", "index out of range"); }
     return unsigned(new DataView(b.buffer, b.byteOffset + at, 8).getBigUint64(0, true));
 }

@@ -104,6 +104,9 @@ VOK_ABI_ASSERT(offsetof(Vok_Context, argument_bits) == VOK_ABI_CONTEXT_ARGUMENT_
 VOK_ABI_ASSERT(offsetof(Vok_Context, argument_text) == 48 * 8, "context ABI mismatch");
 VOK_ABI_ASSERT(offsetof(Vok_Context, fuel_remaining) == VOK_ABI_CONTEXT_FUEL_REMAINING_WORD * 8, "context ABI mismatch");
 VOK_ABI_ASSERT(sizeof(Vok_Context) == 73 * 8, "context ABI mismatch");
+VOK_ABI_ASSERT(VOK_ABI_STRING_SSO_MAX == 15 && VOK_ABI_STRING_SSO_SHIFT == 56, "string SSO ABI mismatch");
+VOK_ABI_ASSERT(VOK_ABI_STRING_SSO_TAG_BYTE == 128 && VOK_ABI_STRING_SSO_LEN_MASK == 15, "string SSO tag ABI mismatch");
+VOK_ABI_ASSERT(VOK_ABI_STRING_SSO_DATA_MASK == 0x00ffffffffffffffULL, "string SSO data mask ABI mismatch");
 
 /* Borrowed immutable publication of the executing activation. The scheduler
  * saves it per coroutine; threads and pure workers inherit it explicitly.

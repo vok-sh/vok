@@ -146,3 +146,9 @@ export function hostWordHash(data, from, to) {
     // u64 is a Number up to 2^53 - 1 and a BigInt above (runtime.js unsigned).
     return hi < 2097152 ? hi * 4294967296 + lo : (BigInt(hi) << 32n) | BigInt(lo);
 }
+
+/** Hash of UTF-8 bytes of TEXT, matching seededStringHash(text, 0u). */
+export function hostStringHash(text) {
+    const data = encoder.encode(text);
+    return hostWordHash(data, 0, data.length);
+}
