@@ -9,7 +9,8 @@ import {Child, SpawnOptions, spawnOptions, IoError, CREATE} from "vok/system";
 import {writeU16BE, writeU32BE, unsigned} from "vok/text";
 import {describe, it, expect} from "vok/test";
 import {scratch, vokdb} from "@vok/tools/harness";
-import {defaultOptions} from "../../../db/server/server.vok";
+import {defaultOptions, serveUntilStopped} from "../../../db/server/server.vok";
+import {inputPauses, inputResumes} from "../../../db/server/durability.vok";
 import {DiskLink} from "../../../db/server/actor.vok";
 import {Disk, DiskSpace, File, Entries} from "../../../storage/disk.vok";
 import {SyncGate, syncGate, armGate, waitGate, releaseGate, gatedDisk} from "../disk.vok";
@@ -1084,5 +1085,184 @@ describe("stepped COPY and staged COMMIT", () => {
         } finally {
             Task.cancel(s2.task); Task.ended(s2.task);
         }
+    });
+
+    it("leaks zero tx snapshots on shutdown after stepped COPY/INSERT/UPDATE/DELETE and applies copy_batch input backpressure", () => {
+        const at = scratch();
+        const bound = Task.cell<i64>(0);
+        const stop = Task.cell<i64>(0);
+        const opts = { ...defaultOptions(at.path), threads: 2, synchronousCommit: false };
+        const serverTask = Task.spawn((): string => {
+            try { serveUntilStopped(opts, undefined, bound, stop); return ""; }
+            catch (err) { if (bound.load() === 0) { bound.store(-1); } return err; }
+        });
+        let stopErr = "";
+        try {
+            let ver = bound.version();
+            const startDeadline = Task.now() + 15000;
+            while (bound.load() === 0 && Task.now() < startDeadline) { ver = bound.wait(ver, 50); }
+            const port = bound.load();
+            expect(port > 0).toBe(true);
+            const c = connectTo(port);
+            try {
+                cells(c, "CREATE TABLE t(id bigint primary key, v bigint not null, pad text not null)", []);
+                cells(c, "CREATE TABLE u(id bigint primary key, v bigint not null)", []);
+                // 1. Autocommit COPY (resetImplicitTx) + CHECKPOINT segment GC.
+                for (const k of range(0, 3)) {
+                    let s = sessionAt(port);
+                    try {
+                        sendQuery(s.raw, "COPY u FROM STDIN");
+                        expect(waitCopyIn(s.raw)).toBe(true);
+                        let chunk = b"";
+                        for (const i of range(k * 100 + 1, k * 100 + 101)) { chunk += utf8(`${i}\t${i}\n`); }
+                        sendCopyChunk(s.raw, chunk);
+                        sendCopyDone(s.raw);
+                        expect(rawReadStatus(s.raw)).toBe("C COPY 100\nZ I\n");
+                    } finally { s.raw.st.dispose(); }
+                }
+                cells(c, "CHECKPOINT", []);
+                cells(c, "INSERT INTO u VALUES (999, 999)", []);
+                cells(c, "CHECKPOINT", []);
+                let segs: i64 = 0;
+                for (const e of sys.readDir(at.path)!) { if (e.name.startsWith("seg-")) { segs += 1; } }
+                expect(segs).toBe(2);
+
+                // 2. Streaming COPY (> COPY_BATCH) -> copy_batch + StagedCommitStep (endExplicitTx).
+                let pad = "";
+                for (const i of range(0, 500)) { pad += "b"; }
+                let loader = sessionAt(port);
+                try {
+                    loader.raw.st.timeout(30000)!;
+                    sendQuery(loader.raw, "COPY t FROM STDIN");
+                    expect(waitCopyIn(loader.raw)).toBe(true);
+                    for (const b of range(0, 14)) { sendCopyChunk(loader.raw, makeTsv(1 + b * 6000, 6000, pad)); }
+                    sendCopyDone(loader.raw);
+                    expect(rawReadStatus(loader.raw)).toBe("C COPY 84000\nZ I\n");
+                } finally { loader.raw.st.dispose(); }
+                expect(cells(c, "SELECT count(*) FROM t", [])).toBe("84000\n");
+
+                // 3. Explicit BEGIN; COPY; COMMIT and mid-stream failed COPY (batch 1 > COPY_BATCH stages, then batch 2 hits duplicate key -> abandonImplicitCopyTx -> endExplicitTx).
+                let ex = sessionAt(port);
+                try {
+                    expect(rawQuery(ex.raw, "BEGIN")).toBe("C BEGIN\nZ\n");
+                    sendQuery(ex.raw, "COPY u FROM STDIN");
+                    expect(waitCopyIn(ex.raw)).toBe(true);
+                    sendCopyChunk(ex.raw, utf8("500\t500\n501\t501\n"));
+                    sendCopyDone(ex.raw);
+                    expect(rawReadStatus(ex.raw)).toBe("C COPY 2\nZ T\n");
+                    expect(rawQuery(ex.raw, "COMMIT")).toBe("C COMMIT\nZ\n");
+                } finally { ex.raw.st.dispose(); }
+
+                let bad = sessionAt(port);
+                try {
+                    bad.raw.st.timeout(30000)!;
+                    sendQuery(bad.raw, "COPY t FROM STDIN");
+                    expect(waitCopyIn(bad.raw)).toBe(true);
+                    // Stream > COPY_BATCH (~37 MiB) of valid rows so batch 1 stages, then duplicate existing key 1 in batch 2 to prove rollback of staged batch 1.
+                    for (const b of range(0, 12)) { sendCopyChunk(bad.raw, makeTsv(500001 + b * 6000, 6000, pad)); }
+                    sendCopyChunk(bad.raw, utf8(`1\t1\t${pad}\n`));
+                    for (const b of range(12, 24)) { sendCopyChunk(bad.raw, makeTsv(500001 + b * 6000, 6000, pad)); }
+                    sendCopyDone(bad.raw);
+                    expect(rawReadStatus(bad.raw)).toBe("E 23505\nZ I\n");
+                    expect(rawQuery(bad.raw, "SELECT 1")).toBe("C SELECT 1\nZ\n");
+                } finally { bad.raw.st.dispose(); }
+                expect(cells(c, "SELECT count(*) FROM t", [])).toBe("84000\n");
+
+                // 4. Autocommit stepped INSERT, UPDATE, and DELETE (resetImplicitTx on ownedPrep=true).
+                cells(c, "INSERT INTO u SELECT i, i FROM generate_series(10000, 11999) i", []);
+                cells(c, "UPDATE u SET v = v + 1 WHERE id >= 10000", []);
+                cells(c, "DELETE FROM u WHERE id >= 10000", []);
+                expect(cells(c, "SELECT count(*) FROM u", [])).toBe("303\n");
+            } finally { c.dispose(); }
+        } finally {
+            stop.store(1);
+            stopErr = Task.join(serverTask)!;
+        }
+        // Clean shutdown must succeed with zero leaked transaction snapshots in engine.open.
+        expect(stopErr).toBe("");
+
+        // 5. Deterministic inputHeld pause/resume proof: hold LogSync so copy_batch parks on parkForLogSync,
+        // stream ~49 MiB (>COPY_BATCH + >READ_BYTES) over Unix socket, wait on the server-side inputPauses cell
+        // while LogSync is held, then release LogSync and assert inputResumes advances and COPY commits cleanly.
+        const at2 = scratch();
+        const logSync2 = syncGate(); const segSync2 = syncGate(); const seal2 = syncGate();
+        const link2: DiskLink = { logSync: logSync2, segSync: segSync2, seal: seal2 } satisfies SyncProbeLink;
+        const bound2 = Task.cell<i64>(0);
+        const stop2 = Task.cell<i64>(0);
+        const opts2 = { ...defaultOptions(at2.path), socket: at2.path, threads: 1, synchronousCommit: true, disk: link2 };
+        const serverTask2 = Task.spawn((): string => {
+            try { serveUntilStopped(opts2, undefined, bound2, stop2); return ""; }
+            catch (err) { if (bound2.load() === 0) { bound2.store(-1); } return err; }
+        });
+        let stopErr2 = "";
+        try {
+            let ver2 = bound2.version();
+            const startDeadline2 = Task.now() + 15000;
+            while (bound2.load() === 0 && Task.now() < startDeadline2) { ver2 = bound2.wait(ver2, 50); }
+            const port2 = bound2.load();
+            expect(port2 > 0).toBe(true);
+            const setup2 = connectTo(port2);
+            try {
+                cells(setup2, "CREATE TABLE t(id bigint primary key, v bigint not null, pad text not null)", []);
+                cells(setup2, "CREATE TABLE other(id bigint primary key, v bigint not null)", []);
+                cells(setup2, "INSERT INTO other VALUES (1, 11)", []);
+            } finally { setup2.dispose(); }
+
+            // Hold an open explicit tx so syncHere() is false and normalWriter's commit runs off-loop LogSync.
+            const idle2 = connectTo(port2);
+            let loader2 = rawStart(sys.connectUnix(`${at2.path}/.s.PGSQL.${port2}`)!);
+            try {
+                expect(rawRead(loader2)).toBe("Z\n");
+                loader2.st.timeout(30000)!;
+                cells(idle2, "BEGIN", []);
+                armGate(logSync2);
+                const normalWriter = Task.spawn((): string => {
+                    let w = sessionAt(port2);
+                    try {
+                        w.raw.st.timeout(15000)!;
+                        return rawQuery(w.raw, "INSERT INTO other VALUES (2, 22)");
+                    } finally { w.raw.st.dispose(); }
+                });
+                expect(waitGate(logSync2)).toBe(true);
+
+                let pad2 = "";
+                for (const i of range(0, 1000)) { pad2 += "m"; }
+                sendQuery(loader2, "COPY t FROM STDIN");
+                expect(waitCopyIn(loader2)).toBe(true);
+                const pausesBefore = inputPauses.load();
+                const resumesBefore = inputResumes.load();
+                const sender2 = Task.spawn((): void => {
+                    // 16 * 3000 * ~1015B ~= 49 MiB (> COPY_BATCH 32 MiB + > READ_BYTES) triggers copy_batch (parked on logSync2) and inputHeld.
+                    for (const b of range(0, 16)) { sendCopyChunk(loader2, makeTsv(1 + b * 3000, 3000, pad2)); }
+                });
+                // Wait on the server-side inputPauses Task.Cell while logSync2 holds copy_batch.
+                let pv = inputPauses.version();
+                const pauseDeadline = Task.now() + 10000;
+                while (inputPauses.load() <= pausesBefore && Task.now() < pauseDeadline) {
+                    pv = inputPauses.wait(pv, 50);
+                }
+                expect(inputPauses.load() > pausesBefore).toBe(true);
+                expect(probeSelect(port2, "SELECT v FROM other WHERE id = 1")).toBe("C SELECT 1\nZ\n");
+
+                // Release LogSync: copy_batch completes, resumeInput rearms reads, sender finishes, and COPY commits.
+                releaseGate(logSync2);
+                expect(Task.join(normalWriter)!).toBe("C INSERT 0 1\nZ\n");
+                Task.join(sender2);
+                sendCopyDone(loader2);
+                expect(rawReadStatus(loader2)).toBe("C COPY 48000\nZ I\n");
+                expect(inputResumes.load() > resumesBefore).toBe(true);
+                expect(rawQuery(loader2, "SELECT 1 FROM (SELECT count(*) AS n FROM t) x WHERE n = 48000"))
+                    .toBe("C SELECT 1\nZ\n");
+            } finally {
+                releaseGate(logSync2);
+                loader2.st.dispose();
+                idle2.dispose();
+            }
+        } finally {
+            releaseGate(logSync2); releaseGate(segSync2); releaseGate(seal2);
+            stop2.store(1);
+            stopErr2 = Task.join(serverTask2)!;
+        }
+        expect(stopErr2).toBe("");
     });
 });
