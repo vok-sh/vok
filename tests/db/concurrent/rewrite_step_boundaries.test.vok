@@ -1,0 +1,375 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Constraint, inheritance/partition, extended-protocol, and WAL-seal boundary regression tests for stepped UPDATE
+// (split from tests/db/concurrent/rewrite_step.test.vok).
+import * as Task from "vok/task";
+import {writeU32BE} from "vok/text";
+import {describe, it, expect} from "vok/test";
+import {scratch} from "@vok/tools/harness";
+import {defaultOptions} from "../../../db/server/server.vok";
+import {DiskLink} from "../../../db/server/actor.vok";
+import {syncGate, armGate, waitGate, releaseGate} from "../disk.vok";
+import {Raw, connectTo, cells, rawQuery, rawRead, startedWith} from "../pg.vok";
+import {
+    GatedLink,
+    sessionAt,
+    sendQuery,
+    sendCancel,
+    sendNamedParse,
+    sendNamedBindExecSync,
+    sendExtendedDescribeUpdate
+} from "./step_shared.vok";
+
+/** Runs one gated-disk rewrite interruption case (action: disconnect|cancel|timeout; phase: before|during|after). */
+function checkSealBoundaryCase(action: string, phase: string): void {
+    const at = scratch();
+    const beforeSeal = syncGate();
+    const duringSeal = syncGate();
+    const afterSeal = syncGate();
+    const link: DiskLink = { beforeSeal, duringSeal, afterSeal } satisfies GatedLink;
+    const target = phase === "before" ? beforeSeal : phase === "during" ? duringSeal : afterSeal;
+    const expectCommit = phase !== "before";
+    const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: true, disk: link });
+    try {
+        const port = s.port;
+        const setup = connectTo(port);
+        cells(setup, "CREATE TABLE t(id bigint primary key, v bigint not null)", []);
+        cells(setup, "INSERT INTO t SELECT g, 0 FROM generate_series(1, 100000) g", []);
+        cells(setup, "CREATE TABLE other(id bigint primary key, v bigint not null)", []);
+        cells(setup, "CHECKPOINT", []);
+        setup.dispose();
+
+        let writer = sessionAt(port);
+        writer.raw.st.timeout(10000)!;
+        const timeoutMs = phase === "before" ? 30 : 3000;
+        if (action === "timeout") {
+            expect(rawQuery(writer.raw, `SET statement_timeout = '${timeoutMs}ms'`)).toBe("C SET\nZ\n");
+        }
+        armGate(target);
+        sendQuery(writer.raw, "UPDATE t SET v = 1");
+        expect(waitGate(target)).toBe(true);
+
+        if (action === "disconnect") {
+            writer.raw.st.dispose();
+            // Give the server loop time to see the closed socket before releasing the disk gate.
+            Task.sleep(30);
+        } else if (action === "cancel") {
+            sendCancel(port, writer.key);
+            // Give the server loop time to see the cancel request before releasing the disk gate.
+            Task.sleep(30);
+        } else {
+            // Wait past statement_timeout while paused at the deterministic disk gate.
+            Task.sleep(timeoutMs + 50);
+        }
+        releaseGate(target);
+
+        if (action !== "disconnect") {
+            const reply = rawRead(writer.raw);
+            if (expectCommit) {
+                expect(reply).toBe("C UPDATE 100000\nZ\n");
+            } else {
+                expect(reply).toBe("E 57014\nZ\n");
+            }
+            writer.raw.st.dispose();
+        }
+
+        // Another session's next INSERT must succeed immediately.
+        let next = sessionAt(port);
+        next.raw.st.timeout(5000)!;
+        expect(rawQuery(next.raw, "INSERT INTO other VALUES (1, 7)")).toBe("C INSERT 0 1\nZ\n");
+        next.raw.st.dispose();
+        const liveCheck = connectTo(port);
+        const expectedV = expectCommit ? "1" : "0";
+        expect(cells(liveCheck, "SELECT count(*), min(v), max(v) FROM t", [])).toBe(`100000|${expectedV}|${expectedV}\n`);
+        liveCheck.dispose();
+    } finally {
+        releaseGate(beforeSeal);
+        releaseGate(duringSeal);
+        releaseGate(afterSeal);
+        Task.cancel(s.task);
+        Task.ended(s.task);
+    }
+
+    // Restart the server from disk and verify rows match what the client was told.
+    const s2 = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+    try {
+        const check = connectTo(s2.port);
+        const expectedV = expectCommit ? "1" : "0";
+        expect(cells(check, "SELECT count(*), min(v), max(v) FROM t", [])).toBe(`100000|${expectedV}|${expectedV}\n`);
+        expect(cells(check, "SELECT count(*), sum(v) FROM other", [])).toBe("1|7\n");
+        check.dispose();
+    } finally {
+        Task.cancel(s2.task);
+        Task.ended(s2.task);
+    }
+}
+
+
+function sendExtendedDescribeOnly(raw: mut Raw, sql: string): void {
+    // Parse ("", sql, 0 params) + Bind ("", "", 0, 0, 0) + Describe ('P', "") + Sync (no Execute)
+    let p = b"\u0000" + utf8(sql) + b"\u0000\u0000\u0000";
+    let b = b"\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000";
+    let d = b"P\u0000";
+    let m = b"P"; writeU32BE(m, u64(p.length + 4)); m += p;
+    m += b"B"; writeU32BE(m, u64(b.length + 4)); m += b;
+    m += b"D"; writeU32BE(m, u64(d.length + 4)); m += d;
+    m += b"S"; writeU32BE(m, 4u);
+    raw.st.write(m)!;
+}
+
+
+describe("chunked rewrite boundaries and protocol guards", () => {
+    it("enforces UNIQUE and FK on GENERATED STORED columns and resets changes() on 0-row stepped UPDATE", () => {
+        const at = scratch();
+        const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+        try {
+            const c = connectTo(s.port);
+            let rc = sessionAt(s.port);
+            // 1. GENERATED STORED column with UNIQUE constraint must fall back to row path and reject duplicates.
+            cells(c, "CREATE TABLE g_uniq(id bigint primary key, a bigint, g bigint GENERATED ALWAYS AS (a * 2) STORED UNIQUE)", []);
+            cells(c, "INSERT INTO g_uniq(id, a) SELECT g, g FROM generate_series(1, 2000) g", []);
+            expect(rawQuery(rc.raw, "UPDATE g_uniq SET a = 1")).toBe("E 23505\nZ\n");
+            expect(cells(c, "SELECT count(DISTINCT g) FROM g_uniq", [])).toBe("2000\n");
+
+            // 2. GENERATED STORED column with FOREIGN KEY must fall back to row path and reject orphan parent.
+            cells(c, "CREATE TABLE g_parent(k bigint primary key)", []);
+            cells(c, "INSERT INTO g_parent VALUES (2), (4)", []);
+            cells(c, "CREATE TABLE g_fk(id bigint primary key, a bigint, g bigint GENERATED ALWAYS AS (a * 2) STORED REFERENCES g_parent(k))", []);
+            cells(c, "INSERT INTO g_fk(id, a) SELECT g, 1 FROM generate_series(1, 2000) g", []);
+            expect(rawQuery(rc.raw, "UPDATE g_fk SET a = 99")).toBe("E 23503\nZ\n");
+            rc.raw.st.dispose();
+
+            // 3. 0-row stepped UPDATE on a large table resets ROW_COUNT / changes() to 0.
+            cells(c, "CREATE TABLE z(id bigint primary key, v bigint)", []);
+            cells(c, "INSERT INTO z SELECT g, 0 FROM generate_series(1, 2000) g", []);
+            cells(c, "UPDATE z SET v = 1 WHERE id = 1", []);
+            cells(c, "UPDATE z SET v = 2 WHERE v = 999999", []);
+            let zeroCount = cells(c, "SELECT changes()", []);
+            expect(zeroCount).toBe("0\n");
+            c.dispose();
+        } finally {
+            Task.cancel(s.task);
+            Task.ended(s.task);
+        }
+    });
+
+    it("updates inherited child tables and partitioned tables on large UPDATE", () => {
+        const at = scratch();
+        const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+        try {
+            const c = connectTo(s.port);
+            cells(c, "CREATE TABLE p(id bigint primary key, v bigint, pad text)", []);
+            cells(c, "CREATE TABLE ch() INHERITS (p)", []);
+            cells(c, "INSERT INTO p SELECT g, 0, repeat('x', 64) FROM generate_series(1, 2000) g", []);
+            cells(c, "INSERT INTO ch SELECT g, 0, repeat('x', 64) FROM generate_series(200001, 200005) g", []);
+            cells(c, "UPDATE p SET v = 7", []);
+            expect(cells(c, "SELECT count(*) FROM ONLY p WHERE v = 7", [])).toBe("2000\n");
+            expect(cells(c, "SELECT count(*) FROM ch WHERE v = 7", [])).toBe("5\n");
+
+            cells(c, "CREATE TABLE pt(id bigint, v bigint) PARTITION BY RANGE (v)", []);
+            cells(c, "CREATE TABLE pt_lo PARTITION OF pt FOR VALUES FROM (0) TO (10)", []);
+            cells(c, "CREATE TABLE pt_hi PARTITION OF pt FOR VALUES FROM (10) TO (20)", []);
+            cells(c, "INSERT INTO pt SELECT g, 1 FROM generate_series(1, 2000) g", []);
+            cells(c, "UPDATE pt SET v = 15", []);
+            expect(cells(c, "SELECT count(*) FROM pt_lo", [])).toBe("0\n");
+            expect(cells(c, "SELECT count(*) FROM pt_hi", [])).toBe("2000\n");
+
+            // Statement trigger fires on a large UPDATE (> 1000 rows).
+            cells(c, "CREATE TABLE trig_log(n bigint)", []);
+            cells(c, "CREATE TABLE trig_t(id bigint primary key, v bigint)", []);
+            cells(c, "INSERT INTO trig_t SELECT g, 0 FROM generate_series(1, 2000) g", []);
+            cells(c, "CREATE FUNCTION log_upd() RETURNS trigger AS $$ BEGIN INSERT INTO trig_log VALUES (1); RETURN NULL; END; $$ LANGUAGE plpgsql", []);
+            cells(c, "CREATE TRIGGER trig_t_after AFTER UPDATE ON trig_t FOR EACH STATEMENT EXECUTE FUNCTION log_upd()", []);
+            cells(c, "UPDATE trig_t SET v = 1", []);
+            expect(cells(c, "SELECT count(*) FROM trig_log", [])).toBe("1\n");
+
+            // Row lock held by another transaction blocks a large UPDATE until commit.
+            cells(c, "CREATE TABLE lock_t(id bigint primary key, v bigint)", []);
+            cells(c, "INSERT INTO lock_t SELECT g, 0 FROM generate_series(1, 2000) g", []);
+            const holder = connectTo(s.port);
+            cells(holder, "BEGIN", []);
+            expect(cells(holder, "SELECT v FROM lock_t WHERE id = 1 FOR UPDATE", [])).toBe("0\n");
+            const updDone = Task.cell<i64>(0);
+            const updater = Task.spawn((): i64 => {
+                const u = connectTo(s.port);
+                cells(u, "UPDATE lock_t SET v = 9", []);
+                updDone.store(1);
+                u.dispose();
+                return 0;
+            });
+            Task.sleep(100);
+            expect(updDone.load()).toBe(0);
+            cells(holder, "COMMIT", []);
+            Task.join(updater)!;
+            holder.dispose();
+            expect(cells(c, "SELECT count(*) FROM lock_t WHERE v = 9", [])).toBe("2000\n");
+            c.dispose();
+        } finally {
+            Task.cancel(s.task);
+            Task.ended(s.task);
+        }
+    });
+
+    it("enforces replica identity, virtual pg_catalog guards, and table write stats on large UPDATE", () => {
+        const at = scratch();
+        const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+        try {
+            const c = connectTo(s.port);
+            let rc = sessionAt(s.port);
+            expect(rawQuery(rc.raw, "UPDATE pg_class SET relname = 'x' WHERE false")).toBe("C UPDATE 0\nZ\n");
+
+            cells(c, "CREATE TABLE t(id bigint primary key, v bigint, pad text)", []);
+            cells(c, "INSERT INTO t SELECT g, 0, repeat('x', 64) FROM generate_series(1, 2000) g", []);
+            cells(c, "UPDATE t SET v = 1", []);
+            expect(cells(c, "SELECT n_tup_upd FROM pg_stat_user_tables WHERE relname = 't'", [])).toBe("2000\n");
+
+            cells(c, "CREATE PUBLICATION pub FOR TABLE t", []);
+            cells(c, "ALTER TABLE t REPLICA IDENTITY NOTHING", []);
+            expect(rawQuery(rc.raw, "UPDATE t SET v = 2")).toBe("E 55000\nZ\n");
+            rc.raw.st.dispose();
+            c.dispose();
+        } finally {
+            Task.cancel(s.task);
+            Task.ended(s.task);
+        }
+    });
+
+    it("advances random() seed, honors extended declaredParams, and maps Oracle GZ1407 on large UPDATE", () => {
+        const at = scratch();
+        const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+        try {
+            const setup = connectTo(s.port);
+            cells(setup, "CREATE TABLE r(id bigint primary key, v double precision, nn bigint NOT NULL)", []);
+            cells(setup, "INSERT INTO r SELECT g, 0.0, 1 FROM generate_series(1, 2000) g", []);
+            setup.dispose();
+
+            // Fresh connection so conn.seed starts at 0u before the stepped UPDATE.
+            const c = connectTo(s.port);
+            cells(c, "UPDATE r SET v = random()", []);
+            const first = cells(c, "SELECT v FROM r WHERE id = 1", []);
+            cells(c, "UPDATE r SET v = random()", []);
+            const second = cells(c, "SELECT v FROM r WHERE id = 1", []);
+            expect(first !== second).toBe(true);
+
+            // Extended protocol parameter binding on stepped UPDATE.
+            cells(c, "UPDATE r SET nn = $1 WHERE id > 0", ["7"]);
+            expect(cells(c, "SELECT count(*) FROM r WHERE nn = 7", [])).toBe("2000\n");
+            c.dispose();
+
+            // Oracle dialect NOT NULL violation on stepped UPDATE maps to GZ1407 (ORA-01407).
+            let rc = sessionAt(s.port);
+            expect(rawQuery(rc.raw, "SET sql_dialect = oracle")).toBe("C SET\nZ\n");
+            expect(rawQuery(rc.raw, "UPDATE r SET nn = NULL")).toBe("E GZ1407\nZ\n");
+            rc.raw.st.dispose();
+        } finally {
+            Task.cancel(s.task);
+            Task.ended(s.task);
+        }
+    });
+
+    it("does not leave s.rewriting dangling after Describe(Portal) on EXECUTE of prepared UPDATE", () => {
+        const at = scratch();
+        const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: false });
+        try {
+            const port = s.port;
+            const setup = connectTo(port);
+            cells(setup, "CREATE TABLE t(id bigint primary key, v bigint, pad text)", []);
+            cells(setup, "INSERT INTO t SELECT g, 0, repeat('x', 64) FROM generate_series(1, 2000) g", []);
+            setup.dispose();
+
+            let ext = sessionAt(port);
+            ext.raw.st.timeout(5000)!;
+            expect(rawQuery(ext.raw, "PREPARE u AS UPDATE t SET v = v + 1")).toBe("C PREPARE\nZ\n");
+            sendExtendedDescribeOnly(ext.raw, "EXECUTE u");
+            const descRes = rawRead(ext.raw);
+            expect(descRes.includes("Z\n")).toBe(true);
+            ext.raw.st.dispose();
+
+            // A subsequent write on another session must complete immediately (not park forever on a dangling rewrite).
+            let other = sessionAt(port);
+            other.raw.st.timeout(5000)!;
+            expect(rawQuery(other.raw, "UPDATE t SET v = 2 WHERE id = 1")).toBe("C UPDATE 1\nZ\n");
+            other.raw.st.dispose();
+
+            const check = connectTo(port);
+            expect(cells(check, "SELECT v FROM t WHERE id = 1", [])).toBe("2\n");
+            check.dispose();
+        } finally {
+            Task.cancel(s.task);
+            Task.ended(s.task);
+        }
+    });
+
+    it("handles disconnect before, during, and after the off-loop WAL seal", () => {
+        checkSealBoundaryCase("disconnect", "before");
+        checkSealBoundaryCase("disconnect", "during");
+        checkSealBoundaryCase("disconnect", "after");
+    });
+
+    it("handles CancelRequest before, during, and after the off-loop WAL seal", () => {
+        checkSealBoundaryCase("cancel", "before");
+        checkSealBoundaryCase("cancel", "during");
+        checkSealBoundaryCase("cancel", "after");
+    });
+
+    it("handles statement_timeout before the off-loop WAL seal", () => {
+        checkSealBoundaryCase("timeout", "before");
+    });
+
+    it("handles statement_timeout during the off-loop WAL seal", () => {
+        checkSealBoundaryCase("timeout", "during");
+    });
+
+    it("handles statement_timeout after the off-loop WAL seal", () => {
+        checkSealBoundaryCase("timeout", "after");
+    });
+
+    it("drops temporary tables and views when a session disconnects during the off-loop WAL seal", () => {
+        const at = scratch();
+        const beforeSeal = syncGate();
+        const duringSeal = syncGate();
+        const afterSeal = syncGate();
+        const link: DiskLink = { beforeSeal, duringSeal, afterSeal } satisfies GatedLink;
+        const s = startedWith({ ...defaultOptions(at.path), threads: 1, synchronousCommit: true, disk: link });
+        try {
+            const port = s.port;
+            const setup = connectTo(port);
+            cells(setup, "CREATE TABLE t(id bigint primary key, v bigint not null)", []);
+            cells(setup, "INSERT INTO t SELECT g, 0 FROM generate_series(1, 100000) g", []);
+            cells(setup, "CREATE TABLE other(id bigint primary key, v bigint not null)", []);
+            cells(setup, "CHECKPOINT", []);
+            setup.dispose();
+
+            let writer = sessionAt(port);
+            writer.raw.st.timeout(10000)!;
+            expect(rawQuery(writer.raw, "CREATE TEMP TABLE tmp_detached(id bigint)")).toBe("C CREATE TABLE\nZ\n");
+            expect(rawQuery(writer.raw, "INSERT INTO tmp_detached VALUES (1)")).toBe("C INSERT 0 1\nZ\n");
+            expect(rawQuery(writer.raw, "CREATE TEMP VIEW tmp_detached_v AS SELECT id FROM tmp_detached")).toBe("C CREATE VIEW\nZ\n");
+
+            armGate(duringSeal);
+            sendQuery(writer.raw, "UPDATE t SET v = 1");
+            expect(waitGate(duringSeal)).toBe(true);
+            writer.raw.st.dispose();
+            Task.sleep(30);
+            releaseGate(duringSeal);
+
+            let next = sessionAt(port);
+            next.raw.st.timeout(5000)!;
+            expect(rawQuery(next.raw, "INSERT INTO other VALUES (1, 7)")).toBe("C INSERT 0 1\nZ\n");
+            next.raw.st.dispose();
+
+            const check = connectTo(port);
+            expect(cells(check, "SELECT count(*) FROM pg_class WHERE relpersistence = 't'", [])).toBe("0\n");
+            expect(cells(check, "SELECT count(*) FROM pg_tables WHERE tablename LIKE 'pg_temp_%'", [])).toBe("0\n");
+            expect(cells(check, "SELECT count(*) FROM pg_views WHERE viewname LIKE 'pg_temp_%'", [])).toBe("0\n");
+            check.dispose();
+        } finally {
+            releaseGate(beforeSeal);
+            releaseGate(duringSeal);
+            releaseGate(afterSeal);
+            Task.cancel(s.task);
+            Task.ended(s.task);
+        }
+    });
+});
