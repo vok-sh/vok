@@ -1098,6 +1098,157 @@ function emitDownCombineFlatPdl0(
     k.set(acc1, k.fma(sums0[1], bk01, k.get(acc1)));
     k.end();
 }
+/** GPU-scope L2-coherent release store of I32 `val` into global buffer `buf[idx]` (zero PCIe/system flush). */
+function storeRelGpu(k: mut Kernel, buf: i64, idx: i64, val: i64): void {
+    k.asm(`{ .reg .b64 %ga; mad.lo.s64 %ga, $1, 4, $x${buf}; st.release.gpu.global.u32 [%ga], $2; }`, -1, [idx, val]);
+}
+/** GPU-scope L2-coherent acquire load of I32 from global buffer `buf[idx]`. */
+function loadAcqGpu(k: mut Kernel, buf: i64, idx: i64): i64 {
+    return k.asm(`{ .reg .b64 %ga; mad.lo.s64 %ga, $1, 4, $x${buf}; ld.acquire.gpu.global.u32 $0, [%ga]; }`, K.I32, [idx]);
+}
+/** GPU-scope L2-coherent atomic I32 add of `val` into global buffer `buf[idx]`, returning the previous value. */
+function atomicAddGpu(k: mut Kernel, buf: i64, idx: i64, val: i64): i64 {
+    return k.asm(`{ .reg .b64 %ga; mad.lo.s64 %ga, $1, 4, $x${buf}; atom.add.acq_rel.gpu.global.u32 $0, [%ga], $2; }`, K.I32, [idx, val]);
+}
+/** Reduces `kSplits` GPU-scope L2-coherent partial sums in `scratch` via self-resetting `arrive[rb]` counter. */
+function emitSplitKReduceGpu(
+    k: mut Kernel, y: i64, scratch: i64, arrive: i64, parts: i64, isLastSmem: i64,
+    n: i64, splits: i64, kSplits: i64, rb: i64, sp: i64, t: i64, warp: i64, g: i64, q: i64,
+    v0: i64, v1: i64, add: bool, pdl: bool, biasBuf: i64 = -1, biasLen: i64 = 0
+): void {
+    if (splits > 1) {
+        k.when(k.eq(q, k.long(0)));
+        k.sstore(parts, k.add(k.mul(warp, k.long(16)), g), v0);
+        k.sstore(parts, k.add(k.mul(warp, k.long(16)), k.add(g, k.long(8))), v1);
+        k.end();
+        k.barrier();
+        k.when(k.lt(t, k.long(16)));
+        let tot = k.sload(parts, t);
+        for (const w of range(1, splits)) { tot = k.add(tot, k.sload(parts, k.add(t, k.long(16 * w)))); }
+        storeRelGpu(k, scratch, k.add(k.mul(sp, k.long(n)), k.add(k.mul(rb, k.long(16)), t)), k.bits(K.I32, tot));
+        k.end();
+    } else {
+        k.when(k.eq(q, k.long(0)));
+        const base = k.add(k.mul(sp, k.long(n)), k.mul(rb, k.long(16)));
+        storeRelGpu(k, scratch, k.add(base, g), k.bits(K.I32, v0));
+        storeRelGpu(k, scratch, k.add(base, k.add(g, k.long(8))), k.bits(K.I32, v1));
+        k.end();
+    }
+    k.barrier();
+    k.when(k.eq(t, k.long(0)));
+    const prev = atomicAddGpu(k, arrive, rb, k.int(1));
+    const last = k.eq(prev, k.int(kSplits - 1));
+    k.when(last); storeRelGpu(k, arrive, rb, k.int(0)); k.end();
+    k.sstore(isLastSmem, k.long(0), k.select(last, k.int(1), k.int(0)));
+    k.end();
+    k.barrier();
+    k.when(k.eq(k.sload(isLastSmem, k.long(0)), k.int(1)));
+    if (pdl) { k.releaseGrid(); }
+    k.when(k.lt(t, k.long(16)));
+    const col = k.add(k.mul(rb, k.long(16)), t);
+    let sum = k.bits(K.F32, loadAcqGpu(k, scratch, col));
+    for (const s of range(1, kSplits)) {
+        sum = k.add(sum, k.bits(K.F32, loadAcqGpu(k, scratch, k.add(k.long(s * n), col))));
+    }
+    if (biasBuf >= 0 && biasLen > 0) {
+        sum = k.add(sum, k.select(k.lt(col, k.long(biasLen)), k.load(biasBuf, k.min(col, k.long(biasLen - 1))), k.float(0.0)));
+    }
+    k.store(y, col, add ? k.add(k.load(y, col), sum) : sum);
+    k.end();
+    k.end();
+}
+/** Single-launch self-reducing multi-CTA split-K FP8 GEMV for `rows === 1` (`n/16 < SM count`, e.g. `2048x4096` on 5090). */
+export function gemvF8SplitKKernel(
+    n: i64, kk: i64, splits: i64, kSplits: i64, add: bool, pdl: bool = false, biasLen: i64 = 0
+): Kernel {
+    assert(n % 16 === 0 && kk % (64 * splits * kSplits) === 0 && kSplits >= 2 && kSplits <= 8);
+    const chunks = kk / 64; const groups = (kk + GROUP - 1) / GROUP; const perSplit = chunks / kSplits;
+    let k = K.kernel("gemv_f8_sk", 32 * splits);
+    const y = k.buffer("y", K.E_F32); const x = k.buffer("x", K.E_F32);
+    const codes = k.buffer("codes", K.E_I32); const scales = k.buffer("scales", K.E_F16);
+    const scratch = k.buffer("scratch", K.E_I32); const arrive = k.buffer("arrive", K.E_I32);
+    const biasBuf = biasLen > 0 ? k.buffer("bias", K.E_F32) : -1;
+    const parts = splits > 1 ? k.workgroup(K.E_F32, 16 * splits) : -1;
+    const isLastSmem = k.workgroup(K.E_I32, 1);
+    const gid = k.gid(); const t = k.tid(); const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const rb = k.udiv(gid, k.long(kSplits)); const sp = k.urem(gid, k.long(kSplits));
+    const c0 = k.mul(sp, k.long(perSplit)); const cEnd = k.add(c0, k.long(perSplit));
+    const cFirst = k.add(c0, warp);
+    // Prefetch first chunk's static FP8 weights + scales BEFORE waitGrid() for Blackwell PDL overlap.
+    const preW = loadChunkWords(k, codes, rb, chunks, cFirst, lane, 8);
+    const sAt0 = k.mul(k.add(k.mul(rb, k.long(groups)), k.ushr(cFirst, k.long(1))), k.long(16));
+    const preS0 = k.load(scales, k.add(sAt0, g)); const preS1 = k.load(scales, k.add(sAt0, k.add(g, k.long(8))));
+    if (pdl) { k.waitGrid(); }
+    const xRows = [k.long(0)];
+    const acc0 = k.variable(k.float(0)); const acc1 = k.variable(k.float(0));
+    const col0 = k.add(k.mul(cFirst, k.long(64)), k.mul(q, k.long(4)));
+    let sums0 = [k.float(0), k.float(0)];
+    emitF8TileDot(k, preW, loadChunkXs(k, x, xRows, col0, 1), sums0, 1, true, -1);
+    k.set(acc0, k.fma(sums0[0], preS0, k.get(acc0)));
+    k.set(acc1, k.fma(sums0[1], preS1, k.get(acc1)));
+    if (perSplit > splits) {
+        const c = k.repeat(k.add(cFirst, k.long(splits)), cEnd, k.long(splits));
+        const words = loadChunkWords(k, codes, rb, chunks, c, lane, 8);
+        const sAt = k.mul(k.add(k.mul(rb, k.long(groups)), k.ushr(c, k.long(1))), k.long(16));
+        const s0 = k.load(scales, k.add(sAt, g)); const s1 = k.load(scales, k.add(sAt, k.add(g, k.long(8))));
+        const col = k.add(k.mul(c, k.long(64)), k.mul(q, k.long(4)));
+        let sums = [k.float(0), k.float(0)];
+        emitF8TileDot(k, words, loadChunkXs(k, x, xRows, col, 1), sums, 1, true, -1);
+        k.set(acc0, k.fma(sums[0], s0, k.get(acc0)));
+        k.set(acc1, k.fma(sums[1], s1, k.get(acc1)));
+        k.next();
+        k.unroll(2);
+    }
+    let d0 = k.get(acc0); d0 = k.add(d0, k.shuffleXor(d0, 1)); d0 = k.add(d0, k.shuffleXor(d0, 2));
+    let d1 = k.get(acc1); d1 = k.add(d1, k.shuffleXor(d1, 1)); d1 = k.add(d1, k.shuffleXor(d1, 2));
+    emitSplitKReduceGpu(k, y, scratch, arrive, parts, isLastSmem, n, splits, kSplits, rb, sp, t, warp, g, q, d0, d1, add, pdl, biasBuf, biasLen);
+    return k;
+}
+/** Single-launch self-reducing multi-CTA split-K MoE down+combine for `rows === 1` (`unit < SM count`, e.g. `128 < 170`). */
+export function gemvDownCombineSplitKKernel(
+    unit: i64, kk: i64, each: i64, splits: i64, kSplits: i64, nvMode: i64, mx: bool,
+    hasBias: bool = false, add: bool = false, halfX: bool = false, pdl: bool = false
+): Kernel {
+    assert(kk % 64 === 0 && kSplits >= 2 && kSplits <= 8);
+    const chunks = kk / 64; const total = each * chunks; const stride = kSplits * splits;
+    const scaleElem = mx ? K.E_U16 : K.E_I32;
+    let k = K.kernel("gemv_downc_sk", 32 * splits);
+    const y = k.buffer("y", K.E_F32); const x = k.buffer("x", halfX ? K.E_I32 : K.E_F32);
+    const codes = k.buffer("codes", K.E_I32); const scales = k.buffer("scales", scaleElem);
+    const book = k.buffer("book", K.E_F32); const blocks = k.buffer("blocks", K.E_F32);
+    const table = k.buffer("table", K.E_F32);
+    const scratch = k.buffer("scratch", K.E_I32); const arrive = k.buffer("arrive", K.E_I32);
+    const bias = hasBias ? k.buffer("bias", K.E_F32) : -1;
+    const parts = splits > 1 ? k.workgroup(K.E_F32, 16 * splits) : -1;
+    const isLastSmem = k.workgroup(K.E_I32, 1);
+    const gid = k.gid(); const t = k.tid(); const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const local = k.udiv(gid, k.long(kSplits)); const sp = k.urem(gid, k.long(kSplits));
+    const idx0 = k.add(k.mul(sp, k.long(splits)), warp);
+    const acc0 = k.variable(k.float(0)); const acc1 = k.variable(k.float(0));
+    if (pdl) {
+        emitDownCombineFlatPdl0(
+            k, mx, nvMode, unit, kk, each, chunks, hasBias, halfX, x, codes, scales, book, blocks, table, bias,
+            k.long(0), local, idx0, lane, g, q, acc0, acc1
+        );
+    }
+    const idx = k.repeat(pdl ? k.add(idx0, k.long(stride)) : idx0, k.long(total), k.long(stride));
+    const ei = k.udiv(idx, k.long(chunks)); const c = k.urem(idx, k.long(chunks));
+    const pick = k.to(K.I64, k.load(blocks, ei));
+    k.when(k.ge(pick, k.long(0)));
+    const wt = k.load(table, k.add(k.mul(ei, k.long(2)), k.long(1)));
+    const xRow = [k.mul(ei, k.long(halfX ? kk / 2 : kk))];
+    emitPickBias(k, hasBias, bias, pick, unit, local, g, q, c, wt, acc0, acc1);
+    const rb = k.add(k.mul(pick, k.long(unit)), local);
+    emitDownCombineFlatChunk(k, mx, nvMode, x, codes, scales, book, rb, chunks, c, lane, g, q, xRow, wt, acc0, acc1, halfX);
+    k.end();
+    k.next();
+    let d0 = k.get(acc0); d0 = k.add(d0, k.shuffleXor(d0, 1)); d0 = k.add(d0, k.shuffleXor(d0, 2));
+    let d1 = k.get(acc1); d1 = k.add(d1, k.shuffleXor(d1, 1)); d1 = k.add(d1, k.shuffleXor(d1, 2));
+    emitSplitKReduceGpu(k, y, scratch, arrive, parts, isLastSmem, 16 * unit, splits, kSplits, local, sp, t, warp, g, q, d0, d1, add, pdl);
+    return k;
+}
 /** Zero-atomic fused MoE down + weighted combine for small steps (`rows <= 4`, `ur === 1`): supports NV4, MX4, Q2,
  * and 2D-VQ VQ15, both VRAM-resident and tiered (VRAM hot + zero-copy pinned RAM cold). */
 export function gemvDownCombineKernel(
