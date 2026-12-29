@@ -1670,16 +1670,17 @@ function combineKernel(
     return k;
 }
 // ---- Small-batch (n = 1..8) fused K-split router + warp route/units + W4A16 MoE down-combine -----------------------
-/** Multi-CTA K-split 8-bit codebook router GEMV (136 CTAs x 4 warps for 272x2048 instead of 17 CTAs -> 8x SM saturation). */
-function routerSplitKernel(rn: i64, kk: i64, splits: i64, rows: i64, pdl: bool): Kernel {
-    assert(rn % 16 === 0 && kk % (splits * 256) === 0 && rows <= 8);
+/** Multi-CTA K-split 8-bit codebook router GEMV (wider warps/fewer splits for PDL co-residency and fewer route_units loads). */
+function routerSplitKernel(rn: i64, kk: i64, splits: i64, rows: i64, pdl: bool, warps: i64 = 4): Kernel {
+    assert(rn % 16 === 0 && kk % (splits * warps * 64) === 0 && rows <= 8);
     const chunks = kk / 64; const groups = kk / GROUP; const perSplit = chunks / splits;
-    let k = K.kernel("router8", 128);
+    const threads = 32 * warps;
+    let k = K.kernel("router8", threads);
     const out = k.buffer("out", K.E_F32); const x = k.buffer("x", K.E_F32);
     const codes = k.buffer("codes", K.E_I32); const scales = k.buffer("scales", K.E_F16);
     const book = k.buffer("book", K.E_F32);
     const values = k.workgroup(K.E_F32, 256);
-    const parts = k.workgroup(K.E_F32, 4 * 16 * rows);
+    const parts = k.workgroup(K.E_F32, warps * 16 * rows);
     const gid = k.gid(); const t = k.tid(); const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
     const rb = k.udiv(gid, k.long(splits)); const sp = k.urem(gid, k.long(splits));
     const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
@@ -1702,16 +1703,24 @@ function routerSplitKernel(rn: i64, kk: i64, splits: i64, rows: i64, pdl: bool):
         }
         return xs;
     };
-    const c0 = k.mul(sp, k.long(perSplit)); const once = perSplit === 4;
+    const c0 = k.mul(sp, k.long(perSplit)); const once = perSplit === warps;
     // Prefetch codebook and static router weights BEFORE waitGrid() so PDL overlaps them with the preceding HC up-mix.
     const earlyW = once ? loadStatic(k.add(c0, warp)) : [];
-    k.sstore(values, t, k.load(book, t));
-    k.sstore(values, k.add(t, k.long(128)), k.load(book, k.add(t, k.long(128))));
+    if (threads === 128) {
+        k.sstore(values, t, k.load(book, t));
+        k.sstore(values, k.add(t, k.long(128)), k.load(book, k.add(t, k.long(128))));
+    } else if (threads === 256) {
+        k.sstore(values, t, k.load(book, t));
+    } else {
+        k.when(k.lt(t, k.long(256)));
+        k.sstore(values, t, k.load(book, t));
+        k.end();
+    }
     k.barrier();
     if (pdl) { k.waitGrid(); k.releaseGrid(); }
     let acc: Vec<i64> = [];
     for (const _ of range(0, 2 * rows)) { acc.push(k.variable(k.float(0.0))); }
-    const ci = once ? k.add(c0, warp) : k.repeat(k.add(c0, warp), k.add(c0, k.long(perSplit)), k.long(4));
+    const ci = once ? k.add(c0, warp) : k.repeat(k.add(c0, warp), k.add(c0, k.long(perSplit)), k.long(warps));
     const wLoaded = once ? earlyW : loadStatic(ci);
     const xLoaded = loadX(ci);
     const words = wLoaded.slice(0, 8); const s0 = wLoaded[8]; const s1 = wLoaded[9];
@@ -1731,7 +1740,7 @@ function routerSplitKernel(rn: i64, kk: i64, splits: i64, rows: i64, pdl: bool):
         k.set(acc[2 * m + 1], k.fma(sums[2 * m + 1], s1, k.get(acc[2 * m + 1])));
     }
     if (!once) { k.next(); }
-    storeGemvSplit(k, acc, parts, out, -1, rb, sp, t, warp, g, q, rows, rn, false);
+    storeGemvSplit(k, acc, parts, out, -1, rb, sp, t, warp, g, q, rows, rn, false, warps);
     return k;
 }
 /** O(1) shared-atomic histogram + warp-scan prefix sum + scatter for packing routed picks into `ur`-row MoE units. */
@@ -2028,12 +2037,14 @@ function tryLaunchSmallExperts(
     const splitRouter = router.format === 8 && isCodebook(router.format)
         && !router.turned && !adapted(e, router) && rn % 16 === 0 && rn <= 512
         && router.k % 2048 === 0 && e.rows >= 8 * n;
-    const routerSplits: i64 = splitRouter ? 8 : 1;
+    const wideRouter = splitRouter && g.units() >= 80 && router.k % 2048 === 0;
+    const routerSplits: i64 = !splitRouter ? 1 : wideRouter ? 4 : 8;
+    const routerWarps: i64 = wideRouter ? 8 : 4;
     if (splitRouter) {
-        const rk = g.compile(`llm router${routerSplits} ${rn} ${router.k} ${n}${pdl ? " pdl" : ""}`, (): Kernel => {
-            return routerSplitKernel(rn, router.k, routerSplits, n, pdl);
+        const rk = g.compile(`llm router${routerSplits}w${routerWarps} ${rn} ${router.k} ${n}${pdl ? " pdl" : ""}`, (): Kernel => {
+            return routerSplitKernel(rn, router.k, routerSplits, n, pdl, routerWarps);
         });
-        g.launch(rk, (rn / 16) * routerSplits, 128, [
+        g.launch(rk, (rn / 16) * routerSplits, 32 * routerWarps, [
             f.bufs[F_R].address(), e.device.work[W_Y].address(),
             router.codes.address(), router.scales.address(), router.book.address()
         ])!;
