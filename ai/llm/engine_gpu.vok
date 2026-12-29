@@ -1,0 +1,439 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/engine_gpu: GPU forward step execution, multi-GPU pipeline/TP stage stepping, prompt page sizing, and remote PP stage serving.
+import * as Math from "vok/math";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import {Buffer, Gpu, Pinned} from "@vok/hw/gpu";
+import {hostRouted, isDiskTier, promoteTiered} from "./flash.vok";
+import {checkColdMoe} from "./cold_moe.vok";
+import {csa2GraphTag, csa2RecordEngramStep} from "./models/deepseek/csa2.vok";
+import {Tiles} from "./kv_tile.vok";
+import {downloadStreams, uploadStreams} from "./streams.vok";
+import {stagePle} from "./models/qwen4/ple.vok";
+import {MAX_ASYNC_PREFILL, hasActiveDecoders, shouldSettleStep} from "./generate.vok";
+import {pooled} from "./kept.vok";
+import {
+    describe,
+    embedRows,
+    launchHead,
+    launchMain,
+    normEmbeds,
+    padShortPrefill,
+    paged,
+    replayed,
+    replayedParallel,
+    settled,
+    stepRoom
+} from "./gpu.vok";
+import * as Block from "./block.vok";
+import * as DistInfer from "./dist_infer.vok";
+import {cpuLayers} from "./host.vok";
+import {PAGE} from "./kvformat.vok";
+import {Visual} from "./sample.vok";
+import {
+    Engine,
+    F_H,
+    Rows,
+    W_LAYER_EMBED,
+    W_POOL,
+    W_X,
+    interleaved,
+    mtpOn,
+    pageBytes,
+    prefillStepNsFor
+} from "./state.vok";
+
+/** Sizes the KV pool of an encoder/prompt engine (`EngineOptions.prompt`) for `rows` rows (0 returns pages to 1). */
+export function sizePromptPages(self: mut Engine, rows: i64): void throws string {
+    const gpu = self.model.gpu;
+    if (gpu === undefined || !pooled(self)) { return; }
+    const g = gpu;
+    // In shipped release binaries (no VOK_BUILD dev tree), prevent VOK_GPU_SOURCES from dumping runtime PTX/IR.
+    if (sys.environment("VOK_BUILD") === undefined) { g.sealSources(); } const each = pageBytes(self);
+    const need = rows <= 0 ? 1 : Math.minI64(self.device.maxPages, (rows + PAGE - 1) / PAGE + 1);
+    if (self.device.work[W_POOL].bytes / each === need) { return; }
+    try {
+        // The old pages go first: one page stands in while the new ones find their room.
+        self.device.work[W_POOL] = g.bytes(each); g.trim();
+        if (need > 1) {
+            stepRoom(self, g, need * each, "the prompt's keys and values");
+            self.device.work[W_POOL] = g.bytes(need * each);
+        }
+    } catch (why: Error) { self.device.free = [0]; self.device.refs = [0]; throw why.message; }
+    self.device.free = []; self.device.refs = new Array(need).fill(0);
+    for (const p of range(0, need)) { self.device.free.push(need - 1 - p); }
+}
+
+/** Forwards captured block-drafter tap slices from a non-last multi-GPU stage to the final stage's drafter in one transfer. */
+function forwardStageTaps(
+    srcStage: Engine, srcGpu: Gpu, headSt: Engine, headGpu: Gpu, n: i64, dim: i64, pin: Option<Pinned>
+): void {
+    if (srcStage.device.tapBuf === undefined || headSt.block === undefined || headSt.device.tapBuf === undefined) {
+        return;
+    }
+    const idxs = Block.stageTapIndices(srcStage);
+    if (idxs.length === 0) { return; }
+    const sliceFloats = n * dim;
+    const totalFloats = idxs.length * sliceFloats;
+    const totalBytes = 4 * totalFloats;
+    const headBuf = headSt.device.tapBuf!;
+    const ok = headGpu.copyBetween(headBuf, srcGpu, srcStage.device.tapBuf!, totalBytes, pin, 0, 0);
+    if (!ok) {
+        srcGpu.enter();
+        const tmp = srcGpu.download(srcStage.device.tapBuf!, totalFloats, 0);
+        headGpu.enter();
+        headGpu.write(headBuf, tmp);
+    } else {
+        headGpu.enter();
+    }
+    for (const k of range(0, idxs.length)) {
+        Block.tap(headSt, headGpu, n, idxs[k], headBuf.address() + u64(4 * k * sliceFloats));
+    }
+}
+
+/** Checks that any active cold-MoE helper pool on `e` (and its pipeline stages / peers) is still alive and healthy. */
+export function checkColdMoeAll(e: Engine): void throws string {
+    checkColdMoe(e.flash.coldMoe);
+    for (const st of e.stages) { checkColdMoe(st.flash.coldMoe); }
+    for (const pr of e.peers) { checkColdMoe(pr.flash.coldMoe); }
+}
+
+/** Suspend this task before the first readback, including the tier counters. A staged model pipelines the
+ * next chunk unless this stage reads results. A short last chunk can still attend to a long prompt. */
+function finishStep(e: mut Engine, g: Gpu, rows: i64, wanted: i64, tiles: Tiles): void throws string {
+    const tiered = !e.vramOnly && e.model.tierHost !== undefined;
+    const single = e.stages.length === 0 && e.model.firstLayer === 0;
+    const paced = wanted === 0 && hasActiveDecoders(e, 0);
+    const asyncOk = single && wanted === 0 && !tiered && !paced && e.queue.waiting.length === 0
+        && (e.device.unsettled ?? 0) < MAX_ASYNC_PREFILL;
+    // Settle mixed intermediate prefill (wanted === 0 beside decoders) so graphed chunks cannot queue ahead of decode.
+    const long = shouldSettleStep(rows, wanted, tiles.longest, prefillStepNsFor(e.queue, rows), e.queue.decodeNs, paced, asyncOk);
+    if (long && (single || wanted > 0 || tiered)) {
+        g.settle().mapErr(why => why.message);
+        e.device.unsettled = 0;
+    } else if (asyncOk) {
+        e.device.unsettled = (e.device.unsettled ?? 0) + 1;
+        Task.pause();
+    } else if (wanted > 0) {
+        e.device.unsettled = 0;
+    }
+    if (tiered && e.draft.sending === 0) { promoteTiered(e, g); }
+    checkColdMoe(e.flash.coldMoe);
+}
+
+/** Runs a multi-GPU pipelined step across `e` and all `e.stages`, forwarding streams and block-drafter taps. */
+function forwardStages(
+    e: mut Engine, g: Gpu, rows: Rows, streamed: bool, n: i64, segments: i64, w: i64, tiles: Tiles
+): void throws string {
+    replayed(e, g, `main ${n} ${segments} ${w} ${tiles.count}x${tiles.rows}`, false, n, segments, w, tiles);
+    finishStep(e, g, n, w, tiles);
+    let prevGpu = g;
+    let prevBuf = streamed ? e.flash.bufs[F_H] : e.device.work[W_X];
+    const peerBytes = streamed ? (e.plan.halfStreams ? 2 : 4) * n * e.model.arch.hc * e.model.arch.dim
+        : 4 * n * e.model.arch.dim;
+    let h: Vec<f32> = [];
+    const lastIdx = e.stages.length - 1;
+    const headSt = e.stages[lastIdx];
+    const headGpu = headSt.model.gpu!;
+    const tapDim = e.model.arch.dim;
+    const pin = e.device.stagePin;
+    try {
+        forwardStageTaps(e, g, headSt, headGpu, n, tapDim, pin);
+        for (const i of range(0, e.stages.length)) {
+            let st = e.stages[i]; const sg = st.model.gpu!;
+            const dstBuf = streamed ? st.flash.bufs[F_H] : st.device.work[W_X];
+            const usedDirect = sg.copyBetween(dstBuf, prevGpu, prevBuf, peerBytes, pin, 0, 0, false);
+            if (!usedDirect) {
+                prevGpu.enter();
+                h = streamed ? downloadStreams(i === 0 ? e : e.stages[i - 1], prevGpu, n)
+                    : prevGpu.download(prevBuf, n * e.model.arch.dim);
+            } else { h = []; }
+            sg.enter(); st.lengths = e.lengths; st.long = e.long; st.lora.slot = e.lora.slot;
+            gpuForward(st, sg, rows, h, [], undefined, usedDirect);
+            if (i < lastIdx) { forwardStageTaps(st, sg, headSt, headGpu, n, tapDim, pin); }
+            prevGpu = sg; prevBuf = dstBuf;
+            e.stages[i] = st;
+        }
+        if (rows.wanted.length === 0 && hasActiveDecoders(e, 0)) { prevGpu.settle().mapErr(why => why.message); }
+    } finally { g.enter(); }
+}
+
+/** Forwards local GPU hidden states (`W_X`) to the next remote TCP pipeline stage and runs `launchHead` if local. */
+function forwardRemoteNext(e: Engine, g: Gpu, rows: Rows, n: i64, w: i64): void throws string {
+    const nxt = e.remoteNext!;
+    const dim = e.model.arch.dim;
+    const localHidden = g.download(e.device.work[W_X], n * dim);
+    const frame = DistInfer.f32StepFrame(e.queue.steps, 0, rows.slots, rows.positions, dim, localHidden);
+    const resp = DistInfer.exchangeActivation(nxt.host, nxt.port, frame);
+    g.write(e.device.work[W_X], DistInfer.frameToF32(resp));
+    if (w > 0) { launchHead(e, g, e.model.deviceSmall[e.model.norm], w, false); }
+}
+
+/** Only a single causal prompt with no draft rollback can discard earlier decoder rows. */
+function firstCsa2Output(e: Engine, rows: Rows): i64 {
+    if (rows.tokens.length <= 1 || e.model.arch.oLoraRank <= 0 || e.exact || rows.segments.length !== 3
+        || rows.own !== 1 || rows.drafts[0] !== 0 || e.dspark !== undefined || e.block !== undefined || mtpOn(e)) { return 0; }
+    let first = rows.tokens.length - 1;
+    for (const row of rows.wanted) { first = Math.minI64(first, row); }
+    return first;
+}
+
+/** Checks cold-MoE helper health and prepares paged KV tables before a GPU forward step. */
+function beginGpuStep(e: mut Engine, g: Gpu, rows: Rows): void throws string {
+    checkColdMoe(e.flash.coldMoe);
+    let slots: Vec<i64> = []; let counts: Vec<i64> = [];
+    for (let s: i64 = 0; s < rows.segments.length; s += 3) {
+        slots.push(rows.segments[s]);
+        counts.push(rows.segments[s + 2]);
+    }
+    paged(e, g, slots, counts);
+}
+
+/** A step on the GPU; returns the hidden states after each of `taps` (see forward). */
+export function gpuForward(
+    e: mut Engine, g: Gpu, rows: Rows, x: Vec<f32>, taps: Vec<i64>, visual: Option<Visual> = undefined,
+    peerReady: bool = false
+): Vec<f32> throws string {
+    beginGpuStep(e, g, rows);
+    // Each row's LoRA (gemm linear): its slot's; from e.rows on, each wanted row's, the rows the head reads.
+    e.lora.live = false;
+    if (e.lora.rows.length > 0) {
+        for (let s: i64 = 0; s < rows.segments.length; s += 3) {
+            e.lora.live = e.lora.live || e.lora.slot[rows.segments[s]] >= 0;
+        }
+    }
+    if (e.lora.live) {
+        let which: bytes = new Array(4 * (e.rows + rows.wanted.length)).fill(0u);
+        for (const i of range(0, rows.slots.length + rows.wanted.length)) {
+            const at = i < rows.slots.length ? i : e.rows + i - rows.slots.length;
+            const s = rows.slots[i < rows.slots.length ? i : rows.wanted[i - rows.slots.length]];
+            // -1 (no LoRA) is the I32 0xFFFFFFFF the kernels read; u64(-1) is an overflow.
+            const v = e.lora.slot[s] < 0 ? 0xFFFFFFFFu : u64(e.lora.slot[s]);
+            for (const k of range(0, 4)) { which[4 * at + k] = (v >> u64(8 * k)) & 255u; }
+        }
+        g.writeBytes(e.lora.rows[0], which);
+    }
+    // The buffers this step takes beyond the engine's (hidden states kept for an encoder, a picture's deepstack
+    // rows) have their room before the layers settle: the layers give it (stepRoom), never a fault after.
+    {
+        const dimS = e.model.arch.dim; const most = Math.minI64(e.rows, e.context); let lack: i64 = 0;
+        if (taps.length > 0) {
+            const has = Memory.load(e.device.taps);
+            const want = taps.length * Math.maxI64(rows.tokens.length, most) * dimS;
+            if (has.length === 0 || has[0].count < want) { lack += 4 * want; }
+        }
+        if (visual !== undefined && visual.rows.length > 0) {
+            const kept = Memory.load(e.device.deep);
+            for (const i of range(0, visual.deep.length)) {
+                const d = visual.deep[i].length;
+                if (taps.length === 0) { lack += 4 * d; }
+                else if (i >= kept.length) { lack += 4 * Math.maxI64(d, most * dimS); }
+                else if (kept[i].count < d) { lack += 4 * d; }
+            }
+        }
+        if (lack > 0) { stepRoom(e, g, lack, "the prompt's rows"); }
+    }
+    // The layers' weights where the step reads them; a step that copies some to the card is not recorded.
+    const whole = settled(e, g);
+    const streamed = e.model.arch.hc > 1;
+    const hasStreams = streamed && (peerReady || (x.length > 0 && x.length !== rows.tokens.length * e.model.arch.dim));
+    const active = padShortPrefill(
+        e, rows, x.length, taps.length, visual !== undefined && visual.rows.length > 0, hasStreams
+    );
+    const tiles = describe(
+        e, g, active.slots, active.positions, active.segments, active.drafts, active.wanted, active.ropes, active.grid, active.starts
+    );
+    if (e.model.arch.ple >= 0) { stagePle(e, g, active); }
+    const table = e.model.embedTable;
+    if (peerReady) {
+        // Direct GPU-to-GPU peer transfer already populated F_H or W_X on this device.
+    } else if (hasStreams) {
+        uploadStreams(e, g, x);
+    } else if (x.length === 0 && table !== undefined) {
+        embedRows(e, g, table, active.tokens, W_X, rows.tokens.length);
+        if (e.model.looped !== undefined) { normEmbeds(e, g, active.tokens.length); }
+    } else {
+        g.write(e.device.work[W_X], x);
+    }
+    // A picture's rows: runs of [step row, picture row, count]. Gathered rows take their embeddings, one copy a run.
+    const dim0 = e.model.arch.dim;
+    let runs: Vec<i64> = [];
+    let deep: Vec<Buffer> = [];
+    if (visual !== undefined && visual.rows.length > 0) {
+        const v = visual;
+        for (const k of range(0, v.rows.length)) {
+            if (k > 0 && v.rows[k] === v.rows[k - 1] + 1) { runs[runs.length - 1] += 1; }
+            else { runs.push(v.rows[k]); runs.push(k); runs.push(1); }
+        }
+        for (let i: i64 = 0; i < runs.length && x.length === 0; i += 3) {
+            g.write(
+                e.device.work[W_X],
+                v.embeds.slice(runs[i + 1] * dim0, (runs[i + 1] + runs[i + 2]) * dim0),
+                runs[i] * dim0
+            );
+        }
+        if (taps.length === 0) {
+            for (const d of v.deep) { const b = g.buffer(d.length)!; g.write(b, d); deep.push(b); }
+        }
+        else {
+            // An encoder's step: the engine's buffers of its largest step (Device.deep), as its hidden states'.
+            const most = Math.minI64(e.rows, e.context) * dim0;
+            // A buffer is made first and the cell read after it: making one may wait.
+            for (const i of range(0, v.deep.length)) {
+                const held = Memory.load(e.device.deep);
+                const fresh = i >= held.length;
+                if (fresh || held[i].count < v.deep[i].length) {
+                    const made = g.buffer(fresh ? Math.maxI64(v.deep[i].length, most) : v.deep[i].length)!;
+                    let has = Memory.load(e.device.deep);
+                    if (i >= has.length) { has.push(made); } else { has[i] = made; }
+                    Memory.store(e.device.deep, has);
+                }
+                const b = Memory.load(e.device.deep)[i];
+                g.write(b, v.deep[i]); deep.push(b);
+            }
+        }
+    }
+    // A stage before the last has no head (Model.stages).
+    const n = active.tokens.length; const segments = active.segments.length / 3;
+    if (isDiskTier(e.model)) {
+        e.flash.prefill = n > segments + rows.drafts.reduce((sum, d) => sum + d, 0);
+    }
+    csa2RecordEngramStep(e, rows, g);
+    if (rows.layerInputs !== undefined) { g.write(e.device.work[W_LAYER_EMBED], rows.layerInputs!); }
+    const w = e.model.head >= 0 ? rows.wanted.length : 0;
+    // A Flash step keeps no hidden states yet.
+    if (streamed && (taps.length > 0 || deep.length > 0 || e.remoteNext !== undefined)) {
+        throw "a Flash model gives logits only yet";
+    }
+    if (e.peers.length > 0 && e.mesh !== undefined) {
+        for (const i of range(0, e.peers.length)) {
+            let pr = e.peers[i]; const pg = pr.model.gpu!;
+            pg.enter();
+            pr.lengths = e.lengths; pr.long = e.long; pr.lora.slot = e.lora.slot;
+            settled(pr, pg);
+            describe(
+                pr, pg, rows.slots, rows.positions, rows.segments, rows.drafts, rows.wanted, rows.ropes, rows.grid, rows.starts
+            );
+            if (x.length === 0 && pr.model.embedTable !== undefined) {
+                embedRows(pr, pg, pr.model.embedTable!, rows.tokens);
+            } else {
+                pg.write(pr.device.work[W_X], x);
+            }
+            e.peers[i] = pr;
+        }
+        g.enter();
+        const csa2Tag = csa2GraphTag(e, n);
+        replayedParallel(e, g, `par ${n} ${segments} ${w} ${tiles.count}x${tiles.rows}${csa2Tag}`, n, w, rows.own);
+        finishStep(e, g, n, w, tiles);
+        return [];
+    }
+    if (e.stages.length > 0) {
+        forwardStages(e, g, rows, streamed, n, segments, w, tiles);
+        return [];
+    }
+    const firstWanted = firstCsa2Output(e, rows);
+    // A step that copies layers to the card, runs hybrid GPU+CPU experts, or runs dynamic MLA/CSA2 attention is launched.
+    if (
+        e.remoteNext === undefined && taps.length === 0 && rows.own === 1 && deep.length === 0 && whole
+            && firstWanted === 0 && !hostRouted(e.model, n) && e.model.arch.kvLoraRank === 0
+    ) {
+        const csa2Tag = csa2GraphTag(e, n);
+        const voTag = e.vramOnly ? " vo" : "";
+        replayed(
+            e, g, `main ${n} ${segments} ${w} ${tiles.count}x${tiles.rows}${hasStreams ? " hs" : ""}${csa2Tag}${voTag}`, false,
+            n, segments, w, tiles, 0, 0u, hasStreams, rows.argmaxOnly ?? false
+        );
+        finishStep(e, g, n, w, tiles);
+        return [];
+    }
+    // Steps that keep hidden states or read a padding row are rare (a text encoder's prompt): launched, not recorded.
+    // `kept` is read only with taps: the engine's buffer of its largest step (Device.taps), whatever the rows.
+    const dim = e.model.arch.dim;
+    let kept = e.device.work[W_X];
+    if (taps.length > 0) {
+        const need = taps.length * Math.maxI64(n, Math.minI64(e.rows, e.context)) * dim;
+        const has = Memory.load(e.device.taps);
+        if (has.length === 0 || has[0].count < need) {
+            // The smaller buffer goes first, for its room; the new one is stored as it is made.
+            const none: Vec<Buffer> = []; Memory.store(e.device.taps, none);
+            const made = g.buffer(need)!;
+            Memory.store(e.device.taps, [made]);
+        }
+        kept = Memory.load(e.device.taps)[0];
+    }
+    launchMain(e, g, n, segments, e.remoteNext !== undefined ? 0 : w, tiles, rows.own, taps, kept, deep, runs, hasStreams, firstWanted);
+    if (e.remoteNext !== undefined) { forwardRemoteNext(e, g, rows, n, w); }
+    finishStep(e, g, n, w, tiles);
+    // One copy of every tap's rows: a copy for each tap, from the first row to its own, moved the first tap's rows
+    // as many times as there are taps.
+    let states: Vec<Vec<f32>> = [];
+    const all = taps.length > 0 ? g.download(kept, taps.length * n * dim) : [];
+    for (const i of range(0, taps.length)) { states.push(all.slice(i * n * dim, (i + 1) * n * dim)); }
+    return interleaved(states, n, dim);
+}
+
+/** Runs one incoming remote PP activation frame on `eng` (CPU or GPU, single- or multi-slot) and returns the output frame. */
+function runStageFrame(eng: mut Engine, frame: DistInfer.ActivationFrame): DistInfer.ActivationFrame throws string {
+    const a = eng.model.arch;
+    if (frame.dim !== a.dim) { throw `stage dim mismatch: frame ${frame.dim} != model ${a.dim}`; }
+    const n = frame.rows;
+    const step = DistInfer.decodeStepFrame(frame, eng.lengths[0]);
+    let segs: Vec<i64> = []; let drafts: Vec<i64> = [];
+    for (const i of range(0, n)) {
+        const s = step.slots[i];
+        if (s < 0 || s >= eng.slots) { throw `stage slot ${s} out of range (slots=${eng.slots})`; }
+        if (i === 0 || step.slots[i - 1] !== s) {
+            segs.push(s); segs.push(i); segs.push(0); drafts.push(0);
+        }
+        segs[segs.length - 1] += 1;
+        // Keep local slot length synchronized with upstream position (handles reset/new turn cleanly).
+        if (step.positions[i] === 0 && eng.lengths[s] > 0) { eng.reset(s); }
+    }
+    const r: Rows = {
+        tokens: new Array(n).fill(0), slots: step.slots, positions: step.positions, ropes: step.positions,
+        grid: [], own: 1, wanted: [], segments: segs, drafts: drafts, starts: []
+    };
+    let xOut: Vec<f32> = [];
+    if (eng.model.gpu === undefined) {
+        let states: Vec<Vec<f32>> = [];
+        xOut = cpuLayers(eng, r, step.hidden, [], states, []);
+    } else {
+        const g = eng.model.gpu!;
+        gpuForward(eng, g, r, step.hidden, []);
+        xOut = g.download(eng.device.work[W_X], n * a.dim);
+    }
+    for (let k: i64 = 0; k < segs.length; k += 3) {
+        const s = segs[k]; const first = segs[k + 1]; const cnt = segs[k + 2];
+        eng.lengths[s] = step.positions[first + cnt - 1] + 1;
+    }
+    let outFrame = frame.dtype === DistInfer.DTYPE_F32_STEP
+        ? DistInfer.f32StepFrame(frame.stepId, frame.stage + 1, step.slots, step.positions, a.dim, xOut)
+        : DistInfer.f32Frame(frame.stepId, frame.stage + 1, n, a.dim, xOut);
+    if (eng.remoteNext !== undefined) {
+        const nxt = eng.remoteNext!;
+        outFrame = DistInfer.exchangeActivation(nxt.host, nxt.port, outFrame);
+    }
+    return outFrame;
+}
+
+/** Serves `self` as a remote Pipeline-Parallel stage over persistent TCP (`GIZPP1`). */
+export function serveEngineStage(
+    self: mut Engine, host: string, port: i64, maxSteps: i64 = 0, onListen?: (boundPort: i64) => void
+): void throws string {
+    const cell = Memory.create(self);
+    try {
+        DistInfer.serveActivationStage(host, port, (frame: DistInfer.ActivationFrame): DistInfer.ActivationFrame throws string => {
+            let eng = Memory.take(cell);
+            try {
+                const resp = runStageFrame(eng, frame);
+                return resp;
+            } finally {
+                Memory.store(cell, eng);
+            }
+        }, maxSteps, onListen);
+    } finally {
+        self = Memory.take(cell);
+    }
+}

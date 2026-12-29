@@ -1,0 +1,934 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/engine_build: Engine construction, GPU work and KV pool planning, SWA split, step-down retries, replan, and teardown.
+import * as Math from "vok/math";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import {indices} from "vok/collections";
+import {isGgmlRaw, isPreservedGguf, roundUp} from "../quant.vok";
+import {uploadGgmlGrids} from "./ggml_gpu.vok";
+import {ATTENTION, Arch, HC_WIDE} from "./shape.vok";
+import * as RowOps from "../netops/rows.vok";
+import {Buffer, Gpu} from "@vok/hw/gpu";
+import {
+    DESKTOP_SERVE_ROWS, STEP_DRAFTS, STEP_EXPERTS, STEP_MIN_ROWS, STEP_RESERVE, STEP_RESERVE_ZERO, STEP_VISION,
+    adaptiveRuntimeReserve, continuousRuntimeReserve, defaultServeContextFor, dynamicStateCap, executionPlan,
+    formatTightLowered, isCompactDesktopGpu, nextTightStep, parseByteSize, requireOn, runsOn, specOfArch
+} from "./plan.vok";
+import {stretched} from "./arch.vok";
+import {flashRoom, flashSetup, flashWorkSizes, isDiskTier, landComing, saveHeat} from "./flash.vok";
+import {stopColdMoe} from "./cold_moe.vok";
+import {csa2Close, csa2KvCap, csa2Setup} from "./models/deepseek/csa2.vok";
+import {loopSetup} from "./loop.vok";
+import {nvLines} from "./gemm_nv.vok";
+import {deltaChunkFloats} from "./delta.vok";
+import {LOOKUP, RECALL_MATCH, draftLimit} from "./generate.vok";
+import {forgotten, pooled, ramPoolFor} from "./kept.vok";
+import {copiesLayers, releaseRecordings, resetDraftBlocks, writeBlocks} from "./gpu.vok";
+import * as Block from "./block.vok";
+import * as DSpark from "./models/deepseek/dspark.vok";
+import * as DistInfer from "./dist_infer.vok";
+import {pleSetup} from "./host.vok";
+import {
+    KV2_SINK, KvFormat, KvGroup, KvPlan, PAGE, UNMEASURED, kvAllowed, kvChoice, kvCostsOf, kvFormats, kvFormatsFor,
+    kvHiKinds, kvHiSpace, kvIndexFp8, kvLayout, kvLeast, kvPlan, kvPrior
+} from "./kvformat.vok";
+import {
+    DRAFTS, DRAFT_SHARE, Engine, LEVELS, Model, NO_RING, NO_SWA_RING, OffloadedPage, PACE_CLASSES, SPLIT_ROOM,
+    STREAM_RESERVE, ScratchPlan, W_CONV, W_KV_HI, W_MAP, W_POOL, W_STATE, W_SWA_POOL, W_TABLE,
+    allocEngineWork, attentionLayers, attentionWidth, closeOffloads, convArriveOffset, convArriveSize, deltaTerms,
+    descSize, draftRows, indexLayers, mtpOn, newSamState, newSparseActive, nextPow2, noFlash, noLora, noSwa, noTurn,
+    pageBytes, partCapacity, partFloats, planScratch, poolLayers, poolShapes, stateLayers, stateWords, swaMaxStepCap,
+    swaRingPages, verificationRows, wantedRows, widestOutput, workInputWidths, workNeedBytes, workScratchFloats
+} from "./state.vok";
+import {adaptEngine} from "./engine_lora.vok";
+import {EngineOptions, autoSlots, fusions, preferEightBitKv} from "./engine_options.vok";
+
+const LEAN_ROWS: i64 = 512;
+const LEAN_RESERVE: i64 = 134_217_728;
+const nextEngineId = Task.atomicGlobal("@vok/ai/llm engine_id");
+
+type SwaSplit = {
+    eligible: bool;
+    maxWindow: i64;
+    globalWides: Vec<i64>;
+    swaWides: Vec<i64>;
+    globalPlace: Vec<i64>;
+    swaPlace: Vec<i64>;
+};
+
+type Lean = { lean: i64; tight: i64; narrowRows: i64; extraBeside: i64; reloaded: bool; droppedDrafts: bool; droppedVision: bool; };
+
+type ResolvedSetup = {
+    model: Model;
+    slots: i64;
+    context: i64;
+    askedCtx: bool;
+    askedRows: Option<i64>;
+    reserve: i64;
+    kv: string;
+    chosen: bool;
+    source: string;
+    wantSelf: bool;
+    defaultDrafts: i64;
+    most: i64;
+    initRows: i64;
+    maxStep: i64;
+    big: i64;
+    staged: bool;
+};
+
+type WorkBudget = {
+    convSize: i64;
+    stateSize: i64;
+    sizes: Vec<i64>;
+    blockSizes: Vec<i64>;
+    tapBufFloats: i64;
+    needsFlash: bool;
+    scratchPlan: ScratchPlan;
+    need: i64;
+    preFlashBytes: i64;
+    flashBytes: i64;
+    visionBytes: i64;
+};
+
+type KvCandidates = {
+    wides: Vec<i64>;
+    fp8Ix: bool;
+    allowed: Vec<bool>;
+    fine: Vec<bool>;
+    costs: Vec<Vec<f64>>;
+    least: KvPlan;
+    swaSplit: SwaSplit;
+};
+
+function swaSplitOf(a: Arch, mtp: bool, wides: Vec<i64>, allow: bool, context: i64): SwaSplit {
+    let globalWides: Vec<i64> = []; let swaWides: Vec<i64> = [];
+    let globalPlace: Vec<i64> = new Array(wides.length).fill(-1);
+    let swaPlace: Vec<i64> = new Array(wides.length).fill(-1);
+    if (!allow || a.loop !== undefined || a.ixHeads > 0 || a.hcMode === HC_WIDE || a.kvLoraRank > 0 || a.oLoraRank > 0) {
+        return { eligible: false, maxWindow: 0, globalWides, swaWides, globalPlace, swaPlace };
+    }
+    let maxWindow: i64 = 0; let at: i64 = 0;
+    for (const i of range(0, a.layers)) {
+        if (a.kinds[i] !== ATTENTION) { continue; }
+        if (at >= wides.length) { break; }
+        if (a.windows[i] > 0) {
+            swaPlace[at] = swaWides.length;
+            swaWides.push(wides[at]);
+            if (a.windows[i] > maxWindow) { maxWindow = a.windows[i]; }
+        } else {
+            globalPlace[at] = globalWides.length;
+            globalWides.push(wides[at]);
+        }
+        at += 1;
+    }
+    if (mtp && at < wides.length) {
+        globalPlace[at] = globalWides.length;
+        globalWides.push(wides[at]);
+    }
+    const eligible = swaWides.length > 0 && globalWides.length > 0 && maxWindow > 0 && maxWindow < context;
+    return { eligible, maxWindow, globalWides, swaWides, globalPlace, swaPlace };
+}
+
+function splitFormats(split: SwaSplit, formats: Vec<KvFormat>): { global: Vec<KvFormat>; swa: Vec<KvFormat>; } {
+    let global: Vec<KvFormat> = []; let swa: Vec<KvFormat> = [];
+    for (const i of range(0, formats.length)) {
+        if (split.swaPlace[i] >= 0) { swa.push(formats[i]); }
+        else if (split.globalPlace[i] >= 0) { global.push(formats[i]); }
+    }
+    return { global, swa };
+}
+
+function deviceKvPlanFor(e: Engine, wides: Vec<i64>, formats: Vec<KvFormat>): KvPlan throws string {
+    const p = kvPlan(e.model.arch, wides, formats, kvIndexFp8(e.model.arch, e.exact, e.plan.profile.fp8TensorCore, e.plan.profile.mmaPack));
+    requireOn(
+        e.model.gpu,
+        p.formats.map(f => f.keys).concat(p.formats.map(f => f.values)),
+        "KV cache",
+        p.formats.some(f => f.unitless === true)
+    );
+    return p;
+}
+
+/** The KV plan of `formats` on `e`'s device; every installed plan passes the execution policy. */
+function deviceKvPlan(e: Engine, formats: Vec<KvFormat>): KvPlan throws string {
+    return deviceKvPlanFor(e, poolShapes(e), formats);
+}
+
+function chooseSwaRing(
+    big: i64, minStep: i64, slots: i64, window: i64, swaPageBytes: i64, room: i64
+): { ringPages: i64; stepCap: i64; } {
+    let baseCap = Math.maxI64(big, minStep);
+    if (slots * swaRingPages(window, baseCap) * swaPageBytes > room / 4) {
+        baseCap = Math.minI64(baseCap, Math.maxI64(1024, minStep));
+    }
+    if (slots * swaRingPages(window, baseCap) * swaPageBytes > room / 3) {
+        baseCap = Math.minI64(baseCap, Math.maxI64(512, minStep));
+    }
+    const minRing = swaRingPages(window, baseCap);
+    const pow2Ring = nextPow2(minRing);
+    // Prefer power-of-2 ringPages so kvPage() emits a 1-cycle bitwise AND instead of 64-bit urem in every SWA layer.
+    if (slots * pow2Ring * swaPageBytes <= room * 35 / 100) {
+        const cap = Math.maxI64(baseCap, Math.minI64(Math.maxI64(big, minStep), swaMaxStepCap(window, pow2Ring)));
+        return { ringPages: pow2Ring, stepCap: cap };
+    }
+    return { ringPages: minRing, stepCap: baseCap };
+}
+
+/** Keeps the pool layers' keys and values in `formats` (one a pool layer, kvPlan) from now on: every slot starts
+ * empty, the shared and stored starts go (in the old plan), the pool takes as many pages of the new plan as its memory
+ * holds, and the recorded steps go (their kernels read the old plan's regions). */
+export function replanEngine(self: mut Engine, formats: Vec<KvFormat>): void throws string {
+    for (const s of range(0, self.slots)) { self.reset(s); }
+    forgotten(self);
+    const gpu = self.model.gpu;
+    if (self.device.swa.active) {
+        const split = swaSplitOf(self.model.arch, mtpOn(self), poolShapes(self), true, self.context);
+        const sf = splitFormats(split, formats);
+        const gp = deviceKvPlanFor(self, split.globalWides, sf.global);
+        const sp = deviceKvPlanFor(self, split.swaWides, sf.swa);
+        const needSwa = self.slots * self.device.swa.ringPages * sp.bytes;
+        if (pooled(self)) {
+            if (needSwa > self.device.work[W_SWA_POOL].bytes) {
+                self.device.work[W_SWA_POOL] = gpu!.bytes(needSwa)!;
+            }
+            const pages = self.device.work[W_POOL].bytes / gp.bytes;
+            if (pages < 1) { throw `the KV pool holds no page of ${gp.bytes} bytes`; }
+            self.device.free = []; self.device.refs = new Array(pages).fill(0);
+            for (const i of range(0, pages)) { self.device.free.push(pages - 1 - i); }
+        }
+        releaseRecordings(self); self.device.seen = new Map<string, i64>();
+        self.device.hiOffsets = []; self.device.hiSink = []; self.device.hiBase = [];
+        self.kv = gp;
+        self.device.swa.kv = sp;
+        return;
+    }
+    const p = deviceKvPlan(self, formats);
+    if (pooled(self)) {
+        const pages = self.device.work[W_POOL].bytes / p.bytes;
+        if (pages < 1) { throw `the KV pool holds no page of ${p.bytes} bytes`; }
+        self.device.free = []; self.device.refs = new Array(pages).fill(0);
+        for (const i of range(0, pages)) { self.device.free.push(pages - 1 - i); }
+    }
+    releaseRecordings(self); self.device.seen = new Map<string, i64>();
+    self.device.hiOffsets = []; self.device.hiSink = []; self.device.hiBase = [];
+    self.kv = p;
+}
+
+/** The host keeps the lossless window of 2-bit pages as the GPU does from the engine's start (hiWindow), always: it
+ * takes no card's room. A replan drops it on both (the GPU's window buffer is sized for the first plan). */
+function hostWindow(e: mut Engine): void {
+    if (e.kv.groups.some((grp: KvGroup): bool => kvHiKinds(kvLayout(grp.arch, grp.layers, grp.format)) > 0)) {
+        e.device.hiSink = new Array(e.slots).fill(KV2_SINK); e.device.hiBase = new Array(e.slots).fill(0);
+    }
+}
+
+/** Releases an engine's device recordings, offloads, cold MoE workers, and stages/peers without dropping its Model. */
+export function closeEngine(self: mut Engine): void {
+    // A step the card still runs waits for the workers' answers.
+    if (self.model.gpu !== undefined) { while (self.model.gpu!.compiling(100)) {} }
+    if (self.flash.coldMoe !== undefined && self.model.gpu !== undefined) { self.model.gpu!.sync()!; }
+    if (self.model.tierHost !== undefined && self.model.gpu !== undefined) { landComing(self, self.model.gpu!); }
+    stopColdMoe(self.flash.coldMoe);
+    self.flash.coldMoe = undefined;
+    saveHeat(self);
+    releaseRecordings(self); self.device.placed = -1;
+    forgotten(self);
+    closeOffloads(self);
+    csa2Close(self);
+    for (const i of range(0, self.stages.length)) { let st = self.stages[i]; closeEngine(st); self.stages[i] = st; }
+    for (const i of range(0, self.peers.length)) { let pr = self.peers[i]; closeEngine(pr); self.peers[i] = pr; }
+}
+
+function releaseWork(e: mut Engine, g: Gpu): void {
+    closeEngine(e);
+    e.device.work = []; e.device.scratch = undefined; e.device.tapBuf = undefined; e.device.stagePin = undefined;
+    e.block = undefined; e.dspark = undefined;
+    g.trim();
+}
+
+function attachStagesAndPeers(e: mut Engine, self: Model, g: Gpu, o: EngineOptions, big: i64, staged: bool): void throws string {
+    for (const m of self.stages) {
+        m.gpu!.enter();
+        const st = buildEngine(m, { ...o, context: e.context, drafts: e.draft.depth, rows: big, loras: [] });
+        if (st.device.free.length < e.device.free.length) {
+            e.device.free = e.device.free.slice(e.device.free.length - st.device.free.length, e.device.free.length);
+        }
+        e.stages.push(st);
+    }
+    if (staged) { g.enter(); }
+    if (self.peers.length > 0) {
+        e.mesh = self.mesh;
+        for (const pm of self.peers) {
+            pm.gpu!.enter();
+            e.peers.push(buildEngine(pm, { ...o, context: e.context, drafts: e.draft.depth, rows: big, loras: [] }));
+        }
+        g.enter();
+    }
+}
+
+function setupEngineWork(
+    e: mut Engine, g: Gpu, model: Model, sizes: Vec<i64>, scratchPlan: ScratchPlan, tapBufFloats: i64,
+    staged: bool, maxStageTaps: i64, blockSizes: Vec<i64>, big: i64, slots: i64,
+    convSize: i64, stateSize: i64, reserve: i64
+): void throws string {
+    const a = model.arch;
+    allocEngineWork(e, g, sizes, scratchPlan);
+    if (tapBufFloats > 0) { e.device.tapBuf = g.buffer(tapBufFloats)!; }
+    if (staged) {
+        e.device.stagePin = g.pinned(Math.maxI64(4 * maxStageTaps, a.hc > 1 ? 2 * a.hc : 4) * big * a.dim);
+    }
+    if (model.drafter !== undefined) {
+        let made: Vec<Buffer> = [];
+        for (const n of blockSizes) { made.push(g.buffer(n)!); }
+        e.block = {
+            ring: made[0], rope: made[1], meta: made[2], parts: made[3], mixed: made[4], picks: made[5], dyn: made[6],
+            from: new Array(slots).fill(0), high: new Array(slots).fill(0)
+        };
+    }
+    if (model.dspark !== undefined) {
+        const exactMode = e.exact;
+        e.dspark = DSpark.initDsparkRuntime(e, g, (dm: Model, dRows: i64, dCtx: i64): Engine throws string => {
+            return buildEngine(dm, { slots: 1, context: dCtx, rows: dRows, drafts: 0, kv: "16", exact: exactMode });
+        });
+    }
+    g.zero(e.device.work[W_CONV], 0, convSize); g.zero(e.device.work[W_STATE], 0, stateSize);
+    if (e.model.device.some(w => isGgmlRaw(w.format))) {
+        e.device.ggmlGrids = uploadGgmlGrids(g);
+        if (g.kind === "cuda" && !e.exact) { g.useVendorBlas(true); }
+    }
+    let map: Vec<f32> = [];
+    for (const i of range(0, big)) { map.push(f64(i)); }
+    g.write(e.device.work[W_MAP], map); g.write(e.device.work[W_TABLE], e.device.table); writeBlocks(e);
+    if (a.loop !== undefined) { flashSetup(e, g, reserve); loopSetup(e, g); }
+}
+
+function tryStepDown(
+    down: mut Lean, cur: Model, g: Gpu, o: EngineOptions, source: string, big: i64, maxStep: i64,
+    reserve: i64, defaultDrafts: i64, need: i64, preFlashBytes: i64
+): bool {
+    const next = nextTightStep(
+        down.tight, o.rows === undefined && big > Math.maxI64(maxStep, STEP_MIN_ROWS),
+        o.reserve === undefined && reserve > LEAN_RESERVE, o.reserve === undefined && reserve > 0,
+        o.drafts === undefined && source === "" && (defaultDrafts > 0 || cur.drafter !== undefined || cur.dspark !== undefined),
+        o.vision === undefined && cur.vision !== undefined && !down.droppedVision, !down.reloaded && cur.reloadTiered !== undefined
+    );
+    if (next < 0) { return false; }
+    if (next === STEP_DRAFTS) { down.droppedDrafts = true; }
+    if (next === STEP_VISION && cur.vision !== undefined) { cur.vision!.releaseGpu(); g.trim(); down.droppedVision = true; }
+    if (next === STEP_EXPERTS) { down.extraBeside = Math.maxI64(512 << 20, need + preFlashBytes + (256 << 20)); }
+    down.tight = next;
+    return true;
+}
+
+/** The cost of each of n pool layers in each of kvFormats: the model's measured costs (kvCosts) of its attention
+ * layers (their mean where it measured fewer), kvPrior's without them. The MTP layer (the last with `mtp`) costs
+ * nothing: its keys and values change only its drafts, which the model checks, so it takes the fewest bytes. */
+function poolCosts(m: Model, n: i64, mtp: bool): Vec<Vec<f64>> throws string {
+    const text = m.kvCosts;
+    const measured = text === undefined ? [] : kvCostsOf(text);
+    const free: Vec<f64> = new Array(kvFormats().length).fill(0.0);
+    if (measured.length === 0) {
+        let prior: Vec<Vec<f64>> = [];
+        while (prior.length < n) { prior.push(mtp && prior.length === n - 1 ? free : kvPrior()); }
+        return prior;
+    }
+    let mean: Vec<f64> = new Array(kvFormats().length).fill(0.0);
+    for (const row of measured) {
+        for (const k of range(0, row.length)) {
+            mean[k] = mean[k] < 0.0 || row[k] < 0.0 ? UNMEASURED : mean[k] + row[k] / f64(measured.length);
+        }
+    }
+    let out: Vec<Vec<f64>> = [];
+    for (const i of range(0, n)) { out.push(mtp && i === n - 1 ? free : i < measured.length ? measured[i] : mean); }
+    return out;
+}
+
+function resolveEngineSetup(self: Model, o: EngineOptions, down: Lean): ResolvedSetup throws string {
+    const lean = down.lean; const tight = down.tight;
+    const a = self.arch;
+    const slots = o.slots === undefined ? 1 : (o.slots! === 0 ? autoSlots(self) : o.slots!);
+    const gpuMem = self.gpu !== undefined ? self.gpu!.memory().maybe() : undefined;
+    const compactDesktop = o.slots === 0 && gpuMem !== undefined && isCompactDesktopGpu(gpuMem!.total, self.gpu!.unified());
+    const context = o.context ?? (compactDesktop ? defaultServeContextFor(a.context, gpuMem!.total, false) : a.context);
+    const askedCtx = o.context !== undefined || compactDesktop;
+    const askedRows = o.rows;
+    const budget = self.budget;
+    const defaultReserve: i64 = budget !== undefined ? budget.runtimeReserve
+        : (self.gpu !== undefined ? continuousRuntimeReserve(a, self.gpu!.memory()!.total, self.pinnedExperts > 0, STREAM_RESERVE) : 134_217_728);
+    const blockShapes = self.gpu !== undefined && self.drafter !== undefined && o.drafts !== 0 && a.hc <= 1 && self.pinnedExperts === 0
+        && self.gpu!.memory()!.total >= 28_000_000_000 ? STREAM_RESERVE : 0;
+    const reserve = o.reserve ?? (tight >= STEP_RESERVE_ZERO ? 0 : tight >= STEP_RESERVE ? LEAN_RESERVE : Math.maxI64(defaultReserve, blockShapes));
+    const kv = o.kv ?? ""; const chosen = kv === "";
+    let model = self; model.arch = stretched(a, context);
+    if (down.droppedVision || tight >= STEP_VISION) { model.vision = undefined; }
+    if (o.scripts !== undefined) { model.sampling.script = o.scripts!; }
+    const source = o.draft ?? ""; const wantSelf = source === "self";
+    if (source === "mtp" || source === "lookup" || wantSelf) { model.drafter = undefined; model.dspark = undefined; }
+    if (source === "block" || source === "dspark" || source === "lookup" || wantSelf) { model.mtp = undefined; }
+    if (self.head >= 0 && (source === "block" || source === "dspark") && model.drafter === undefined && model.dspark === undefined) {
+        throw "--draft=block/dspark needs a block drafter (drafter/ or dspark/ in the model's folder) loaded on a GPU";
+    }
+    if (self.head >= 0 && source === "mtp" && model.mtp === undefined) {
+        throw "--draft=mtp needs a model with an MTP layer, loaded with it (LlmModel.load with the same options)";
+    }
+    if (wantSelf && self.pinnedExperts <= 0) {
+        throw "--draft=self requires a tiered MoE model (VRAM hot experts + pinned host RAM cold experts)";
+    }
+    const askedDrafts: Option<i64> = (lean > 0 || tight >= STEP_DRAFTS || down.droppedDrafts) && source === "" && o.drafts === undefined ? 0 : o.drafts;
+    if (askedDrafts === 0) { model.drafter = undefined; model.dspark = undefined; model.mtp = undefined; }
+    const drafter = model.drafter;
+    const headDrafter = self.stages.length > 0 ? self.stages[self.stages.length - 1].drafter : drafter;
+    const headDspark = self.stages.length > 0 ? self.stages[self.stages.length - 1].dspark : model.dspark;
+    const most = headDrafter !== undefined ? headDrafter!.shape.block - 1 : headDspark !== undefined ? headDspark!.block : 0;
+    const allowDefaultDrafts = budget !== undefined ? budget.allowDefaultDrafts : true;
+    const autoDraftCap = wantSelf ? 4
+        : budget !== undefined && budget.vramExperts > 0 && drafter === undefined && slots >= 16 ? 3
+        : budget !== undefined && budget.vramExperts > 0 && budget.residency < 0.35 ? Math.minI64(DRAFTS, 15)
+        : lean < 0 && drafter !== undefined && source === "" && o.drafts === undefined ? Math.minI64(DRAFTS, 63) : DRAFTS;
+    const defaultDrafts = askedDrafts ?? (self.gpu !== undefined ? (allowDefaultDrafts || source !== "" ? autoDraftCap : 0) : 1);
+    let rows: i64 = self.gpu === undefined ? 256 : budget !== undefined ? budget.maxStepRows
+        : (self.gpu!.memory()!.total < 12_884_901_888 || self.pinnedExperts > 0 ? 512 : 2048);
+    if (compactDesktop && !(isDiskTier(self) && (budget?.diskWide ?? false)) && rows > DESKTOP_SERVE_ROWS) { rows = DESKTOP_SERVE_ROWS; }
+    const initRows = rows;
+    if (tight > 0) { rows = Math.maxI64(Math.minI64(rows, STEP_MIN_ROWS), rows >> Math.minI64(tight, 8)); }
+    const maxStep = verificationRows(slots, defaultDrafts, headDrafter !== undefined ? most : 0);
+    const big = Math.maxI64(askedRows ?? (lean > 1 ? Math.maxI64(LEAN_ROWS, rows >> (lean - 1)) : down.narrowRows > 0 ? Math.minI64(rows, down.narrowRows) : rows), maxStep);
+    if (slots < 1 || context < 1) { throw "an engine needs a slot and a position"; }
+    if (self.npu !== undefined && (slots !== 1 || context > a.context)) {
+        throw `a model on the NPU runs one chat of at most ${a.context} positions`;
+    }
+    return {
+        model, slots, context, askedCtx, askedRows, reserve, kv, chosen, source, wantSelf, defaultDrafts, most,
+        initRows, maxStep, big, staged: self.stages.length > 0
+    };
+}
+
+function initEngineState(self: Model, o: EngineOptions, cfg: ResolvedSetup): Engine throws string {
+    const a = self.arch;
+    const slots = cfg.slots;
+    const context = cfg.context;
+    const big = cfg.big;
+    const gpu = self.gpu;
+    const drafter = cfg.model.drafter;
+    const headDrafter = self.stages.length > 0 ? self.stages[self.stages.length - 1].drafter : drafter;
+    const speculative = cfg.defaultDrafts > 0;
+    const execPlan = executionPlan(a, gpu, o.exact ?? false);
+    const ramPool = ramPoolFor(o.kvRamFloorBytes, o.kvRamMaxBytes, o.kvSpillBytes, parseByteSize);
+    const nextSpec = (o.clusterNext ?? sys.environment("VOK_CLUSTER_NEXT") ?? "").trim();
+    const remoteNext: Option<DistInfer.RemoteEndpoint> = nextSpec !== "" ? DistInfer.parseEndpoint(nextSpec) : undefined;
+    let e: Engine = {
+        model: cfg.model, spec: specOfArch(a, headDrafter !== undefined), plan: execPlan,
+        slots: slots, waits: o.queue ?? slots, context: context, rows: big, lengths: new Array(slots).fill(0),
+        long: new Array(slots).fill(false),
+        kv: kvPlan(a, [], []),
+        host: {
+            keys: [], values: [], means: [], convs: [], states: [], replay: [], hidden: [], fullKeys: [], fullValues: [],
+            window: []
+        },
+        device: {
+            work: [],
+            pages: [],
+            table: [],
+            free: [],
+            stateCap: slots,
+            stateOf: [],
+            freeStates: [],
+            hiOffsets: [],
+            hiSink: [],
+            hiBase: [],
+            csa2Cap: csa2KvCap(a, context, big),
+            csa2Fp8: a.oLoraRank > 0 && !(o.exact ?? false) && (cfg.kv !== "" ? cfg.kv !== "16" && cfg.kv !== "16/16" : context >= 65536),
+            refs: [],
+            owed: 0,
+            engineId: nextEngineId.fetchAdd(1),
+            activeTempDir: "",
+            offload: indices(slots).map((): Map<i64, OffloadedPage> => new Map<i64, OffloadedPage>()),
+            swa: noSwa(), sparse: newSparseActive(),
+            maxPages: (context + PAGE - 1) / PAGE,
+            seen: new Map<string, i64>(),
+            recordings: [],
+            placed: -1,
+            taps: Memory.create<Vec<Buffer>>([]),
+            deep: Memory.create<Vec<Buffer>>([])
+        },
+        draft: {
+            depth: speculative ? cfg.defaultDrafts : 0,
+            selfDraft: cfg.wantSelf && speculative,
+            pending: new Array(slots).fill(0),
+            bases: new Array(slots).fill(0),
+            drafts: 0,
+            kept: 0,
+            emitted: 0,
+            draftBlocks: [],
+            blockEntry: [],
+            nextEntry: 0,
+            steps: [],
+            reach: [],
+            own: [],
+            ahead: [],
+            level: 0,
+            forced: -1, copying: 0,
+            lookup: o.lookup ?? LOOKUP,
+            recall: o.recall ?? RECALL_MATCH,
+            copied: new Array(slots).fill(0),
+            copyStats: [],
+            copies: new Array(2 * slots + 2).fill(0.0),
+            rowShare: new Array(slots + 1).fill(0.0), began: 0,
+            treeSlot: -1, treeBase: 0, tree: undefined, mixed: false,
+            sent: undefined, sending: 0, marks: [], dropped: []
+        },
+        queue: {
+            waiting: [],
+            turns: [],
+            next: new Array(slots).fill(-1),
+            guesses: [],
+            held: [],
+            marks: [],
+            swaMarks: [],
+            grams6: [],
+            chains6: [],
+            cursor: new Array(slots).fill(0),
+            sam: [],
+            ids: 0,
+            steps: 0,
+            creditNs: 0.0,
+            checkpoint: 0,
+            decodeNs: 0.0,
+            preBucketNs: [0.0, 0.0, 0.0, 0.0],
+            decoded: 0,
+            decodeTime: 0,
+            restores: 0,
+            restoreNs: 0,
+            restoreRoomNs: 0,
+            restoreOpenNs: 0,
+            taken: 0,
+            shared: 0,
+            made: 0,
+            read: 0,
+            promptSteps: 0, fullPrompts: 0, poolMarks: 0, hostMarks: 0, graphHits: 0,
+            readTime: 0
+        },
+        prefix: {
+            kept: [], from: new Array(slots).fill(-1), rings: new Array(slots).fill(NO_RING),
+            swaRings: new Array(slots).fill(NO_SWA_RING),
+            ram: ramPool,
+            ids: 0, reuse: o.prefix ?? true, folder: "?"
+        },
+        vocabulary: { pieces: [], order: [] },
+        flash: noFlash(),
+        looped: [],
+        stages: [],
+        peers: [],
+        peerRecordings: [],
+        remoteNext: remoteNext,
+        exact: o.exact ?? false,
+        fuse: fusions(o.fuse ?? "none"),
+        lora: noLora(slots),
+        vramOnly: false, unwarmed: [],
+        deterministic: false
+    };
+    for (const s of range(0, slots)) {
+        e.queue.turns.push(noTurn());
+        e.queue.guesses.push([]);
+        e.queue.held.push([]);
+        e.queue.marks.push([]);
+        e.queue.swaMarks.push([]);
+        e.queue.grams6.push(new Map<i64, i64>()); e.queue.chains6.push([]);
+        e.queue.sam.push(newSamState());
+        e.draft.ahead.push([]);
+        e.device.pages.push([]);
+    }
+    e.draft.steps = new Array(PACE_CLASSES * (slots + 1) * (draftLimit(e) + 1)).fill(0.0);
+    e.draft.reach = new Array(LEVELS).fill(-1.0); e.draft.own = new Array(slots * LEVELS).fill(-1.0);
+    const mtp = mtpOn(e);
+    const wides = poolShapes(e);
+    e.kv = deviceKvPlan(e, cfg.chosen ? wides.map(() => kvFormats()[0]) : kvFormatsFor(a, cfg.kv, wides.length));
+    const blocks = roundUp(a.vocab, 16) / 16;
+    if ((mtp || drafter !== undefined) && blocks >= 2 * DRAFT_SHARE) {
+        e.draft.blockEntry = new Array(blocks).fill(-1);
+        e.draft.draftBlocks = new Array(blocks / DRAFT_SHARE).fill(-1);
+        resetDraftBlocks(e);
+    }
+    return e;
+}
+
+function initHostEngine(e: mut Engine, a: Arch, o: EngineOptions): Engine throws string {
+    const r = stateLayers(a);
+    for (const s of range(0, e.slots)) {
+        for (const l of range(0, poolLayers(e))) {
+            e.host.keys.push([]); e.host.values.push([]); e.host.means.push([]);
+            e.host.fullKeys.push([]); e.host.fullValues.push([]);
+        }
+        for (const l of range(0, r)) {
+            e.host.convs.push(new Array((a.conv - 1) * a.convDim()).fill(0.0));
+            e.host.states.push(new Array(a.vHeads * a.kDim * a.vDim).fill(0.0));
+            e.host.replay.push([]);
+        }
+    }
+    hostWindow(e);
+    if (a.ple >= 0) { pleSetup(e); }
+    csa2Setup(e);
+    if ((o.loras ?? []).length > 0) { adaptEngine(e, o.loras!, 1, 0); }
+    return e;
+}
+
+function planGpuWorkBudget(
+    e: mut Engine, self: Model, g: Gpu, o: EngineOptions, cfg: ResolvedSetup, down: mut Lean
+): Option<WorkBudget> throws string {
+    const a = self.arch;
+    const slots = cfg.slots;
+    const big = cfg.big;
+    const drafter = cfg.model.drafter;
+    const mtp = mtpOn(e);
+    const r = stateLayers(a);
+    // Dynamic physical recurrent state pool sizing based on free VRAM so logical slots keep warm KV prefixes without starving KV.
+    const rawFree = g.room()!;
+    const effRes = adaptiveRuntimeReserve(cfg.reserve, Math.maxI64(0, rawFree), o.reserve !== undefined);
+    const freeBefore = Math.maxI64(0, rawFree - effRes);
+    const stateCap = dynamicStateCap(a, freeBefore, slots);
+    e.device.stateCap = stateCap;
+    if (stateCap === slots) {
+        for (const s of range(0, slots)) { e.device.stateOf.push(s); }
+    } else {
+        e.device.stateOf = new Array(slots).fill(-1);
+        for (let k = stateCap - 1; k >= 0; k -= 1) { e.device.freeStates.push(k); }
+    }
+    // The delta rules' states in BF16 (2/float), or full FP32 for Mistral 5 DeltaProduct (`gdpHouseholder > 0`).
+    const convSize = Math.maxI64(1, convArriveOffset(a, stateCap, r) + (r > 0 ? convArriveSize(a, slots) : 0));
+    const stateSize = Math.maxI64(1, stateCap * r * stateWords(a));
+    e.device.table = new Array(slots * e.device.maxPages).fill(0.0);
+    // The widest linears of the model and of its block drafter: a drafter's dense MLP is wider than the experts of a
+    // mixture (DFlash 2 on Inkling: 13824 outputs, more than the model's widest).
+    const da = drafter !== undefined ? drafter.shape.arch : a;
+    const widths = workInputWidths(self, a, da);
+    const inputs = widths.inputs; const yInputs = widths.yInputs;
+    const outputs = Math.maxI64(widestOutput(a), widestOutput(da));
+    const vocab = roundUp(a.vocab, 16);
+    const mainWanted = wantedRows(e);
+    const wanted = Math.maxI64(mainWanted, cfg.most * slots);
+    const draftStride = e.draft.draftBlocks.length > 0 ? 16 * e.draft.draftBlocks.length : vocab;
+    const logitsFloats = Math.maxI64(mainWanted * vocab, cfg.most * slots * draftStride);
+    const scratchFloats = workScratchFloats(big, a.dim, outputs, inputs, r > 0 ? deltaChunkFloats(a) : 0, mainWanted, vocab);
+    // The floats of the work buffers W_X to W_X8. The KV pool (W_POOL) takes what is left after them.
+    const sizes = [big * a.dim, big * yInputs, big * outputs, big * Math.maxI64(1, attentionWidth(a)),
+        big * Math.maxI64(1, a.convDim()),
+        a.oLoraRank > 0 ? big * a.heads * a.headDim : partCapacity(big) * a.heads * partFloats(Math.maxI64(a.headDim, a.wide)),
+        descSize(a, big),
+        big,
+        e.device.table.length,
+        1,
+        convSize,
+        stateSize,
+        scratchFloats,
+        mtp || drafter !== undefined ? big * a.dim * (mtp && a.hcStreams() ? a.hc : 1) : 1,
+        mtp ? big * a.dim : 1,
+        big,
+        logitsFloats,
+        wanted,
+        Math.maxI64(1, r * draftRows(e) * a.convDim()),
+        Math.maxI64(1, r * draftRows(e) * a.vHeads * deltaTerms(a)),
+        Math.maxI64(1, e.draft.draftBlocks.length),
+        wanted * RowOps.CANDIDATE_ROW,
+        // W_X8: K formats' plain x (F32), else FP8 GEMMs' scales and E4M3 x, x16 GEMMs' F16 x or NVFP4 x (in rows up
+        // to a whole tile of every size, nvLines).
+        e.model.device.some(
+            w => isPreservedGguf(w.format)
+        ) ? big * inputs : big + nvLines(big) * roundUp(inputs, 128) / 2,
+        Math.maxI64(1, big * a.layers * a.layerInput), Math.maxI64(1, big * a.layers * a.layerInput),
+        a.oLoraRank > 0
+            ? Math.maxI64(1, (slots * attentionLayers(a) * e.device.csa2Cap * a.headDim + (e.device.csa2Fp8 ? 3 : 1)) / (e.device.csa2Fp8 ? 4 : 2))
+            : a.kvLoraRank > 0 ? Math.maxI64(1, slots * attentionLayers(a) * cfg.context * a.mlaKvWidth()) : 1,
+        1,
+        Math.maxI64(1, 3 * slots),
+        1];
+    const blockSizes = drafter !== undefined ? Block.blockSizes(drafter, slots, big, e.draft.depth) : [];
+    const stageTapSlots = Block.stageTapIndices(e).length;
+    const tapBufFloats: i64 = stageTapSlots > 0 ? stageTapSlots * big * a.dim
+        : (drafter !== undefined && self.firstLayer > 0 ? drafter!.shape.taps.length * big * a.dim : 0);
+    const needsFlash = a.hc > 1 || (a.experts > 0 && a.loop === undefined);
+    const flashSizes = needsFlash || a.loop !== undefined ? flashWorkSizes(e, big) : [];
+    const scratchPlan = planScratch(sizes, flashSizes, self.mistral5 !== undefined, a.hcStreams(), a.plain, e.plan.profile.fp4TensorCore, self.layers.some(l => l.moePre >= 0 || l.moePost >= 0));
+    const need = workNeedBytes(sizes, blockSizes, tapBufFloats, scratchPlan);
+    let visionBytes: i64 = 0;
+    if (cfg.model.vision !== undefined) {
+        try { visionBytes = cfg.model.vision!.peak(); }
+        catch (why) {
+            if (o.vision === undefined && !down.droppedVision) { self.vision!.releaseGpu(); g.trim(); down.droppedVision = true; return undefined; }
+            if (tryStepDown(down, self, g, o, cfg.source, big, cfg.maxStep, cfg.reserve, cfg.defaultDrafts, need, 0)) { return undefined; }
+            throw why;
+        }
+    }
+    const preFlashBytes = needsFlash || a.loop !== undefined ? flashRoom(e, big, scratchPlan) : 0;
+    const flashBytes = needsFlash ? preFlashBytes : 0;
+    return { convSize, stateSize, sizes, blockSizes, tapBufFloats, needsFlash, scratchPlan, need, preFlashBytes, flashBytes, visionBytes };
+}
+
+function buildKvCandidates(e: Engine, self: Model, g: Gpu, o: EngineOptions, cfg: ResolvedSetup): KvCandidates throws string {
+    const a = self.arch;
+    const mtp = mtpOn(e);
+    const wides = poolShapes(e);
+    const fp8Ix = kvIndexFp8(a, e.exact, e.plan.profile.fp8TensorCore, e.plan.profile.mmaPack);
+    const all = kvFormats();
+    const allowed = kvAllowed(o.kvCodes ?? "all").map(
+        (ok: bool, i: i64): bool => ok && runsOn(g.kind, g.arch, all[i].keys) && runsOn(g.kind, g.arch, all[i].values)
+    );
+    const fine = all.map((f, i) => allowed[i] && f.keys >= 4 && f.values >= 4);
+    let costs: Vec<Vec<f64>> = []; let least = e.kv;
+    if (cfg.chosen && pooled(e)) {
+        // An indexer's keys have one format: no cost to weigh.
+        costs = poolCosts(self, wides.length - indexLayers(a, mtp), mtp);
+        for (const _ of range(0, indexLayers(a, mtp))) { costs.push(new Array(all.length).fill(0.0)); }
+        const smallest = kvLeast(a, wides, costs, fine, fp8Ix);
+        if (smallest.length > 0) { least = kvPlan(a, wides, smallest, fp8Ix); }
+    }
+    const swaSplit = swaSplitOf(a, mtp, wides, o.swaRing !== false && o.prompt !== true, cfg.context);
+    return { wides, fp8Ix, allowed, fine, costs, least, swaSplit };
+}
+
+function wholeContextBytes(
+    a: Arch, g: Gpu, cfg: ResolvedSetup, kvCand: KvCandidates, p: KvPlan, wholePages: i64
+): i64 {
+    const unified = Math.minI64(g.maxBuffer() / p.bytes, wholePages) * p.bytes + kvHiSpace(p, cfg.slots).bytes;
+    if (!kvCand.swaSplit.eligible || p.formats.length !== kvCand.wides.length) { return unified; }
+    const sf = splitFormats(kvCand.swaSplit, p.formats);
+    const gp = kvPlan(a, kvCand.swaSplit.globalWides, sf.global, kvCand.fp8Ix);
+    const sp = kvPlan(a, kvCand.swaSplit.swaWides, sf.swa, kvCand.fp8Ix);
+    const picked = chooseSwaRing(cfg.big, Math.maxI64(1, 1 + cfg.defaultDrafts), cfg.slots, kvCand.swaSplit.maxWindow, sp.bytes, Math.maxI64(1, g.room()!));
+    const swaBytes = cfg.slots * picked.ringPages * sp.bytes;
+    const splitTotal = Math.minI64(g.maxBuffer() / gp.bytes, wholePages) * gp.bytes + swaBytes + kvHiSpace(gp, cfg.slots).bytes;
+    return Math.minI64(unified, splitTotal);
+}
+
+function selectGpuKvPlan(
+    e: mut Engine, self: Model, o: EngineOptions, cfg: ResolvedSetup, kvCand: KvCandidates, room: i64
+): void throws string {
+    const a = self.arch;
+    // Models with learned attention sinks and un-normed Q/K/V (e.g. gpt-oss) amplify outlier error under
+    // un-shrunk Q8/Q8 KV; prefer lossless F16 KV whenever VRAM comfortably holds the pool.
+    const sixteen: KvFormat = { keys: 16, values: 16 };
+    const f16Page = kvPlan(a, kvCand.wides, kvCand.wides.map(() => sixteen), kvCand.fp8Ix).bytes;
+    const needPages = Math.minI64(cfg.slots * e.device.maxPages, Math.maxI64(e.device.maxPages, 256));
+    if (a.attnSink && !a.qkNorm && f16Page > 0 && room >= needPages * f16Page) {
+        e.kv = deviceKvPlan(e, kvCand.wides.map(() => sixteen));
+        return;
+    }
+    let per = e.device.maxPages;
+    const eight: KvFormat = { keys: 8, values: 8 };
+    const eightPage = kvPlan(a, kvCand.wides, kvCand.wides.map(() => eight), kvCand.fp8Ix).bytes;
+    if (kvCand.allowed[0] && preferEightBitKv(room, cfg.slots, e.device.maxPages, eightPage, cfg.askedCtx, self.kvCosts !== undefined)) {
+        e.kv = deviceKvPlan(e, kvCand.wides.map(() => eight));
+        return;
+    }
+    if (!cfg.askedCtx) { per = Math.maxI64(1, Math.minI64(per, room / kvCand.least.bytes)); }
+    let formats: Vec<KvFormat> = []; let whole = cfg.slots;
+    while (formats.length === 0 && whole > 0) {
+        formats = kvChoice(a, kvCand.wides, kvCand.costs, room / (whole * per), kvCand.fine, kvCand.fp8Ix); whole -= 1;
+    }
+    e.kv = deviceKvPlan(e, formats.length > 0 ? formats : kvCand.least.formats);
+}
+
+function setupGpuKvPool(
+    e: mut Engine, self: Model, g: Gpu, o: EngineOptions, cfg: ResolvedSetup, wb: WorkBudget,
+    kvCand: KvCandidates, kvReserve: i64, down: mut Lean
+): bool throws string {
+    const a = self.arch;
+    const slots = cfg.slots;
+    // Whole contexts: room for them at 16 bits, the card's other owners making way.
+    if (o.whole ?? false) {
+        const sixteen: KvFormat = { keys: 16, values: 16 };
+        g.makes(
+            slots * e.device.maxPages * kvPlan(a, kvCand.wides, kvCand.wides.map(() => sixteen), kvCand.fp8Ix).bytes + kvReserve,
+            self.beside === 0
+        )!;
+        g.trim();
+    }
+    // Flash's work buffers and its least expert cache are made after the pool (flashSetup): their room stays.
+    const room = Math.maxI64(0, g.room()! - kvReserve - wb.flashBytes);
+    if (cfg.chosen) { selectGpuKvPlan(e, self, o, cfg, kvCand, room); }
+    let kvRoom = room;
+    // Split sliding-window attention layers into a dedicated fixed per-slot ring (`W_SWA_POOL`) so the shared long
+    // pool (`W_POOL`) stores only global attention layers (up to ~4x more global positions in the same VRAM).
+    if (kvCand.swaSplit.eligible && e.kv.formats.length === kvCand.wides.length) {
+        const sf = splitFormats(kvCand.swaSplit, e.kv.formats);
+        const gp = deviceKvPlanFor(e, kvCand.swaSplit.globalWides, sf.global);
+        const sp = deviceKvPlanFor(e, kvCand.swaSplit.swaWides, sf.swa);
+        const picked = chooseSwaRing(cfg.big, Math.maxI64(1, 1 + cfg.defaultDrafts), slots, kvCand.swaSplit.maxWindow, sp.bytes, kvRoom);
+        const swaPoolBytes = slots * picked.ringPages * sp.bytes;
+        const minGlobalKeep = (o.whole ?? false)
+            ? slots * e.device.maxPages * gp.bytes
+            : Math.maxI64(gp.bytes, kvRoom / 4);
+        const unifiedCap = kvRoom / e.kv.bytes;
+        const splitCap = kvRoom > swaPoolBytes ? (kvRoom - swaPoolBytes) / gp.bytes : 0;
+        const wholeSaves = (o.whole ?? false)
+            && slots * e.device.maxPages * gp.bytes + swaPoolBytes < slots * e.device.maxPages * e.kv.bytes;
+        if (swaPoolBytes > 0 && swaPoolBytes <= g.maxBuffer() && kvRoom - swaPoolBytes >= minGlobalKeep
+            && (splitCap > unifiedCap || wholeSaves)) {
+            e.device.work[W_SWA_POOL] = g.bytes(swaPoolBytes)!;
+            kvRoom -= swaPoolBytes; e.kv = gp;
+            e.device.swa = {
+                active: true, window: kvCand.swaSplit.maxWindow, ringPages: picked.ringPages, stepCap: picked.stepCap,
+                kv: sp, globalPlace: kvCand.swaSplit.globalPlace, swaPlace: kvCand.swaSplit.swaPlace
+            };
+        }
+    }
+    // Allocate lossless F16 sink+recent buffer for 2-bit KV groups when room comfortably permits.
+    const hi = kvHiSpace(e.kv, slots);
+    const hiTotal = hi.bytes;
+    const minKeep = (o.whole ?? false) ? slots * e.device.maxPages * pageBytes(e) : Math.maxI64(pageBytes(e), kvRoom / 4);
+    if (hiTotal > 0 && kvRoom - hiTotal >= minKeep) {
+        e.device.work[W_KV_HI] = g.bytes(hiTotal)!; e.device.hiOffsets = hi.offsets;
+        e.device.hiSink = new Array(slots).fill(KV2_SINK); e.device.hiBase = new Array(slots).fill(0);
+        kvRoom -= hiTotal;
+    }
+    // An engine of prompts (EngineOptions.prompt) holds one page between them: each prompt takes its own
+    // (Engine.pages). Also bound W_POOL by Gpu.maxBuffer() so Metal never requests a single MTLBuffer past its cap.
+    const maxBufPages = g.maxBuffer() / pageBytes(e);
+    let pages = o.prompt === true ? 1 : Math.minI64(Math.minI64(slots * e.device.maxPages, kvRoom / pageBytes(e)), maxBufPages);
+    if (pages < 1) {
+        releaseWork(e, g);
+        if (tryStepDown(down, self, g, o, cfg.source, cfg.big, cfg.maxStep, cfg.reserve, cfg.defaultDrafts, wb.need, wb.preFlashBytes)) { return false; }
+        throw `the GPU has no memory left for the KV cache: a lower --rows makes the step's work buffer (flash) smaller, and a lower --reserve leaves more (room ${kvRoom >> 20} MiB, g.room ${g.room()! >> 20} MiB, reserve ${kvReserve >> 20} MiB, flash ${wb.flashBytes >> 20} MiB, vision ${wb.visionBytes >> 20} MiB, page ${pageBytes(e) >> 10} KiB, big ${cfg.big})`;
+    }
+    if ((o.whole ?? false) && pages < slots * e.device.maxPages) {
+        throw `the engine's ${slots} whole contexts need ${slots * e.device.maxPages * pageBytes(e) >> 20} MiB of KV pages and ${kvRoom >> 20} MiB are free`;
+    }
+    // Retry smaller pool sizes when the GPU driver's largest contiguous allocation is slightly below kvRoom
+    // (e.g. ROCm/HIP UMA, Windows DWM, macOS WindowServer, or Linux desktop compositor).
+    const askedPages = pages; let allocated = false; let lastErr = "";
+    const maxTries = (o.whole ?? false) || o.prompt === true ? 1 : 6;
+    for (const attempt of range(0, maxTries)) {
+        try { e.device.work[W_POOL] = g.bytes(pages * pageBytes(e)); allocated = true; break; }
+        catch (error) {
+            lastErr = error.message;
+            if (attempt + 1 >= maxTries || pages <= 1) { break; }
+            const freshRoom = Math.maxI64(0, (g.room().maybe() ?? 0) - kvReserve - wb.flashBytes);
+            pages = Math.minI64(pages > 8 ? pages * 7 / 8 : pages - 1, Math.maxI64(1, freshRoom / pageBytes(e)));
+        }
+    }
+    if (!allocated) {
+        releaseWork(e, g);
+        if (tryStepDown(down, self, g, o, cfg.source, cfg.big, cfg.maxStep, cfg.reserve, cfg.defaultDrafts, wb.need, wb.preFlashBytes)) { return false; }
+        throw `the GPU did not give the KV cache ${pages * pageBytes(e) >> 20} MiB for ${slots} slots (${lastErr}): serve with fewer --slots or a shorter --context`;
+    }
+    if (pages < askedPages) {
+        console.error(`llm: trimmed KV pool to ${pages * pageBytes(e) >> 20} MiB (${pages * PAGE} tokens) to fit free GPU memory`);
+    }
+    // No context asked: a sequence may take every page of the pool; the slots share them (LlmGenerate.admit).
+    if (o.context === undefined) { e.context = Math.minI64(cfg.context, pages * PAGE); }
+    for (const p of range(0, pages)) { e.device.free.push(pages - 1 - p); }
+    e.device.refs = new Array(pages).fill(0);
+    return true;
+}
+
+function makeEngine(self: Model, o: EngineOptions, down: mut Lean): Option<Engine> throws string {
+    const cfg = resolveEngineSetup(self, o, down);
+    const a = self.arch;
+    let e = initEngineState(self, o, cfg);
+    if (self.gpu === undefined) { return initHostEngine(e, a, o); }
+    const g = self.gpu!;
+    // In shipped release binaries (no VOK_BUILD dev tree), prevent VOK_GPU_SOURCES from dumping runtime PTX/IR.
+    if (sys.environment("VOK_BUILD") === undefined) { g.sealSources(); }
+    const wbOpt = planGpuWorkBudget(e, self, g, o, cfg, down);
+    if (wbOpt === undefined) { return undefined; }
+    const wb = wbOpt!;
+    const kvCand = buildKvCandidates(e, self, g, o, cfg);
+    const wholePages = e.device.maxPages * (o.whole === true ? cfg.slots : 1);
+    const alone = !cfg.staged && self.firstLayer === 0 && self.head >= 0 && self.peers.length === 0 && self.tp <= 1 && self.ep <= 1
+        && a.loop === undefined;
+    const asked = down.lean >= 0 && alone && pooled(e) && cfg.askedCtx && o.prompt !== true
+        ? wholeContextBytes(a, g, cfg, kvCand, kvCand.least, wholePages) : 0;
+    const tight = down.tight;
+    const before = wb.need + (wb.scratchPlan.workBufs + wb.blockSizes.length + 2) * (2 << 20) + wb.preFlashBytes;
+    const reserved = (avail: i64): i64 => {
+        if (tight >= STEP_RESERVE_ZERO && o.reserve === undefined) { return 0; }
+        const auto = adaptiveRuntimeReserve(cfg.reserve, Math.maxI64(0, avail), o.reserve !== undefined);
+        return asked > 0 && o.reserve === undefined ? Math.minI64(auto, Math.maxI64(LEAN_RESERVE, avail - asked)) : auto;
+    };
+    const held = self.weights;
+    const minBeside = (r: i64): i64 => (tight >= STEP_RESERVE ? wb.need + wb.preFlashBytes + r : Math.maxI64(SPLIT_ROOM, wb.need + r + (SPLIT_ROOM >> 2))) + self.beside;
+    let beside = minBeside(cfg.reserve);
+    if (held !== undefined && !copiesLayers(a)) {
+        if (beside + held.waiting() > g.room()!) { try { g.makes(beside + held.waiting(), !self.once); } catch {} g.trim(); }
+        const kept = down.tight >= STEP_RESERVE_ZERO && o.reserve === undefined ? 0 : adaptiveRuntimeReserve(cfg.reserve, Math.maxI64(0, g.room()! - held.waiting()), o.reserve !== undefined);
+        beside = minBeside(kept);
+        const short = beside + held.waiting() - g.room()!;
+        if (short > 0) {
+            if (tryStepDown(down, self, g, o, cfg.source, cfg.big, cfg.maxStep, cfg.reserve, cfg.defaultDrafts, wb.need, wb.preFlashBytes)) { return undefined; }
+            throw `${self.folder}: the engine needs ${beside >> 20} MiB beside the weights, and this GPU is ${(short >> 20) + 1} MiB short. Free memory on the GPU (other programs use it too), or give the engine less: fewer --slots, --rows ${LEAN_ROWS}, --drafts 0, --no-vision`;
+        }
+    }
+    if (held !== undefined) {
+        held.room(beside);
+        try { g.makes(held.waiting() + held.spared(), !self.once); } catch {}
+        held.back();
+    }
+    const preReserve = reserved(g.room()! - before);
+    const fits = g.makes(wb.need + wb.preFlashBytes + preReserve, self.beside === 0)!;
+    g.trim();
+    const left = g.room()! - preReserve;
+    if (asked > 0 && before + asked > left) {
+        // The asked context does not fit beside the least reserve, and nothing of the engine is on the card yet:
+        // narrow unasked step rows before dropping speculative drafting so 16 GB tiered MoE keeps its drafter active.
+        if (cfg.askedRows === undefined && cfg.big > Math.maxI64(cfg.maxStep, LEAN_ROWS)) {
+            down.narrowRows = Math.maxI64(Math.maxI64(cfg.maxStep, LEAN_ROWS), cfg.big >> 1);
+            return undefined;
+        }
+        if (o.drafts === undefined && cfg.source === "" && cfg.defaultDrafts > 0) { down.lean = 1; return undefined; }
+        const lower = cfg.chosen && runsOn(g.kind, g.arch, 2)
+            && before + wholeContextBytes(a, g, cfg, kvCand, kvPlan(a, kvCand.wides, kvCand.wides.map(() => ({ keys: 2, values: 2 } as KvFormat)), kvCand.fp8Ix), wholePages) <= left;
+        console.log(
+            `llm: ${cfg.context} positions do not fit on the card in KV ${cfg.chosen ? "formats of 4 bits or more" : "format " + cfg.kv}, ${(before + asked - left >> 20) + 1} MiB short: the cache holds what fits${lower ? ", and --kv 2 holds them all (2-bit keys and values are less exact)" : ""}`
+        );
+        down.lean = -1; down.narrowRows = cfg.askedRows === undefined ? cfg.big : 0; return undefined;
+    }
+    if (!fits || wb.need > left) {
+        if (tryStepDown(down, self, g, o, cfg.source, cfg.big, cfg.maxStep, cfg.reserve, cfg.defaultDrafts, wb.need, wb.preFlashBytes)) { return undefined; }
+        throw `the engine needs ${wb.need >> 20} MiB of GPU memory and ${Math.maxI64(0, left) >> 20} MiB are free: give it fewer slots or rows (live ${g.used() >> 20} MiB, pooled ${(g.taken() - g.used()) >> 20} MiB, reserve ${preReserve >> 20} MiB, vision ${wb.visionBytes >> 20} MiB)`;
+    }
+    const headDrafter = self.stages.length > 0 ? self.stages[self.stages.length - 1].drafter : cfg.model.drafter;
+    const maxStageTaps = headDrafter !== undefined ? headDrafter!.shape.taps.length : 1;
+    try { setupEngineWork(e, g, cfg.model, wb.sizes, wb.scratchPlan, wb.tapBufFloats, cfg.staged, maxStageTaps, wb.blockSizes, cfg.big, cfg.slots, wb.convSize, wb.stateSize, cfg.reserve); }
+    catch (why) {
+        releaseWork(e, g);
+        if (tryStepDown(down, self, g, o, cfg.source, cfg.big, cfg.maxStep, cfg.reserve, cfg.defaultDrafts, wb.need, wb.preFlashBytes)) { return undefined; }
+        throw why;
+    }
+    const kvReserve = reserved(g.room()! - wb.flashBytes);
+    if (pooled(e) && !setupGpuKvPool(e, self, g, o, cfg, wb, kvCand, kvReserve, down)) { return undefined; }
+    if (wb.needsFlash) {
+        try { flashSetup(e, g, kvReserve); }
+        catch (why) {
+            releaseWork(e, g);
+            if (tryStepDown(down, self, g, o, cfg.source, cfg.big, cfg.maxStep, cfg.reserve, cfg.defaultDrafts, wb.need, wb.preFlashBytes)) { return undefined; }
+            throw why;
+        }
+    }
+    csa2Setup(e, g);
+    attachStagesAndPeers(e, self, g, o, cfg.big, cfg.staged);
+    if (held !== undefined) { held.keep(self.beside + kvReserve); }
+    if ((o.loras ?? []).length > 0) { adaptEngine(e, o.loras!, e.peers.length > 0 ? 1 + e.peers.length : 1, 0); }
+    if (down.tight > 0 || down.reloaded || down.droppedVision || down.droppedDrafts) {
+        const msg = formatTightLowered(o.rows === undefined && cfg.big < cfg.initRows ? cfg.big : 0, o.reserve === undefined && down.tight >= STEP_RESERVE ? cfg.reserve : -1, down.droppedDrafts, down.droppedVision, down.reloaded);
+        if (msg !== "") { console.error(`llm: lowered settings to fit GPU memory (${msg})`); }
+    }
+    return e;
+}
+
+/** Builds an engine for `self` with options `o`, stepping down automatic GPU settings when device memory is tight. */
+export function buildEngine(self: Model, o: EngineOptions = {}): Engine throws string {
+    let cur = self;
+    let at: Lean = { lean: 0, tight: 0, narrowRows: 0, extraBeside: 0, reloaded: false, droppedDrafts: false, droppedVision: false };
+    while (true) {
+        const made = makeEngine(cur, o, at);
+        if (made !== undefined) { return made!; }
+        if (at.tight === STEP_EXPERTS && !at.reloaded && cur.reloadTiered !== undefined) {
+            const dropDrafts = at.droppedDrafts || (o.drafts === undefined && (o.draft ?? "") === "");
+            const dropVision = at.droppedVision;
+            cur = cur.reloadTiered!(cur, at.extraBeside, dropDrafts, dropVision);
+            at = { lean: 0, tight: 0, narrowRows: 0, extraBeside: 0, reloaded: true, droppedDrafts: dropDrafts, droppedVision: dropVision };
+        }
+    }
+}
