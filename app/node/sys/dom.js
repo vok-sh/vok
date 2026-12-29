@@ -639,10 +639,26 @@ export function start(make, staleHeader) {
     };
     let lastToastKey = "";
     let lastToastAt = 0;
+    const clearConflictingToasts = (tone) => {
+      const host = D.getElementById("vok-toast-host");
+      if (!host) return;
+      let removed = false;
+      for (const child of Array.from(host.children)) {
+        if (child.id === "vok-progress-toast") continue;
+        const ct = child.dataset ? child.dataset.tone : "";
+        if (tone === "ok" || tone === "info") {
+          if (ct === "ok" || ct === "info") { child.remove(); removed = true; }
+        } else if (tone === "bad") {
+          if (ct === "ok") { child.remove(); removed = true; }
+        }
+      }
+      if (removed) { lastToastKey = ""; lastToastAt = 0; }
+    };
     const showToast = (text, tone) => {
       const msg = (text || "").trim();
       if (!msg) return;
-      const key = (tone || "info") + ":" + msg;
+      const t = tone || "info";
+      const key = t + ":" + msg;
       const now = Date.now();
       if (key === lastToastKey && now - lastToastAt < 4000) return;
       lastToastKey = key;
@@ -657,10 +673,11 @@ export function start(make, staleHeader) {
         host.setAttribute("aria-live", "polite");
         root.appendChild(host);
       }
+      clearConflictingToasts(t);
       const item = D.createElement("div");
       item.className = "vok-toast";
-      item.dataset.tone = tone || "info";
-      item.setAttribute("role", tone === "bad" ? "alert" : "status");
+      item.dataset.tone = t;
+      item.setAttribute("role", t === "bad" ? "alert" : "status");
       const span = D.createElement("span");
       span.textContent = msg;
       const close = D.createElement("button");
@@ -673,7 +690,7 @@ export function start(make, staleHeader) {
       item.append(span, close);
       host.appendChild(item);
       while (host.children.length > 3) host.firstElementChild.remove();
-      setTimeout(remove, tone === "bad" ? 10000 : 6000);
+      setTimeout(remove, t === "bad" ? 10000 : 4500);
     };
     const showProgress = (active, text, pct) => {
       const existing = D.getElementById("vok-progress-toast");
@@ -738,9 +755,12 @@ export function start(make, staleHeader) {
           break;
         }
       }
+      const tone = el.dataset && el.dataset.s === "ok" ? "ok" : (el.dataset && el.dataset.s === "bad") || el.classList.contains("ui-error") || el.getAttribute("role") === "alert" ? "bad" : "info";
       if (r.bottom <= top + 4 || r.top >= bottom - 4) {
-        const tone = el.dataset && el.dataset.s === "ok" ? "ok" : (el.dataset && el.dataset.s === "bad") || el.classList.contains("ui-error") || el.getAttribute("role") === "alert" ? "bad" : "info";
         showToast(el.textContent, tone);
+      } else if (tone === "ok" || tone === "bad") {
+        // When a newer on-screen status/error callout renders (e.g., Re-save after Undo), clear any stale off-screen status toast.
+        clearConflictingToasts(tone);
       }
     };
     const collectAlerts = (node, set) => {
