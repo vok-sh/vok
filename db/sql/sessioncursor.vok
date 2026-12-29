@@ -1,0 +1,331 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// SQL cursors over the single StoredRead path: bounded-memory streaming, savepoint
+// scoping, and DECLARE/FETCH/MOVE/CLOSE lifecycle.
+import * as Memory from "vok/memory";
+import {I64_MAX, minI64} from "vok/math";
+import {parseI64} from "vok/text";
+import {Value, Type} from "@vok/model/value";
+import {Engine, StorageContext} from "../core/engine.vok";
+import {DbError, dbError, hinted} from "@vok/model/error";
+import {Statement, select} from "@vok/model/sql/ast";
+import {Rows, cell} from "@vok/model/sql/batch";
+import {sqlstate} from "@vok/model/sql/errors";
+import {types as relTypes} from "./exec/plan.vok";
+import {overdue} from "./exec/vm.vok";
+import {
+    StatementBacking,
+    PreparedExecution,
+    Planned,
+    StoredRead,
+    StoredQueryPoll,
+    beginStoredPreparation
+} from "./exec/stored.vok";
+import {Conn, Cursor, noRows} from "./conn.vok";
+import {cursorMove, closeCursorRead} from "./plexec.vok";
+import {} from "./select.vok";
+import {rowsWorkBytes} from "./session.vok";
+
+/** Opens a streaming StoredRead for cursor `ready`, reusing `Conn.finishRetainedRead`. */
+export function Conn.openCursorRead(
+    self: mut Conn, e: mut Engine, ready: PreparedExecution, backing: mut StatementBacking
+): StoredRead throws DbError {
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            let storage = actor;
+            const reference = beginStoredPreparation(self.failedStored, storage, budget);
+            let read: Option<StoredRead> = undefined;
+            try {
+                read = self.finishRetainedRead(e, Option.some(ready), undefined, storage, budget, reference, true);
+            } finally {
+                backing = StatementBacking.stored(storage, policy, budget, grant, finite, delivery, construction);
+            }
+            return read!;
+        }
+    }
+}
+/** Executes a standalone or cursor-deferred SELECT setval(...) statement. */
+export function Conn.setvalStmt(
+    self: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    let calls = [s]; for (const c of s.inner) { calls.push(c); }
+    let columns: Vec<string> = []; let types: Vec<Type> = []; let row: Vec<Value> = [];
+    for (const c of calls) {
+        let args = select();
+        for (const x of c.value) { args.items.push({expr: x, alias: "", text: "", quoted: false}); }
+        const given = (self.innerQuery(e, args, params, backing)).rows[0];
+        columns.push("setval"); types.push(Type.int());
+        row.push(self.setSequence(e, given));
+    }
+    return { columns: columns, types: types, rows: [row], affected: 0, declared: [] };
+}
+/** Pulls rows from a streaming StoredRead cursor until 1-based ordinal `want` is available (`want < 0` drains to EOF). */
+export function Conn.cursorPull(
+    self: mut Conn, e: mut Engine, c: mut Cursor, want: i64, backing: mut StatementBacking
+): void throws DbError {
+    if (c.done) { return; }
+    overdue(self.deadline);
+    if (c.setval.length > 0) {
+        const sv = c.setval[0];
+        const ps = c.params;
+        const got = self.setvalStmt(e, sv, ps, backing);
+        c.setval = [];
+        c.done = true;
+        for (const row of got.rows) { c.rows.rows.push(row); }
+        return;
+    }
+    if (c.read === undefined) { return; }
+    let seen = c.base - 1 + c.rows.rows.length;
+    if (want >= 0 && seen >= want) { return; }
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            let storage = actor;
+            while (!c.done && (want < 0 || seen < want)) {
+                overdue(self.deadline);
+                const need = want < 0 ? budget.outputRows : minI64(want - seen, budget.outputRows);
+                const ref = c.read!;
+                let r = Memory.take(ref);
+                const sc = r.query.ctx;
+                if (sc !== undefined) {
+                    const oldCtx = Memory.load(sc.binding);
+                    Memory.store(sc.binding, { ...oldCtx, deadline: self.deadline });
+                }
+                let polled: StoredQueryPoll | undefined = undefined;
+                let err: DbError | undefined = undefined;
+                try { polled = r.poll(e, storage, need, budget.outputBytes); }
+                catch (error) { err = error; }
+                finally { Memory.store(ref, r); }
+                if (err !== undefined) {
+                    closeCursorRead(c, e, Option.some(storage));
+                    c.done = true;
+                    backing = StatementBacking.stored(storage, policy, budget, grant, finite, delivery, construction);
+                    throw err;
+                }
+                const status = polled!;
+                switch (status.kind) {
+                    case "done": {
+                        closeCursorRead(c, e, Option.some(storage));
+                        c.done = true;
+                        break;
+                    }
+                    case "yield": { break; }
+                    case "blocked": {
+                        closeCursorRead(c, e, Option.some(storage));
+                        c.done = true;
+                        backing = StatementBacking.stored(storage, policy, budget, grant, finite, delivery, construction);
+                        throw dbError({ kind: "limit" }, "cursor memory limit exceeded");
+                    }
+                    case "batch": {
+                        let del = status.delivery;
+                        const b = del.batch;
+                        let rawRows: Vec<Vec<Value>> = [];
+                        for (const ri of range(0, b.n)) {
+                            let row: Vec<Value> = [];
+                            for (const ci of range(0, b.cols.length)) { row.push(cell(b, ci, ri)); }
+                            rawRows.push(row);
+                        }
+                        let r2 = Memory.take(ref);
+                        try { r2.closeDelivery(del, storage); } finally { Memory.store(ref, r2); }
+                        for (const raw of rawRows) { c.rows.rows.push(raw); }
+                        seen += b.n;
+                        rowsWorkBytes(c.rows, budget.stateBytes);
+                        break;
+                    }
+                }
+            }
+            backing = StatementBacking.stored(storage, policy, budget, grant, finite, delivery, construction);
+        }
+    }
+}
+/** DECLARE CURSOR: opens a bounded streaming StoredRead over the pinned DECLARE snapshot. */
+function Conn.declareCursor(
+    self: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    if (!self.explicit && s.what !== "hold") {
+        throw dbError(
+            { kind: "sqlstate", state: "25P01" }, "DECLARE CURSOR can only be used in transaction blocks"
+        );
+    }
+    if (self.cursors.has(s.name) || self.wirePortals.has(s.name)) {
+        throw dbError({ kind: "sqlstate", state: "42P03" }, `cursor "${s.name}" already exists`);
+    }
+    if (s.inner[0].op === "setval") {
+        let cols: Vec<string> = []; let tys: Vec<Type> = [];
+        for (const _ of range(0, 1 + s.inner[0].inner.length)) { cols.push("setval"); tys.push(Type.int()); }
+        let made: Cursor = {
+            ...new Cursor({ columns: cols, types: tys, rows: [], affected: 0, declared: [] }),
+            hold: s.what === "hold",
+            forward: s.method === "no scroll",
+            explicitScroll: s.method === "scroll",
+            text: self.sql,
+            created: self.now,
+            savepoint: self.savepoints.length,
+            done: false,
+            base: 1,
+            setval: [s.inner[0]],
+            params: params
+        };
+        if (s.options === "binary") { made.flags += 1; }
+        if (s.method === "scroll") { made.flags += 2; }
+        self.cursors.set(s.name, made);
+        self.listCursors();
+        return noRows();
+    }
+    const q = s.inner[0].query[0];
+    let made: Cursor = {
+        ...new Cursor(noRows()),
+        hold: s.what === "hold",
+        forward: s.method === "no scroll" || (s.method === "" && q.lock !== ""),
+        explicitScroll: s.method === "scroll",
+        text: self.sql,
+        created: self.now,
+        savepoint: self.savepoints.length
+    };
+    if (s.options === "binary") { made.flags += 1; }
+    if (s.method === "scroll" || (s.method === "" && q.lock === "" && q.from.length > 0)) {
+        made.flags += 2;
+    }
+    let plan: Option<Planned> = undefined;
+    let planErr: DbError | undefined = undefined;
+    try { plan = self.queryPlanMode(e, q, params, backing, false); } catch (error) { planErr = error; }
+    if (planErr !== undefined) {
+        if (self.dialect.name !== "postgres" || !sqlstate(planErr).startsWith("22")) { throw planErr; }
+        made.failed = [planErr];
+        self.cursors.set(s.name, made);
+        self.listCursors();
+        return noRows();
+    }
+    let p = plan!;
+    let cols: Vec<string> = [];
+    let decls: Vec<string> = [];
+    for (const o of p.rel.out) { cols.push(o.name); decls.push(o.declared); }
+    made.rows = { columns: cols, types: relTypes(p.rel), rows: [], affected: 0, declared: decls };
+    const canStream = q.lock === "" && p.locks.length === 0 && !p.promotes && p.seqs.length === 0 && p.calls.length === 0;
+    if (canStream) {
+        let ready: Option<PreparedExecution> = undefined;
+        let openErr: DbError | undefined = undefined;
+        try { ready = self.preparePlanned(e, p, params, backing); } catch (error) { openErr = error; }
+        if (openErr === undefined && ready !== undefined) {
+            try {
+                const sr = self.openCursorRead(e, ready!, backing);
+                made.read = Option.some(Memory.create(sr));
+                made.done = false;
+                made.base = 1;
+                if (q.from.length === 1) { made.query = [q]; made.params = params; }
+            } catch (error) { openErr = error; }
+        }
+        if (openErr !== undefined) {
+            if (self.dialect.name !== "postgres" || !sqlstate(openErr).startsWith("22")) { throw openErr; }
+            made.failed = [openErr];
+            made.done = true;
+        }
+        self.cursors.set(s.name, made);
+        self.listCursors();
+        return noRows();
+    }
+    let rows: Option<Rows> = undefined;
+    let failure: DbError | undefined = undefined;
+    try { rows = self.innerQuery(e, q, params, backing); } catch (error) { failure = error; }
+    if (failure !== undefined) {
+        if (self.dialect.name !== "postgres" || !sqlstate(failure).startsWith("22")) { throw failure; }
+        made.failed = [failure];
+        self.cursors.set(s.name, made);
+        self.listCursors();
+        return noRows();
+    }
+    made.rows = rows!;
+    made.done = true;
+    made.base = 1;
+    self.cursorKeys(e, made, q, params, backing);
+    self.cursors.set(s.name, made);
+    self.listCursors();
+    return noRows();
+}
+/** DECLARE CURSOR opens a streaming StoredRead; FETCH returns rows, MOVE skips them, CLOSE ends the cursor. */
+export function Conn.cursorStatement(
+    self: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    let curStorage: Option<StorageContext> = undefined;
+    switch (backing.kind) { case "stored": { curStorage = Option.some(backing.actor); break; } }
+    if (s.op === "close_cursor") {
+        if (s.name === "") { self.closeAllCursors(e, curStorage); return noRows(); }
+        const closing = self.cursors.get(s.name);
+        if (closing === undefined) {
+            throw dbError({ kind: "missing_portal" }, `cursor "${s.name}" does not exist`);
+        }
+        let owned = closing;
+        closeCursorRead(owned, e, curStorage);
+        self.cursors.delete(s.name);
+        self.listCursors();
+        return noRows();
+    }
+    if (s.op === "declare_cursor") { return self.declareCursor(e, s, params, backing); }
+    const found = self.cursors.get(s.name);
+    if (found === undefined) {
+        throw dbError({ kind: "missing_portal" }, `cursor "${s.name}" does not exist`);
+    }
+    let c = found;
+    if (c.failed.length > 0) { throw c.failed[0]; }
+    let count: i64 = 0;
+    const isAll = s.text === "all";
+    if (!isAll) {
+        const matched = parseI64(s.text);
+        switch (matched.kind) {
+            case "ok": { const k = matched.value; count = k; break; }
+            case "overflow": { count = I64_MAX; break; }
+            case "invalid": { throw dbError({ kind: "syntax" }, `invalid FETCH count ${s.text}`); }
+        }
+    }
+    if (c.forward) {
+        let back = false;
+        if (s.what === "absolute") { back = count <= 0 || count <= c.at; }
+        else if (s.what === "relative") { back = count <= 0; }
+        else if (!isAll) { back = (s.what === "backward") === (count > 0) || count === 0; }
+        else { back = s.what === "backward"; }
+        if (back) {
+            throw hinted(
+                dbError({ kind: "sqlstate", state: "55000" }, "cursor can only scan forward"),
+                "Declare it with SCROLL option to enable backward scan."
+            );
+        }
+    }
+    if (!c.done) {
+        let want: i64 = 0;
+        let needPull = false;
+        if (isAll) {
+            if (s.what === "forward") { want = -1; needPull = true; }
+        } else if (s.what === "forward" || s.what === "relative") {
+            if (count > 0) { want = count > I64_MAX - c.at ? -1 : c.at + count; needPull = true; }
+        } else if (s.what === "backward" && count < 0) {
+            if (count === -I64_MAX - 1) { want = -1; }
+            else { const step = -count; want = step > I64_MAX - c.at ? -1 : c.at + step; }
+            needPull = true;
+        } else if (s.what === "absolute") {
+            if (count < 0) { want = -1; needPull = true; }
+            else if (count > 0) { want = count; needPull = true; }
+        }
+        if (needPull) {
+            try { self.cursorPull(e, c, want, backing); }
+            finally { self.cursors.set(s.name, c); }
+        }
+    }
+    const n = c.base - 1 + c.rows.rows.length;
+    if (isAll || count === I64_MAX) { count = n + 1; }
+    let out: Rows = { columns: c.rows.columns, types: c.rows.types, rows: [], affected: 0, declared: c.rows.declared };
+    const moved = cursorMove(c.at, n, s.what, count, isAll, c.forward);
+    for (const k of moved.rows) {
+        if (k < c.base) {
+            throw hinted(
+                dbError({ kind: "sqlstate", state: "55000" }, "cursor can only scan forward"),
+                "Declare it with SCROLL option to enable backward scan."
+            );
+        }
+    }
+    c.at = moved.at;
+    for (const k of moved.rows) { out.rows.push(c.rows.rows[k - c.base]); }
+    out.affected = moved.rows.length;
+    self.cursors.set(s.name, c);
+    if (s.op === "move") { out.rows = []; out.columns = []; out.types = []; out.declared = []; }
+    return out;
+}
