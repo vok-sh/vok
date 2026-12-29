@@ -188,7 +188,12 @@ static inline int heap_addr_probe(char *heap,uint64_t reference){
     if(__builtin_expect(!table,0))return 0;
     uint64_t mask=*(uint64_t *)(heap+VOK_ABI_HEAP_ADDR_MASK);
     uint64_t bucket=(((reference>>4)*0x9E3779B97F4A7C15ULL)>>32)&mask;
-    return table[bucket]==reference;
+    for(;;){
+        uint64_t entry=table[bucket];
+        if(entry==reference)return 1;
+        if(entry==0)return 0;
+        bucket=(bucket+1)&mask;
+    }
 }
 int32_t vok_services_ref_lend(Vok_Context *context,Vok_Ref reference,const Vok_HeapType *type,void **payload){
     Vok_ServiceCall *call=innermost;

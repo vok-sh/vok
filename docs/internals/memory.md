@@ -110,8 +110,10 @@ fails with fault 11 on the thread that asks (the table below).
   a value's edges only under GC stress. Every Ref in a value from generated code was valid when
   loaded, and is rooted since, so it names a live object of this heap: a Ref of another World
   never reaches a store (a value crosses Worlds only with no Ref in it, `vok_value_transfer`),
-  and a stale one would mean a missing root, which stress finds. A wrong edge found at a
-  collection fails it with `-40207` before any sweep, in every build.
+  and a stale one would mean a missing root, which stress finds. Normal collections verify each
+  Ref edge against its slot table entry via `HeapObject.handle` (failing with `-40207` before any
+  sweep on mismatch), while validation and `VOK_GC_STRESS` check `addrTable` without dereferencing
+  the pointer.
 - **A type's own walks.** `Vok_HeapType` (64 bytes) ends with `retain(value)`,
   `drop(context, value)` and `trace(value, visit, state)`, each emitted by the compiler or null.
   `trace` visits each Ref, and a boxed word's short form `(1 << 63) | payload` for each tag in
