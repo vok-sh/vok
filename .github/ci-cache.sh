@@ -9,6 +9,7 @@
 #   ci-cache.sh prepare-build BEGAN CACHE_DIR
 #   ci-cache.sh prune-build BEGAN CACHE_DIR
 #   ci-cache.sh prune-units UNITS_DIR [MAX_KB]
+#   ci-cache.sh prune-toolchain-units UNITS_DIR [MAX_KB]
 set -eu
 
 PRUNE_ENTRY_FOLDERS="compilers tools prebuilt libraries bare debug c components scripts doc-libraries rules lsp profile vm-entry profile-bin doc-ref release-python"
@@ -217,6 +218,20 @@ prune_units() {
     echo "units cache after prune: $(du -sh "$dir" 2>/dev/null | cut -f1)"
 }
 
+prune_toolchain_units() {
+    dir=$1 max_kb=${2:-49152}
+    [ -d "$dir" ] || return 0
+    # Drop SDK and library unit caches (retained in vok-units-v1) and keep only bin/vok's
+    # bootstrap/tool objects (*-part.o, *-whole.o, *-runtime.o, *-runtime-vok.o) bounded by mtime LRU.
+    find "$dir" -type f \
+        ! -name '*-part.o' ! -name '*-whole.o' ! -name '*-runtime.o' ! -name '*-runtime-vok.o' \
+        -delete
+    prune_units "$dir" "$max_kb"
+    # Refresh surviving toolchain unit mtimes so the subsequent prune-build keeps them in vok-v4
+    # even on library-only runs where warm did not rebuild the compiler or CLI.
+    find "$dir" -type f -exec touch -c {} + 2>/dev/null || true
+}
+
 cmd=${1:-}
 case "$cmd" in
     (restore-passes)
@@ -237,7 +252,10 @@ case "$cmd" in
     (prune-units)
         [ $# -eq 2 ] || [ $# -eq 3 ] || { echo "usage: ci-cache.sh prune-units UNITS_DIR [MAX_KB]" >&2; exit 2; }
         prune_units "$2" "${3:-921600}" ;;
+    (prune-toolchain-units)
+        [ $# -eq 2 ] || [ $# -eq 3 ] || { echo "usage: ci-cache.sh prune-toolchain-units UNITS_DIR [MAX_KB]" >&2; exit 2; }
+        prune_toolchain_units "$2" "${3:-49152}" ;;
     (*)
-        echo "usage: ci-cache.sh restore-passes|pack-passes|merge-passes|prepare-build|prune-build|prune-units ..." >&2
+        echo "usage: ci-cache.sh restore-passes|pack-passes|merge-passes|prepare-build|prune-build|prune-units|prune-toolchain-units ..." >&2
         exit 2 ;;
 esac
