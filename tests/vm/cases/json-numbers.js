@@ -6,3 +6,4 @@ const rows = [];
 for (let i = 0; i < 2000; i++) rows.push({ id: i - 1000, name: "item" + i, ok: i % 2 === 0 });
 const s = JSON.stringify(rows);
 console.log(s.length, s.slice(0, 80), JSON.parse(s)[1500].id);
+console.log(String((5e-324) / 0.1), JSON.stringify([5e-324, 5e-323, 6e-323, 7e-323, 8e-323, 9e-323, 1e-322, -5e-323]));
