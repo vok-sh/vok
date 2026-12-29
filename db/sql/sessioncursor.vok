@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// SQL cursors over the single StoredRead path: bounded-memory streaming, savepoint
-// scoping, and DECLARE/FETCH/MOVE/CLOSE lifecycle.
+// SQL cursors over the single StoredRead path: bounded-memory streaming, lazy per-row
+// sequence and volatile routine evaluation on the pinned DECLARE snapshot, savepoint
+// scoping, WITH HOLD materialization on COMMIT, WHERE CURRENT OF, and wire-protocol sharing.
 import * as Memory from "vok/memory";
 import {I64_MAX, minI64} from "vok/math";
 import {parseI64} from "vok/text";
@@ -11,10 +12,11 @@ import {Engine, StorageContext} from "../core/engine.vok";
 import {DbError, dbError, hinted} from "@vok/model/error";
 import {Statement, select} from "@vok/model/sql/ast";
 import {Rows, cell} from "@vok/model/sql/batch";
+import {SeqRef} from "@vok/model/sql/catalog/sequence";
 import {sqlstate} from "@vok/model/sql/errors";
 import {hasAggregate} from "@vok/model/sql/parse";
-import {types as relTypes} from "./exec/plan.vok";
-import {overdue} from "./exec/vm.vok";
+import {PROJECT, LIMIT, RoutineCall, types as relTypes} from "./exec/plan.vok";
+import {X, overdue} from "./exec/vm.vok";
 import {
     StatementBacking,
     PreparedExecution,
@@ -28,6 +30,7 @@ import {Conn, Cursor, noRows} from "./conn.vok";
 import {cursorMove, closeCursorRead} from "./plexec.vok";
 import {} from "./select.vok";
 import {rowsWorkBytes} from "./session.vok";
+import {relHasDeferred, evalBound} from "./sessioncursorpost.vok";
 
 /** Row and byte caps for the backward-scroll window of a default cursor (neither SCROLL nor NO SCROLL). */
 const DEFAULT_CURSOR_KEEP_ROWS: i64 = 4096;
@@ -95,9 +98,11 @@ export function Conn.cursorPull(
     match (backing) {
         StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
             let storage = actor;
+            const hasPost = c.post !== undefined;
             while (!c.done && (want < 0 || seen < want)) {
                 overdue(self.deadline);
-                const need = want < 0 ? budget.outputRows : minI64(want - seen, budget.outputRows);
+                let need = want < 0 ? budget.outputRows : minI64(want - seen, budget.outputRows);
+                if (hasPost) { need = 1; }
                 const ref = c.read!;
                 let r = Memory.take(ref);
                 const sc = r.query.ctx;
@@ -141,8 +146,49 @@ export function Conn.cursorPull(
                         }
                         let r2 = Memory.take(ref);
                         try { r2.closeDelivery(del, storage); } finally { Memory.store(ref, r2); }
-                        for (const raw of rawRows) { c.rows.rows.push(raw); }
-                        seen += b.n;
+                        if (hasPost) {
+                            let post = c.post!;
+                            const pctx0 = post.ctx;
+                            post.ctx = { ...pctx0, deadline: self.deadline };
+                            let postBacking: StatementBacking = StatementBacking.stored(
+                                storage, policy, budget, grant, finite, delivery, construction
+                            );
+                            let evalErr: DbError | undefined = undefined;
+                            let hitLimit = false;
+                            try {
+                                for (const raw of rawRows) {
+                                    if (post.remain === 0) { hitLimit = true; break; }
+                                    const outRow = self.evalCursorPost(e, post, raw, postBacking);
+                                    if (post.skip > 0) {
+                                        post.skip -= 1;
+                                    } else {
+                                        c.rows.rows.push(outRow);
+                                        seen += 1;
+                                        if (post.remain > 0) {
+                                            post.remain -= 1;
+                                            if (post.remain === 0) { hitLimit = true; break; }
+                                        }
+                                    }
+                                }
+                            } catch (error) { evalErr = error; }
+                            c.post = Option.some(post);
+                            switch (postBacking.kind) { case "stored": { storage = postBacking.actor; break; } }
+                            if (evalErr !== undefined) {
+                                closeCursorRead(c, e, Option.some(storage));
+                                c.done = true;
+                                backing = StatementBacking.stored(
+                                    storage, policy, budget, grant, finite, delivery, construction
+                                );
+                                throw evalErr;
+                            }
+                            if (hitLimit) {
+                                closeCursorRead(c, e, Option.some(storage));
+                                c.done = true;
+                            }
+                        } else {
+                            for (const raw of rawRows) { c.rows.rows.push(raw); }
+                            seen += b.n;
+                        }
                         rowsWorkBytes(c.rows, budget.stateBytes);
                         break;
                     }
@@ -289,16 +335,88 @@ function Conn.declareCursor(
     let decls: Vec<string> = [];
     for (const o of p.rel.out) { cols.push(o.name); decls.push(o.declared); }
     made.rows = { columns: cols, types: relTypes(p.rel), rows: [], affected: 0, declared: decls };
-    const canStream = q.lock === "" && p.locks.length === 0 && !p.promotes && p.seqs.length === 0 && p.calls.length === 0;
+    const canStream = q.lock === "" && p.locks.length === 0 && !p.promotes;
     if (canStream) {
+        let peeledExprs: Vec<X> = [];
+        let peeledSeqs: Vec<SeqRef> = [];
+        let peeledCalls: Vec<RoutineCall> = [];
+        let peeledOffset: Vec<X> = [];
+        let peeledLimit: Vec<X> = [];
+        let hasPost = false;
+        if (p.seqs.length > 0 || p.calls.length > 0) {
+            self.validateCursorSeqs(e, p.seqs);
+            const peelLimitProject = p.rel.op === LIMIT
+                && p.rel.kids.length === 1
+                && p.rel.kids[0].op === PROJECT
+                && p.rel.kids[0].kids.length === 1
+                && !relHasDeferred(p.rel.kids[0].kids[0], p.seqs, p.calls);
+            const peelProject = p.rel.op === PROJECT
+                && p.rel.kids.length === 1
+                && !relHasDeferred(p.rel.kids[0], p.seqs, p.calls);
+            if (peelProject || peelLimitProject) {
+                if (peelLimitProject) {
+                    peeledOffset = p.rel.offset;
+                    peeledLimit = p.rel.limit;
+                    peeledExprs = p.rel.kids[0].exprs;
+                    p.rel = p.rel.kids[0].kids[0];
+                } else {
+                    peeledExprs = p.rel.exprs;
+                    p.rel = p.rel.kids[0];
+                }
+                peeledSeqs = p.seqs;
+                peeledCalls = p.calls;
+                p.seqs = [];
+                let deferred: Vec<RoutineCall> = [];
+                for (const c of peeledCalls) {
+                    if (c.fn < 0 && c.sub >= 0) {
+                        let skip = c;
+                        skip.name = "\u0001deferred";
+                        skip.exprs = [];
+                        deferred.push(skip);
+                    }
+                }
+                p.calls = deferred;
+                hasPost = true;
+            } else if (p.seqs.length > 0) {
+                made.rows = self.innerQuery(e, q, params, backing);
+                made.done = true;
+                made.base = 1;
+                self.cursors.set(s.name, made);
+                self.listCursors();
+                return noRows();
+            } else if (p.calls.length > 0) {
+                p = self.queryPlanMode(e, q, params, backing, true);
+            }
+        }
         let ready: Option<PreparedExecution> = undefined;
         let openErr: DbError | undefined = undefined;
         try { ready = self.preparePlanned(e, p, params, backing); } catch (error) { openErr = error; }
         if (openErr === undefined && ready !== undefined) {
             try {
-                const sr = self.openCursorRead(e, ready!, backing);
-                made.read = Option.some(Memory.create(sr));
-                made.done = false;
+                const prep = ready!;
+                let skipRows: i64 = 0;
+                let remainRows: i64 = -1;
+                if (hasPost) {
+                    skipRows = evalBound(peeledOffset, prep.ctx, true);
+                    remainRows = evalBound(peeledLimit, prep.ctx, false);
+                }
+                if (hasPost && remainRows === 0) {
+                    made.done = true;
+                } else {
+                    const sr = self.openCursorRead(e, prep, backing);
+                    made.read = Option.some(Memory.create(sr));
+                    if (hasPost) {
+                        made.post = Option.some({
+                            exprs: peeledExprs,
+                            ctx: prep.ctx,
+                            seqs: peeledSeqs,
+                            calls: peeledCalls,
+                            skip: skipRows,
+                            remain: remainRows
+                        });
+                    }
+                    made.done = false;
+                }
                 made.base = 1;
                 if (q.from.length === 1) { made.query = [q]; made.params = params; }
             } catch (error) { openErr = error; }

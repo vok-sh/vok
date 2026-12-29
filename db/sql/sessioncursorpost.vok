@@ -1,0 +1,148 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Lazy per-row sequence and volatile-routine post-projection for streaming SQL cursors.
+import {Value} from "@vok/model/value";
+import {Engine} from "../core/engine.vok";
+import {DbError, dbError} from "@vok/model/error";
+import {SeqRef, drawAt, sequenceOf, sequenceText} from "@vok/model/sql/catalog/sequence";
+import {truth, sqlCompare} from "@vok/model/sql/types/types";
+import {Rel, RoutineCall} from "./exec/plan.vok";
+import {X, CALL, SUB, CASE, COALESCE, constX, evalRow, Ctx} from "./exec/vm.vok";
+import {StatementBacking} from "./exec/stored.vok";
+import {Conn, CursorPost} from "./conn.vok";
+import {mayDraw} from "./rights.vok";
+
+/** Whether expression `x` invokes any deferred sequence or routine call in `seqs`/`calls`. */
+function exprHasDeferred(x: X, seqs: Vec<SeqRef>, calls: Vec<RoutineCall>): bool {
+    if (x.op === CALL && x.fn >= 0) {
+        for (const r of seqs) { if (r.fn === x.fn) { return true; } }
+        for (const c of calls) { if (c.fn === x.fn) { return true; } }
+    }
+    if (x.op === SUB) {
+        for (const c of calls) { if (c.sub === x.a) { return true; } }
+    }
+    for (const k of x.kids) { if (exprHasDeferred(k, seqs, calls)) { return true; } }
+    return false;
+}
+/** Whether relational subtree `r` references any deferred sequence or routine call. */
+export function relHasDeferred(r: Rel, seqs: Vec<SeqRef>, calls: Vec<RoutineCall>): bool {
+    for (const e of r.exprs) { if (exprHasDeferred(e, seqs, calls)) { return true; } }
+    for (const p of r.pred) { if (exprHasDeferred(p, seqs, calls)) { return true; } }
+    for (const k of r.kids) { if (relHasDeferred(k, seqs, calls)) { return true; } }
+    return false;
+}
+/** Evaluates one live sequence draw (`nextval` or `currval`) for a fetched cursor row. */
+function Conn.evalCursorSeq(self: mut Conn, e: mut Engine, r: SeqRef): Value throws DbError {
+    if (r.op === "currval") {
+        const v = self.currvals.get(r.name);
+        if (v !== undefined) { return { kind: "int", v }; }
+        throw dbError({ kind: "sequence_currval" }, `currval of sequence "${r.name}" is not yet defined in this session`);
+    }
+    const cur = e.objectIn(self.tx, "sequence", r.name);
+    if (cur === undefined) {
+        throw dbError({ kind: "sequence_missing" }, `sequence "${r.name}" does not exist`);
+    }
+    let q = sequenceOf(cur);
+    let v: i64 = 0;
+    try { v = drawAt(q, 0); } catch (bad) { throw dbError(bad.code, `${r.name}: ${bad.message}`); }
+    q.next = v + q.step;
+    q.called = true;
+    e.advance(self.tx, r.name, sequenceText(q));
+    self.currvals.set(r.name, v);
+    self.lastId = v;
+    return { kind: "int", v };
+}
+/** Evaluates expression `x` of a cursor's peeled top PROJECT against `baseRow`, executing volatile calls and sequences live. */
+function Conn.evalCursorExpr(
+    self: mut Conn, e: mut Engine, x: X, baseRow: Vec<Value>, post: CursorPost, backing: mut StatementBacking
+): Value throws DbError {
+    if (!exprHasDeferred(x, post.seqs, post.calls)) { return evalRow(x, baseRow, post.ctx); }
+    if (x.op === CALL && x.fn >= 0) {
+        for (const r of post.seqs) {
+            if (r.fn === x.fn) { return self.evalCursorSeq(e, r); }
+        }
+        for (const c of post.calls) {
+            if (c.fn === x.fn) {
+                let args: Vec<Value> = [];
+                for (const k of x.kids) { args.push(self.evalCursorExpr(e, k, baseRow, post, backing)); }
+                return self.callAs(e, c.as, c.name, args, backing);
+            }
+        }
+    }
+    if (x.op === SUB) {
+        for (const c of post.calls) {
+            if (c.sub === x.a) {
+                let args: Vec<Value> = [];
+                for (const k of c.args) { args.push(self.evalCursorExpr(e, k, baseRow, post, backing)); }
+                return self.callAs(e, c.as, c.name, args, backing);
+            }
+        }
+    }
+    if (x.op === COALESCE) {
+        for (const k of x.kids) {
+            const v = self.evalCursorExpr(e, k, baseRow, post, backing);
+            if (!v.isNull()) { return v; }
+        }
+        return { kind: "null" };
+    }
+    if (x.op === CASE) {
+        let i: i64 = 0;
+        let hasOp = x.b === 1;
+        let opVal: Value = { kind: "null" };
+        if (hasOp) { opVal = self.evalCursorExpr(e, x.kids[0], baseRow, post, backing); i = 1; }
+        const end = x.a === 1 ? x.kids.length - 1 : x.kids.length;
+        while (i + 1 < end) {
+            const w = self.evalCursorExpr(e, x.kids[i], baseRow, post, backing);
+            const matched = hasOp ? sqlCompare(opVal, w) === 0 : truth(w) === 1;
+            if (matched) { return self.evalCursorExpr(e, x.kids[i + 1], baseRow, post, backing); }
+            i += 2;
+        }
+        if (x.a === 1) { return self.evalCursorExpr(e, x.kids[x.kids.length - 1], baseRow, post, backing); }
+        return { kind: "null" };
+    }
+    let replaced = x;
+    let kids: Vec<X> = [];
+    for (const k of x.kids) {
+        const v = self.evalCursorExpr(e, k, baseRow, post, backing);
+        kids.push(constX(v));
+    }
+    replaced.kids = kids;
+    return evalRow(replaced, baseRow, post.ctx);
+}
+/** Evaluates every select-list expression of `post` for one row pulled from `StoredRead`. */
+export function Conn.evalCursorPost(
+    self: mut Conn, e: mut Engine, post: CursorPost, baseRow: Vec<Value>, backing: mut StatementBacking
+): Vec<Value> throws DbError {
+    let out: Vec<Value> = [];
+    for (const expr of post.exprs) {
+        out.push(self.evalCursorExpr(e, expr, baseRow, post, backing));
+    }
+    return out;
+}
+/** Evaluates a LIMIT or OFFSET expression for a peeled cursor post-projection. */
+export function evalBound(xs: Vec<X>, ctx: Ctx, isOffset: bool): i64 throws DbError {
+    if (xs.length === 0) { return isOffset ? 0 : -1; }
+    const v = evalRow(xs[0], [], ctx);
+    if (v.isNull()) { return isOffset ? 0 : -1; }
+    if (v.kind !== "int") {
+        throw dbError({ kind: "invalid" }, isOffset ? "OFFSET must be an integer" : "LIMIT must be an integer");
+    }
+    if (v.v < 0) {
+        throw dbError(
+            { kind: "sqlstate", state: isOffset ? "2201X" : "2201W" },
+            isOffset ? "OFFSET must not be negative" : "LIMIT must not be negative"
+        );
+    }
+    return v.v;
+}
+/** Validates sequences referenced by a streaming cursor at DECLARE time (existence and privilege). */
+export function Conn.validateCursorSeqs(self: Conn, e: Engine, seqs: Vec<SeqRef>): void throws DbError {
+    for (const r of seqs) {
+        const text = e.objectIn(self.tx, "sequence", r.name);
+        if (text === undefined) {
+            throw dbError({ kind: "sequence_missing" }, `sequence "${r.name}" does not exist`);
+        }
+        if (r.op === "nextval") { mayDraw(e, self.tx, self.roles, r.name, false); }
+    }
+}
