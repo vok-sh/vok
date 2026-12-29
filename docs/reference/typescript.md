@@ -67,7 +67,8 @@ A `const` made from an object or array literal can change one step in: `o.f = x`
 allowed only when nothing else holds the value: no other name, argument or lambda. A `return` or a spread may hold it.
 Otherwise the `const` stays constant, because a copy would not see the change that TypeScript shows.
 
-An object spread can call a function: `{ ...defaults(), b: 5 }`. The call runs once, in its place, as in TypeScript.
+With no written type, an object spread can add fields: `{ ...base, c: 3 }` has the fields of `base` and `c`.
+It can call a function: `{ ...defaults(), b: 5 }`. The call runs once, in its place, as in TypeScript.
 The compiler refuses it after a field of the same object that calls something or that holds `&&`, `||`, `??` or `?:`. Bind
 the call to a `const` first there.
 
