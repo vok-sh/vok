@@ -1024,10 +1024,12 @@ export type SealOutcome = {
     io: GroupSealIo;
     errKind: string;
     errMsg: string;
+    fault: Option<Task.Fault>;
 };
 export type PendingSeal = {
     plan: GroupSealPlan;
     done: Task.Cell<i64>;
+    oldClosed: Task.Cell<i64>;
     task: Task.Task<SealOutcome>;
 };
 /** Attaches at most one completed build of GROUP so stepped rewrites yield between builds. */
@@ -1078,45 +1080,80 @@ export function Engine.startCommitSeal(
     const syncing0 = group.syncing; group.syncing = [];
     group.adopting = [];
     const done = Task.lasting<i64>(0);
+    const oldClosed = Task.lasting<i64>(0);
     const task = Task.spawn((): SealOutcome => {
-        let syncs = syncing0;
-        let errKind = "";
-        let errMsg = "";
+        let out: SealOutcome = {
+            io: { nextFile: undefined, allocated: 0, oldClosed: false, errMsg: "" },
+            errKind: "",
+            errMsg: "",
+            fault: undefined
+        };
+        // Contain runtime faults inside the seal worker and signal done/poke in finally so OOM or unwind cannot hang the loop.
         try {
-            waitRuns(syncs, 0);
-        } catch (error) {
-            errKind = "io";
-            errMsg = `chunked run sync failed: ${error.message()}`;
-        }
-        let io: GroupSealIo = { nextFile: undefined, allocated: 0, oldClosed: false, errMsg: "" };
-        if (errKind === "") {
-            io = runGroupSealIo(sealPlan);
-            if (io.errMsg !== "") {
-                errKind = "stopped";
-                errMsg = `chunked commit durability is uncertain; reopen required: ${io.errMsg}`;
+            try {
+                Task.contained(out, (res: mut SealOutcome): bool => {
+                    let syncs = syncing0;
+                    try {
+                        waitRuns(syncs, 0);
+                    } catch (error) {
+                        res.errKind = "io";
+                        res.errMsg = `chunked run sync failed: ${error.message()}`;
+                    }
+                    if (res.errKind === "") {
+                        runGroupSealIo(sealPlan, res.io, Option.some(oldClosed));
+                        if (res.io.errMsg !== "") {
+                            res.errKind = "stopped";
+                            res.errMsg = `chunked commit durability is uncertain; reopen required: ${res.io.errMsg}`;
+                        }
+                    }
+                    return true;
+                });
+            } catch (fault) {
+                out.fault = Option.some(fault);
             }
+        } finally {
+            done.store(1);
+            try { poke.write(b"p"); } catch {}
         }
-        done.store(1);
-        try { poke.write(b"p"); } catch {}
-        return { io, errKind, errMsg };
+        return out;
     });
-    return { plan: sealPlan, done, task };
+    return { plan: sealPlan, done, oldClosed, task };
 }
-/** Joins PENDING from startCommitSeal, installs the updated WAL state, and propagates any durability error. */
+/** Joins PENDING from startCommitSeal, installs the updated WAL state, and propagates any durability error or runtime fault.
+ * When ALLOW_FAULT is false (abort/detached/shutdown cleanup), a worker fault stops the engine and throws `stopped` instead of
+ * asserting so callers always finish releasing the ChunkedTx and client slot first. */
 export function Engine.finishCommitSeal(
-    self: mut Engine, group: mut ChunkedTx, pending: PendingSeal
+    self: mut Engine, group: mut ChunkedTx, pending: PendingSeal, allowFault: bool = true
 ): void throws DbError {
     let out: SealOutcome | undefined = undefined;
     try {
         try { out = Task.join(pending.task); } catch (fault) {
+            if (pending.oldClosed.load() !== 0) { self.log.markFileClosed(); }
+            group.writer.poisoned = true;
+            self.sealFaulted = true;
+            console.log(`vokdb: chunked commit seal task faulted: ${fault.described()}`);
+            if (allowFault && self.failed === "") { assert(false); }
             self.stop(`chunked commit seal task faulted: ${fault.summary()}`);
             group.failed = self.failed;
             throw dbError({ kind: "stopped" }, self.failed);
         }
         const res = out!;
+        if (res.io.oldClosed || pending.oldClosed.load() !== 0) { self.log.markFileClosed(); }
+        if (res.fault !== undefined) {
+            group.writer.poisoned = true;
+            self.sealFaulted = true;
+            console.log(`vokdb: chunked commit seal task faulted: ${res.fault!.described()}`);
+            if (allowFault && self.failed === "") {
+                // Propagate the off-loop seal fault to the engine loop's fault boundary (requestFault)
+                // so the torn chunked group counts as a request fault and reopens the database immediately.
+                assert(false);
+            }
+            self.stop(`chunked commit seal task faulted: ${res.fault!.summary()}`);
+            group.failed = self.failed;
+            throw dbError({ kind: "stopped" }, self.failed);
+        }
         if (res.errKind === "io") { throw dbError({ kind: "io" }, res.errMsg); }
         if (res.errKind === "stopped") {
-            if (res.io.oldClosed) { self.log.markFileClosed(); }
             group.writer.poisoned = true;
             self.stop(res.errMsg);
             group.failed = self.failed;
@@ -1128,6 +1165,8 @@ export function Engine.finishCommitSeal(
             throw dbError({ kind: "stopped" }, self.failed);
         }
     } finally {
+        if (pending.oldClosed.load() !== 0) { self.log.markFileClosed(); }
+        pending.oldClosed.dispose();
         pending.done.dispose();
     }
 }
@@ -1590,10 +1629,22 @@ export function startSyncWait(syncs: Vec<Task.Promise<bool, IoError>>, poke: Str
     const batch = syncs;
     const done = Task.lasting<i64>(0);
     const task = Task.spawn((): string => {
-        let errMsg = "";
-        try { joinSyncs(batch); } catch (error) { errMsg = error.message(); }
-        done.store(1);
-        try { poke.write(b"p"); } catch {}
+        let errMsg = "chunked run sync task faulted";
+        try {
+            try {
+                Task.contained(errMsg, (msg: mut string): bool => {
+                    let out = "";
+                    try { joinSyncs(batch); } catch (error) { out = error.message(); }
+                    msg = out;
+                    return true;
+                });
+            } catch (fault) {
+                errMsg = `chunked run sync task faulted: ${fault.summary()}`;
+            }
+        } finally {
+            done.store(1);
+            try { poke.write(b"p"); } catch {}
+        }
         return errMsg;
     });
     return { done, task };
