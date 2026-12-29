@@ -255,6 +255,9 @@ export function resolveWorkspaceName(root: string, raw: string): string throws s
     const normRoot = root.byteLength > 1 && root.endsWith("/")
         ? root.byteSlice(0, root.byteLength - 1)
         : root;
+    if (normRoot !== "" && cleaned === normRoot) {
+        throw `workspace: "${normRoot}" is the workspaces root folder; pass a workspace name inside it (e.g. "my-job"), not the root folder itself.`;
+    }
     if (normRoot !== "" && cleaned.startsWith(`${normRoot}/`)) {
         const rel = cleaned.withoutPrefix(`${normRoot}/`);
         if (workspaceName(rel)) { return rel; }
@@ -2265,6 +2268,8 @@ type DirectSlot = {
     initLock: Task.Lock;
     ws?: DirectWorkspace;
     bashBusy: i64;
+    activeCalls: i64;
+    lastUsed: i64;
 };
 
 type DirectAnswer = {
@@ -2278,6 +2283,7 @@ type DirectRequest =
     | { kind: "take"; name: string; owner: string; legacyOwner: string; isWork: bool; reply: Task.Channel<DirectAnswer>; }
     | { kind: "commit"; name: string; owner: string; legacyOwner: string; reply: Task.Channel<DirectAnswer>; }
     | { kind: "give"; name: string; isWork: bool; }
+    | { kind: "sweep"; }
     | { kind: "close"; };
 
 /** Host-owned persistent plan store per workspace (stored in dedicated `.plans/`, serialized under `lock`,
@@ -2289,6 +2295,7 @@ type HostPlans = {
     lock: Task.Lock;
     tools: Ref<Map<string, Agent.Tool>>;
     owners: Ref<Map<string, string>>;
+    lastUsed: Ref<Map<string, i64>>;
 };
 
 const MAX_PLAN_FILE_BYTES: i64 = 524288;
@@ -2369,8 +2376,22 @@ function openHostPlans(root: string, closed: Task.Cell<bool>, durable: bool = tr
         durable,
         lock: Task.lock(),
         tools: Memory.create<Map<string, Agent.Tool>>(new Map<string, Agent.Tool>()),
-        owners: Memory.create<Map<string, string>>(new Map<string, string>())
+        owners: Memory.create<Map<string, string>>(new Map<string, string>()),
+        lastUsed: Memory.create<Map<string, i64>>(new Map<string, i64>())
     };
+}
+
+function evictHostPlan(plans: HostPlans, name: string, evictedAt: i64): void {
+    if (!Memory.load(plans.tools).has(name)) { return; }
+    plans.lock.acquire();
+    try {
+        const usedAt = Memory.load(plans.lastUsed).get(name) ?? 0;
+        if (usedAt > evictedAt) { return; }
+        Memory.update(plans.tools, (m: mut Map<string, Agent.Tool>): bool => { void m.delete(name); return true; });
+        Memory.update(plans.lastUsed, (m: mut Map<string, i64>): bool => { void m.delete(name); return true; });
+    } finally {
+        plans.lock.release();
+    }
 }
 
 function runHostPlan(plans: HostPlans, owner: string, legacyOwner: string, arguments: string): string throws string {
@@ -2413,6 +2434,11 @@ function runHostPlan(plans: HostPlans, owner: string, legacyOwner: string, argum
             });
             tool = made;
         }
+        const now = Task.now();
+        Memory.update(plans.lastUsed, (m: mut Map<string, i64>): bool => {
+            m.set(name, now);
+            return true;
+        });
         return tool!.run(workerArgs);
     } finally {
         plans.lock.release();
@@ -2505,22 +2531,59 @@ function findDirectSlot(slots: Vec<DirectSlot>, name: string): i64 {
     return -1;
 }
 
-/** Long-lived owner of open-mode workspaces so every `Jobs.Table`, `Task.Lock`, and workspace `Task.Cell` lives for
- * the host's lifetime across all MCP sessions. Never runs `claimOwner` or directory creation inside this actor: callers
- * perform `.owners` I/O outside under each slot's `initLock`, eliminating cross-workspace head-of-line stalls. */
+/** Long-lived owner of open-mode workspaces so every `Jobs.Table`, `Task.Lock`, and workspace `Task.Cell` lives across
+ * MCP sessions while idle workspaces (no active calls, running jobs, or watches for `idleMs`) are swept and closed
+ * asynchronously outside this actor. Never runs `claimOwner` or directory creation inside this actor. */
 function keepDirect(
-    root: string, maxJobs: i64, requests: Task.Channel<DirectRequest>, slotSignal: Task.Cell<i64>, closed: Task.Cell<bool>
+    root: string, maxJobs: i64, idleMs: i64, requests: Task.Channel<DirectRequest>, sweepPending: Ref<bool>,
+    slotSignal: Task.Cell<i64>, closed: Task.Cell<bool>, plans: HostPlans
 ): void {
     let slots: Vec<DirectSlot> = [];
+    const evicting = Task.atomic(0);
+    const evictCell = Task.cell<i64>(0);
     const notifySlots = (): void => { void slotSignal.store(slotSignal.load() + 1); };
     while (true) {
         const got = Task.receive(requests);
         if (got === undefined || got.kind === "close") { break; }
+        if (got.kind === "sweep") {
+            Memory.store(sweepPending, false);
+            if (idleMs <= 0) { continue; }
+            const now = Task.now();
+            let kept: Vec<DirectSlot> = [];
+            for (const s of slots) {
+                if (s.activeCalls === 0 && s.bashBusy === 0 && now - s.lastUsed >= idleMs) {
+                    if (s.ws === undefined) { continue; }
+                    if (s.ws!.jobs.activeCount() === 0 && s.ws!.jobs.activeWatchCount() === 0) {
+                        const evictedWs = s.ws!;
+                        const evictedAt = s.lastUsed;
+                        void evicting.fetchAdd(1);
+                        Task.spawn((): bool => {
+                            try {
+                                evictedWs.jobs.closeAll();
+                                evictHostPlan(plans, evictedWs.name, evictedAt);
+                            } finally {
+                                void evicting.fetchAdd(-1);
+                                void evictCell.store(evictCell.load() + 1);
+                            }
+                            return true;
+                        });
+                        continue;
+                    }
+                }
+                kept.push(s);
+            }
+            slots = kept;
+            continue;
+        }
         if (got.kind === "give") {
             const idx = findDirectSlot(slots, got.name);
-            if (idx >= 0 && got.isWork && slots[idx].bashBusy > 0) {
-                slots[idx].bashBusy -= 1;
-                notifySlots();
+            if (idx >= 0) {
+                if (slots[idx].activeCalls > 0) { slots[idx].activeCalls -= 1; }
+                slots[idx].lastUsed = Task.now();
+                if (got.isWork && slots[idx].bashBusy > 0) {
+                    slots[idx].bashBusy -= 1;
+                    notifySlots();
+                }
             }
             continue;
         }
@@ -2547,10 +2610,13 @@ function keepDirect(
                     continue;
                 }
             }
+            const now = Task.now();
             if (idx < 0) {
-                slots.push({ name: got.name, initLock: Task.lock(), bashBusy: 0 });
+                slots.push({ name: got.name, initLock: Task.lock(), bashBusy: 0, activeCalls: 0, lastUsed: now });
                 idx = slots.length - 1;
             }
+            slots[idx].activeCalls += 1;
+            slots[idx].lastUsed = now;
             if (got.isWork) { slots[idx].bashBusy += 1; }
             if (curWs !== undefined && (got.owner === "" || curWs!.owner === got.owner)) {
                 void Task.send(got.reply, { ws: curWs, error: "" });
@@ -2627,6 +2693,11 @@ function keepDirect(
         }
     }
     for (const t of closers) { Task.ended(t); }
+    while (evicting.load() > 0) {
+        const ver = evictCell.version();
+        if (evicting.load() === 0) { break; }
+        void evictCell.wait(ver, 100);
+    }
 }
 
 function closeHostOnce(
@@ -2643,6 +2714,28 @@ function closeHostOnce(
     plans.lock.release();
     finish();
     hostLock.dispose();
+}
+
+function spawnSweepLoop(
+    closed: Task.Cell<bool>, sweepPending: Ref<bool>, intervalMs: i64, sendSweep: () => bool
+): Task.Task<bool> {
+    return Task.spawn((): bool => {
+        while (!closed.load()) {
+            const seen = closed.version();
+            if (closed.load()) { break; }
+            void closed.wait(seen, intervalMs);
+            if (closed.load()) { break; }
+            const shouldSend = Memory.update(sweepPending, (p: mut bool): bool => {
+                if (p) { return false; }
+                p = true;
+                return true;
+            });
+            if (shouldSend && !sendSweep()) {
+                Memory.store(sweepPending, false);
+            }
+        }
+        return true;
+    });
 }
 
 /** Open-mode host (the default): runs commands and file tools directly in-process as the current user with full
@@ -2663,12 +2756,21 @@ function openDirectHost(options: Options): Host throws string {
     const hostLock = acquireHostLock(root);
     const maxJobs = options.jobs !== undefined ? Math.maxI64(1, options.jobs!) : 0;
     const busyWaitMs = options.busyWaitMs !== undefined ? Math.maxI64(0, options.busyWaitMs!) : OPEN_BUSY_WAIT_MS;
+    const idleMs = Math.maxI64(0, options.idleSeconds ?? 600) * 1000;
     const requests = Task.channel<DirectRequest>(64);
     const closed = Task.cell(false);
     const slotSignal = Task.cell<i64>(0);
     const closedOnce = Memory.create<bool>(false);
-    const keepTask = Task.spawn((): bool => { keepDirect(root, maxJobs, requests, slotSignal, closed); return true; });
+    const sweepPending = Memory.create<bool>(false);
     const plans = openHostPlans(root, closed, false);
+    const keepTask = Task.spawn((): bool => {
+        keepDirect(root, maxJobs, idleMs, requests, sweepPending, slotSignal, closed, plans);
+        return true;
+    });
+    const sweepStepMs = Math.maxI64(250, Math.minI64(idleMs / 2, 5000));
+    const sweeper: Option<Task.Task<bool>> = idleMs > 0
+        ? spawnSweepLoop(closed, sweepPending, sweepStepMs, (): bool => Task.trySend(requests, { kind: "sweep" }))
+        : undefined;
     const templates = Coding.codingToolTemplates();
     const shownJobs = Memory.create<Vec<string>>([]);
     return {
@@ -2739,6 +2841,7 @@ function openDirectHost(options: Options): Host throws string {
         close: (): void => {
             closeHostOnce(closedOnce, closed, plans, hostLock, (): void => {
                 void slotSignal.store(slotSignal.load() + 1);
+                if (sweeper !== undefined) { void Task.join(sweeper!); }
                 void Task.send(requests, { kind: "close" });
                 void Task.join(keepTask);
             });
@@ -2762,23 +2865,7 @@ export function openHost(options: Options): Host throws string {
     // Continuous host-side monitor: enforces disk limits even for detached/background processes after RPC return,
     // and reaps abandoned background slot leases so a disconnected client can never deadlock a host build slot.
     // Coalesces via `sweepPending` so slow scans under heavy CPU load can never queue up behind `keep()`.
-    const sweeper = Task.spawn((): bool => {
-        while (!closed.load()) {
-            const seen = closed.version();
-            if (closed.load()) { break; }
-            void closed.wait(seen, 1000);
-            if (closed.load()) { break; }
-            const shouldSend = Memory.update(sweepPending, (p: mut bool): bool => {
-                if (p) { return false; }
-                p = true;
-                return true;
-            });
-            if (shouldSend && !Task.trySend(requests, { kind: "sweep" })) {
-                Memory.store(sweepPending, false);
-            }
-        }
-        return true;
-    });
+    const sweeper = spawnSweepLoop(closed, sweepPending, 1000, (): bool => Task.trySend(requests, { kind: "sweep" }));
     const plans = openHostPlans(config.root, closed);
     const templates = Coding.codingToolTemplates();
     const shownJobs = Memory.create<Vec<string>>([]);
