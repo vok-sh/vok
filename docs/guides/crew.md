@@ -108,7 +108,7 @@ each service apply to you, and some forbid getting around limits: read them firs
 ## Terminals
 
 The terminal keeper holds the terminals of the workers. It starts with the first worker and runs until you stop it:
-`vok crew keeper status` and `vok crew keeper stop`, which refuses while a worker runs (`--force` ends them all). To use tmux instead, run `vok crew host use tmux --apply`.
+`vok crew keeper status [SOCKET]` (showing live sessions and per-session holders) and `vok crew keeper stop [SOCKET]`, which refuses while a worker runs (`--force` ends them all). To point `crew.json` at another keeper socket or switch to tmux, run `vok crew host use keeper [SOCKET] --apply` or `vok crew host use tmux --apply`.
 
 For agy and opencode, `init` sets `"connection": "acp"`: crew talks with the agent over its official Agent Client Protocol
 server and shows the conversation in the terminal. A question of the agent waits for the number that you type after
