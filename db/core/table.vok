@@ -49,7 +49,17 @@ import {
     scaleAt,
     orderParallel
 } from "@vok/model/core/column";
-import {Segment, build, buildIndexed, textOf, roomFor} from "./segment.vok";
+import {
+    Segment,
+    ColumnFile,
+    columnFile,
+    squeezing,
+    storedSegment,
+    build,
+    buildIndexed,
+    textOf,
+    roomFor
+} from "./segment.vok";
 import {TextIndex, PostingsBuilder, emptyIndex, merged, sortedBuilder} from "@vok/model/core/inverted";
 import {tokens} from "@vok/model/core/analyzer";
 import {ResourceLease, RESOURCE_MEMORY, Disk} from "@vok/storage/disk";
@@ -680,19 +690,32 @@ export function sortedKeys(schema: Schema, keys: Vec<Vec<Value>>): Vec<Vec<Value
  * its parts' stored bytes, a fraction of that: a merge of 26 runs of 14 columns stopped a server of 6 GB, and the load
  * beside it (R011). */
 export const MERGE_VALUE_BYTES: i64 = 32;
-/** A merge holds decoded columns, gathered output, version keys and their map. Compressed file bytes alone do not
- * bound this working set: a cold part counts twice what it decodes to (Segment.unpackedBytes: the merge holds it
- * decoded and gathered). Its file's bytes counted once, the merges of tables of JSON values of some KB passed the
- * memory limit. A join of key runs holds one piece of its output, not its parts (joinBytes). Of a part whose every version
- * ended at or before OLDEST a merge reads only the columns of its keys and indexes (mergeColumns), to take its entries out. Counted as
- * whole, such parts of 140,000 rows passed a quarter of a small memory budget and stayed for good, with an index entry a row. */
+/** The columns a compaction or key-run join holds decoded at once. */
+export const MERGE_COLUMNS: i64 = 4;
+/** What a columnwise compaction or join still makes of the columns it read: joined, encoded and in the file. */
+export const MERGE_COPIES: i64 = 3;
+/** The bytes a compaction or join holds for a row's entries in one B-tree index (IndexMove): drop + insert. */
+export const MOVE_ROW_BYTES: i64 = 160;
+/** A columnwise compaction holds per-row version/index metadata (mergeColumns), compressed output blocks across all
+ * columns (2 * storedBytes to cover storedSegment assembly), and at most MERGE_COLUMNS decoded/gathered columns at once
+ * (topUnpackedBytes). Narrow tables (width <= MERGE_COLUMNS) count all their unpacked bytes, preserving the OOM guard
+ * on wide-JSON tables; wide tables (105 columns) are bounded by their columnwise working set rather than summing all
+ * columns simultaneously. */
 export function compactionBytes(parts: Vec<Part>, schema: Schema, oldest: i64): i64 {
-    const width = schema.columns.length; let bytes: i64 = 0;
+    const width = schema.columns.length;
+    const metaCols = mergeColumns(schema).length;
+    const colSpan = width < MERGE_COLUMNS ? width : MERGE_COLUMNS;
+    let bytes: i64 = 0;
     for (const p of parts) {
-        if (keptRows(p, oldest) === 0) { bytes += p.rows * (mergeColumns(schema).length * 2 * MERGE_VALUE_BYTES + 320); continue; }
-        bytes += p.rows * (width * MERGE_VALUE_BYTES + 320);
+        const kept = keptRows(p, oldest);
+        bytes += p.rows * (metaCols * 2 * MERGE_VALUE_BYTES + 320);
+        if (kept === 0) { continue; }
         const s = p.segment;
-        if (s !== undefined) { bytes += (s.cold.length > 0 ? 2 : 1) * s.unpackedBytes(width); }
+        if (s !== undefined) {
+            bytes += 2 * s.storedBytes(width) + (s.cold.length > 0 ? 2 : 1) * s.topUnpackedBytes(width, MERGE_COLUMNS);
+        } else {
+            bytes += kept * colSpan * MERGE_VALUE_BYTES;
+        }
     }
     return bytes;
 }
@@ -1136,6 +1159,8 @@ export type Piece = {
     high: Value;
     stored: bool;
     data: bytes;
+    /** Encoded file length written directly to disk (when stored is true and data was cleared), for checkpoint byte accounting. */
+    fileBytes: i64;
 };
 /** The segments one merge or join takes at most: Piece.source names each in two bytes. */
 export const MERGE_SEGMENTS: i64 = 65535;
@@ -1144,102 +1169,187 @@ export function endsOf(ends: Vec<i64>): Vec<i64> {
     for (const e of ends) { if (e !== INF) { return ends; } }
     return [];
 }
-/** Merges the segment parts into segment `id`, dropping versions that ended at or before `oldest`
- * (no open snapshot can see them). Kept rows stay in commit order. A merge gives up (nothing replaced) when the
- * process has no room for its next part or for its output (roomFor, by the bytes it holds then): its estimate counts 32
- * bytes a value, a JSON value of some KB is far more, and a merge past the limit ended the checkpoint's thread, the
- * server went read-only, and the reopen ended the process. The segments stay, and a later checkpoint merges them. Key
- * runs join by joinRuns. */
-export function compaction(all: Vec<Part>, schema: Schema, id: i64, oldest: i64, settled: bool): Merged {
+/** Metadata gathered in Pass 1 of compaction by reading only mergeColumns(schema). */
+type CompactMeta = {
+    taken: Vec<Part>; keeps: Vec<Vec<u32>>; maps: Vec<Vec<i64>>;
+    begin: Vec<i64>; ends: Vec<i64>; replaced: Vec<i64>;
+    source: Vec<u16>; starts: Vec<i64>; keys: Vec<Value>;
+    moves: Vec<IndexMove>; latest: Vec<bool>; short: bool;
+};
+function compactMeta(all: Vec<Part>, schema: Schema, id: i64, oldest: i64, hasText: bool): CompactMeta {
     let defs: Vec<IndexDef> = [];
     for (const x of schema.indexes) { if (x.method === "btree") { defs.push(x); } }
-    let parts: Vec<Vec<Column>> = [];
-    for (const i of range(0, schema.columns.length)) { parts.push([]); }
+    const read = mergeColumns(schema);
+    let colPos: Vec<i64> = new Array(schema.columns.length).fill(-1);
+    for (const j of range(0, read.length)) { colPos[read[j]] = j; }
+    let taken: Vec<Part> = []; let keeps: Vec<Vec<u32>> = []; let maps: Vec<Vec<i64>> = [];
     let begin: Vec<i64> = []; let ends: Vec<i64> = []; let replaced: Vec<i64> = [];
-    let source: Vec<u16> = []; let starts: Vec<i64> = [];
-    let keys: Vec<Value> = [];
+    let source: Vec<u16> = []; let starts: Vec<i64> = []; let keys: Vec<Value> = [];
     let prefixes: Vec<Vec<bytes>> = []; let from: Vec<i64> = []; let to: Vec<i64> = [];
     // Each merged row's begin and the latest begin of its key: TE /updates merged about 75k versions of 10k keys a second, and
     // install looked up every one in the primary tree on the engine's thread (9% of it).
     let begins: Vec<i64> = []; let encoded: Vec<bytes> = []; let newest = new Map<bytes, i64>();
     for (const d of defs) { prefixes.push([]); }
-    // Each part's text indexes and where each of its rows goes (-1: dropped), for the merge of its postings.
-    let sources: Vec<Vec<TextIndex>> = []; let maps: Vec<Vec<i64>> = [];
-    for (const c of range(0, schema.columns.length)) { sources.push([]); }
-    let decoded: i64 = 0; let short = false; const read = mergeColumns(schema);
+    let metaBytes: i64 = 0; let short = false;
+    const perRow = read.length * 2 * MERGE_VALUE_BYTES + 320;
     for (const part of all) {
         if (part.id === 0) { continue; }
         if (replaced.length === MERGE_SEGMENTS) { break; }
-        if (!roomFor(decoded + compactionBytes([part], schema, oldest))) { short = true; break; }
-        replaced.push(part.id); starts.push(part.first);
+        if (!roomFor(metaBytes + compactionBytes([part], schema, oldest))) { short = true; break; }
+        replaced.push(part.id); starts.push(part.first); taken.push(part);
         const gone = keptRows(part, oldest) === 0;
-        for (const c of range(0, schema.columns.length)) { sources[c].push(gone ? emptyIndex() : partText(part, schema, c)); }
-        let map: Vec<i64> = new Array(gone ? 0 : part.rows).fill(-1);
+        let map: Vec<i64> = new Array(hasText && !gone ? part.rows : 0).fill(-1);
         let keep: Vec<u32> = [];
-        let columns: Vec<Column> = [];
-        for (const c of range(0, schema.columns.length)) {
-            columns.push(gone && !read.includes(c) ? builder(schema.columns[c].ty).finish(false) : part.column(c));
-        }
+        let readCols: Vec<Column> = [];
+        for (const c of read) { readCols.push(part.column(c)); }
         for (const r of range(0, part.rows)) {
-            let row: Vec<Value> = [];
-            if (defs.length > 0) {
-                for (const c of range(0, schema.columns.length)) {
-                    row.push(gone && !read.includes(c) ? { kind: "null" } : columns[c].value(r, schema.columns[c].ty));
-                }
-            }
             let kv: Vec<Value> = [];
-            for (const c of schema.keys) {
-                if (defs.length > 0) {
-                    kv.push(row[c]);
-                } else {
-                    kv.push(columns[c].value(r, schema.columns[c].ty));
-                }
-            }
-            keys.push(keyValue(kv));
+            for (const c of schema.keys) { kv.push(readCols[colPos[c]].value(r, schema.columns[c].ty)); }
+            const key = keyValue(kv);
+            keys.push(key);
             const b = part.begin.length > 0 ? part.begin[r] : part.maxBegin;
-            const k = primaryKey(keyValue(kv)); begins.push(b); encoded.push(k);
+            const k = primaryKey(key); begins.push(b); encoded.push(k);
             const at = newest.get(k); if (at === undefined || b > at) { newest.set(k, b); }
-            for (const i of range(0, defs.length)) { prefixes[i].push(orderValues(indexValues(defs[i], row))); }
+            for (const i of range(0, defs.length)) {
+                let iv: Vec<Value> = [];
+                for (const c of defs[i].columns) { iv.push(readCols[colPos[c]].value(r, schema.columns[c].ty)); }
+                prefixes[i].push(orderValues(iv));
+            }
             let e = INF; if (part.end.length > 0) { e = part.end[r / PAGE][r % PAGE]; }
             if (defs.length > 0) { from.push(part.id * SHIFT + r); to.push(e > oldest ? id * SHIFT + source.length : -1); }
             if (e > oldest) {
-                map[r] = source.length;
+                if (hasText) { map[r] = source.length; }
                 keep.push(u64(r));
                 ends.push(e);
                 source.push(u64(replaced.length - 1));
                 if (part.begin.length > 0) { begin.push(part.begin[r]); } else { begin.push(part.maxBegin); }
             }
         }
-        for (const i of range(0, gone ? 0 : schema.columns.length)) {
-            const kept = columns[i].gather(keep); decoded += kept.footprint(); parts[i].push(kept);
-        }
-        maps.push(map);
-        // What this part took is known now: without room after it, the merge stops here.
+        keeps.push(keep); maps.push(map);
+        metaBytes += part.rows * perRow;
         if (!roomFor(0)) { short = true; break; }
     }
-    // The output is the kept columns once more (sortedConcat), then their encoding.
-    if (short || !roomFor(2 * decoded)) { return gaveUp(false, true); }
-    let columns: Vec<Column> = [];
-    for (const i of range(0, source.length > 0 ? schema.columns.length : 0)) {
-        columns.push(sortedConcat(parts[i], schema.columns[i].ty));
+    if (short || (defs.length > 0 && !roomFor(begins.length * defs.length * MOVE_ROW_BYTES))) {
+        return { taken, keeps, maps, begin, ends, replaced, source, starts, keys, moves: [], latest: [], short: true };
     }
     let latest: Vec<bool> = [];
     for (const i of range(0, begins.length)) { latest.push(begins[i] >= newest.get(encoded[i])!); }
-    let pieces: Vec<Piece> = [];
-    if (source.length > 0) {
-        const none: Value = { kind: "null" };
-        pieces.push({
-            segment: buildIndexed(id, columns, begin, schema, settled, mergedTexts(sources, maps, columns, schema)),
-            ends: endsOf(ends), source: source, starts: starts, low: none, high: none, stored: false, data: b""
+    return {
+        taken, keeps, maps, begin, ends, replaced, source, starts, keys,
+        moves: prefixes.map((p): IndexMove => indexMove(p, from, to)),
+        latest, short: false
+    };
+}
+/** Result of building a cold compacted piece: SHORT is true only on memory refusal (roomFor), false on I/O failure. */
+type BuiltPiece = { piece: Option<Piece>; short: bool; };
+/** Builds the compacted segment column-by-column (MERGE_COLUMNS at a time) as a cold storedSegment. */
+function compactColdPiece(
+    meta: CompactMeta, schema: Schema, id: i64, settled: bool, hasText: bool, disk: Option<Disk>, name: string
+): BuiltPiece {
+    const width = schema.columns.length; const squeeze = squeezing();
+    let files: Vec<ColumnFile> = []; let fileBytes: i64 = 0; let c: i64 = 0;
+    while (c < width) {
+        if (!roomFor(0)) { return { piece: undefined, short: true }; }
+        const first = c; const count = width - c < MERGE_COLUMNS ? width - c : MERGE_COLUMNS;
+        let own: Vec<Vec<Column>> = []; let textSrcs: Vec<Vec<TextIndex>> = []; let held: i64 = 0;
+        for (const k of range(0, count)) {
+            const colIdx = first + k;
+            let one: Vec<Column> = []; let srcs: Vec<TextIndex> = [];
+            const wantText = hasText && schema.indexedBy(colIdx, "text");
+            for (const i of range(0, meta.taken.length)) {
+                if (meta.keeps[i].length > 0) {
+                    const col = meta.taken[i].rowsOf(colIdx, meta.keeps[i]);
+                    held += col.footprint(); one.push(col);
+                    if (!roomFor(MERGE_COPIES * held)) { return { piece: undefined, short: true }; }
+                }
+                if (wantText) {
+                    const src = meta.keeps[i].length === 0 ? emptyIndex() : partText(meta.taken[i], schema, colIdx);
+                    held += src.size; srcs.push(src);
+                    if (!roomFor(MERGE_COPIES * held)) { return { piece: undefined, short: true }; }
+                }
+            }
+            own.push(one); textSrcs.push(srcs);
+        }
+        const maps = meta.maps; const cols = own; const srcs = textSrcs;
+        const made = Task.parallel(count, (k: i64): ColumnFile => {
+            const colIdx = first + k;
+            const whole = sortedConcat(cols[k], schema.columns[colIdx].ty);
+            const pre: Option<TextIndex> = hasText && schema.indexedBy(colIdx, "text")
+                ? mergedTextColumn(srcs[k], maps, whole, schema, colIdx)
+                : undefined;
+            return columnFile(whole, schema, colIdx, squeeze, pre);
         });
+        for (const m of made) {
+            fileBytes += m.block.length + (m.text.rows > 0 ? m.text.size : 0);
+            files.push(m);
+        }
+        c += count;
+    }
+    if (!roomFor(fileBytes)) { return { piece: undefined, short: true }; }
+    const built = storedSegment(id, meta.source.length, meta.begin, settled, files);
+    const none: Value = { kind: "null" };
+    let piece: Piece = {
+        segment: built.segment, ends: endsOf(meta.ends), source: meta.source, starts: meta.starts,
+        low: none, high: none, stored: false, data: built.data, fileBytes: built.data.length
+    };
+    if (disk !== undefined && name !== "") {
+        let ok = false;
+        try { ok = disk.replaceFile(name, piece.data) === piece.data.length; } catch { ok = false; }
+        if (!ok) { try { disk.remove(name); } catch {} return { piece: undefined, short: false }; }
+        piece.stored = true; piece.data = b"";
+    }
+    return { piece: piece, short: false };
+}
+/** Merges the segment parts into segment `id`, dropping versions that ended at or before `oldest`
+ * (no open snapshot can see them). Kept rows stay in commit order. Pass 1 reads only key and B-tree index columns;
+ * Pass 2 builds a cold storedSegment MERGE_COLUMNS columns at a time when COLD is true (checkpoints), or a resident
+ * segment otherwise (in-memory callers). Gives up (nothing replaced) when the process lacks room. Key runs join by joinRuns. */
+export function compaction(
+    all: Vec<Part>, schema: Schema, id: i64, oldest: i64, settled: bool,
+    cold: bool = false, disk: Option<Disk> = undefined, name: string = ""
+): Merged {
+    const hasText = schema.indexes.some((x): bool => x.method === "text");
+    const meta = compactMeta(all, schema, id, oldest, hasText);
+    if (meta.short || !roomFor(0)) { return gaveUp(false, true); }
+    let pieces: Vec<Piece> = [];
+    if (meta.source.length > 0) {
+        if (cold) {
+            const built = compactColdPiece(meta, schema, id, settled, hasText, disk, name);
+            if (built.piece === undefined) { return gaveUp(false, built.short); }
+            pieces.push(built.piece);
+        } else {
+            let columns: Vec<Column> = []; let texts: Vec<TextIndex> = []; let decoded: i64 = 0;
+            for (const c of range(0, schema.columns.length)) {
+                let one: Vec<Column> = []; let srcs: Vec<TextIndex> = []; let colDecoded: i64 = 0;
+                const wantText = hasText && schema.indexedBy(c, "text");
+                for (const i of range(0, meta.taken.length)) {
+                    if (meta.keeps[i].length > 0) {
+                        const col = meta.taken[i].rowsOf(c, meta.keeps[i]);
+                        colDecoded += col.footprint(); one.push(col);
+                        if (!roomFor(2 * colDecoded)) { return gaveUp(false, true); }
+                    }
+                    if (wantText) { srcs.push(meta.keeps[i].length === 0 ? emptyIndex() : partText(meta.taken[i], schema, c)); }
+                }
+                const whole = sortedConcat(one, schema.columns[c].ty);
+                decoded += whole.footprint();
+                columns.push(whole);
+                texts.push(wantText ? mergedTextColumn(srcs, meta.maps, whole, schema, c) : emptyIndex());
+            }
+            if (!roomFor(decoded)) { return gaveUp(false, true); }
+            const none: Value = { kind: "null" };
+            pieces.push({
+                segment: buildIndexed(id, columns, meta.begin, schema, settled, texts),
+                ends: endsOf(meta.ends), source: meta.source, starts: meta.starts, low: none, high: none, stored: false, data: b"", fileBytes: 0
+            });
+        }
     }
     return {
         pieces: pieces,
-        replaced: replaced,
+        replaced: meta.replaced,
         oldest: oldest,
-        keys: keys,
-        moves: prefixes.map((p): IndexMove => indexMove(p, from, to)),
-        latest: latest,
+        keys: meta.keys,
+        moves: meta.moves,
+        latest: meta.latest,
         meeting: false,
         short: false
     };
@@ -1260,6 +1370,22 @@ function partText(p: Part, schema: Schema, c: i64): TextIndex {
     if (c < p.text.length && p.text[c].rows === p.rows) { return p.text[c]; }
     return emptyIndex();
 }
+/** Merged text index of column C from SOURCES[i] (one per part), row r of part i at MAPS[i][r] (-1: dropped), or
+ * re-indexed via textOf when any kept part lacks its index. */
+function mergedTextColumn(
+    sources: Vec<TextIndex>, maps: Vec<Vec<i64>>, col: Column, schema: Schema, c: i64
+): TextIndex {
+    if (!schema.indexedBy(c, "text")) { return emptyIndex(); }
+    let whole = true;
+    for (const i of range(0, maps.length)) {
+        if (maps[i].length > 0 && sources[i].rows !== maps[i].length) { whole = false; }
+    }
+    if (!whole || col.kind !== "text") { return textOf(col, schema, c); }
+    const rows = col.count(); const nulls = col.nullsOf();
+    let documents = rows;
+    if (nulls.length > 0) { for (const x of nulls) { if (x !== 0u) { documents -= 1; } } }
+    return merged(sources, maps, rows, documents);
+}
 /** The text index of each column of COLUMNS that SCHEMA indexes: the indexes SOURCES[c][i] of the parts merged, row r of
  * part i at MAPS[i][r] (-1: dropped), so no row is tokenized again (inverted.vok merged). A column that a part has no index
  * of (a part written before CREATE INDEX) is indexed from its text (textOf). */
@@ -1268,16 +1394,7 @@ export function mergedTexts(
 ): Vec<TextIndex> {
     let out: Vec<TextIndex> = [];
     for (const c of range(0, columns.length)) {
-        if (!schema.indexedBy(c, "text")) { out.push(emptyIndex()); continue; }
-        let whole = true;
-        for (const i of range(0, maps.length)) {
-            if (maps[i].length > 0 && sources[c][i].rows !== maps[i].length) { whole = false; }
-        }
-        if (!whole || columns[c].kind !== "text") { out.push(textOf(columns[c], schema, c)); continue; }
-        const rows = columns[c].count(); const nulls = columns[c].nullsOf();
-        let documents = rows;
-        if (nulls.length > 0) { for (const x of nulls) { if (x !== 0u) { documents -= 1; } } }
-        out.push(merged(sources[c], maps, rows, documents));
+        out.push(mergedTextColumn(sources[c], maps, columns[c], schema, c));
     }
     return out;
 }
