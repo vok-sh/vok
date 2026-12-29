@@ -37,7 +37,7 @@ export type HolderServer = {
     stopped: Ref<bool>; exitedGraceMs: i64; writerEpoch: Task.Atomic; activeWriter: Ref<Option<ActiveWriter>>; lock: Task.Channel<i64>;
 };
 /** Connected single-writer client handle to a running per-session PTY holder. */
-export type HolderConn = { stream: Stream; status: HolderStatus; truncated: bool; };
+export type HolderConn = { stream: Stream; status: HolderStatus; truncated: bool; hasReplay?: bool; };
 
 function sep(): string { return isWindows() ? "\\" : "/"; }
 /** Private directory under STATE_DIR storing per-session holder sockets and metadata JSON files. */
@@ -61,6 +61,7 @@ function statusJson(srv: HolderServer, extraKeys: Vec<string>, extraVals: Vec<Js
     );
 }
 function writeMeta(srv: HolderServer): void {
+    if (Memory.load(srv.stopped)) { return; }
     const doc = statusJson(srv, ["cwd", "title", "manual", "command", "created"], [Json.string(srv.cwd), Json.string(Memory.load(srv.title)), Json.boolean(Memory.load(srv.manual)), Json.string(srv.command), ofInteger(srv.created)]);
     try { void sys.replaceSecret(srv.metaPath, utf8(stringify(doc))); } catch {}
 }
@@ -100,21 +101,24 @@ function handleHolderClient(srv: HolderServer, stream: Stream): void {
     const op = req.field("op").text();
     if (op === "ping" || op === "status") {
         const rss = sys.memoryOf(sys.processId()).maybe()?.residentBytes ?? 0;
-        void sendJson(stream, statusJson(srv, ["seq", "rssBytes", "writerEpoch"], [ofInteger(srv.ring.totalBytes()), ofInteger(rss), ofInteger(srv.writerEpoch.load())]));
+        const snap = withLock(srv.lock, (): Json => statusJson(srv, ["seq", "rssBytes", "writerEpoch"], [ofInteger(srv.ring.totalBytes()), ofInteger(rss), ofInteger(srv.writerEpoch.load())]));
+        void sendJson(stream, snap);
         stream.dispose(); return;
     }
-    if (op === "close") { void sendJson(stream, Json.object(["ok"], [Json.boolean(true)])); stream.dispose(); stopHolder(srv, true); return; }
+    if (op === "close") { stopHolder(srv, true); void sendJson(stream, Json.object(["ok"], [Json.boolean(true)])); stream.dispose(); return; }
     if (op !== "attach") { void sendJson(stream, Json.object(["ok", "error"], [Json.boolean(false), Json.string(`unknown op: ${op}`)])); stream.dispose(); return; }
     const ch = Task.channel<HolderEvent>(HOLDER_SUB_CAP).lasting();
     const myEpoch = srv.writerEpoch.fetchAdd(1) + 1;
     const mine: ActiveWriter = { epoch: myEpoch, stream, disposed: Task.atomic(0), ch, gapped: Memory.create(false) };
     const snap = withLock(srv.lock, () => {
+        if (Memory.load(srv.stopped)) { return { stopped: true, prev: Option.none<ActiveWriter>(), replay: { data: b"", seq: 0, truncated: false }, alive: false, exitCode: 0 }; }
         const prev = Memory.load(srv.activeWriter); const replay = srv.ring.since(req.field("sinceSeq").integerOr(0));
         Memory.store(srv.activeWriter, Option.some(mine));
-        return { prev, replay, alive: Memory.load(srv.alive), exitCode: Memory.load(srv.exitCode) };
+        return { stopped: false, prev, replay, alive: Memory.load(srv.alive), exitCode: Memory.load(srv.exitCode) };
     });
+    if (snap.stopped) { disposeWriter(mine); return; }
     if (snap.prev !== undefined) { disposeWriter(snap.prev!); }
-    const okHead = sendJson(stream, statusJson(srv, ["seq", "truncated", "writerEpoch"], [ofInteger(snap.replay.seq), Json.boolean(snap.replay.truncated), ofInteger(myEpoch)]));
+    const okHead = sendJson(stream, statusJson(srv, ["seq", "truncated", "replayBytes", "writerEpoch"], [ofInteger(snap.replay.seq), Json.boolean(snap.replay.truncated), ofInteger(snap.replay.data.length), ofInteger(myEpoch)]));
     if (!okHead || (snap.replay.data.length > 0 && !writeFrame(stream, FRAME_DATA, encodeDataPayload(snap.replay.seq, snap.replay.data)))) { clearWriter(srv, myEpoch); disposeWriter(mine); return; }
     if (!snap.alive) { void sendJson(stream, Json.object(["event", "code"], [Json.string("exit"), ofInteger(snap.exitCode)])); clearWriter(srv, myEpoch); disposeWriter(mine); return; }
     const pump = Task.spawn((): void => {
@@ -202,12 +206,21 @@ export function startHolder(spec: HolderSpec): HolderServer throws string {
 
 /** Stops SRV's listener and optionally terminates the held PTY and removes its socket/meta files. Idempotent. */
 export function stopHolder(srv: HolderServer, killChild: bool = true): void {
-    let wasStopped = false;
-    void Memory.update(srv.stopped, (v: mut bool): bool => { wasStopped = v; v = true; return true; });
-    if (!wasStopped) { srv.listener.dispose(); }
-    const prev = withLock(srv.lock, (): Option<ActiveWriter> => { const w = Memory.load(srv.activeWriter); Memory.store(srv.activeWriter, undefined); return w; });
-    if (prev !== undefined) { disposeWriter(prev!); }
-    if (killChild) { Pty.closePty(srv.pty); Memory.store(srv.alive, false); try { void sys.unlink(srv.socketPath); } catch {} try { void sys.unlink(srv.metaPath); } catch {} }
+    const res = withLock(srv.lock, () => {
+        const wasStopped = Memory.load(srv.stopped);
+        Memory.store(srv.stopped, true);
+        const prev = Memory.load(srv.activeWriter);
+        Memory.store(srv.activeWriter, undefined);
+        if (killChild) {
+            Memory.store(srv.alive, false);
+            try { void sys.unlink(srv.socketPath); } catch {}
+            try { void sys.unlink(srv.metaPath); } catch {}
+        }
+        return { wasStopped, prev };
+    });
+    if (!res.wasStopped) { srv.listener.dispose(); }
+    if (res.prev !== undefined) { disposeWriter(res.prev!); }
+    if (killChild) { Pty.closePty(srv.pty); }
 }
 
 /** Runs one per-session PTY holder in the foreground until closed or exited past its grace window. */
@@ -244,7 +257,10 @@ export function connectHolder(socketPath: string, sinceSeq: i64 = 0): HolderConn
         if (!sendJson(s, Json.object(["op", "sinceSeq"], [Json.string("attach"), ofInteger(sinceSeq)]))) { throw `holder: attach write failed for ${socketPath}`; }
         const f = readFrame(s); if (f === undefined || f!.kind !== FRAME_CONTROL) { throw `holder: attach reply missing for ${socketPath}`; }
         const j = parseBytes(f!.payload); if (!j.field("ok").boolean()) { throw `holder: ${j.field("error").text()}`; }
-        return { stream: s, status: parseStatus(j), truncated: j.field("truncated").boolean() };
+        const st = parseStatus(j);
+        const rb = j.field("replayBytes");
+        const hasReplay = rb.kind === "number" ? rb.integerOr(0) > 0 : st.seq > 0;
+        return { stream: s, status: st, truncated: j.field("truncated").boolean(), hasReplay };
     } catch (why) { s.dispose(); throw why; }
 }
 /** Writes raw input bytes to the held PTY. */
@@ -330,7 +346,7 @@ function openHolderSession(
             return ok;
         };
         const disposeConn = (): void => {
-            if (closed.fetchAdd(1) === 0) { Task.close(wLock); conn.dispose(); }
+            if (closed.fetchAdd(1) === 0) { void Task.receive(wLock); Task.close(wLock); conn.dispose(); }
         };
         const finish = (killRemote: bool): void => {
             detaching.store(1);
@@ -353,7 +369,7 @@ function openHolderSession(
             return true;
         };
         try {
-            if (conn.status.seq > 0) {
+            if (conn.hasReplay ?? (conn.status.seq > 0)) {
                 const first = conn.readFrame();
                 if (first !== undefined) { void handle(first!); }
             }
