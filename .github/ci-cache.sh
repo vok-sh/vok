@@ -10,6 +10,7 @@
 #   ci-cache.sh prune-build BEGAN CACHE_DIR
 #   ci-cache.sh prune-units UNITS_DIR [MAX_KB]
 #   ci-cache.sh prune-toolchain-units UNITS_DIR [MAX_KB]
+#   ci-cache.sh scan-secrets GITLEAKS_BIN STATE_FILE [REPO_DIR]
 set -eu
 
 PRUNE_ENTRY_FOLDERS="compilers tools prebuilt libraries bare debug c components scripts doc-libraries rules lsp profile vm-entry profile-bin doc-ref release-python"
@@ -17,6 +18,23 @@ PRUNE_FILE_FOLDERS="units functions clang thinlto imports structure notices pack
 
 is_fresh() {
     find "$1" -newer "$2" -print 2>/dev/null | grep -q .
+}
+
+tar_zstd_create() {
+    if command -v zstd >/dev/null 2>&1 && tar --version 2>/dev/null | grep -q 'GNU tar'; then
+        tar -I 'zstd -1 -T0' "$@"
+    else
+        tar --zstd "$@"
+    fi
+}
+
+rm_list() {
+    dir=$1
+    if printf '' | xargs -r true 2>/dev/null; then
+        (cd "$dir" && tr '\n' '\0' | xargs -0 -r rm -f --)
+    else
+        (cd "$dir" && while IFS= read -r rel; do [ -n "$rel" ] && rm -f -- "$rel"; done)
+    fi
 }
 
 restore_passes() {
@@ -40,7 +58,7 @@ pack_passes() {
     (cd "$cache/outcomes" && find . -ignore_readdir_race -type f ! -name '*.why' ! -name '.*' -newer "$began" -print0 > "$list")
     if [ -s "$list" ]; then
         mkdir -p "$(dirname "$out")"
-        (cd "$cache/outcomes" && tar --zstd --ignore-failed-read --null -T "$list" -cf "$out.tmp")
+        (cd "$cache/outcomes" && tar_zstd_create --ignore-failed-read --null -T "$list" -cf "$out.tmp")
         mv "$out.tmp" "$out"
     else
         rm -f "$out"
@@ -53,7 +71,11 @@ merge_passes() {
     prev=$1 parts_dir=$2 out=$3 max_age=${4:-1440} max_files=${5:-200000}
     stage=$(mktemp -d)
     list=$(mktemp)
-    trap 'rm -rf "$stage" "$list" "$out.tmp"' EXIT
+    if [ "${CI_CACHE_NO_CLEANUP:-0}" = 1 ]; then
+        trap 'rm -f "$list" "$out.tmp"' EXIT
+    else
+        trap 'rm -rf "$stage" "$list" "$out.tmp"' EXIT
+    fi
     if [ -s "$prev" ]; then
         if ! tar --zstd -xf "$prev" -C "$stage"; then
             echo "ci-cache: ignoring unreadable previous passes archive $prev" >&2
@@ -74,10 +96,10 @@ merge_passes() {
         if [ "$count" -gt "$max_files" ]; then
             if find "$stage" -maxdepth 0 -printf '' >/dev/null 2>&1; then
                 find "$stage" -type f -printf '%T@\t%P\n' | sort -rn | tail -n "+$((max_files + 1))" | cut -f2- |
-                    (cd "$stage" && while IFS= read -r rel; do [ -n "$rel" ] && rm -f -- "$rel"; done)
+                    rm_list "$stage"
             else
                 (cd "$stage" && ls -1t) | tail -n "+$((max_files + 1))" |
-                    (cd "$stage" && while IFS= read -r rel; do [ -n "$rel" ] && rm -f -- "$rel"; done)
+                    rm_list "$stage"
             fi
             find "$stage" -mindepth 1 -type d -empty -delete
         fi
@@ -85,7 +107,7 @@ merge_passes() {
     (cd "$stage" && find . -type f -print0 > "$list")
     if [ -s "$list" ]; then
         mkdir -p "$(dirname "$out")"
-        (cd "$stage" && tar --zstd --null -T "$list" -cf "$out.tmp")
+        (cd "$stage" && tar_zstd_create --null -T "$list" -cf "$out.tmp")
         mv "$out.tmp" "$out"
         count=$(tr -dc '\0' < "$list" | wc -c | tr -d ' ')
         size=$(du -sh "$out" | cut -f1)
@@ -94,7 +116,11 @@ merge_passes() {
         rm -f "$out"
         echo "passes: 0 files"
     fi
-    rm -rf "$stage" "$list"
+    if [ "${CI_CACHE_NO_CLEANUP:-0}" = 1 ]; then
+        rm -f "$list"
+    else
+        rm -rf "$stage" "$list"
+    fi
     trap - EXIT
 }
 
@@ -239,7 +265,7 @@ prune_units() {
     if find "$dir" -maxdepth 0 -printf '' >/dev/null 2>&1; then
         find "$dir" -type f -printf '%T@\t%s\t%P\n' | LC_ALL=C sort -rn | awk -F'\t' -v cap="$max_bytes" '
             { sum += $2; if (sum > cap) print $3 }
-        ' | (cd "$dir" && while IFS= read -r rel; do [ -n "$rel" ] && rm -f -- "$rel"; done)
+        ' | rm_list "$dir"
     fi
     find "$dir" -mindepth 1 -type d -empty -delete
     echo "units cache after prune: $(du -sh "$dir" 2>/dev/null | cut -f1)"
@@ -259,6 +285,52 @@ prune_toolchain_units() {
     # Refresh surviving toolchain unit mtimes so the subsequent prune-build keeps them in vok-v4
     # even on library-only runs where warm did not rebuild the compiler or CLI.
     find "$dir" -type f -exec touch -c {} + 2>/dev/null || true
+}
+
+scan_secrets() {
+    bin=$1 state=$2 repo=${3:-.}
+    valid_tips=""
+    tip_count=0
+    if [ -f "$state" ]; then
+        while IFS= read -r sha; do
+            case "$sha" in
+                ([0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F])
+                    if [ "$(git -C "$repo" cat-file -t "$sha" 2>/dev/null || true)" = commit ]; then
+                        valid_tips="$valid_tips $sha"
+                        tip_count=$((tip_count + 1))
+                    fi ;;
+            esac
+        done < "$state"
+    fi
+    if [ "$tip_count" -gt 0 ] && [ "$tip_count" -le 100 ]; then
+        # shellcheck disable=SC2086
+        pending=$(git -C "$repo" rev-list -n 1 --all --not $valid_tips 2>/dev/null || true)
+        if [ -z "$pending" ]; then
+            echo "gitleaks: 0 new commits beyond $tip_count verified tips"
+        else
+            log_opts="--all"
+            for sha in $valid_tips; do
+                log_opts="$log_opts ^$sha"
+            done
+            "$bin" git --log-opts="$log_opts" --redact --no-banner "$repo"
+        fi
+    else
+        "$bin" git --log-opts=--all --redact --no-banner "$repo"
+    fi
+    if [ "${CI_CACHE_UPDATE_TIPS:-0}" = 1 ]; then
+        all_tips=$(git -C "$repo" rev-list --no-walk --all 2>/dev/null || true)
+        if [ -n "$all_tips" ]; then
+            # shellcheck disable=SC2086
+            new_tips=$(git -C "$repo" merge-base --independent $all_tips | LC_ALL=C sort -u)
+            old_tips=""
+            [ -f "$state" ] && old_tips=$(cat "$state")
+            if [ "$new_tips" != "$old_tips" ]; then
+                mkdir -p "$(dirname "$state")"
+                printf '%s\n' "$new_tips" > "$state.tmp.$$"
+                mv "$state.tmp.$$" "$state"
+            fi
+        fi
+    fi
 }
 
 cmd=${1:-}
@@ -284,7 +356,10 @@ case "$cmd" in
     (prune-toolchain-units)
         [ $# -eq 2 ] || [ $# -eq 3 ] || { echo "usage: ci-cache.sh prune-toolchain-units UNITS_DIR [MAX_KB]" >&2; exit 2; }
         prune_toolchain_units "$2" "${3:-98304}" ;;
+    (scan-secrets)
+        [ $# -eq 3 ] || [ $# -eq 4 ] || { echo "usage: ci-cache.sh scan-secrets GITLEAKS_BIN STATE_FILE [REPO_DIR]" >&2; exit 2; }
+        scan_secrets "$2" "$3" "${4:-.}" ;;
     (*)
-        echo "usage: ci-cache.sh restore-passes|pack-passes|merge-passes|prepare-build|prune-build|prune-units|prune-toolchain-units ..." >&2
+        echo "usage: ci-cache.sh restore-passes|pack-passes|merge-passes|prepare-build|prune-build|prune-units|prune-toolchain-units|scan-secrets ..." >&2
         exit 2 ;;
 esac
