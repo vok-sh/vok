@@ -1212,3 +1212,20 @@ int32_t c_posix_open(const char *path, int32_t flags, int32_t mode) {
     return open(path, flags, mode);
 #endif
 }
+/* Records a VOK_INPUTS path note for a POSIX SDK call (sdk/sys/system.vok makeTemporaryDir), matching
+ * vok_fs_temporary. When KIND is 'w' and PATH resolves through a symlinked parent (such as /tmp -> /private/tmp
+ * on macOS), also note the canonical path so dir-fd notes match `written`. */
+void c_posix_inputs_note(int32_t kind, const char *path) {
+    if (!path || !*path) return;
+    const char *log = getenv("VOK_INPUTS");
+    if (!log || !*log) return;
+    vok_inputs_note((char)kind, -1, path, strlen(path));
+#if !defined(_WIN32)
+    if (kind == 'w') {
+        char resolved[PATH_MAX];
+        if (realpath(path, resolved) && strcmp(resolved, path) != 0) {
+            vok_inputs_note((char)kind, -1, resolved, strlen(resolved));
+        }
+    }
+#endif
+}

@@ -394,6 +394,7 @@ void vok_system_path_info(int32_t *status, Vok_Context *context, int64_t system,
 /* POSIX errno is positive: sdk/sys/system.vok errorOf negates it, so a negative value would turn statFs failures into success. */
 int32_t c_posix_errno(void) { return -BARE_NO_FILES; }
 int32_t c_posix_statfs(const char *path, uint8_t *out) { (void)path; (void)out; return -1; }
+void c_posix_inputs_note(int32_t kind, const char *path) { (void)kind; (void)path; }
 static int64_t no_handle(int32_t *status) { *status = vok_fault_because(VOK_FAULT_OVERFLOW, "no file handle in a Wasm module"); return 0; }
 void vok_system_info(int32_t *status, Vok_Context *context, int64_t handle, int64_t address, int64_t length, bool file, SystemFileInfo *out) {
     (void)context; (void)handle; (void)address; (void)length; (void)file; memset(out, 0, sizeof *out); no_handle(status);
