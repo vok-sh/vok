@@ -246,12 +246,14 @@ prune_units() {
 }
 
 prune_toolchain_units() {
-    dir=$1 max_kb=${2:-49152}
+    dir=$1 max_kb=${2:-98304}
     [ -d "$dir" ] || return 0
-    # Drop SDK and library unit caches (retained in vok-units-v1) and keep only bin/vok's
-    # bootstrap/tool objects (*-part.o, *-whole.o, *-runtime.o, *-runtime-vok.o) bounded by mtime LRU.
+    # Drop SDK, library, and CLI partObjects unit caches (*-O*-part.o, *-unit.o, etc., retained in vok-units-v1)
+    # and keep only bin/vok's bootstrap/tool objects (<hash>-part.o, *-whole.o, *-runtime.o, *-runtime-vok.o)
+    # bounded by mtime LRU.
     find "$dir" -type f \
-        ! -name '*-part.o' ! -name '*-whole.o' ! -name '*-runtime.o' ! -name '*-runtime-vok.o' \
+        ! \( -name '*-part.o' ! -name '*-*-part.o' \) \
+        ! -name '*-whole.o' ! -name '*-runtime.o' ! -name '*-runtime-vok.o' \
         -delete
     prune_units "$dir" "$max_kb"
     # Refresh surviving toolchain unit mtimes so the subsequent prune-build keeps them in vok-v4
@@ -281,7 +283,7 @@ case "$cmd" in
         prune_units "$2" "${3:-921600}" ;;
     (prune-toolchain-units)
         [ $# -eq 2 ] || [ $# -eq 3 ] || { echo "usage: ci-cache.sh prune-toolchain-units UNITS_DIR [MAX_KB]" >&2; exit 2; }
-        prune_toolchain_units "$2" "${3:-49152}" ;;
+        prune_toolchain_units "$2" "${3:-98304}" ;;
     (*)
         echo "usage: ci-cache.sh restore-passes|pack-passes|merge-passes|prepare-build|prune-build|prune-units|prune-toolchain-units ..." >&2
         exit 2 ;;
