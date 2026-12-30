@@ -50,7 +50,7 @@ pack_passes() {
 }
 
 merge_passes() {
-    prev=$1 parts_dir=$2 out=$3 max_age=${4:-1440} max_files=${5:-50000}
+    prev=$1 parts_dir=$2 out=$3 max_age=${4:-1440} max_files=${5:-200000}
     stage=$(mktemp -d)
     list=$(mktemp)
     trap 'rm -rf "$stage" "$list" "$out.tmp"' EXIT
@@ -269,7 +269,7 @@ case "$cmd" in
         pack_passes "$2" "$3" "$4" ;;
     (merge-passes)
         [ $# -eq 4 ] || [ $# -eq 5 ] || [ $# -eq 6 ] || { echo "usage: ci-cache.sh merge-passes PREV_ARCHIVE PARTS_DIR OUT_ARCHIVE [MAX_AGE_MINUTES] [MAX_FILES]" >&2; exit 2; }
-        merge_passes "$2" "$3" "$4" "${5:-1440}" "${6:-50000}" ;;
+        merge_passes "$2" "$3" "$4" "${5:-1440}" "${6:-200000}" ;;
     (prepare-build)
         [ $# -eq 3 ] || { echo "usage: ci-cache.sh prepare-build BEGAN CACHE_DIR" >&2; exit 2; }
         prepare_build "$2" "$3" ;;
