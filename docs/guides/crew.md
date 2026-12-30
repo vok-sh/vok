@@ -63,7 +63,10 @@ or issues between five-minute full passes. To keep the crew at work, run it from
 * * * * * /path/to/vok crew tick --pace-every 300
 ```
 
-`vok crew hold NAME` keeps a worker out of the passes for a few hours, and `vok crew free NAME` ends that.
+`vok crew hold NAME` pauses automatic starts, moves, and session renewals for three hours by default.
+A busy worker can finish its current turn. Use `--hours N` to set the duration and `vok crew free NAME` to end it early.
+Add `--until-refill` to let a ready account above reserve end the hold early. Use `--for TEXT` to name an account or
+engine for that check. It uses the worker's current engine when no account or engine is named.
 
 ## Tasks
 
