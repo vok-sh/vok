@@ -45,7 +45,15 @@ restore_passes() {
         echo "ci-cache: ignoring unreadable passes archive $archive" >&2
         rm -rf "$cache/outcomes"
         mkdir -p "$cache/outcomes"
+        return 0
     fi
+    # Backdate <65m restored passes past touchStale's 1h debounce so cache hits during this run refresh mtimes past
+    # BEGAN and stay live under merge-passes LRU eviction, while older cross-run timestamps remain intact.
+    pass_stamp=$(date -u -d '65 minutes ago' +%Y%m%d%H%M.%S 2>/dev/null || date -u -v-65M +%Y%m%d%H%M.%S)
+    cutoff=$(mktemp)
+    env TZ=UTC touch -t "$pass_stamp" "$cutoff"
+    find "$cache/outcomes" -type f -newer "$cutoff" -exec env TZ=UTC touch -t "$pass_stamp" {} + 2>/dev/null || true
+    rm -f "$cutoff"
 }
 
 pack_passes() {
@@ -174,7 +182,7 @@ prune_build() {
     began=$1 cache=$2
     [ -e "$began" ] && [ -d "$cache" ] || return 0
     # Drop pass outcomes (stored in their own passes-v3 archive) and ephemeral/local state.
-    for folder in outcomes work live locks tests linked durations red sock edit-locks shared; do
+    for folder in outcomes kv work live locks tests linked durations red sock edit-locks shared; do
         rm -rf "$cache/$folder"
     done
     for stale in "$cache"/sdk-digests-* "$cache"/.artifacts-* "$cache"/.prune*; do
