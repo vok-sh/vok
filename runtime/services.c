@@ -173,10 +173,11 @@ Vok_Heap *vok_services_heap(Vok_Context *context){
 int32_t vok_services_ref_lend_slow(Vok_Context *,Vok_Ref,const Vok_HeapType *,void **payload);
 int32_t vok_services_ref_return_slow(Vok_Context *,Vok_Ref);
 int32_t vok_services_ref_return_mark(Vok_Heap *,void *object);
-#define HEAP_REMEMBERED 56
-#define HEAP_REMEMBERED_COUNT 72
-#define OBJ_HOLDS 30
-#define OBJ_FLAGS 31
+#define HEAP_REMEMBERED VOK_ABI_HEAP_REMEMBERED
+#define HEAP_REMEMBERED_COUNT VOK_ABI_HEAP_REMEMBERED_COUNT
+#define OBJ_HOLDS VOK_ABI_HEAP_OBJECT_HOLDS
+#define OBJ_FLAGS VOK_ABI_HEAP_OBJECT_FLAGS
+VOK_ABI_ASSERT(VOK_ABI_HEAP_OBJECT_FLAGS == VOK_ABI_HEAP_OBJECT_PAYLOAD - 1, "generated barrier: HeapObject flags must sit at payload - 1");
 #define OBJ_OLD_MASK 7
 #define OBJ_OLD_BIT 2
 #define OBJ_REMEMBERED_BIT 4

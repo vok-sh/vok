@@ -9,8 +9,9 @@
 extern "C" {
 #endif
 typedef struct Vok_Heap Vok_Heap;
-/* Direct address of the non-moving HeapObject of the heap that made it; 0 is no object.
- * Weak/pin/Boxed handles use the generational handle (generation << 32) | (slot + 1) stored at HeapObject+8. */
+/* Direct address of the non-moving HeapObject (16-byte header) of the heap that made it; 0 is no object.
+ * Weak/pin/Boxed handles use the generational handle (generation << 32) | (slot + 1) reconstructed from
+ * HeapObject.slot (+8) and HeapSlot.generation. */
 typedef uint64_t Vok_Ref;
 /* The exact schema of a heap object: its compiler layout (size, alignment,
  * every Ref edge) and its physical key (compiler/llvm.vok heapKeyType).

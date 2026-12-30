@@ -30,7 +30,7 @@ fails with fault 11 on the thread that asks (the table below).
 | Counting of owned values | `compiler/ownership.vok` (generated dup, drop, mark, unique) | The count is at data-16 and the capacity at data-8. Bit 62 of the capacity word is the ASCII mark: every byte of the text is ASCII, so `length`, `charAt` and `charCodeAt` read bytes (`llvm.vok` `emitAsciiMethod`). ASCII literals, concatenations and slices of marked text, and a `length` that finds only ASCII set it. Only generated code sets it, and every in-place write clears it (`vok_rc_unique_capacity`). Every reader of the capacity masks it (`vok_rc_capacity`, `runtime/memory.h` `vok_buffer_capacity`). `n > 0` is owned by one thread, `-1 - n` is shared between threads, `-1` is immortal. Count 0 is a live constant: data-24 points to its module's owner cell, and dup/drop retain/release that module instead of changing the constant. `runtime/value.vok` (`vok_value_retain`, `vok_value_drop`) does the same by layout, for the runtime. |
 | Lifetime of expression temporaries and their root slots | `compiler/managed.vok` `rootedExpression`, `compiler/emit.vok` `dropTemporaries` | A root slot holds only a value its frame owns (a temporary), never a borrow of a parameter, a local or a place of one: their binding roots them. A temporary's buffers and its root slot end together, where the temporary ends. |
 | Roots | `runtime/heap.vok` | Root frames (compiler, LIFO), parked frames of suspended tasks, holds (values outside every frame) and shared borrows. Nothing else is a root: no stack scan, no pins. |
-| Heap objects and their handles | `runtime/heap.vok` | The heap owns each object's slot, generation, block, live-address table and value. A `Ref` is the direct `HeapObject*` address (0 = no object); `Weak`, `pin`, `Boxed` and `flatten` use the generational handle `(generation << 32) \| (slot + 1)` cached in `HeapObject.handle` (`+8`). Objects are not resources. |
+| Heap objects and their handles | `runtime/heap.vok` | The heap owns each object's 16-byte header, 24-byte slot, generation, block, live-address table and value. A `Ref` is the direct `HeapObject*` address (0 = no object); `Weak`, `pin`, `Boxed` and `flatten` use the generational handle `(generation << 32) \| (slot + 1)` reconstructed from `HeapObject.slot` (`+8`) and `HeapSlot.generation`. Objects are not resources. |
 | Collection | `runtime/heap.vok` `collectWith` | Two generations. A minor collection marks from the roots and the remembered set and sweeps the young objects; a major one marks and sweeps all. An edge to no live object fails the collection with `-40207` and sweeps nothing. |
 | Lifetimes | `Memory.region` (`runtime/heap.vok` regions) | A region's end frees what it made and did not keep. Web, DB and JS wrap their units (a request, a statement, a COPY batch, an exec) in it. |
 | A type's walks | `Vok_HeapType` `retain`, `drop`, `trace` (compiler, may be null) | The heap calls the type's own walk when it is set, else it walks the layout. |
@@ -62,7 +62,7 @@ fails with fault 11 on the thread that asks (the table below).
   results, crossing channels and cells refuse one (`vok_value_transfer`). Because `guard` encodes
   `heap ^ schema`, a Ref from another heap misses the guard check and fails validation in the
   heap's live-address table (`addrTable`). `Memory.flatten` emits the generational handle
-  (`HeapObject.handle`) and `Memory.unflatten` resolves and validates handles back to live
+  (`(generation << 32) | (slot + 1)` via `HeapObject.slot` and `HeapSlot.generation`) and `Memory.unflatten` resolves and validates handles back to live
   `HeapObject*` addresses, so safe Vok cannot forge or leak raw heap pointers.
 - Collection happens only at a Ref allocation or store, or at `Memory.collect`. At these
   points the compiler roots every Ref it still holds. A buffer allocation never collects,
@@ -111,7 +111,7 @@ fails with fault 11 on the thread that asks (the table below).
   loaded, and is rooted since, so it names a live object of this heap: a Ref of another World
   never reaches a store (a value crosses Worlds only with no Ref in it, `vok_value_transfer`),
   and a stale one would mean a missing root, which stress finds. Normal collections verify each
-  Ref edge against its slot table entry via `HeapObject.handle` (failing with `-40207` before any
+  Ref edge against its slot table entry via `HeapObject.slot` (failing with `-40207` before any
   sweep on mismatch), while validation and `VOK_GC_STRESS` check `addrTable` without dereferencing
   the pointer.
 - **A type's own walks.** `Vok_HeapType` (64 bytes) ends with `retain(value)`,
@@ -136,7 +136,7 @@ fails with fault 11 on the thread that asks (the table below).
   The caller's state is as `f` left it; a DB rolls back through its transaction.
 - `Memory.weak(r)` does not keep its object alive; `Memory.upgrade(w)` gives the Ref while the
   object lives. A Weak stores the full 64-bit generational handle `(generation << 32) | (slot + 1)`
-  from `HeapObject.handle` (`_ref_bits`), never a boxed word's short form, so a dead Weak never
+  reconstructed from `HeapObject.slot` and `HeapSlot.generation` (`_ref_bits`), never a boxed word's short form, so a dead Weak never
   names a later object in its slot: a slot whose generation would come back to its first is retired.
   `Memory.collections()` counts collections, so a table of Weak values (an intern table) drops its
   dead entries when it changed.
