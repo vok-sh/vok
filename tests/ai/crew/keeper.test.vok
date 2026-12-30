@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import * as Json from "vok/json";
 import * as Memory from "vok/memory";
+import * as Pty from "vok/pty";
 import * as Task from "vok/task";
 import {test, expect} from "vok/test";
 import {Stream, isLinux, isWindows} from "vok/system";
@@ -1482,5 +1483,191 @@ test("KeeperEngine keep-tail shedding preserves newest tail chunk, retains gap m
         }
     } finally {
         eng.shutdown();
+    }
+});
+
+test.skipIf(isWindows())("KeeperEngine.create (in-process PTY) and createPipe claim IDs atomically, close mid-launch cancels, and dispose replaced dead sessions", () => {
+    using dir = sys.temporaryDir();
+    const root = dir.temporaryPath();
+    const ptySpawns = `${root}/pty-spawns.log`;
+    const ptyCli = `${root}/pty-worker.sh`;
+    sys.replaceFile(ptyCli, utf8(`#!/bin/sh\necho $$ >> '${ptySpawns}'\necho PTY_READY\nexec sleep 20\n`))!;
+    sys.run("chmod", ["0755", ptyCli])!;
+
+    const readPids = (path: string): Vec<i64> => {
+        const raw = sys.readText(path).valueOr("").trim();
+        if (raw === "") { return []; }
+        let out: Vec<i64> = [];
+        for (const line of raw.split("\n")) {
+            const trimmed = line.trim();
+            if (trimmed === "") { continue; }
+            let n: i64 = 0; let ok = true;
+            for (const i of range(0, trimmed.byteLength)) {
+                const c = trimmed.byteAt(i);
+                if (c < 48u || c > 57u) { ok = false; break; }
+                n = n * 10 + i64(c - 48u);
+            }
+            if (ok && n > 1) { out.push(n); }
+        }
+        return out;
+    };
+    const killPids = (path: string): void => {
+        for (const pid of readPids(path)) {
+            if (sys.processAlive(pid)) { void sys.run("kill", ["-9", `${pid}`]).maybe(); }
+        }
+    };
+
+    // 1. Concurrent in-process PTY create(sameId) must deduplicate before openPty, spawning one shell,
+    //    and replacing a session that died mid-race must close its driver instead of leaking it.
+    const pauseOnce = Task.atomic(1);
+    const ptyEntered = Task.channel<i64>(2).lasting();
+    const ptyGate = Task.channel<i64>(2).lasting();
+    const eng = Engine.newEngine("", 65536, 0, (_target: string): Option<Vec<string>> => {
+        if (pauseOnce.compareExchange(1, 0)) {
+            void Task.trySend(ptyEntered, 1);
+            void Task.receive(ptyGate);
+        }
+        return Option.some([ptyCli]);
+    });
+    try {
+        const t1 = Task.spawn((): Engine.KeptSession => eng.create("pty-race", root, 80, 24, "")!);
+        expect(Task.receive(ptyEntered)).toBe(1);
+        const s2 = eng.create("pty-race", root, 80, 24, "")!;
+        void Task.send(ptyGate, 1);
+        const s1 = Task.join(t1)!;
+        expect(Memory.load(s1.order)).toBe(Memory.load(s2.order));
+        expect(Memory.load(s1.pid) > 1).toBe(true);
+        expect(Memory.load(s1.pid)).toBe(Memory.load(s2.pid));
+        expect(eng.list(true).length).toBe(1);
+
+        // 1a. Concurrent in-process PTY create(sameId, argv) spawns exactly one OS process.
+        const ptyGo = Task.channel<i64>(4).lasting();
+        let ptyTasks: Vec<Task.Task<Engine.KeptSession>> = [];
+        for (let i: i64 = 0; i < 4; i += 1) {
+            ptyTasks.push(Task.spawn((): Engine.KeptSession => {
+                void Task.receive(ptyGo);
+                return eng.create("pty-dup", root, 80, 24, "", [ptyCli], "PtyDup")!;
+            }));
+        }
+        for (let i: i64 = 0; i < 4; i += 1) { void Task.send(ptyGo, 1); }
+        let ptyOrders: Vec<i64> = [];
+        for (const t of ptyTasks) { ptyOrders.push(Memory.load(Task.join(t)!.order)); }
+        Task.close(ptyGo);
+        for (const o of ptyOrders) { expect(o).toBe(ptyOrders[0]); }
+        for (let i: i64 = 0; i < 60 && readPids(ptySpawns).length === 0; i += 1) { Task.sleep(20); }
+        Task.sleep(100);
+        expect(readPids(ptySpawns).length).toBe(1);
+
+        // 1b. Dead session appearing between pre-check and atomic claim has its driver closed on replacement.
+        const deadClosed = Task.atomic(0);
+        pauseOnce.store(1);
+        const tSwap = Task.spawn((): Engine.KeptSession => eng.create("dead-swap", root, 80, 24, "")!);
+        expect(Task.receive(ptyEntered)).toBe(1);
+        const deadDriver: Engine.PtyDriver = {
+            write: (_d: bytes): bool => false,
+            resize: (_c: i64, _r: i64, _p: bool): void => {},
+            signal: (_s: i64): bool => false,
+            close: (): void => { deadClosed.fetchAdd(1); },
+            detach: (): void => {}
+        };
+        void eng.adoptExternal("dead-swap", root, "Dead", false, "sh", 1, 80, 24, false, -1, 0, Option.some(deadDriver));
+        void Task.send(ptyGate, 1);
+        const swapped = Task.join(tSwap)!;
+        expect(swapped.id).toBe("dead-swap");
+        expect(deadClosed.load()).toBe(1);
+    } finally {
+        Task.close(ptyGate);
+        Task.close(ptyEntered);
+        eng.shutdown();
+        killPids(ptySpawns);
+    }
+
+    // 2. Concurrent close(id) while createPipe is inside openPipeProcess must close the newly spawned pipe process.
+    const cancelPidFile = `${root}/cancel-pipe.pid`;
+    const cancelCli = `${root}/cancel-pipe.sh`;
+    sys.replaceFile(cancelCli, utf8(`#!/bin/sh\necho $$ > '${cancelPidFile}'\nexec sleep 20\n`))!;
+    sys.run("chmod", ["0755", cancelCli])!;
+    const engCancel = Engine.newEngine(`${root}/st-cancel`, 65536);
+    const runCh = Task.channel<Pty.BgJob>(8).lasting();
+    const pipeEntered = Task.channel<i64>(2).lasting();
+    const pipeGate = Task.channel<i64>(2).lasting();
+    engCancel.attachSpawner(runCh);
+    const spawner = Task.spawn((): void => {
+        let first = true;
+        while (true) {
+            const jobOpt = Task.receive(runCh);
+            if (jobOpt === undefined) { break; }
+            const work = jobOpt!;
+            if (first) {
+                first = false;
+                void Task.trySend(pipeEntered, 1);
+                void Task.receive(pipeGate);
+            }
+            void Task.spawn((): void => { work(); });
+        }
+    });
+    try {
+        const tCancel = Task.spawn((): string => {
+            try {
+                void engCancel.createPipe({ id: "pipe-cancel", program: cancelCli, args: [], cwd: root, env: [], inheritEnv: true, title: "Cancel" });
+                return "ok";
+            } catch (why) { return why; }
+        });
+        expect(Task.receive(pipeEntered)).toBe(1);
+        expect(engCancel.close("pipe-cancel")!).toBe(true);
+        void Task.send(pipeGate, 1);
+        const cancelResult = Task.join(tCancel)!;
+        expect(cancelResult).toContain("closed");
+        expect(engCancel.get("pipe-cancel") === undefined).toBe(true);
+        Task.sleep(150);
+        for (const pid of readPids(cancelPidFile)) {
+            expect(sys.processAlive(pid)).toBe(false);
+        }
+    } finally {
+        Task.close(pipeGate);
+        Task.close(pipeEntered);
+        engCancel.shutdown();
+        void Task.ended(spawner);
+        killPids(cancelPidFile);
+    }
+
+    // 3. Concurrent createPipe(sameId) must spawn exactly one process and never truncate the winning log.
+    const dupSpawns = `${root}/pipe-dup.log`;
+    const dupCli = `${root}/pipe-dup.sh`;
+    sys.replaceFile(dupCli, utf8(`#!/bin/sh\necho $$ >> '${dupSpawns}'\necho PIPE_KEEP_LINE\nexec sleep 20\n`))!;
+    sys.run("chmod", ["0755", dupCli])!;
+    const engDup = Engine.newEngine(`${root}/st-dup`, 65536);
+    const dupRunCh = Task.channel<Pty.BgJob>(16).lasting();
+    engDup.attachSpawner(dupRunCh);
+    const dupSpawner = Task.spawn((): void => {
+        while (true) {
+            const jobOpt = Task.receive(dupRunCh);
+            if (jobOpt === undefined) { break; }
+            const work = jobOpt!;
+            void Task.spawn((): void => { work(); });
+        }
+    });
+    const go = Task.channel<i64>(4).lasting();
+    try {
+        let tasks: Vec<Task.Task<Engine.KeptSession>> = [];
+        for (let i: i64 = 0; i < 4; i += 1) {
+            tasks.push(Task.spawn((): Engine.KeptSession => {
+                void Task.receive(go);
+                return engDup.createPipe({ id: "pipe-dup", program: dupCli, args: [], cwd: root, env: [], inheritEnv: true, title: "Dup" })!;
+            }));
+        }
+        for (let i: i64 = 0; i < 4; i += 1) { void Task.send(go, 1); }
+        let orders: Vec<i64> = [];
+        for (const t of tasks) { orders.push(Memory.load(Task.join(t)!.order)); }
+        for (const o of orders) { expect(o).toBe(orders[0]); }
+        for (let i: i64 = 0; i < 60 && !engDup.read("pipe-dup")!.output.includes("PIPE_KEEP_LINE"); i += 1) { Task.sleep(20); }
+        expect(engDup.read("pipe-dup")!.output).toContain("PIPE_KEEP_LINE");
+        Task.sleep(100);
+        expect(readPids(dupSpawns).length).toBe(1);
+    } finally {
+        Task.close(go);
+        engDup.shutdown();
+        void Task.ended(dupSpawner);
+        killPids(dupSpawns);
     }
 });
