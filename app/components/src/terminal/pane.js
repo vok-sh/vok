@@ -23,7 +23,7 @@ export class Pane extends EventTarget {
     super();
     this.ctx = ctx; this.session = session;
     this.state = "connecting"; this.note = ""; this.ws = null; this.queue = ""; this.failures = 0; this.disposed = false; this.timer = null; this.ping = null; this.gone = false;
-    this.cols = 0; this.rows = 0; this.output = 0; this.closedAt = 0;
+    this.cols = 0; this.rows = 0; this.output = 0; this.closedAt = 0; this.resetPending = false;
     this.el = document.createElement("div");
     this.el.className = "gt-pane"; this.el.dataset.session = session; this.el.hidden = true;
     this.screen = document.createElement("div"); this.screen.className = "gt-screen";
@@ -90,21 +90,27 @@ export class Pane extends EventTarget {
     this.ws = ws;
     this.openedAt = 0;
     ws.onopen = () => {
+      if (this.ws !== ws) return;
       this.openedAt = Date.now();
       this.failures = 0;
+      if (this.output > 0) this.resetPending = true;
       this.setState("open");
       this.sendSize();
       this.flush();
       this.ping = setInterval(() => { if (ws.readyState === 1) ws.send(JSON.stringify({ ping: 1 })); }, PING_MS);
     };
     ws.onmessage = (e) => {
+      if (this.ws !== ws) return;
       if (typeof e.data === "string") {
         try { const m = JSON.parse(e.data); if (m.error) this.setState("closed", m.error); } catch { /* not ours */ }
         return;
       }
-      this.output += e.data.byteLength;
-      this.term.write(new Uint8Array(e.data));
-      this.dispatchEvent(new Event("output"));
+      if (e.data.byteLength > 0) {
+        if (this.resetPending) { this.resetPending = false; this.term.reset(); }
+        this.output += e.data.byteLength;
+        this.term.write(new Uint8Array(e.data));
+        this.dispatchEvent(new Event("output"));
+      }
     };
     ws.onclose = (e) => {
       clearInterval(this.ping);
