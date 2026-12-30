@@ -12,7 +12,10 @@ import {loadI64} from "./kv.vok";
 import * as RowOps from "../netops/rows.vok";
 import * as Block from "./block.vok";
 import {SELECTOR_SAMPLED_ROW, placesOf} from "./block.vok";
-import {Engine, F_PIDS, W_CAND, W_DESC, W_SCRATCH, W_TOP, addressAt, descLive, descTokens} from "./state.vok";
+import {
+    DraftTree, Engine, F_PIDS, W_CAND, W_DESC, W_SCRATCH, W_TOP,
+    addressAt, descLive, descLocal, descRope, descTokens, descTree
+} from "./state.vok";
 
 /** Keeps the greedy selector's drafts ([token, confidence] pairs in W_SCRATCH, which the step overwrites). */
 export function keepPicks(e: Engine, g: Gpu, drafted: i64): void {
@@ -144,6 +147,96 @@ export function readSent(e: Engine, g: Gpu, count: i64, width: i64, wanted: i64,
         drafts: whole(0, drafted), tops: whole(p.tops, p.lives), lives: whole(p.lives, p.drawn),
         drawn: rows > 0 ? all.slice(p.drawn, p.top) : [], top: rows > 0 ? all.slice(p.top, all.length) : []
     };
+}
+/** Single-CTA prep kernel bridging `selectorTreeKernel` (`W_SCRATCH`) directly into `main` tree verification:
+ * copies `[tok, parent, depth, mask]` to `picks`, patches `descTokens` and `descTree`, and sequentially gathers
+ * `descRope`, `descLocal`, and `block.rope` by each node's `depth` through one shared staging buffer with zero host sync. */
+export function sentTreePrepKernel(ropeW: i64, localRopeW: i64, bRopeW: i64, nNodes: i64): Kernel {
+    const maxW = Math.maxI64(ropeW, Math.maxI64(localRopeW, bRopeW));
+    assert(nNodes >= 2 && nNodes <= 24 && 4 * (nNodes + nNodes * maxW) <= K.STATIC_SHARED_BYTES);
+    let k = K.kernel("sent_tree_prep", 256);
+    const picks = k.buffer("picks", K.E_F32);
+    const tree = k.buffer("tree", K.E_F32);
+    const tokens = k.buffer("tokens", K.E_F32);
+    const masks = k.buffer("masks", K.E_F32);
+    const rope = ropeW > 0 ? k.buffer("rope", K.E_F32) : -1;
+    const localRope = localRopeW > 0 ? k.buffer("localRope", K.E_F32) : -1;
+    const bRope = bRopeW > 0 ? k.buffer("bRope", K.E_F32) : -1;
+    const sDep = k.workgroup(K.E_I32, nNodes);
+    const sTmp = maxW > 0 ? k.workgroup(K.E_F32, nNodes * maxW) : -1;
+    const t = k.tid();
+    k.when(k.lt(t, k.long(4 * nNodes)));
+    k.store(picks, t, k.load(tree, t));
+    k.end();
+    k.when(k.lt(t, k.long(nNodes)));
+    const base = k.mul(t, k.long(4));
+    k.store(tokens, t, k.load(tree, base));
+    const dep0 = k.min(k.max(k.to(K.I32, k.load(tree, k.add(base, k.long(2)))), k.int(0)), k.int(nNodes - 1));
+    k.sstore(sDep, t, dep0);
+    k.store(masks, t, k.load(tree, k.add(base, k.long(3))));
+    k.end();
+    if (maxW > 0) {
+        k.barrier();
+        const gatherTable = (buf: i64, w: i64): void => {
+            const total = k.long(nNodes * w);
+            const iLoad = k.repeat(t, total, k.long(256));
+            k.sstore(sTmp, iLoad, k.load(buf, iLoad));
+            k.next();
+            k.barrier();
+            const iStore = k.repeat(t, total, k.long(256));
+            const row = k.udiv(iStore, k.long(w)); const col = k.urem(iStore, k.long(w));
+            const dep = k.to(K.I64, k.sload(sDep, row));
+            k.store(buf, iStore, k.sload(sTmp, k.add(k.mul(dep, k.long(w)), col)));
+            k.next();
+            k.barrier();
+        };
+        if (ropeW > 0) { gatherTable(rope, ropeW); }
+        if (localRopeW > 0) { gatherTable(localRope, localRopeW); }
+        if (bRopeW > 0) { gatherTable(bRope, bRopeW); }
+    }
+    return k;
+}
+/** Whether `sentTreePrepKernel` fits within this device's static shared-memory limit for `nNodes` tree nodes. */
+export function sentTreeFits(e: Engine, g: Gpu, nNodes: i64): bool {
+    const a = e.model.arch; const da = e.model.drafter!.shape.arch;
+    const maxW = Math.maxI64(2 * a.rope.length, Math.maxI64(2 * a.local.length, 2 * da.rope.length));
+    const smemBytes = 4 * (nNodes + nNodes * maxW);
+    return nNodes >= 2 && nNodes <= 24 && smemBytes <= Math.minI64(K.STATIC_SHARED_BYTES, K.sharedLimit(g.kind, g.arch));
+}
+/** Patches `W_DESC` (`tokens`, `tree`, `rope`, `local`) and `block.rope` directly from `W_SCRATCH` tree output. */
+export function launchSentTreePrep(e: Engine, g: Gpu, nNodes: i64): void {
+    const a = e.model.arch; const da = e.model.drafter!.shape.arch;
+    const ropeW = 2 * a.rope.length; const localRopeW = 2 * a.local.length; const bRopeW = 2 * da.rope.length;
+    const kn = g.compile(`llm sent_tree_prep ${ropeW} ${localRopeW} ${bRopeW} ${nNodes}`, (): Kernel => {
+        return sentTreePrepKernel(ropeW, localRopeW, bRopeW, nNodes);
+    });
+    const d = e.device.work[W_DESC]; const big = e.rows;
+    let args: Vec<u64> = [
+        e.block!.picks.address(), e.device.work[W_SCRATCH].address(),
+        addressAt(d, descTokens(a, big)), addressAt(d, descTree(a, big))
+    ];
+    if (ropeW > 0) { args.push(addressAt(d, descRope(big))); }
+    if (localRopeW > 0) { args.push(addressAt(d, descLocal(a, big))); }
+    if (bRopeW > 0) { args.push(e.block!.rope.address()); }
+    g.launch(kn, 1, 256, args)!;
+}
+/** Keeps a sent tree verification step's greedy `W_TOP` tokens right after its 4*nNodes tree records in `picks`. */
+export function keepTreeTops(e: Engine, g: Gpu, nNodes: i64): void {
+    g.copyRows(K.E_F32, e.block!.picks, e.device.work[W_TOP], 1, nNodes, nNodes, 0, nNodes, 4 * nNodes);
+}
+/** Reads both the GPU-selected `DraftTree` and verified greedy `tops` from a sent tree step in one D2H transfer. */
+export function readSentTree(e: Engine, g: Gpu, nNodes: i64): { tree: DraftTree; tops: Vec<i64>; } {
+    const all = g.download(e.block!.picks, 5 * nNodes);
+    let tokens: Vec<i64> = []; let parents: Vec<i64> = []; let depths: Vec<i64> = []; let masks: Vec<i64> = [];
+    for (const i of range(0, nNodes)) {
+        tokens.push(i64(all[4 * i]));
+        parents.push(i64(all[4 * i + 1]));
+        depths.push(i64(all[4 * i + 2]));
+        masks.push(i64(all[4 * i + 3]));
+    }
+    let tops: Vec<i64> = [];
+    for (const i of range(0, nNodes)) { tops.push(i64(all[4 * nNodes + i])); }
+    return { tree: { tokens, parents, depths, masks }, tops };
 }
 /** Gives the n-gram state after each draft of slot `s` its tokens: the step kept those the host had put in their
  * place. */
