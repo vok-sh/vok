@@ -39,8 +39,9 @@ int64_t vok_replay_clock(Vok_Context *context,int64_t now);
  * written, made, renamed or removed, `e NAME=VALUE` a variable read (`e NAME` when unset), `p EXE` a program started
  * (or exec'd), `b PORT` a port it listens on, `c ADDRESS:PORT` a connection or datagram it sent, `u PATH` a unix socket
  * it connected to, `n WHAT` a clock or a random number read, `t FINGERPRINT` and `d FINGERPRINT` the start and end
- * of a test, and `x WHAT` an input no file names (a name resolved by the network, a program not found or started
- * without the variable). A PATH relative to a folder is given from that folder (DIR, or the working folder when DIR is negative).
+ * of a test, `o FINGERPRINT` (or `o @PID`) attributing a child process's or joined inner log's notes to a test,
+ * and `x WHAT` an input no file names (a name resolved by the network, a program not found or started without the
+ * variable). A PATH relative to a folder is given from that folder (DIR, or the working folder when DIR is negative).
  * A process that cannot append empties the file, which then certifies nothing. The test runner reuses a pass whose
  * inputs are unchanged (tools/cli/test.vok recordedInputs). */
 void vok_inputs_note(char kind,int dir,const char *path,size_t length);
@@ -63,6 +64,8 @@ int64_t vok_task_id_of(Vok_Context *context);
 void vok_task_wake_id(void *scheduler,int64_t id);
 void vok_replay_start(void);
 void vok_inputs_start(void);
+/* Copies the active test's fingerprint into OUT when INPUTS matches this process's VOK_INPUTS log; returns its length or 0. */
+int64_t vok_inputs_active_test(const char *inputs,char *out,int64_t room);
 int vok_replay_open(const char *path,int kind);
 size_t vok_fd_dir_path(int dir,char *out,size_t room);
 #endif

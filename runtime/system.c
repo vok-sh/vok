@@ -3000,13 +3000,18 @@ static char **environment_with(char **adds,int inherit,int spawned,char **owned_
     return env;
 #else
     size_t inherited=0;if(inherit&&environ)while(environ[inherited])inherited++;
-    char **env=calloc(inherited+added+1,sizeof(*env));if(!env){*error=UV_ENOMEM;return NULL;}
+    char **env=calloc(inherited+added+2,sizeof(*env));if(!env){*error=UV_ENOMEM;return NULL;}
     size_t count=0;
+    int adds_has_inputs_test=0;
+    ssize_t inherited_inputs_test=-1;
     for(size_t i=0;i<added;i++){
         char *equals=strchr(adds[i],'=');if(!equals||equals==adds[i]){free(env);*error=UV_EINVAL;return NULL;}
         size_t name=(size_t)(equals-adds[i])+1;int replaced=0;
         for(size_t j=i+1;j<added;j++)if(!strncmp(adds[i],adds[j],name))replaced=1;
-        if(!replaced)env[count++]=adds[i];
+        if(!replaced){
+            if(!strncmp(adds[i],"VOK_INPUTS_TEST=",16))adds_has_inputs_test=1;
+            env[count++]=adds[i];
+        }
     }
     for(size_t i=0;i<inherited;i++){
         int replaced=0;
@@ -3014,7 +3019,29 @@ static char **environment_with(char **adds,int inherit,int spawned,char **owned_
          * them (the same process), so `vok storage node start --listen HOST:handed` reaches the storage tool with them. */
         if(spawned&&(!strncmp(environ[i],"VOK_HANDED=",11)||!strncmp(environ[i],"GIZLANG_HANDED=",15)))continue; /* rename: keep */
         for(size_t j=0;j<added;j++){size_t name=(size_t)(strchr(adds[j],'=')-adds[j])+1;if(!strncmp(environ[i],adds[j],name))replaced=1;}
-        if(!replaced)env[count++]=environ[i];
+        if(!replaced){
+            if(!strncmp(environ[i],"VOK_INPUTS_TEST=",16))inherited_inputs_test=(ssize_t)count;
+            env[count++]=environ[i];
+        }
+    }
+    if(!adds_has_inputs_test){
+        const char *child_inputs=NULL;
+        for(size_t i=0;i<count;i++){
+            if(!strncmp(env[i],"VOK_INPUTS=",11)){child_inputs=env[i]+11;break;}
+        }
+        if(child_inputs&&child_inputs[0]){
+            char active_test[64];
+            int64_t active_len=vok_inputs_active_test(child_inputs,active_test,(int64_t)sizeof(active_test));
+            if(active_len>0){
+                char *entry=malloc(16+(size_t)active_len+1);
+                if(!entry){free(env);*error=UV_ENOMEM;return NULL;}
+                memcpy(entry,"VOK_INPUTS_TEST=",16);
+                memcpy(entry+16,active_test,(size_t)active_len+1);
+                *owned_block=entry;
+                if(inherited_inputs_test>=0)env[inherited_inputs_test]=entry;
+                else env[count++]=entry;
+            }
+        }
     }
     return env;
 #endif

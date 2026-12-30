@@ -254,6 +254,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_HANDED` | Number of descriptors handed to this process, counted from descriptor 3 up; the spawner sets it, not a person. | program |
 | `VOK_HOSTS` | Build hosts that bin/vok reserved for this command, and cleaned up after it; set by bin/vok, so the command is not placed again. | build, test |
 | `VOK_INPUTS` | File where a test records the inputs that its process and programs observe, for replay; the test runner sets it, and unset records nothing. | test |
+| `VOK_INPUTS_TEST` | Fingerprint of the active test injected into spawned children that share VOK_INPUTS, so child input notes are attributed per test. | test |
 | `VOK_IPC` | Set by the VM for a Node child process: framed IPC on its channel. | program |
 | `VOK_ISOLATE` | Set to 1 by a spawner for a child that must confine itself; the child clears it once it is confined. | program |
 | `VOK_ISOLATE_CODE` | Folder under the working directory where the spawner wrote the child's loadable units; the child clears it once it is confined. | program |
