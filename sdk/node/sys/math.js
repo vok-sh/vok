@@ -5,12 +5,24 @@
 // it has none. A domain error is NaN, as in libm. erf, erfc, tgamma and lgamma are this file's own and may differ from
 // libm in the last bits.
 
+import { narrow } from "../runtime.js";
+
 export const { floor, ceil, trunc, pow, exp, log, log2, log10, sin, cos, tan, asin, acos, atan, atan2, hypot, cbrt } = Math;
 export const { sinh, cosh, tanh, asinh, acosh, atanh, expm1, log1p } = Math;
 export function fabs(x) { return Math.abs(x); }
 /** C fmod: the remainder with the sign of X, as JavaScript's `%` of numbers. */
 export function fmod(x, y) { return x % y; }
-export function scalbn(x, exponent) { return x * 2 ** exponent; }
+export function scalbn(x, exponent) {
+    let y = x, k = narrow(exponent, 32, true);
+    if (k > 1023) {
+        y *= 2 ** 1023; k -= 1023;
+        if (k > 1023) { y *= 2 ** 1023; k -= 1023; if (k > 1023) { k = 1023; } }
+    } else if (k < -1022) {
+        y *= (2 ** -1022) * (2 ** 53); k += 1022 - 53;
+        if (k < -1022) { y *= (2 ** -1022) * (2 ** 53); k += 1022 - 53; if (k < -1022) { k = -1022; } }
+    }
+    return y * 2 ** k;
+}
 /** Rounds to the nearest integer, a tie to the even one (the default rounding mode). */
 export function rint(x) {
     if (!Number.isFinite(x)) { return x; }

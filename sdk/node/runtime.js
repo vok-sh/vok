@@ -107,7 +107,7 @@ export function overflow() { fault("R003", "integer overflow"); }
 /** X stored into a cell of BITS (i8..i32, u8..u32): it must fit, as on the native target (projection.vok narrowOpen). */
 export function narrow(x, bits, signed) {
     const least = signed ? -(2 ** (bits - 1)) : 0; const most = signed ? 2 ** (bits - 1) - 1 : 2 ** bits - 1;
-    if (x < least || x > most) { fault("R003", "integer overflow"); }
+    if (!Number.isInteger(x) || x < least || x > most) { fault("R003", "integer overflow"); }
     return x;
 }
 function wide(r) { return Number(BigInt.asIntN(64, r)); }
