@@ -8,7 +8,9 @@
 extern "C" {
 #endif
 /* Immutable compiler-generated ABI metadata, not a second source type system.
- * SCALAR contains no references/storage; REF is an opaque generation handle.
+ * SCALAR contains no references/storage; REF is an opaque generation handle
+ * (count == 0 for non-null Ref<T>, count == 1 for nullable Option<Ref<T>> where
+ * 0 represents none and flattens as canonical VARIANT).
  * BYTES is an OwnedSlice; VECTOR is an OwnedSlice with element stride=size.
  * PRODUCT fields describe inline members. VARIANT uses a checked i64 tag and
  * one field descriptor per case, visiting only that active case's payload.
