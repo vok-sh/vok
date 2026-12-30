@@ -116,7 +116,7 @@ Every row below matches a recorded result. Across the 14 server-framework worklo
 
 ## Maturity (Developer Preview `0.y.z`)
 
-Giz Inc. runs [giz.ai](https://giz.ai) on Vok every day (17-GPU inference fleet, 85M+-row VokDB warehouse, game servers, [vok.sh](https://vok.sh)). Syntax, ABI, and library names still change before `1.0` ([Vok in Production](docs/production.md#maturity-and-risk)).
+Giz Inc. runs [giz.ai](https://giz.ai) on Vok every day (GPU inference fleet, 85M+-row VokDB warehouse, game servers, [vok.sh](https://vok.sh)). Syntax, ABI, and library names still change before `1.0` ([Vok in Production](docs/production.md#maturity-and-risk)).
 
 | Subsystem | Status | Notes |
 | --- | --- | --- |

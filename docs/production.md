@@ -1,6 +1,6 @@
 ---
 title: Vok in Production
-description: "Developer Preview (0.y.z) maturity and risks, what Giz Inc. runs on Vok every day (giz.ai's 17-GPU inference fleet, 85M+-row warehouse, game servers, vok.sh), and how to get support."
+description: "Developer Preview (0.y.z) maturity and risks, what Giz Inc. runs on Vok every day (giz.ai's GPU inference fleet, 85M+-row warehouse, game servers, vok.sh), and how to get support."
 ---
 # Vok in Production
 
@@ -33,7 +33,7 @@ Scale as measured on 2026-12-11; daily figures are the average of the 7 days bef
 
 | Organization / Project | Workload and scale | Subsystems | Hardware | Link |
 | --- | --- | --- | --- | --- |
-| **Giz Inc. — giz.ai inference fleet** | 9 hosts, 17 GPUs: ~20K language-model requests a day on one RTX 5090, and ~12K image, video, voice, avatar, 3D and OCR jobs a day | `compiler`, `runtime`, `@vok/hw`, the Vok inference engines (`@vok/llm`, `@vok/ai-media`) | Linux x86-64; NVIDIA RTX 5090, 4090, 4080 / 4080 SUPER, 4070 Ti SUPER, 3090 / 3090 Ti | [giz.ai](https://giz.ai) · [vok.sh/inference](https://vok.sh/inference) |
+| **Giz Inc. — giz.ai inference fleet** | Our own GPU servers and one rented RTX 5090: ~20K language-model requests a day on the RTX 5090, and ~12K image, video, voice, avatar, 3D and OCR jobs a day | `compiler`, `runtime`, `@vok/hw`, the Vok inference engines (`@vok/llm`, `@vok/ai-media`) | Linux x86-64; NVIDIA RTX 5090, 4090, 4080 / 4080 SUPER, 4070 Ti SUPER, 3090 / 3090 Ti | [giz.ai](https://giz.ai) · [vok.sh/inference](https://vok.sh/inference) |
 | **Giz Inc. — giz.ai analytics warehouse** | 85M+ rows in 20 tables (35M+ billing records, 35M+ web events), loaded every 1–10 minutes | `@vok/model`, VokDB (MVCC + SIMD columnar SQL over the PostgreSQL wire protocol; `db/`) | Linux x86-64, inside a 9 GB / 4-CPU cgroup | [giz.ai](https://giz.ai) |
 | **Giz Inc. — giz.ai AI game** | Browser WebGPU/Wasm client and native multiplayer servers that call the inference fleet for 3D characters, voice and music | `@vok/app` (`Surface`), ECS and fixed-step simulation, the Vok inference engines | Browser Wasm + WebGPU; Linux x86-64 servers | [giz.ai/ai-game](https://www.giz.ai/ai-game/) |
 | **Giz Inc. — VokCloud and VokBench** | Developer docs, the `@vok/*` package registry, and an LLM benchmark board that verifies every submitted run | `@vok/app` (`.vhtml` live views), `@vok/model`, HTTP/TLS/QUIC | Linux x86-64 | [vok.sh](https://vok.sh) · [bench.vok.sh](https://bench.vok.sh) |
