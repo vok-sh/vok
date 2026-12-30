@@ -8,7 +8,7 @@ Choose the page that matches your goal.
 | Section | Use it for | Entry point |
 | --- | --- | --- |
 | Why Vok | Understand why Vok exists, see empirical evidence, and compare it with Mojo, Rust, C++, TypeScript, Python, Julia and others | [Why Vok](why-vok.md) |
-| In Production | Check maturity and risks, what runs on Vok at `giz.ai` (17-GPU inference fleet, 85M+-row warehouse, game servers), and support | [Vok in Production](production.md) |
+| In Production | Check maturity and risks, what runs on Vok at `giz.ai` (GPU inference fleet, 85M+-row warehouse, game servers), and support | [Vok in Production](production.md) |
 | Origin essay | Two months building Vok from scratch with a fleet of coding agents | [Two months with a language nobody else uses](https://vok.sh/blog/two-months-with-a-language-nobody-else-uses) |
 | Quickstart | Install Vok, then run, test and build a first program | [Quickstart](quickstart.md) |
 | Learn | Follow a path by role, run the examples and complete a lab | [Learn Vok](learning.md) |
