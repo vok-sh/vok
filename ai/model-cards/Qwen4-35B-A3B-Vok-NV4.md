@@ -37,28 +37,48 @@ tags:
 
 # Qwen4-35B-A3B-Vok-NV4
 
-Pre-converted multimodal Vok package of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (35B total / 3B active MoE + native vision tower) bundled with both lossless speculative drafters — **DFlash-2** (default) and updated **Qwen4 native MTP** — plus `--script-guard` enabled by default to stop cross-script Chinese-character leakage.
+A chat model that also reads pictures, for [Vok](https://github.com/vok-sh/vok), a local AI engine, ready to run. It has 35 billion weights and uses 3 billion for each token, so it is fast on one GPU. Converted from [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B).
 
 <!-- vokbench -->
-**Run it:** `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4` · **[Will it run on my GPU? Very likely.](#supported-hardware--os)**
+**Run it:** `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4` · **Needs:** an 8 GB GPU and 32 GB of RAM (faster from 24 GB) · [Will it run on my GPU?](#supported-hardware--os)
 
 **[Speed on your GPU: VokBench](https://bench.vok.sh/models/qwen4-35b-a3b)**: RTX 5090 [557.5](https://bench.vok.sh/runs/lab-q4-5090-20261229-vok-solo-prose) tokens per second for one chat (Vok 0.6.6, 2026-12-29)
 
 <!-- /vokbench -->
 
-> **Format & Compatibility:** Branches [`fp4`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4/tree/fp4) (`main`, `35.28 GB`) · [`cb3`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4/tree/cb3) (`20.3 GB`) · [`fp8`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4/tree/fp8) (`49.79 GB`). Run with `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4[:FORMAT]`. Uses the [Vok safetensors layout](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format) (`quant_method: vok`; the `cb3` and `fp8` branches still say `gizstack`). Not directly loadable by `transformers`, `vLLM`, `SGLang`, or `llama.cpp`.
+## Which Model for My Memory?
 
-> **Updated 2026-12-23:** the `fp4` package now keeps attention, DeltaNet, hyper-connection and shared layers in FP8. Only the routed experts are FP4. The earlier package had all of them in FP4 and gave worse answers: on a reporter's 59 CAN coding tests it passes 31 to 35, and this one passes 57 to 59 (five runs, 292 of 295). Pull it again if you downloaded it before this date, and use `vok >= 0.4.16`, which also fixes wrong answers from the prompt cache.
+<!-- memory -->
+| Memory | Model | Command |
+| --- | --- | --- |
+| 8, 10 or 12 GB GPU | Qwen3.5 9B | `vok serve vok-sh/Qwen3.5-9B-Vok-Q4 --slots 4 --context 65536 --kv 4 --rows 512` |
+| 16 GB GPU, 32 GB RAM | Qwen4 35B | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 32 --kv 4` |
+| 24 GB GPU, 32 GB RAM | Qwen4 35B | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 4 --kv 8` |
+| 32 GB GPU, 32 GB RAM | Qwen4 35B | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 32 --context 32768 --kv 8` |
+| Mac, 16 to 36 GB (untested) | Qwen3.5 9B | `vok serve vok-sh/Qwen3.5-9B-Vok-Q4 --slots 4 --context 32768 --kv 4` |
+| Mac, 48 GB or more | Qwen4 35B | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 4 --context 32768` |
+| AMD Strix Halo | Qwen4 35B | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 8 --context 8192 --kv 8` |
+
+`--slots`: chats at the same time. `--context`: the most tokens in one chat. `--kv`: bits for the chat memory (fewer bits, less memory). `--rows`: prompt tokens read in one step.
+
+<!-- /memory -->
+
+More choices: [Other Set-Ups](#2-other-set-ups).
+
+> **Format & Compatibility:** Branches [`fp4`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4/tree/fp4) (`main`, `35.28 GB`) · [`cb3`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4/tree/cb3) (`20.3 GB`) · [`fp8`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4/tree/fp8) (`49.79 GB`). Run with `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4[:FORMAT]`. Uses the [Vok safetensors layout](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format). Not directly loadable by `transformers`, `vLLM`, `SGLang`, or `llama.cpp`.
+
+> **Updated 2026-12-23:** the `fp4` package gives better answers. It passes 57 to 59 of a user's 59 coding tests; the earlier one passed 31 to 35. Pull it again if you downloaded it before this date, and use `vok >= 0.4.16`, which also fixes wrong answers from the prompt cache.
 
 ## At a Glance
 
-| Branch | Download Size | Minimum Hardware | Weight & N-Gram Precision | Command |
+| Branch | Download Size | Minimum Hardware | Weights | Command |
 | --- | ---: | --- | --- | --- |
-| **`fp4`** (`main`) | **35.28 GB** (`32.9 GiB`) | 8–32 GB+ VRAM, 32 GB+ RAM | FP4 (`E2M1` + `E4M3` block scales) routed experts, FP8 backbone and head, Q4_0 n-grams (`11.52 GB`) | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4` |
-| **`cb3`** | **20.3 GB** (`18.9 GiB`) | 12–16 GB VRAM, 16–24 GB RAM | 3-bit codebook experts, FP4 backbone (lower answer quality, see above), FP8 head, Q2_0 n-grams (`6.4 GB`) | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4:cb3` |
-| **`fp8`** | **49.79 GB** (`46.4 GiB`) | 48–96 GB VRAM (PRO 6000, H100/H200, L40S, multi-GPU) | FP8 E4M3 linears and head, Q4_0 n-grams (`11.52 GB`) | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4:fp8` |
+| **`fp4`** (`main`) | **35.28 GB** (`32.9 GiB`) | 8–32 GB+ VRAM, 32 GB+ RAM | 4-bit experts, the rest in 8 bits | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4` |
+| **`cb3`** | **20.3 GB** (`18.9 GiB`) | 12–16 GB VRAM, 16–24 GB RAM | 3-bit experts, the rest mostly in 4 bits: lower answer quality | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4:cb3` |
+| **`fp8`** | **49.79 GB** (`46.4 GiB`) | 48–96 GB VRAM (PRO 6000, H100/H200, L40S, multi-GPU) | 8 bits | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4:fp8` |
 
-- **Drafters:** All branches bundle `drafter/` (DFlash-2, `409 MB`, default) and `mtp/` (Qwen4 native MTP, `872 MB`, `--draft mtp`; smaller on `cb3` and `fp8`) plus `visual.safetensors` (`893 MB`, loaded on demand; skip with `--no-vision`). Only the selected drafter loads into VRAM.
+- **Drafters** guess several tokens ahead and the model checks them: more speed, the same quality. Each branch has two, DFlash-2 (`409 MB`, default) and MTP (`872 MB`, `--draft mtp`); `--drafts 0` turns them off. Only the chosen one is loaded.
+- **Pictures** use `visual.safetensors` (`893 MB`, loaded when needed; `--no-vision` leaves it out).
 - **Minimum runtime & license:** **`vok >= 0.4.16`** · Weights, toolchain, and `@vok/llm` are **Apache-2.0**.
 
 ## Quick Start
@@ -77,23 +97,21 @@ $env:VOK_INSTALL_PROFILE='ai'; irm https://vok.sh/install.ps1 | iex
 
 Offline SHA-256-verified release archives are published at [vok.sh/packages](https://vok.sh/packages) (with `SHA256SUMS` mirrored at [GitHub Releases](https://github.com/vok-sh/vok/releases/latest)).
 
-### 2. Pick a Hardware Preset
+### 2. Other Set-Ups
 
-| Hardware | Command | Notes |
+The table [at the top](#which-model-for-my-memory) has a command for each memory size. These are for special cases:
+
+| Set-up | Command | Notes |
 | --- | --- | --- |
-| **Default** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4` | Auto KV, 4 slots, port 8000 |
-| **32 GB NVIDIA (RTX 5090)** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 64 --kv 8` | High-concurrency VRAM-resident |
-| **32 GB NVIDIA shared with other programs (about 23 GB free)** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4` | No flags needed from Vok 0.6.0: the engine sizes itself to the free memory and moves some experts to RAM below about 23.4 GiB free |
-| **24 GB NVIDIA (RTX 4090)** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 4 --kv 8` | 100% VRAM-resident at 4 slots |
-| **16 GB NVIDIA (4070 TiS / 5080)** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 32 --kv 4` | Automatic VRAM/RAM tiering with 4-bit KV |
-| **8 GB Laptop (RTX 4060M)** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 2 --context 8192 --kv 4 --rows 512` | Most experts stay in RAM: keep about 28 GB of RAM free |
-| **AMD Strix Halo (ROCm UMA)** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 8 --context 8192 --kv 8` | Shared memory, ROCm |
-| **Apple Silicon (48 GB, for example M4 Pro)** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 4 --kv 8` | Shared memory, Metal |
-| **Multi-GPU (2× 16 GB)** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --device gpu:0,1 --slots 16 --reserve 1G` | Pipeline sharding (`--gpus` runs replicas) |
+| **No flags** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4` | Vok sizes itself to the free memory; 4 chats, port 8000 |
+| **8 GB GPU, 32 GB RAM** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 2 --context 8192 --kv 4 --rows 512` | Slower: most of the model stays in RAM (keep about 28 GB free) |
+| **12 to 16 GB GPU, 16 to 24 GB RAM** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4:cb3` | Lower answer quality |
+| **2 GPUs of 16 GB** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --device gpu:0,1 --slots 16 --reserve 1G` | One model over both (`--gpus` runs a copy on each) |
+| **32 GB GPU, many users** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 64 --kv 8` | |
 
-The 24, 16 and 8 GB, AMD, Apple and multi-GPU presets were measured with the earlier `fp4` package. This one needs about 0.7 GB more for its weights, so less KV or more experts in RAM on those cards.
+Except for 32 GB, the `fp4` commands ran with the package of before December 23, which was 0.7 GB smaller. Vok moves more of the model to RAM when it must.
 
-For hosts with under 32 GB RAM, use the `:cb3` branch (`20.3 GB`) or [`vok-sh/Qwen3.5-9B-Vok-Q4`](https://huggingface.co/vok-sh/Qwen3.5-9B-Vok-Q4) (`7.43 GB`). Switch drafters via `--draft block` (default DFlash-2), `--draft mtp`, or `--drafts 0` (pure autoregressive). Interactive CLI chat: `vok chat vok-sh/Qwen4-35B-A3B-Vok-NV4`.
+Chat in the terminal: `vok chat vok-sh/Qwen4-35B-A3B-Vok-NV4`.
 
 ### 3. Send a Request & APIs
 
@@ -115,17 +133,19 @@ vok serve ./Qwen4-Finetune-FP4 --drafter vok-sh/Qwen4-35B-A3B-Vok-NV4
 ## Supported Hardware & OS
 
 <!-- hardware -->
-**It very likely runs on your GPU.** Vok ran, with at least one model, on these: **measured by us** RTX 5090, RTX 4090, RTX 4060 Laptop, RTX PRO 6000, H100, Strix Halo and M5 Pro; **in our daily use** RTX 3090, RTX 4070 Ti SUPER and RTX 4080; **reported by users** RTX 5080, RTX 5060 Ti, RTX 3080 Ti, RTX 3060, GTX 1080 Ti, A10, DGX Spark, RX 9070 XT, RX 6800 and M4 Pro. **The others below are untested by us.** The same GPU code serves them, so please try yours. [VokBench](https://bench.vok.sh/llm) shows the recorded runs.
+**Vok very likely runs on your GPU.** This is about the engine; each model also needs enough memory.
 
-- **NVIDIA:** RTX 50 (RTX 5090, 5080, 5070 Ti, 5070, 5060 Ti), RTX 40 (RTX 4090, 4080, 4070, 4060), RTX 30 (RTX 3090, 3080, 3070, 3060), RTX 20, GTX 16 and GTX 10 (GTX 1080 Ti), RTX PRO 6000, DGX Spark, A100, H100, H200, B200
-- **AMD:** RX 9000 (RX 9070 XT), RX 7000 (RX 7900 XTX), RX 6000 (RX 6800), Strix Halo, Instinct MI300X
-- **Apple:** M1 to M5, also Pro, Max and Ultra (M3 Max, M4 Pro)
+- **Measured by us:** RTX 5090, RTX 4090, RTX 4060 Laptop, RTX PRO 6000, H100 and Strix Halo ([runs on VokBench](https://bench.vok.sh/llm)); M5 Pro (no public run)
+- **In our daily use, no public run:** RTX 3090, RTX 4070 Ti SUPER, RTX 4080
+- **Reported by users:** RTX 5080, GTX 1080 Ti, RX 9070 XT and RX 6800 (on VokBench); RTX 5060 Ti, RTX 3080 Ti, RTX 3060, A10, DGX Spark and M4 Pro (elsewhere)
+- **Untested, please try:** RTX 5070 and 5070 Ti, RTX 4060 and 4070, RTX 3070 and 3080, RTX 20, GTX 16, other GTX 10, A100, H200, B200, RX 9070, RX 7000 (RX 7900 XTX), other RX 6000, Instinct MI300X, all other Apple M1 to M5 (M3 Max)
+- **Not yet:** Intel Arc ([follow the issue](https://github.com/vok-sh/vok/issues/14)), Windows on ARM. Alpine Linux and Intel Macs use the CPU only.
 
-Vok runs on Linux, Windows x64 and macOS. Use a recent driver (AMD: ROCm on Linux, the HIP SDK on Windows). `vok llm devices` shows the GPUs that Vok sees. The memory of your card decides which model fits; RTX 20, GTX and RX 6000 cards are slower. With no GPU, most models run on the CPU.
+Use Linux, Windows x64 or macOS with a recent driver (AMD: ROCm on Linux, the HIP SDK on Windows). RTX 20, GTX and RX 6000 cards are slower.
+
+**Out of memory?** Close other programs that use the GPU. Then lower `--slots`, `--context` or `--kv`, or add `--drafts 0 --no-vision`.
 
 **It does not work?** [Open an issue](https://github.com/vok-sh/vok/issues/new?template=bug.yml) with the output of `vok doctor` and `vok llm devices`. We want to fix it.
-
-**Not yet:** Intel Arc ([follow the issue](https://github.com/vok-sh/vok/issues/14)) and Windows on ARM. Alpine Linux and Intel Macs use the CPU only.
 
 <!-- /hardware -->
 
@@ -135,23 +155,24 @@ Vok runs on Linux, Windows x64 and macOS. Use a recent driver (AMD: ROCm on Linu
 | GPU | One chat, prose | One chat, code | Measured |
 | --- | ---: | ---: | --- |
 | RTX 5090 | [557.5](https://bench.vok.sh/runs/lab-q4-5090-20261229-vok-solo-prose) | [894.9](https://bench.vok.sh/runs/lab-q4-5090-20261229-vok-solo-code) | Vok 0.6.6, 2026-12-29 |
+| RTX 4090 | [220.6](https://bench.vok.sh/runs/run-01a2ca5dade37f0fb7b7) | [219.7](https://bench.vok.sh/runs/run-01a2ca5dade53317a0e7) | Vok 0.6.7, 2026-12-31 |
 
-Tokens per second for one request: the newest [VokBench](https://bench.vok.sh/models/qwen4-35b-a3b) run of each GPU on 2026-12-31. Each number opens its run, with the command, the version and the machine.
+Tokens per second for one request: the newest [VokBench](https://bench.vok.sh/models/qwen4-35b-a3b) run of each GPU on 2026-12-31. Each number opens its run.
 
-Also on VokBench, with the earlier package: [RTX 4090](https://bench.vok.sh/runs/seed-gi-q4-4090-c20a-solo-prose), [RTX 5080](https://bench.vok.sh/runs/run-01a272a381ba98e04756), [AMD Strix Halo (Radeon 8060S)](https://bench.vok.sh/runs/run-01a2868e19e3c2aef7f3), [RX 9070 XT](https://bench.vok.sh/runs/run-01a2687acb8f621751c3), [RX 6800](https://bench.vok.sh/runs/run-01a2623314586b509479), [RTX 4060 Laptop](https://bench.vok.sh/runs/run-01a2859b7d3f63750cdc), [GTX 1080 Ti](https://bench.vok.sh/runs/run-01a26230c7cb5eba459e). These runs show that the GPU works; they are not today's speed.
+Also on VokBench, with the earlier package: [RTX 5080](https://bench.vok.sh/runs/run-01a272a381ba98e04756), [AMD Strix Halo (Radeon 8060S)](https://bench.vok.sh/runs/run-01a2868e19e3c2aef7f3), [RX 9070 XT](https://bench.vok.sh/runs/run-01a2687acb8f621751c3), [RX 6800](https://bench.vok.sh/runs/run-01a2623314586b509479), [RTX 4060 Laptop](https://bench.vok.sh/runs/run-01a2859b7d3f63750cdc), [GTX 1080 Ti](https://bench.vok.sh/runs/run-01a26230c7cb5eba459e). These runs show that the GPU works, not today's speed. Some do not record the version or the command, or that the answers were checked.
 
 Add your card: start the server, then run `vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --submit` (once before it: `vok bench login`), or submit from `http://127.0.0.1:8000/monitor`.
 
 <!-- /speed -->
 
-[![Vok speed on each GPU, from verified VokBench runs](https://vok.sh/vokbench/qwen4-35b-a3b.svg)](https://bench.vok.sh/models/qwen4-35b-a3b)
+[![Vok speed on each GPU, from VokBench](https://vok.sh/vokbench/qwen4-35b-a3b.svg)](https://bench.vok.sh/models/qwen4-35b-a3b)
 
-VokBench also compares Vok with other engines on the same machine, with the command of each run.
+VokBench also compares Vok with other engines on the same machine.
 
 ## Precision, Quality & Limitations
 
-- **Quantization & KV cache:** `fp4` packs NVFP4-style `E2M1` + `E4M3` block scales for the routed experts, FP8 for the other linears and the head, Q8 router/indexer, BF16/FP32 norms/embeddings, and Q4_0 hashed n-grams (`11.52 GB` in host RAM vs `41 GB` BF16). Supports `--kv 16|8|4|2|nv4` (`--kv nv4` requires native FP4 Tensor Cores on Blackwell `sm_120`/`sm_121`; other GPUs decode `fp4` weights in-kernel and use `--kv 4`, `--kv 8`, or `--kv 16`). On RTX 4090 with the earlier `fp4` weights, `--kv 2` measures perplexity `5.942` vs `5.733` at `--kv 16`. Pass `--exact` for FP32 accumulation. An independent BF16-vs-FP4 MMLU/PPL suite is not yet published.
-- **Cross-script leakage guard (`--script-guard`, on by default):** Measured on AMD Radeon 8060S (`gfx1151`, `fp4`, default sampling, internal cross-script eval suite, 2026-12-13): cross-script Chinese slips dropped **`6/11 → 0/11`** across Korean, Japanese, Russian, and Hungarian at the same speed, with **`4/4`** intentional-script checks preserved (thinking, kanji, parenthetical hanja, code, explicit translations). Language is inferred from the last user message (does not detect same-script slips; disable with `--script-guard off`).
+- **Weights and chat memory:** in `fp4` the experts are 4-bit floats and the other layers are 8-bit; a table of `11.52 GB` stays in system RAM. `--kv 16|8|4|2` sets the bits of the chat memory; `--kv nv4` (4-bit floats) is for the RTX 50 series and newer. On RTX 4090 with the earlier `fp4` weights, `--kv 2` measures perplexity `5.942` vs `5.733` at `--kv 16`. Pass `--exact` for FP32 accumulation. An independent BF16-vs-FP4 MMLU/PPL suite is not yet published.
+- **Language guard (`--script-guard`, on by default):** it stops stray Chinese characters in answers in other languages. In our 11 test prompts (Korean, Japanese, Russian, Hungarian) they appeared in 6 without it and in 0 with it, at the same speed; Chinese characters that belong there stayed (4 of 4). Turn it off with `--script-guard off`.
 - **Drafting & media limits:** Logit-shaping options (`response_format`, penalties, `logit_bias`, `logprobs`) disable speculative drafting. Rare greedy tie-breaks can differ across batch widths due to floating-point reduction order. Video inputs require `ffmpeg` on `PATH` and `data:...;base64` URLs (`2 fps`, max `32` frames). `POST /v1/sleep` is Linux NVIDIA CUDA only.
 
 ## Files, Provenance & Verification

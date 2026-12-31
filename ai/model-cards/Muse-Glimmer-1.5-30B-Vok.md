@@ -26,16 +26,16 @@ tags:
 
 # Muse-Glimmer-1.5-30B-Vok
 
-Pre-converted **text-only** Vok package of Meta's 30B decoder ([`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)) bundled with its DFlash-2 block speculative drafter ([`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant)).
+A 30B text chat and coding model from Meta for [Vok](https://github.com/vok-sh/vok), a local AI engine, ready to run in 4 bits. It does not read pictures. Converted from [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B), with its drafter [`Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant) for speed.
 
 <!-- vokbench -->
-**Run it:** `vok serve vok-sh/Muse-Glimmer-1.5-30B-Vok` · **[Will it run on my GPU? Very likely.](#supported-hardware--os)**
+**Run it:** `vok serve vok-sh/Muse-Glimmer-1.5-30B-Vok` · **Needs:** a 24 GB GPU · [Will it run on my GPU?](#supported-hardware--os)
 
 **[Speed on your GPU: VokBench](https://bench.vok.sh/models/muse-glimmer-1.5-30b)**: RTX 5090 [191.3](https://bench.vok.sh/runs/run-01a2c11c7708a0f44616) tokens per second for one chat (Vok 0.6.6, 2026-12-29)
 
 <!-- /vokbench -->
 
-> **Format & Compatibility:** Branches [`fp4`](https://huggingface.co/vok-sh/Muse-Glimmer-1.5-30B-Vok/tree/fp4) (`main`, identical weights). Run with `vok serve vok-sh/Muse-Glimmer-1.5-30B-Vok`. Uses the [Vok safetensors layout](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format) (`quant_method: gizstack` in this package's `config.json`; fresh `vok convert` writes `vok`). Not directly loadable by `transformers`, `vLLM`, `SGLang`, or `llama.cpp`.
+> **Format & Compatibility:** Branches [`fp4`](https://huggingface.co/vok-sh/Muse-Glimmer-1.5-30B-Vok/tree/fp4) (`main`, identical weights). Run with `vok serve vok-sh/Muse-Glimmer-1.5-30B-Vok`. Uses the [Vok safetensors layout](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format). Not directly loadable by `transformers`, `vLLM`, `SGLang`, or `llama.cpp`.
 
 ## At a Glance
 
@@ -43,8 +43,8 @@ Pre-converted **text-only** Vok package of Meta's 30B decoder ([`meta-models/Mus
 | --- | --- |
 | **Download size** | **19.99 GB** (`18.62 GiB`) — `18.23 GB` target + `1.75 GB` DFlash-2 assistant + `12.4 MB` tokenizer/configs (**69.3%** smaller than `65.10 GB` BF16 pair; **12.9%** smaller than `22.95 GB` Meta NVFP4 + original assistant; zero local conversion) |
 | **VRAM / System RAM** | **18.3–19.1 GiB** peak solo VRAM (24 GB+ GPU minimum; 32 GB RTX 5090 verified for 32-slot serving) |
-| **Quantization** | Vok FP4 (`E2M1` + `E4M3` block scales) linear weights, FP8 output head, converted DFlash-2 assistant |
-| **Speculative drafter** | Bundled DFlash-2 block drafter (`--draft block`, default; disable with `--drafts 0`) |
+| **Quantization** | Vok FP4 linear weights, FP8 output head, converted DFlash-2 assistant |
+| **Drafter** (guesses tokens ahead, the model checks them) | Bundled DFlash-2 block drafter (`--draft block`, default; disable with `--drafts 0`) |
 | **Modality / omissions** | **Text-only** — vision tower and projector omitted; chat template, tokenizer, and tool-call format included |
 | **Minimum runtime** | **`vok >= 0.4.6`** (open source, Apache-2.0) |
 | **License** | Weights: **Apache-2.0** + [Muse Glimmer Usage Policy](USAGE_POLICY.md) · Runtime (`vok` + `@vok/llm`): **Apache-2.0** |
@@ -89,17 +89,19 @@ Omit `reasoning_effort` (or pass `"none"`) for direct answers, or pass `"low"` /
 ## Supported Hardware & OS
 
 <!-- hardware -->
-**It very likely runs on your GPU.** Vok ran, with at least one model, on these: **measured by us** RTX 5090, RTX 4090, RTX 4060 Laptop, RTX PRO 6000, H100, Strix Halo and M5 Pro; **in our daily use** RTX 3090, RTX 4070 Ti SUPER and RTX 4080; **reported by users** RTX 5080, RTX 5060 Ti, RTX 3080 Ti, RTX 3060, GTX 1080 Ti, A10, DGX Spark, RX 9070 XT, RX 6800 and M4 Pro. **The others below are untested by us.** The same GPU code serves them, so please try yours. [VokBench](https://bench.vok.sh/llm) shows the recorded runs.
+**Vok very likely runs on your GPU.** This is about the engine; each model also needs enough memory.
 
-- **NVIDIA:** RTX 50 (RTX 5090, 5080, 5070 Ti, 5070, 5060 Ti), RTX 40 (RTX 4090, 4080, 4070, 4060), RTX 30 (RTX 3090, 3080, 3070, 3060), RTX 20, GTX 16 and GTX 10 (GTX 1080 Ti), RTX PRO 6000, DGX Spark, A100, H100, H200, B200
-- **AMD:** RX 9000 (RX 9070 XT), RX 7000 (RX 7900 XTX), RX 6000 (RX 6800), Strix Halo, Instinct MI300X
-- **Apple:** M1 to M5, also Pro, Max and Ultra (M3 Max, M4 Pro)
+- **Measured by us:** RTX 5090, RTX 4090, RTX 4060 Laptop, RTX PRO 6000, H100 and Strix Halo ([runs on VokBench](https://bench.vok.sh/llm)); M5 Pro (no public run)
+- **In our daily use, no public run:** RTX 3090, RTX 4070 Ti SUPER, RTX 4080
+- **Reported by users:** RTX 5080, GTX 1080 Ti, RX 9070 XT and RX 6800 (on VokBench); RTX 5060 Ti, RTX 3080 Ti, RTX 3060, A10, DGX Spark and M4 Pro (elsewhere)
+- **Untested, please try:** RTX 5070 and 5070 Ti, RTX 4060 and 4070, RTX 3070 and 3080, RTX 20, GTX 16, other GTX 10, A100, H200, B200, RX 9070, RX 7000 (RX 7900 XTX), other RX 6000, Instinct MI300X, all other Apple M1 to M5 (M3 Max)
+- **Not yet:** Intel Arc ([follow the issue](https://github.com/vok-sh/vok/issues/14)), Windows on ARM. Alpine Linux and Intel Macs use the CPU only.
 
-Vok runs on Linux, Windows x64 and macOS. Use a recent driver (AMD: ROCm on Linux, the HIP SDK on Windows). `vok llm devices` shows the GPUs that Vok sees. The memory of your card decides which model fits; RTX 20, GTX and RX 6000 cards are slower. With no GPU, most models run on the CPU.
+Use Linux, Windows x64 or macOS with a recent driver (AMD: ROCm on Linux, the HIP SDK on Windows). RTX 20, GTX and RX 6000 cards are slower.
+
+**Out of memory?** Close other programs that use the GPU. Then lower `--slots`, `--context` or `--kv`, or add `--drafts 0 --no-vision`.
 
 **It does not work?** [Open an issue](https://github.com/vok-sh/vok/issues/new?template=bug.yml) with the output of `vok doctor` and `vok llm devices`. We want to fix it.
-
-**Not yet:** Intel Arc ([follow the issue](https://github.com/vok-sh/vok/issues/14)) and Windows on ARM. Alpine Linux and Intel Macs use the CPU only.
 
 <!-- /hardware -->
 
@@ -110,7 +112,7 @@ Vok runs on Linux, Windows x64 and macOS. Use a recent driver (AMD: ROCm on Linu
 | --- | ---: | ---: | --- |
 | RTX 5090 | [191.3](https://bench.vok.sh/runs/run-01a2c11c7708a0f44616) | [413.6](https://bench.vok.sh/runs/run-01a2c11c770e0f7617b9) | Vok 0.6.6, 2026-12-29 |
 
-Tokens per second for one request: the newest [VokBench](https://bench.vok.sh/models/muse-glimmer-1.5-30b) run of each GPU on 2026-12-31. Each number opens its run, with the command, the version and the machine.
+Tokens per second for one request: the newest [VokBench](https://bench.vok.sh/models/muse-glimmer-1.5-30b) run of each GPU on 2026-12-31. Each number opens its run.
 
 Add your card: start the server, then run `vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --submit` (once before it: `vok bench login`), or submit from `http://127.0.0.1:8000/monitor`.
 

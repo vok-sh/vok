@@ -31,16 +31,16 @@ tags:
 
 # Qwen3.8-Flash-Next-Vok
 
-Pre-converted multimodal Vok package of [`Qwen/Qwen3.8-Flash-Next`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (125B total / 6B active MoE across 512 experts per layer + 51B hashed n-gram table + 4B native MTP drafter + vision tower), converted from [`nvidia/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4). Runs 100% VRAM-resident on one 96 GB RTX PRO 6000 with MTP, or tiered on a single 32 GB RTX 5090 + 128 GB RAM.
+A large chat model that also reads pictures, for [Vok](https://github.com/vok-sh/vok), a local AI engine, ready to run in 4 bits. It has 125 billion weights and uses 6 billion for each token. Converted from [`Qwen/Qwen3.8-Flash-Next`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) through [`nvidia/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4).
 
 <!-- vokbench -->
-**Run it:** `vok serve vok-sh/Qwen3.8-Flash-Next-Vok` · **[Will it run on my GPU? Very likely.](#supported-hardware--os)**
+**Run it:** `vok serve vok-sh/Qwen3.8-Flash-Next-Vok` · **Needs:** a 96 GB GPU, or a 32 GB GPU and 96 GB of RAM · [Will it run on my GPU?](#supported-hardware--os)
 
 **[Speed on your GPU: VokBench](https://bench.vok.sh/models/qwen3.8-flash-next)**: RTX PRO 6000 Blackwell Server Edition [237.4](https://bench.vok.sh/runs/run-01a26fae0624c2e98e29) tokens per second for one chat (2026-12-13)
 
 <!-- /vokbench -->
 
-> **Format & Compatibility:** Branches [`fp4`](https://huggingface.co/vok-sh/Qwen3.8-Flash-Next-Vok/tree/fp4) (`main`, identical weights). Run with `vok serve vok-sh/Qwen3.8-Flash-Next-Vok`. Uses the [Vok safetensors layout](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format) (`quant_method: gizstack` in published `config.json`; fresh `vok convert` writes `vok`). Not directly loadable by `transformers`, `vLLM`, `SGLang`, or `llama.cpp`.
+> **Format & Compatibility:** Branches [`fp4`](https://huggingface.co/vok-sh/Qwen3.8-Flash-Next-Vok/tree/fp4) (`main`, identical weights). Run with `vok serve vok-sh/Qwen3.8-Flash-Next-Vok`. Uses the [Vok safetensors layout](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format). Not directly loadable by `transformers`, `vLLM`, `SGLang`, or `llama.cpp`.
 
 ## At a Glance
 
@@ -48,8 +48,8 @@ Pre-converted multimodal Vok package of [`Qwen/Qwen3.8-Flash-Next`](https://hugg
 | --- | --- |
 | **Download size** | **103.3 GB** (`96.2 GiB`) — `72.09 GB` model + `28.80 GB` Q4_0 n-grams + `1.51 GB` MTP + `898 MB` vision |
 | **VRAM / System RAM** | **96 GB VRAM** (100% resident + MTP) **or** **32 GB VRAM + 128 GB RAM** (96 GB RAM minimum, automatic tiered) |
-| **Quantization** | Vok FP4 (`E2M1` + `E4M3` block scales) routed experts & linears, Q4_0 hashed n-grams |
-| **Speculative drafter** | Native 1-layer MoE + hyper-connection MTP (`--draft mtp` on resident 96 GB; `--drafts 0` on 32 GB tiered) |
+| **Quantization** | Vok FP4 routed experts & linears, Q4_0 hashed n-grams |
+| **Drafter** (guesses tokens ahead, the model checks them) | built-in MTP (`--draft mtp` on resident 96 GB; `--drafts 0` on 32 GB tiered) |
 | **Modality** | Vision + text (`visual.safetensors` loaded on demand; pass `--no-vision` for text-only) |
 | **Minimum runtime** | **`vok >= 0.4.6`** (Apache-2.0) |
 | **License** | Weights: **NVIDIA Open Model License** + **Qwen Community License 1.0** ([`LICENSE`](LICENSE)) · Runtime: **Apache-2.0** |
@@ -93,17 +93,19 @@ Supported endpoints: OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/compl
 ## Supported Hardware & OS
 
 <!-- hardware -->
-**It very likely runs on your GPU.** Vok ran, with at least one model, on these: **measured by us** RTX 5090, RTX 4090, RTX 4060 Laptop, RTX PRO 6000, H100, Strix Halo and M5 Pro; **in our daily use** RTX 3090, RTX 4070 Ti SUPER and RTX 4080; **reported by users** RTX 5080, RTX 5060 Ti, RTX 3080 Ti, RTX 3060, GTX 1080 Ti, A10, DGX Spark, RX 9070 XT, RX 6800 and M4 Pro. **The others below are untested by us.** The same GPU code serves them, so please try yours. [VokBench](https://bench.vok.sh/llm) shows the recorded runs.
+**Vok very likely runs on your GPU.** This is about the engine; each model also needs enough memory.
 
-- **NVIDIA:** RTX 50 (RTX 5090, 5080, 5070 Ti, 5070, 5060 Ti), RTX 40 (RTX 4090, 4080, 4070, 4060), RTX 30 (RTX 3090, 3080, 3070, 3060), RTX 20, GTX 16 and GTX 10 (GTX 1080 Ti), RTX PRO 6000, DGX Spark, A100, H100, H200, B200
-- **AMD:** RX 9000 (RX 9070 XT), RX 7000 (RX 7900 XTX), RX 6000 (RX 6800), Strix Halo, Instinct MI300X
-- **Apple:** M1 to M5, also Pro, Max and Ultra (M3 Max, M4 Pro)
+- **Measured by us:** RTX 5090, RTX 4090, RTX 4060 Laptop, RTX PRO 6000, H100 and Strix Halo ([runs on VokBench](https://bench.vok.sh/llm)); M5 Pro (no public run)
+- **In our daily use, no public run:** RTX 3090, RTX 4070 Ti SUPER, RTX 4080
+- **Reported by users:** RTX 5080, GTX 1080 Ti, RX 9070 XT and RX 6800 (on VokBench); RTX 5060 Ti, RTX 3080 Ti, RTX 3060, A10, DGX Spark and M4 Pro (elsewhere)
+- **Untested, please try:** RTX 5070 and 5070 Ti, RTX 4060 and 4070, RTX 3070 and 3080, RTX 20, GTX 16, other GTX 10, A100, H200, B200, RX 9070, RX 7000 (RX 7900 XTX), other RX 6000, Instinct MI300X, all other Apple M1 to M5 (M3 Max)
+- **Not yet:** Intel Arc ([follow the issue](https://github.com/vok-sh/vok/issues/14)), Windows on ARM. Alpine Linux and Intel Macs use the CPU only.
 
-Vok runs on Linux, Windows x64 and macOS. Use a recent driver (AMD: ROCm on Linux, the HIP SDK on Windows). `vok llm devices` shows the GPUs that Vok sees. The memory of your card decides which model fits; RTX 20, GTX and RX 6000 cards are slower. With no GPU, most models run on the CPU.
+Use Linux, Windows x64 or macOS with a recent driver (AMD: ROCm on Linux, the HIP SDK on Windows). RTX 20, GTX and RX 6000 cards are slower.
+
+**Out of memory?** Close other programs that use the GPU. Then lower `--slots`, `--context` or `--kv`, or add `--drafts 0 --no-vision`.
 
 **It does not work?** [Open an issue](https://github.com/vok-sh/vok/issues/new?template=bug.yml) with the output of `vok doctor` and `vok llm devices`. We want to fix it.
-
-**Not yet:** Intel Arc ([follow the issue](https://github.com/vok-sh/vok/issues/14)) and Windows on ARM. Alpine Linux and Intel Macs use the CPU only.
 
 <!-- /hardware -->
 
@@ -115,19 +117,19 @@ Vok runs on Linux, Windows x64 and macOS. Use a recent driver (AMD: ROCm on Linu
 | RTX PRO 6000 Blackwell Server Edition | [237.4](https://bench.vok.sh/runs/run-01a26fae0624c2e98e29) | [255.2](https://bench.vok.sh/runs/run-01a26fae0624e144a3fe) | 2026-12-13 |
 | RTX 5090 | [94.6](https://bench.vok.sh/runs/run-01a273738a884056519b) | [77.2](https://bench.vok.sh/runs/run-01a273738a8958af1bf2) | Vok 0.3.0, 2026-12-14 |
 
-Tokens per second for one request: the newest [VokBench](https://bench.vok.sh/models/qwen3.8-flash-next) run of each GPU on 2026-12-31. Each number opens its run, with the command, the version and the machine.
+Tokens per second for one request: the newest [VokBench](https://bench.vok.sh/models/qwen3.8-flash-next) run of each GPU on 2026-12-31. Each number opens its run.
 
 Add your card: start the server, then run `vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --submit` (once before it: `vok bench login`), or submit from `http://127.0.0.1:8000/monitor`.
 
 <!-- /speed -->
 
-[![Vok speed on each GPU, from verified VokBench runs](https://vok.sh/vokbench/qwen3.8-flash-next.svg)](https://bench.vok.sh/models/qwen3.8-flash-next)
+[![Vok speed on each GPU, from VokBench](https://vok.sh/vokbench/qwen3.8-flash-next.svg)](https://bench.vok.sh/models/qwen3.8-flash-next)
 
 The RTX PRO 6000 (96 GB) holds the whole model in its memory. The RTX 5090 (32 GB) keeps a part of the experts in RAM.
 
 ## Precision, Quality & Limitations
 
-- **Quantization mechanics:** Preserves NVIDIA ModelOpt FP4 (`E2M1` + `E4M3` block scales) linear/expert weights packed into Vok's layout, paired with a Q4_0 hashed n-gram table (`28.8 GB`). Native FP4 Tensor Cores run on Blackwell (`sm_120`/`sm_121`); other GPUs unpack in-kernel.
+- **Quantization mechanics:** Preserves NVIDIA ModelOpt FP4 linear/expert weights packed into Vok's layout, paired with a Q4_0 hashed n-gram table (`28.8 GB`). Native FP4 Tensor Cores run on Blackwell (`sm_120`/`sm_121`); other GPUs unpack in-kernel.
 - **Quality status:** All VokBench runs passed the arithmetic, strict JSON schema, and 15K-token needle retrieval gates (`exact_pass=1`). A formal perplexity or MMLU delta versus upstream `nvidia/Qwen3.8-Flash-Next-NVFP4` / BF16 has not been published yet; pass `--exact` for FP32 accumulation.
 - **Tiered-mode limitation:** On 32 GB GPUs, expert weights stream across PCIe from pinned host RAM; disable MTP (`--drafts 0`) so draft verification does not multiply PCIe expert transfers.
 
@@ -139,7 +141,7 @@ Full per-file SHA-256 digests live in [`SHA256SUMS.txt`](SHA256SUMS.txt) (`sha25
 | --- | ---: | --- | --- |
 | `model.safetensors` | 72.09 GB | FP4 routed experts + quantized linear weights | Converted via `vok convert --weights fp4 --head fp4 --ngrams 4` from [`nvidia/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) |
 | `ngrams.safetensors` | 28.80 GB | Q4_0 hashed n-gram embedding table | Same upstream source |
-| `mtp/model.safetensors` | 1.51 GB | Native 1-layer MoE + hyper-connection MTP drafter | Same upstream source |
+| `mtp/model.safetensors` | 1.51 GB | built-in MTP drafter | Same upstream source |
 | `visual.safetensors` | 898 MB | Multimodal vision tower (loaded on demand) | Same upstream source |
 | Tokenizer, chat template, configs | < 20 MB | Upstream tokenizer, Jinja template, [`LICENSE`](LICENSE), [`SHA256SUMS.txt`](SHA256SUMS.txt) | Same upstream source |
 

@@ -35,16 +35,16 @@ tags:
 
 # NemoChonk-Nano-95B-A7B-Vok
 
-Pre-converted **text-only** Vok package of Mistral's 95B total / 7B active hybrid Mistral 5 architecture ([`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)): 72 layers combining 32 Gated DeltaProduct (GDP, Householder order 3) recurrent layers, 8 Sparse NOPE MQA (SDSA, FP8 indexer) attention layers, 4 dense FFN layers, 28 shortcut 512-expert MXFP4 MoE layers (10 active routed experts + 1 shared expert), 3-stream Wide Residual connections, and a native Multi-Token Prediction (MTP, depth 3) layer.
+A text chat model from Mistral for [Vok](https://github.com/vok-sh/vok), a local AI engine, ready to run in 4 bits. It has 95 billion weights and uses 7 billion for each token, so one 32 GB GPU with system RAM can run it. It does not read pictures. Converted from [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview).
 
 <!-- vokbench -->
-**Run it:** `vok serve vok-sh/NemoChonk-Nano-95B-A7B-Vok` · **[Will it run on my GPU? Very likely.](#supported-hardware--os)**
+**Run it:** `vok serve vok-sh/NemoChonk-Nano-95B-A7B-Vok` · **Needs:** a 32 GB GPU and 64 GB of RAM · [Will it run on my GPU?](#supported-hardware--os)
 
 **[Speed on your GPU: VokBench](https://bench.vok.sh/models/nemochonk-nano-95b-a7b-preview)**: RTX 5090 [126.9](https://bench.vok.sh/runs/lab-nemo-5090-20261223-vok-solo-prose) tokens per second for one chat (Vok 0.4.16, 2026-12-23)
 
 <!-- /vokbench -->
 
-> **Format & Compatibility:** Branches [`fp4`](https://huggingface.co/vok-sh/NemoChonk-Nano-95B-A7B-Vok/tree/fp4) (`main`, identical weights). Run with `vok serve vok-sh/NemoChonk-Nano-95B-A7B-Vok`. Uses the [Vok safetensors layout](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format) (`quant_method: vok` in `config.json`). Not directly loadable by `transformers`, `vLLM`, `SGLang`, or `llama.cpp`.
+> **Format & Compatibility:** Branches [`fp4`](https://huggingface.co/vok-sh/NemoChonk-Nano-95B-A7B-Vok/tree/fp4) (`main`, identical weights). Run with `vok serve vok-sh/NemoChonk-Nano-95B-A7B-Vok`. Uses the [Vok safetensors layout](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format). Not directly loadable by `transformers`, `vLLM`, `SGLang`, or `llama.cpp`.
 
 ## At a Glance
 
@@ -52,8 +52,8 @@ Pre-converted **text-only** Vok package of Mistral's 95B total / 7B active hybri
 | --- | --- |
 | **Download size** | **55.64 GB** (`51.82 GiB`) — `55.63 GB` `model.safetensors` + `10.62 MB` tokenizer, configs, and license |
 | **VRAM / System RAM** | Verified on **1× 32 GB RTX 5090 + 64 GB+ RAM** (automatic VRAM + pinned host-RAM tiered MoE: `240/512` hot experts/layer in VRAM + `45.7 GiB` pinned RAM, `31.0 GiB` peak VRAM at 32 slots); fits fully resident in VRAM on 64 GB+ / 96 GB GPUs or 2× 32 GB GPUs |
-| **Quantization** | Native MXFP4 packed routed experts (all 512 experts/layer retained); FP8 (`E4M3`, block-32 `UE8M0` scales) dense/attention/GDP projections, shared experts, and output head |
-| **Speculative drafter** | Built-in native MTP layer (`depth: 3`, enabled by default; disable with `--drafts 0`) |
+| **Quantization** | Native MXFP4 packed routed experts (all 512 experts/layer retained); FP8 dense/attention/GDP projections, shared experts, and output head |
+| **Drafter** (guesses tokens ahead, the model checks them) | Built-in native MTP layer (`depth: 3`, enabled by default; disable with `--drafts 0`) |
 | **Modality / omissions** | **Text-only** — vision encoder weights omitted (chat template and Tekken tokenizer included) |
 | **Minimum runtime** | **`vok >= 0.4.15`** (open source, Apache-2.0) |
 | **License** | Weights: **Mistral 5 Ecosystem Open-Weight License** ([`LICENSE.md`](LICENSE.md)) · Runtime (`vok` + `@vok/llm`): **Apache-2.0** |
@@ -97,17 +97,19 @@ Supported endpoints: OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/compl
 ## Supported Hardware & OS
 
 <!-- hardware -->
-**It very likely runs on your GPU.** Vok ran, with at least one model, on these: **measured by us** RTX 5090, RTX 4090, RTX 4060 Laptop, RTX PRO 6000, H100, Strix Halo and M5 Pro; **in our daily use** RTX 3090, RTX 4070 Ti SUPER and RTX 4080; **reported by users** RTX 5080, RTX 5060 Ti, RTX 3080 Ti, RTX 3060, GTX 1080 Ti, A10, DGX Spark, RX 9070 XT, RX 6800 and M4 Pro. **The others below are untested by us.** The same GPU code serves them, so please try yours. [VokBench](https://bench.vok.sh/llm) shows the recorded runs.
+**Vok very likely runs on your GPU.** This is about the engine; each model also needs enough memory.
 
-- **NVIDIA:** RTX 50 (RTX 5090, 5080, 5070 Ti, 5070, 5060 Ti), RTX 40 (RTX 4090, 4080, 4070, 4060), RTX 30 (RTX 3090, 3080, 3070, 3060), RTX 20, GTX 16 and GTX 10 (GTX 1080 Ti), RTX PRO 6000, DGX Spark, A100, H100, H200, B200
-- **AMD:** RX 9000 (RX 9070 XT), RX 7000 (RX 7900 XTX), RX 6000 (RX 6800), Strix Halo, Instinct MI300X
-- **Apple:** M1 to M5, also Pro, Max and Ultra (M3 Max, M4 Pro)
+- **Measured by us:** RTX 5090, RTX 4090, RTX 4060 Laptop, RTX PRO 6000, H100 and Strix Halo ([runs on VokBench](https://bench.vok.sh/llm)); M5 Pro (no public run)
+- **In our daily use, no public run:** RTX 3090, RTX 4070 Ti SUPER, RTX 4080
+- **Reported by users:** RTX 5080, GTX 1080 Ti, RX 9070 XT and RX 6800 (on VokBench); RTX 5060 Ti, RTX 3080 Ti, RTX 3060, A10, DGX Spark and M4 Pro (elsewhere)
+- **Untested, please try:** RTX 5070 and 5070 Ti, RTX 4060 and 4070, RTX 3070 and 3080, RTX 20, GTX 16, other GTX 10, A100, H200, B200, RX 9070, RX 7000 (RX 7900 XTX), other RX 6000, Instinct MI300X, all other Apple M1 to M5 (M3 Max)
+- **Not yet:** Intel Arc ([follow the issue](https://github.com/vok-sh/vok/issues/14)), Windows on ARM. Alpine Linux and Intel Macs use the CPU only.
 
-Vok runs on Linux, Windows x64 and macOS. Use a recent driver (AMD: ROCm on Linux, the HIP SDK on Windows). `vok llm devices` shows the GPUs that Vok sees. The memory of your card decides which model fits; RTX 20, GTX and RX 6000 cards are slower. With no GPU, most models run on the CPU.
+Use Linux, Windows x64 or macOS with a recent driver (AMD: ROCm on Linux, the HIP SDK on Windows). RTX 20, GTX and RX 6000 cards are slower.
+
+**Out of memory?** Close other programs that use the GPU. Then lower `--slots`, `--context` or `--kv`, or add `--drafts 0 --no-vision`.
 
 **It does not work?** [Open an issue](https://github.com/vok-sh/vok/issues/new?template=bug.yml) with the output of `vok doctor` and `vok llm devices`. We want to fix it.
-
-**Not yet:** Intel Arc ([follow the issue](https://github.com/vok-sh/vok/issues/14)) and Windows on ARM. Alpine Linux and Intel Macs use the CPU only.
 
 <!-- /hardware -->
 
@@ -118,19 +120,19 @@ Vok runs on Linux, Windows x64 and macOS. Use a recent driver (AMD: ROCm on Linu
 | --- | ---: | ---: | --- |
 | RTX 5090 | [126.9](https://bench.vok.sh/runs/lab-nemo-5090-20261223-vok-solo-prose) | [126.2](https://bench.vok.sh/runs/lab-nemo-5090-20261223-vok-solo-code) | Vok 0.4.16, 2026-12-23 |
 
-Tokens per second for one request: the newest [VokBench](https://bench.vok.sh/models/nemochonk-nano-95b-a7b-preview) run of each GPU on 2026-12-31. Each number opens its run, with the command, the version and the machine.
+Tokens per second for one request: the newest [VokBench](https://bench.vok.sh/models/nemochonk-nano-95b-a7b-preview) run of each GPU on 2026-12-31. Each number opens its run.
 
 Add your card: start the server, then run `vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --submit` (once before it: `vok bench login`), or submit from `http://127.0.0.1:8000/monitor`.
 
 <!-- /speed -->
 
-[![Vok speed on each GPU, from verified VokBench runs](https://vok.sh/vokbench/nemochonk-nano-95b-a7b-preview.svg)](https://bench.vok.sh/models/nemochonk-nano-95b-a7b-preview)
+[![Vok speed on each GPU, from VokBench](https://vok.sh/vokbench/nemochonk-nano-95b-a7b-preview.svg)](https://bench.vok.sh/models/nemochonk-nano-95b-a7b-preview)
 
 The RTX 5090 (32 GB) keeps a part of the experts in RAM.
 
 ## Precision, Quality & Limitations
 
-- **Quantization mechanics:** Preserves the upstream FP8 (`E4M3`, block-32 `UE8M0` scales) precision on dense FFN, attention, GDP recurrent, shared expert, and output head projections, while packing all 512 routed MoE experts per layer in native MXFP4 (`PackMxfp4RoutedExperts: true`). GDP recurrent states stay in full FP32; SDSA KV caches run in FP8 (`--kv 8`, with FP16 indexer keys).
+- **Quantization mechanics:** Preserves the upstream FP8 precision on dense FFN, attention, GDP recurrent, shared expert, and output head projections, while packing all 512 routed MoE experts per layer in native MXFP4 (`PackMxfp4RoutedExperts: true`). GDP recurrent states stay in full FP32; SDSA KV caches run in FP8 (`--kv 8`, with FP16 indexer keys).
 - **Quality status:** Passed exact arithmetic (`17 * 23 + 91 = 482`), strict JSON schema (`count = 42`), and long-context needle-in-a-haystack (`ALPHA-QUARTZ-88`) functional checks on the tiered RTX 5090 configuration. No formal perplexity or MMLU/SWE-bench delta against the upstream checkpoint has been published yet.
 - **Limitations:**
   - **Text-only:** Vision encoder weights are omitted from this package.
