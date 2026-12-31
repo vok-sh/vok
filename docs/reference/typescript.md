@@ -245,7 +245,7 @@ or `undefined`.
 
 **Destructuring**: `const { a, b: c } = e;` and `const [a, , c] = e;` (also with `let`) and a parameter `{ x, y }: Point`,
 or `({ x }, i) => ...` of an arrow, bind fields or items; `e` runs once. A part takes a default (`{ a = 1 }`, for an optional field)
-and a list a rest (`[a, ...others]`). A last parameter `...xs: T[]` takes the rest of the arguments as one array, and
+and a list a rest (`[a, ...others]`). In a `.ts` file, array destructuring binds `undefined` past the end when the binding is tested for absence, unused, logged/formatted, or flows into `T | undefined` (including `[p] = xs` into an optional target), while direct non-optional uses (`const [a, b] = xs; a + b`) keep type `T` and fault `R001` on short lists. Tuple destructuring preserves `null` vs `undefined` (`[number, string | null]`), and optional-element indexing (`(T | undefined)[]`, `(T | null)[]`) bounds-checks past the end in destructuring, `??`, and `?.`. A last parameter `...xs: T[]` takes the rest of the arguments as one array, and
 `f(...v)` passes an array whole. `let a = 0, b = 1;` declares both. Numbers take `_` between digits: `1_000_000`.
 
 **Interfaces** of fields (`interface User { id: i64; email?: string; }`) are record types, as `type User = { ... }`.
