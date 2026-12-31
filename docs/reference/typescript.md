@@ -19,7 +19,7 @@ statements at the top level of a file run in order as its `main`; such a file ha
 (`T[]`). A `string` is UTF-8. Its `.length` and its indexes count UTF-16 code units, as in TypeScript; `s.byteLength` and the
 `byte*` members count bytes. A string never holds half of a surrogate pair: for `"😀"` (two units) `charAt(1)`,
 `slice(0, 1)` and `slice(1)` are `""` where TypeScript gives a lone surrogate, `split("")` gives one item, not two, and
-`"x".padStart(2, "😀")` is `"x"`. `length` (2), `charCodeAt` and `indexOf` give TypeScript's numbers. The one implicit conversion is an integer
+`"x".padStart(2, "😀")` is `"x"`. `length` (2), `charCodeAt` (returning `number` with `NaN` out of range in `.ts` files, and `i64` with `-1` out of range in `.vok` files) and `indexOf` give TypeScript's numbers; passing a `NaN` result to an integer position (`arr[NaN]`, `String.fromCharCode(NaN)`, or a `Uint8Array` store) faults instead of coercing. The one implicit conversion is an integer
 where a `number` is expected (an argument, a return, an assignment, or beside a number in an operation): it is that
 number, exact up to 2^53. Use `i64(x)` for the other way, and `string(x)` (a number or bool as text). Integer `/`
 truncates. An untyped integer literal is an `i64` unless its uses make it a number: `let sum = 0` that later adds a
