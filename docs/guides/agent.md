@@ -185,6 +185,24 @@ any `--read` folders with no network, an empty home, and a fixed environment; `-
 `--processes` (512), `--disk` (2048 MB a file and `/tmp`), `--workspace-disk` (4096 MB a workspace), and `--total-disk`
 (16384 MB in all) bound sandboxed workspaces and queue them on the host's build slots.
 
+**Known fault in 0.6.6 and 0.6.7:** in an installed Vok, the server with `--sandbox` starts, but each tool call fails with
+`cannot open the workspace`. The next version repairs it. Until then, run the server without `--sandbox` in a container, or
+in bubblewrap of your own (tried on Ubuntu 24.04 with Vok 0.6.6):
+
+```sh
+vok component add ai-agent    # once: there is no network inside
+DIR="$HOME/agents"; mkdir -p "$DIR/first"
+bwrap --unshare-all --die-with-parent --new-session --cap-drop ALL --clearenv \
+  --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+  --proc /proc --dev /dev --tmpfs /tmp --ro-bind "$HOME/.vok" "$HOME/.vok" --bind "$DIR" "$DIR" \
+  --setenv HOME "$HOME" --setenv PATH /usr/bin:/bin --chdir "$DIR" \
+  "$HOME/.vok/bin/vok" agent mcp serve --root "$DIR"
+```
+
+Give your agent the `bwrap` command as a stdio server. The tools then see `DIR`, the system's programs and Vok, but no
+network and no other file of your home folder. A file written outside `DIR` is gone when the server ends. All workspaces
+below `DIR` share this one sandbox, and it has no memory, disk or process limit.
+
 ```sh
 # Loopback Streamable HTTP (writes a mode-0600 bearer token to STATE_DIR/mcp-token)
 vok agent mcp --http --code DIR --bind 127.0.0.1 --port 8765 --state-dir STATE_DIR
