@@ -58,8 +58,8 @@ vok crew watch
 `watch` waits until a worker needs you (a question, an error, a stop), prints what happened and ends; run it again to wait
 for the next one.
 
-The terminal keeper, which starts with the first worker, does a `vok crew tick` each minute. A tick starts a worker that has
-work and no terminal, wakes one that waits, and lets one rest when its limit is nearly used. On an account whose limit it
+The terminal keeper, which starts with the first worker, does a `vok crew tick` each minute, and a full one every five
+minutes. A full tick starts a worker that has work and no terminal, wakes one that waits, and lets one rest when its limit is nearly used. On an account whose limit it
 cannot read, it starts and wakes nobody. `vok crew show` lists what the next one would do.
 
 In tmux there is no keeper, and a keeper that a service manager starts knows no settings. Then run the tick from a timer,
@@ -158,7 +158,8 @@ each service apply to you, and some forbid getting around limits: read them firs
 ## Terminals
 
 The terminal keeper holds the terminals of the workers. It starts with the first worker and runs until you stop it:
-`vok crew keeper status [SOCKET]` (showing live sessions and per-session holders) and `vok crew keeper stop [SOCKET]`, which refuses while a worker runs (`--force` ends them all).
+`vok crew keeper status [SOCKET]` (showing live sessions and per-session holders) and `vok crew keeper stop [SOCKET]`, which refuses while a worker runs.
+`--force` stops only the keeper, and the next command or tick starts it again; end the workers with `vok crew stop NAME --force`.
 
 Each terminal has a process of its own, so a restart of the keeper ends no worker; when the keeper itself is gone, the next
 `vok crew` command or tick starts it again. When something kills the
