@@ -53,13 +53,13 @@ A chat model that also reads pictures, for [Vok](https://github.com/vok-sh/vok),
 | --- | --- | --- |
 | 8, 10 or 12 GB GPU | Qwen3.5 9B | `vok serve vok-sh/Qwen3.5-9B-Vok-Q4 --slots 4 --context 65536 --kv 4 --rows 512` |
 | 16 GB GPU, 32 GB RAM | Qwen4 35B | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 32 --kv 4` |
-| 24 GB GPU, 32 GB RAM | Qwen4 35B | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 4 --kv 8` |
+| 24 GB GPU, 32 GB RAM | Qwen4 35B | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 32 --context 32768 --kv 4 --no-vision --rows 512` |
 | 32 GB GPU, 32 GB RAM | Qwen4 35B | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 32 --context 32768 --kv 8` |
 | Mac, 16 to 36 GB (untested) | Qwen3.5 9B | `vok serve vok-sh/Qwen3.5-9B-Vok-Q4 --slots 4 --context 32768 --kv 4` |
 | Mac, 48 GB or more | Qwen4 35B | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 4 --context 32768` |
 | AMD Strix Halo | Qwen4 35B | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 8 --context 8192 --kv 8` |
 
-`--slots`: chats at the same time. `--context`: the most tokens in one chat. `--kv`: bits for the chat memory (fewer bits, less memory). `--rows`: prompt tokens read in one step.
+`--slots`: chats at the same time. `--context`: the most tokens in one chat. `--kv`: bits for the chat memory (fewer bits, less memory). `--rows`: prompt tokens read in one step. `--no-vision`: no pictures, which leaves room for more speed.
 
 <!-- /memory -->
 
@@ -109,7 +109,7 @@ The table [at the top](#which-model-for-my-memory) has a command for each memory
 | **2 GPUs of 16 GB** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --device gpu:0,1 --slots 16 --reserve 1G` | One model over both (`--gpus` runs a copy on each) |
 | **32 GB GPU, many users** | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 64 --kv 8` | |
 
-Except for 32 GB, the `fp4` commands ran with the package of before December 23, which was 0.7 GB smaller. Vok moves more of the model to RAM when it must.
+Except for 24 and 32 GB, the `fp4` commands ran with the package of before December 23, which was 0.7 GB smaller. Vok moves more of the model to RAM when it must.
 
 Chat in the terminal: `vok chat vok-sh/Qwen4-35B-A3B-Vok-NV4`.
 
@@ -155,7 +155,7 @@ Use Linux, Windows x64 or macOS with a recent driver (AMD: ROCm on Linux, the HI
 | GPU | One chat, prose | One chat, code | Measured |
 | --- | ---: | ---: | --- |
 | RTX 5090 | [557.5](https://bench.vok.sh/runs/lab-q4-5090-20261229-vok-solo-prose) | [894.9](https://bench.vok.sh/runs/lab-q4-5090-20261229-vok-solo-code) | Vok 0.6.6, 2026-12-29 |
-| RTX 4090 | [220.6](https://bench.vok.sh/runs/run-01a2ca5dade37f0fb7b7) | [219.7](https://bench.vok.sh/runs/run-01a2ca5dade53317a0e7) | Vok 0.6.7, 2026-12-31 |
+| RTX 4090 | [370.0](https://bench.vok.sh/runs/run-01a2ca611b6a9ae3e96e) | [517.6](https://bench.vok.sh/runs/run-01a2ca611b6ced5ef1d9) | Vok 0.6.7 pre-release, 2026-12-31 |
 
 Tokens per second for one request: the newest [VokBench](https://bench.vok.sh/models/qwen4-35b-a3b) run of each GPU on 2026-12-31. Each number opens its run.
 
