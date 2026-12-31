@@ -38,12 +38,12 @@ vok serve qwen4-35b-a3b         # Blackwell / Ampere / Ada / ROCm / Metal high-t
 vok models                      # list models that fit your RAM / VRAM
 ```
 
-The first `vok serve` downloads the AI engine. To get it with the install, use the line of the model cards: `curl -fsSL https://vok.sh/install | sh -s -- --profile ai`.
+The first `vok serve` downloads the AI engine. To install it together with Vok, run: `curl -fsSL https://vok.sh/install | sh -s -- --profile ai`.
 
 <!-- hardware -->
 **Vok very likely runs on your GPU.** This is about the engine; each model also needs enough memory.
 
-- **Measured by us:** RTX 5090, RTX 4090, RTX 4060 Laptop, RTX PRO 6000, H100 and Strix Halo ([runs on VokBench](https://bench.vok.sh/llm)); M5 Pro (no public run)
+- **Measured by us:** RTX 5090, RTX 4090, RTX PRO 6000, H100 and Strix Halo ([runs on VokBench](https://bench.vok.sh/llm)); RTX 4060 Laptop and M5 Pro (no public run)
 - **In our daily use, no public run:** RTX 3090, RTX 4070 Ti SUPER, RTX 4080
 - **Reported by users:** RTX 5080, GTX 1080 Ti, RX 9070 XT and RX 6800 (on VokBench); RTX 5060 Ti, RTX 3080 Ti, RTX 3060, A10, DGX Spark and M4 Pro (elsewhere)
 - **Untested, please try:** RTX 5070 and 5070 Ti, RTX 4060 and 4070, RTX 3070 and 3080, RTX 20, GTX 16, other GTX 10, A100, H200, B200, RX 9070, RX 7000 (RX 7900 XTX), other RX 6000, Instinct MI300X, all other Apple M1 to M5 (M3 Max)
@@ -131,7 +131,7 @@ Every row below matches a recorded result. Across the 14 server-framework worklo
 | HTTP server vs nginx & Caddy | Vok main led 6 of 8 workloads on December 29. Plaintext reached **667,662** req/s on Vok, 533,408 on nginx and 70,503 on Caddy. Caddy led on 1 MiB static files and gzip. | [VokBench](https://bench.vok.sh/web/http) · [`app/http.json`](bench/results/app/http.json) |
 | Cooperative tasks vs Go & Rust (Tokio) | One million switches took **34 ms** on Vok, 55 ms on Go 1.27.5 and **22.1 ms** on Rust/Tokio. Memory per task at 100,000 tasks was 4.57 KB, 2.61 KB and **0.41 KB**, respectively. | [VokBench](https://bench.vok.sh/languages/tasks) · [`runtime/tasks.json`](bench/results/runtime/tasks.json) |
 | VokDB (SQL, KV & search) | TPC-H SF10 took **1.58×** DuckDB 2.0.1's time on December 29. The December 26 ClickBench 10M and SSB SF10 ratios were 0.563× and 1.53×. On December 29 pgbench ran at **559** vs PostgreSQL 19.0's 363 tps with 16 clients on ZFS. Pipelined SET reached **969k** req/s, beside Redis at 666k and Valkey at 680k. BM25 typeahead took 1.91 ms on VokDB and **0.270 ms** on Tantivy. | [VokBench](https://bench.vok.sh/databases) · [`bench/results/db/`](bench/results/db/) |
-| Local LLM serving | RTX 5090, Qwen4-35B-A3B, one chat, Vok 0.6.6 on December 29: 557.5 tok/s of prose and 894.9 of code; seppia 0.8.6: 557.5 and **957.5**. On December 23 Basalt was faster than Vok 0.4.16 (617 vs 429 tok/s of prose). 16-chat Qwen3-4B on 4070 TiS: vLLM leads (832 vs 732 tok/s) | [VokBench](https://bench.vok.sh/models/qwen4-35b-a3b) · [`ai/serving.json`](bench/results/ai/serving.json) |
+| Local LLM serving | RTX 5090, Qwen4-35B-A3B, one chat, Vok 0.6.6 on December 29: 557.5 tok/s of prose and 894.9 of code; seppia 0.8.6: 557.5 and **957.5**. (seppia and Basalt are other inference servers.) On December 23 Basalt was faster than Vok 0.4.16 (617 vs 429 tok/s of prose). 16-chat Qwen3-4B on 4070 TiS: vLLM leads (832 vs 732 tok/s) | [VokBench](https://bench.vok.sh/models/qwen4-35b-a3b) · [`ai/serving.json`](bench/results/ai/serving.json) |
 
 ## Maturity (Developer Preview `0.y.z`)
 
