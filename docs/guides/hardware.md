@@ -4,7 +4,7 @@ description: Inspect hardware, discover devices and choose the Vok API for GPU c
 # Hardware and devices
 
 VokHW gives a program access to the machine's devices. Discovery, device permissions and compute support are
-separate: seeing a GPU or NPU does not prove that a model can execute on it.
+separate steps.
 
 ## Inspect the machine
 
@@ -15,13 +15,28 @@ An empty list is not a claim that the host has no devices.
 
 ## GPU backends (`@vok/hw/gpu`, `@vok/hw/kernel`)
 
+<!-- hardware -->
+**It very likely runs on your GPU.** The same GPU code serves all these cards. [VokBench](https://bench.vok.sh/llm) shows the ones with a recorded run. We cannot own each of the others, so please try yours:
+
+- **NVIDIA:** RTX 50 (RTX 5090, 5080, 5070 Ti, 5070, 5060 Ti), RTX 40 (RTX 4090, 4080, 4070, 4060), RTX 30 (RTX 3090, 3080, 3070, 3060), RTX 20, GTX 16 and GTX 10 (GTX 1080 Ti), RTX PRO 6000, DGX Spark, A100, H100, H200, B200
+- **AMD:** RX 9000 (RX 9070 XT), RX 7000 (RX 7900 XTX), RX 6000 (RX 6800), Strix Halo, Instinct MI300X
+- **Apple:** M1 to M5, also Pro, Max and Ultra (M3 Max, M4 Pro)
+
+Vok runs on Linux, Windows x64 and macOS. Use a recent driver (AMD: ROCm on Linux, the HIP SDK on Windows). `vok llm devices` shows the GPUs that Vok sees. The memory of your card decides which model fits; RTX 20, GTX and RX 6000 cards are slower. With no GPU, most models run on the CPU.
+
+**It does not work?** [Open an issue](https://github.com/vok-sh/vok/issues/new?template=bug.yml) with the output of `vok doctor` and `vok llm devices`. We want to fix it.
+
+**Not yet:** Intel Arc ([follow the issue](https://github.com/vok-sh/vok/issues/14)) and Windows on ARM. Alpine Linux and Intel Macs use the CPU only.
+
+<!-- /hardware -->
+
 Vok ships an Apache-2.0 GPU kernel compiler and driver loader with three backends from one kernel IR (`@vok/hw/kernel`):
 
-| Backend | Hardware | Driver / OS requirements | Status |
+| Backend | Hardware | Driver | Systems |
 | --- | --- | --- | --- |
-| **NVIDIA CUDA (PTX)** | Ampere (`sm_80`/`sm_86`), Ada (`sm_89`), Hopper (`sm_90`), Blackwell (`sm_100`–`sm_121`) | NVIDIA driver (`libcuda.so.1` / `nvcuda.dll`); glibc on Linux | Production on Linux x86-64; preview on Windows x64 and Linux ARM64 |
-| **AMD ROCm / HIP** | RDNA 3/4 (including Strix Halo `gfx1151`), CDNA 2/3/4 | ROCm 7.x (`libamdhip64.so`) on Linux x86-64 | Verified on Strix Halo UMA; discrete RDNA/CDNA in preview |
-| **Apple Metal** | Apple Silicon (`arm64`, M1–M4) | macOS 11+ (built-in Metal framework) | Preview |
+| **NVIDIA CUDA (PTX)** | GTX 10 and newer; the low-precision tensor-core paths start at `sm_80` (RTX 30, A100) | NVIDIA driver (`libcuda.so.1` / `nvcuda.dll`); glibc on Linux | Linux x86-64 and ARM64, Windows x64 |
+| **AMD ROCm / HIP** | RX 6000, 7000 and 9000, Strix Halo, Instinct | ROCm (`libamdhip64.so`) on Linux; the HIP SDK on Windows | Linux x86-64, Windows x64 |
+| **Apple Metal** | Apple Silicon (M1–M5) | The Metal framework of macOS | macOS |
 
 ```typescript vok sketch
 import * as Gpu from "@vok/hw/gpu";
