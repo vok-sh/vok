@@ -40,6 +40,9 @@ rm_list() {
 restore_passes() {
     archive=$1 cache=$2
     mkdir -p "$cache/outcomes"
+    # Mark cache freshly pruned so ephemeral CI runners do not launch a detached cache-prune mid-test and evict
+    # restored passes whose mtimes were backdated past touchStale's 1h debounce.
+    touch "$cache/.artifacts-pruned"
     [ -s "$archive" ] || return 0
     if ! tar --zstd -xf "$archive" -C "$cache/outcomes"; then
         echo "ci-cache: ignoring unreadable passes archive $archive" >&2
@@ -54,6 +57,7 @@ restore_passes() {
     env TZ=UTC touch -t "$pass_stamp" "$cutoff"
     find "$cache/outcomes" -type f -newer "$cutoff" -exec env TZ=UTC touch -t "$pass_stamp" {} + 2>/dev/null || true
     rm -f "$cutoff"
+    touch "$cache/.artifacts-pruned"
 }
 
 pack_passes() {
@@ -103,7 +107,7 @@ merge_passes() {
         count=$(find "$stage" -type f | wc -l | tr -d ' ')
         if [ "$count" -gt "$max_files" ]; then
             if find "$stage" -maxdepth 0 -printf '' >/dev/null 2>&1; then
-                find "$stage" -type f -printf '%T@\t%P\n' | sort -rn | tail -n "+$((max_files + 1))" | cut -f2- |
+                find "$stage" -type f -printf '%T@\t%P\n' | LC_ALL=C sort -rn | tail -n "+$((max_files + 1))" | cut -f2- |
                     rm_list "$stage"
             else
                 (cd "$stage" && ls -1t) | tail -n "+$((max_files + 1))" |
