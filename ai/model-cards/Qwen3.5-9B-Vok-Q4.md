@@ -34,7 +34,7 @@ A 9B chat model that also reads pictures, for [Vok](https://github.com/vok-sh/vo
 <!-- vokbench -->
 **Run it:** `vok serve vok-sh/Qwen3.5-9B-Vok-Q4` · **Needs:** an 8 GB GPU · [Will it run on my GPU?](#supported-hardware--os)
 
-**[VokBench](https://bench.vok.sh/llm)** has no run of this model yet: [be the first](https://bench.vok.sh/submit)
+**[Speed on your GPU: VokBench](https://bench.vok.sh/models/qwen3.5-9b)**: RTX 4090 [170](https://bench.vok.sh/runs/run-01a2ca93724e0c20bfe0) (162 to 182 in three rounds) tokens per second for one chat (Vok 0.6.7 pre-release, 2026-12-31)
 
 <!-- /vokbench -->
 
@@ -110,9 +110,17 @@ Use Linux, Windows x64 or macOS with a recent driver (AMD: ROCm on Linux, the HI
 ## Benchmarks
 
 <!-- speed -->
-No VokBench run of this model yet. Add your card: start the server, then run `vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --submit` (once before it: `vok bench login`), or submit from `http://127.0.0.1:8000/monitor`.
+| GPU | One chat, prose | One chat, code | Measured |
+| --- | ---: | ---: | --- |
+| RTX 4090 | [170](https://bench.vok.sh/runs/run-01a2ca93724e0c20bfe0) (162 to 182 in three rounds) | [219](https://bench.vok.sh/runs/run-01a2ca9372549e962d5d) (203 to 244 in three rounds) | Vok 0.6.7 pre-release, 2026-12-31 |
+
+Tokens per second for one request: the newest [VokBench](https://bench.vok.sh/models/qwen3.5-9b) run of each GPU on 2026-12-31. Each number opens its run. Where a range follows, the number is the middle of three rounds and its link opens one of them.
+
+Add your card: start the server, then run `vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --submit` (once before it: `vok bench login`), or submit from `http://127.0.0.1:8000/monitor`.
 
 <!-- /speed -->
+
+On an RTX 4090, the drafter helps one user with code (219 against [170](https://bench.vok.sh/runs/run-01a2ca7fc8fe53de784e) tokens per second), not with prose, and it costs speed with many (32 users: [2,040](https://bench.vok.sh/runs/run-01a2ca93726b49e60dd6) against [2,872](https://bench.vok.sh/runs/run-01a2ca7fc9204ce86b29) in total), so add `--drafts 0` for many users. Both with `--slots 32 --context 32768 --kv 8`, Vok 0.6.7 pre-release.
 
 This model has the same architecture and tensor shapes as [`vok-sh/Ornith-1.5-9B-Vok-Q4`](https://huggingface.co/vok-sh/Ornith-1.5-9B-Vok-Q4), which runs on an 8 GB RTX 4060 Laptop.
 
