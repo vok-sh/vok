@@ -1054,18 +1054,20 @@ static int limits_inside(const char *path) {
     return vok_cgroup_folder(own, sizeof(own)) == 0 && strcmp(own, path) == 0;
 }
 #endif
-/* This process moves from the cgroup PATH, where the spawner may have forked it, back to the spawner's: a live host
- * compiles outside the limits of the program it runs (live.vok). 0, or -1 with errno. */
-int vok_limits_leave(const char *path) {
+/* This process moves from the cgroup PATH (NULL: none), where the spawner may have forked it, back to the spawner's, and
+ * what it starts is not told of PATH: a live host compiles outside the limits of the program it runs (live.vok). */
+void vok_limits_leave(const char *path) {
 #if defined(__linux__)
-    if (!limits_inside(path)) return 0;
+    unsetenv("VOK_CGROUP");
+    if (!path || !limits_inside(path)) return;
     char base[4200]; snprintf(base, sizeof(base), "%s", path);
     char *slash = strrchr(base, '/'); if (slash) *slash = 0;
     /* limits_prepare left the spawner in the leaf "self", or in the root cgroup, which needs none. */
-    if (limit_file(base, "self/cgroup.procs", "0") == 0) return 0;
-    return errno == ENOENT ? limit_file(base, "cgroup.procs", "0") : -1;
+    if (limit_file(base, "self/cgroup.procs", "0") == 0) return;
+    if (errno != ENOENT || limit_file(base, "cgroup.procs", "0"))
+        fprintf(stderr, "vok-live: cannot leave the limits of its program: %s\n", strerror(errno));
 #else
-    (void)path; return 0;
+    (void)path;
 #endif
 }
 void vok_limits_enter_if_asked(void) {
