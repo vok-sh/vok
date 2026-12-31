@@ -5,6 +5,8 @@ description: Run Muse-Glimmer-1.5-30B on one RTX 5090 with Vok 0.6.7, from first
 
 **Who wrote this:** we make [Vok](https://github.com/vok-sh/vok), one of the engines in the tables below. Where another engine is faster, where Vok 0.6.7 is slower than 0.6.6, or where Vok scores lower on quality, we say so.
 
+**Who should use this:** for one user, Basalt 0.12.0 is faster across chat, prose, code, and JSON. From 8 users upward, Vok leads.
+
 This guide starts with a beginner path: install Vok, run one command, open the browser page, and connect a coding agent. The second half covers serving up to 32 agents at once, memory and context sizing, tools and APIs, measured speeds, answer quality, and how to reproduce every number.
 
 For hardware choices, PCIe lanes, RAM and SSD sizing, larger models, and agent sandboxes, see [Local AI on 32 GB of VRAM, 64 GB of RAM and a PCIe 5.0 SSD](./local-ai-32gb.md).
@@ -20,6 +22,8 @@ Install Vok with the AI profile:
 curl -fsSL https://vok.sh/install | sh -s -- --profile ai
 ```
 
+After the Linux or macOS install finishes, open a new terminal or reload your shell (`source ~/.bashrc`, or `source ~/.zshrc` on zsh) so `vok` is on your `PATH`.
+
 ```powershell
 # Windows x64 (PowerShell)
 $env:VOK_INSTALL_PROFILE='ai'; irm https://vok.sh/install.ps1 | iex
@@ -34,7 +38,7 @@ vok llm devices
 
 ### 2. Start the model with one command
 
-Start a local server on port 8000:
+Start a local server on port 8000 (4 slots by default; pass `--slots 1` to cap peak VRAM at 18.3 GiB for one user):
 
 ```sh
 vok serve vok-sh/Muse-Glimmer-1.5-30B-Vok
@@ -77,7 +81,7 @@ Replace `claude` with the tool you use. `--write` writes that tool's configurati
 
 ## Many agents at once
 
-To serve up to 32 coding agents at the same time on one 32 GB RTX 5090, raise `--slots` to 32 and set `--rows 1024` so the work buffer leaves enough VRAM for the shared KV cache:
+To serve up to 32 coding agents at the same time on one 32 GB RTX 5090, raise `--slots` from the default 4 to 32 and set `--rows 1024` so the work buffer leaves enough VRAM for the shared KV cache:
 
 ```sh
 vok serve glimmer=vok-sh/Muse-Glimmer-1.5-30B-Vok \
@@ -88,11 +92,11 @@ Here is what each flag does:
 
 - `glimmer=...` gives the model a short alias for API calls. Omit it to pass `"model": "vok-sh/Muse-Glimmer-1.5-30B-Vok"`.
 - `--device gpu:0` pins the model to the first GPU.
-- `--slots 32` allows up to 32 active requests at once (use `--slots 1` for a single-user server at 18.3 GiB peak VRAM).
+- `--slots 32` allows up to 32 active requests at once (default is 4; use `--slots 1` for a single-user server at 18.3 GiB peak VRAM).
 - `--context 32768` caps each conversation at 32,768 tokens.
 - `--rows 1024` caps the batch work buffer so the shared KV pool fits on a 32 GB card.
 - `--kv 8` stores the KV cache in 8-bit FP8.
-- `--draft block --drafts 127` turns on the bundled DFlash 2 block drafter and context-recall spans. Pass `--drafts 0` to turn drafting off.
+- `--draft block --drafts 127` turns on the bundled DFlash 2 block drafter and reuses repeated spans from the prompt. Pass `--drafts 0` to turn drafting off.
 
 Watch live throughput, active slots, and KV pool usage in your terminal:
 
@@ -100,11 +104,11 @@ Watch live throughput, active slots, and KV pool usage in your terminal:
 vok monitor --url http://127.0.0.1:8000
 ```
 
-To run several coding agents in separate project folders or git worktrees at once, Vok includes `vok crew` (preview). Initialize a crew config in your project with `vok crew init`, and see [A crew of coding agents](./crew.md) for the full workflow.
+To run several coding agents in separate project folders or git worktrees at once, Vok includes `vok crew` (preview). Run `vok crew init` in your project (its first run downloads about 11 MiB for `@vok/ai-crew`), and see [A crew of coding agents](./crew.md) for the full workflow.
 
 ## Memory and context
 
-All slots share one paged KV pool (`455,200` shared 8-bit KV positions on a 32 GB RTX 5090 with the 32-slot command above; peak VRAM is 28.3 GiB). `--context 32768` is a per-request cap, not a per-slot reservation, so short requests do not waste memory reserved for idle slots.
+All slots share one paged KV pool (`455,200` tokens held in the shared 8-bit KV cache on a 32 GB RTX 5090 with the 32-slot command above; peak VRAM is 28.3 GiB). `--context 32768` is a per-request cap, not a per-slot reservation, so short requests do not waste memory reserved for idle slots.
 
 - **Need longer context per agent?** Lower `--slots` and raise `--context`, for example `--slots 4 --context 262144 --kv 8`. Check the shared KV pool size printed in the startup log.
 - **Hit an out-of-memory error?** Close other GPU programs first. Then lower `--slots`, `--context`, or `--kv`, or pass `--drafts 0`.
@@ -128,36 +132,25 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 
 Omit `reasoning_effort` or set `"none"` for direct answers. Set `"low"`, `"medium"`, `"high"`, or `"xhigh"` to separate thinking steps into `reasoning_content`.
 
-Tool calls work through the OpenAI and Anthropic tool schemas. Note that logit-shaping options (`response_format` grammar, repetition penalties, `logit_bias`, and `logprobs`) turn off speculative drafting for that request.
+Tool calls work through the OpenAI and Anthropic tool schemas. Logit-shaping options (`response_format` grammar, repetition penalties, `logit_bias`, and `logprobs`) turn off speculative drafting for that request.
 
 ## Speed on one RTX 5090
 
-All numbers below are medians on one RTX 5090 (32K context, DFlash 2 drafter, FP8/Q8 KV cache, thinking off). Full runs and commands are on [VokBench](https://bench.vok.sh/llm?model=muse-glimmer-1.5-30b&gpu=nvidia-geforce-rtx-5090).
+All numbers below are medians on one RTX 5090 (32K context, DFlash 2 drafter, FP8/Q8 KV cache, thinking off). Vok rows below use the linked [VokBench](https://bench.vok.sh/llm?model=muse-glimmer-1.5-30b&gpu=nvidia-geforce-rtx-5090) pre-release runs (`e76763f1a3`); the Vok 0.6.7 release medians agree within 1%.
 
-### Vok 0.6.6 vs Vok 0.6.7
+### One user
 
-Medians of three runs on one RTX 5090 with DFlash 2 drafting on:
-
-| Workload | Vok 0.6.6 | Vok 0.6.7 | Change |
-| --- | ---: | ---: | --- |
-| 32 users (total throughput) | 221 tok/s | 1,945 tok/s | Faster (prefix wait fixed) |
-| 1 user, prose | 191 tok/s | 238 tok/s | Faster |
-| 1 user, code | 413 tok/s | 506 tok/s | Faster |
-| 1 user, JSON | 628 tok/s | 598 tok/s | Slower |
-
-### One user (other engines)
-
-Short prompts (50 to 200 tokens), 384 output tokens, tokens per second. Each linked number opens its [VokBench](https://bench.vok.sh/llm?model=muse-glimmer-1.5-30b&gpu=nvidia-geforce-rtx-5090) run.
+Short prompts (50 to 200 tokens), 384 output tokens, tokens per second. Each linked number opens its VokBench run.
 
 | Engine (version, date) | Quant | Chat | Prose | Code | JSON |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Vok 0.6.7 pre-release (`e76763f1a3`, 2026-12-31) | NVFP4 | [218](https://bench.vok.sh/runs/run-01a2ca669e51cf844d97) | [238](https://bench.vok.sh/runs/run-01a2ca669e53591756ef) | [507](https://bench.vok.sh/runs/run-01a2ca669e55aaa383b4) | [598](https://bench.vok.sh/runs/run-01a2ca669e57aa724615) |
-| Basalt 0.12.0 (2026-12-31, local median¹) | NVFP4 | 271 | 304 | 515 | 664 |
+| Basalt 0.12.0 (2026-12-31, no public run yet) | NVFP4 | 271 | 304 | 515 | 664 |
 | Basalt 0.10.0 (2026-12-21) | NVFP4 | [262](https://bench.vok.sh/runs/run-01a299593793e550fb97) | [228](https://bench.vok.sh/runs/run-01a2995937957247cf03) | [403](https://bench.vok.sh/runs/run-01a29959379686883c77) | [514](https://bench.vok.sh/runs/run-01a29959379716a0aa24) |
 | vLLM 0.35.0 (2026-12-19) | NVFP4 | [129](https://bench.vok.sh/runs/run-01a28f83e1bed6731cc1) | [142](https://bench.vok.sh/runs/run-01a28f83e1c008cf3336) | [484](https://bench.vok.sh/runs/run-01a28f83e1c1fcabd236) | [538](https://bench.vok.sh/runs/run-01a28f83e1c2af69ef70) |
 | llama.cpp b13522 (2026-12-19) | Q4_K | [201](https://bench.vok.sh/runs/run-01a28f6cb2f7698cab89) | [125](https://bench.vok.sh/runs/run-01a28f6cb2f9703f796c) | [374](https://bench.vok.sh/runs/run-01a28f6cb2faa88e1829) | [479](https://bench.vok.sh/runs/run-01a28f6cb2fc9ea91fe2) |
 
-For one user, **Basalt 0.12.0 is faster than Vok in all four rows** (and Basalt 0.10.0 on VokBench is also faster on chat: 262 vs 218). If you run only one user at a time on an RTX 5090, Basalt is faster.
+For one user, **Basalt 0.12.0 is faster than Vok in all four columns** (and Basalt 0.10.0 on VokBench is also faster on chat: 262 vs 218).
 
 ### Many users at once (4 to 32 users)
 
@@ -165,44 +158,51 @@ Total tokens per second across all users, 256 output tokens per user:
 
 | Engine (version, date) | Quant | 4 users | 8 users | 16 users | 32 users |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Vok 0.6.7 (release median) | NVFP4 | — | — | — | 1,945 |
 | Vok 0.6.7 pre-release (`e76763f1a3`, 2026-12-31) | NVFP4 | [631](https://bench.vok.sh/runs/run-01a2ca7e8e1a15f101c3) | [1,064](https://bench.vok.sh/runs/run-01a2ca7e8e1da2c184fd) | [1,511](https://bench.vok.sh/runs/run-01a2ca7e8e2073e59f39) | [1,927](https://bench.vok.sh/runs/run-01a2ca7e8e22fb7d7c5f) |
-| Basalt 0.12.0 (2026-12-31, local median¹) | NVFP4 | 746 | 972 | 1,179 | 1,779 |
+| Basalt 0.12.0 (2026-12-31, no public run yet) | NVFP4 | 746 | 972 | 1,179 | 1,779 |
 | Basalt 0.10.0 (2026-12-21) | NVFP4 | [504](https://bench.vok.sh/runs/run-01a29959379baa21797a) | [603](https://bench.vok.sh/runs/run-01a29959379c961aaf09) | [894](https://bench.vok.sh/runs/run-01a29959379d3424277d) | [1,166](https://bench.vok.sh/runs/run-01a29959379e19bbfb38) |
 | vLLM 0.35.0 (2026-12-19) | NVFP4 | [546](https://bench.vok.sh/runs/run-01a28f83e1c56274d596) | [735](https://bench.vok.sh/runs/run-01a28f83e1c719f2cea8) | [939](https://bench.vok.sh/runs/run-01a28f83e1c8d3706b1d) | [1,065](https://bench.vok.sh/runs/run-01a28f83e1c80ae8c9af) |
 | llama.cpp b13522 (2026-12-19) | Q4_K | [299](https://bench.vok.sh/runs/run-01a28f6cb2fef594226c) | [372](https://bench.vok.sh/runs/run-01a28f6cb2ffea8d6ead) | [406](https://bench.vok.sh/runs/run-01a28f6cb30000b6361d) | [425](https://bench.vok.sh/runs/run-01a28f6cb301119a9dc4) |
 
-¹ Basalt 0.12.0 numbers are medians of three runs on 2026-12-31 on the same RTX 5090 with its drafter on (`--spec 16`); they are not submitted to VokBench yet, so they have no run links. The vLLM and llama.cpp runs are from 2026-12-19; newer versions can be faster.
+With 4 users, Basalt 0.12.0 is faster than Vok (746 vs 631). From 8 users upward, Vok leads; at 32 users, Vok leads Basalt 0.12.0 by 8% (1,927 vs 1,779). On Vok, median first-token latency and per-user speed were 47 ms (158 tok/s) at 4 users, 93 ms (133 tok/s) at 8 users, 286 ms (94.4 tok/s) at 16 users, and 639 ms (60.2 tok/s) at 32 users. The vLLM and llama.cpp runs are from 2026-12-19; newer versions can be faster.
 
-With 4 users, Basalt 0.12.0 is faster than Vok (746 vs 631). From 8 users upward, Vok is ahead; at 32 users, Vok pre-release leads Basalt 0.12.0 by 8% (1,927 vs 1,779).
+**Numbers with no public VokBench run yet (and exact server commands):**
 
-On Vok 0.6.7 pre-release, median first-token latency and per-user speed were: 47 ms (158 tok/s per user) at 4 users, 93 ms (133 tok/s) at 8 users, 286 ms (94.4 tok/s) at 16 users, and 639 ms (60.2 tok/s) at 32 users.
+- **Basalt 0.12.0 (tables above):** medians of 3 local runs (`jesdga/Muse-Glimmer-1.5-Basalt`), run with `basalt serve Muse-Glimmer-1.5-30B-NVFP4.basalt --kv int8 --max-context 32768 --max-running 32 --spec 16 --host 127.0.0.1 --port 8000`.
+- **Vok 0.6.6 medians (comparison with 0.6.7):** 32 users 221 tok/s, 1-user prose 191, code 413, JSON 628 tok/s (so 0.6.7 is faster on 32 users, prose, and code, but slower on 1-user JSON at 598 tok/s), run with `vok serve vok-sh/Muse-Glimmer-1.5-30B-Vok --device gpu:0 --host 127.0.0.1 --port 8000 --slots 32 --context 32768 --kv 8`.
+- **7,200-token prompt wait under full load:** with many short requests running, a prompt of about 7,200 tokens waited 6 to 7 s for its first word in 0.6.7 vs 3 to 4 s in 0.6.6 (while short requests dropped from ~3 s to ~1 s), run with `vok serve vok-sh/Muse-Glimmer-1.5-30B-Vok --device gpu:0 --host 127.0.0.1 --port 8000 --slots 32 --context 65536 --kv 8`.
 
 ## Answer quality
 
-We scored Vok and Basalt 0.12.0 on the same frozen prompt set (`temperature=0`, `reasoning_effort="low"`, 8-bit KV cache, 32K context) across 9 suites: GSM8K, GSM8K-KO, HumanEval+, MBPP+, IFEval, KMMLU, MMLU-Pro, Needle-30K, and tool calling.
+We scored Vok and Basalt 0.12.0 on the same frozen 9-suite prompt set (`temperature=0`, `seed=1`, `reasoning_effort="low"`, `max_tokens=4096`, 8-bit KV cache, 32K context; `needle-30k` used `max_tokens=2048` and at most 4 concurrent users). Answers were scored with `lm_eval[ifeval]` 0.4.13 and `evalplus` 0.3.1 in a sandbox, and paired differences use the two-sided exact McNemar test on shared questions. The raw quality logs are not public yet.
 
-| Engine and mode | Users | Questions | Score | Difference vs Basalt |
-| --- | ---: | ---: | ---: | --- |
-| Vok default (FP4 + DFlash 2) | 1 | 1,609 | 90.3% | -0.2 points (no measurable difference, p = 0.82) |
-| Basalt 0.12.0 | 1 | 1,609 | 90.5% | baseline |
-| Vok default (FP4 + DFlash 2) | 32 | 6,481 | 88.6% | -0.56 points (p = 0.04; mostly MMLU-Pro) |
-| Vok `--exact --drafts 0` | 32 | 6,481 | 89.1% | 0.0 points (p = 1.00; 8 to 29 times slower) |
-| Basalt 0.12.0 | 32 | 6,481 | 89.1% | baseline |
+For 32 concurrent users we ran all 6,481 questions; for 1 user we ran a fixed 1,609-question subset of the same 9 suites so sequential evaluation finishes in practical wall time. At 1 user, Vok default scored **90.3%** (1,453/1,609) vs Basalt 0.12.0 **90.5%** (1,456/1,609; -0.2 points, exact McNemar `p = 0.82`, no measurable difference). At 32 users (`6,481` questions):
 
-**What to do with this:**
+| Suite | Questions | Vok default | Vok `--exact --drafts 0` | Basalt 0.12.0 |
+| --- | ---: | ---: | ---: | ---: |
+| GSM8K | 1,319 | 96.8% | 96.8% | 97.0% |
+| GSM8K-KO | 1,319 | 94.2% | 94.3% | 94.0% |
+| HumanEval+ | 164 | 93.9% | 93.3% | 93.9% |
+| IFEval | 541 | 89.8% | 90.6% | 91.3% |
+| KMMLU | 900 | 78.1% | 79.6% | 79.0% |
+| MBPP+ | 378 | 78.0% | 77.8% | 80.4% |
+| MMLU-Pro | 1,400 | 81.7% | 83.3% | 82.4% |
+| Needle-30K | 60 | 100.0% | 100.0% | 100.0% |
+| Tool calling | 400 | 94.8% | 94.0% | 95.0% |
+| **All suites** | **6,481** | **88.6%** (5,741) | **89.1%** (5,776) | **89.1%** (5,777) |
 
-- **For daily chat and coding agents, keep the default.** At 1 user there is no measurable difference. At 32 users the 0.56-point gap is small and sits mostly in MMLU-Pro (81.7% vs 83.3% with `--exact`); coding, tool calling, and 30K-token needle recall (100%) stay close.
-- **Pass `--exact` only when you need FP32 accumulation over speed.** `--exact` (with `--drafts 0`) matches Basalt's 89.1% at 32 users, but runs about 8 to 10 times slower on short prompts and 29 times slower on 30K-token prompts because it turns off FP4 Tensor Core batching and FP8/FP16 attention fast paths.
+At 32 users, Vok default trails Basalt 0.12.0 by 0.56 points (exact McNemar `p = 0.041`), mostly in MMLU-Pro (81.7% vs 83.3% with `--exact`). Vok `--exact --drafts 0` matches Basalt (`p = 1.00`), but runs about 8 to 10 times slower on short prompts and 29 times slower on 30K-token prompts because it disables FP4 Tensor Core batching and FP8/FP16 attention fast paths. Keep the default for daily chat and coding agents; use `--exact --drafts 0` only when you need FP32 accumulation over speed.
 
 ## Trade-offs and current limits
 
 - **One-user JSON is slower than in 0.6.6:** it dropped from 628 tok/s in 0.6.6 to 598 tok/s in 0.6.7.
-- **Long prompts wait longer under full load:** with many short requests running on the same RTX 5090, a prompt of about 7,200 tokens waited 6 to 7 seconds for its first word in 0.6.7 (3 to 4 seconds in 0.6.6), while short requests dropped from about 3 seconds to about 1 second.
-- **Outputs can shift across versions and batch sizes:** the same prompt at `temperature=0` can pick a different tied token across releases or batch sizes. Pass `--exact --kv 16 --drafts 0` when you need a strict FP32 reference mode.
+- **Long prompts wait longer under full load:** a 7,200-token prompt waited 6 to 7 s in 0.6.7 vs 3 to 4 s in 0.6.6, while short requests dropped from ~3 s to ~1 s.
+- **Outputs can shift across versions and batch sizes:** the same prompt at `temperature=0` can pick a different tied token across releases or batch sizes. Pass `--exact --kv 16 --drafts 0` for a strict FP32 reference mode.
 - **Text only:** this package omits the vision tower and does not read images.
 
 ## How it was measured and how to reproduce
+
+Test machine: Linux (Ubuntu 24.04, kernel 7.0.0-42-generic x86_64), one NVIDIA GeForce RTX 5090 (32 GB), NVIDIA driver 595.112.07, CUDA backend (the run logs do not record the minor CUDA toolkit version).
 
 Each VokBench speed row is the middle run of three full-suite runs in a row, each on a fresh server with an empty KV cache, using the [public endpoint suite](https://github.com/vok-sh/vok/tree/main/bench/ai/endpoint) (thinking off, 32K context, 50 to 200 prompt tokens). See [How we measure](https://bench.vok.sh/how-we-measure).
 
