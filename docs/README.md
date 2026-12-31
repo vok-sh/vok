@@ -36,6 +36,7 @@ Each lab is a complete walkthrough that you can run.
 | Update to Vok 0.6.0 | [what can break, and how to find it](guides/update-0-6-0.md) |
 | Use GPUs, sensors and other devices | [Hardware and devices](guides/hardware.md) |
 | Use another language's libraries | [JavaScript, TypeScript and Python](guides/javascript-python.md), [C and C++](guides/c-cpp.md) |
+| Choose models, parts and an engine for 32 GB of VRAM and 64 GB of RAM | [Local AI on 32 GB of VRAM](guides/local-ai-32gb.md) |
 | Run AI models locally | [GPU commands and benchmarks](https://vok.sh/inference), [Language model guide](https://vok.sh/docs/platform/llm), [Image, video & media guide](guides/ai-media.md) |
 
 ## Internals
