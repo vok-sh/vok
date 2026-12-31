@@ -156,7 +156,7 @@ One user is not the whole picture if several agents query the same server at onc
 | vLLM 0.35.0 | [1,065 tok/s](https://bench.vok.sh/runs/run-01a28f83e1c80ae8c9af) | 2026-12-19 |
 | llama.cpp b13522 | [425 tok/s](https://bench.vok.sh/runs/run-01a28f6cb301119a9dc4) | 2026-12-19 |
 
-The other engines' runs are from earlier dates and are being measured again, so we keep their numbers in this one table.
+The other runs are older. Newer versions of these engines can be faster.
 
 ## Agents: the sandbox
 
