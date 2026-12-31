@@ -5,7 +5,7 @@
   <img src="docs/images/vok-logo-light.svg" alt="Vok" width="270">
 </picture>
 
-**Zero-Python local LLM & multimodal (image, video, audio, 3D) inference engine — built in a self-hosted LLVM language with TypeScript syntax (`984 KiB` static binaries, `37 ms` live reload, Apache-2.0).**
+**Zero-Python local LLM & multimodal (image, video, audio, 3D) inference engine — built in a self-hosted LLVM language with TypeScript syntax (`236 KiB` static binaries, `79 ms` live reload, Apache-2.0).**
 
 [Inference](https://vok.sh/inference) · [VokBench](https://bench.vok.sh) · [Origin Story](https://vok.sh/blog/two-months-with-a-language-nobody-else-uses) · [Playground](https://vok.sh/play) · [Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [llms.txt](llms.txt) · [Discussions](https://github.com/vok-sh/vok/discussions)
 
@@ -58,12 +58,12 @@ See the **[Multimodal AI guide](docs/guides/ai-media.md)** for the full model ca
 ### Track 3 — Native TypeScript/Vok Compiler, Live Web Apps & VokDB
 
 ```sh
-# 1. Sub-megabyte static native binary (Linux: ~984 KiB static-pie ELF, zero glibc)
+# 1. Sub-megabyte static native binary (Linux: ~236 KiB static-pie ELF, zero glibc)
 vok init hello && cd hello
 vok build --release main.vok -o hello
 file hello && ls -lh hello
 
-# 2. Live native web app (37 ms stateful reload, zero React hydration)
+# 2. Live native web app (79 ms stateful reload, zero React hydration)
 vok init my-app --template todo && cd my-app
 vok live main.vok
 

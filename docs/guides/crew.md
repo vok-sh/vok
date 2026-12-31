@@ -8,7 +8,8 @@ you close yours, shows what each one does and how much of your limits is left, a
 answer them. It is a preview: its settings can still change.
 
 It runs the agents that you installed and signed in to: Codex, Claude Code, Antigravity and OpenCode. It changes nothing
-in them.
+in them, and gives them no more rights: an agent asks before it acts, or does not, as its own settings say. A question
+waits on its screen until you answer it.
 
 ## Start
 
@@ -24,7 +25,9 @@ folder has no GitHub remote, or `gh` is not installed or signed in, it also writ
 (excluded locally in `.git/info/exclude` so `git status` stays clean).
 Read that task before you start: `start` tells the agent to do its most urgent task, run the tests and commit.
 
-A worker is one agent in one folder, and has the name of that folder. `show` lists the workers and changes nothing.
+A worker is one agent in one folder, and has the name of that folder. `show` lists the workers and changes none of them. To read your
+limits it asks the agents' own programs. Under ALARMS it names also the agents that you started yourself, outside the crew:
+it leaves them alone.
 
 ```sh
 vok crew read my-project                 # what is on its screen
