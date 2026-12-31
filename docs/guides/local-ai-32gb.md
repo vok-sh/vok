@@ -29,7 +29,7 @@ One user. Speeds are tokens per second for chat / prose / code.
 | | | Vok, development build¹ [(E)](#commands) | 27 GiB VRAM, 26 GiB RAM | [78](https://bench.vok.sh/runs/run-01a2caadbf0a72f389e2) / [112](https://bench.vok.sh/runs/run-01a2caadbf0c27e519b8) / [96](https://bench.vok.sh/runs/run-01a2caadbf0e83a9d48d) | 354 ms | 8.2 s |
 | | | llama.cpp b13850 [(F)](#commands) | 30 GiB VRAM, the rest in RAM | [68](https://bench.vok.sh/runs/run-01a2cafb3223249978ad) / [59](https://bench.vok.sh/runs/run-01a2cafb3225b44c073a) (72 without drafter) / [73](https://bench.vok.sh/runs/run-01a2cafb3228d89dabad) | 465 ms | 27 s |
 
-¹ A build between 0.6.6 and the next release. You cannot install it. The same command works on 0.6.6, and the speed can differ.
+¹ A build made between 0.6.6 and 0.6.7. Install Vok 0.6.7 or later: 0.6.6 answers Muse requests that begin alike one at a time. In our release test, 0.6.7 gave 1,945 tok/s for Muse with 32 users on another RTX 5090.
 
 **Not measured by us.** These are the numbers of [Magnitude's makers](https://magnitude.dev/benchmarks) for their own engine on a 5090 with 64 GB and a PCIe 5.0 SSD, read on 2026-12-31. The last column is `20,000 / prompt reading`, rounded to seconds:
 
