@@ -16,7 +16,7 @@ refactor the code ([Why Vok](why-vok.md#origin)). Every change is gated by two-s
 | Subsystem | Maturity | Risk before `1.0`, and what to do about it |
 | --- | --- | --- |
 | Compiler, LLVM codegen, value/CoW memory (`compiler/`, `runtime/`, `sdk/`) | **In daily production use** | Syntax, library names and ABIs change across `0.y`; pin exact toolchain versions in CI and service units. |
-| GPU kernels and paging (`hw/kernel.vok`, `hw/gpu.vok`) | **In daily production use** on NVIDIA Ampere, Ada and Blackwell cards; tested on AMD RDNA/CDNA and Apple silicon | Driver or PCIe quirks on uncommon cards can appear under sustained load; validate on your hardware. |
+| GPU kernels and paging (`hw/kernel.vok`, `hw/gpu.vok`) | **In daily production use** on NVIDIA Ampere, Ada and Blackwell cards; runs on AMD and Apple GPUs too ([which ones](guides/hardware.md#gpu-backends-vokhwgpu-vokhwkernel)) | Driver or PCIe quirks on uncommon cards can appear under sustained load; validate on your hardware. |
 | Browser engine (`browser/`) | **Preview** | Test each target site. Layout, scripting and Web API coverage are incomplete. |
 | Device interfaces (`hw/`) | **Hardware-specific** | NPU discovery supports AMD XDNA. RDMA inspects adapter and port attributes through libibverbs. TPM supports random bytes, properties and PCR reads. |
 | Live web, WebGPU surfaces and game host (`app/`) | **In daily production use** on `vok.sh`, `bench.vok.sh` and `giz.ai/ai-game/` | Component APIs and the `.vhtml` / `Surface` contracts still tighten before `1.0`. |
