@@ -30,6 +30,11 @@ tags:
 
 Pre-converted 35-layer multimodal conditioning encoder derived from [`Qwen/Qwen3-VL-4B-Instruct`](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct) (8-bit codebook `cb8` + `830.7 MB` vision tower, `5.20 GB` total). One shared encoder instance serves both **FLUX.3 [klein]** (32 layers, `0.04 s` text encoding on RTX 4080 SUPER) and **Krea 2 Turbo** (35 layers + reference-image vision encoder) over `POST /v1/embeddings` with SHA-256 reference-image caching.
 
+<!-- vokbench -->
+**[Will it run on my GPU? Very likely.](#supported-hardware--os)**
+
+<!-- /vokbench -->
+
 > **Format & Compatibility:** Branches [`cb8`](https://huggingface.co/vok-sh/Qwen3-VL-4B-L35-Vok-Q8/tree/cb8) (`main`, identical weights). Uses the [Vok safetensors layout](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format) (`quant_method: gizstack` in published `config.json`; fresh `vok convert` writes `vok`). Not directly loadable by `ComfyUI`, `diffusers`, `transformers`, `vLLM`, or `llama.cpp`.
 
 ## At a Glance
@@ -81,7 +86,29 @@ vok image --model flux3-klein --encoder 127.0.0.1:8091 --size 1024x1024 "Brutali
 vok image --model flux3-klein --encoder 127.0.0.1:8091 --ref subject.png "Change background to snowy Tokyo street at night"
 ```
 
+## Supported Hardware & OS
+
+<!-- hardware -->
+**It very likely runs on your GPU.** The same GPU code serves all these cards. [VokBench](https://bench.vok.sh/llm) shows the ones with a recorded run. We cannot own each of the others, so please try yours:
+
+- **NVIDIA:** RTX 50 (RTX 5090, 5080, 5070 Ti, 5070, 5060 Ti), RTX 40 (RTX 4090, 4080, 4070, 4060), RTX 30 (RTX 3090, 3080, 3070, 3060), RTX 20, GTX 16 and GTX 10 (GTX 1080 Ti), RTX PRO 6000, DGX Spark, A100, H100, H200, B200
+- **AMD:** RX 9000 (RX 9070 XT), RX 7000 (RX 7900 XTX), RX 6000 (RX 6800), Strix Halo, Instinct MI300X
+- **Apple:** M1 to M5, also Pro, Max and Ultra (M3 Max, M4 Pro)
+
+Vok runs on Linux, Windows x64 and macOS. Use a recent driver (AMD: ROCm on Linux, the HIP SDK on Windows). `vok llm devices` shows the GPUs that Vok sees. The memory of your card decides which model fits; RTX 20, GTX and RX 6000 cards are slower. With no GPU, most models run on the CPU.
+
+**It does not work?** [Open an issue](https://github.com/vok-sh/vok/issues/new?template=bug.yml) with the output of `vok doctor` and `vok llm devices`. We want to fix it.
+
+**Not yet:** Intel Arc ([follow the issue](https://github.com/vok-sh/vok/issues/14)) and Windows on ARM. Alpine Linux and Intel Macs use the CPU only.
+
+<!-- /hardware -->
+
 ## Benchmarks
+
+<!-- speed -->
+VokBench measures language models, so this encoder has no page there.
+
+<!-- /speed -->
 
 Matched measurements on pipelines powered by this `Qwen3-VL-4B-L35-Vok-Q8` encoder on Linux NVIDIA CUDA (zero Python at inference time):
 
@@ -98,22 +125,6 @@ Matched measurements on pipelines powered by this `Qwen3-VL-4B-L35-Vok-Q8` encod
 - **Quantization mechanics:** Keeps transformer layers 0–34 of `Qwen/Qwen3-VL-4B-Instruct` in 8-bit codebook (`cb8`) format plus the native `830.7 MB` vision encoder (`5.20 GB` total).
 - **Fidelity status:** Standalone embedding cosine similarity and downstream output PSNR versus BF16 `Qwen3-VL-4B-Instruct` have not been published yet.
 - **Role limitation:** Truncated to the 35 conditioning layers required by FLUX.3 [klein] and Krea 2 Turbo — this is a feature-extraction encoder, not a standalone chat LLM.
-
-## Supported Hardware & OS
-
-Legend: **✓ Verified** (benchmarked end-to-end on physical hardware) · **△ Preview / Partial** · **— Unsupported**.
-
-| OS / Platform | Status | Notes |
-| --- | :---: | --- |
-| **Linux x86-64** (`glibc 2.27+`) | **✓** | Primary verified platform (NVIDIA Blackwell & Ada CUDA). |
-| **Linux ARM64 (`aarch64`)** | **△** | Native binary via `vok.sh/install`; diffusion/encoder pipelines untested. |
-| **Linux x86-64 (Alpine / `musl`)** | **△** | Static CLI & CPU fallback run natively; vendor GPU drivers require `glibc`. |
-| **macOS Apple Silicon (`arm64`)** | **△** | Native Metal preview; diffusion/encoder pipelines not yet benchmarked. |
-| **macOS Intel (`x86_64`)** | **△** | CLI & CPU fallback only. |
-| **Windows x64** | **△** | Native preview (`install.ps1`); untested on this encoder. |
-| **Windows ARM64** | **—** | No native binary (`install.ps1` falls back to x64 emulation). |
-
-**GPU Backends:** **✓** NVIDIA Blackwell (RTX 5090) and Ada (RTX 4090, RTX 4080 SUPER, RTX 4070 Ti SUPER, RTX 4060 Laptop). **△** Hopper/Ampere/Turing, AMD ROCm/HIP, Apple Metal, multi-GPU, CPU fallback. **—** Intel Arc, Vulkan, SYCL, WebGPU. Report `△` issues at [github.com/vok-sh/vok/issues](https://github.com/vok-sh/vok/issues) with `vok doctor` output.
 
 ## Files, Provenance & Verification
 

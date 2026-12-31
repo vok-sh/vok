@@ -34,6 +34,13 @@ tags:
 
 Pre-converted multimodal Vok package of [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) (dense 27B hybrid DeltaNet + native vision tower), preserving NVIDIA ModelOpt-calibrated NVFP4 weights from [`nvidia/Qwen3.8-27B-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4) and bundling the 5-layer [`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) block drafter. Runs end-to-end W4A4 + NVFP4 KV attention (`742K` shared KV positions) on one 32 GB RTX 5090.
 
+<!-- vokbench -->
+**Run it:** `vok serve vok-sh/Qwen3.8-27B-Vok-NV4` · **[Will it run on my GPU? Very likely.](#supported-hardware--os)**
+
+**[Speed on your GPU: VokBench](https://bench.vok.sh/models/qwen3.8-27b)**: RTX 5090 [233.7](https://bench.vok.sh/runs/run-01a2c11113081918ec7a) tokens per second for one chat (Vok 0.6.6, 2026-12-29)
+
+<!-- /vokbench -->
+
 > **Format & Compatibility:** Branches [`fp4`](https://huggingface.co/vok-sh/Qwen3.8-27B-Vok-NV4/tree/fp4) (`main`, identical weights). Run with `vok serve vok-sh/Qwen3.8-27B-Vok-NV4`. Uses the [Vok safetensors layout](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format) (`quant_method: gizstack` in published `config.json`; fresh `vok convert` writes `vok`). Not directly loadable by `transformers`, `vLLM`, `SGLang`, or `llama.cpp`.
 
 ## At a Glance
@@ -41,7 +48,7 @@ Pre-converted multimodal Vok package of [`Qwen/Qwen3.8-27B`](https://huggingface
 | Property | Specification |
 | --- | --- |
 | **Download size** | **19.55 GB** (`18.21 GiB`) — `17.41 GB` model + `1.21 GB` DFlash-2 drafter + `921.5 MB` vision + `9.16 MB` tokenizer/configs |
-| **VRAM / System RAM** | **24 GB VRAM minimum** (4-bit KV); **32 GB RTX 5090 verified** (`742,176` NVFP4 KV positions across 8 slots) |
+| **VRAM / System RAM** | **24 GB VRAM minimum** (4-bit KV); a 32 GB card holds (`742,176` NVFP4 KV positions across 8 slots) |
 | **Quantization** | ModelOpt-calibrated NVFP4 (`E2M1` + `E4M3` micro-scales) linears/head, Q4 DFlash-2 drafter; supports `--kv nv4|4|8|16` |
 | **Speculative drafter** | Bundled 5-layer DFlash-2 block drafter (`--draft block`, default; disable with `--drafts 0`) |
 | **Modality** | Vision + text (`visual.safetensors` loaded on demand; pass `--no-vision` for text-only) |
@@ -68,9 +75,9 @@ Offline SHA-256-verified release archives are published at [vok.sh/packages](htt
 
 | Hardware | Command | Notes |
 | --- | --- | --- |
-| **32 GB Blackwell (RTX 5090)** *(verified)* | `vok serve vok-sh/Qwen3.8-27B-Vok-NV4 --port 8000 --slots 8 --context 262144 --kv nv4` | Native FP4 Tensor Cores + NVFP4 KV (`742K` positions) |
-| **24 GB NVIDIA (RTX 4090)** *(recommended, preview)* | `vok serve vok-sh/Qwen3.8-27B-Vok-NV4 --port 8000 --slots 4 --context 32768 --kv 4` | In-kernel FP4 unpack + 4-bit KV |
-| **AMD ROCm / HIP (32+ GiB UMA)** *(recommended, preview)* | `vok serve vok-sh/Qwen3.8-27B-Vok-NV4 --port 8000 --slots 4 --context 32768 --kv 4 --drafts 3` | In-kernel unpack |
+| **32 GB Blackwell (RTX 5090)** | `vok serve vok-sh/Qwen3.8-27B-Vok-NV4 --port 8000 --slots 8 --context 262144 --kv nv4` | Native FP4 Tensor Cores + NVFP4 KV (`742K` positions) |
+| **24 GB NVIDIA (RTX 4090)** | `vok serve vok-sh/Qwen3.8-27B-Vok-NV4 --port 8000 --slots 4 --context 32768 --kv 4` | In-kernel FP4 unpack + 4-bit KV |
+| **AMD ROCm / HIP (32+ GiB UMA)** | `vok serve vok-sh/Qwen3.8-27B-Vok-NV4 --port 8000 --slots 4 --context 32768 --kv 4 --drafts 3` | In-kernel unpack |
 | **Multi-GPU 1M context sharding** | `vok serve vok-sh/Qwen3.8-27B-Vok-NV4 --device gpu:0,1 --slots 8 --context 1048576 --kv nv4` | Pipeline sharding (`--gpus` launches replicas) |
 
 Pre-download without serving via `vok pull vok-sh/Qwen3.8-27B-Vok-NV4`. Interactive CLI chat: `vok chat vok-sh/Qwen3.8-27B-Vok-NV4`.
@@ -85,28 +92,35 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 
 Supported endpoints: OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`), native Anthropic (`/v1/messages`; configure Claude Code via `vok connect claude`), MCP (`/mcp`), localhost `/monitor`, and VRAM release (`POST /v1/sleep` / `/v1/wake` on Linux CUDA, `/api/models/unload` on any OS).
 
+## Supported Hardware & OS
+
+<!-- hardware -->
+**It very likely runs on your GPU.** The same GPU code serves all these cards. [VokBench](https://bench.vok.sh/llm) shows the ones with a recorded run. We cannot own each of the others, so please try yours:
+
+- **NVIDIA:** RTX 50 (RTX 5090, 5080, 5070 Ti, 5070, 5060 Ti), RTX 40 (RTX 4090, 4080, 4070, 4060), RTX 30 (RTX 3090, 3080, 3070, 3060), RTX 20, GTX 16 and GTX 10 (GTX 1080 Ti), RTX PRO 6000, DGX Spark, A100, H100, H200, B200
+- **AMD:** RX 9000 (RX 9070 XT), RX 7000 (RX 7900 XTX), RX 6000 (RX 6800), Strix Halo, Instinct MI300X
+- **Apple:** M1 to M5, also Pro, Max and Ultra (M3 Max, M4 Pro)
+
+Vok runs on Linux, Windows x64 and macOS. Use a recent driver (AMD: ROCm on Linux, the HIP SDK on Windows). `vok llm devices` shows the GPUs that Vok sees. The memory of your card decides which model fits; RTX 20, GTX and RX 6000 cards are slower. With no GPU, most models run on the CPU.
+
+**It does not work?** [Open an issue](https://github.com/vok-sh/vok/issues/new?template=bug.yml) with the output of `vok doctor` and `vok llm devices`. We want to fix it.
+
+**Not yet:** Intel Arc ([follow the issue](https://github.com/vok-sh/vok/issues/14)) and Windows on ARM. Alpine Linux and Intel Macs use the CPU only.
+
+<!-- /hardware -->
+
 ## Benchmarks
 
-Measured directly on **1× NVIDIA RTX 5090 (32 GB, `sm_120`)** with `--slots 8 --context 262144 --kv nv4`, `temperature=0`, 8-prompt reasoning/coding suite (`prompts8.json`), and 50%-depth needle-in-a-haystack:
+<!-- speed -->
+| GPU | One chat, prose | One chat, code | Measured |
+| --- | ---: | ---: | --- |
+| RTX 5090 | [233.7](https://bench.vok.sh/runs/run-01a2c11113081918ec7a) | [419.5](https://bench.vok.sh/runs/run-01a2c111130a7293e1b8) | Vok 0.6.6, 2026-12-29 |
 
-| Measurement | Result | Details |
-| --- | ---: | --- |
-| Prefill `1K` | **14,184 tok/s** | `1,078` tokens in `75 ms` |
-| Prefill `4K` / `8K` / `16K` | **14,460** / **14,595** / **14,146 tok/s** | 2,048-row step |
-| Prefill `32K` | **13,097 tok/s** | First token in `2.5 s` |
-| Prefill `128K` | **9,097 tok/s** | `131K` tokens in `14.4 s` |
-| Decode `c1` (reasoning & code, 3 runs) | **349 / 352 / 353 tok/s** | First token `17 ms` |
-| Decode `c8` (8 concurrent chats, 3 runs) | **191 / 221 / 235 tok/s per chat** | Median per chat across 8 streams (`~1,768` tok/s sum) |
-| Decode by workload regime (`c1`) | No drafts: `~60` · Random prose: `135–157` · Code/math: `~350` · Context edit: **1,279 tok/s** | Speculative verification preserves target distribution |
-| Shared KV pool capacity | **742,176 positions** | 8 slots sharing one pool (`689,856` positions at 12 slots) |
+Tokens per second for one request: the newest [VokBench](https://bench.vok.sh/models/qwen3.8-27b) run of each GPU on 2026-12-31. Each number opens its run, with the command, the version and the machine.
 
-### Reproduce
+Add your card: start the server, then run `vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --submit` (once before it: `vok bench login`), or submit from `http://127.0.0.1:8000/monitor`.
 
-The table above reflects internal suite runs prior to VokBench; benchmark standard workloads on your own hardware with:
-
-```sh
-vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --suite full --concs 1,4,8
-```
+<!-- /speed -->
 
 ## Precision, Quality & Limitations
 
@@ -126,22 +140,6 @@ Nearly all KL divergence comes from W4A4 activation rounding (typical of FP4 act
 - **Blackwell required for peak NVFP4 speed:** Hardware FP4 Tensor Core GEMM and FP4 Flash Attention (`--kv nv4`) require NVIDIA Blackwell (`sm_120`/`sm_121`). On RTX 4090/3090/AMD/Apple GPUs, pass `--kv 4` or `--kv 8`.
 - **Single-GPU context ceiling:** One 32 GB card holds `~742K` NVFP4 KV positions; a full 1M context requires multi-GPU sharding (`--device gpu:0,1`).
 - **Strict precision & BF16 baseline:** Pass `--exact` for FP32 accumulation. An independent BF16-vs-NVFP4 MMLU/PPL delta has not been published yet.
-
-## Supported Hardware & OS
-
-Legend: **✓ Verified** (benchmarked end-to-end on physical hardware) · **△ Preview / Partial** · **— Unsupported**.
-
-| OS / Platform | Status | Notes |
-| --- | :---: | --- |
-| **Linux x86-64** (`glibc 2.27+`) | **✓** | Primary verified platform (RTX 5090 CUDA). |
-| **Linux ARM64 (`aarch64`)** | **△** | Native binary via `vok.sh/install` (`sm_121` support); untested on this checkpoint. |
-| **Linux x86-64 (Alpine / `musl`)** | **△** | Static CLI & CPU inference run natively; vendor GPU drivers require `glibc`. |
-| **macOS Apple Silicon (`arm64`)** | **△** | Native Metal preview; 27B throughput not yet benchmarked. |
-| **macOS Intel (`x86_64`)** | **△** | CLI & CPU fallback only. |
-| **Windows x64** | **△** | Native preview (`install.ps1`); CUDA/HIP loaders shipped, untested on this checkpoint. |
-| **Windows ARM64** | **—** | No native binary (`install.ps1` falls back to x64 emulation). |
-
-**GPU Backends:** **✓** NVIDIA Blackwell (`sm_120` RTX 5090). **△** B200/RTX PRO 6000, Ada (`sm_89`), Hopper/Ampere (`sm_90`/`80`/`86`), Turing (`sm_75`), AMD ROCm/HIP (`gfx11xx`/`gfx12xx`/`gfx90a`+), Apple Metal, multi-GPU (`--device gpu:0,1`), CPU fallback. **—** Intel Arc, Vulkan, SYCL, WebGPU. Report `△` issues at [github.com/vok-sh/vok/issues](https://github.com/vok-sh/vok/issues) with `vok doctor` output.
 
 ## Files, Provenance & Verification
 

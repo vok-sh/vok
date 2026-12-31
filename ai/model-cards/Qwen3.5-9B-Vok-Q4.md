@@ -31,6 +31,13 @@ tags:
 
 Pre-converted multimodal Vok 4-bit codebook package of [`Qwen/Qwen3.5-9B`](https://huggingface.co/Qwen/Qwen3.5-9B) (24 Gated DeltaNet layers, 8 full-attention layers, native Multi-Token Prediction speculative head, and vision tower). Shrinks the `~19 GB` upstream BF16 checkpoint by 2.6× to `7.43 GB` so weights plus `120K+` 4-bit KV cache positions fit inside an 8 GB consumer GPU.
 
+<!-- vokbench -->
+**Run it:** `vok serve vok-sh/Qwen3.5-9B-Vok-Q4` · **[Will it run on my GPU? Very likely.](#supported-hardware--os)**
+
+**[VokBench](https://bench.vok.sh/llm)** has no run of this model yet: [be the first](https://bench.vok.sh/submit)
+
+<!-- /vokbench -->
+
 > **Format & Compatibility:** Branches [`cb4`](https://huggingface.co/vok-sh/Qwen3.5-9B-Vok-Q4/tree/cb4) (`main`, identical weights). Run with `vok serve vok-sh/Qwen3.5-9B-Vok-Q4`. Uses the [Vok safetensors layout](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format) (`quant_method: gizstack` in published `config.json`; fresh `vok convert` writes `vok`). Not directly loadable by `transformers`, `vLLM`, `SGLang`, or `llama.cpp`.
 
 ## At a Glance
@@ -81,44 +88,37 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 
 Supported endpoints: OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`), native Anthropic (`/v1/messages`; configure Claude Code via `vok connect claude`), MCP (`/mcp`), localhost `/monitor`, and VRAM release (`POST /v1/sleep` / `/v1/wake` on Linux CUDA, `/api/models/unload` on any OS).
 
+## Supported Hardware & OS
+
+<!-- hardware -->
+**It very likely runs on your GPU.** The same GPU code serves all these cards. [VokBench](https://bench.vok.sh/llm) shows the ones with a recorded run. We cannot own each of the others, so please try yours:
+
+- **NVIDIA:** RTX 50 (RTX 5090, 5080, 5070 Ti, 5070, 5060 Ti), RTX 40 (RTX 4090, 4080, 4070, 4060), RTX 30 (RTX 3090, 3080, 3070, 3060), RTX 20, GTX 16 and GTX 10 (GTX 1080 Ti), RTX PRO 6000, DGX Spark, A100, H100, H200, B200
+- **AMD:** RX 9000 (RX 9070 XT), RX 7000 (RX 7900 XTX), RX 6000 (RX 6800), Strix Halo, Instinct MI300X
+- **Apple:** M1 to M5, also Pro, Max and Ultra (M3 Max, M4 Pro)
+
+Vok runs on Linux, Windows x64 and macOS. Use a recent driver (AMD: ROCm on Linux, the HIP SDK on Windows). `vok llm devices` shows the GPUs that Vok sees. The memory of your card decides which model fits; RTX 20, GTX and RX 6000 cards are slower. With no GPU, most models run on the CPU.
+
+**It does not work?** [Open an issue](https://github.com/vok-sh/vok/issues/new?template=bug.yml) with the output of `vok doctor` and `vok llm devices`. We want to fix it.
+
+**Not yet:** Intel Arc ([follow the issue](https://github.com/vok-sh/vok/issues/14)) and Windows on ARM. Alpine Linux and Intel Macs use the CPU only.
+
+<!-- /hardware -->
+
 ## Benchmarks
 
-**Status:** Dedicated end-to-end throughput runs for `Qwen3.5-9B-Vok-Q4` itself have not been published yet.
+<!-- speed -->
+No VokBench run of this model yet. Add your card: start the server, then run `vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --submit` (once before it: `vok bench login`), or submit from `http://127.0.0.1:8000/monitor`.
 
-For hardware sizing only, `Qwen3.5-9B-Vok-Q4` has identical `Qwen3_5ForConditionalGeneration` tensor shapes (`6,510,158,272` B `model.safetensors`, `912,053,704` B `visual.safetensors`, 24 DeltaNet + 8 Attention + 1 MTP layer) to [`vok-sh/Ornith-1.5-9B-Vok-Q4`](https://huggingface.co/vok-sh/Ornith-1.5-9B-Vok-Q4). Shape-determined figures measured on that identical architecture (prefill, non-speculative `--drafts 0` step speed, and VRAM/KV capacity):
+<!-- /speed -->
 
-| Hardware *(shape-matched reference, NOT directly measured on Qwen3.5-9B)* | Setup | No-Draft Decode (`--drafts 0`) | 1K Prefill | KV Capacity in VRAM |
-| --- | --- | ---: | ---: | ---: |
-| **8 GB NVIDIA RTX 4060 Laptop (`sm_89`)** | `--slots 4 --context 65536 --kv 4` | `51 tok/s` | `1,532 tok/s` | `118K–122.5K` positions (`1.47 GB` VRAM free) |
-| **AMD Radeon 8060S (Strix Halo `gfx1151`)** | `--slots 4 --context 32768 --kv 4` | `~48 tok/s` | `886–895 tok/s` | Full UMA context |
-
-Effective speculative decode speed with native MTP depends on Qwen3.5-9B's own token acceptance rate and cannot be extrapolated from another fine-tune without running it. Benchmark your own hardware directly with:
-
-```sh
-vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --suite full --concs 1,2,4
-```
+This model has the same architecture and tensor shapes as [`vok-sh/Ornith-1.5-9B-Vok-Q4`](https://huggingface.co/vok-sh/Ornith-1.5-9B-Vok-Q4), which runs on an 8 GB RTX 4060 Laptop.
 
 ## Precision, Quality & Limitations
 
 - **Quantization format:** Hadamard 4-bit codebook (`cb4`) linear weights + 6-bit LM head reduce memory by `~2.6×` versus BF16. No formal KL divergence, perplexity, or MMLU delta against upstream BF16 `Qwen/Qwen3.5-9B` has been published yet; pass `--exact` for FP32 accumulation.
 - **8 GB VRAM headroom:** When sharing an 8 GB GPU with a desktop display compositor, keep `--kv 4 --rows 512` to preserve `~1.4 GB` free VRAM for the OS.
 - **Drafting:** Logit-shaping options (`response_format`, penalties, `logit_bias`, `logprobs`) run without speculative drafts.
-
-## Supported Hardware & OS
-
-Legend: **✓ Verified** (directly benchmarked on this checkpoint) · **△ Preview / Partial** (code path shipped; identical 9B architecture verified on Linux CUDA/ROCm, direct `Qwen3.5-9B-Vok-Q4` runs pending) · **— Unsupported**.
-
-| OS / Platform | Status | Notes |
-| --- | :---: | --- |
-| **Linux x86-64** (`glibc 2.27+`) | **△** | Primary platform; identical 9B DeltaNet architecture verified on RTX 4060M & Strix Halo, dedicated `Qwen3.5-9B` runs pending. |
-| **Linux ARM64 (`aarch64`)** | **△** | Native binary via `vok.sh/install` (`sm_121` support); active preview. |
-| **Linux x86-64 (Alpine / `musl`)** | **△** | Static CLI & CPU inference run natively; vendor GPU drivers require `glibc`. |
-| **macOS Apple Silicon (`arm64`)** | **△** | Native Metal preview; 9B throughput not yet benchmarked. |
-| **macOS Intel (`x86_64`)** | **△** | CLI & CPU fallback only. |
-| **Windows x64** | **△** | Native preview (`install.ps1`); CUDA/HIP loaders shipped. |
-| **Windows ARM64** | **—** | No native binary (`install.ps1` falls back to x64 emulation). |
-
-**GPU Backends:** **△** NVIDIA Blackwell/Ada/Hopper/Ampere/Turing, AMD ROCm/HIP (`gfx11xx`/`gfx12xx`/`gfx90a`+), Apple Metal, multi-GPU, CPU fallback (same 9B DeltaNet kernel path verified on RTX 4060M `sm_89` and Strix Halo `gfx1151`). **—** Intel Arc, Vulkan, SYCL, WebGPU. Report issues at [github.com/vok-sh/vok/issues](https://github.com/vok-sh/vok/issues) with `vok doctor` output.
 
 ## Files, Provenance & Verification
 

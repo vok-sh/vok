@@ -20,9 +20,9 @@ All 12 model cards follow one dry, zero-emoji engineering specification:
 2. **Summary & Format Lock-In Callout:** Exact architecture, parameter count, modality/omissions, branch list, and non-compatibility caveat.
 3. **At a Glance:** Download size (decimal GB + binary GiB), VRAM/RAM requirement, quantization details, drafter, modality, minimum semver (`vok >= 0.4.6`), and license.
 4. **Quick Start:** Native Linux/macOS/Windows install (`vok.sh/install`, `vok.sh/install.ps1`, offline SHA-256 archives), hardware preset table using canonical top-level CLI (`vok serve`, `vok chat`, `vok pull`, `vok convert`, `vok connect`, `--device gpu:0,1` for sharding), and minimal API request.
-5. **Benchmarks:** Final measured results for that model only (no historical diff columns, no inline CSV dumps, no unrelated cross-model promo tables, no unverified proxy claims).
-6. **Precision, Quality & Limitations:** Quantization mechanics, measured fidelity (or explicit statement when absent), and honest hardware/runtime limits.
-7. **Supported Hardware & OS:** Synchronized OS matrix (`✓` Linux x86-64, or `△` when direct checkpoint runs are pending; `△` Linux ARM64, Alpine/musl CPU-only, macOS Apple Silicon, macOS Intel CPU, Windows x64; `—` Windows ARM64) + model-specific GPU verification.
+5. **Supported Hardware & OS:** right after Quick Start, only the `hardware` part: the text of [`hardware.md`](hardware.md), the same in each card and page. Change it there and run `vok tools/ai/cards.vok write`. A card has no table of verified and untested cards: a card that nobody measured very likely works, and says so.
+6. **Benchmarks:** the `vokbench` and `speed` parts, which `vok tools/ai/cards.vok speed` writes from VokBench (the newest run of each GPU), and the live chart where vok.sh has one. No speed written by hand, but for a model that VokBench does not have yet.
+7. **Precision, Quality & Limitations:** Quantization mechanics, measured fidelity (or explicit statement when absent), and honest hardware/runtime limits.
 8. **Files, Provenance & Verification:** File table, `sha256sum -c SHA256SUMS.txt`, Apache-2.0 open-source & security policy (`vok.sh/security`), honest offline verification (`VOK_NO_UPDATE_CHECK=1 strace -f -e trace=connect ...` disclosing the once-per-24h interactive update check), license/independence, and BibTeX citation.
 
 ## Repositories

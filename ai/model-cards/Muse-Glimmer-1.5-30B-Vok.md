@@ -28,6 +28,13 @@ tags:
 
 Pre-converted **text-only** Vok package of Meta's 30B decoder ([`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)) bundled with its DFlash-2 block speculative drafter ([`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant)).
 
+<!-- vokbench -->
+**Run it:** `vok serve vok-sh/Muse-Glimmer-1.5-30B-Vok` · **[Will it run on my GPU? Very likely.](#supported-hardware--os)**
+
+**[Speed on your GPU: VokBench](https://bench.vok.sh/models/muse-glimmer-1.5-30b)**: RTX 5090 [191.3](https://bench.vok.sh/runs/run-01a2c11c7708a0f44616) tokens per second for one chat (Vok 0.6.6, 2026-12-29)
+
+<!-- /vokbench -->
+
 > **Format & Compatibility:** Branches [`fp4`](https://huggingface.co/vok-sh/Muse-Glimmer-1.5-30B-Vok/tree/fp4) (`main`, identical weights). Run with `vok serve vok-sh/Muse-Glimmer-1.5-30B-Vok`. Uses the [Vok safetensors layout](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format) (`quant_method: gizstack` in this package's `config.json`; fresh `vok convert` writes `vok`). Not directly loadable by `transformers`, `vLLM`, `SGLang`, or `llama.cpp`.
 
 ## At a Glance
@@ -79,45 +86,37 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 
 Omit `reasoning_effort` (or pass `"none"`) for direct answers, or pass `"low"` / `"medium"` / `"high"` / `"xhigh"` to receive reasoning separated into `message.reasoning_content` (and `delta.reasoning_content` over SSE). Supported endpoints: OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`), native Anthropic (`/v1/messages`, configure Claude Code via `vok connect claude`), MCP (`/mcp`), localhost `/monitor`, and Linux CUDA VRAM sleep/wake (`POST /v1/sleep`, `/v1/wake`).
 
+## Supported Hardware & OS
+
+<!-- hardware -->
+**It very likely runs on your GPU.** The same GPU code serves all these cards. [VokBench](https://bench.vok.sh/llm) shows the ones with a recorded run. We cannot own each of the others, so please try yours:
+
+- **NVIDIA:** RTX 50 (RTX 5090, 5080, 5070 Ti, 5070, 5060 Ti), RTX 40 (RTX 4090, 4080, 4070, 4060), RTX 30 (RTX 3090, 3080, 3070, 3060), RTX 20, GTX 16 and GTX 10 (GTX 1080 Ti), RTX PRO 6000, DGX Spark, A100, H100, H200, B200
+- **AMD:** RX 9000 (RX 9070 XT), RX 7000 (RX 7900 XTX), RX 6000 (RX 6800), Strix Halo, Instinct MI300X
+- **Apple:** M1 to M5, also Pro, Max and Ultra (M3 Max, M4 Pro)
+
+Vok runs on Linux, Windows x64 and macOS. Use a recent driver (AMD: ROCm on Linux, the HIP SDK on Windows). `vok llm devices` shows the GPUs that Vok sees. The memory of your card decides which model fits; RTX 20, GTX and RX 6000 cards are slower. With no GPU, most models run on the CPU.
+
+**It does not work?** [Open an issue](https://github.com/vok-sh/vok/issues/new?template=bug.yml) with the output of `vok doctor` and `vok llm devices`. We want to fix it.
+
+**Not yet:** Intel Arc ([follow the issue](https://github.com/vok-sh/vok/issues/14)) and Windows on ARM. Alpine Linux and Intel Macs use the CPU only.
+
+<!-- /hardware -->
+
 ## Benchmarks
 
-All results below are from the latest measured build (**Vok `fe3b08b94`**, 19 Dec 2026 UTC) on a single **RTX 5090 (32 GB, 600 W)** running self-reported [VokBench 0.2.0](https://github.com/vok-sh/vokbench/commit/a68fde95145e7fdd8ef939df53d52966563c7d29) suites over loopback HTTP with zero request errors and all functional gates passing (arithmetic, strict JSON schema, long-context needle retrieval).
+<!-- speed -->
+| GPU | One chat, prose | One chat, code | Measured |
+| --- | ---: | ---: | --- |
+| RTX 5090 | [191.3](https://bench.vok.sh/runs/run-01a2c11c7708a0f44616) | [413.6](https://bench.vok.sh/runs/run-01a2c11c770e0f7617b9) | Vok 0.6.6, 2026-12-29 |
 
-**Summary (apples-to-apples 8-bit KV: Vok KV8 vs vLLM FP8 KV):** Vok KV8 returned the first token faster on all 10 workloads and led on 7 of 10 throughput measures — including `solo-code` (**503.9** vs `483.6` tok/s, +4.2%), `prefill-16k` (**13,080.3** vs `9,690.5` tok/s, +35.0%), and `parallel-32x` (**1,992.7** vs `1,064.7` tok/s, +87.2%, finishing 8,192 tokens in `4.11 s` vs `7.69 s`). vLLM led on `solo-prose`, `solo-json` (`537.9` vs `503.9`), and `parallel-4x`. With **Vok KV16**, `solo-json` reached **644.8 tok/s** (+19.9% vs vLLM) while `solo-code` measured `385.7 tok/s`.
+Tokens per second for one request: the newest [VokBench](https://bench.vok.sh/models/muse-glimmer-1.5-30b) run of each GPU on 2026-12-31. Each number opens its run, with the command, the version and the machine.
 
-### Full Suite (`VokBench 0.2.0`, 1× RTX 5090 600 W)
+Add your card: start the server, then run `vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --submit` (once before it: `vok bench login`), or submit from `http://127.0.0.1:8000/monitor`.
 
-Each cell shows **tokens/s / TTFT (ms)**. Prefill rows report fresh input tokens/s; concurrent rows report aggregate output tokens/s and median TTFT. Each link opens the full VokBench run record.
+<!-- /speed -->
 
-| Workload | Vok KV8 *(default)* | Vok KV16 | vLLM 0.35.0 FP8 KV |
-| --- | ---: | ---: | ---: |
-| `solo-conv` | [136.5](https://bench.vok.sh/runs/run-01a290295885a04e6578) / 26 | [123.5](https://bench.vok.sh/runs/run-01a2902a45557c926f2b) / 26 | [128.7](https://bench.vok.sh/runs/run-01a28f83e1bed6731cc1) / 45 |
-| `solo-prose` | [138.2](https://bench.vok.sh/runs/run-01a290295886031d3a08) / 19 | [152.4](https://bench.vok.sh/runs/run-01a2902a4556557c503b) / 18 | [141.5](https://bench.vok.sh/runs/run-01a28f83e1c008cf3336) / 47 |
-| `solo-code` | [503.9](https://bench.vok.sh/runs/run-01a2902958879030307b) / 19 | [385.7](https://bench.vok.sh/runs/run-01a2902a455797cca687) / 19 | [483.6](https://bench.vok.sh/runs/run-01a28f83e1c1fcabd236) / 47 |
-| `solo-json` | [503.9](https://bench.vok.sh/runs/run-01a290295888661898ea) / 26 | [644.8](https://bench.vok.sh/runs/run-01a2902a4558a6d2c486) / 26 | [537.9](https://bench.vok.sh/runs/run-01a28f83e1c2af69ef70) / 47 |
-| `prefill-2k` | [15,372](https://bench.vok.sh/runs/run-01a2902958898fb7e0cf) / 164 | [15,372](https://bench.vok.sh/runs/run-01a2902a4559a49f82ec) / 164 | [10,087.6](https://bench.vok.sh/runs/run-01a28f83e1c32cf7becf) / 251 |
-| `prefill-16k` | [13,080.3](https://bench.vok.sh/runs/run-01a29029588a0a78d972) / 1,469 | [12,835.7](https://bench.vok.sh/runs/run-01a2902a455ad48091b7) / 1,497 | [9,690.5](https://bench.vok.sh/runs/run-01a28f83e1c4351037f6) / 1,984 |
-| `parallel-4x` | [537.5](https://bench.vok.sh/runs/run-01a29029588b6283fc41) / 50 | [540.7](https://bench.vok.sh/runs/run-01a2902a455c343e29be) / 30 | [546.1](https://bench.vok.sh/runs/run-01a28f83e1c56274d596) / 118 |
-| `parallel-8x` | [877.5](https://bench.vok.sh/runs/run-01a29029588b836e846d) / 58 | [920.0](https://bench.vok.sh/runs/run-01a2902a455dd5d94741) / 58 | [735.4](https://bench.vok.sh/runs/run-01a28f83e1c719f2cea8) / 180 |
-| `parallel-16x` | [1,470.2](https://bench.vok.sh/runs/run-01a29029588cdb21b061) / 125 | [1,358.1](https://bench.vok.sh/runs/run-01a2902a455ebe43e7f2) / 123 | [938.8](https://bench.vok.sh/runs/run-01a28f83e1c8d3706b1d) / 321 |
-| `parallel-32x` | [1,992.7](https://bench.vok.sh/runs/run-01a29029588d72908265) / 191 | [1,998.0](https://bench.vok.sh/runs/run-01a2902a455f8d90a7a0) / 196 | [1,064.7](https://bench.vok.sh/runs/run-01a28f83e1c80ae8c9af) / 589 |
-
-### Concurrent Polyglot Coding (`parallel-24x`, 512-token cap)
-
-| Workload | Vok KV8 | Vok KV16 |
-| --- | ---: | ---: |
-| `parallel-24x` (24 distinct coding requests; vLLM suite did not include this workload) | [3,069.7](https://bench.vok.sh/runs/run-01a290298d8a96c74359) / 196 ms | [3,226.9](https://bench.vok.sh/runs/run-01a2902a5353c11f5bfa) / 195 ms |
-
-### Test Conditions & Reproduction
-
-- **Hardware & OS:** 1× NVIDIA GeForce RTX 5090 (32,607 MiB, factory 600 W limit), AMD Ryzen 9 9950X, Ubuntu 24.04.1, NVIDIA driver `620.85.02`. Startup and first-use tuning excluded; each column is a single full run.
-- **Vok:** Commit [`fe3b08b94`](https://github.com/vok-sh/vok/commit/fe3b08b94d5d7647337362a42d7ed5107d71f762) (included in `v0.4.6+`) serving [this package (`c1cc898a`)](https://huggingface.co/vok-sh/Muse-Glimmer-1.5-30B-Vok/tree/c1cc898ad64f557ef240d21a2088a77f253ab174) with `--slots 32 --context 32768 --rows 1024 --prefix off --draft block --drafts 127` and `--kv 8` (`455,200` KV positions) or `--kv 16` (`241,824` KV positions).
-- **vLLM:** `0.35.0` with [PR 75696](https://github.com/vllm-project/vllm/pull/75696/commits/9a768a06047ee64ea7c9b8598d4f3c67e3174162), Meta's official NVFP4 target and [NVFP4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant/tree/29586efd3008f8df8f0c6fd573ec283e3cd85e43) (15 speculative tokens), FP8 KV (`559,124` reported positions), `--language-model-only --gpu-memory-utilization 0.94 --no-enable-prefix-caching --max-num-seqs 32 --max-model-len 32768`, direct-answer template suffix `<|start|>assistant to=user<|message|>`. Weights and chat templates differ slightly (182 vs 193 input tokens on `solo-code`), so this compares complete serving stacks.
-
-```sh
-vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --suite full --concs 4,8,16,32 --no-thinking
-vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --suite swarm --prompt-set polyglot --concs 24 --max-tokens 512 --no-thinking
-```
+Runs of other engines on the same GPU, with their commands, are on the same [VokBench page](https://bench.vok.sh/models/muse-glimmer-1.5-30b).
 
 ## Precision, Quality & Limitations
 
@@ -163,22 +162,6 @@ All four runs passed both JSON tasks and failed the lipogram ("avoid the letter 
 - **No BF16-vs-FP4 benchmark suite yet:** Precision checks above compare KV bit-widths and fast vs `--exact` on the converted FP4 weights; full MMLU/perplexity deltas against the upstream BF16 checkpoint have not been published.
 - **Text-only:** Vision tower and multimodal projector are omitted.
 - **Logit-shaping disables drafting:** Options such as `response_format` grammar, penalties, `logit_bias`, and `logprobs` run without speculative drafts.
-
-## Supported Hardware & OS
-
-Legend: **✓ Verified** (tested end-to-end on physical hardware) · **△ Preview / Partial** (code path shipped, not verified on all cards/OSes for this checkpoint) · **— Unsupported**.
-
-| OS / Platform | Status | Notes |
-| --- | :---: | --- |
-| **Linux x86-64** (`glibc 2.27+`) | **✓** | Primary verified platform (RTX 5090 CUDA). |
-| **Linux ARM64 (`aarch64`)** | **△** | Native binary via `vok.sh/install` (`sm_121` support); untested on this checkpoint. |
-| **Linux x86-64 (Alpine / `musl`)** | **△** | Static CLI and CPU inference run natively; vendor GPU drivers require `glibc`. |
-| **macOS Apple Silicon (`arm64`)** | **△** | Native Metal preview; untested on this 30B checkpoint. |
-| **macOS Intel (`x86_64`)** | **△** | CLI & CPU fallback only (Metal targets Apple Silicon). |
-| **Windows x64** | **△** | Native preview (`install.ps1`); CUDA/HIP loaders shipped, untested on this checkpoint. |
-| **Windows ARM64** | **—** | No native binary (`install.ps1` falls back to x64 emulation). |
-
-**GPU Backends:** **✓** NVIDIA Blackwell (`sm_120` RTX 5090). **△** Blackwell B200/RTX PRO 6000/GB10, Ada (`sm_89`: 24 GB+ RTX 4090), Hopper/Ampere (`sm_90`/`80`/`86`), AMD ROCm/HIP (`gfx11xx`/`gfx12xx`/`gfx90a`+), Apple Metal, CPU fallback. **—** Intel Arc, Vulkan, SYCL, WebGPU. Report `△` issues at [github.com/vok-sh/vok/issues](https://github.com/vok-sh/vok/issues) with `vok doctor` output.
 
 ## Files, Provenance & Verification
 

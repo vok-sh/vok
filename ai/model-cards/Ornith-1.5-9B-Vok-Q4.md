@@ -32,6 +32,13 @@ tags:
 
 Pre-converted multimodal Vok 4-bit codebook package of [`ornith-ai/Ornith-1.5-9B`](https://huggingface.co/ornith-ai/Ornith-1.5-9B) (9B hybrid DeltaNet coding-agent model + 6-bit LM head + native MTP speculative head + vision tower). Fits inside an **8 GB consumer GPU** alongside `118K–122.5K` 4-bit KV cache positions with zero conversion on download.
 
+<!-- vokbench -->
+**Run it:** `vok serve vok-sh/Ornith-1.5-9B-Vok-Q4` · **[Will it run on my GPU? Very likely.](#supported-hardware--os)**
+
+**[VokBench](https://bench.vok.sh/llm)** has no run of this model yet: [be the first](https://bench.vok.sh/submit)
+
+<!-- /vokbench -->
+
 > **Format & Compatibility:** Branches [`cb4`](https://huggingface.co/vok-sh/Ornith-1.5-9B-Vok-Q4/tree/cb4) (`main`, identical weights). Run with `vok serve vok-sh/Ornith-1.5-9B-Vok-Q4`. Uses the [Vok safetensors layout](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format) (`quant_method: gizstack` in published `config.json`; fresh `vok convert` writes `vok`). Not directly loadable by `transformers`, `vLLM`, `SGLang`, or `llama.cpp`.
 
 ## At a Glance
@@ -66,9 +73,9 @@ Offline SHA-256-verified release archives are published at [vok.sh/packages](htt
 
 | Hardware | Command | Notes |
 | --- | --- | --- |
-| **8 GB NVIDIA (RTX 4060 / 3060 Ti / 4070M)** *(verified)* | `vok serve vok-sh/Ornith-1.5-9B-Vok-Q4 --port 8000 --slots 4 --context 65536 --kv 4 --rows 512` | Fits `~118K` 4-bit KV with `~1.4 GB` VRAM free for OS |
+| **8 GB NVIDIA (RTX 4060 / 3060 Ti / 4070M)** | `vok serve vok-sh/Ornith-1.5-9B-Vok-Q4 --port 8000 --slots 4 --context 65536 --kv 4 --rows 512` | Fits `~118K` 4-bit KV with `~1.4 GB` VRAM free for OS |
 | **12–24 GB+ NVIDIA** | `vok serve vok-sh/Ornith-1.5-9B-Vok-Q4 --port 8000 --slots 16 --context 131072 --kv 8` | Higher concurrency & 8-bit KV |
-| **AMD ROCm / HIP (Strix Halo)** *(verified)* | `vok serve vok-sh/Ornith-1.5-9B-Vok-Q4 --port 8000 --slots 4 --context 32768 --kv 4` | `48.0 tok/s` greedy decode, `886–895 tok/s` 1K prefill |
+| **AMD ROCm / HIP (Strix Halo)** | `vok serve vok-sh/Ornith-1.5-9B-Vok-Q4 --port 8000 --slots 4 --context 32768 --kv 4` | Shared memory, ROCm |
 
 Pre-download without serving via `vok pull vok-sh/Ornith-1.5-9B-Vok-Q4`. Interactive CLI chat: `vok chat vok-sh/Ornith-1.5-9B-Vok-Q4`.
 
@@ -82,57 +89,43 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 
 Supported endpoints: OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`), native Anthropic (`/v1/messages`; configure Claude Code via `vok connect claude --url http://127.0.0.1:8000 --write --verify`), MCP (`/mcp`), localhost `/monitor`, and VRAM release (`POST /v1/sleep` / `/v1/wake` on Linux CUDA, `/api/models/unload` on any OS).
 
+## Supported Hardware & OS
+
+<!-- hardware -->
+**It very likely runs on your GPU.** The same GPU code serves all these cards. [VokBench](https://bench.vok.sh/llm) shows the ones with a recorded run. We cannot own each of the others, so please try yours:
+
+- **NVIDIA:** RTX 50 (RTX 5090, 5080, 5070 Ti, 5070, 5060 Ti), RTX 40 (RTX 4090, 4080, 4070, 4060), RTX 30 (RTX 3090, 3080, 3070, 3060), RTX 20, GTX 16 and GTX 10 (GTX 1080 Ti), RTX PRO 6000, DGX Spark, A100, H100, H200, B200
+- **AMD:** RX 9000 (RX 9070 XT), RX 7000 (RX 7900 XTX), RX 6000 (RX 6800), Strix Halo, Instinct MI300X
+- **Apple:** M1 to M5, also Pro, Max and Ultra (M3 Max, M4 Pro)
+
+Vok runs on Linux, Windows x64 and macOS. Use a recent driver (AMD: ROCm on Linux, the HIP SDK on Windows). `vok llm devices` shows the GPUs that Vok sees. The memory of your card decides which model fits; RTX 20, GTX and RX 6000 cards are slower. With no GPU, most models run on the CPU.
+
+**It does not work?** [Open an issue](https://github.com/vok-sh/vok/issues/new?template=bug.yml) with the output of `vok doctor` and `vok llm devices`. We want to fix it.
+
+**Not yet:** Intel Arc ([follow the issue](https://github.com/vok-sh/vok/issues/14)) and Windows on ARM. Alpine Linux and Intel Macs use the CPU only.
+
+<!-- /hardware -->
+
 ## Benchmarks
 
-Direct empirical measurements on Vok (`temperature=0`). The RTX 4060 Laptop ran with a live desktop compositor holding `0.8 GB` of its `8 GB` VRAM.
+<!-- speed -->
+No VokBench run of this model yet. Add your card: start the server, then run `vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --submit` (once before it: `vok bench login`), or submit from `http://127.0.0.1:8000/monitor`.
 
-### 1× NVIDIA RTX 4060 Laptop (8 GB, `sm_89`)
+<!-- /speed -->
 
-| Workload | Setup | Result |
+We measured these before VokBench, at one request, `temperature=0`:
+
+| GPU | Setup | Tokens per second |
 | --- | --- | ---: |
-| Single-stream decode (`speed` harness, native MTP 56% accept) | `--slots 4 --kv 4` | **193 tok/s** (3.8× vs `51 tok/s` `--drafts 0`) |
-| 2 concurrent streams (`speed` harness) | `--slots 4 --kv 4` | **359 tok/s** aggregate |
-| Prefill (`1,024` tokens; `--rows 2048 / 1024 / 512 / 256`) | `--kv 4` | **1,532 / 1,532 / 1,530 / 1,492 tok/s** |
-| Free VRAM remaining (`--rows 2048 / 512 / 256`) | `--kv 4` | `856 / 1,398 / 1,470 MiB` free |
-| Shared KV pool capacity (default / `--context 65536 --kv 4`) | `--slots 4 --kv 4` | **122.5K** / **118.1K positions** |
-| 6-turn coding agent (`1,500`-word tool outputs/turn, 1 / 2 agents) | `--slots 4 --context 65536 --kv 4` | **409 tok/s** / **314 tok/s** per answer (`3.3–3.6 s` later-turn TTFT, 0 OOM) |
-| MTP vs external DFlash comparison (mixed prompt set, batch 1 / batch 4) | `--kv 4` | **122 vs 90 tok/s** (b1) · **357 vs 162 tok/s** (b4) |
-
-*Note on MTP throughput range:* Speculative decode rate scales with prompt acceptance (`122 tok/s` on mixed prose/chat prompts, `193 tok/s` on structured code `speed` prompts, up to `409 tok/s` during repetitive multi-turn coding-agent edits).
-
-### AMD Radeon 8060S (Strix Halo `gfx1151`, ROCm / HIP)
-
-- Greedy single-stream decode: **48.0 tok/s** · 1K prefill: **886–895 tok/s**.
-
-### Reproduce
-
-The tables above reflect internal `speed` and coding-agent runs prior to VokBench; benchmark standard workloads on your own hardware with:
-
-```sh
-vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --suite full --concs 1,2,4
-```
+| RTX 4060 Laptop (8 GB) | `--slots 4 --kv 4`, mixed prompts, MTP | 122 |
+| RTX 4060 Laptop (8 GB) | `--slots 4 --kv 4 --drafts 0` | 51 |
+| AMD Strix Halo (Radeon 8060S) | `--slots 4 --kv 4` | 48 |
 
 ## Precision, Quality & Limitations
 
 - **Quantization fidelity status:** Upstream BF16 [`ornith-ai/Ornith-1.5-9B`](https://huggingface.co/ornith-ai/Ornith-1.5-9B) reports `70.6%` SWE-bench Verified and `47.0%` Terminal-Bench 2.1. Those upstream BF16 figures have **not** been re-evaluated on this 4-bit Hadamard codebook (`cb4`) / 6-bit LM head conversion, and no formal BF16-vs-CB4 perplexity or KL table is published yet. Pass `--exact` whenever FP32 accumulation is needed.
-- **Native MTP default:** Because built-in MTP outperformed an external DFlash drafter at both batch 1 (`122` vs `90 tok/s`) and batch 4 (`357` vs `162 tok/s`) with zero extra drafter VRAM, native MTP is enabled by default.
+- **Native MTP default:** Because built-in MTP outperformed an external DFlash drafter with one request and with four with zero extra drafter VRAM, native MTP is enabled by default.
 - **8 GB VRAM headroom:** Use `--kv 4 --rows 512` for `65K` multi-agent runs when sharing an 8 GB GPU with a desktop compositor (`~1.4 GB` free headroom).
-
-## Supported Hardware & OS
-
-Legend: **✓ Verified** (benchmarked end-to-end on physical hardware) · **△ Preview / Partial** · **— Unsupported**.
-
-| OS / Platform | Status | Notes |
-| --- | :---: | --- |
-| **Linux x86-64** (`glibc 2.27+`) | **✓** | Primary verified platform (RTX 4060M CUDA, Strix Halo ROCm). |
-| **Linux ARM64 (`aarch64`)** | **△** | Native binary via `vok.sh/install` (`sm_121` support); active preview. |
-| **Linux x86-64 (Alpine / `musl`)** | **△** | Static CLI & CPU inference run natively; vendor GPU drivers require `glibc`. |
-| **macOS Apple Silicon (`arm64`)** | **△** | Native Metal preview; 9B throughput not yet benchmarked. |
-| **macOS Intel (`x86_64`)** | **△** | CLI & CPU fallback only. |
-| **Windows x64** | **△** | Native preview (`install.ps1`); CUDA/HIP loaders shipped, untested on this checkpoint. |
-| **Windows ARM64** | **—** | No native binary (`install.ps1` falls back to x64 emulation). |
-
-**GPU Backends:** **✓** NVIDIA Ada (RTX 4060 Laptop 8 GB `sm_89`), AMD RDNA 3.5 (Strix Halo `gfx1151`). **△** Blackwell (`sm_100`–`sm_121`), Ada 16–24 GB cards, Hopper/Ampere/Turing, discrete RDNA 3/4/2/CDNA, Apple Metal, multi-GPU, CPU fallback. **—** Intel Arc, Vulkan, SYCL, WebGPU. Report `△` issues at [github.com/vok-sh/vok/issues](https://github.com/vok-sh/vok/issues) with `vok doctor` output.
 
 ## Files, Provenance & Verification
 

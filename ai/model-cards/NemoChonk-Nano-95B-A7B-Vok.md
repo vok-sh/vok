@@ -37,6 +37,13 @@ tags:
 
 Pre-converted **text-only** Vok package of Mistral's 95B total / 7B active hybrid Mistral 5 architecture ([`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)): 72 layers combining 32 Gated DeltaProduct (GDP, Householder order 3) recurrent layers, 8 Sparse NOPE MQA (SDSA, FP8 indexer) attention layers, 4 dense FFN layers, 28 shortcut 512-expert MXFP4 MoE layers (10 active routed experts + 1 shared expert), 3-stream Wide Residual connections, and a native Multi-Token Prediction (MTP, depth 3) layer.
 
+<!-- vokbench -->
+**Run it:** `vok serve vok-sh/NemoChonk-Nano-95B-A7B-Vok` · **[Will it run on my GPU? Very likely.](#supported-hardware--os)**
+
+**[Speed on your GPU: VokBench](https://bench.vok.sh/models/nemochonk-nano-95b-a7b-preview)**: RTX 5090 [126.9](https://bench.vok.sh/runs/lab-nemo-5090-20261223-vok-solo-prose) tokens per second for one chat (Vok 0.4.16, 2026-12-23)
+
+<!-- /vokbench -->
+
 > **Format & Compatibility:** Branches [`fp4`](https://huggingface.co/vok-sh/NemoChonk-Nano-95B-A7B-Vok/tree/fp4) (`main`, identical weights). Run with `vok serve vok-sh/NemoChonk-Nano-95B-A7B-Vok`. Uses the [Vok safetensors layout](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format) (`quant_method: vok` in `config.json`). Not directly loadable by `transformers`, `vLLM`, `SGLang`, or `llama.cpp`.
 
 ## At a Glance
@@ -87,33 +94,39 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 
 Supported endpoints: OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`), native Anthropic (`/v1/messages`, configure Claude Code via `vok connect claude`), MCP (`/mcp`), localhost `/monitor`, and VRAM release (`POST /v1/sleep` / `/v1/wake` on Linux CUDA, `/api/models/unload` on any OS).
 
+## Supported Hardware & OS
+
+<!-- hardware -->
+**It very likely runs on your GPU.** The same GPU code serves all these cards. [VokBench](https://bench.vok.sh/llm) shows the ones with a recorded run. We cannot own each of the others, so please try yours:
+
+- **NVIDIA:** RTX 50 (RTX 5090, 5080, 5070 Ti, 5070, 5060 Ti), RTX 40 (RTX 4090, 4080, 4070, 4060), RTX 30 (RTX 3090, 3080, 3070, 3060), RTX 20, GTX 16 and GTX 10 (GTX 1080 Ti), RTX PRO 6000, DGX Spark, A100, H100, H200, B200
+- **AMD:** RX 9000 (RX 9070 XT), RX 7000 (RX 7900 XTX), RX 6000 (RX 6800), Strix Halo, Instinct MI300X
+- **Apple:** M1 to M5, also Pro, Max and Ultra (M3 Max, M4 Pro)
+
+Vok runs on Linux, Windows x64 and macOS. Use a recent driver (AMD: ROCm on Linux, the HIP SDK on Windows). `vok llm devices` shows the GPUs that Vok sees. The memory of your card decides which model fits; RTX 20, GTX and RX 6000 cards are slower. With no GPU, most models run on the CPU.
+
+**It does not work?** [Open an issue](https://github.com/vok-sh/vok/issues/new?template=bug.yml) with the output of `vok doctor` and `vok llm devices`. We want to fix it.
+
+**Not yet:** Intel Arc ([follow the issue](https://github.com/vok-sh/vok/issues/14)) and Windows on ARM. Alpine Linux and Intel Macs use the CPU only.
+
+<!-- /hardware -->
+
 ## Benchmarks
 
-Self-reported VokBench `suite-v1` full suite on **Vok `0.4.15`** serving this package on a single **RTX 5090 (32 GB)** with automatic VRAM + pinned host-RAM MoE tiering (`240/512` hot experts/layer in VRAM, `45,696 MiB` pinned RAM, 1-way PCIe H2D cold-expert streaming), `--slots 32 --context 32768 --kv 8`, and native MTP enabled. All 3 correctness gates passed (`arithmetic`, `json-schema`, `niah`) with zero request errors on a warm server (`50 s` cold boot + warmup excluded).
+<!-- speed -->
+| GPU | One chat, prose | One chat, code | Measured |
+| --- | ---: | ---: | --- |
+| RTX 5090 | [126.9](https://bench.vok.sh/runs/lab-nemo-5090-20261223-vok-solo-prose) | [126.2](https://bench.vok.sh/runs/lab-nemo-5090-20261223-vok-solo-code) | Vok 0.4.16, 2026-12-23 |
 
-### Full Suite (`--slots 32 --context 32768 --kv 8`, 1× RTX 5090 + Pinned RAM)
+Tokens per second for one request: the newest [VokBench](https://bench.vok.sh/models/nemochonk-nano-95b-a7b-preview) run of each GPU on 2026-12-31. Each number opens its run, with the command, the version and the machine.
 
-| Workload | Input tokens | Output tokens | TTFT (mean / p50) | Throughput | Peak / Notes |
-| --- | ---: | ---: | ---: | ---: | --- |
-| `solo-conv` | 68 | 384 | 275 ms | **105.2 tok/s** | 3.92 s wall, 264 W |
-| `solo-prose` | 57 | 384 | 221 ms | **127.6 tok/s** | 3.22 s wall, 301 W |
-| `solo-code` | 54 | 384 | 218 ms | **123.7 tok/s** | 3.31 s wall, 291 W |
-| `solo-json` | 65 | 384 | 253 ms | **133.1 tok/s** | 3.13 s wall, 258 W |
-| `prefill-2k` | 2,454 | 64 | 1,506 ms *(warm 58 ms)* | **1,629.5 in tok/s** | 59.5 dec tok/s, 26× warm prefix speedup |
-| `prefill-16k` | 19,583 | 64 | 7,761 ms *(warm 162 ms)* | **2,259.4 in tok/s** | 43.2 dec tok/s, 48× warm prefix speedup |
-| `parallel-4x` | 54 | 1,024 | 358 ms / 358 ms | **209.8 agg tok/s** | 273.6 peak, 52.4 / req, 4/4 lanes |
-| `parallel-8x` | 50 | 2,048 | 732 ms / 732 ms | **315.4 agg tok/s** | 394.4 peak, 39.4 / req, 8/8 lanes |
-| `parallel-16x` | 50 | 4,096 | 721 ms / 721 ms | **337.5 agg tok/s** | 437.5 peak, 21.1 / req, 16/16 lanes |
-| `parallel-32x` | 50 | 8,192 | 857 ms / 912 ms | **439.3 agg tok/s** | **611.1 peak**, 13.7 / req, 32/32 lanes |
+Add your card: start the server, then run `vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --submit` (once before it: `vok bench login`), or submit from `http://127.0.0.1:8000/monitor`.
 
-### Test Conditions & Reproduction
+<!-- /speed -->
 
-- **Hardware & OS:** 1× NVIDIA GeForce RTX 5090 (`32,607 MiB`, `31,040 MiB` peak VRAM used), AMD EPYC 9B14 96-Core Processor, `773,509 MiB` host RAM, Ubuntu 24.04.1 LTS, NVIDIA driver `615.71.09`.
-- **Settings:** `vok serve /path/to/NemoChonk-Nano-95B-A7B-Vok --slots 32 --context 32768 --kv 8`, `VokBench suite-v1` (`--suite full --no-thinking`), `temperature=0`.
+[![Vok speed on each GPU, from verified VokBench runs](https://vok.sh/vokbench/nemochonk-nano-95b-a7b-preview.svg)](https://bench.vok.sh/models/nemochonk-nano-95b-a7b-preview)
 
-```sh
-vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --suite full --no-thinking
-```
+The RTX 5090 (32 GB) keeps a part of the experts in RAM.
 
 ## Precision, Quality & Limitations
 
@@ -123,22 +136,6 @@ vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --suite full --no-think
   - **Text-only:** Vision encoder weights are omitted from this package.
   - **Host RAM & PCIe requirement on 32 GB GPUs:** Single-GPU 32 GB tiered serving pins `45.7 GiB` of host RAM for 1-way H2D cold-expert streaming (64 GB+ system RAM and PCIe Gen4/Gen5 recommended). Systems with less than 64 GB host RAM should use a 64 GB+/96 GB GPU or multi-GPU sharding (`--device gpu:0,1`).
   - **Cold startup:** Loading 55.6 GB into VRAM + pinned RAM and warming GPU kernels takes ~50 s on RTX 5090.
-
-## Supported Hardware & OS
-
-Legend: **✓ Verified** (tested end-to-end on physical hardware) · **△ Preview / Partial** · **— Unsupported**.
-
-| OS / Platform | Status | Notes |
-| --- | :---: | --- |
-| **Linux x86-64** (`glibc 2.27+`) | **✓** | Primary verified platform (1× RTX 5090 + pinned host RAM). |
-| **Linux ARM64 (`aarch64`)** | **△** | Native binary via `vok.sh/install`; untested on this 55.6 GB checkpoint. |
-| **Linux x86-64 (Alpine / `musl`)** | **△** | Static CLI & CPU inference run natively; vendor GPU drivers require `glibc`. |
-| **macOS Apple Silicon (`arm64`)** | **△** | Native Metal preview; requires 64 GB+ unified memory, untested on this checkpoint. |
-| **macOS Intel (`x86_64`)** | **△** | CLI & CPU fallback only. |
-| **Windows x64** | **△** | Native preview (`install.ps1`); CUDA/HIP loaders shipped, untested on this checkpoint. |
-| **Windows ARM64** | **—** | No native binary (`install.ps1` falls back to x64 emulation). |
-
-**GPU Backends:** **✓** NVIDIA Blackwell (`sm_120` RTX 5090 tiered). **△** Blackwell B200/RTX PRO 6000/GB10, Ada (`sm_89`), Hopper/Ampere (`sm_90`/`80`/`86`), multi-GPU `--device gpu:0,1`, AMD ROCm/HIP, Apple Metal, CPU fallback. **—** Intel Arc, Vulkan, SYCL, WebGPU. Report `△` issues at [github.com/vok-sh/vok/issues](https://github.com/vok-sh/vok/issues) with `vok doctor` output.
 
 ## Files, Provenance & Verification
 

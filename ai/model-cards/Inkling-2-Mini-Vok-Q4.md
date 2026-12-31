@@ -33,6 +33,13 @@ tags:
 
 Pre-converted multimodal Vok 4-bit codebook package of [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (26.4B total / 3.4B active looped MoE, 48 layer visits, 23-layer ViT vision encoder) bundled with [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2). Shrinks the `~20.2 GB` mixed NVFP4/MXFP8/BF16 upstream checkpoint by 23% to `15.54 GB` with zero local conversion.
 
+<!-- vokbench -->
+**Run it:** `vok serve vok-sh/Inkling-2-Mini-Vok-Q4` · **[Will it run on my GPU? Very likely.](#supported-hardware--os)**
+
+**[VokBench](https://bench.vok.sh/llm)** has no run of this model yet: [be the first](https://bench.vok.sh/submit)
+
+<!-- /vokbench -->
+
 > **Format & Compatibility:** Branches [`cb4`](https://huggingface.co/vok-sh/Inkling-2-Mini-Vok-Q4/tree/cb4) (`main`, identical weights). Run with `vok serve vok-sh/Inkling-2-Mini-Vok-Q4`. Uses the [Vok safetensors layout](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format) (`quant_method: gizstack` in published `config.json`; fresh `vok convert` writes `vok`). Not directly loadable by `transformers`, `vLLM`, `SGLang`, or `llama.cpp`.
 
 ## At a Glance
@@ -67,9 +74,9 @@ Offline SHA-256-verified release archives are published at [vok.sh/packages](htt
 
 | Hardware | Command | Notes |
 | --- | --- | --- |
-| **24 GB+ NVIDIA (RTX 4090 / 5090)** *(verified on 4090)* | `vok serve vok-sh/Inkling-2-Mini-Vok-Q4 --port 8000 --slots 8 --context 65536` | Bundled DFlash-2 auto-enabled (`174–237 tok/s`) |
-| **AMD ROCm / HIP (Strix Halo 32+ GiB UMA)** *(verified)* | `vok serve vok-sh/Inkling-2-Mini-Vok-Q4 --port 8000 --slots 4 --context 32768 --kv 4` | `47.7 tok/s` (+60% vs raw upstream NVFP4) |
-| **16 GB NVIDIA (headless / preview)** | `vok serve vok-sh/Inkling-2-Mini-Vok-Q4 --port 8000 --slots 2 --context 16384 --kv 4 --reserve 0` | Tight fit; `--reserve 0` can OOM if a desktop compositor shares the GPU |
+| **24 GB+ NVIDIA (RTX 4090 / 5090)** | `vok serve vok-sh/Inkling-2-Mini-Vok-Q4 --port 8000 --slots 8 --context 65536` | Bundled DFlash-2 is on |
+| **AMD ROCm / HIP (Strix Halo 32+ GiB UMA)** | `vok serve vok-sh/Inkling-2-Mini-Vok-Q4 --port 8000 --slots 4 --context 32768 --kv 4` | Shared memory, ROCm |
+| **16 GB NVIDIA (no display on it)** | `vok serve vok-sh/Inkling-2-Mini-Vok-Q4 --port 8000 --slots 2 --context 16384 --kv 4 --reserve 0` | Tight fit; `--reserve 0` can OOM if a desktop compositor shares the GPU |
 
 Pre-download without serving via `vok pull vok-sh/Inkling-2-Mini-Vok-Q4`. Interactive CLI chat: `vok chat vok-sh/Inkling-2-Mini-Vok-Q4`.
 
@@ -83,35 +90,37 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 
 Supported endpoints: OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`), native Anthropic (`/v1/messages`; configure Claude Code via `vok connect claude`), MCP (`/mcp`), localhost `/monitor`, and VRAM release (`POST /v1/sleep` / `/v1/wake` on Linux CUDA, `/api/models/unload` on any OS).
 
+## Supported Hardware & OS
+
+<!-- hardware -->
+**It very likely runs on your GPU.** The same GPU code serves all these cards. [VokBench](https://bench.vok.sh/llm) shows the ones with a recorded run. We cannot own each of the others, so please try yours:
+
+- **NVIDIA:** RTX 50 (RTX 5090, 5080, 5070 Ti, 5070, 5060 Ti), RTX 40 (RTX 4090, 4080, 4070, 4060), RTX 30 (RTX 3090, 3080, 3070, 3060), RTX 20, GTX 16 and GTX 10 (GTX 1080 Ti), RTX PRO 6000, DGX Spark, A100, H100, H200, B200
+- **AMD:** RX 9000 (RX 9070 XT), RX 7000 (RX 7900 XTX), RX 6000 (RX 6800), Strix Halo, Instinct MI300X
+- **Apple:** M1 to M5, also Pro, Max and Ultra (M3 Max, M4 Pro)
+
+Vok runs on Linux, Windows x64 and macOS. Use a recent driver (AMD: ROCm on Linux, the HIP SDK on Windows). `vok llm devices` shows the GPUs that Vok sees. The memory of your card decides which model fits; RTX 20, GTX and RX 6000 cards are slower. With no GPU, most models run on the CPU.
+
+**It does not work?** [Open an issue](https://github.com/vok-sh/vok/issues/new?template=bug.yml) with the output of `vok doctor` and `vok llm devices`. We want to fix it.
+
+**Not yet:** Intel Arc ([follow the issue](https://github.com/vok-sh/vok/issues/14)) and Windows on ARM. Alpine Linux and Intel Macs use the CPU only.
+
+<!-- /hardware -->
+
 ## Benchmarks
 
-Direct empirical measurements on Vok (`temperature=0`, `reasoning_effort=medium`, 8-prompt suite on RTX 4090 and 4-prompt math/code/prose/Korean suite on Radeon 8060S).
+<!-- speed -->
+No VokBench run of this model yet. Add your card: start the server, then run `vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --submit` (once before it: `vok bench login`), or submit from `http://127.0.0.1:8000/monitor`.
 
-### 1× NVIDIA RTX 4090 (24 GB, `sm_89`)
+<!-- /speed -->
 
-| Measurement | Result | Notes |
-| --- | ---: | --- |
-| 1-row decode step (no-draft graph replay) | **6.63 ms** (`150 tok/s`) | Pure autoregressive (`--drafts 0`) |
-| Single-stream decode with DFlash-2 (8-prompt median) | **174 tok/s** | Code & math prompts reach **200–237 tok/s** |
-| DFlash-2 accepted tokens / 8-token block | Math **4.54** · Python **6.11** · English prose **2.50** · Korean **1.96** | Greedy, `effort=medium` |
-| Prefill throughput (needle @50% depth) | `4K` **1,235** · `8K` **2,250** · `16K` **3,088** · `32K` **2,843** · `64K` **2,342 tok/s** | Exact needle recall verified at 8K, 16K, 32K |
-| 8 concurrent streams (`--slots 8`, no-draft / DFlash-2) | **62 tok/s/req** (348–496 agg) / **53 tok/s/req** | Use `--drafts 0` for heavy multi-user batches |
+We measured these before VokBench, at one request, `temperature=0`, `reasoning_effort=medium`:
 
-### AMD Radeon 8060S (Strix Halo `gfx1151`, ROCm 7.2.1)
-
-| Measurement | Raw Upstream NVFP4 | Vok CB4 (no-draft) | Vok CB4 + DFlash-2 |
-| --- | ---: | ---: | ---: |
-| Single-stream decode (4-prompt avg) | 29.8 tok/s | 37.6–40.7 tok/s | **47.7 tok/s** (+60% vs raw NVFP4) |
-| Prefill (`1,024` tokens) | — | **862–882 tok/s** | **862–882 tok/s** |
-| Multi-turn cached TTFT (`249/262` cached) | — | — | **196 ms** |
-
-### Reproduce
-
-The tables above reflect internal suite runs prior to VokBench; benchmark standard workloads on your own hardware with:
-
-```sh
-vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --suite full --concs 1,4
-```
+| GPU | Setup | Tokens per second |
+| --- | --- | ---: |
+| RTX 4090 (24 GB) | DFlash-2, median of 8 prompts | 174 |
+| RTX 4090 (24 GB) | `--drafts 0` | 150 |
+| AMD Strix Halo (Radeon 8060S) | DFlash-2, mean of 4 prompts | 47.7 |
 
 ## Precision, Quality & Limitations
 
@@ -130,22 +139,6 @@ These are internal regression spot checks rather than a full public perplexity o
 - **MoE speculative batching trade-off:** Each token activates 8 of 128 experts, so drafting 8 tokens simultaneously activates `~39–52` unique experts on batch 1 (+16% to +71% speedup depending on domain), whereas at concurrency `>= 8` the extra expert reads make `--drafts 0` faster than DFlash-2.
 - **Recommended reasoning effort:** Use `reasoning_effort=medium` for agent/tool workloads (the upstream template defaults to `high`, which tends to over-think before tool calls).
 - **16 GB VRAM warning:** The 16 GB `--reserve 0` preset leaves almost no free VRAM for a desktop compositor; use a headless GPU or 24 GB+ VRAM for reliable multi-turn sessions.
-
-## Supported Hardware & OS
-
-Legend: **✓ Verified** (benchmarked end-to-end on physical hardware) · **△ Preview / Partial** · **— Unsupported**.
-
-| OS / Platform | Status | Notes |
-| --- | :---: | --- |
-| **Linux x86-64** (`glibc 2.27+`) | **✓** | Primary verified platform (RTX 4090 CUDA, Strix Halo ROCm). |
-| **Linux ARM64 (`aarch64`)** | **△** | Native binary via `vok.sh/install` (`sm_121` support); untested on this checkpoint. |
-| **Linux x86-64 (Alpine / `musl`)** | **△** | Static CLI & CPU inference run natively; vendor GPU drivers require `glibc`. |
-| **macOS Apple Silicon (`arm64`)** | **△** | Native Metal preview; not yet benchmarked on Inkling-2-Mini. |
-| **macOS Intel (`x86_64`)** | **△** | CLI & CPU fallback only. |
-| **Windows x64** | **△** | Native preview (`install.ps1`); CUDA/HIP loaders shipped, untested on this checkpoint. |
-| **Windows ARM64** | **—** | No native binary (`install.ps1` falls back to x64 emulation). |
-
-**GPU Backends:** **✓** NVIDIA Ada (RTX 4090 `sm_89`), AMD RDNA 3.5 (Strix Halo `gfx1151`). **△** Blackwell (`sm_100`–`sm_121`), Ada 16 GB cards, Hopper/Ampere/Turing, discrete RDNA 3/4/2/CDNA, Apple Metal, multi-GPU, CPU fallback. **—** Intel Arc, Vulkan, SYCL, WebGPU. Report `△` issues at [github.com/vok-sh/vok/issues](https://github.com/vok-sh/vok/issues) with `vok doctor` output.
 
 ## Files, Provenance & Verification
 
