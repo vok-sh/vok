@@ -119,6 +119,8 @@ Add your card: start the server, then run `vok bench run ai/endpoint -- --url ht
 
 <!-- /speed -->
 
+On an RTX 4090, the drafter makes answers faster for one or a few users (one chat of prose: [111](https://bench.vok.sh/runs/run-01a2ca7b033a5d419b5f) against [52](https://bench.vok.sh/runs/run-01a2ca9977176c1b9a87) tokens per second) but slower in total for many (32 users: [789](https://bench.vok.sh/runs/run-01a2ca7b034b072982bb) against [1,012](https://bench.vok.sh/runs/run-01a2ca99772f11117c94)), so add `--drafts 0` from about 16 users. Both with `--slots 32 --context 32768 --kv 8`, Vok 0.6.7 pre-release.
+
 Runs of other engines on the same GPU, with their commands, are on the same [VokBench page](https://bench.vok.sh/models/muse-glimmer-1.5-30b).
 
 ## Precision, Quality & Limitations
