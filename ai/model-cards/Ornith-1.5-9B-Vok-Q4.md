@@ -121,7 +121,7 @@ Add your card: start the server, then run `vok bench run ai/endpoint -- --url ht
 
 <!-- /speed -->
 
-On an RTX 4090, the drafter helps one user a little with code (190 against [171](https://bench.vok.sh/runs/run-01a2ca9b73fc3970494a) tokens per second), hardly with prose, and it costs speed with many (32 users: [2,072](https://bench.vok.sh/runs/run-01a2caa699a77ed670ae) against [2,870](https://bench.vok.sh/runs/run-01a2ca9b741861b76b0b) in total), so add `--drafts 0` for many users. Both with `--slots 32 --context 32768 --kv 8`, Vok 0.6.7 pre-release.
+On an RTX 4090, the drafter helps one user a little with code (190 against [171](https://bench.vok.sh/runs/run-01a2ca9b73fc3970494a) tokens per second), hardly with prose, and it costs speed with many (32 users: [2,072](https://bench.vok.sh/runs/run-01a2caa699a77ed670ae) against [2,870](https://bench.vok.sh/runs/run-01a2ca9b741861b76b0b) in total), so add `--drafts 0` for many users. In ordinary chat it is slower for one user too (135 against 169, middle of three rounds), so `--drafts 0` is better there. All with `--slots 32 --context 32768 --kv 8`, Vok 0.6.7 pre-release.
 
 We measured these before VokBench, at one request, `temperature=0`:
 

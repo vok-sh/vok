@@ -65,7 +65,7 @@ A chat model that also reads pictures, for [Vok](https://github.com/vok-sh/vok),
 
 More choices: [Other Set-Ups](#2-other-set-ups).
 
-> **Format & Compatibility:** Branches [`fp4`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4/tree/fp4) (`main`, `35.28 GB`) · [`cb3`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4/tree/cb3) (`20.3 GB`) · [`fp8`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4/tree/fp8) (`49.79 GB`). Run with `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4[:FORMAT]`. Uses the [Vok safetensors layout](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format). Not directly loadable by `transformers`, `vLLM`, `SGLang`, or `llama.cpp`.
+> **Format & Compatibility:** Branches [`fp4`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4/tree/fp4) (`main`, `35.28 GB`) · [`cb3`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4/tree/cb3) (`23.34 GB`) · [`fp8`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4/tree/fp8) (`49.79 GB`). Run with `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4[:FORMAT]`. Uses the [Vok safetensors layout](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format). Not directly loadable by `transformers`, `vLLM`, `SGLang`, or `llama.cpp`.
 
 > **Updated 2026-12-23:** the `fp4` package gives better answers. It passes 57 to 59 of a user's 59 coding tests; the earlier one passed 31 to 35. Pull it again if you downloaded it before this date, and use `vok >= 0.4.16`, which also fixes wrong answers from the prompt cache.
 
@@ -74,7 +74,7 @@ More choices: [Other Set-Ups](#2-other-set-ups).
 | Branch | Download Size | Minimum Hardware | Weights | Command |
 | --- | ---: | --- | --- | --- |
 | **`fp4`** (`main`) | **35.28 GB** (`32.9 GiB`) | 8–32 GB+ VRAM, 32 GB+ RAM | 4-bit experts, the rest in 8 bits | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4` |
-| **`cb3`** | **20.3 GB** (`18.9 GiB`) | 12–16 GB VRAM, 16–24 GB RAM | 3-bit experts, the rest mostly in 4 bits: lower answer quality | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4:cb3` |
+| **`cb3`** | **23.34 GB** (`21.7 GiB`) | 12–16 GB VRAM, 16–24 GB RAM | 3-bit experts, the rest mostly in 4 bits: lower answer quality | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4:cb3` |
 | **`fp8`** | **49.79 GB** (`46.4 GiB`) | 48–96 GB VRAM (PRO 6000, H100/H200, L40S, multi-GPU) | 8 bits | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4:fp8` |
 
 - **Drafters** guess several tokens ahead and the model checks them: more speed, the same quality. Each branch has two, DFlash-2 (`409 MB`, default) and MTP (`872 MB`, `--draft mtp`); `--drafts 0` turns them off. Only the chosen one is loaded.

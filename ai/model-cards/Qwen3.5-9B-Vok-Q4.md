@@ -120,7 +120,7 @@ Add your card: start the server, then run `vok bench run ai/endpoint -- --url ht
 
 <!-- /speed -->
 
-On an RTX 4090, the drafter helps one user with code (219 against [170](https://bench.vok.sh/runs/run-01a2ca7fc8fe53de784e) tokens per second), not with prose, and it costs speed with many (32 users: [2,040](https://bench.vok.sh/runs/run-01a2ca93726b49e60dd6) against [2,872](https://bench.vok.sh/runs/run-01a2ca7fc9204ce86b29) in total), so add `--drafts 0` for many users. Both with `--slots 32 --context 32768 --kv 8`, Vok 0.6.7 pre-release.
+On an RTX 4090, the drafter helps one user with code (219 against [170](https://bench.vok.sh/runs/run-01a2ca7fc8fe53de784e) tokens per second), not with prose, and it costs speed with many (32 users: [2,040](https://bench.vok.sh/runs/run-01a2ca93726b49e60dd6) against [2,872](https://bench.vok.sh/runs/run-01a2ca7fc9204ce86b29) in total), so add `--drafts 0` for many users. In ordinary chat it is slower for one user too (143 against 171, middle of three rounds), so `--drafts 0` is better there. All with `--slots 32 --context 32768 --kv 8`, Vok 0.6.7 pre-release.
 
 This model has the same architecture and tensor shapes as [`vok-sh/Ornith-1.5-9B-Vok-Q4`](https://huggingface.co/vok-sh/Ornith-1.5-9B-Vok-Q4), which runs on an 8 GB RTX 4060 Laptop.
 
