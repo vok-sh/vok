@@ -1770,6 +1770,10 @@ int32_t vok_io_cancel(Vok_IOOp *operation) {
     return pool_cancel(operation);
 }
 
+#if defined(__linux__)
+/* The Vok C library's (runtime/libc/spawn.vok); absent on another C library, whose child moves itself. */
+extern void __vok_fork_into(int cgroup) __attribute__((weak));
+#endif
 /* Pipes and terminals share TCP's stream operations, leases and cancellation. */
 static Vok_TCP *pipe_create(Vok_IO *runtime, uint64_t world) {
     if(owner(runtime)||runtime->handles>=runtime->max_pending)return NULL;
@@ -2021,7 +2025,18 @@ int32_t vok_io_spawn(Vok_IO *runtime,uint64_t world,const char *program,char **a
         if(reads&&*reads&&!(process->places=_strdup(reads))){free(wrapped);free(traced);free(process);fail_code=UV_ENOMEM;goto fail_pipes;}
     }
 #endif
+#if defined(__linux__)
+    /* A child with limits starts in its cgroup where the C library can fork it there (runtime/libc/spawn.vok). Else,
+     * and when the kernel refuses, it moves itself before its code runs (isolate.c vok_limits_enter_if_asked). */
+    int cgroup=-1;
+    if(__vok_fork_into)for(char **at=options.env;at&&*at&&cgroup<0;at++)
+        if(!strncmp(*at,"VOK_CGROUP=",11))cgroup=open(*at+11,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    if(cgroup>=0)__vok_fork_into(cgroup);
+#endif
     error=uv_spawn(&runtime->loop,&process->handle,&options);free(wrapped);free(traced);
+#if defined(__linux__)
+    if(cgroup>=0){__vok_fork_into(-1);close(cgroup);}
+#endif
     /* uv_spawn initializes its handle even when exec fails. */
     runtime->handles++;runtime->pending++;
     if(error){

@@ -1048,10 +1048,32 @@ void vok_limits_remove(const char *path) {
     (void)path;
 #endif
 }
+#if defined(__linux__)
+static int limits_inside(const char *path) {
+    char own[4200];
+    return vok_cgroup_folder(own, sizeof(own)) == 0 && strcmp(own, path) == 0;
+}
+#endif
+/* This process moves from the cgroup PATH, where the spawner may have forked it, back to the spawner's: a live host
+ * compiles outside the limits of the program it runs (live.vok). 0, or -1 with errno. */
+int vok_limits_leave(const char *path) {
+#if defined(__linux__)
+    if (!limits_inside(path)) return 0;
+    char base[4200]; snprintf(base, sizeof(base), "%s", path);
+    char *slash = strrchr(base, '/'); if (slash) *slash = 0;
+    /* limits_prepare left the spawner in the leaf "self", or in the root cgroup, which needs none. */
+    if (limit_file(base, "self/cgroup.procs", "0") == 0) return 0;
+    return errno == ENOENT ? limit_file(base, "cgroup.procs", "0") : -1;
+#else
+    (void)path; return 0;
+#endif
+}
 void vok_limits_enter_if_asked(void) {
     const char *path = getenv("VOK_CGROUP");
     if (!path) return;
 #if defined(__linux__)
+    /* The spawner may have forked this process into it (io.c); a move to where it is waits as long as any other. */
+    if (limits_inside(path)) { unsetenv("VOK_CGROUP"); return; }
     if (limit_file(path, "cgroup.procs", "0") == 0) { unsetenv("VOK_CGROUP"); return; }
     fprintf(stderr, "vok: cannot enter its resource limits: %s\n", strerror(errno));
 #else
