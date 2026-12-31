@@ -31,7 +31,7 @@ A 30B text chat and coding model from Meta for [Vok](https://github.com/vok-sh/v
 <!-- vokbench -->
 **Run it:** `vok serve vok-sh/Muse-Glimmer-1.5-30B-Vok` · **Needs:** a 24 GB GPU · [Will it run on my GPU?](#supported-hardware--os)
 
-**[Speed on your GPU: VokBench](https://bench.vok.sh/models/muse-glimmer-1.5-30b)**: RTX 5090 [191.3](https://bench.vok.sh/runs/run-01a2c11c7708a0f44616) tokens per second for one chat (Vok 0.6.6, 2026-12-29)
+**[Speed on your GPU: VokBench](https://bench.vok.sh/models/muse-glimmer-1.5-30b)**: RTX 5090 [238.3](https://bench.vok.sh/runs/run-01a2ca669e53591756ef) tokens per second for one chat (Vok main build, 2026-12-31)
 
 <!-- /vokbench -->
 
@@ -110,7 +110,7 @@ Use Linux, Windows x64 or macOS with a recent driver (AMD: ROCm on Linux, the HI
 <!-- speed -->
 | GPU | One chat, prose | One chat, code | Measured |
 | --- | ---: | ---: | --- |
-| RTX 5090 | [191.3](https://bench.vok.sh/runs/run-01a2c11c7708a0f44616) | [413.6](https://bench.vok.sh/runs/run-01a2c11c770e0f7617b9) | Vok 0.6.6, 2026-12-29 |
+| RTX 5090 | [238.3](https://bench.vok.sh/runs/run-01a2ca669e53591756ef) | [506.6](https://bench.vok.sh/runs/run-01a2ca669e55aaa383b4) | Vok main build, 2026-12-31 |
 
 Tokens per second for one request: the newest [VokBench](https://bench.vok.sh/models/muse-glimmer-1.5-30b) run of each GPU on 2026-12-31. Each number opens its run.
 

@@ -42,7 +42,7 @@ A chat model that also reads pictures, for [Vok](https://github.com/vok-sh/vok),
 <!-- vokbench -->
 **Run it:** `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4` · **Needs:** an 8 GB GPU and 32 GB of RAM (faster from 24 GB) · [Will it run on my GPU?](#supported-hardware--os)
 
-**[Speed on your GPU: VokBench](https://bench.vok.sh/models/qwen4-35b-a3b)**: RTX 5090 [557.5](https://bench.vok.sh/runs/lab-q4-5090-20261229-vok-solo-prose) tokens per second for one chat (Vok 0.6.6, 2026-12-29)
+**[Speed on your GPU: VokBench](https://bench.vok.sh/models/qwen4-35b-a3b)**: RTX 5090 [591.0](https://bench.vok.sh/runs/run-01a2ca66a21ff13a68b9) tokens per second for one chat (Vok main build, 2026-12-31)
 
 <!-- /vokbench -->
 
@@ -154,7 +154,7 @@ Use Linux, Windows x64 or macOS with a recent driver (AMD: ROCm on Linux, the HI
 <!-- speed -->
 | GPU | One chat, prose | One chat, code | Measured |
 | --- | ---: | ---: | --- |
-| RTX 5090 | [557.5](https://bench.vok.sh/runs/lab-q4-5090-20261229-vok-solo-prose) | [894.9](https://bench.vok.sh/runs/lab-q4-5090-20261229-vok-solo-code) | Vok 0.6.6, 2026-12-29 |
+| RTX 5090 | [591.0](https://bench.vok.sh/runs/run-01a2ca66a21ff13a68b9) | [858.7](https://bench.vok.sh/runs/run-01a2ca66a221d0d32039) | Vok main build, 2026-12-31 |
 | RTX 4090 | [370.0](https://bench.vok.sh/runs/run-01a2ca611b6a9ae3e96e) | [517.6](https://bench.vok.sh/runs/run-01a2ca611b6ced5ef1d9) | Vok 0.6.7 pre-release, 2026-12-31 |
 
 Tokens per second for one request: the newest [VokBench](https://bench.vok.sh/models/qwen4-35b-a3b) run of each GPU on 2026-12-31. Each number opens its run.
