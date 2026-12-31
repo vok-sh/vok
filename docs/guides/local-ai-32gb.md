@@ -25,11 +25,14 @@ One user. Speeds are tokens per second for chat / prose / code.
 | | | Basalt (another 5090) | 22.9 GiB VRAM, NVFP4 | [613](https://bench.vok.sh/runs/lab-q4-5090-20261223-basalt-solo-conv) / [617](https://bench.vok.sh/runs/lab-q4-5090-20261223-basalt-solo-prose) / — | 150 ms | — |
 | | | seppia 0.8.6 (another 5090) | 25.0 GiB VRAM, UD-IQ4_XS | [535](https://bench.vok.sh/runs/lab-q4-5090-20261229-seppia-solo-conv) / [558](https://bench.vok.sh/runs/lab-q4-5090-20261229-seppia-solo-prose) / — | 63 ms | — |
 | **Muse-Glimmer-1.5-30B** 4-bit | Chat and code, text only | Vok, development build¹ [(C)](#commands) | 18 GiB VRAM | [215](https://bench.vok.sh/runs/run-01a2cafb1a6fd740e41e) / [245](https://bench.vok.sh/runs/run-01a2cafb1a7282c69eea) / [523](https://bench.vok.sh/runs/run-01a2cafb1a758ca12cb7) | 21 ms | 1.4 s |
+| | | Basalt 0.12.0 (another 5090)² | NVFP4, an 18 GiB file | 271 / 304 / 515 | 48 ms | — |
 | **NemoChonk Nano 95B** 4-bit | The largest that needs no SSD reads | **Strata 0.2.47** [(D)](#commands) | 31 GiB VRAM, up to 42 GiB RAM | [**292**](https://bench.vok.sh/runs/run-01a2cafb0336e93de799) / [**280**](https://bench.vok.sh/runs/run-01a2cafb033847f54c44) / [**327**](https://bench.vok.sh/runs/run-01a2cafb033bce0cf8e4) | 172 ms | 2.1 s |
 | | | Vok, development build¹ [(E)](#commands) | 27 GiB VRAM, 26 GiB RAM | [78](https://bench.vok.sh/runs/run-01a2caadbf0a72f389e2) / [112](https://bench.vok.sh/runs/run-01a2caadbf0c27e519b8) / [96](https://bench.vok.sh/runs/run-01a2caadbf0e83a9d48d) | 354 ms | 8.2 s |
 | | | llama.cpp b13850 [(F)](#commands) | 30 GiB VRAM, the rest in RAM | [68](https://bench.vok.sh/runs/run-01a2cafb3223249978ad) / [59](https://bench.vok.sh/runs/run-01a2cafb3225b44c073a) (72 without drafter) / [73](https://bench.vok.sh/runs/run-01a2cafb3228d89dabad) | 465 ms | 27 s |
 
 ¹ A build made between 0.6.6 and 0.6.7. Install Vok 0.6.7 or later: 0.6.6 answers Muse requests that begin alike one at a time. In our release test, 0.6.7 gave 1,945 tok/s for Muse with 32 users on another RTX 5090.
+
+² Three rounds on 2026-12-31 on the 5090 of [Many agents at once](#many-agents-at-once), with its drafter on (`--spec 16`). These runs are not on VokBench yet, so they have no links.
 
 **Not measured by us.** These are the numbers of [Magnitude's makers](https://magnitude.dev/benchmarks) for their own engine on a 5090 with 64 GB and a PCIe 5.0 SSD, read on 2026-12-31. The last column is `20,000 / prompt reading`, rounded to seconds:
 
@@ -137,7 +140,7 @@ We leave out prices. They change faster than this page.
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) | You want any model, any card, GGUF files, and the largest community. It started fastest here. `--fit` places the model by itself. |
 | [Strata](https://github.com/Niko1221/Strata) | The model is larger than your VRAM. It was the fastest here with the 95B. NVIDIA, AMD, Intel, Apple. MIT. |
 | [Magnitude](https://github.com/magnitudedev/magnitude) | The model is larger than VRAM and RAM together. All makers' cards. Apache-2.0. |
-| [Basalt](https://github.com/jesdga95/basalt) | One user, a 50-series card, and a model that it supports. Faster than Vok on Qwen4 chat and prose in our own runs. MIT. |
+| [Basalt](https://github.com/jesdga95/basalt) | One user, a 50-series card, and a model that it supports. Faster than Vok on Qwen4 and Muse chat and prose in our own runs. MIT. |
 | [seppia](https://github.com/sfumato-ai/seppia) | One user on a 30, 40 or 50-series card. Source-available (BUSL-1.1), paid from $1M of revenue. |
 | [ExLlamaV3](https://github.com/turboderp-org/exllamav3) | You want EXL3 files at any bit width, with TabbyAPI. |
 | [vLLM](https://github.com/vllm-project/vllm) | You serve many users, or need a new model on its first day. Best when all of it fits in VRAM. |
@@ -152,11 +155,11 @@ One user is not the whole picture if several agents query the same server at onc
 | Engine | Throughput (32 users) | Date |
 | --- | ---: | --- |
 | Vok, development build¹ | [1,927 tok/s](https://bench.vok.sh/runs/run-01a2ca7e8e22fb7d7c5f) | 2026-12-31 |
-| Basalt 0.10.0 | [1,166 tok/s](https://bench.vok.sh/runs/run-01a29959379e19bbfb38) | 2026-12-21 |
+| Basalt 0.12.0 | 1,779 tok/s² | 2026-12-31 |
 | vLLM 0.35.0 | [1,065 tok/s](https://bench.vok.sh/runs/run-01a28f83e1c80ae8c9af) | 2026-12-19 |
 | llama.cpp b13522 | [425 tok/s](https://bench.vok.sh/runs/run-01a28f6cb301119a9dc4) | 2026-12-19 |
 
-The other runs are older. Newer versions of these engines can be faster.
+The lead over Basalt is 8% with 32 users. With 4 users Basalt is faster: 746 tok/s against 631. Its 0.10.0 gave [1,166](https://bench.vok.sh/runs/run-01a29959379e19bbfb38) with 32 users ten days earlier, so check the newest versions yourself. The vLLM and llama.cpp runs are older, and newer versions of them can be faster too.
 
 ## Agents: the sandbox
 
