@@ -106,8 +106,8 @@ All of this is optional, under `watch` in `crew.json`:
 - `rules` say when an event is told: `now`, `later` or `never`. The first rule that fits decides. `event` is the word in brackets
   in `vok crew event`, `target` what it is about, and `has` a part of its text.
 - A source is a program of yours. Each line that it prints, and did not print the last time, is an event.
-- `person` is a program that gets a text on its input when the lead takes no message for `personMinutes`, at most once in six
-  hours. Without a lead it gets the events themselves. Crew sends nothing out of your computer by itself.
+- `person` is a program that gets a text on its input when the lead takes no message, or stands at a question itself, for
+  `personMinutes`, at most once in six hours. Without a lead it gets the events themselves. Crew sends nothing out of your computer by itself.
 
 While you hold or stop the lead yourself, its messages wait and nobody is told of them.
 
