@@ -30,7 +30,7 @@ Prefer not to pipe to `sh`? Download a release archive directly and verify its *
 
 ### Track 1 — Local LLM Serving (CUDA / ROCm / Metal / CPU)
 
-One native binary serves OpenAI, Anthropic, and MCP APIs plus a live `/monitor` dashboard on NVIDIA, AMD and Apple GPUs. On an RTX 5090, one chat with Qwen4-35B-A3B writes [**557.5 tok/s** of prose](https://bench.vok.sh/runs/lab-q4-5090-20261229-vok-solo-prose) and [**894.9 tok/s** of code](https://bench.vok.sh/runs/lab-q4-5090-20261229-vok-solo-code) (Vok 0.6.6). **[Speed on your GPU: VokBench](https://bench.vok.sh/models/qwen4-35b-a3b)** · [GPU setup](https://vok.sh/inference):
+One native binary serves OpenAI, Anthropic, and MCP APIs plus a live `/monitor` dashboard on NVIDIA, AMD and Apple GPUs. On an RTX 5090, one chat with Qwen4-35B-A3B writes [**591.0 tok/s** of prose](https://bench.vok.sh/runs/run-01a2ca66a21ff13a68b9) and [**858.7 tok/s** of code](https://bench.vok.sh/runs/run-01a2ca66a221d0d32039) (Vok 0.6.7 pre-release). **[Speed on your GPU: VokBench](https://bench.vok.sh/models/qwen4-35b-a3b)** · [GPU setup](https://vok.sh/inference):
 
 ```sh
 vok serve qwen3.5-0.8b          # starter model (CPU or GPU) over OpenAI / Anthropic / MCP API + /monitor
