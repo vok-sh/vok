@@ -39,7 +39,7 @@ tags:
 
 Pre-converted multimodal Vok package of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (35B total / 3B active MoE + native vision tower) bundled with both lossless speculative drafters — **DFlash-2** (default) and updated **Qwen4 native MTP** — plus `--script-guard` enabled by default to stop cross-script Chinese-character leakage.
 
-> **Format & Compatibility:** Branches [`fp4`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4/tree/fp4) (`main`, `35.28 GB`) · [`cb3`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4/tree/cb3) (`20.3 GB`) · [`fp8`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4/tree/fp8) (`49.79 GB`). Run with `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4[:FORMAT]`. Uses the [Vok safetensors layout](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format) (`quant_method: vok`; the `cb3` and `fp8` branches still say `gizstack`). Not directly loadable by `transformers`, `vLLM`, `SGLang`, or `llama.cpp`.
+> **Format & Compatibility:** Branches [`fp4`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4/tree/fp4) (`main`, `35.28 GB`) · [`cb3`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4/tree/cb3) (`23.34 GB`) · [`fp8`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4/tree/fp8) (`49.79 GB`). Run with `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4[:FORMAT]`. Uses the [Vok safetensors layout](https://vok.sh/docs/platform/llm-formats#the-vok-weights-format) (`quant_method: vok`; the `cb3` and `fp8` branches still say `gizstack`). Not directly loadable by `transformers`, `vLLM`, `SGLang`, or `llama.cpp`.
 
 > **Updated 2026-12-23:** the `fp4` package now keeps attention, DeltaNet, hyper-connection and shared layers in FP8. Only the routed experts are FP4. The earlier package had all of them in FP4 and gave worse answers: on a reporter's 59 CAN coding tests it passes 31 to 35, and this one passes 57 to 59 (five runs, 292 of 295). Pull it again if you downloaded it before this date, and use `vok >= 0.4.16`, which also fixes wrong answers from the prompt cache.
 
@@ -48,7 +48,7 @@ Pre-converted multimodal Vok package of [`Qwen/Qwen4-35B-A3B`](https://huggingfa
 | Branch | Download Size | Minimum Hardware | Weight & N-Gram Precision | Command |
 | --- | ---: | --- | --- | --- |
 | **`fp4`** (`main`) | **35.28 GB** (`32.9 GiB`) | 8–32 GB+ VRAM, 32 GB+ RAM | FP4 (`E2M1` + `E4M3` block scales) routed experts, FP8 backbone and head, Q4_0 n-grams (`11.52 GB`) | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4` |
-| **`cb3`** | **20.3 GB** (`18.9 GiB`) | 12–16 GB VRAM, 16–24 GB RAM | 3-bit codebook experts, FP4 backbone (lower answer quality, see above), FP8 head, Q2_0 n-grams (`6.4 GB`) | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4:cb3` |
+| **`cb3`** | **23.34 GB** (`21.7 GiB`) | 12–16 GB VRAM, 16–24 GB RAM | 3-bit codebook experts, FP4 backbone (lower answer quality, see above), FP8 head, Q2_0 n-grams (`6.4 GB`) | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4:cb3` |
 | **`fp8`** | **49.79 GB** (`46.4 GiB`) | 48–96 GB VRAM (PRO 6000, H100/H200, L40S, multi-GPU) | FP8 E4M3 linears and head, Q4_0 n-grams (`11.52 GB`) | `vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4:fp8` |
 
 - **Drafters:** All branches bundle `drafter/` (DFlash-2, `409 MB`, default) and `mtp/` (Qwen4 native MTP, `872 MB`, `--draft mtp`; smaller on `cb3` and `fp8`) plus `visual.safetensors` (`893 MB`, loaded on demand; skip with `--no-vision`). Only the selected drafter loads into VRAM.
@@ -88,7 +88,7 @@ Offline SHA-256-verified release archives are published at [vok.sh/packages](htt
 
 The 24, 16 and 8 GB, AMD, Apple and multi-GPU presets were measured with the earlier `fp4` package. This one needs about 0.7 GB more for its weights, so less KV or more experts in RAM on those cards.
 
-For hosts with under 32 GB RAM, use the `:cb3` branch (`20.3 GB`) or [`vok-sh/Qwen3.5-9B-Vok-Q4`](https://huggingface.co/vok-sh/Qwen3.5-9B-Vok-Q4) (`7.43 GB`). Switch drafters via `--draft block` (default DFlash-2), `--draft mtp`, or `--drafts 0` (pure autoregressive). Interactive CLI chat: `vok chat vok-sh/Qwen4-35B-A3B-Vok-NV4`.
+For hosts with under 32 GB RAM, use the `:cb3` branch (`23.34 GB`) or [`vok-sh/Qwen3.5-9B-Vok-Q4`](https://huggingface.co/vok-sh/Qwen3.5-9B-Vok-Q4) (`7.43 GB`). Switch drafters via `--draft block` (default DFlash-2), `--draft mtp`, or `--drafts 0` (pure autoregressive). Interactive CLI chat: `vok chat vok-sh/Qwen4-35B-A3B-Vok-NV4`.
 
 ### 3. Send a Request & APIs
 
