@@ -287,6 +287,7 @@ fails when the code reads a variable that the table does not have.
 | `VOK_TEST_NEEDS` | The capabilities that the tests of a worker of VOK_TEST_QUEUE need. | test |
 | `VOK_TEST_SLOTS` | The number of build slots that share VOK_TEST_QUEUE. | test |
 | `VOK_TEST_SLOWER` | How many times slower this machine is than the ones that the time limits of tests are set for (1 to 20): each limit is that many times longer. The hosted CI sets 4. | test |
+| `VOK_TEST_TIMED` | 1 keeps the pass of a test file that reads the clock or random numbers for one day, so the next run skips it. The hosted CI sets it. | test |
 | `VOK_UPDATE_NOTICED` | Set to 1 by the launcher after checking for updates so child invocations do not repeat the check. | upgrade |
 | `VOK_WORKER` | Set to 1 by the runtime in each worker process, so a worker starts no workers and shares the listening port. | program |
 | `VOKPYTHONLIB` | The CPython standard library folder that a Python program loads; the CLI sets it for an installed release. Unset: the path set at build time. | program |
