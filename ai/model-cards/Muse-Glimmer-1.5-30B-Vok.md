@@ -111,6 +111,7 @@ Use Linux, Windows x64 or macOS with a recent driver (AMD: ROCm on Linux, the HI
 | GPU | One chat, prose | One chat, code | Measured |
 | --- | ---: | ---: | --- |
 | RTX 5090 | [238.3](https://bench.vok.sh/runs/run-01a2ca669e53591756ef) | [506.6](https://bench.vok.sh/runs/run-01a2ca669e55aaa383b4) | Vok 0.6.7 pre-release, 2026-12-31 |
+| RTX 4090 | [111.0](https://bench.vok.sh/runs/run-01a2ca7b033a5d419b5f) | [261.6](https://bench.vok.sh/runs/run-01a2ca7b033ded7378b5) | Vok 0.6.7 pre-release, 2026-12-31 |
 
 Tokens per second for one request: the newest [VokBench](https://bench.vok.sh/models/muse-glimmer-1.5-30b) run of each GPU on 2026-12-31. Each number opens its run.
 
