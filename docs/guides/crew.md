@@ -37,6 +37,8 @@ vok crew attach my-project               # use its terminal; Ctrl-] leaves it ru
 vok crew stop my-project                 # end the agent and its terminal; --force also while it works
 ```
 
+`stop` is the way to end a worker: it stays stopped until `vok crew start`. An agent that you end with `kill` opens again.
+
 ## More folders
 
 ```sh
@@ -56,11 +58,13 @@ vok crew watch
 `watch` waits until a worker needs you (a question, an error, a stop), prints what happened and ends; run it again to wait
 for the next one.
 
-`vok crew tick` does one pass: it starts a worker that has work and no terminal, wakes one that waits, and lets one rest
-when its limit is nearly used. On an account whose limit it cannot read, it starts and wakes nobody. With
-`--pace-every 300`, a one-minute timer renews idle over-cap workers within two minutes without re-probing account limits
-or issues between five-minute full passes. To keep the crew at work, run it from a timer, such as this line of
-`crontab -e` with the full path of your `vok`:
+The terminal keeper, which starts with the first worker, does a `vok crew tick` each minute. A tick starts a worker that has
+work and no terminal, wakes one that waits, and lets one rest when its limit is nearly used. On an account whose limit it
+cannot read, it starts and wakes nobody. `vok crew show` lists what the next one would do.
+
+In tmux there is no keeper, and a keeper that a service manager starts knows no settings. Then run the tick from a timer,
+such as this line of `crontab -e` with the full path of your `vok`, or start the keeper with
+`--every-minute '["/path/to/vok", "crew", "tick", "--pace-every", "300"]'`:
 
 ```
 * * * * * /path/to/vok crew tick --pace-every 300
@@ -70,6 +74,46 @@ or issues between five-minute full passes. To keep the crew at work, run it from
 A busy worker can finish its current turn. Use `--hours N` to set the duration and `vok crew free NAME` to end it early.
 Add `--until-refill` to let a ready account above reserve end the hold early. Use `--for TEXT` to name an account or
 engine for that check. It uses the worker's current engine when no account or engine is named.
+
+## A lead
+
+One worker can lead the others. Give its entry in `crew.json` the line `"lead": true`: it then always runs, and each tick tells
+it what it must know, in one message.
+
+```sh
+vok crew event                           # what happened, and what the lead was told
+vok crew event --from ci "The build is red."   # tell it something yourself, or from a script
+```
+
+Some events are told at once: a worker that asks a question, has an error or reports that it is blocked, and all that you or
+your scripts report. The others, such as a worker that is done or a limit that is used up, wait for the next check, once an hour.
+A message never goes into a question, a menu or a line that a person is typing. It waits, and the next tick tries again.
+
+All of this is optional, under `watch` in `crew.json`:
+
+```json
+"watch": {
+  "checkMinutes": 60,
+  "check": "Look at the open tasks. Is each worker on the most important one?",
+  "rules": [{"event": "worker-gone", "target": "api", "when": "now"}, {"has": "flaky", "when": "never"}],
+  "sources": [{"name": "disk", "run": ["/path/to/check-disk"], "everyMinutes": 10}],
+  "person": ["/path/to/notify-me"],
+  "personMinutes": 60
+}
+```
+
+- `check` is a text for each check. Without it a check comes only when there is news.
+- `rules` say when an event is told: `now`, `later` or `never`. The first rule that fits decides. `event` is the word in brackets
+  in `vok crew event`, `target` what it is about, and `has` a part of its text.
+- A source is a program of yours. Each line that it prints, and did not print the last time, is an event.
+- `person` is a program that gets a text on its input when the lead takes no message for `personMinutes`, at most once in six
+  hours. Without a lead it gets the events themselves. Crew sends nothing out of your computer by itself.
+
+While you hold or stop the lead yourself, its messages wait and nobody is told of them.
+
+When the keeper and the timer are both gone, no event arrives. `vok crew show` and `vok crew watch` say so when none
+came yet or for 15 minutes. One keeper does the ticks of the settings that it was started with: give a second crew a keeper of its own
+(`vok crew host use keeper SOCKET --apply`).
 
 ## Tasks
 
