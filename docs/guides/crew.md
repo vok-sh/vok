@@ -46,8 +46,25 @@ vok crew add ../my-website
 vok crew start my-website
 ```
 
-For two agents in one project, give each its own copy: `git worktree add ../my-project-2`, then `vok crew add ../my-project-2`.
-To take a worker out, stop it and delete its entry under `workers` in `crew.json`.
+Two agents in one project need a tree each. In the folder of the project, give a name that is no folder yet:
+
+```sh
+vok crew add login-page       # a git worktree in ../my-project-trees/login-page, on the branch crew/login-page
+vok crew start login-page
+vok crew land login-page      # rebase onto the main branch of origin, run the check, push
+vok crew remove login-page    # after `stop`: the worker, its tree and its landed branch
+```
+
+`land` works for each folder of the crew, and an agent can run it in its own folder without the name. It pushes to the main branch
+of `origin` only what is committed and only when the `check` of the worker passes, a shell command in `crew.json` such as
+`npm test`. `init` and `add` write the one that they find. Without a check nothing is pushed, unless you add `--force`. Trees of
+one project land one after the other. `land --only-sync` only rebases. A conflict changes nothing in the tree; it says how to
+resolve it.
+
+A full tick, every five minutes, keeps the trees that `add` made on the main branch while they have no edits and nobody works in them.
+
+`remove` deletes only a tree that `add` made, together with files there that git ignores. It refuses while there is uncommitted
+work. With commits that are not landed it needs `--force`, and then their branch stays. The folder of another worker always stays.
 
 ## Let it run
 
