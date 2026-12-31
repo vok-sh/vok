@@ -160,6 +160,7 @@ Giz Inc. runs [giz.ai](https://giz.ai) on Vok every day (GPU inference fleet, 85
 | Model and access application data | [Model your data](docs/guides/model.md) · [Data access](docs/guides/data-access.md) |
 | Run and operate the VokDB server | [VokDB server guide](docs/guides/vokdb-server.md) |
 | Update to Vok 0.6.0 | [What can break, and how to find it](docs/guides/update-0-6-0.md) |
+| Choose models, parts and an engine for 32 GB of VRAM and 64 GB of RAM | [Local AI on 32 GB of VRAM](docs/guides/local-ai-32gb.md) |
 | Use GPUs, sensors, and freestanding targets | [Hardware](docs/guides/hardware.md) · [Freestanding CPUs](docs/guides/hardware.md#freestanding-cpus) |
 | Use JavaScript, Python, C or C++ | [Language interop](docs/guides/javascript-python.md) · [C and C++](docs/guides/c-cpp.md) |
 | Run language models or browse docs on vok.sh | [Vok Inference](https://vok.sh/inference) · [Vok docs](https://vok.sh/docs) |
