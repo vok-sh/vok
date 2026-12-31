@@ -5,11 +5,11 @@ description: What a computer with 32 GB of VRAM, 64 GB of RAM and a PCIe 5.0 SSD
 
 **Who wrote this:** we make [Vok](https://github.com/vok-sh/vok), one of the engines below. An AI agent did the runs and drafted the text. On this computer our engine loses the 95B row by a wide margin, and [Basalt](https://github.com/jesdga95/basalt) has beaten it on Qwen4 on another 5090. Both are in the tables.
 
-**What we measured:** one desktop, rented, on 2026-12-31. RTX 5090 limited to 450 W on PCIe 5.0 x16, Ryzen 7 9800X3D, 64 GB of RAM with a hard limit of 57.8 GiB, Samsung 9100 PRO. Each speed links to its run.
+**What we measured:** one desktop, rented, on 2026-12-31. RTX 5090 limited to 450 W on PCIe 5.0 x16, Ryzen 7 9800X3D, 64 GB of RAM capped at 57.8 GiB by the rental host's memory limit (leaving the rest for the host OS), Samsung 9100 PRO. Each speed links to its run.
 
 **Short answer**
 
-- **Models up to about 35B are fast.** They answer at 200 to 800 tokens per second and read a 20,000-token prompt in 1 to 2 seconds.
+- **Models up to about 35B are fast.** On short prompts with speculative decoding on, they answer at 200 to 600 tokens per second on chat and prose (higher on code) and read a 20,000-token prompt in 1 to 2 seconds.
 - **A 95B mixture-of-experts (MoE) model is good too, in the right engine.** With [Strata](https://github.com/Niko1221/Strata) it reached 292 tok/s in chat. With ours it reached 78.
 - **DeepSeek V4.1 Flash runs in 2 bits, from the SSD, at about 30 tok/s.** That is what others report. We have not run it on 64 GB.
 - **After that, speed is not the limit.** Prompt reading, quality at 2 to 4 bits, and a safe place for the agent's commands are.
@@ -22,14 +22,16 @@ One user. Speeds are tokens per second for chat / prose / code.
 | --- | --- | --- | --- | --- | ---: | ---: |
 | **Qwen4-35B-A3B** 4-bit | Coding agents, daily use | Vok 0.6.6 [(A)](#commands) | 22 GiB VRAM, 11.5 GB table in RAM | [577](https://bench.vok.sh/runs/run-01a2cafb14c2cae353cd) / [521](https://bench.vok.sh/runs/run-01a2cafb14c6197c6b68) / [857](https://bench.vok.sh/runs/run-01a2cafb14cb14029b92) | 14 ms | 0.6 s |
 | | | llama.cpp b13850 [(B)](#commands) | 25 GiB VRAM, table on the SSD | [299](https://bench.vok.sh/runs/run-01a2cafb25e55fc18b7b) / [310](https://bench.vok.sh/runs/run-01a2cafb25e94cc66ce8) / [349](https://bench.vok.sh/runs/run-01a2cafb25ee92a66855) | 127 ms | 2.2 s |
+| | | Basalt (another 5090) | 22.9 GiB VRAM, NVFP4 | [613](https://bench.vok.sh/runs/lab-q4-5090-20261223-basalt-solo-conv) / [617](https://bench.vok.sh/runs/lab-q4-5090-20261223-basalt-solo-prose) / — | 150 ms | — |
+| | | seppia 0.8.6 (another 5090) | 25.0 GiB VRAM, UD-IQ4_XS | [535](https://bench.vok.sh/runs/lab-q4-5090-20261229-seppia-solo-conv) / [558](https://bench.vok.sh/runs/lab-q4-5090-20261229-seppia-solo-prose) / — | 63 ms | — |
 | **Muse-Glimmer-1.5-30B** 4-bit | Chat and code, text only | Vok, development build¹ [(C)](#commands) | 18 GiB VRAM | [215](https://bench.vok.sh/runs/run-01a2cafb1a6fd740e41e) / [245](https://bench.vok.sh/runs/run-01a2cafb1a7282c69eea) / [523](https://bench.vok.sh/runs/run-01a2cafb1a758ca12cb7) | 21 ms | 1.4 s |
 | **NemoChonk Nano 95B** 4-bit | The largest that needs no SSD reads | **Strata 0.2.47** [(D)](#commands) | 31 GiB VRAM, up to 42 GiB RAM | [**292**](https://bench.vok.sh/runs/run-01a2cafb0336e93de799) / [**280**](https://bench.vok.sh/runs/run-01a2cafb033847f54c44) / [**327**](https://bench.vok.sh/runs/run-01a2cafb033bce0cf8e4) | 172 ms | 2.1 s |
 | | | Vok, development build¹ [(E)](#commands) | 27 GiB VRAM, 26 GiB RAM | [78](https://bench.vok.sh/runs/run-01a2caadbf0a72f389e2) / [112](https://bench.vok.sh/runs/run-01a2caadbf0c27e519b8) / [96](https://bench.vok.sh/runs/run-01a2caadbf0e83a9d48d) | 354 ms | 8.2 s |
-| | | llama.cpp b13850 [(F)](#commands) | 30 GiB VRAM, the rest in RAM | [68](https://bench.vok.sh/runs/run-01a2cafb3223249978ad) / [59](https://bench.vok.sh/runs/run-01a2cafb3225b44c073a) / [73](https://bench.vok.sh/runs/run-01a2cafb3228d89dabad) | 465 ms | 27 s |
+| | | llama.cpp b13850 [(F)](#commands) | 30 GiB VRAM, the rest in RAM | [68](https://bench.vok.sh/runs/run-01a2cafb3223249978ad) / [59](https://bench.vok.sh/runs/run-01a2cafb3225b44c073a) (72 without drafter) / [73](https://bench.vok.sh/runs/run-01a2cafb3228d89dabad) | 465 ms | 27 s |
 
 ¹ A build between 0.6.6 and the next release. You cannot install it. The same command works on 0.6.6, and the speed can differ.
 
-**Not measured by us.** These are the numbers of [Magnitude's makers](https://magnitude.dev/benchmarks) for their own engine on a 5090 with 64 GB and a PCIe 5.0 SSD, read on 2026-12-31:
+**Not measured by us.** These are the numbers of [Magnitude's makers](https://magnitude.dev/benchmarks) for their own engine on a 5090 with 64 GB and a PCIe 5.0 SSD, read on 2026-12-31. The last column is `20,000 / prompt reading`, rounded to seconds:
 
 | Model, 2-bit file | File | Speed | Prompt reading | A 20K prompt, by arithmetic |
 | --- | ---: | ---: | ---: | ---: |
@@ -43,9 +45,9 @@ One user. Speeds are tokens per second for chat / prose / code.
 - **Speculative decoding is on**, except where a note says otherwise. That is why code is faster than prose. Expect the prose number for ordinary text.
 - **Short prompts.** The speeds are for 384 tokens after a prompt of 50 to 200 tokens. We did not measure the speed deep in a long context. It will be lower.
 - **The weights differ.** Vok ran NVFP4 or MXFP4, llama.cpp ran `UD-Q4_K_XL`, Strata ran its own 4.02-bit pack. The suite asks three questions with one right answer. It does not measure quality.
-- **20K prompt:** 19,000 to 22,000 tokens, of which up to 2,700 were already in the cache.
-- **Other engines on Qwen4,** other 5090 computers: Basalt [613](https://bench.vok.sh/runs/lab-q4-5090-20261223-basalt-solo-conv) chat and [617](https://bench.vok.sh/runs/lab-q4-5090-20261223-basalt-solo-prose) prose, seppia [535](https://bench.vok.sh/runs/lab-q4-5090-20261229-seppia-solo-conv) and [558](https://bench.vok.sh/runs/lab-q4-5090-20261229-seppia-solo-prose), Strata 0.2.39 [440](https://bench.vok.sh/runs/lab-q4-5090-20261223-strata-solo-conv) and [451](https://bench.vok.sh/runs/lab-q4-5090-20261223-strata-solo-prose).
-- **What failed:** Strata 0.2.47 did not start with the `UD-Q4_K_XL` file of Qwen4 (`hc_attn_up.weight is not a resident BF16 tensor`). We tried once, and we did not try its own Qwen4 packs. In llama.cpp the drafter made NemoChonk prose slower: 59 with it, 72 without.
+- **20K prompt:** 19,000 to 22,000 tokens, of which up to 2,700 were already in the cache. We timed these locally on the same rented 5090 right after the short-prompt runs; they were not submitted to VokBench, so they have no run links.
+- **Other engines on Qwen4 (another 5090):** the Basalt (2026-12-23) and seppia 0.8.6 (2026-12-29) rows above ran on another 5090 without a code or 20K-prompt run. On another 5090, Strata 0.2.39 also reached [440](https://bench.vok.sh/runs/lab-q4-5090-20261223-strata-solo-conv) chat and [451](https://bench.vok.sh/runs/lab-q4-5090-20261223-strata-solo-prose) prose (2026-12-23).
+- **What failed:** Strata 0.2.47 did not start with the `UD-Q4_K_XL` file of Qwen4 (`hc_attn_up.weight is not a resident BF16 tensor`). We tried once, and we did not try its own Qwen4 packs. In llama.cpp the drafter made NemoChonk prose slower: 59 with it, 72 without (timed locally on the same rented 5090, not submitted to VokBench).
 
 ## What fits where
 
@@ -69,11 +71,11 @@ The limits are for this computer: 32 GB minus the conversation, and 64 GB minus 
 
 **DeepSeek V4.1 Flash.** Our only runs had [249 GB of RAM](https://bench.vok.sh/runs/run-01a275195e38d84024cc) (51 tok/s), so they say nothing about 64 GB. Reports for 64 GB:
 
-- [@casper_hansen_](https://x.com/TheAhmadOsman/status/2138354071971213407), one 3090: "deepseek v4.1 flash 2.25bpw just improved from 20 to 30 tokens/s on my 1x 3090 with 64gb ram. that's with 1200 tokens/s prefill."
+- @casper_hansen_ (replying on X), one 3090: "deepseek v4.1 flash 2.25bpw just improved from 20 to 30 tokens/s on my 1x 3090 with 64gb ram. that's with 1200 tokens/s prefill."
 - [A Windows fork of Strata](https://bench.vok.sh/runs/cur-st-dsv41-5090win-iq2xs), one 5090: 38.8 tok/s.
 - Magnitude's makers: 31 tok/s on a 5090, 15 on a 3090 with a PCIe 4.0 SSD.
 
-**Pictures, video, voice, 3D.** These models run on such a card, in ComfyUI or in [Vok](ai-media.md). We have no public measured run of them on this computer, so we give no speeds. Plan to stop the language model first: Qwen4 or NemoChonk leaves too little VRAM for a video model.
+**Pictures, video, voice, 3D.** Image, video, audio and 3D models run on a 32 GB card too (for example in ComfyUI). We have no public measured run of them on this computer, so we give no speeds. Plan to stop the language model first: Qwen4 or NemoChonk leaves too little VRAM for a video model.
 
 ## Why 64 GB, and when the SSD matters
 
@@ -89,11 +91,11 @@ The limits are for this computer: 32 GB minus the conversation, and 64 GB minus 
 | NemoChonk, Strata, to the first answer | 16 | not measured |
 | NemoChonk, Vok | 19 | 21 |
 
-The clock has steps of one second. The very first start of a model took Vok longer, 20 to 55 seconds.
+The clock has steps of one second; we timed these starts and SSD reads locally on the rented 5090 (not submitted to VokBench). Strata's 16 s includes its first answer because its launcher reports readiness after that reply. The very first start of a model took Vok longer, 20 to 55 seconds.
 
 - **For a model that fits in VRAM and RAM, PCIe 5.0 saves a few seconds per start.** The SSD gave 14 GB/s in a plain read. The engines took 9 to 11 GB/s at most, and spent much of the start on other work. A good PCIe 4.0 SSD is fine.
 - **For a model that is read from the SSD while it answers, the SSD is part of the speed.** Magnitude's makers report 31 tok/s with a 5090 and PCIe 5.0, and 15 with a 3090 and PCIe 4.0. The card differs too, so this is not a pure SSD test. Their [FAQ](https://github.com/magnitudedev/magnitude#faq) says that this only reads, so it does not wear the flash.
-- **Kept conversations.** An engine can write a conversation to the SSD and continue it after a restart. Qwen4 in Vok (development build, middle of three):
+- **Kept conversations.** An engine can write a conversation to the SSD and continue it after a restart. Qwen4 in Vok (development build, middle of three, timed locally on the rented 5090 and not submitted to VokBench):
 
 | Conversation | Size on the SSD | Read again from the start | Continued from the SSD | Still in VRAM |
 | ---: | ---: | ---: | ---: | ---: |
@@ -139,13 +141,28 @@ We leave out prices. They change faster than this page.
 | [seppia](https://github.com/sfumato-ai/seppia) | One user on a 30, 40 or 50-series card. Source-available (BUSL-1.1), paid from $1M of revenue. |
 | [ExLlamaV3](https://github.com/turboderp-org/exllamav3) | You want EXL3 files at any bit width, with TabbyAPI. |
 | [vLLM](https://github.com/vllm-project/vllm) | You serve many users, or need a new model on its first day. Best when all of it fits in VRAM. |
-| [Vok](https://github.com/vok-sh/vok) | Agents that send long prompts or several requests at once to a model that fits. One program with the OpenAI and Anthropic APIs, no Python. Apache-2.0. **Not** for one user with the 95B: Strata's one user gets 292 tok/s, more than [eight users of Vok together](https://bench.vok.sh/runs/run-01a2cafab95b89644cd3) (267). |
+| [Vok](https://github.com/vok-sh/vok) | Models that fit in VRAM (or Qwen4 with its table in RAM), especially with several concurrent requests (see [Many agents at once](#many-agents-at-once)). Single binary, OpenAI and Anthropic APIs, Apache-2.0. **Not** for one user with the 95B: Strata's one user gets 292 tok/s, more than [eight users of Vok together](https://bench.vok.sh/runs/run-01a2cafab95b89644cd3) (267). |
 
 [How the many-user numbers compare on Qwen4](https://vok.sh/blog/run-qwen4-35b-a3b-locally), with the rows that Vok loses.
+
+## Many agents at once
+
+One user is not the whole picture if several agents query the same server at once. On another RTX 5090 computer (600 W power limit), with **Muse-Glimmer-1.5-30B** (4-bit, 32K context, DFlash 2 drafter) serving 32 concurrent users:
+
+| Engine | Throughput (32 users) | Date |
+| --- | ---: | --- |
+| Vok, development build¹ | [1,927 tok/s](https://bench.vok.sh/runs/run-01a2ca7e8e22fb7d7c5f) | 2026-12-31 |
+| Basalt 0.10.0 | [1,166 tok/s](https://bench.vok.sh/runs/run-01a29959379e19bbfb38) | 2026-12-21 |
+| vLLM 0.35.0 | [1,065 tok/s](https://bench.vok.sh/runs/run-01a28f83e1c80ae8c9af) | 2026-12-19 |
+| llama.cpp b13522 | [425 tok/s](https://bench.vok.sh/runs/run-01a28f6cb301119a9dc4) | 2026-12-19 |
+
+The other engines' runs are from earlier dates and are being measured again, so we keep their numbers in this one table.
 
 ## Agents: the sandbox
 
 At 500 tok/s the model writes a command faster than most sandboxes start. "My bottleneck now is sandboxing and fast VMs, not tokens/sec", [wrote @TheAhmadOsman](https://x.com/TheAhmadOsman/status/2138354071971213407), whose post this page answers.
+
+The "Our test" sandbox times below are from another computer, not the rented 5090 desktop.
 
 Time to start, run one command and end:
 
@@ -158,14 +175,14 @@ Time to start, run one command and end:
 | [Firecracker](https://firecracker-microvm.github.io), boot | 170 to 210 ms | 716 ms | A small virtual machine. |
 | Firecracker, from a snapshot | 20 to 32 ms | not tested | The same, already booted. |
 
-Our test ran `/bin/true` 30 to 50 times in each of two rounds on 2026-12-31, on a Ryzen AI Max+ 395 that was busy with other work. The table gives the middle value of each round, so a quiet computer will be faster. Podman 4.9.3 with crun and Alpine, gVisor release-20261231.0, Firecracker 1.19.0 with one CPU, 256 MB and a guest that only prints one line. A real guest boots slower. AgentConnect sells sandboxes, and its test ran inside a virtual machine, on an older Xeon.
+We timed `/bin/true` locally (not submitted to VokBench) 30 to 50 times in each of two rounds on 2026-12-31, on a Ryzen AI Max+ 395 that was busy with other work. The table gives the middle value of each round, so a quiet computer will be faster. Podman 4.9.3 with crun and Alpine, gVisor release-20261231.0, Firecracker 1.19.0 with one CPU, 256 MB and a guest that only prints one line. A real guest boots slower. AgentConnect sells sandboxes, and its test ran inside a virtual machine, on an older Xeon.
 
 **What to take**
 
 - **Your own agent on your own code:** bubblewrap or a rootless container. The risk is a wrong `rm` or a leaked key, not a kernel exploit. Do not mount your home folder. Give no network, or only the hosts it needs.
 - **Code from strangers:** gVisor or a virtual machine. On Hacker News, [tptacek](https://news.ycombinator.com/item?id=51028083) put the line here: "For your own workloads, no. For multitenant workloads coming from your partners and customers, yes."
 - **Many short runs in a VM:** boot once, take a snapshot, and restore it for each task.
-- **Keep one sandbox per task, not per command.** Then the start time stops to matter.
+- **Keep one sandbox per task, not per command.** Then the start time stops mattering.
 
 A start with bubblewrap: no network, no home folder, only the project can be written.
 
@@ -198,13 +215,22 @@ vok serve vok-sh/NemoChonk-Nano-95B-A7B-Vok --port 8000 --slots 1 --context 3276
 # D  NemoChonk Nano 95B in Strata (install: https://github.com/Niko1221/Strata#install)
 strata launch --family nemochonk --model ultra --context 32k --vision off --mtp on
 
-# B  Qwen4 in llama.cpp, files from huggingface.co/unsloth/Qwen4-35B-A3B-GGUF
-llama-server -m UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --no-mmproj -c 32768 -np 1 \
+# llama.cpp, for B and F (install llama-server: https://github.com/ggml-org/llama.cpp/releases;
+# install hf CLI: https://huggingface.co/docs/huggingface_hub/guides/cli)
+
+# B  Qwen4 in llama.cpp (download both shards, then start on port 8000)
+hf download unsloth/Qwen4-35B-A3B-GGUF \
+  --include "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-*-of-00002.gguf" --local-dir .
+llama-server -m UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --port 8000 --no-mmproj -c 32768 -np 1 \
   --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU --reasoning off \
   --spec-type draft-mtp --spec-draft-n-max 2
-# F  NemoChonk in llama.cpp, files from huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF
+
+# F  NemoChonk in llama.cpp (download both shards and the MTP drafter, then start on port 8000)
+hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF \
+  --include "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-*-of-00002.gguf" \
+  --include "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf" --local-dir .
 llama-server -m UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
-  -md mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf --no-mmproj -c 32768 -np 1 \
+  -md mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf --port 8000 --no-mmproj -c 32768 -np 1 \
   --spec-type draft-mtp --spec-draft-n-max 2
 ```
 
