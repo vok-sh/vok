@@ -35,7 +35,7 @@ A 9B model for coding agents that also reads pictures, for [Vok](https://github.
 <!-- vokbench -->
 **Run it:** `vok serve vok-sh/Ornith-1.5-9B-Vok-Q4` · **Needs:** an 8 GB GPU · [Will it run on my GPU?](#supported-hardware--os)
 
-**[VokBench](https://bench.vok.sh/llm)** has no run of this model yet: [be the first](https://bench.vok.sh/submit)
+**[Speed on your GPU: VokBench](https://bench.vok.sh/models/ornith-1.5-9b)**: RTX 4090 [175](https://bench.vok.sh/runs/run-01a2caa69996cd494cd6) (161 to 176 in three rounds) tokens per second for one chat (Vok 0.6.7 pre-release, 2026-12-31)
 
 <!-- /vokbench -->
 
@@ -111,9 +111,17 @@ Use Linux, Windows x64 or macOS with a recent driver (AMD: ROCm on Linux, the HI
 ## Benchmarks
 
 <!-- speed -->
-No VokBench run of this model yet. Add your card: start the server, then run `vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --submit` (once before it: `vok bench login`), or submit from `http://127.0.0.1:8000/monitor`.
+| GPU | One chat, prose | One chat, code | Measured |
+| --- | ---: | ---: | --- |
+| RTX 4090 | [175](https://bench.vok.sh/runs/run-01a2caa69996cd494cd6) (161 to 176 in three rounds) | [190](https://bench.vok.sh/runs/run-01a2caa699986ff9a5e9) (184 to 206 in three rounds) | Vok 0.6.7 pre-release, 2026-12-31 |
+
+Tokens per second for one request: the newest [VokBench](https://bench.vok.sh/models/ornith-1.5-9b) run of each GPU on 2026-12-31. Each number opens its run. Where a range follows, the number is the middle of three rounds and its link opens one of them.
+
+Add your card: start the server, then run `vok bench run ai/endpoint -- --url http://127.0.0.1:8000 --submit` (once before it: `vok bench login`), or submit from `http://127.0.0.1:8000/monitor`.
 
 <!-- /speed -->
+
+On an RTX 4090, the drafter helps one user a little with code (190 against [171](https://bench.vok.sh/runs/run-01a2ca9b73fc3970494a) tokens per second), hardly with prose, and it costs speed with many (32 users: [2,072](https://bench.vok.sh/runs/run-01a2caa699a77ed670ae) against [2,870](https://bench.vok.sh/runs/run-01a2ca9b741861b76b0b) in total), so add `--drafts 0` for many users. Both with `--slots 32 --context 32768 --kv 8`, Vok 0.6.7 pre-release.
 
 We measured these before VokBench, at one request, `temperature=0`:
 
