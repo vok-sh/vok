@@ -147,7 +147,7 @@ Short prompts (50 to 200 tokens), 384 output tokens, tokens per second. Each lin
 | Vok 0.6.7 pre-release (`e76763f1a3`, 2026-12-31) | NVFP4 | [218](https://bench.vok.sh/runs/run-01a2ca669e51cf844d97) | [238](https://bench.vok.sh/runs/run-01a2ca669e53591756ef) | [507](https://bench.vok.sh/runs/run-01a2ca669e55aaa383b4) | [598](https://bench.vok.sh/runs/run-01a2ca669e57aa724615) |
 | Basalt 0.12.0 (2026-12-31, no public run yet) | NVFP4 | 271 | 304 | 515 | 664 |
 | Basalt 0.10.0 (2026-12-21) | NVFP4 | [262](https://bench.vok.sh/runs/run-01a299593793e550fb97) | [228](https://bench.vok.sh/runs/run-01a2995937957247cf03) | [403](https://bench.vok.sh/runs/run-01a29959379686883c77) | [514](https://bench.vok.sh/runs/run-01a29959379716a0aa24) |
-| vLLM 0.35.0 (2026-12-19) | NVFP4 | [129](https://bench.vok.sh/runs/run-01a28f83e1bed6731cc1) | [142](https://bench.vok.sh/runs/run-01a28f83e1c008cf3336) | [484](https://bench.vok.sh/runs/run-01a28f83e1c1fcabd236) | [538](https://bench.vok.sh/runs/run-01a28f83e1c2af69ef70) |
+| vLLM 0.35.0+pr75696.9a768a0 (2026-12-19) | NVFP4 | [129](https://bench.vok.sh/runs/run-01a28f83e1bed6731cc1) | [142](https://bench.vok.sh/runs/run-01a28f83e1c008cf3336) | [484](https://bench.vok.sh/runs/run-01a28f83e1c1fcabd236) | [538](https://bench.vok.sh/runs/run-01a28f83e1c2af69ef70) |
 | llama.cpp b13522 (2026-12-19) | Q4_K | [201](https://bench.vok.sh/runs/run-01a28f6cb2f7698cab89) | [125](https://bench.vok.sh/runs/run-01a28f6cb2f9703f796c) | [374](https://bench.vok.sh/runs/run-01a28f6cb2faa88e1829) | [479](https://bench.vok.sh/runs/run-01a28f6cb2fc9ea91fe2) |
 
 For one user, **Basalt 0.12.0 is faster than Vok in all four columns** (and Basalt 0.10.0 on VokBench is also faster on chat: 262 vs 218).
@@ -161,7 +161,7 @@ Total tokens per second across all users, 256 output tokens per user:
 | Vok 0.6.7 pre-release (`e76763f1a3`, 2026-12-31) | NVFP4 | [631](https://bench.vok.sh/runs/run-01a2ca7e8e1a15f101c3) | [1,064](https://bench.vok.sh/runs/run-01a2ca7e8e1da2c184fd) | [1,511](https://bench.vok.sh/runs/run-01a2ca7e8e2073e59f39) | [1,927](https://bench.vok.sh/runs/run-01a2ca7e8e22fb7d7c5f) |
 | Basalt 0.12.0 (2026-12-31, no public run yet) | NVFP4 | 746 | 972 | 1,179 | 1,779 |
 | Basalt 0.10.0 (2026-12-21) | NVFP4 | [504](https://bench.vok.sh/runs/run-01a29959379baa21797a) | [603](https://bench.vok.sh/runs/run-01a29959379c961aaf09) | [894](https://bench.vok.sh/runs/run-01a29959379d3424277d) | [1,166](https://bench.vok.sh/runs/run-01a29959379e19bbfb38) |
-| vLLM 0.35.0 (2026-12-19) | NVFP4 | [546](https://bench.vok.sh/runs/run-01a28f83e1c56274d596) | [735](https://bench.vok.sh/runs/run-01a28f83e1c719f2cea8) | [939](https://bench.vok.sh/runs/run-01a28f83e1c8d3706b1d) | [1,065](https://bench.vok.sh/runs/run-01a28f83e1c80ae8c9af) |
+| vLLM 0.35.0+pr75696.9a768a0 (2026-12-19) | NVFP4 | [546](https://bench.vok.sh/runs/run-01a28f83e1c56274d596) | [735](https://bench.vok.sh/runs/run-01a28f83e1c719f2cea8) | [939](https://bench.vok.sh/runs/run-01a28f83e1c8d3706b1d) | [1,065](https://bench.vok.sh/runs/run-01a28f83e1c80ae8c9af) |
 | llama.cpp b13522 (2026-12-19) | Q4_K | [299](https://bench.vok.sh/runs/run-01a28f6cb2fef594226c) | [372](https://bench.vok.sh/runs/run-01a28f6cb2ffea8d6ead) | [406](https://bench.vok.sh/runs/run-01a28f6cb30000b6361d) | [425](https://bench.vok.sh/runs/run-01a28f6cb301119a9dc4) |
 
 With 4 users, Basalt 0.12.0 is faster than Vok (746 vs 631). From 8 users upward, Vok leads; at 32 users, Vok leads Basalt 0.12.0 by 8% (1,927 vs 1,779). On Vok, median first-token latency and per-user speed were 47 ms (158 tok/s) at 4 users, 93 ms (133 tok/s) at 8 users, 286 ms (94.4 tok/s) at 16 users, and 639 ms (60.2 tok/s) at 32 users. The vLLM and llama.cpp runs are from 2026-12-19; newer versions can be faster.
@@ -191,7 +191,7 @@ For 32 concurrent users we ran all 6,481 questions; for 1 user we ran a fixed 1,
 | Tool calling | 400 | 94.8% | 94.0% | 95.0% |
 | **All suites** | **6,481** | **88.6%** (5,741) | **89.1%** (5,776) | **89.1%** (5,777) |
 
-At 32 users, Vok default trails Basalt 0.12.0 by 0.56 points (exact McNemar `p = 0.041`), mostly in MMLU-Pro (81.7% vs 83.3% with `--exact`). Vok `--exact --drafts 0` matches Basalt (`p = 1.00`), but runs about 8 to 10 times slower on short prompts and 29 times slower on 30K-token prompts because it disables FP4 Tensor Core batching and FP8/FP16 attention fast paths. Keep the default for daily chat and coding agents; use `--exact --drafts 0` only when you need FP32 accumulation over speed.
+At 32 users, Vok default trails Basalt 0.12.0 by 0.56 points (exact McNemar `p = 0.041`), spread across MMLU-Pro (81.7% vs 82.4%), MBPP+ (78.0% vs 80.4%), IFEval (89.8% vs 91.3%) and KMMLU (78.1% vs 79.0%). Vok `--exact --drafts 0` matches Basalt (`p = 1.00`; most of what it gains over the Vok default is in MMLU-Pro, 83.3% vs 81.7%), but runs about 8 to 10 times slower on short prompts and 29 times slower on 30K-token prompts because it disables FP4 Tensor Core batching and FP8/FP16 attention fast paths. Keep the default for daily chat and coding agents; use `--exact --drafts 0` only when you need FP32 accumulation over speed.
 
 ## Trade-offs and current limits
 
