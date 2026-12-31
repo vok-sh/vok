@@ -111,7 +111,20 @@ each service apply to you, and some forbid getting around limits: read them firs
 ## Terminals
 
 The terminal keeper holds the terminals of the workers. It starts with the first worker and runs until you stop it:
-`vok crew keeper status [SOCKET]` (showing live sessions and per-session holders) and `vok crew keeper stop [SOCKET]`, which refuses while a worker runs (`--force` ends them all). To point `crew.json` at another keeper socket or switch to tmux, run `vok crew host use keeper [SOCKET] --apply` or `vok crew host use tmux --apply`.
+`vok crew keeper status [SOCKET]` (showing live sessions and per-session holders) and `vok crew keeper stop [SOCKET]`, which refuses while a worker runs (`--force` ends them all).
+
+Each terminal has a process of its own, so a restart of the keeper ends no worker; when the keeper itself is gone, the next
+`vok crew` command or tick starts it again. When something kills the
+agent, for example because memory ran out, its terminal opens again within a minute with the same conversation, and the
+agent is told to look at what it was doing and to finish it. An agent that ends by itself, or that you stop, stays ended. So
+does one that is killed in its first ten seconds, or a fourth time in an hour.
+
+On Linux with systemd each worker also has a memory room, which it shares with all that it starts. Work that needs more ends
+there, the tools before the agent, and the other workers do not notice. The room is half of the memory of the computer;
+`"memoryRoomGiB": 12` in `crew.json` sets another size, and `0` sets no limit. Elsewhere there is no room, and in tmux
+neither a room nor a new start.
+
+To point `crew.json` at another keeper socket or switch to tmux, run `vok crew host use keeper [SOCKET] --apply` or `vok crew host use tmux --apply`.
 
 For agy and opencode, `init` sets `"connection": "acp"`: crew talks with the agent over its official Agent Client Protocol
 server and shows the conversation in the terminal. A question of the agent waits for the number that you type after
