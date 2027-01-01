@@ -17,9 +17,19 @@
   <img src="docs/images/readme-scaling-light.svg" alt="Qwen4-35B-A3B scaling from 1 to 32 concurrent users on one RTX 5090 (2026-12-31, 3-run medians). Basalt 0.12.0 leads at 1 and 4 users (693 vs 588; 1,198 vs 993 tok/s). Tied at 8 (1,681 vs 1,677). Vok 0.6.7 leads at 16 and 32 users, reaching 3,582 vs 3,408 tok/s (+5%)." width="860">
 </picture>
 
-<sub>3-run medians on one RTX 5090 (Qwen4-35B-A3B, 4-bit, 32K context, measured 2026-12-31; published runs on <a href="https://bench.vok.sh/models/qwen4-35b-a3b">VokBench</a>). Basalt 0.12.0 (<code>09a63c2896</code>) leads at 1 and 4 users (693 vs 588; 1,198 vs 993 tok/s); tied at 8 (1,681 vs 1,677). Vok 0.6.7 (<code>413efdfd87</code>) leads at 16 and 32 users (2,470 vs 2,369; 3,582 vs 3,408 tok/s, +5%), ahead of seppia 0.8.7 (2,183) and llama.cpp b13852 (1,176). Newer engine versions can be faster.</sub>
+<sub>Chart: 3-run medians on one RTX 5090 on 2026-12-31 (Qwen4-35B-A3B, 4-bit, 32K context), Vok 0.6.7 (<code>413efdfd87</code>), Basalt 0.12.0 (<code>09a63c2896</code>), seppia 0.8.7, llama.cpp b13852. A second comparison on 2027-01-01 with other prompts was level at 32 users (table below).</sub>
 
 </div>
+
+**Qwen4-35B-A3B, 32 users at once, tokens per second** (2027-01-01, medians of 3, Vok 0.6.8 pre-release builds; [every command and where Vok loses](https://bench.vok.sh/guides/run-qwen4-35b-a3b-locally)):
+
+| GPU | Vok | Fastest other engine | llama.cpp b13879 |
+| --- | ---: | ---: | ---: |
+| RTX 4090 (24 GB) | **1,849** | seppia 0.8.7: 1,620 | 609 |
+| RTX 3090 (24 GB) | **1,347** | seppia 0.8.7: 1,261 | 514 |
+| RTX 5090 (32 GB) | 3,416 | Basalt 0.12.0: **3,423** | — |
+
+For one user, seppia is faster on the RTX 4090 and RTX 3090, and Basalt on the RTX 5090.
 
 ## Quick start
 
@@ -43,7 +53,7 @@ vok llm connect claude --url http://127.0.0.1:8000 --write --verify  # writes ag
 
 **Guides:** [Muse-Glimmer-1.5-30B (1 to 32 agents on RTX 5090)](docs/guides/muse-glimmer.md) · [Local AI on 32 GB VRAM + 64 GB RAM](docs/guides/local-ai-32gb.md) · [GPU setup](https://vok.sh/inference) · [Ed25519 release verification](docs/quickstart.md#1-install) ([keys](SECURITY.md#release-signing-keys))
 
-**GPUs:** NVIDIA CUDA, AMD ROCm/HIP, and Apple Metal — measured on RTX 5090, RTX 4090, RTX PRO 6000, H100, and Strix Halo ([runs on VokBench](https://bench.vok.sh/llm)); Intel Arc is not supported yet.
+**GPUs:** NVIDIA CUDA, AMD ROCm/HIP, and Apple Metal — measured on RTX 5090, RTX 4090, RTX 3090, RTX PRO 6000, H100, and Strix Halo ([runs on VokBench](https://bench.vok.sh/llm)); Intel Arc is not supported yet.
 
 <details>
 <summary>Full GPU compatibility list and troubleshooting</summary>
