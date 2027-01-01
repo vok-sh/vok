@@ -32,7 +32,7 @@ One user. Speeds are tokens per second for chat / prose / code.
 
 ¹ A build made between 0.6.6 and 0.6.7. Install Vok 0.6.7 or later: 0.6.6 answers Muse requests that begin alike one at a time. In our release test, 0.6.7 gave 1,945 tok/s for Muse with 32 users on another RTX 5090.
 
-² Three rounds on 2026-12-31 on the 5090 of [Many agents at once](#many-agents-at-once), with its drafter on (`--spec 16`). These runs are not on VokBench yet, so they have no links.
+² Three rounds on 2026-12-31 on the 5090 of [Many agents at once](#many-agents-at-once), using Basalt's best measured setting at each user count (`--spec 16` at 1–4 users; `--max-running 64 --spec 0` at 32 users). These runs are not on VokBench yet, so they have no links.
 
 **Not measured by us.** These are the numbers of [Magnitude's makers](https://magnitude.dev/benchmarks) for their own engine on a 5090 with 64 GB and a PCIe 5.0 SSD, read on 2026-12-31. The last column is `20,000 / prompt reading`, rounded to seconds:
 
@@ -146,7 +146,7 @@ We leave out prices. They change faster than this page.
 | [vLLM](https://github.com/vllm-project/vllm) | You serve many users, or need a new model on its first day. Best when all of it fits in VRAM. |
 | [Vok](https://github.com/vok-sh/vok) | Models that fit in VRAM (or Qwen4 with its table in RAM), especially with several concurrent requests (see [Many agents at once](#many-agents-at-once)). Single binary, OpenAI and Anthropic APIs, Apache-2.0. **Not** for one user with the 95B: Strata's one user gets 292 tok/s, more than [eight users of Vok together](https://bench.vok.sh/runs/run-01a2cafab95b89644cd3) (267). |
 
-[How the many-user numbers compare on Qwen4](https://vok.sh/blog/run-qwen4-35b-a3b-locally), with the rows that Vok loses.
+[How the many-user numbers compare on Qwen4](https://bench.vok.sh/guides/run-qwen4-35b-a3b-locally), with the rows that Vok loses.
 
 ## Many agents at once
 
@@ -155,11 +155,11 @@ One user is not the whole picture if several agents query the same server at onc
 | Engine | Throughput (32 users) | Date |
 | --- | ---: | --- |
 | Vok, development build¹ | [1,927 tok/s](https://bench.vok.sh/runs/run-01a2ca7e8e22fb7d7c5f) | 2026-12-31 |
-| Basalt 0.12.0 | 1,779 tok/s² | 2026-12-31 |
+| Basalt 0.12.0 | 1,816 tok/s² | 2026-12-31 |
 | vLLM 0.35.0 | [1,065 tok/s](https://bench.vok.sh/runs/run-01a28f83e1c80ae8c9af) | 2026-12-19 |
 | llama.cpp b13522 | [425 tok/s](https://bench.vok.sh/runs/run-01a28f6cb301119a9dc4) | 2026-12-19 |
 
-The lead over Basalt is 8% with 32 users. With 4 users Basalt is faster: 746 tok/s against 631. Its 0.10.0 gave [1,166](https://bench.vok.sh/runs/run-01a29959379e19bbfb38) with 32 users ten days earlier, so check the newest versions yourself. The vLLM and llama.cpp runs are older, and newer versions of them can be faster too.
+The lead over Basalt is 6% with 32 users (1,927 against 1,816, with Basalt at 64 slots and speculation off). With 4 users Basalt is faster: 746 tok/s against 631. Its 0.10.0 gave [1,166](https://bench.vok.sh/runs/run-01a29959379e19bbfb38) with 32 users ten days earlier, so check the newest versions yourself. The vLLM and llama.cpp runs are older, and newer versions of them can be faster too.
 
 ## Agents: the sandbox
 

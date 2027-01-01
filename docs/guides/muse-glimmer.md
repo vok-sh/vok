@@ -9,7 +9,7 @@ description: Run Muse-Glimmer-1.5-30B on one RTX 5090 with Vok 0.6.7, from first
 
 This guide starts with a beginner path: install Vok, run one command, open the browser page, and connect a coding agent. The second half covers serving up to 32 agents at once, memory and context sizing, tools and APIs, measured speeds, answer quality, and how to reproduce every number.
 
-For hardware choices, PCIe lanes, RAM and SSD sizing, larger models, and agent sandboxes, see [Local AI on 32 GB of VRAM, 64 GB of RAM and a PCIe 5.0 SSD](./local-ai-32gb.md).
+For hardware choices, PCIe lanes, RAM and SSD sizing, larger models, and agent sandboxes, see [Local AI on 32 GB of VRAM, 64 GB of RAM and a PCIe 5.0 SSD](./local-ai-32gb.md). For the full cross-engine comparison on this model (including Basalt, llama.cpp, vLLM, and Mac setups), see the [Muse-Glimmer-1.5-30B guide on VokBench](https://bench.vok.sh/guides/run-muse-glimmer-1.5-30b-locally).
 
 ## Start here (one user)
 
@@ -159,16 +159,16 @@ Total tokens per second across all users, 256 output tokens per user:
 | Engine (version, date) | Quant | 4 users | 8 users | 16 users | 32 users |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Vok 0.6.7 pre-release (`e76763f1a3`, 2026-12-31) | NVFP4 | [631](https://bench.vok.sh/runs/run-01a2ca7e8e1a15f101c3) | [1,064](https://bench.vok.sh/runs/run-01a2ca7e8e1da2c184fd) | [1,511](https://bench.vok.sh/runs/run-01a2ca7e8e2073e59f39) | [1,927](https://bench.vok.sh/runs/run-01a2ca7e8e22fb7d7c5f) |
-| Basalt 0.12.0 (2026-12-31, no public run yet) | NVFP4 | 746 | 972 | 1,179 | 1,779 |
+| Basalt 0.12.0 (2026-12-31, best setting, no public run yet) | NVFP4 | 746 | 981 | 1,209 | 1,816 |
 | Basalt 0.10.0 (2026-12-21) | NVFP4 | [504](https://bench.vok.sh/runs/run-01a29959379baa21797a) | [603](https://bench.vok.sh/runs/run-01a29959379c961aaf09) | [894](https://bench.vok.sh/runs/run-01a29959379d3424277d) | [1,166](https://bench.vok.sh/runs/run-01a29959379e19bbfb38) |
 | vLLM 0.35.0+pr75696.9a768a0 (2026-12-19) | NVFP4 | [546](https://bench.vok.sh/runs/run-01a28f83e1c56274d596) | [735](https://bench.vok.sh/runs/run-01a28f83e1c719f2cea8) | [939](https://bench.vok.sh/runs/run-01a28f83e1c8d3706b1d) | [1,065](https://bench.vok.sh/runs/run-01a28f83e1c80ae8c9af) |
 | llama.cpp b13522 (2026-12-19) | Q4_K | [299](https://bench.vok.sh/runs/run-01a28f6cb2fef594226c) | [372](https://bench.vok.sh/runs/run-01a28f6cb2ffea8d6ead) | [406](https://bench.vok.sh/runs/run-01a28f6cb30000b6361d) | [425](https://bench.vok.sh/runs/run-01a28f6cb301119a9dc4) |
 
-With 4 users, Basalt 0.12.0 is faster than Vok (746 vs 631). From 8 users upward, Vok leads; at 32 users, Vok leads Basalt 0.12.0 by 8% (1,927 vs 1,779). On Vok, median first-token latency and per-user speed were 47 ms (158 tok/s) at 4 users, 93 ms (133 tok/s) at 8 users, 286 ms (94.4 tok/s) at 16 users, and 639 ms (60.2 tok/s) at 32 users. The vLLM and llama.cpp runs are from 2026-12-19; newer versions can be faster.
+With 4 users, Basalt 0.12.0 is faster than Vok (746 vs 631). From 8 users upward, Vok leads against Basalt 0.12.0's best measured setting at each size: by 8% at 8 users (1,064 vs 981), 25% at 16 users (1,511 vs 1,209), and 6% at 32 users (1,927 vs 1,816). On Vok, median first-token latency and per-user speed were 47 ms (158 tok/s) at 4 users, 93 ms (133 tok/s) at 8 users, 286 ms (94.4 tok/s) at 16 users, and 639 ms (60.2 tok/s) at 32 users. The vLLM and llama.cpp runs are from 2026-12-19; newer versions can be faster.
 
 **Numbers with no public VokBench run yet (and exact server commands):**
 
-- **Basalt 0.12.0 (tables above):** medians of 3 local runs (`jesdga/Muse-Glimmer-1.5-Basalt`), run with `basalt serve Muse-Glimmer-1.5-30B-NVFP4.basalt --kv int8 --max-context 32768 --max-running 32 --spec 16 --host 127.0.0.1 --port 8000`.
+- **Basalt 0.12.0 (tables above):** medians of 3 local runs (`jesdga/Muse-Glimmer-1.5-Basalt`), taking the fastest measured setting at each user count — `basalt serve Muse-Glimmer-1.5-30B-NVFP4.basalt --kv int8 --max-context 32768 --host 127.0.0.1 --port 8000` with `--max-running 64 --spec 16` at 1 and 4 users (746 at 4), `--max-running 32 --spec 16` at 8 users (981), and `--max-running 64 --spec 0` from 16 users upward (4/8/16/32/64 = 375/689/1,209/1,816/2,043; see the [VokBench Muse-Glimmer guide](https://bench.vok.sh/guides/run-muse-glimmer-1.5-30b-locally)).
 - **Vok 0.6.6 medians (comparison with 0.6.7):** 32 users 221 tok/s, 1-user prose 191, code 413, JSON 628 tok/s (so 0.6.7 is faster on 32 users, prose, and code, but slower on 1-user JSON at 598 tok/s), run with `vok serve vok-sh/Muse-Glimmer-1.5-30B-Vok --device gpu:0 --host 127.0.0.1 --port 8000 --slots 32 --context 32768 --kv 8`.
 - **7,200-token prompt wait under full load:** with many short requests running, a prompt of about 7,200 tokens waited 6 to 7 s for its first word in 0.6.7 vs 3 to 4 s in 0.6.6 (while short requests dropped from ~3 s to ~1 s), run with `vok serve vok-sh/Muse-Glimmer-1.5-30B-Vok --device gpu:0 --host 127.0.0.1 --port 8000 --slots 32 --context 65536 --kv 8`.
 
