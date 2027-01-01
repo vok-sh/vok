@@ -21,7 +21,7 @@
 
 </div>
 
-**Qwen4-35B-A3B, 32 users at once, tokens per second** (2027-01-01, medians of 3, Vok 0.6.8 pre-release builds; [every command and where Vok loses](https://bench.vok.sh/guides/run-qwen4-35b-a3b-locally)):
+**Qwen4-35B-A3B, 32 users at once, tokens per second** (2027-01-01, medians of 3, builds just before Vok 0.6.8, which has the same changes; [raw rounds and commands](bench/ai/serving/users-32/README.md), [where Vok loses](https://bench.vok.sh/guides/run-qwen4-35b-a3b-locally)):
 
 | GPU | Vok | Fastest other engine | llama.cpp b13879 |
 | --- | ---: | ---: | ---: |
