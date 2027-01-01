@@ -192,6 +192,26 @@ Any page of the site shows the same field with the `EmailEntry` component. It is
 
 - `gate` is `joins` in one transaction with the account: what the app writes there and the account are kept together, or neither is.
 - `counted` gets each step of an entry (shown, passed, refused, down, mailed, used), without an address.
+- `welcome` is a local path where a person's first sign-in (the one that makes their account) lands instead of `next` or `home`; every later sign-in goes to `next` (or `home` when `next` is missing, old, or leaves the site).
+- The entry pages follow `shell(context).lang`: `"ko"` (or `"ko-KR"`) renders Korean, and `"en"` renders English.
+- `Auth.deletePerson(db, person.id)` deletes an account in one call, together with its sessions, API tokens, passkeys and linked provider identities.
+
+One-step email, Google and GitHub sign-in with a first-run welcome page, language from the shell, and an embedded form:
+
+```ts
+const site: Auth.Site<Ctx> = {
+    prefix: "/auth", home: "/app", welcome: "/app/welcome",
+    origin: "https://notes.example", title: "Notes", password: false, secret,
+    db: (c) => c.db, shell: (c) => Server.shell(c.lang, [], ""), // "ko" or "en"
+    mail: () => true,
+    providers: [OAuth.google(googleId, googleSecret), OAuth.github(githubId, githubSecret)],
+    entry: { mail: (c, letter) => sendSoon(c, letter.to, `Code: ${letter.code}`, letter.link) },
+};
+// Embed on any page (posts to /auth/enter and returns to next after confirmation):
+// <EmailEntry next="/app/notes" lang={c.lang}/>
+// Delete an account with its sessions and provider links:
+// Auth.deletePerson(c.db, person.id);
+```
 
 [Admission](admission.md) gives a site its invitations and its waiting list with these hooks.
 
