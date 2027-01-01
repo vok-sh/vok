@@ -17,6 +17,8 @@ import * as Q from "../../quant.vok";
 import {Tensor, placedOn} from "../../tensor/core.vok";
 import {Lazy} from "../../tensor/lazy.vok";
 import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
 import {Arch, Block, blockWith, Modulation, RowSet, Sequence, gluRows, int8Cores, sequence, silu} from "../../parts/dit.vok";
 import {
     CLIP,
@@ -327,8 +329,35 @@ function Decoder.holds(self: Decoder, bytes: i64): bool {
     if (g === undefined) { return false; }
     try { return g.fits(3 * bytes); } catch { return false; }
 }
+function unitKernel(): Kernel {
+    let k = K.kernel("vae_unit", 256);
+    const out = k.buffer("out", K.E_F32);
+    const x = k.buffer("x", K.E_F32);
+    const total = k.scalar("total");
+    const plane = k.scalar("plane");
+    const e = k.global();
+    k.when(k.lt(e, total));
+    const c = k.udiv(e, plane);
+    const m = pixelMean(); const s = pixelStd();
+    const is0 = k.eq(c, k.long(0)); const is1 = k.eq(c, k.long(1));
+    const std = k.select(is0, k.float(s[0]), k.select(is1, k.float(s[1]), k.float(s[2])));
+    const mean = k.select(is0, k.float(m[0]), k.select(is1, k.float(m[1]), k.float(m[2])));
+    const v = k.add(k.mul(k.load(x, e), std), mean);
+    k.store(out, e, k.min(k.max(v, k.float(0.0)), k.float(1.0)));
+    k.end();
+    return k;
+}
 /** Pixels in ImageNet units ([3, frames, h, w] on `gpu`, or the host) as RGB in [0, 1], f32 where they are. */
 function unitOf(pixels: Tensor, gpu: Option<Gpu>): Tensor {
+    if (!pixels.isHost() && pixels.dtype() === TensorCore.F32 && pixels.shape[0] === 3) {
+        const g = pixels.gpu()!;
+        const xc = pixels.contiguous();
+        const total = xc.size(); const plane = total / 3;
+        const out = g.bytes(4 * total)!;
+        const k = g.compile("vae unit", (): Kernel => unitKernel());
+        g.launch(k, (total + 255) / 256, 256, [out.address(), xc.address(), u64(total), u64(plane)])!;
+        return TensorCore.onDevice(xc.shape, g, out, TensorCore.F32);
+    }
     let mean: Vec<f32> = []; let std: Vec<f32> = [];
     for (const c of range(0, 3)) { mean.push(pixelMean()[c]); std.push(pixelStd()[c]); }
     const channel = (values: Vec<f32>): Lazy => TensorLazy.lazy(placedOn(TensorCore.fromData([3, 1, 1, 1], values), gpu));
@@ -369,10 +398,12 @@ function Decoder.clipWith(self: Decoder, z: Tensor, most: i64, seqs: mut Map<str
     blending.end();
     return out;
 }
-/** The video of the normalized latents `z` ([latents, frames, h, w] on the host, as the transformer samples them):
- * [3, pixel frames, 16 h, 16 w] RGB in [0, 1], on the decoder's device where it has the room, else on the host. Latent frames 5 n + 2 (n >= 1) give 17 n + 5 pixel frames. */
-export function Decoder.decode(self: Decoder, z0: Tensor): Tensor {
-    const ch = self.arch.latents; const frames = z0.shape[1]; const plane = z0.shape[2] * z0.shape[3];
+/** Streams each clip's RGB frames ([3, chunkFrames, 16 h, 16 w] in [0, 1], on device when `near`, else host) to `emit`
+ * without concatenating the full video into one tensor. */
+export function Decoder.decodeEach(
+    self: Decoder, z0: Tensor, near: bool, emit: (chunk: Tensor) => void throws string
+): void throws string {
+    const frames = z0.shape[1];
     let z = unnormalized(z0, 0, self.mean, self.std);
     // Clips of 7 latent frames, 5 apart; the last frame repeats to fill the last clip.
     const tokens = frames + TOKEN_DROP;
@@ -386,26 +417,39 @@ export function Decoder.decode(self: Decoder, z0: Tensor): Tensor {
     let padFrames: i64 = 0;
     for (const k of range(0, pad)) { padFrames += (frames + k) % CLIP === 0 ? 1 : PATCH_T; }
     const total = clips * (CLIP * PATCH_T - PRE_PADDING) + FRAME_OVERLAP - padFrames;
-    // The pixels stay on the device where it has the room (Decoder.holds): a video that went to the host and back for
-    // its encoder paid a first touch of each of its pages twice a job. Else each clip's go to the host as they are
-    // done: the whole video in F32 on the device (5.4 GB at 1280 x 736, 481 frames) and its copies did not fit a 16 GB
-    // card.
-    const near = self.holds(12 * total * 16 * z0.shape[2] * 16 * z0.shape[3]);
     const finished = (pixels: Tensor): Tensor => self.unit(pixels, near);
     let seqs = new Map<string, Sequence>();
-    let parts: Vec<Tensor> = []; let written: i64 = 0;
+    let written: i64 = 0;
     let overlap: Vec<Tensor> = [];
     for (const i of range(0, clips)) {
         const clip = self.clipWith(z.slice(1, CLIP * i, CLIP * i + CLIP_TOKENS), 0, seqs);
         let chunk = clip.slice(1, PRE_PADDING, CLIP * PATCH_T);
         if (overlap.length > 0) { chunk = blend(overlap[0], chunk, FRAME_OVERLAP, 1); }
         const take = Math.minI64(chunk.shape[1], total - written);
-        if (take > 0) { parts.push(finished(chunk.slice(1, 0, take))); written += take; }
+        if (take > 0) { emit(finished(chunk.slice(1, 0, take))); written += take; }
         overlap = [clip.slice(1, CLIP * PATCH_T + PRE_PADDING, clip.shape[1])];
     }
     if (overlap.length > 0 && written < total) {
-        parts.push(finished(overlap[0].slice(1, 0, Math.minI64(overlap[0].shape[1], total - written))));
+        emit(finished(overlap[0].slice(1, 0, Math.minI64(overlap[0].shape[1], total - written))));
     }
+}
+/** The video of the normalized latents `z` ([latents, frames, h, w] on the host, as the transformer samples them):
+ * [3, pixel frames, 16 h, 16 w] RGB in [0, 1], on the decoder's device where it has the room, else on the host. Latent frames 5 n + 2 (n >= 1) give 17 n + 5 pixel frames. */
+export function Decoder.decode(self: Decoder, z0: Tensor): Tensor {
+    const frames = z0.shape[1];
+    const tokens = frames + TOKEN_DROP;
+    const pad = (CLIP - tokens % CLIP) % CLIP;
+    const clips = (tokens + pad) / CLIP - 1;
+    let padFrames: i64 = 0;
+    for (const k of range(0, pad)) { padFrames += (frames + k) % CLIP === 0 ? 1 : PATCH_T; }
+    const total = clips * (CLIP * PATCH_T - PRE_PADDING) + FRAME_OVERLAP - padFrames;
+    // The pixels stay on the device where it has the room (Decoder.holds): a video that went to the host and back for
+    // its encoder paid a first touch of each of its pages twice a job. Else each clip's go to the host as they are
+    // done: the whole video in F32 on the device (5.4 GB at 1280 x 736, 481 frames) and its copies did not fit a 16 GB
+    // card.
+    const near = self.holds(12 * total * 16 * z0.shape[2] * 16 * z0.shape[3]);
+    let parts: Vec<Tensor> = [];
+    self.decodeEach(z0, near, (chunk): void throws string => { parts.push(chunk); })!;
     return TensorCore.concat(parts, 1);
 }
 
