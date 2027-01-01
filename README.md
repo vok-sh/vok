@@ -48,7 +48,7 @@ vok llm connect claude --url http://127.0.0.1:8000 --write --verify  # writes ag
 <summary>Full GPU compatibility list and troubleshooting</summary>
 
 <!-- hardware -->
-Engine support by GPU (each model also needs enough memory):
+**Vok very likely runs on your GPU.** This is about the engine; each model also needs enough memory.
 
 - **Measured by us:** RTX 5090, RTX 4090, RTX PRO 6000, H100 and Strix Halo ([runs on VokBench](https://bench.vok.sh/llm)); RTX 4060 Laptop and M5 Pro (no current public run)
 - **In our daily use, no public run:** RTX 3090, RTX 4070 Ti SUPER, RTX 4080
