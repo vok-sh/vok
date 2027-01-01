@@ -355,8 +355,12 @@ main() {
 		@VARIABLES@_VERSION="$version" "$root/bin/$command" component add "$@" || fail "component installation failed for profile=$profile"
 	fi
 	shown=$(shorten_home "$root")
-	# Measure only the installed version + bin (avoid scanning user data/models/apps inside $root).
-	kb=$(installed_kb "$root/bin" "$root/versions/toolchain-$target-$version-"*)
+	# Measure installed version + bin + component store (avoid scanning user data/models/apps inside $root).
+	if [ -d "$root/store" ]; then
+		kb=$(installed_kb "$root/bin" "$root/versions/toolchain-$target-$version-"* "$root/store")
+	else
+		kb=$(installed_kb "$root/bin" "$root/versions/toolchain-$target-$version-"*)
+	fi
 	if [ "${kb:-0}" -ge 1024 ]; then
 		size_text="$(( (kb + 512) / 1024 )) MB"
 	else
@@ -371,7 +375,7 @@ main() {
 	fi
 	if [ -z "${NO_NEXT:-}" ]; then
 		say ""
-		say "  First build: core, compiler and native tools (Linux x64: about 100 MiB download, ~370 MiB on disk). See vok component list."
+		say "  First build: core, compiler and native tools (Linux x64: about 100 MiB download, ~490 MiB on disk). See vok component list."
 		say "  Next:  vok init hello && cd hello && vok run main.vok"
 		say "     or: vok serve qwen3.5-0.8b"
 		say "  Docs:  $DOCS"

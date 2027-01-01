@@ -28,15 +28,16 @@ Install Vok with the AI engine (Linux x86-64/ARM64, macOS Apple silicon/Intel, W
 ```sh
 # Linux / macOS
 curl -fsSL https://vok.sh/install | sh -s -- --profile ai
+export PATH="$HOME/.vok/bin:$PATH"   # or open a new terminal
 # Windows (PowerShell)
 $env:VOK_INSTALL_PROFILE='ai'; irm https://vok.sh/install.ps1 | iex
 ```
 
-List models that fit your machine, start one local OpenAI/Anthropic/MCP server (with `/monitor` on `:8000`), and connect a coding agent:
+List models that fit your machine, start one local OpenAI/Anthropic/MCP server (with `/monitor` on `:8000`), and connect a coding agent in a second terminal once the server is ready:
 
 ```sh
 vok models                       # list models that fit your RAM / VRAM
-vok serve qwen3.5-0.8b           # starter model (CPU/GPU); or qwen4-35b-a3b on 32 GB+ GPU
+vok serve qwen3.5-0.8b           # starter model (add --cpu on CPU-only machines); or qwen4-35b-a3b on 32 GB+ GPU
 vok llm connect claude --url http://127.0.0.1:8000 --write --verify  # writes agent config and checks connection
 ```
 
@@ -83,7 +84,7 @@ Vok is built in its own self-hosted LLVM language with TypeScript syntax (`.vok`
 
 ```sh
 # Static native binary (Linux: ~236 KiB static-pie ELF, zero glibc)
-vok init hello && cd hello && vok build --release main.vok -o hello
+vok init hello && cd hello && vok build --release main.vok -o hello && ./hello
 
 # Live native web app (79 ms stateful reload)
 vok init my-app --template todo && cd my-app && vok live main.vok

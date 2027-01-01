@@ -21,7 +21,7 @@ A Vok installation puts one executable on your `PATH`: `vok` (`~/.vok/bin/vok`).
 ### Manage components
 
 The first `vok run`, `vok test` or `vok live` can install the compiler and native tools automatically.
-On Linux x64 (v0.6.1), allow about 114 MiB of downloads and ~370 MiB of disk space (run `vok component list` for your version and platform). Python programs
+On Linux x64, allow about 100 MiB of downloads and ~490 MiB of disk space (run `vok component list` for your version and platform). Python programs
 also need the Python component. The CLI shows download and installed sizes before installation.
 
 Use `VOK_OFFLINE=1` to refuse downloads. For other components, approve the prompt or install them

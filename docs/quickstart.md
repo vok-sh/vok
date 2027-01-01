@@ -57,7 +57,7 @@ VOK_YES=1 vok component add --yes embedded
 VOK_YES=1 vok serve qwen3.5-0.8b
 ```
 
-**Plan for the first build.** On Linux x64, the core toolchain (`core`, `compiler`, and `native`) unpacks to ~370 MiB. The first `vok test` or
+**Plan for the first build.** On Linux x64, the core toolchain (`core`, `compiler`, and `native`) unpacks to ~490 MiB. The first `vok test` or
 `vok live` downloads them on demand unless pre-installed above. Pure-SDK programs build to a single static binary;
 hosted apps linking `@vok/*` domain libraries place only the reachable runtime `.so` libraries alongside the executable
 (defaulting to `dist/` when `-o` is omitted). Run `vok component list` to inspect installed components. See
@@ -152,6 +152,16 @@ file hello && ls -lh hello; ldd hello  # Linux: static-pie ELF ("statically link
 
 The result is a native executable that holds the runtime: copy it to a machine without the toolchain and it runs.
 
+## 7. Serve a local model and connect a coding agent
+
+Install the AI profile (`curl -fsSL https://vok.sh/install | sh -s -- --profile ai`), start a starter model (add `--cpu` on CPU-only machines), and connect an agent in a second terminal once the server is ready:
+
+```sh
+vok serve qwen3.5-0.8b --cpu
+# In a second terminal after the server prints its listening address:
+vok llm connect claude --url http://127.0.0.1:8000 --write --verify
+```
+
 ## Keep the toolchain current
 
 | Task | How |
@@ -159,7 +169,7 @@ The result is a native executable that holds the runtime: copy it to a machine w
 | Upgrade | `vok upgrade` |
 | Select a toolchain version | Set `VOK_VERSION=VERSION` for one command, or run `vok upgrade --version VERSION`. |
 | Use an editor | `vok vscode` installs the Vok extension into VS Code; it finds VS Code where it was installed, or says how to install it. Other editors start `vok lsp` and `vok debug --dap` ([editors](guides/editors.md), [debugging](guides/debugging.md)). |
-| Uninstall | `vok uninstall` |
+| Uninstall | `vok uninstall` (pass `--yes` in scripts). Downloaded models (`~/.local/share/vok`) and cache (`~/.cache/vok`) stay until you remove them by hand. |
 
 A version never changes after it is published. Each file of a release has a SHA-256 in an envelope signed with
 Ed25519, and the third-party notices are in `share/licenses/`. Vok is open source under the Apache 2.0
