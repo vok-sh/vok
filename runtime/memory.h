@@ -24,6 +24,8 @@ void *vok_block_take(uint64_t *size);
 void *vok_block_take_zeroed(uint64_t *size);
 /* Refill a context's budget from the shared one it draws on (memory.vok). */
 int32_t vok_memory_more(int64_t *context, int64_t needed);
+/* Whether BYTES more of fresh memory fit the process's limit and host room (memory.vok charge). */
+int32_t vok_memory_charge(int64_t bytes);
 /* The calling thread, as the address of a thread-local no other live thread
  * shares: an owner check costs a compare, not pthread_self and _equal. */
 extern VOK_TLS int64_t vok_thread_mark;

@@ -155,6 +155,27 @@ uint64_t vok_heap_live_bytes(const Vok_Heap *);
 void vok_heap_visit(const Vok_Heap *,void (*each)(void *user,const Vok_HeapType *type,uint64_t bytes),void *user);
 void vok_heap_owners(const Vok_Heap *,uint64_t *table,int64_t count);
 void vok_heap_visit_fields(const Vok_Heap *,const Vok_HeapType *type,void (*each)(void *user,int64_t field,uint64_t bytes),void *user);
+/* Callback table registered by vok_world_services_create so heap.vok traces and sweeps per-World typed arenas
+ * without declaring direct C references to services.c (link_compiler links heap.vok without services.c). */
+typedef struct {
+    int32_t (*gc_begin)(void *world);
+    int32_t (*gc_drain)(void *world, Vok_Heap *heap);
+    void (*gc_end_mark)(void *world);
+    int64_t (*gc_sweep)(void *world, Vok_Context *context);
+    int32_t (*edge)(void *world, Vok_Heap *heap, int64_t arena_id, int64_t handle);
+    int32_t (*validate_edge)(void *world, int64_t arena_id, int64_t handle);
+    int64_t (*live_objects)(void *world);
+    int64_t (*live_bytes)(void *world);
+    int32_t (*has_live_or_pending)(void *world);
+    void (*visit)(void *world, void (*each)(void *user, const Vok_HeapType *type, uint64_t bytes), void *user);
+} Vok_ArenaOps;
+void vok_heap_set_arenas(Vok_Heap *, void *world, const Vok_ArenaOps *ops);
+void vok_heap_ensure_used(Vok_Heap *);
+int64_t vok_heap_defer_depth(const Vok_Heap *);
+void vok_heap_mark_deferred(Vok_Heap *);
+int32_t vok_heap_arena_stress_due(Vok_Heap *);
+int32_t vok_heap_is_stress(const Vok_Heap *);
+int32_t vok_heap_validate_arena_initial(Vok_Heap *, int32_t (*trace)(const void *, Vok_Heap *), const void *initial);
 #ifdef __cplusplus
 }
 #endif

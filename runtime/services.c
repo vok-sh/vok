@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 #include "services.h"
 #include "memory.h"
 #include "resources_internal.h"
@@ -9,6 +10,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0
+#endif
+#endif
 
 typedef struct {
     int32_t (*can_destroy)(Vok_IO *);
@@ -27,18 +39,48 @@ struct Vok_Services {
     Vok_ServiceLimits limits;
     uint32_t world_count,closing;
 };
+typedef int32_t (*Vok_ArenaTraceFn)(const void *payload, Vok_Heap *heap);
+struct Vok_TypedArena {
+    uint8_t *base;
+    uint64_t reserved;
+    uint64_t committed;
+    uint32_t used;
+    uint32_t stride;
+    uint32_t elem_size;
+    uint32_t elem_align;
+    uint32_t live_count;
+    uint32_t free_head;
+    uint32_t bit_words;
+    uint64_t *occupied_bits;
+    uint64_t *mark_bits;
+    Vok_ArenaTraceFn trace;
+};
 struct Vok_WorldServices {
     Vok_Services *services;
     Vok_WorldServices *previous,*next;
     Vok_Heap *heap;
     uint64_t epoch,references,active_calls,pending;
     uint64_t leaving;  /* of pending: the closes that nothing waits for (vok_services_tcp_leave) */
+    uint8_t *arena_bases[VOK_ABI_WORLD_ARENA_CAP]; /* inline base table for O(1) hoisted byte-offset loads */
+    struct Vok_TypedArena arenas[VOK_ABI_WORLD_ARENA_CAP];
+    uint64_t arena_active_mask;
+    uint64_t arena_allocs_since_gc;
+    uint64_t arena_next_collect;
+    uint64_t arena_mark_count;
+    uint64_t arena_mark_cap;
+    uint64_t *arena_mark_stack;
+    const void *arena_pending_initial;
+    Vok_ArenaTraceFn arena_pending_trace;
+    int32_t arena_mark_error;
+    uint8_t arena_marking;
+    uint8_t arena_hook_installed;
 };
 /* Generated code links its root frame onto ctx->world_services->heap->roots itself (compiler/managed.vok
  * enterManaged), at these offsets. */
 VOK_ABI_ASSERT(offsetof(Vok_Context,world_services)==VOK_ABI_CONTEXT_WORLD_SERVICES,"generated root push: context World offset");
 VOK_ABI_ASSERT(offsetof(Vok_WorldServices,services)==0,"quickHeap: World services offset");
 VOK_ABI_ASSERT(offsetof(Vok_WorldServices,heap)==VOK_ABI_WORLD_HEAP,"generated root push: World heap offset");
+VOK_ABI_ASSERT(offsetof(Vok_WorldServices,arena_bases)==VOK_ABI_WORLD_ARENAS,"typed arena: World arena_bases offset");
 VOK_ABI_ASSERT(sizeof(Vok_WorldServices)>=32,"generated ref read: World size");
 VOK_ABI_ASSERT(_Alignof(Vok_Context)>=8&&_Alignof(Vok_WorldServices)>=8,"generated ref read: context and World alignment");
 VOK_ABI_ASSERT(offsetof(Vok_Services,calls)==40,"quickHeap: services calls offset");
@@ -101,6 +143,21 @@ uint64_t vok_services_io_pending(Vok_Services *services,int standing){
     if(owner(services)||!services->io)return 0;
     return services->io_ops->pending(services->io,standing);
 }
+static int32_t arena_gc_begin(void *raw_world);
+static int32_t arena_gc_drain(void *raw_world, Vok_Heap *heap);
+static void arena_gc_end_mark(void *raw_world);
+static int64_t arena_gc_sweep(void *raw_world, Vok_Context *context);
+static int32_t arena_gc_edge(void *raw_world, Vok_Heap *heap, int64_t arena_id, int64_t handle);
+static int32_t arena_validate_edge(void *raw_world, int64_t arena_id, int64_t handle);
+static int64_t arena_live_objects(void *raw_world);
+static int64_t arena_live_bytes(void *raw_world);
+static int32_t arena_has_live_or_pending(void *raw_world);
+static void arena_visit(void *raw_world, void (*each)(void *user, const Vok_HeapType *type, uint64_t bytes), void *user);
+static const Vok_ArenaOps vok_arena_ops = {
+    arena_gc_begin, arena_gc_drain, arena_gc_end_mark, arena_gc_sweep,
+    arena_gc_edge, arena_validate_edge, arena_live_objects, arena_live_bytes,
+    arena_has_live_or_pending, arena_visit
+};
 int32_t vok_world_services_create(Vok_Services *services,uint64_t epoch,Vok_WorldServices **output){
     if(output)*output=NULL;int32_t error=owner(services);if(error)return error;
     if(!output||!epoch)return VOK_SERVICES_ARGUMENT;
@@ -110,6 +167,7 @@ int32_t vok_world_services_create(Vok_Services *services,uint64_t epoch,Vok_Worl
     Vok_WorldServices *world=calloc(1,sizeof(*world));if(!world)return VOK_SERVICES_MEMORY;
     world->heap=vok_heap_create();
     if(!world->heap){free(world);return VOK_SERVICES_MEMORY;}
+    vok_heap_set_arenas(world->heap,world,&vok_arena_ops);
     world->services=services;world->epoch=epoch;world->references=1;
     world->next=services->worlds;if(world->next)world->next->previous=world;
     services->worlds=world;services->world_count++;*output=world;return 0;
@@ -132,6 +190,28 @@ int32_t vok_world_services_barrier(Vok_WorldServices *world,Vok_ServiceBarrier *
     if(error==VOK_RESOURCE_BUSY)output->blockers|=VOK_BARRIER_RESOURCE;else if(error)return error;
     return 0;
 }
+static void vok_world_arenas_destroy(Vok_WorldServices *world){
+    if(!world)return;
+    for(uint32_t i=0;i<VOK_ABI_WORLD_ARENA_CAP;i++){
+        struct Vok_TypedArena *a=&world->arenas[i];
+        if(a->base){
+#ifdef _WIN32
+            VirtualFree(a->base,0,MEM_RELEASE);
+#else
+            munmap(a->base,(size_t)a->reserved);
+#endif
+        }
+        free(a->occupied_bits);
+        free(a->mark_bits);
+        memset(a,0,sizeof(*a));
+        world->arena_bases[i]=NULL;
+    }
+    free(world->arena_mark_stack);
+    world->arena_mark_stack=NULL;
+    world->arena_mark_count=0;
+    world->arena_mark_cap=0;
+    world->arena_active_mask=0;
+}
 int32_t vok_world_services_release(Vok_WorldServices **pointer){
     if(!pointer)return VOK_SERVICES_ARGUMENT;
     Vok_WorldServices *world=*pointer;int32_t error=world_owner(world);if(error)return error;
@@ -139,6 +219,8 @@ int32_t vok_world_services_release(Vok_WorldServices **pointer){
     Vok_ServiceBarrier barrier;error=vok_world_services_barrier(world,&barrier);if(error)return error;
     if(barrier.blockers)return VOK_SERVICES_BUSY;
     vok_services_run_destroy_hook(world);
+    vok_heap_set_arenas(world->heap,NULL,NULL);
+    vok_world_arenas_destroy(world);
     error=vok_heap_destroy(world->heap);if(error)return error;
     Vok_Services *services=world->services;
     if(world->previous)world->previous->next=world->next;else services->worlds=world->next;
@@ -168,6 +250,392 @@ Vok_Heap *vok_services_heap(Vok_Context *context){
     Vok_ServiceCall *call=innermost;
     if(call&&context==&call->context)return call->world->heap;
     Vok_WorldServices *world=vok_services_context(context);return world?world->heap:NULL;
+}
+static int32_t arena_gc_begin(void *raw_world){
+    Vok_WorldServices *world=(Vok_WorldServices *)raw_world;
+    if(!world)return 0;
+    uint64_t mask=world->arena_active_mask;
+    while(mask){
+        uint32_t i=(uint32_t)__builtin_ctzll(mask);
+        mask&=mask-1ULL;
+        struct Vok_TypedArena *a=&world->arenas[i];
+        if(a->bit_words>0&&a->mark_bits)memset(a->mark_bits,0,(size_t)a->bit_words*sizeof(uint64_t));
+    }
+    world->arena_mark_count=0;
+    world->arena_mark_error=0;
+    world->arena_marking=1;
+    return 0;
+}
+static int32_t arena_validate_edge(void *raw_world,int64_t arena_id,int64_t handle){
+    Vok_WorldServices *world=(Vok_WorldServices *)raw_world;
+    if(!world||arena_id<0||arena_id>=VOK_ABI_WORLD_ARENA_CAP||handle<=0||handle>(int64_t)UINT32_MAX)return VOK_HEAP_STALE;
+    struct Vok_TypedArena *a=&world->arenas[arena_id];
+    uint32_t off=(uint32_t)handle;
+    if(!a->base||!a->stride||off<a->stride||off>=a->used||(off%a->stride)!=0)return VOK_HEAP_STALE;
+    uint32_t slot=off/a->stride;
+    if((slot>>6)>=a->bit_words||!a->occupied_bits||((a->occupied_bits[slot>>6]>>(slot&63u))&1ULL)==0ULL)return VOK_HEAP_STALE;
+    return 0;
+}
+static int32_t arena_gc_edge(void *raw_world,Vok_Heap *heap,int64_t arena_id,int64_t handle){
+    (void)heap;
+    Vok_WorldServices *world=(Vok_WorldServices *)raw_world;
+    if(!world||!world->arena_marking)return 0;
+    if(arena_id<0||arena_id>=VOK_ABI_WORLD_ARENA_CAP||handle<=0||handle>(int64_t)UINT32_MAX){
+        world->arena_mark_error=VOK_HEAP_ROOT;return VOK_HEAP_ROOT;
+    }
+    struct Vok_TypedArena *a=&world->arenas[arena_id];
+    uint32_t off=(uint32_t)handle;
+    if(!a->base||!a->stride||off<a->stride||off>=a->used||(off%a->stride)!=0){
+        world->arena_mark_error=VOK_HEAP_ROOT;return VOK_HEAP_ROOT;
+    }
+    uint32_t slot=off/a->stride;
+    uint32_t word_idx=slot>>6;
+    uint64_t bit=1ULL<<(slot&63u);
+    if(word_idx>=a->bit_words||!a->occupied_bits||(a->occupied_bits[word_idx]&bit)==0ULL){
+        world->arena_mark_error=VOK_HEAP_ROOT;return VOK_HEAP_ROOT;
+    }
+    if(a->mark_bits[word_idx]&bit)return 0;
+    a->mark_bits[word_idx]|=bit;
+    if(a->trace){
+        if(world->arena_mark_count>=world->arena_mark_cap){
+            uint64_t next_cap=world->arena_mark_cap?world->arena_mark_cap*2ULL:256ULL;
+            int64_t delta=(int64_t)((next_cap-world->arena_mark_cap)*sizeof(uint64_t));
+            if(!vok_memory_charge(delta)){world->arena_mark_error=VOK_HEAP_MEMORY;return VOK_HEAP_MEMORY;}
+            uint64_t *fresh=realloc(world->arena_mark_stack,(size_t)(next_cap*sizeof(uint64_t)));
+            if(!fresh){world->arena_mark_error=VOK_HEAP_MEMORY;return VOK_HEAP_MEMORY;}
+            world->arena_mark_stack=fresh;world->arena_mark_cap=next_cap;
+        }
+        world->arena_mark_stack[world->arena_mark_count++]=((uint64_t)(uint32_t)arena_id<<32)|(uint64_t)off;
+    }
+    return 0;
+}
+static int32_t arena_gc_drain(void *raw_world,Vok_Heap *heap){
+    Vok_WorldServices *world=(Vok_WorldServices *)raw_world;
+    if(!world||!world->arena_marking)return 0;
+    if(world->arena_mark_error)return world->arena_mark_error;
+    if(world->arena_pending_initial&&world->arena_pending_trace){
+        int32_t err=world->arena_pending_trace(world->arena_pending_initial,heap);
+        if(err){world->arena_mark_error=err;return err;}
+    }
+    while(world->arena_mark_count>0){
+        uint64_t packed=world->arena_mark_stack[--world->arena_mark_count];
+        uint32_t id=(uint32_t)(packed>>32);
+        uint32_t off=(uint32_t)(packed&0xffffffffu);
+        struct Vok_TypedArena *a=&world->arenas[id];
+        int32_t err=a->trace(a->base+off,heap);
+        if(err){world->arena_mark_error=err;return err;}
+    }
+    return world->arena_mark_error;
+}
+static void arena_gc_end_mark(void *raw_world){
+    Vok_WorldServices *world=(Vok_WorldServices *)raw_world;
+    if(world)world->arena_marking=0;
+}
+static int64_t arena_gc_sweep(void *raw_world,Vok_Context *context){
+    Vok_WorldServices *world=(Vok_WorldServices *)raw_world;
+    if(!world)return 0;
+    int64_t total_freed=0;
+    uint64_t total_live=0;
+    uint64_t mask=world->arena_active_mask;
+    while(mask){
+        uint32_t i=(uint32_t)__builtin_ctzll(mask);
+        mask&=mask-1ULL;
+        struct Vok_TypedArena *a=&world->arenas[i];
+        if(!a->base||!a->stride||a->used<=a->stride||!a->occupied_bits||!a->mark_bits){
+            total_live+=a->live_count;continue;
+        }
+        uint32_t stride=a->stride;
+        uint32_t max_slot=(a->used/stride)-1u;
+        uint64_t freed_slots=0;
+        /* 1. Trim trailing dead slots downward, only crediting previously occupied slots. */
+        uint32_t high_slot=max_slot;
+        while(high_slot>=1u){
+            uint32_t w=high_slot>>6;uint64_t b=1ULL<<(high_slot&63u);
+            if(a->mark_bits[w]&b)break;
+            if(a->occupied_bits[w]&b){
+                a->occupied_bits[w]&=~b;
+                if(a->live_count>0)a->live_count--;
+                freed_slots++;
+            }
+            high_slot--;
+        }
+        a->used=(high_slot+1u)*stride;
+        /* 2. Rebuild free_head cleanly over [1..high_slot] so trimmed slots never remain on free list. */
+        uint32_t free_head=0;
+        for(uint32_t slot=high_slot;slot>=1u;slot--){
+            uint32_t w=slot>>6;uint64_t b=1ULL<<(slot&63u);
+            if(a->mark_bits[w]&b)continue;
+            if(a->occupied_bits[w]&b){
+                a->occupied_bits[w]&=~b;
+                if(a->live_count>0)a->live_count--;
+                freed_slots++;
+            }
+            uint32_t off=slot*stride;
+            *(uint32_t *)(a->base+off)=free_head;
+            free_head=off;
+        }
+        a->free_head=free_head;
+        if(freed_slots>0){
+            total_freed+=(int64_t)freed_slots;
+            if(context){
+                int64_t credit=(int64_t)(freed_slots*(uint64_t)stride);
+                context->memory_remaining=(uint64_t)((int64_t)context->memory_remaining+credit);
+            }
+        }
+        /* 3. Physically release trailing unused 2 MiB slabs once >= 4 MiB sit empty (guarded against underflow). */
+        uint64_t slab_2m=2ULL<<20;
+        uint64_t keep=(((uint64_t)a->used+slab_2m-1ULL)/slab_2m)*slab_2m;
+        if(a->committed>keep&&a->committed-keep>=(4ULL<<20)){
+            uint64_t release_len=a->committed-keep;
+#ifdef _WIN32
+            VirtualFree(a->base+keep,(SIZE_T)release_len,MEM_DECOMMIT);
+#else
+            madvise(a->base+keep,(size_t)release_len,MADV_DONTNEED);
+            mprotect(a->base+keep,(size_t)release_len,PROT_NONE);
+#endif
+            a->committed=keep;
+        }
+        total_live+=a->live_count;
+    }
+    world->arena_allocs_since_gc=0;
+    world->arena_next_collect=total_live>4096ULL?total_live:4096ULL;
+    return total_freed;
+}
+static int64_t arena_live_objects(void *raw_world){
+    Vok_WorldServices *world=(Vok_WorldServices *)raw_world;
+    if(!world||!world->arena_active_mask)return 0;
+    int64_t total=0;uint64_t mask=world->arena_active_mask;
+    while(mask){
+        uint32_t i=(uint32_t)__builtin_ctzll(mask);mask&=mask-1ULL;
+        total+=(int64_t)world->arenas[i].live_count;
+    }
+    return total;
+}
+static int64_t arena_live_bytes(void *raw_world){
+    Vok_WorldServices *world=(Vok_WorldServices *)raw_world;
+    if(!world||!world->arena_active_mask)return 0;
+    int64_t total=0;uint64_t mask=world->arena_active_mask;
+    while(mask){
+        uint32_t i=(uint32_t)__builtin_ctzll(mask);mask&=mask-1ULL;
+        total+=(int64_t)((uint64_t)world->arenas[i].live_count*(uint64_t)world->arenas[i].stride);
+    }
+    return total;
+}
+static int32_t arena_has_live_or_pending(void *raw_world){
+    Vok_WorldServices *world=(Vok_WorldServices *)raw_world;
+    if(!world)return 0;
+    if(world->arena_pending_initial)return 1;
+    uint64_t mask=world->arena_active_mask;
+    while(mask){
+        uint32_t i=(uint32_t)__builtin_ctzll(mask);mask&=mask-1ULL;
+        if(world->arenas[i].live_count>0||world->arenas[i].used>world->arenas[i].stride)return 1;
+    }
+    return 0;
+}
+#define VOK_ARENA_KEY_ROW(hi,lo) \
+    {'t','y','p','e','d','_','a','r','e','n','a','_',hi,lo}
+#define VOK_ARENA_KEY_8(base,h0,l0,h1,l1,h2,l2,h3,l3,h4,l4,h5,l5,h6,l6,h7,l7) \
+    VOK_ARENA_KEY_ROW(h0,l0), VOK_ARENA_KEY_ROW(h1,l1), VOK_ARENA_KEY_ROW(h2,l2), VOK_ARENA_KEY_ROW(h3,l3), \
+    VOK_ARENA_KEY_ROW(h4,l4), VOK_ARENA_KEY_ROW(h5,l5), VOK_ARENA_KEY_ROW(h6,l6), VOK_ARENA_KEY_ROW(h7,l7)
+static const uint64_t vok_arena_census_keys[VOK_ABI_WORLD_ARENA_CAP][14] = {
+    VOK_ARENA_KEY_8(0,  '0','0','0','1','0','2','0','3','0','4','0','5','0','6','0','7'),
+    VOK_ARENA_KEY_8(8,  '0','8','0','9','1','0','1','1','1','2','1','3','1','4','1','5'),
+    VOK_ARENA_KEY_8(16, '1','6','1','7','1','8','1','9','2','0','2','1','2','2','2','3'),
+    VOK_ARENA_KEY_8(24, '2','4','2','5','2','6','2','7','2','8','2','9','3','0','3','1'),
+    VOK_ARENA_KEY_8(32, '3','2','3','3','3','4','3','5','3','6','3','7','3','8','3','9'),
+    VOK_ARENA_KEY_8(40, '4','0','4','1','4','2','4','3','4','4','4','5','4','6','4','7'),
+    VOK_ARENA_KEY_8(48, '4','8','4','9','5','0','5','1','5','2','5','3','5','4','5','5'),
+    VOK_ARENA_KEY_8(56, '5','6','5','7','5','8','5','9','6','0','6','1','6','2','6','3')
+};
+#define VOK_ARENA_TYPE_1(i) {NULL,(const unsigned char *)vok_arena_census_keys[i],sizeof(vok_arena_census_keys[i]),NULL,0,NULL,NULL,NULL}
+#define VOK_ARENA_TYPE_8(b) \
+    VOK_ARENA_TYPE_1((b)+0),VOK_ARENA_TYPE_1((b)+1),VOK_ARENA_TYPE_1((b)+2),VOK_ARENA_TYPE_1((b)+3), \
+    VOK_ARENA_TYPE_1((b)+4),VOK_ARENA_TYPE_1((b)+5),VOK_ARENA_TYPE_1((b)+6),VOK_ARENA_TYPE_1((b)+7)
+static const Vok_HeapType vok_arena_census_types[VOK_ABI_WORLD_ARENA_CAP] = {
+    VOK_ARENA_TYPE_8(0),VOK_ARENA_TYPE_8(8),VOK_ARENA_TYPE_8(16),VOK_ARENA_TYPE_8(24),
+    VOK_ARENA_TYPE_8(32),VOK_ARENA_TYPE_8(40),VOK_ARENA_TYPE_8(48),VOK_ARENA_TYPE_8(56)
+};
+static void arena_visit(void *raw_world, void (*each)(void *user, const Vok_HeapType *type, uint64_t bytes), void *user){
+    Vok_WorldServices *world=(Vok_WorldServices *)raw_world;
+    if(!world||!each||!world->arena_active_mask)return;
+    uint64_t mask=world->arena_active_mask;
+    while(mask){
+        uint32_t i=(uint32_t)__builtin_ctzll(mask);mask&=mask-1ULL;
+        struct Vok_TypedArena *a=&world->arenas[i];
+        if(!a->live_count||!a->stride)continue;
+        for(uint64_t k=0;k<a->live_count;k++)each(user,&vok_arena_census_types[i],(uint64_t)a->stride);
+    }
+}
+int32_t vok_services_arena_alloc(Vok_Context *context,uint32_t arena_id,uint32_t elem_size,uint32_t elem_align,
+                                 Vok_ArenaTraceFn trace_fn,const void *initial,uint32_t *out_handle){
+    if(!out_handle)return VOK_SERVICES_ARGUMENT;
+    *out_handle=0;
+    if(!context||!initial||!elem_size||!elem_align||(elem_align&(elem_align-1u))!=0||elem_align>64u
+       ||arena_id>=VOK_ABI_WORLD_ARENA_CAP)return VOK_SERVICES_ARGUMENT;
+    Vok_ServiceCall *call=innermost;
+    Vok_WorldServices *world=(call&&context==&call->context)?call->world:vok_services_context(context);
+    if(!world)return VOK_SERVICES_WORLD;
+    int32_t owner_err=world_owner(world);
+    if(owner_err)return owner_err;
+    if(world->arena_marking)return VOK_SERVICES_BUSY;
+    /* Check NO_ALLOC before any GC, hook registration, or allocation side effect. */
+    if(context->grants&VOK_GRANT_NO_ALLOC)return VOK_FAULT_MEMORY;
+    uint32_t align=elem_align<4u?4u:elem_align;
+    uint32_t min_sz=elem_size<4u?4u:elem_size;
+    if(min_sz>(1u<<28))return VOK_SERVICES_ARGUMENT;
+    uint32_t stride=(min_sz+align-1u)&~(align-1u);
+    struct Vok_TypedArena *arena=&world->arenas[arena_id];
+    if(arena->base&&(arena->stride!=stride||arena->elem_size!=elem_size||arena->elem_align!=elem_align||arena->trace!=trace_fn))
+        return VOK_SERVICES_ARGUMENT;
+    if(!world->arena_hook_installed){vok_heap_ensure_used(world->heap);world->arena_hook_installed=1;}
+    if(trace_fn&&vok_heap_is_stress(world->heap)){
+        int32_t verr=vok_heap_validate_arena_initial(world->heap,trace_fn,initial);
+        if(verr)return verr;
+    }
+    int32_t error=0;
+    int64_t need=(int64_t)stride;
+    int budget_charged=0;
+    int collected_this_call=0;
+    world->arena_pending_initial=initial;
+    world->arena_pending_trace=trace_fn;
+    if(world->arena_next_collect==0)world->arena_next_collect=4096ULL;
+    /* Threshold / stress GC before reserving a new slot. */
+    int stress_due=vok_heap_arena_stress_due(world->heap);
+    if(stress_due||(arena->free_head==0&&world->arena_allocs_since_gc>=world->arena_next_collect)){
+        if(vok_heap_defer_depth(world->heap)>0){
+            vok_heap_mark_deferred(world->heap);
+        }else{
+            uint64_t reclaimed=0;
+            int32_t cerr=vok_heap_collect(world->heap,context,&reclaimed);
+            if(cerr&&cerr!=VOK_HEAP_BUSY){error=cerr;goto out;}
+            if(cerr==0)collected_this_call=1;
+        }
+    }
+    /* Budget charge: try refill, then GC once, then recheck budget before refill again. */
+    if((int64_t)context->memory_remaining<need&&!vok_memory_more((int64_t *)context,need)){
+        if(!collected_this_call){
+            uint64_t reclaimed=0;
+            int32_t cerr=vok_heap_collect(world->heap,context,&reclaimed);
+            if(cerr&&cerr!=VOK_HEAP_BUSY){error=cerr;goto out;}
+            if(cerr==0)collected_this_call=1;
+        }
+        if((int64_t)context->memory_remaining<need&&!vok_memory_more((int64_t *)context,need)){
+            error=VOK_FAULT_MEMORY;goto out;
+        }
+    }
+    context->memory_remaining=(uint64_t)((int64_t)context->memory_remaining-need);
+    budget_charged=1;
+    uint32_t off=0;
+    if(arena->free_head!=0){
+        off=arena->free_head;
+        arena->free_head=*(uint32_t *)(arena->base+off);
+    }else{
+        if(!arena->base){
+            static const uint64_t reserves[4]={1ULL<<31,256ULL<<20,64ULL<<20,16ULL<<20};
+            uint8_t *base=NULL;uint64_t reserve=0;
+            for(int r=0;r<4;r++){
+                if(reserves[r]<(uint64_t)stride*2ULL)continue;
+#ifdef _WIN32
+                base=(uint8_t *)VirtualAlloc(NULL,(SIZE_T)reserves[r],MEM_RESERVE,PAGE_NOACCESS);
+                if(base){reserve=reserves[r];break;}
+#else
+                void *mapped=mmap(NULL,(size_t)reserves[r],PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
+                if(mapped!=MAP_FAILED){base=(uint8_t *)mapped;reserve=reserves[r];break;}
+#endif
+            }
+            if(!base){error=VOK_FAULT_MEMORY;goto out;}
+            arena->base=base;arena->reserved=reserve;arena->committed=0;
+            arena->stride=stride;arena->elem_size=elem_size;arena->elem_align=elem_align;
+            arena->trace=trace_fn;arena->used=stride;
+            world->arena_bases[arena_id]=base;
+            world->arena_active_mask|=(1ULL<<arena_id);
+        }
+        for(int attempt=0;attempt<2;attempt++){
+            if(arena->free_head!=0){
+                off=arena->free_head;arena->free_head=*(uint32_t *)(arena->base+off);break;
+            }
+            uint64_t off64=(uint64_t)arena->used;
+            uint64_t end64=off64+(uint64_t)stride;
+            if(end64>arena->reserved||end64>(uint64_t)UINT32_MAX){
+                if(!collected_this_call){
+                    uint64_t reclaimed=0;
+                    int32_t cerr=vok_heap_collect(world->heap,context,&reclaimed);
+                    if(cerr&&cerr!=VOK_HEAP_BUSY){error=cerr;goto out;}
+                    if(cerr==0){collected_this_call=1;continue;}
+                }
+                error=VOK_FAULT_MEMORY;goto out;
+            }
+            uint32_t slot=(uint32_t)(off64/(uint64_t)stride);
+            uint32_t need_words=(slot>>6)+1u;
+            if(need_words>arena->bit_words){
+                uint32_t next_words=arena->bit_words?arena->bit_words*2u:64u;
+                while(next_words<need_words)next_words*=2u;
+                int64_t delta=(int64_t)((uint64_t)(next_words-arena->bit_words)*16ULL);
+                if(!vok_memory_charge(delta)){
+                    if(!collected_this_call){
+                        uint64_t reclaimed=0;
+                        int32_t cerr=vok_heap_collect(world->heap,context,&reclaimed);
+                        if(cerr&&cerr!=VOK_HEAP_BUSY){error=cerr;goto out;}
+                        if(cerr==0){collected_this_call=1;continue;}
+                    }
+                    error=VOK_FAULT_MEMORY;goto out;
+                }
+                uint64_t *new_occ=calloc((size_t)next_words,sizeof(uint64_t));
+                uint64_t *new_mrk=new_occ?calloc((size_t)next_words,sizeof(uint64_t)):NULL;
+                if(!new_occ||!new_mrk){free(new_occ);free(new_mrk);error=VOK_FAULT_MEMORY;goto out;}
+                if(arena->bit_words){
+                    memcpy(new_occ,arena->occupied_bits,(size_t)arena->bit_words*sizeof(uint64_t));
+                    memcpy(new_mrk,arena->mark_bits,(size_t)arena->bit_words*sizeof(uint64_t));
+                }
+                free(arena->occupied_bits);
+                free(arena->mark_bits);
+                arena->occupied_bits=new_occ;
+                arena->mark_bits=new_mrk;
+                arena->bit_words=next_words;
+            }
+            if(end64>arena->committed){
+                uint64_t slab=arena->committed?(2ULL<<20):(64ULL<<10);
+                uint64_t need_commit=end64-arena->committed;
+                uint64_t grow=((need_commit+slab-1ULL)/slab)*slab;
+                if(arena->committed+grow>arena->reserved)grow=arena->reserved-arena->committed;
+                if(!vok_memory_charge((int64_t)grow)){
+                    if(!collected_this_call){
+                        uint64_t reclaimed=0;
+                        int32_t cerr=vok_heap_collect(world->heap,context,&reclaimed);
+                        if(cerr&&cerr!=VOK_HEAP_BUSY){error=cerr;goto out;}
+                        if(cerr==0){collected_this_call=1;continue;}
+                    }
+                    error=VOK_FAULT_MEMORY;goto out;
+                }
+#ifdef _WIN32
+                if(!VirtualAlloc(arena->base+arena->committed,(SIZE_T)grow,MEM_COMMIT,PAGE_READWRITE)){
+                    error=VOK_FAULT_MEMORY;goto out;
+                }
+#else
+                if(mprotect(arena->base+arena->committed,(size_t)grow,PROT_READ|PROT_WRITE)!=0){
+                    error=VOK_FAULT_MEMORY;goto out;
+                }
+#endif
+                arena->committed+=grow;
+            }
+            off=(uint32_t)off64;
+            arena->used=(uint32_t)end64;
+            break;
+        }
+        if(off==0){error=VOK_FAULT_MEMORY;goto out;}
+    }
+    memcpy(arena->base+off,initial,(size_t)elem_size);
+    uint32_t slot=off/stride;
+    arena->occupied_bits[slot>>6]|=(1ULL<<(slot&63u));
+    arena->live_count+=1u;
+    world->arena_allocs_since_gc+=1u;
+    budget_charged=0;
+    *out_handle=off;
+out:
+    world->arena_pending_initial=NULL;
+    world->arena_pending_trace=NULL;
+    if(budget_charged)context->memory_remaining=(uint64_t)((int64_t)context->memory_remaining+need);
+    return error;
 }
 /* Fast-path helpers exported by runtime/heap.vok; offsets below are checked by heap.vok generatedOffsets(). */
 int32_t vok_services_ref_lend_slow(Vok_Context *,Vok_Ref,const Vok_HeapType *,void **payload);
