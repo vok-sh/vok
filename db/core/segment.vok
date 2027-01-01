@@ -106,12 +106,21 @@ export type ColdHome = {
     shorts: Task.Cell<Vec<Option<Vec<i16>>>>;
     tinies: Task.Cell<Vec<Option<Vec<i8>>>>;
     hashes: Task.Cell<Vec<Option<Vec<u64>>>>;
+    likes: Task.Cell<Vec<Option<DictionaryLike>>>;
+    /** 1-word atomic state for LIKE writers, evictors, readers, waiters, and disposal. */
+    likeState: Task.Words;
     directory: Task.Cell<Vec<i64>>;
     strings: Task.Cell<Vec<i64>>;
     /** Word 0: when the home was last read; word 1 + AT: when column AT was. */
     stamps: Task.Words;
     meter: ColdMeter;
 };
+type DictionaryLike = { pattern: string; entries: i64; words: Vec<u64>; };
+
+function likeBytes(like: Option<DictionaryLike>): i64 {
+    return like === undefined ? 0 : like.pattern.byteLength + 8 * like.words.length;
+}
+
 /** Engine-wide: a clock that orders cold reads (the least recently read is released first), the bytes
  * read back since the last eviction (Engine.evictCold), the bytes the cells hold now, and the budget
  * they stay within: past it a column read back serves its query and is not kept, so a scan of more
@@ -123,6 +132,10 @@ export type ColdMeter = {
     clock: Task.Atomic;
     loaded: Task.Cell<i64>;
     held: Task.Cell<i64>;
+    /** Exact atomic byte total of cached LIKE bitsets, kept outside Engine.evictCold's held recount. */
+    likeHeld: Task.Atomic;
+    /** Engine-wide wakeup cell for contended ColdHome LIKE eviction/disposal waits (zero per-home channels). */
+    likeWake: Task.Cell<i64>;
     budget: Task.Cell<i64>;
     wanted: Task.Cell<i64>;
     grants: Task.Atomic;
@@ -144,6 +157,8 @@ export function coldMeter(): ColdMeter {
         clock: Task.atomic(0),
         loaded: Task.cell<i64>(0),
         held: Task.cell<i64>(0),
+        likeHeld: Task.atomic(0),
+        likeWake: Task.lasting<i64>(0),
         budget: Task.cell<i64>(0),
         wanted: Task.cell<i64>(0),
         grants: Task.atomic(0),
@@ -157,10 +172,13 @@ export function coldMeter(): ColdMeter {
     };
 }
 
+/** Total cold bytes held across columns, lanes, indexes, merged dictionaries, and LIKE bitsets. */
+export function ColdMeter.heldBytes(self: ColdMeter): i64 { return self.held.load() + self.likeHeld.load(); }
 /** No cold home or grant can use the meter after its engine's last snapshot closes. */
 export function ColdMeter.dispose(self: ColdMeter): void {
     self.loaded.dispose();
     self.held.dispose();
+    self.likeWake.dispose();
     self.budget.dispose();
     self.wanted.dispose();
     self.freed.dispose();
@@ -332,14 +350,125 @@ export function coldHome(disk: Disk, path: string, meter: ColdMeter, width: i64)
         shorts: Task.lasting<Vec<Option<Vec<i16>>>>([]),
         tinies: Task.lasting<Vec<Option<Vec<i8>>>>([]),
         hashes: Task.lasting<Vec<Option<Vec<u64>>>>([]),
+        likes: Task.lasting<Vec<Option<DictionaryLike>>>([]),
+        likeState: Task.words(1),
         directory: Task.lasting<Vec<i64>>([]),
         strings: Task.lasting<Vec<i64>>([]),
         stamps: Task.words(width + 1),
         meter: meter
     };
 }
-/** The bytes of the columns this home holds read back. */
-export function ColdHome.heldBytes(self: ColdHome): i64 {
+const LIKE_WRITER: i64 = 1;
+const LIKE_EVICT: i64 = 2;
+const LIKE_DISPOSED: i64 = 4;
+const LIKE_READER_UNIT: i64 = 8;
+const LIKE_WAIT_UNIT: i64 = 4294967296;
+const LIKE_READER_MASK: i64 = LIKE_WAIT_UNIT - LIKE_READER_UNIT;
+const LIKE_WAIT_MASK: i64 = 9223372036854775807 - (LIKE_WAIT_UNIT - 1);
+
+function ColdHome.enterLikeRead(self: ColdHome): bool {
+    while (true) {
+        const cur = self.likeState.load(0);
+        if ((cur & LIKE_DISPOSED) !== 0) { return false; }
+        if (self.likeState.compareExchange(0, cur, cur + LIKE_READER_UNIT)) { return true; }
+    }
+}
+function ColdHome.leaveLikeRead(self: ColdHome): void {
+    while (true) {
+        const cur = self.likeState.load(0); const next = cur - LIKE_READER_UNIT;
+        if (!self.likeState.compareExchange(0, cur, next)) { continue; }
+        if ((next & LIKE_DISPOSED) !== 0 && (next & LIKE_READER_MASK) === 0) { void self.meter.likeWake.store(0); }
+        return;
+    }
+}
+function ColdHome.tryEnterLikeWriter(self: ColdHome): bool {
+    while (true) {
+        const cur = self.likeState.load(0);
+        if ((cur & (LIKE_WRITER | LIKE_EVICT | LIKE_DISPOSED)) !== 0 || cur >= LIKE_WAIT_UNIT) { return false; }
+        if (self.likeState.compareExchange(0, cur, cur | LIKE_WRITER)) { return true; }
+    }
+}
+function ColdHome.finishLikeWriter(self: ColdHome): void {
+    while (true) {
+        const cur = self.likeState.load(0); const next = cur - LIKE_WRITER;
+        if (!self.likeState.compareExchange(0, cur, next)) { continue; }
+        if ((next & LIKE_EVICT) !== 0) { void self.meter.likeWake.store(0); }
+        return;
+    }
+}
+function ColdHome.decLikeWaiter(self: ColdHome): void {
+    using held = Task.shield();
+    while (true) {
+        const cur = self.likeState.load(0); const next = cur - LIKE_WAIT_UNIT;
+        if (!self.likeState.compareExchange(0, cur, next)) { continue; }
+        if ((next & LIKE_DISPOSED) !== 0 && next < LIKE_WAIT_UNIT) { void self.meter.likeWake.store(0); }
+        return;
+    }
+}
+function ColdHome.releaseLikeEvict(self: ColdHome): void {
+    using held = Task.shield();
+    while (true) {
+        const cur = self.likeState.load(0); const next = cur - LIKE_EVICT;
+        if (!self.likeState.compareExchange(0, cur, next)) { continue; }
+        if (next >= LIKE_WAIT_UNIT) { void self.meter.likeWake.store(0); }
+        return;
+    }
+}
+function ColdHome.waitLikeClear(self: ColdHome, mask: i64): void {
+    while ((self.likeState.load(0) & mask) !== 0) {
+        const ver = self.meter.likeWake.version();
+        if ((self.likeState.load(0) & mask) === 0) { break; }
+        void self.meter.likeWake.wait(ver, -1);
+    }
+}
+/** Acquires exclusive LIKE eviction/disposal ownership, blocking writers so evictors are never starved.
+ * When `forDispose` is false, waits on `meter.likeWake` are cancellable and clean up before faulting. */
+function ColdHome.acquireLikeEvict(self: ColdHome, forDispose: bool): bool {
+    let waiting = false;
+    while (true) {
+        const cur = self.likeState.load(0);
+        if ((cur & LIKE_DISPOSED) !== 0) { if (waiting) { self.decLikeWaiter(); } return false; }
+        if ((cur & LIKE_EVICT) === 0) {
+            if (!forDispose && !waiting && (cur & LIKE_WRITER) !== 0) {
+                if (self.meter.likeWake.wait(0, 0) < 0) { void self.meter.likeWake.wait(-1, 0); return false; }
+            }
+            if (self.likeState.compareExchange(0, cur, (waiting ? cur - LIKE_WAIT_UNIT : cur) | LIKE_EVICT)) { break; }
+            continue;
+        }
+        if (!waiting) {
+            if (!forDispose && self.meter.likeWake.wait(0, 0) < 0) { void self.meter.likeWake.wait(-1, 0); return false; }
+            if (!self.likeState.compareExchange(0, cur, cur + LIKE_WAIT_UNIT)) { continue; }
+            waiting = true;
+        }
+        const ver = self.meter.likeWake.version();
+        const again = self.likeState.load(0);
+        if ((again & LIKE_DISPOSED) !== 0 || (again & LIKE_EVICT) === 0) { continue; }
+        if (self.meter.likeWake.wait(ver, -1) < 0) { self.decLikeWaiter(); void self.meter.likeWake.wait(-1, 0); return false; }
+    }
+    while ((self.likeState.load(0) & LIKE_WRITER) !== 0) {
+        const ver = self.meter.likeWake.version();
+        if ((self.likeState.load(0) & LIKE_WRITER) === 0) { break; }
+        if (self.meter.likeWake.wait(ver, -1) < 0) { self.releaseLikeEvict(); void self.meter.likeWake.wait(-1, 0); return false; }
+    }
+    return true;
+}
+function ColdHome.snapshotLikes(self: ColdHome): Vec<Option<DictionaryLike>> {
+    using held = Task.shield();
+    if (!self.enterLikeRead()) { return []; }
+    try { return self.likes.load(); } finally { self.leaveLikeRead(); }
+}
+/** The bytes of the LIKE bitset this home holds for column `at`. */
+function ColdHome.likeAt(self: ColdHome, at: i64): i64 {
+    if (at < 0) { return 0; }
+    const likes = self.snapshotLikes();
+    return at < likes.length ? likeBytes(likes[at]) : 0;
+}
+/** The bytes of all LIKE bitsets this home holds. */
+export function ColdHome.likeTotalBytes(self: ColdHome): i64 {
+    let n: i64 = 0; for (const like of self.snapshotLikes()) { n += likeBytes(like); } return n;
+}
+/** The non-LIKE bytes this home holds read back (recounted into ColdMeter.held during eviction). */
+export function ColdHome.baseBytes(self: ColdHome): i64 {
     let n: i64 = 0;
     for (const c of self.cells.load()) {
         const column = c;
@@ -349,14 +478,16 @@ export function ColdHome.heldBytes(self: ColdHome): i64 {
     for (const b of self.blocks.load()) { n += b.length; }
     return n + allIn(self.lanes, 4) + allIn(self.shorts, 2) + allIn(self.tinies, 1) + allIn(self.hashes, 8);
 }
+/** The bytes of the columns this home holds read back. */
+export function ColdHome.heldBytes(self: ColdHome): i64 { return self.baseBytes() + self.likeTotalBytes(); }
 /** The bytes of the pages of column `at`'s text index this home holds. */
 function ColdHome.pagesAt(self: ColdHome, at: i64): i64 {
     const now = self.pages.load(); let n: i64 = 0;
     if (at < now.length) { for (const page of now[at].pages) { n += page.length; } }
     return n;
 }
-/** The bytes of column `at` this home holds read back: its column, its block, its lanes and its dictionary's hashes. */
-export function ColdHome.heldAt(self: ColdHome, at: i64): i64 {
+/** The non-LIKE bytes of column `at` this home holds read back. */
+export function ColdHome.baseAt(self: ColdHome, at: i64): i64 {
     let n: i64 = 0;
     const cells = self.cells.load();
     if (at < cells.length) {
@@ -374,6 +505,8 @@ export function ColdHome.heldAt(self: ColdHome, at: i64): i64 {
         self.hashes, at, 8
     );
 }
+/** The bytes of column `at` this home holds read back, including its lanes and dictionary results. */
+export function ColdHome.heldAt(self: ColdHome, at: i64): i64 { return self.baseAt(at) + self.likeAt(at); }
 /** The bytes CELL holds, SIZE a value. */
 function allIn<T>(cell: Task.Cell<Vec<Option<Vec<T>>>>, size: i64): i64 {
     let n: i64 = 0;
@@ -393,7 +526,7 @@ function heldIn<T>(cell: Task.Cell<Vec<Option<Vec<T>>>>, at: i64, size: i64): i6
     return 0;
 }
 /** Lets CELL's column AT go. */
-function dropIn<T>(cell: Task.Cell<Vec<Option<Vec<T>>>>, at: i64): void {
+function dropIn<T>(cell: Task.Cell<Vec<Option<T>>>, at: i64): void {
     let now = cell.load(); if (at < now.length) { now[at] = undefined; cell.store(now); }
 }
 /** The columns this home may hold: past them, no cell. */
@@ -406,21 +539,57 @@ export function ColdHome.width(self: ColdHome): i64 {
             self.lanes.load().length,
             self.shorts.load().length,
             self.tinies.load().length,
-            self.hashes.load().length
+            self.hashes.load().length,
+            self.snapshotLikes().length
         ]
     ) {
         if (b > a) { a = b; }
     }
     return a;
 }
+function ColdHome.drainLikes(self: ColdHome, at: i64): i64 {
+    let now = self.likes.load();
+    if (at < 0) {
+        if (now.length === 0) { return 0; }
+        let like: i64 = 0; for (const entry of now) { like += likeBytes(entry); }
+        self.likes.store([]);
+        if (like > 0) { self.meter.likeHeld.fetchAdd(-like); }
+        return like;
+    }
+    if (at >= now.length || now[at] === undefined) { return 0; }
+    const like = likeBytes(now[at]); now[at] = undefined; self.likes.store(now);
+    if (like > 0) { self.meter.likeHeld.fetchAdd(-like); }
+    return like;
+}
+function ColdHome.releaseBase(self: ColdHome): i64 {
+    const base = self.baseBytes();
+    self.cells.store([]); self.pages.store([]); self.blocks.store([]);
+    self.lanes.store([]); self.shorts.store([]); self.tinies.store([]); self.hashes.store([]);
+    if (base > 0) { bump(self.meter.held, -base); }
+    return base;
+}
+/** Lets every cached LIKE bitset of this home go: their bytes. */
+export function ColdHome.releaseLikes(self: ColdHome): i64 {
+    if (!self.acquireLikeEvict(false)) { return 0; }
+    using held = Task.shield();
+    try { return self.drainLikes(-1); } finally { self.releaseLikeEvict(); }
+}
 /** Lets column `at` and its lanes go (an eviction): their bytes. */
 export function ColdHome.releaseAt(self: ColdHome, at: i64): i64 {
-    const n = self.heldAt(at); if (n === 0) { return 0; }
-    let cells = self.cells.load(); if (at < cells.length) { cells[at] = undefined; self.cells.store(cells); }
-    let pages = self.pages.load(); if (at < pages.length) { pages[at] = { pages: [], full: false }; self.pages.store(pages); }
-    let blocks = self.blocks.load(); if (at < blocks.length) { blocks[at] = b""; self.blocks.store(blocks); }
-    dropIn(self.lanes, at); dropIn(self.shorts, at); dropIn(self.tinies, at); dropIn(self.hashes, at);
-    bump(self.meter.held, -n); return n;
+    const base = self.baseAt(at);
+    if (base > 0) {
+        let cells = self.cells.load(); if (at < cells.length) { cells[at] = undefined; self.cells.store(cells); }
+        let pages = self.pages.load(); if (at < pages.length) { pages[at] = { pages: [], full: false }; self.pages.store(pages); }
+        let blocks = self.blocks.load(); if (at < blocks.length) { blocks[at] = b""; self.blocks.store(blocks); }
+        dropIn(self.lanes, at); dropIn(self.shorts, at); dropIn(self.tinies, at); dropIn(self.hashes, at);
+        bump(self.meter.held, -base);
+    }
+    let like: i64 = 0;
+    if (self.acquireLikeEvict(false)) {
+        using held = Task.shield();
+        try { like = self.drainLikes(at); } finally { self.releaseLikeEvict(); }
+    }
+    return base + like;
 }
 /** When column `at` was last read (ColdMeter.clock); 0 if never. */
 export function ColdHome.stampOf(self: ColdHome, at: i64): i64 {
@@ -443,21 +612,27 @@ function ColdHome.stampAll(self: ColdHome, columns: Vec<i64>): void {
 }
 /** Lets the columns read back go (an eviction); a later read takes them from the file again. */
 export function ColdHome.release(self: ColdHome): i64 {
-    const n = self.heldBytes();
-    self.cells.store([]);
-    self.pages.store([]);
-    self.blocks.store([]);
-    self.lanes.store([]);
-    self.shorts.store([]);
-    self.tinies.store([]);
-    self.hashes.store([]);
-    if (n > 0) { bump(self.meter.held, -n); }
-    return n;
+    const base = self.releaseBase();
+    return base + self.releaseLikes();
 }
 /** ColdHome.release, then every cell closed: their values go now, not when the task that made them ends. A read after it
  * faults, so only an engine that closes with no snapshot open closes its homes (Engine.finishClose). */
 export function ColdHome.dispose(self: ColdHome): i64 {
-    const n = self.release();
+    using held = Task.shield();
+    const base = self.releaseBase();
+    let like: i64 = 0;
+    if (self.acquireLikeEvict(true)) {
+        try {
+            while (true) {
+                const cur = self.likeState.load(0);
+                if (self.likeState.compareExchange(0, cur, cur | LIKE_DISPOSED)) { break; }
+            }
+            self.waitLikeClear(LIKE_READER_MASK);
+            like = self.drainLikes(-1);
+            self.likes.dispose();
+        } finally { self.releaseLikeEvict(); }
+        self.waitLikeClear(LIKE_WAIT_MASK);
+    }
     self.cells.dispose();
     self.pages.dispose();
     self.blocks.dispose();
@@ -468,7 +643,7 @@ export function ColdHome.dispose(self: ColdHome): i64 {
     self.hashes.dispose();
     self.directory.dispose();
     self.strings.dispose();
-    return n;
+    return base + like;
 }
 /** Whether a cell holds column `at`, not marking it read (a scan asks before it reads: scan.vok coldBytes). */
 export function ColdHome.holds(self: ColdHome, at: i64): bool {
@@ -950,6 +1125,37 @@ export function ColdHome.keepHashes(self: ColdHome, at: i64, words: Vec<u64>): v
 }
 /** The kept hashes of text column `at`'s dictionary (ColdHome.keepHashes), else empty. */
 export function ColdHome.hashesIf(self: ColdHome, at: i64): Vec<u64> { self.stamp(at); return keptIn(self.hashes, at); }
+/** The words for PATTERN over column AT's complete dictionary of ENTRIES entries, when kept. */
+export function ColdHome.likesIf(self: ColdHome, at: i64, pattern: string, entries: i64): Vec<u64> {
+    if (at < 0 || entries <= 0) { return []; }
+    const now = self.snapshotLikes();
+    if (at >= now.length) { return []; }
+    const like = now[at];
+    if (like === undefined || like.pattern !== pattern || like.entries !== entries || like.words.length !== (entries + 63) / 64) { return []; }
+    self.stamp(at);
+    return like.words;
+}
+/** Keeps one pattern over column AT's complete dictionary of ENTRIES entries, with the column's cold budget and eviction. */
+export function ColdHome.keepLikes(self: ColdHome, at: i64, pattern: string, entries: i64, words: Vec<u64>): void {
+    if (at < 0 || entries <= 0 || words.length !== (entries + 63) / 64) { return; }
+    using held = Task.shield();
+    if (!self.tryEnterLikeWriter()) { return; }
+    try {
+        let now = self.likes.load();
+        const old = at < now.length ? now[at] : undefined;
+        if (old !== undefined && old.pattern === pattern && old.entries === entries) { return; }
+        const like: DictionaryLike = { pattern, entries, words };
+        const delta = likeBytes(like) - likeBytes(old);
+        if (delta > 0) {
+            bump(self.meter.loaded, delta);
+            if (self.meter.refuses(delta)) { return; }
+        }
+        while (now.length <= at) { now.push(undefined); }
+        now[at] = like; self.likes.store(now);
+        if (delta !== 0) { self.meter.likeHeld.fetchAdd(delta); }
+        self.stamp(at);
+    } finally { self.finishLikeWriter(); }
+}
 /** The 32-bit lanes of an integer or one-scale NUMERIC column: empty when another kind or a value does not fit. */
 export function laneOf(column: Column): Vec<i32> {
     const values = laneValues(column); const n = values.length; let out: Vec<i32> = new Array(n).fill(0);
