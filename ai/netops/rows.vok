@@ -403,6 +403,58 @@ function gumbelNoise(k: mut Kernel, seed32: i64, idx32: i64): i64 {
     const u = k.mul(k.add(k.to(K.F32, k.and(h, k.int(16777215))), k.float(0.5)), k.float(1.0 / 16777216.0));
     return k.sub(k.float(0.0), k.log(k.sub(k.float(0.0), k.log(u))));
 }
+/** Compute the minimum target logit among the up to 16 draft tokens in `sQId` into `sMinQ[0]`. */
+function emitMinQLogit(
+    k: mut Kernel, t: i32, logits: i32, base: i32, vocab: i32, sQId: i32, sMinQ: i32, pinf: i32, active: i32,
+): i32 {
+    k.when(k.eq(t, k.long(0)));
+    const mq = k.variable(pinf);
+    k.when(active);
+    for (const j of range(0, 16)) {
+        const qidJ = k.to(K.I64, k.sload(sQId, k.long(j)));
+        const okJ = k.both(k.ge(qidJ, k.long(0)), k.lt(qidJ, vocab));
+        const qv = k.select(okJ, k.load(logits, k.add(base, k.select(okJ, qidJ, k.long(0)))), pinf);
+        k.set(mq, k.select(k.lt(qv, k.get(mq)), qv, k.get(mq)));
+    }
+    k.end();
+    k.sstore(sMinQ, k.long(0), k.get(mq));
+    k.end();
+    k.barrier();
+    return k.sload(sMinQ, k.long(0));
+}
+/** Merge the up to 16 skipped draft tokens into the Gumbel-max winner using exact residual `max(0, p - q)`
+ * with exact `sample(p)` fallback when `p <= q` on every token. */
+function emitUncutResidualMerge(
+    k: mut Kernel, logits: i32, base: i32, vocab: i32, rowMax: i32, invT: i32, totZ: i32,
+    seed: i32, ninf: i32, sQId: i32, sQProb: i32, bGs: i32, bId: i32,
+): i32 {
+    const resGs = k.variable(bGs); const resId = k.variable(bId);
+    const fbGs = k.variable(bGs); const fbId = k.variable(bId);
+    for (const j of range(0, 16)) {
+        const qidI = k.sload(sQId, k.long(j));
+        const qidL = k.to(K.I64, qidI);
+        k.when(k.both(k.ge(qidL, k.long(0)), k.lt(qidL, vocab)));
+        const qv = k.load(logits, k.add(base, qidL));
+        k.when(k.gt(qv, ninf));
+        const qScaled = k.mul(k.sub(qv, rowMax), invT);
+        const qGn = gumbelNoise(k, seed, qidI);
+        const qF32 = k.to(K.F32, qidL);
+        const fScore = k.add(qScaled, qGn);
+        const fBetter = k.or(k.gt(fScore, k.get(fbGs)), k.both(k.eq(fScore, k.get(fbGs)), k.lt(qF32, k.get(fbId))));
+        k.set(fbGs, k.select(fBetter, fScore, k.get(fbGs)));
+        k.set(fbId, k.select(fBetter, qF32, k.get(fbId)));
+        const rem = k.sub(k.exp(qScaled), k.mul(k.sload(sQProb, k.long(j)), totZ));
+        k.when(k.gt(rem, k.float(0.0)));
+        const rScore = k.add(k.log(rem), qGn);
+        const rBetter = k.or(k.gt(rScore, k.get(resGs)), k.both(k.eq(rScore, k.get(resGs)), k.lt(qF32, k.get(resId))));
+        k.set(resGs, k.select(rBetter, rScore, k.get(resGs)));
+        k.set(resId, k.select(rBetter, qF32, k.get(resId)));
+        k.end();
+        k.end();
+        k.end();
+    }
+    return k.select(k.gt(k.get(resGs), ninf), k.get(resId), k.get(fbId));
+}
 /** Exact GPU softmax + Gumbel-max sampling for uncut (`topK=0, topP=1, minP=0`) rows directly on `logits` without
  * downloading full-vocabulary rows over PCIe. Output `out[4*b..4*b+3] = [pDraft, sampleTok, rowMax, Z]`. */
 function sampleUncutKernel(fromPicks: bool = false): Kernel {
@@ -412,25 +464,44 @@ function sampleUncutKernel(fromPicks: bool = false): Kernel {
     const meta = k.buffer("meta", K.E_I32);
     const invTemps = k.buffer("invTemps", K.E_F32);
     const picks = fromPicks ? k.buffer("picks", K.E_F32) : -1;
+    const drawn = fromPicks ? k.buffer("drawn", K.E_F32) : -1;
     const vocab = k.scalar("vocab");
     const stride = k.scalar("stride");
+    const drawnStride = fromPicks ? k.scalar("drawnStride") : -1;
     const sMax = k.workgroup(K.E_F32, 8);
     const sSum = k.workgroup(K.E_F32, 8);
     const sGs = k.workgroup(K.E_F32, 8);
     const sId = k.workgroup(K.E_F32, 8);
+    const sQId = fromPicks ? k.workgroup(K.E_I32, 16) : -1;
+    const sQProb = fromPicks ? k.workgroup(K.E_F32, 16) : -1;
+    const sMinQ = fromPicks ? k.workgroup(K.E_F32, 1) : -1;
     const b = k.gid(); const t = k.tid();
     const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
     const row = k.to(K.I64, k.load(meta, k.mul(b, k.long(3))));
     const dRaw = k.to(K.I64, k.load(meta, k.add(k.mul(b, k.long(3)), k.long(1))));
+    const hasPick = k.ge(dRaw, k.long(0));
     let dtok = dRaw;
     if (fromPicks) {
-        const hasPick = k.ge(dRaw, k.long(0));
         dtok = k.select(hasPick, k.to(K.I64, k.load(picks, k.select(hasPick, dRaw, k.long(0)))), k.long(-1));
     }
     const seed = k.load(meta, k.add(k.mul(b, k.long(3)), k.long(2)));
     const invT = k.load(invTemps, b);
     const base = k.mul(row, stride);
     const ninf = k.float(-1.0 / 0.0);
+    const pinf = k.float(1.0 / 0.0);
+    let minQLogit = pinf;
+    if (fromPicks) {
+        k.when(k.lt(t, k.long(16)));
+        const dBase = k.add(k.mul(k.select(hasPick, dRaw, k.long(0)), drawnStride), k.long(2));
+        const qidF = k.select(hasPick, k.load(drawn, k.add(dBase, k.mul(t, k.long(2)))), k.float(-1.0));
+        const qidI = k.to(K.I32, qidF);
+        const qpr = k.select(k.both(hasPick, k.ge(qidI, k.int(0))), k.load(drawn, k.add(dBase, k.add(k.mul(t, k.long(2)), k.long(1)))), k.float(0.0));
+        k.sstore(sQId, t, qidI);
+        k.sstore(sQProb, t, qpr);
+        k.end();
+        k.barrier();
+        minQLogit = emitMinQLogit(k, t, logits, base, vocab, sQId, sMinQ, pinf, hasPick);
+    }
     const lMax = k.variable(ninf);
     const i1 = k.repeat(t, vocab, k.long(256));
     const v1 = k.load(logits, k.add(base, i1));
@@ -456,7 +527,19 @@ function sampleUncutKernel(fromPicks: bool = false): Kernel {
     const ok = k.gt(v2, ninf);
     const scaled = k.mul(k.sub(v2, rowMax), invT);
     k.set(lSum, k.add(k.get(lSum), k.select(ok, k.exp(scaled), k.float(0.0))));
-    const gs = k.select(ok, k.add(scaled, gumbelNoise(k, seed, k.to(K.I32, i2))), ninf);
+    const skipQ = k.variable(k.int(0));
+    if (fromPicks) {
+        k.when(k.both(ok, k.ge(v2, minQLogit)));
+        const i32 = k.to(K.I32, i2);
+        for (const j of range(0, 16)) {
+            const qidJ = k.sload(sQId, k.long(j));
+            k.when(k.both(k.ge(qidJ, k.int(0)), k.eq(i32, qidJ)));
+            k.set(skipQ, k.int(1));
+            k.end();
+        }
+        k.end();
+    }
+    const gs = k.select(k.both(ok, k.eq(k.get(skipQ), k.int(0))), k.add(scaled, gumbelNoise(k, seed, k.to(K.I32, i2))), ninf);
     const better = k.gt(gs, k.get(lGs));
     k.set(lGs, k.select(better, gs, k.get(lGs)));
     k.set(lId, k.select(better, k.to(K.F32, i2), k.get(lId)));
@@ -484,9 +567,15 @@ function sampleUncutKernel(fromPicks: bool = false): Kernel {
     const dLogit = k.select(validDraft, k.load(logits, k.add(base, k.select(validDraft, dtok, k.long(0)))), ninf);
     const dExp = k.select(k.both(validDraft, k.gt(dLogit, ninf)), k.exp(k.mul(k.sub(dLogit, rowMax), invT)), k.float(0.0));
     const pDraft = k.select(k.gt(totZ, k.float(0.0)), k.div(dExp, totZ), k.float(0.0));
+    const finalId = k.variable(bId);
+    if (fromPicks) {
+        k.when(hasPick);
+        k.set(finalId, emitUncutResidualMerge(k, logits, base, vocab, rowMax, invT, totZ, seed, ninf, sQId, sQProb, bGs, bId));
+        k.end();
+    }
     const oBase = k.mul(b, k.long(4));
     k.store(out, oBase, pDraft);
-    k.store(out, k.add(oBase, k.long(1)), bId);
+    k.store(out, k.add(oBase, k.long(1)), k.get(finalId));
     k.store(out, k.add(oBase, k.long(2)), rowMax);
     k.store(out, k.add(oBase, k.long(3)), totZ);
     k.end();
@@ -531,20 +620,7 @@ function sampleResidualKernel(): Kernel {
     k.sstore(sQProb, t, qp);
     k.end();
     k.barrier();
-    k.when(k.eq(t, k.long(0)));
-    const mq = k.variable(pinf);
-    for (const j of range(0, 16)) {
-        k.when(k.lt(k.long(j), qLen));
-        const qidJ = k.to(K.I64, k.sload(sQId, k.long(j)));
-        const okJ = k.both(k.ge(qidJ, k.long(0)), k.lt(qidJ, vocab));
-        const qv = k.select(okJ, k.load(logits, k.add(base, k.select(okJ, qidJ, k.long(0)))), pinf);
-        k.set(mq, k.select(k.lt(qv, k.get(mq)), qv, k.get(mq)));
-        k.end();
-    }
-    k.sstore(sMinQ, k.long(0), k.get(mq));
-    k.end();
-    k.barrier();
-    const minQLogit = k.sload(sMinQ, k.long(0));
+    const minQLogit = emitMinQLogit(k, t, logits, base, vocab, sQId, sMinQ, pinf, k.gt(qLen, k.long(0)));
     const lGs = k.variable(ninf);
     const lId = k.variable(fallback);
     const i = k.repeat(t, vocab, k.long(256));
@@ -580,12 +656,13 @@ export function sampleUncutInto(
     const kernel = g.compile("sample_uncut", (): Kernel => { return sampleUncutKernel(false); });
     g.launch(kernel, count, 256, [out, logits, meta, invTemps, u64(vocab), u64(stride)])!;
 }
-/** Launches exact GPU softmax + Gumbel-max sampling behind a sent step, reading draft token IDs from `picks`. */
+/** Launches exact GPU softmax + fused residual Gumbel-max sampling behind a sent step, reading drafts and q from `picks`/`drawn`. */
 export function sampleUncutSentInto(
-    g: Gpu, count: i64, vocab: i64, stride: i64, out: u64, logits: u64, meta: u64, invTemps: u64, picks: u64
+    g: Gpu, count: i64, vocab: i64, stride: i64, out: u64, logits: u64, meta: u64, invTemps: u64,
+    picks: u64, drawn: u64, drawnStride: i64
 ): void {
     const kernel = g.compile("sample_uncut_sent", (): Kernel => { return sampleUncutKernel(true); });
-    g.launch(kernel, count, 256, [out, logits, meta, invTemps, picks, u64(vocab), u64(stride)])!;
+    g.launch(kernel, count, 256, [out, logits, meta, invTemps, picks, drawn, u64(vocab), u64(stride), u64(drawnStride)])!;
 }
 /** Launches exact GPU Gumbel-max residual sampling `max(0, p - q)` for `count` rejected uncut rows (`q.length <= 16`). */
 export function sampleResidualInto(
