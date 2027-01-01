@@ -14,10 +14,10 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-scaling-dark.svg">
-  <img src="docs/images/readme-scaling-light.svg" alt="Qwen4-35B-A3B scaling from 1 to 32 concurrent users on one RTX 5090. Basalt leads at 1 and 4 users (617 vs 591; 1,138 vs 1,123 tok/s). Vok leads from 8 to 32 users, reaching 3,395 tok/s at 32 users." width="860">
+  <img src="docs/images/readme-scaling-light.svg" alt="Qwen4-35B-A3B scaling from 1 to 32 concurrent users on one RTX 5090 (2026-12-31, 3-run medians). Basalt 0.12.0 leads at 1 and 4 users (693 vs 588; 1,198 vs 993 tok/s). Tied at 8 (1,681 vs 1,677). Vok 0.6.7 leads at 16 and 32 users, reaching 3,582 vs 3,408 tok/s (+5%)." width="860">
 </picture>
 
-<sub>Published <a href="https://bench.vok.sh/models/qwen4-35b-a3b">VokBench</a> runs on one RTX 5090 (Qwen4-35B-A3B, 4-bit). At 1 and 4 users, Basalt <code>main 65d4735</code> (2026-12-23) is faster (<a href="https://bench.vok.sh/runs/lab-q4-5090-20261223-basalt-solo-prose">617</a> vs <a href="https://bench.vok.sh/runs/run-01a2ca66a21ff13a68b9">591</a>; <a href="https://bench.vok.sh/runs/lab-q4-5090-20261223-basalt-parallel-4x">1,138</a> vs <a href="https://bench.vok.sh/runs/run-01a2ca66a22d1f0a9697">1,123</a> tok/s). From 8 to 32 users, Vok 0.6.7 (<code>e76763f1a3</code>, 2026-12-31) leads (<a href="https://bench.vok.sh/runs/run-01a2ca66a22fbfebe7ae">1,714</a>, <a href="https://bench.vok.sh/runs/run-01a2ca66a232abd2fb56">2,443</a>, <a href="https://bench.vok.sh/runs/run-01a2ca66a23516b882d3">3,395</a> tok/s vs Basalt <a href="https://bench.vok.sh/runs/lab-q4-5090-20261223-basalt-parallel-32x">2,908</a>, seppia 0.8.6 (2026-12-29) <a href="https://bench.vok.sh/runs/run-01a2c102281a2dccb507">2,332</a>, llama.cpp b13807 (2026-12-29) <a href="https://bench.vok.sh/runs/run-01a2c3e333292714c067">1,151</a>). Newer engine versions can be faster.</sub>
+<sub>3-run medians on one RTX 5090 (Qwen4-35B-A3B, 4-bit, 32K context, all measured 2026-12-31; see <a href="https://bench.vok.sh/models/qwen4-35b-a3b">VokBench</a> for published runs). Basalt 0.12.0 (<code>09a63c2896</code>) is faster at 1 and 4 users (693 vs 588; 1,198 vs 993 tok/s). At 8 users they are tied (1,681 vs 1,677). Vok 0.6.7 (<code>413efdfd87</code>) leads at 16 and 32 users (2,470 vs 2,369; 3,582 vs 3,408 tok/s, +5%), ahead of seppia 0.8.7 (2,183) and llama.cpp b13852 (1,176). Newer engine versions can be faster.</sub>
 
 </div>
 
@@ -106,7 +106,7 @@ Every row matches a recorded result. Across 14 server-framework workloads with V
 
 | Area | Measured result & condition | Source |
 | --- | --- | --- |
-| Local LLM serving (RTX 5090, Qwen4-35B-A3B, 4-bit) | 1 user prose: Basalt `main 65d4735` (Dec 23) **617** vs Vok 0.6.7 (`e76763f1a3`, Dec 31) **591** and seppia 0.8.6 (Dec 29) 558 tok/s. 32 users: Vok **3,395**, Basalt 2,908, seppia 2,332, llama.cpp b13807 1,151 tok/s. One-user code: seppia **958** vs Vok 859 tok/s. 16-chat Qwen3-4B on 4070 TiS: vLLM leads (832 vs 732 tok/s). | [VokBench](https://bench.vok.sh/models/qwen4-35b-a3b) · [`ai/serving.json`](bench/results/ai/serving.json) |
+| Local LLM serving (RTX 5090, Qwen4-35B-A3B, 4-bit) | 3-run medians (Dec 31): 1-user prose Basalt 0.12.0 **693** vs Vok 0.6.7 (`413efdfd87`) 588 and seppia 0.8.7 528 tok/s; 1-user code Basalt 0.12.0 **965** vs Vok 857; 32 users Vok **3,582** (+5%), Basalt 0.12.0 3,408, seppia 0.8.7 2,183, llama.cpp b13852 1,176 tok/s. 16-chat Qwen3-4B on 4070 TiS: vLLM leads (832 vs 732 tok/s). | [VokBench](https://bench.vok.sh/models/qwen4-35b-a3b) · [`ai/serving.json`](bench/results/ai/serving.json) |
 | Static release binary (no glibc) | **236 KiB** stripped static-pie ELF from the `start` template | [`compiler/live.json`](bench/results/compiler/live.json) |
 | Live native reload (p50 edit to response) | **79 ms** at 800 lines, 202 ms at 12,500 lines, 908 ms at 100,000 lines | [`compiler/live.json`](bench/results/compiler/live.json) |
 | Native compute (LangArena, 50 programs) | Dec 29 total: **37.12 s** Goose, **39.30 s** Vok main (35.0 MiB mean peak RSS), 46.91 s Rust, 46.97 s C | [VokBench](https://bench.vok.sh/languages) · [`compiler/langarena.json`](bench/results/compiler/langarena.json) |
