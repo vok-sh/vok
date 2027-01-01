@@ -5,7 +5,7 @@
   <img src="docs/images/vok-logo-light.svg" alt="Vok" width="240">
 </picture>
 
-**The local AI server for many coding agents at once — one binary, no Python (Apache-2.0).**
+**Local AI server for concurrent coding agents, built in its own LLVM language — one binary, no Python (Apache-2.0, `0.y.z` developer preview).**
 
 [Quick start](#quick-start) · [Multimodal AI](#multimodal-ai) · [Language & VokDB](#language-web-apps-and-vokdb) · [VokBench](https://bench.vok.sh) · [Docs](docs/README.md) · [llms.txt](llms.txt)
 
@@ -17,13 +17,13 @@
   <img src="docs/images/readme-scaling-light.svg" alt="Qwen4-35B-A3B scaling from 1 to 32 concurrent users on one RTX 5090 (2026-12-31, 3-run medians). Basalt 0.12.0 leads at 1 and 4 users (693 vs 588; 1,198 vs 993 tok/s). Tied at 8 (1,681 vs 1,677). Vok 0.6.7 leads at 16 and 32 users, reaching 3,582 vs 3,408 tok/s (+5%)." width="860">
 </picture>
 
-<sub>3-run medians on one RTX 5090 (Qwen4-35B-A3B, 4-bit, 32K context, all measured 2026-12-31; see <a href="https://bench.vok.sh/models/qwen4-35b-a3b">VokBench</a> for published runs). Basalt 0.12.0 (<code>09a63c2896</code>) is faster at 1 and 4 users (693 vs 588; 1,198 vs 993 tok/s). At 8 users they are tied (1,681 vs 1,677). Vok 0.6.7 (<code>413efdfd87</code>) leads at 16 and 32 users (2,470 vs 2,369; 3,582 vs 3,408 tok/s, +5%), ahead of seppia 0.8.7 (2,183) and llama.cpp b13852 (1,176). Newer engine versions can be faster.</sub>
+<sub>3-run medians on one RTX 5090 (Qwen4-35B-A3B, 4-bit, 32K context, measured 2026-12-31; published runs on <a href="https://bench.vok.sh/models/qwen4-35b-a3b">VokBench</a>). Basalt 0.12.0 (<code>09a63c2896</code>) leads at 1 and 4 users (693 vs 588; 1,198 vs 993 tok/s); tied at 8 (1,681 vs 1,677). Vok 0.6.7 (<code>413efdfd87</code>) leads at 16 and 32 users (2,470 vs 2,369; 3,582 vs 3,408 tok/s, +5%), ahead of seppia 0.8.7 (2,183) and llama.cpp b13852 (1,176). Newer engine versions can be faster.</sub>
 
 </div>
 
 ## Quick start
 
-Install Vok with the AI engine (Linux x86-64/ARM64, macOS Apple silicon/Intel, Windows x64 — **no Python, no cloud account**):
+Install Vok with the AI engine (Linux x86-64/ARM64, macOS Apple silicon/Intel, Windows x64):
 
 ```sh
 # Linux / macOS
@@ -32,13 +32,12 @@ curl -fsSL https://vok.sh/install | sh -s -- --profile ai
 $env:VOK_INSTALL_PROFILE='ai'; irm https://vok.sh/install.ps1 | iex
 ```
 
-Start a local OpenAI, Anthropic, and MCP server with a live `/monitor` dashboard and connect a coding agent:
+List models that fit your machine, start one local OpenAI/Anthropic/MCP server (with `/monitor` on `:8000`), and connect a coding agent:
 
 ```sh
-vok serve qwen4-35b-a3b          # high-throughput serving on CUDA / ROCm / Metal
-vok serve qwen3.5-0.8b           # smaller starter model (CPU or GPU)
-vok llm connect claude --url http://127.0.0.1:8000 --write --verify
 vok models                       # list models that fit your RAM / VRAM
+vok serve qwen3.5-0.8b           # starter model (CPU/GPU); or qwen4-35b-a3b on 32 GB+ GPU
+vok llm connect claude --url http://127.0.0.1:8000 --write --verify  # writes agent config and checks connection
 ```
 
 **Guides:** [Muse-Glimmer-1.5-30B (1 to 32 agents on RTX 5090)](docs/guides/muse-glimmer.md) · [Local AI on 32 GB VRAM + 64 GB RAM](docs/guides/local-ai-32gb.md) · [GPU setup](https://vok.sh/inference) · [Ed25519 release verification](docs/quickstart.md#1-install) ([keys](SECURITY.md#release-signing-keys))
@@ -49,7 +48,7 @@ vok models                       # list models that fit your RAM / VRAM
 <summary>Full GPU compatibility list and troubleshooting</summary>
 
 <!-- hardware -->
-**Vok very likely runs on your GPU.** This is about the engine; each model also needs enough memory.
+Engine support by GPU (each model also needs enough memory):
 
 - **Measured by us:** RTX 5090, RTX 4090, RTX PRO 6000, H100 and Strix Halo ([runs on VokBench](https://bench.vok.sh/llm)); RTX 4060 Laptop and M5 Pro (no current public run)
 - **In our daily use, no public run:** RTX 3090, RTX 4070 Ti SUPER, RTX 4080
@@ -69,18 +68,14 @@ Use Linux, Windows x64 or macOS with a recent driver (AMD: ROCm on Linux, the HI
 
 ## Multimodal AI
 
-`vok ai` runs **25+ native multimodal model families** in-process on GPU (CUDA / ROCm / Metal) with no Python, PyTorch, or ComfyUI: `h3-image`, `flux3-klein`, `z-image-turbo`, `krea2-turbo` (image & edit), `ltx2-5-distilled`, `h3` (video with sound), `vosr2`, `cutout` (upscale & cutout), `pixal3d`, `resplat`, `mira-scene` (3D GLB & Gaussian splats), `omnivoice`, `zonos3-mini`, `nemotron-asr` (TTS & ASR), `acestep`, `stable-audio-3-medium`, and `paddleocr-vl-1.6`.
+`vok ai` runs **25+ native multimodal model families** in-process on GPU (CUDA / ROCm / Metal): image & edit, video with sound, upscale & cutout, 3D GLB & Gaussian splats, TTS & ASR, audio, and OCR ([full catalog and flags](docs/guides/ai-media.md)).
 
 ```sh
 vok ai image "red fox in snow, 35mm film" --model h3-image --size 1024x1024 --out fox.png
 vok ai video "red fox running through snow" --model ltx2-5-distilled --frames 97 --out fox.mp4
-vok ai upscale fox.png --model vosr2 --out fox-2x.png
 vok ai object fox.png --model pixal3d --rig --out fox.glb
 vok ai speak "Hello from native Vok" --model omnivoice --out hello.wav
-vok ai transcribe meeting.m4a --model nemotron-asr
 ```
-
-Full catalog and flags: [Multimodal AI guide](docs/guides/ai-media.md).
 
 ## Language, web apps, and VokDB
 
@@ -90,7 +85,7 @@ Vok is built in its own self-hosted LLVM language with TypeScript syntax (`.vok`
 # Static native binary (Linux: ~236 KiB static-pie ELF, zero glibc)
 vok init hello && cd hello && vok build --release main.vok -o hello
 
-# Live native web app (79 ms stateful reload, zero React hydration)
+# Live native web app (79 ms stateful reload)
 vok init my-app --template todo && cd my-app && vok live main.vok
 
 # VokDB (PostgreSQL-16 wire + SIMD columnar SQL + Redis KV in one binary)
@@ -112,7 +107,7 @@ Every row matches a recorded result. Across 14 server-framework workloads with V
 | Native compute (LangArena, 50 programs) | Dec 29 total: **37.12 s** Goose, **39.30 s** Vok main (35.0 MiB mean peak RSS), 46.91 s Rust, 46.97 s C | [VokBench](https://bench.vok.sh/languages) · [`compiler/langarena.json`](bench/results/compiler/langarena.json) |
 | HTTP server vs nginx & Caddy | Dec 29 plaintext: **667,662** req/s Vok, 533,408 nginx, 70,503 Caddy (Vok led 6 of 8; Caddy led 1 MiB static and gzip) | [VokBench](https://bench.vok.sh/web/http) · [`app/http.json`](bench/results/app/http.json) |
 | Cooperative tasks vs Go & Rust (Tokio) | 1M switches: **22.1 ms** Rust/Tokio, **34 ms** Vok, 55 ms Go 1.27.5 (memory/task at 100k: **0.41 KB**, 4.57 KB, 2.61 KB) | [VokBench](https://bench.vok.sh/languages/tasks) · [`runtime/tasks.json`](bench/results/runtime/tasks.json) |
-| VokDB (SQL, KV & search) | TPC-H SF10 **1.58×** DuckDB 2.0.1 (Dec 29); pgbench 16 clients **559** vs PostgreSQL 19.0 363 tps; pipelined SET **969k** vs Valkey 680k / Redis 666k; BM25 typeahead 1.91 ms vs Tantivy **0.270 ms** | [VokBench](https://bench.vok.sh/databases) · [`bench/results/db/`](bench/results/db/) |
+| VokDB (SQL, KV & search) | TPC-H SF10 1.58× DuckDB 2.0.1 time (DuckDB faster, Dec 29); pgbench 16 clients **559** vs PostgreSQL 19.0 363 tps; pipelined SET **969k** vs Valkey 680k / Redis 666k; BM25 typeahead 1.91 ms vs Tantivy **0.270 ms** | [VokBench](https://bench.vok.sh/databases) · [`bench/results/db/`](bench/results/db/) |
 
 ## Maturity (`0.y.z`)
 
@@ -120,10 +115,10 @@ Giz Inc. runs [giz.ai](https://giz.ai), [vok.sh](https://vok.sh), and [bench.vok
 
 | Subsystem | Status | Packages |
 | --- | --- | --- |
-| AI inference & GPU kernels | **In daily production use** | [`ai`](ai/README.md) · [`hw`](hw/README.md) |
-| Compiler, runtime, SDK & CLI | **In daily production use** | [`compiler`](compiler/README.md) · [`runtime`](runtime/README.md) · [`sdk`](sdk/README.md) · [`tools`](tools/README.md) |
-| VokDB, VokFS, storage & models | **In daily production use** | [`db`](db/README.md) · [`fs`](fs/README.md) · [`storage`](storage/README.md) · [`model`](model/README.md) |
-| Live web apps & native windows | **In daily production use** | [`app`](app/README.md) |
+| AI inference & GPU kernels | **Daily use (Giz Inc.)** | [`ai`](ai/README.md) · [`hw`](hw/README.md) |
+| Compiler, runtime, SDK & CLI | **Daily use (Giz Inc.)** | [`compiler`](compiler/README.md) · [`runtime`](runtime/README.md) · [`sdk`](sdk/README.md) · [`tools`](tools/README.md) |
+| VokDB, VokFS, storage & models | **Daily use (Giz Inc.)** | [`db`](db/README.md) · [`fs`](fs/README.md) · [`storage`](storage/README.md) · [`model`](model/README.md) |
+| Live web apps & native windows | **Daily use (Giz Inc.)** | [`app`](app/README.md) |
 | Browser engine & polyglot VM | **Preview** | [`browser`](browser/README.md) · [`vm`](vm/README.md) |
 
 ## Docs and guides
@@ -148,9 +143,7 @@ bin/vok structure
 
 ## Community and license
 
-[Discussions](https://github.com/vok-sh/vok/discussions) · [Issues](https://github.com/vok-sh/vok/issues) · [Security](SECURITY.md) · [Governance](GOVERNANCE.md) · [Changelog](https://vok.sh/changelog)
-
-Apache-2.0 — see [LICENSE](LICENSE), [NOTICE](NOTICE), and [REUSE.toml](REUSE.toml).
+[Discussions](https://github.com/vok-sh/vok/discussions) · [Issues](https://github.com/vok-sh/vok/issues) · [Security](SECURITY.md) · [Governance](GOVERNANCE.md) · [Changelog](https://vok.sh/changelog) · Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE), [REUSE.toml](REUSE.toml))
 
 ## Migrating from Gizlang
 
