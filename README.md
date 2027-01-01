@@ -111,7 +111,7 @@ Every row matches a recorded result. Across 14 server-framework workloads with V
 
 ## Maturity (`0.y.z`)
 
-Giz Inc. runs [giz.ai](https://giz.ai), [vok.sh](https://vok.sh), and [bench.vok.sh](https://bench.vok.sh) on Vok daily. Syntax, ABI, and library names still change before `1.0` ([Vok in Production](docs/production.md#maturity-and-risk)).
+Giz Inc. uses Vok every day: GPU inference and the data warehouse of [giz.ai](https://giz.ai), and all of [vok.sh](https://vok.sh) and [bench.vok.sh](https://bench.vok.sh). Syntax, ABI, and library names still change before `1.0` ([Vok in Production](docs/production.md#maturity-and-risk)).
 
 | Subsystem | Status | Packages |
 | --- | --- | --- |
