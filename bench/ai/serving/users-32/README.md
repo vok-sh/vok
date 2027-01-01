@@ -24,6 +24,7 @@ Measured on January 1, 2027: Qwen4-35B-A3B serving 32 concurrent chats (`paralle
 - **Different quantizations and KV formats**: Each engine was run with its fastest 32-user settings that fit in 24 GB VRAM. Vok uses `Qwen4-35B-A3B-Vok-NV4` with `--kv 4` (built-in DFlash 2 drafting on RTX 4090; `--drafts 0` on RTX 3090). Seppia uses `UD-IQ4_XS` GGUF with `--quant kv=seal4 --drafter none`. llama.cpp uses `UD-IQ4_XS` GGUF with `q8_0` KV cache (`-ctk q8_0 -ctv q8_0`) and `-ot per_layer_token_embd=CPU`.
 - **Short prompts**: `parallel-32x/all` sends 60-token prompts and caps each answer at 256 tokens with thinking disabled. It does not measure long-context prefill, thinking mode, or mixed prompt lengths.
 - **Engines that could not run on 24 GB**: Basalt `v0.12.0` printed an error and refused to start on RTX 4090 (`sm_89`) and RTX 3090 (`sm_86`) because its build requires Blackwell (`sm_120`). vLLM `0.36.0` ran out of GPU memory during startup on both 24 GB cards.
+- **RTX 3090 source revision**: the three RTX 3090 rounds ran on a work branch (`3d27bd3752`), which is not in this repository. The same change is in Vok 0.6.8 as `2411436d39`; a later run of that revision also gave 1,347 tok/s, but its raw rounds are not published here.
 - **RTX 4090 vs RTX 3090 protocol**: RTX 4090 ran the full `ai/endpoint` suite on a fresh server per round with rotated order; RTX 3090 ran `parallel-32x/all` directly in interleaved rounds with one 32-user warmup before each timed round.
 
 ## Files
