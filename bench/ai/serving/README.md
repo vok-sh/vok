@@ -37,6 +37,11 @@ A subject without its `LLM_SERVE_` command has no values. The suite sets `PORT` 
 `ai/serving` and `ai/serving/questions`; the single quotes keep `$PORT` for it. `LLM_VERSION_VOK`, `LLM_VERSION_VLLM` and
 `LLM_VERSION_MAX` name the versions in the published file.
 
+## Quality of a smaller KV cache
+
+[`kv-quality/`](kv-quality/README.md) compares the answers with a KV cache of 16, 8 and 4 bits: 1,199 long questions, every answer, and how to run
+it again.
+
 ## Speculative comparisons
 
 Use the same checkpoint revision, weight and activation precision, KV format, context, cache policy and
