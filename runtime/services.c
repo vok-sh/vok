@@ -3,6 +3,9 @@
 
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#endif
 #include "services.h"
 #include "memory.h"
 #include "resources_internal.h"
@@ -389,6 +392,9 @@ static int64_t arena_gc_sweep(void *raw_world,Vok_Context *context){
             uint64_t release_len=a->committed-keep;
 #ifdef _WIN32
             VirtualFree(a->base+keep,(SIZE_T)release_len,MEM_DECOMMIT);
+#elif defined(__APPLE__)
+            madvise(a->base+keep,(size_t)release_len,MADV_FREE);
+            mprotect(a->base+keep,(size_t)release_len,PROT_NONE);
 #else
             madvise(a->base+keep,(size_t)release_len,MADV_DONTNEED);
             mprotect(a->base+keep,(size_t)release_len,PROT_NONE);
