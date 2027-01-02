@@ -164,6 +164,17 @@ Total tokens per second across all users, 256 output tokens per user:
 
 With 4 users, Basalt 0.12.0 is faster than Vok (746 vs 631). From 8 users upward, Vok leads against Basalt 0.12.0's best measured setting at each size: by 8% at 8 users (1,064 vs 981), 25% at 16 users (1,511 vs 1,209), and 6% at 32 users (1,927 vs 1,816). On Vok, median first-token latency and per-user speed were 47 ms (158 tok/s) at 4 users, 93 ms (133 tok/s) at 8 users, 286 ms (94.4 tok/s) at 16 users, and 639 ms (60.2 tok/s) at 32 users. The vLLM and llama.cpp runs are from 2026-12-19; newer versions can be faster.
 
+#### One RTX 4090 (24 GB), 32 users
+
+One round per setting on a rented RTX 4090 (2026-12-31), total tokens per second across all 32 users, 256 output tokens per user:
+
+| Engine | Model file | Server options | Total tok/s |
+| --- | --- | --- | ---: |
+| Vok 0.6.7 pre-release | NVFP4 | `--slots 32 --context 32768 --kv 8 --drafts 0` | [1,012](https://bench.vok.sh/runs/run-01a2ca99772f11117c94) |
+| llama.cpp b13848 (best of 4 settings) | UD-Q4_K_XL | `--no-mmproj --reasoning off -ngl 99 -fa on -kvu -np 32 -c 65536` | 724 |
+
+The three other llama.cpp settings gave 723 (`--reasoning-budget 0`), 697 (`--reasoning-effort low`) and 352 tok/s (`--spec-type draft-mtp --spec-draft-n-max 2`). The llama.cpp runs have no public VokBench page yet.
+
 **Numbers with no public VokBench run yet (and exact server commands):**
 
 - **Basalt 0.12.0 (tables above):** medians of 3 local runs (`jesdga/Muse-Glimmer-1.5-Basalt`), taking the fastest measured setting at each user count — `basalt serve Muse-Glimmer-1.5-30B-NVFP4.basalt --kv int8 --max-context 32768 --host 127.0.0.1 --port 8000` with `--max-running 64 --spec 16` at 1 and 4 users (746 at 4), `--max-running 32 --spec 16` at 8 users (981), and `--max-running 64 --spec 0` from 16 users upward (4/8/16/32/64 = 375/689/1,209/1,816/2,043; see the [VokBench Muse-Glimmer guide](https://bench.vok.sh/guides/run-muse-glimmer-1.5-30b-locally)).
