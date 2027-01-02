@@ -114,7 +114,7 @@ See [`bench/compiler/langarena/README.md`](https://github.com/vok-sh/vok/blob/ma
 
 ## Which GPUs, systems, and models work
 
-LangArena runs on CPU only. For supported operating systems, GPUs (NVIDIA CUDA, AMD ROCm/HIP, Apple Metal), and native model families, see [Hardware and devices](./hardware.md) and [`README.md`](../../README.md).
+LangArena runs on CPU only. For supported operating systems, GPUs (NVIDIA CUDA, AMD ROCm/HIP, Apple Metal), and native model families, see [Hardware and devices](./hardware.md) and [`README.md`](https://github.com/vok-sh/vok/blob/main/README.md).
 
 ---
 

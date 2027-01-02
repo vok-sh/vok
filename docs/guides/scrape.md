@@ -169,7 +169,7 @@ crwl http://127.0.0.1:18080/0000.html -o markdown
 
 ## Which GPUs, systems, and models work
 
-Scraping runs on CPU only and needs no GPU. For supported operating systems, GPUs (NVIDIA CUDA, AMD ROCm/HIP, Apple Metal), and native model families, see [Hardware and devices](./hardware.md) and [`README.md`](../../README.md).
+Scraping runs on CPU only and needs no GPU. For supported operating systems, GPUs (NVIDIA CUDA, AMD ROCm/HIP, Apple Metal), and native model families, see [Hardware and devices](./hardware.md) and [`README.md`](https://github.com/vok-sh/vok/blob/main/README.md).
 
 ---
 
