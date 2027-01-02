@@ -1,3 +1,6 @@
+---
+description: "Serve 32 to 256 users or agents from one RTX 3090, 4090 or 5090 with Vok, vLLM or Basalt: measured results, commands and which engine to choose."
+---
 # Many Users or Agents at Once on One GPU
 
 Vok is one general engine — a single program file with no Python runtime — for running many models (text, pictures, video, and voice) across many GPUs, built on its own compiler and GPU code. This page documents our 64, 128, and 256 concurrent user measurements on one RTX 5090: on `Muse-Glimmer-1.5-30B` **vLLM wins at every concurrency**, on `Qwen4-35B-A3B` **Vok wins at every concurrency**, alongside our 32-user measurements on 24 GB GPUs, exact commands for every engine, what vLLM needs on a clean Ubuntu machine, and when to choose vLLM versus Vok.
@@ -34,7 +37,7 @@ This guide is written and measured by the Vok team. On a single 32 GB RTX 5090 a
 
 ### 64, 128, and 256 concurrent users on one RTX 5090 (`Muse-Glimmer-1.5-30B`, NVFP4 4-bit, 2027-01-02)
 
-256 coding prompts, `temperature = 0`, `max_tokens = 420`, `4096` context, no drafter. Raw summaries and `.cmd` files are archived in [`bench/ai/serving/users-256/`](../../bench/ai/serving/users-256/). Medians of three rounds.
+256 coding prompts, `temperature = 0`, `max_tokens = 420`, `4096` context, no drafter. Raw summaries and `.cmd` files are archived in [`bench/ai/serving/users-256/`](https://github.com/vok-sh/vok/tree/main/bench/ai/serving/users-256). Medians of three rounds.
 
 | Engine | 64 users (tok/s · TTFT p50) | 128 users (tok/s · TTFT p50) | 256 users (tok/s · TTFT p50) | Errors / Status |
 | --- | --- | --- | --- | --- |
@@ -48,7 +51,7 @@ This guide is written and measured by the Vok team. On a single 32 GB RTX 5090 a
 
 ### Qwen4-35B-A3B on one RTX 5090
 
-64, 128, and 256 coding prompts at once, NVFP4 4-bit, 2027-01-02, `temperature = 0`, `max_tokens = 420`, `4096` context, no drafter. Medians of three rounds, 0 errors on both sides. Every round and the three commands are in [`bench/ai/serving/users-256/qwen4/`](../../bench/ai/serving/users-256/qwen4/).
+64, 128, and 256 coding prompts at once, NVFP4 4-bit, 2027-01-02, `temperature = 0`, `max_tokens = 420`, `4096` context, no drafter. Medians of three rounds, 0 errors on both sides. Every round and the three commands are in [`bench/ai/serving/users-256/qwen4/`](https://github.com/vok-sh/vok/tree/main/bench/ai/serving/users-256/qwen4).
 
 | Engine | 64 users (tok/s · TTFT p50) | 128 users (tok/s · TTFT p50) | 256 users (tok/s · TTFT p50) |
 | --- | --- | --- | --- |
@@ -69,7 +72,7 @@ We tried four vLLM settings at 64 and 128 users (prefix cache on and off, BF16 a
 | **RTX 4090** (24 GB) | 2027-01-01 | **1,849** / 206 ms (`0.6.8` pre-rel, 4-bit KV) | Unsupported (`sm_120` only) | 1,620 / 201 ms | 609 / 4,506 ms (`b13879`) | OOM on startup |
 | **RTX 3090** (24 GB) | 2027-01-01 | **1,347** / 109 ms (`0.6.8` pre-rel, 4-bit KV) | Unsupported (`sm_120` only) | 1,261 / 228 ms | 514 (`b13879`) | OOM on startup |
 
-*RTX 4090 (all three engines) and RTX 3090 (Vok and Seppia) numbers are 3-round medians from the 15 archived rounds in [`bench/ai/serving/users-32/rounds.csv`](../../bench/ai/serving/users-32/rounds.csv). The 2027-01-01 RTX 5090 row (`3,416` vs `3,423`) and RTX 3090 `llama.cpp` `514` are from the same 2027-01-01 comparison reported in [`README.md`](../../README.md) (not archived in `rounds.csv`). The 2026-12-31 RTX 5090 row is from the scaling run (`Vok 0.6.7`, `413efdfd87`).*
+*RTX 4090 (all three engines) and RTX 3090 (Vok and Seppia) numbers are 3-round medians from the 15 archived rounds in [`bench/ai/serving/users-32/rounds.csv`](https://github.com/vok-sh/vok/blob/main/bench/ai/serving/users-32/rounds.csv). The 2027-01-01 RTX 5090 row (`3,416` vs `3,423`) and RTX 3090 `llama.cpp` `514` are from the same 2027-01-01 comparison reported in [`README.md`](https://github.com/vok-sh/vok/blob/main/README.md) (not archived in `rounds.csv`). The 2026-12-31 RTX 5090 row is from the scaling run (`Vok 0.6.7`, `413efdfd87`).*
 
 ### Choosing slots, context, and KV precision
 
@@ -80,7 +83,7 @@ We tried four vLLM settings at 64 and 128 users (prefix cache on and off, BF16 a
 | **RTX 5090 (32 GB)** | 32 users | `--slots 32 --context 32768 --kv 8 --no-vision` | 32 GB holds 8-bit KV comfortably (`--no-vision` applies to Qwen4; on text-only Muse-Glimmer with `--rows 1024 --draft block --drafts 127`, the shared 8-bit KV pool held `455,200` tokens at 28.3 GiB peak VRAM). |
 | **RTX 5090 (32 GB)** | 64–256 users | `--slots 256 --context 4096 --kv 8 --fuse nv --drafts 0 --no-vision` | 8-bit KV is slightly faster than 4-bit KV at 4K context (`3,044` vs `2,892` tok/s at 256 users); drop to `--kv 4` for longer contexts. If you only need Linux + NVIDIA, vLLM is faster here. |
 
-**Does 4-bit KV hurt long-context accuracy?** On `Qwen4-35B-A3B` across 1,199 long-context questions at 8K, 16K, and 28K tokens (RTX 5090, Vok `e254958de2`, [`bench/ai/serving/kv-quality/README.md`](../../bench/ai/serving/kv-quality/README.md)): `--kv 16` scored **82.4%**, `--kv 8` scored **81.5%**, and `--kv 4` scored **82.7%** (4-bit minus 16-bit: `+0.3` percentage points, 95% CI `-1.3` to `+1.9`, McNemar `p = 0.76`), while greedy next-token choice shifted on ~7% of positions.
+**Does 4-bit KV hurt long-context accuracy?** On `Qwen4-35B-A3B` across 1,199 long-context questions at 8K, 16K, and 28K tokens (RTX 5090, Vok `e254958de2`, [`bench/ai/serving/kv-quality/README.md`](https://github.com/vok-sh/vok/blob/main/bench/ai/serving/kv-quality/README.md)): `--kv 16` scored **82.4%**, `--kv 8` scored **81.5%**, and `--kv 4` scored **82.7%** (4-bit minus 16-bit: `+0.3` percentage points, 95% CI `-1.3` to `+1.9`, McNemar `p = 0.76`), while greedy next-token choice shifted on ~7% of positions.
 
 ---
 
@@ -125,16 +128,16 @@ If you choose vLLM for maximum 64–256 user throughput on a Linux NVIDIA server
 
 ### Exact commands of every engine (64 / 128 / 256 users, RTX 5090, `Muse-Glimmer-1.5-30B` NVFP4)
 
-Raw `.cmd` files and round summaries are committed in [`bench/ai/serving/users-256/`](../../bench/ai/serving/users-256/).
+Raw `.cmd` files and round summaries are committed in [`bench/ai/serving/users-256/`](https://github.com/vok-sh/vok/tree/main/bench/ai/serving/users-256).
 
-**vLLM nightly `0.36.0rc1.dev1284` (BF16 KV — winner, [`vllm-bf16.cmd`](../../bench/ai/serving/users-256/vllm-bf16.cmd)):**
+**vLLM nightly `0.36.0rc1.dev1284` (BF16 KV — winner, [`vllm-bf16.cmd`](https://github.com/vok-sh/vok/blob/main/bench/ai/serving/users-256/vllm-bf16.cmd)):**
 ```bash
 vllm serve <path-to-muse-nv4> --host 127.0.0.1 --port 8000 \
   --max-model-len 4096 --max-num-seqs 256 --gpu-memory-utilization 0.92 \
   --kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a16":"humming"}}'
 ```
 
-**vLLM nightly (FP8 KV — failed without `nvcc`, [`vllm-fp8.cmd`](../../bench/ai/serving/users-256/vllm-fp8.cmd)):**
+**vLLM nightly (FP8 KV — failed without `nvcc`, [`vllm-fp8.cmd`](https://github.com/vok-sh/vok/blob/main/bench/ai/serving/users-256/vllm-fp8.cmd)):**
 ```bash
 vllm serve <path-to-muse-nv4> --host 127.0.0.1 --port 8000 \
   --max-model-len 4096 --max-num-seqs 256 --gpu-memory-utilization 0.92 \
@@ -142,25 +145,25 @@ vllm serve <path-to-muse-nv4> --host 127.0.0.1 --port 8000 \
   --kv-cache-dtype fp8
 ```
 
-**Vok `0.6.8` (8-bit KV, [`vok.cmd`](../../bench/ai/serving/users-256/vok.cmd)):**
+**Vok `0.6.8` (8-bit KV, [`vok.cmd`](https://github.com/vok-sh/vok/blob/main/bench/ai/serving/users-256/vok.cmd)):**
 ```bash
 vok llm serve vok-sh/Muse-Glimmer-1.5-30B-Vok \
   --device gpu:0 --port 8000 --slots 256 --context 4096 --drafts 0 --kv 8 --fuse nv --no-vision
 ```
 
-**Vok `0.6.8` (4-bit KV, [`vok-fast.cmd`](../../bench/ai/serving/users-256/vok-fast.cmd)):**
+**Vok `0.6.8` (4-bit KV, [`vok-fast.cmd`](https://github.com/vok-sh/vok/blob/main/bench/ai/serving/users-256/vok-fast.cmd)):**
 ```bash
 vok llm serve vok-sh/Muse-Glimmer-1.5-30B-Vok \
   --device gpu:0 --port 8000 --slots 256 --context 4096 --drafts 0 --kv 4 --fuse nv --no-vision
 ```
 
-**Basalt `v0.12.0` ([`basalt-spec0.cmd`](../../bench/ai/serving/users-256/basalt-spec0.cmd)):**
+**Basalt `v0.12.0` ([`basalt-spec0.cmd`](https://github.com/vok-sh/vok/blob/main/bench/ai/serving/users-256/basalt-spec0.cmd)):**
 ```bash
 basalt serve Muse-Glimmer-1.5-30B-NVFP4.basalt --host 127.0.0.1 --port 8000 \
   --max-running 64 --max-context 4096 --kv int8 --spec 0
 ```
 
-**Seppia (`auto`, [`seppia-auto.cmd`](../../bench/ai/serving/users-256/seppia-auto.cmd)):**
+**Seppia (`auto`, [`seppia-auto.cmd`](https://github.com/vok-sh/vok/blob/main/bench/ai/serving/users-256/seppia-auto.cmd)):**
 ```bash
 seppia serve <path-to-muse-nv4> --no-vision --host 127.0.0.1 --port 8000
 ```
@@ -192,9 +195,9 @@ seppia serve <path-to-muse-nv4> --no-vision --host 127.0.0.1 --port 8000
 
 ### Prompts, raw files, time, cost, and variance
 
-- **64/128/256-user workload:** 256 coding prompts (~180 prompt tokens each), `temperature = 0`, `max_tokens = 420`, `4096` context, no drafter. Raw summaries and `.cmd` files: [`bench/ai/serving/users-256/`](../../bench/ai/serving/users-256/).
-- **32-user 24 GB workload:** `parallel-32x/all` (60-token prompts, 256-token max, `--no-thinking`, 3 rounds, 3 correctness gates). Raw CSV and README: [`bench/ai/serving/users-32/`](../../bench/ai/serving/users-32/).
-- **KV quality workload:** 1,199 long-context questions at 8K/16K/28K tokens: [`bench/ai/serving/kv-quality/README.md`](../../bench/ai/serving/kv-quality/README.md).
+- **64/128/256-user workload:** 256 coding prompts (~180 prompt tokens each), `temperature = 0`, `max_tokens = 420`, `4096` context, no drafter. Raw summaries and `.cmd` files: [`bench/ai/serving/users-256/`](https://github.com/vok-sh/vok/tree/main/bench/ai/serving/users-256).
+- **32-user 24 GB workload:** `parallel-32x/all` (60-token prompts, 256-token max, `--no-thinking`, 3 rounds, 3 correctness gates). Raw CSV and README: [`bench/ai/serving/users-32/`](https://github.com/vok-sh/vok/tree/main/bench/ai/serving/users-32).
+- **KV quality workload:** 1,199 long-context questions at 8K/16K/28K tokens: [`bench/ai/serving/kv-quality/README.md`](https://github.com/vok-sh/vok/blob/main/bench/ai/serving/kv-quality/README.md).
 - **Time and cost to repeat:** Downloading a 4-bit 30B–35B model (~18–22 GB) takes 3–8 minutes on a 1 Gbps link; running 64/128/256 concurrent rounds takes ~2 minutes per engine per round (~10 minutes total for 3 rounds of vLLM + Vok). On an on-demand cloud RTX 5090 (~$0.80–$1.50/hr) or RTX 4090 (~$0.40–$0.70/hr), a full repeat costs under $2.
 - **Observed variance:** Across three rounds at 256 users on RTX 5090, vLLM ranged from 3,258 to 3,414 tok/s and Vok (8-bit KV) from 2,925 to 3,169; no Vok round reached the slowest vLLM round. On 24 GB cards (`users-32/rounds.csv`), 3-round spread was 0.2%–2.1%. Treat differences under 3–5% as noise.
 
@@ -204,16 +207,16 @@ seppia serve <path-to-muse-nv4> --no-vision --host 127.0.0.1 --port 8000
 
 When 32 to 256 users generate tokens together on one GPU, throughput depends on packing active rows into batched matrix multiplies and fitting everyone's KV cache into VRAM:
 
-- **Paged quantized KV pool with a lossless ring** ([`ai/llm/kv.vok`](../../ai/llm/kv.vok), [`ai/llm/kvformat.vok`](../../ai/llm/kvformat.vok)): Vok allocates small pages on demand from one shared pool (`1,048,576` positions in 4-bit KV on RTX 5090) and keeps the initial sink tokens and recent tokens in F16. That lets 32 slots of a 35B MoE fit inside 24 GB without losing long-context accuracy (`82.7%` at 4-bit vs `82.4%` at 16-bit).
-- **Fused 4-bit/8-bit copy-engine GEMM and batched MoE launches** ([`ai/llm/gemm_nv.vok`](../../ai/llm/gemm_nv.vok), [`ai/llm/gemm_tile.vok`](../../ai/llm/gemm_tile.vok)): Packing active rows into one tiled matrix multiply per layer amortizes VRAM weight reads across all active slots.
-- **Continuous batching and prefix sharing** ([`ai/llm/engine.vok`](../../ai/llm/engine.vok), [`ai/llm/generate.vok`](../../ai/llm/generate.vok), [`ai/llm/block.vok`](../../ai/llm/block.vok)): Finished requests leave immediately while new ones join on the next step, and shared system prompts reuse KV pages.
+- **Paged quantized KV pool with a lossless ring** ([`ai/llm/kv.vok`](https://github.com/vok-sh/vok/blob/main/ai/llm/kv.vok), [`ai/llm/kvformat.vok`](https://github.com/vok-sh/vok/blob/main/ai/llm/kvformat.vok)): Vok allocates small pages on demand from one shared pool (`1,048,576` positions in 4-bit KV on RTX 5090) and keeps the initial sink tokens and recent tokens in F16. That lets 32 slots of a 35B MoE fit inside 24 GB without losing long-context accuracy (`82.7%` at 4-bit vs `82.4%` at 16-bit).
+- **Fused 4-bit/8-bit copy-engine GEMM and batched MoE launches** ([`ai/llm/gemm_nv.vok`](https://github.com/vok-sh/vok/blob/main/ai/llm/gemm_nv.vok), [`ai/llm/gemm_tile.vok`](https://github.com/vok-sh/vok/blob/main/ai/llm/gemm_tile.vok)): Packing active rows into one tiled matrix multiply per layer amortizes VRAM weight reads across all active slots.
+- **Continuous batching and prefix sharing** ([`ai/llm/engine.vok`](https://github.com/vok-sh/vok/blob/main/ai/llm/engine.vok), [`ai/llm/generate.vok`](https://github.com/vok-sh/vok/blob/main/ai/llm/generate.vok), [`ai/llm/block.vok`](https://github.com/vok-sh/vok/blob/main/ai/llm/block.vok)): Finished requests leave immediately while new ones join on the next step, and shared system prompts reuse KV pages.
 - **Why vLLM still beats Vok by 7–9% at 64–256 users on RTX 5090:** vLLM's `humming` NVFP4 linear backend, CUDA-graph decode capture (`0.54 GiB` graph pool), and mature chunked-prefill / FlashInfer attention scheduling keep the RTX 5090 closer to peak tensor-core utilization during 64–256-slot bursts.
 
 ---
 
 ## 6. Which GPUs, systems and models work
 
-From [Hardware Support](hardware.md) and the released model catalog ([`ai/llm/models/entries.vok`](../../ai/llm/models/entries.vok)):
+From [Hardware Support](hardware.md) and the released model catalog ([`ai/llm/models/entries.vok`](https://github.com/vok-sh/vok/blob/main/ai/llm/models/entries.vok)):
 
 - **GPUs and systems:**
   - **NVIDIA CUDA (`sm_80+`):** RTX 3090, RTX 4090, RTX 5090, A100, L40S, H100, H200, B200 on Linux and Windows.

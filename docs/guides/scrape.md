@@ -25,7 +25,7 @@ Measured on an **AMD Ryzen 9 7945HX (16 cores / 32 threads), 62 GiB RAM, Linux 6
 - **Corpus:** 248 saved `docs.firecrawl.dev` HTML pages (`0000.html`–`0247.html`, 84.7 MiB total; credit to `fcb`'s author for the corpus idea).
 - **Protocol:** 5 s warm-up before timing; **5 alternating rounds** (`R1/R3/R5: vok -> fcb`, `R2/R4: fcb -> vok`), 10 s per cell, `0` errors and `0` bad responses across all 30 cells (`1,262,305` completed requests). Little's Law (`c / RPS == mean`) held within `0.03 ms` on every cell (`0` TCP loopback retransmits).
 - **Rival binary:** `fcb 0.7.0` (released `2027-01-01`), run strictly as its official public release binary (SHA-256 verified, AGPL source never inspected) with `FIRECRAWL_CLOUD=off`.
-- **Raw per-round data:** [`bench/comparisons/scrape.json`](../../bench/comparisons/scrape.json).
+- **Raw per-round data:** [`bench/comparisons/scrape.json`](https://github.com/vok-sh/vok/blob/main/bench/comparisons/scrape.json).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/scrape-dark.svg">
@@ -161,15 +161,15 @@ crwl http://127.0.0.1:18080/0000.html -o markdown
 
 ## How it works
 
-1. **One-pass `contentOnly` HTML5 parsing ([`browser/html.vok`](../../browser/html.vok), [`browser/dom.vok`](../../browser/dom.vok)):** Makes `Document.classes` lazy so utility-heavy `class="..."` attributes are not split and interned during Markdown extraction, reuses attribute scratch buffers with SIMD quote scanning, and skips `<svg>`, `<script>`, `<style>`, and pure styling wrapper nodes in `contentOnly` mode.
+1. **One-pass `contentOnly` HTML5 parsing ([`browser/html.vok`](https://github.com/vok-sh/vok/blob/main/browser/html.vok), [`browser/dom.vok`](https://github.com/vok-sh/vok/blob/main/browser/dom.vok)):** Makes `Document.classes` lazy so utility-heavy `class="..."` attributes are not split and interned during Markdown extraction, reuses attribute scratch buffers with SIMD quote scanning, and skips `<svg>`, `<script>`, `<style>`, and pure styling wrapper nodes in `contentOnly` mode.
 2. **Docs extraction without dropping tabbed code (`browser/markdown.vok`):** Preserves standard HTML5 `inert` + `tabindex="0"` tab panels used by documentation code-language switchers while stripping closed modals and dialogs (`role="dialog"`, `aria-modal="true"`, `<div hidden data-state="closed">`).
-3. **Multi-worker allocator scaling ([`runtime/memory.vok`](../../runtime/memory.vok)):** Scales allocator trim thresholds per worker peer and keeps `>= 4 MiB` cached blocks intact when freeing sub-grid buffers.
+3. **Multi-worker allocator scaling ([`runtime/memory.vok`](https://github.com/vok-sh/vok/blob/main/runtime/memory.vok)):** Scales allocator trim thresholds per worker peer and keeps `>= 4 MiB` cached blocks intact when freeing sub-grid buffers.
 
 ---
 
 ## Which GPUs, systems, and models work
 
-Scraping runs on CPU only and needs no GPU. For the full Vok engine (from [`docs/guides/hardware.md`](./hardware.md) and [`README.md`](../../README.md)):
+Scraping runs on CPU only and needs no GPU. For the full Vok engine (from [`docs/guides/hardware.md`](./hardware.md) and [`README.md`](https://github.com/vok-sh/vok/blob/main/README.md)):
 
 - **Systems:** Linux (x86-64 and ARM64), macOS (Apple Silicon M1–M5), Windows x64. Intel Arc and Windows on ARM are not supported yet; Alpine Linux and Intel Macs run on CPU only.
 - **GPUs (for local AI serving alongside scraping):** NVIDIA CUDA (GTX 10 and newer; low-precision tensor-core paths from `sm_80` / RTX 30 onward), AMD ROCm / HIP (RX 6000, 7000, 9000, Strix Halo, Instinct), and Apple Metal. Measured by us on RTX 5090, RTX 4090, RTX PRO 6000, H100, and Strix Halo.

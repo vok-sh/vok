@@ -27,6 +27,7 @@ The same rule is never copied between roles. A page may explain a concept briefl
 | Design rationale and language comparisons | [`why-vok.md`](why-vok.md) | [`internals/platform.md`](internals/platform.md), [`operations/benchmarks.md`](operations/benchmarks.md) |
 | Pre-1.0 maturity, production deployments and adopter support | [`production.md`](production.md) | [`operations/benchmarks.md`](operations/benchmarks.md) |
 | Language meaning and diagnostics | [`reference/language.md`](reference/language.md) | [`guides/language.md`](guides/language.md), [`internals/compiler.md`](internals/compiler.md) |
+| Running `main` from source | [`guides/from-source.md`](guides/from-source.md) | `CONTRIBUTING.md` (prerequisites and tests), `bootstrap/README.md` |
 | CLI workflow | [`guides/command-line.md`](guides/command-line.md) | [`internals/tools.md`](internals/tools.md) |
 | Building CLI tools (`vok/cli`) | [`guides/cli.md`](guides/cli.md) | [`guides/command-line.md`](guides/command-line.md), [`sdk/README.md`](https://github.com/vok-sh/vok/blob/main/sdk/README.md) |
 | Editors and the language server | [`guides/editors.md`](guides/editors.md) | [`internals/tools.md`](internals/tools.md), `tools/vscode/README.md` (the extension's store page) |
@@ -61,10 +62,10 @@ Learning covers every platform area through its paths, the examples and complete
 ## Updating a page
 
 1. Find the subject owner in the table above.
-2. Update the owner and its source-backed example or test. A snippet is complete only when `bin/vok test docs` can check or run it; examples that need hardware, model downloads or an external service name that prerequisite on their page.
+2. Update the owner and its source-backed example or test. A snippet is complete only when you ran it against the current source; examples that need hardware, model downloads or an external service name that prerequisite on their page.
 3. Update supporting pages only with navigation and the smallest context needed.
 4. Update `learning.md` if the learning order or a lab changed, and `examples/README.md` if an example changed.
-5. Run `bin/vok test docs` and the tests named by the changed source area.
+5. Run `bin/vok structure`, `bin/vok test tools/doc` and the tests named by the changed source area.
 
 The repository's source and tests are the authority for current behavior. A benchmark belongs in Operations only when its
 corpus, command, machine, date, numerator, denominator and failures are recorded.

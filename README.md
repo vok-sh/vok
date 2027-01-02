@@ -51,7 +51,7 @@ vok serve qwen3.5-0.8b           # starter model (add --cpu on CPU-only machines
 vok llm connect claude --url http://127.0.0.1:8000 --write --verify  # writes agent config and checks connection
 ```
 
-**Guides:** [Many users or agents on one GPU](docs/guides/many-users.md) · [Muse-Glimmer-1.5-30B (1 to 32 agents on RTX 5090)](docs/guides/muse-glimmer.md) · [Local AI on 32 GB VRAM + 64 GB RAM](docs/guides/local-ai-32gb.md) · [GPU setup](https://vok.sh/inference) · [Ed25519 release verification](docs/quickstart.md#1-install) ([keys](SECURITY.md#release-signing-keys))
+**Guides:** [LangArena: 50 programs against C, Rust, Goose and Cypra](docs/guides/langarena.md) · [Docs site to clean Markdown](docs/guides/scrape.md) · [Many users or agents on one GPU](docs/guides/many-users.md) · [Muse-Glimmer-1.5-30B (1 to 32 agents on RTX 5090)](docs/guides/muse-glimmer.md) · [Local AI on 32 GB VRAM + 64 GB RAM](docs/guides/local-ai-32gb.md) · [GPU setup](https://vok.sh/inference) · [Ed25519 release verification](docs/quickstart.md#1-install) ([keys](SECURITY.md#release-signing-keys))
 
 **GPUs:** NVIDIA CUDA, AMD ROCm/HIP, and Apple Metal — measured on RTX 5090, RTX 4090, RTX 3090, RTX PRO 6000, H100, and Strix Halo ([runs on VokBench](https://bench.vok.sh/llm)); Intel Arc is not supported yet.
 
@@ -152,6 +152,8 @@ bin/vok bootstrap
 bin/vok test language
 bin/vok structure
 ```
+
+To run models or programs with the newest `main` before its release, follow [Run the newest Vok from source](docs/guides/from-source.md).
 
 ## Community and license
 

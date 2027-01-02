@@ -27,11 +27,13 @@ Each lab is a complete walkthrough that you can run.
 
 | Your task | Guides |
 | --- | --- |
+| Try the newest `main` before its release | [Run the newest Vok from source](guides/from-source.md) |
 | Write and develop native programs | [Language](guides/language.md), [command line](guides/command-line.md), [build CLIs](guides/cli.md), [editors](guides/editors.md), [coding agent](guides/agent.md), [crew of agents](guides/crew.md), [debugging](guides/debugging.md), [packages](guides/packages.md) |
 | Build a web application | [VokApp](guides/app.md), [routing](guides/app-routing.md), [forms](guides/app-forms.md), [live views](guides/app-live.md), [access](guides/app-access.md), [deploy](guides/app-deploy.md), [design screens](guides/design.md), [content & blog CMS](guides/content.md), [social & community](guides/social.md), [accounts and sign-in](guides/auth.md), [admission](guides/admission.md) |
 | Build desktop windows and terminal UIs | [Desktop and TUI](guides/desktop-and-tui.md) |
 | Use built-in formats, 3D & protocols | [Formats and protocols](guides/formats-and-protocols.md) |
 | Turn a docs site into clean Markdown locally | [Docs site to clean Markdown](guides/scrape.md) |
+| Compare Vok with C, Rust, Goose and Cypra on 50 programs | [LangArena results](guides/langarena.md) |
 | Model and access application data | [Models and policies](guides/model.md), [data access and external databases](guides/data-access.md) |
 | Run and operate the VokDB server | [VokDB server guide](guides/vokdb-server.md) |
 | Update to Vok 0.6.0 | [what can break, and how to find it](guides/update-0-6-0.md) |
@@ -58,4 +60,4 @@ Each lab is a complete walkthrough that you can run.
 - [Vok in Production](production.md): Developer Preview maturity, risk boundaries, live first-party deployments, and issue/enterprise support.
 - [Changelog](https://vok.sh/changelog): the release notes of each version.
 
-To change a page, read the [documentation contract](https://github.com/vok-sh/vok/blob/main/docs/DOCUMENTATION.md). Run `bin/vok test docs` after a change.
+To change a page, read the [documentation contract](https://github.com/vok-sh/vok/blob/main/docs/DOCUMENTATION.md). Run `bin/vok structure` after a change.

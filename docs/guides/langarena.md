@@ -1,3 +1,6 @@
+---
+description: "Vok in the LangArena benchmark: 50 programs against Cypra, Goose, C and Rust, with the losses, the exact flags and the steps to repeat it."
+---
 # LangArena (50 Programs): Vok vs C, Rust and Goose
 
 **Who wrote this and where others win:** I build Vok, so take our own runs with salt. In our newest run with LangArena's own script (2027-01-02, Vok 0.6.8), **[Cypra](https://github.com/6bjjjj/cypra) is the fastest in total, 35.20 s against 41.36 s for Vok**, and Goose (17), Cypra (14) and C (8) win more single programs than Vok (7). Vok is second by total time and third by geometric mean. We submitted it as [pull request 49](https://github.com/kostya/LangArena/pull/49); the owner's own measurement decides.
@@ -52,7 +55,7 @@ Worst five losses for Vok (by ratio against the fastest of the six builds):
 - `binarytrees-arena`: Vok `0.264 s` vs `Goose` `0.173 s` (`1.53×` slower)
 - `etc-cachesimulation`: Vok `0.969 s` vs `C-max` `0.667 s` (`1.45×` slower)
 
-Raw 5-round data and per-program tables: [`bench/results/compiler/langarena.json`](../../bench/results/compiler/langarena.json), [`bench/comparisons/langarena.json`](../../bench/comparisons/langarena.json), and [VokBench](https://bench.vok.sh/languages/langarena).
+Raw 5-round data and per-program tables: [`bench/results/compiler/langarena.json`](https://github.com/vok-sh/vok/blob/main/bench/results/compiler/langarena.json), [`bench/comparisons/langarena.json`](https://github.com/vok-sh/vok/blob/main/bench/comparisons/langarena.json), and [VokBench](https://bench.vok.sh/languages/langarena).
 
 ---
 
@@ -97,13 +100,13 @@ export LANGARENA_PROGRAMS="vok=/tmp/langarena rust=RUST rust-max=RUST_MAX c=C c-
 bin/vok bench run compiler/langarena
 ```
 
-See [`bench/compiler/langarena/README.md`](../../bench/compiler/langarena/README.md) for the exact `rounds.vok` recording commands and `score.vok` notes.
+See [`bench/compiler/langarena/README.md`](https://github.com/vok-sh/vok/blob/main/bench/compiler/langarena/README.md) for the exact `rounds.vok` recording commands and `score.vok` notes.
 
 ---
 
 ## Why it is fast
 
-1. **Copy-on-write value semantics and low-overhead memory layout:** Vok compiles TypeScript-syntax `.vok` files directly through LLVM ([`compiler/`](../../compiler/)) with value-oriented arrays, strings, and slab-friendly allocation ([`runtime/`](../../runtime/)), keeping mean peak RSS at `18.67 MiB` across the 50 programs (vs `22.27 MiB` C, `24.99 MiB` Goose, `28.63 MiB` Rust).
+1. **Copy-on-write value semantics and low-overhead memory layout:** Vok compiles TypeScript-syntax `.vok` files directly through LLVM ([`compiler/`](https://github.com/vok-sh/vok/tree/main/compiler)) with value-oriented arrays, strings, and slab-friendly allocation ([`runtime/`](https://github.com/vok-sh/vok/tree/main/runtime)), keeping mean peak RSS at `18.67 MiB` across the 50 programs (vs `22.27 MiB` C, `24.99 MiB` Goose, `28.63 MiB` Rust).
 2. **Runtime SIMD dispatch:** Vok binaries target portable x86-64 while dispatching AVX2/AVX-512 paths automatically at runtime, which helps numeric and hashing kernels without requiring separate host-only binaries.
 3. **Why C is slower in the sum (`46.30 s` vs `33.81 s`):** Ten tests account for `+11.20 s` of the `+12.49 s` gap — led by `binarytrees-obj` (`+1.72 s`), `graph-astar` (`+1.40 s`), `csv-parse` (`+1.37 s`), `sort-self` (`+1.33 s`), and `etc-words` (`+1.20 s`). Much of this reflects per-node `malloc`/`free`, `qsort` callback overhead, and hash-table implementations in the suite's C ports (Goose beats C by similar margins on those same tests).
 
@@ -111,7 +114,7 @@ See [`bench/compiler/langarena/README.md`](../../bench/compiler/langarena/README
 
 ## Which GPUs, systems, and models work
 
-From [`docs/guides/hardware.md`](./hardware.md) and [`README.md`](../../README.md) for the released version:
+From [`docs/guides/hardware.md`](./hardware.md) and [`README.md`](https://github.com/vok-sh/vok/blob/main/README.md) for the released version:
 
 - **Systems:** Linux (x86-64 and ARM64), macOS (Apple Silicon M1–M5), Windows x64. Intel Arc and Windows on ARM are not supported yet; Alpine Linux and Intel Macs run on CPU only.
 - **GPUs:** NVIDIA CUDA (GTX 10 and newer; tensor-core low-precision paths from `sm_80` / RTX 30 onward), AMD ROCm / HIP (RX 6000, 7000, 9000, Strix Halo, Instinct), and Apple Metal. Measured by us on RTX 5090, RTX 4090, RTX PRO 6000, H100, and Strix Halo.
@@ -121,7 +124,7 @@ From [`docs/guides/hardware.md`](./hardware.md) and [`README.md`](../../README.m
 
 ## Limits and known faults
 
-- **Our own run, not the official LangArena board:** We wrote the 50 Vok ports ([`bench/compiler/langarena/`](../../bench/compiler/langarena/)). An expert could speed up individual ports in every language.
+- **Our own run, not the official LangArena board:** We wrote the 50 Vok ports ([`bench/compiler/langarena/`](https://github.com/vok-sh/vok/tree/main/bench/compiler/langarena)). An expert could speed up individual ports in every language.
 - **Linked-object parity:** `game_of_life.vok`, `maze.vok`, `neural_net.vok`, and `binarytrees.vok` allocate linked objects to match the LangArena reference.
 - **Library-dominated rows:** JSON, Base64, CSV, and regex rows measure libraries as much as compilers.
 - **Threading & scale:** `matmul-t16` runs 16 threads on a 12-core (24-thread) CPU. Small benchmark programs do not measure compile time, multi-day memory behavior, or large-codebase scaling.
