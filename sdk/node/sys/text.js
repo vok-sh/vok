@@ -125,23 +125,32 @@ export function vok_hash_secret() {
 export function hostWordHash(data, from, to) {
     if (from < 0 || to > data.length || from > to) { throw new RangeError("hash: range outside its buffer"); }
     const n = to - from;
-    const h = [0, 0, 0, 0], w = [0, 0, 0, 0], tail = [0, 0, 0, 0];
-    const size = limbs(Math.floor(n / 4294967296), n >>> 0);
-    const seed = P0.slice(); xorInto(seed, size); fold(seed, P1, h);
-    if (n >= 8) {
+    const h = [0, 0, 0, 0], w = [0, 0, 0, 0];
+    if (n <= 15) {
+        const w0 = [0, 0, 0, 0], w1 = [0, 0, 0, 0];
+        if (n > 0) {
+            for (let k = 0; k < n; k++) {
+                const b = data[from + k];
+                if (k < 8) { w0[k >> 1] |= b << ((k & 1) << 3); }
+                else { w1[(k - 8) >> 1] |= b << ((k & 1) << 3); }
+            }
+            w1[3] |= (0x80 | n) << 8;
+        }
+        const a = w0.slice(); xorInto(a, P0);
+        const b = w1.slice(); xorInto(b, P1);
+        fold(a, b, h);
+        xorInto(h, w1);
+        fold(h, P2, w);
+    } else {
+        const tail = [0, 0, 0, 0];
+        const size = limbs(Math.floor(n / 4294967296), n >>> 0);
+        const seed = P0.slice(); xorInto(seed, size); fold(seed, P1, h);
         let i = from;
         while (i + 8 < to) { wordAt(data, i, w); xorInto(w, h); fold(w, P0, h); i += 8; }
         wordAt(data, to - 8, tail);
-    } else if (n >= 4) {
-        const a = to - 4;
-        tail[0] = data[a] | (data[a + 1] << 8); tail[1] = data[a + 2] | (data[a + 3] << 8);
-        tail[2] = data[from] | (data[from + 1] << 8); tail[3] = data[from + 2] | (data[from + 3] << 8);
-    } else if (n > 0) {
-        const v = (data[from] << 16) | (data[from + (n >> 1)] << 8) | data[to - 1];
-        tail[0] = v & 0xffff; tail[1] = v >>> 16;
+        xorInto(h, tail); xorInto(h, P1);
+        const last = P2.slice(); xorInto(last, size); fold(h, last, w);
     }
-    xorInto(h, tail); xorInto(h, P1);
-    const last = P2.slice(); xorInto(last, size); fold(h, last, w);
     const hi = w[2] + w[3] * 65536, lo = w[0] + w[1] * 65536;
     // u64 is a Number up to 2^53 - 1 and a BigInt above (runtime.js unsigned).
     return hi < 2097152 ? hi * 4294967296 + lo : (BigInt(hi) << 32n) | BigInt(lo);
