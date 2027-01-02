@@ -1,0 +1,1 @@
+llama-server -m <path-to-Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf> --host 127.0.0.1 --port 8000 --no-mmproj --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU -ngl 99 -fa on -kvu -np 16 -c 524288 -ctk q8_0 -ctv q8_0 -ub 1024

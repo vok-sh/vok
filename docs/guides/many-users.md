@@ -1,9 +1,9 @@
 ---
-description: "Serve 32 to 256 users or agents from one RTX 3090, 4090 or 5090 with Vok, vLLM or Basalt: measured results, commands and which engine to choose."
+description: "Serve 16 to 256 users or agents from one RTX 3090, 4090 or 5090 with Vok, vLLM, Basalt or llama.cpp: measured results, commands and which engine to choose."
 ---
 # Many Users or Agents at Once on One GPU
 
-Vok is one general engine — a single program file with no Python runtime — for running many models (text, pictures, video, and voice) across many GPUs, built on its own compiler and GPU code. This page documents our 64, 128, and 256 concurrent user measurements on one RTX 5090: on `Muse-Glimmer-1.5-30B` **vLLM wins at every concurrency**, on `Qwen4-35B-A3B` **Vok wins at every concurrency**, alongside our 32-user measurements on 24 GB GPUs, exact commands for every engine, what vLLM needs on a clean Ubuntu machine, and when to choose vLLM versus Vok.
+Vok is one general engine — a single program file with no Python runtime — for running many models (text, pictures, video, and voice) across many GPUs, built on its own compiler and GPU code. This page documents our 16-user long-prompt (`~1,403 / 300`), 32-user (24 GB and 32 GB GPUs), and 64/128/256-user concurrent measurements on one GPU: on `Muse-Glimmer-1.5-30B` at 64–256 users **vLLM wins at every concurrency**, while on `Qwen4-35B-A3B` **Vok wins at 16 users (long prompts) and 64–256 users**, alongside exact commands for every engine, what vLLM needs on a clean Ubuntu machine, and when to choose vLLM versus Vok.
 
 For single-user latency and model-specific setup, see [Muse-Glimmer-1.5-30B on One GPU](muse-glimmer.md) and [Local AI on a 32 GB GPU](local-ai-32gb.md).
 
@@ -14,7 +14,7 @@ For single-user latency and model-specific setup, see [Muse-Glimmer-1.5-30B on O
 This guide is written and measured by the Vok team. On a single 32 GB RTX 5090 at high concurrency, **vLLM is faster than Vok on Muse-Glimmer, and Vok is faster on Qwen4-35B-A3B** ([table](#qwen4-35b-a3b-on-one-rtx-5090)):
 
 - **vLLM nightly (`0.36.0rc1.dev1284`, BF16 KV, `humming` NVFP4 linear backend) wins at 64, 128, and 256 concurrent users on RTX 5090 (`Muse-Glimmer-1.5-30B`, 2027-01-02).** Medians of three rounds: **2,354 tok/s** at 64 users, **2,927 tok/s** at 128 and **3,265 tok/s** at 256, which is 7% to 9% more than Vok 0.6.8 (8-bit KV: 2,156, 2,679 and 3,044), with 0 errors on both sides.
-- **Basalt 0.12.0 leads at low concurrency on RTX 5090.** On `Qwen4-35B-A3B` (2026-12-31, 3-run medians), Basalt leads at 1 user (693 vs 588 tok/s) and 4 users (1,198 vs 993 tok/s); at 8 users they are tied (1,681 vs 1,677 tok/s). On 2027-01-01 (`parallel-32x/all`), Basalt 0.12.0 was level with Vok at 32 users on RTX 5090 (3,423 vs 3,416 tok/s). On `Muse-Glimmer-1.5-30B` (2026-12-31), Basalt also leads at 1 user (271–664 vs 218–598 tok/s) and 4 users (746 vs 631 tok/s).
+- **Basalt 0.12.0 leads on short prompts at low concurrency on RTX 5090 (2026-12-31 runs), while Vok 0.6.9 leads on long ~1,400-token prompts at 1 and 16 users (2027-01-02).** On short prompts (`Qwen4-35B-A3B`, 2026-12-31, 3-run medians vs Vok 0.6.7/0.6.8), Basalt led at 1 user (693 vs 588 tok/s) and 4 users (1,198 vs 993 tok/s); at 8 users they were tied (1,681 vs 1,677 tok/s), and on 2027-01-01 (`parallel-32x/all`) Basalt 0.12.0 was level with Vok at 32 users (3,423 vs 3,416 tok/s). On `Muse-Glimmer-1.5-30B` (2026-12-31), Basalt also led at 1 user (271–664 vs 218–598 tok/s) and 4 users (746 vs 631 tok/s). On uncached ~1,403-token prompts (`Qwen4-35B-A3B`, 2027-01-02, [table](#16-users-with-long-prompts)), **Vok 0.6.9 beats Basalt 0.12.0, vLLM nightly, and llama.cpp at both 16 users and 1 user**.
 - **Seppia 0.8.7 leads at 1 user on RTX 4090 and RTX 3090**, and also led at 8–16 users on RTX 4090 in our 24 GB runs.
 
 ### When to choose vLLM, and when Vok still makes sense
@@ -62,6 +62,34 @@ This guide is written and measured by the Vok team. On a single 32 GB RTX 5090 a
 **Why the order changes.** Qwen4-35B-A3B keeps a recurrent state for each chat beside its KV cache. vLLM pads its cache blocks to 1,088 tokens for this model, so only 38 of these short chats fit in 32 GB at the same time, and the others wait. Vok had all 128 writing at once. At 64 users vLLM gives its median first word slightly sooner.
 
 We tried four vLLM settings at 64 and 128 users (prefix cache on and off, BF16 and FP8 KV, a larger token batch) and raced the fastest. vLLM ran with `--max-num-seqs 150`, which its memory never reached. A GPU with more memory, or a later vLLM, can change this result.
+
+### 16 users with long prompts
+
+16 distinct ~1,403-token technical prompts (range 1,327–1,488 tokens), `max_tokens = 300`, `temperature = 0`, `32,768` context, default OpenAI `/v1/chat/completions` streaming mode (`include_usage = true`), on one RTX 5090 (32,607 MiB VRAM, 575 W, driver `595.99.02`, Linux), `Qwen4-35B-A3B` (NVFP4 4-bit on Vok/vLLM/Basalt; `UD-IQ4_XS` GGUF on `llama.cpp`), measured on 2027-01-02.
+
+Each rival was raced against Vok `0.6.9` (`69a20a7572`, identical `ai/llm/` to `0.6.9` tag `1ad7ec7ce7`) in a **3-round interleaved pair** (`R1: Rival -> Vok`, `R2: Vok -> Rival`, `R3: Rival -> Vok`) with a fresh server process every round, a 1-user and 16-user warm-up, and a unique byte-0 per-round nonce (`0` cached prompt tokens verified on Vok, vLLM, and Basalt; `llama.cpp` caches only the 13-token chat-template header; Vok's KV disk cache was cleared before every start). Total throughput is `sum(completion_tokens) / wall_s` with all 16 requests launched simultaneously from one client. **0 errors and 0 degenerate outputs** across every run. Raw summaries, probe data, and `.cmd` files are archived in [`bench/ai/serving/users-16/`](https://github.com/vok-sh/vok/tree/main/bench/ai/serving/users-16).
+
+| Pair & Engine | Users | 3 Rounds (tok/s) | Median tok/s | Vok Ratio | TTFT p50 (med) | TTFT p95 (med) | Errors / Insane |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| **Pair 1: Vok `0.6.9`** | **16** | `1,503.0 / 1,657.6 / 1,718.7` | **1,657.6** | **1.57x (+56.6%)** | **548.9 ms** | **902.2 ms** | `0 / 0` |
+| **Pair 1: vLLM nightly (`0.36.0rc1.dev1284`, BF16 KV, `humming`)** | **16** | `1,058.8 / 1,087.9 / 900.0` | 1,058.8 | baseline | 742.2 ms | 1,230.9 ms | `0 / 0` |
+| **Pair 1: Vok `0.6.9`** | **1** | `519.0 / 557.9 / 579.3` | **557.9** | **3.48x (+248%)** | **56.7 ms** | **56.7 ms** | `0 / 0` |
+| **Pair 1: vLLM nightly (`0.36.0rc1.dev1284`, BF16 KV, `humming`)** | **1** | `160.2 / 160.4 / 160.3` | 160.3 | baseline | 72.9 ms | 72.9 ms | `0 / 0` |
+| **Pair 2: Vok `0.6.9`** | **16** | `1,565.3 / 1,709.1 / 1,611.6` | **1,611.6** | **1.29x (+28.7%)** | **558.3 ms** | **893.0 ms** | `0 / 0` |
+| **Pair 2: Basalt `0.12.0` (`--max-running 16 --kv int8`)** | **16** | `1,251.8 / 1,239.6 / 1,310.9` | 1,251.8 | baseline | 1,261.2 ms | 2,481.8 ms | `0 / 0` |
+| **Pair 2: Vok `0.6.9`** | **1** | `564.3 / 550.0 / 559.9` | **559.9** | **1.11x (+10.9%)** | **63.5 ms** | **63.5 ms** | `0 / 0` |
+| **Pair 2: Basalt `0.12.0` (`--max-running 16 --kv int8`)** | **1** | `503.4 / 504.7 / 593.3` | 504.7 | baseline | 104.8 ms | 104.8 ms | `0 / 0` |
+| **Pair 3: Vok `0.6.9`** | **16** | `1,470.4 / 1,460.9 / 1,643.6` | **1,470.4** | **2.44x (+144%)** | **570.9 ms** | **949.9 ms** | `0 / 0` |
+| **Pair 3: `llama.cpp` `b13879` (`UD-IQ4_XS`)** | **16** | `613.6 / 593.9 / 602.8` | 602.8 | baseline | 2,757.8 ms | 3,775.7 ms | `0 / 0` |
+| **Pair 3: Vok `0.6.9`** | **1** | `529.2 / 539.8 / 499.5` | **529.2** | **3.60x (+261%)** | **63.8 ms** | **63.8 ms** | `0 / 0` |
+| **Pair 3: `llama.cpp` `b13879` (`UD-IQ4_XS`)** | **1** | `148.1 / 146.8 / 146.3` | 146.8 | baseline | 706.9 ms | 706.9 ms | `0 / 0` |
+| *Overall Vok `0.6.9` (all 9 rounds)* | **16 / 1** | 9 fresh-server rounds | **1,611.6 / 550.0** | — | **559.8 / 63.5 ms** | **902.2 / 63.5 ms** | `0 / 0` |
+
+**Configuration probes before racing each rival (1 round each, [`probes.csv`](https://github.com/vok-sh/vok/blob/main/bench/ai/serving/users-16/probes.csv)):**
+
+- **vLLM nightly (`0.36.0rc1.dev1284+g6206511c1`, `humming-kernels 0.1.22`, `flashinfer-python 0.7.8.post1`):** BF16 KV + `humming` (`16u 1,089.9 / 1u 160.8`) beat FP8 KV (`16u 1,023.9 / 1u 155.9`), BF16 + MTP3 `--max-num-seqs 64` (`16u 804.5 / 1u 253.2`), and BF16 + MTP5 `--max-num-seqs 64` (`16u 645.9 / 1u 242.3`). Even against vLLM MTP3's 1-user peak (`253.2`), Vok (`557.9`) is **2.20x faster** at 1 user and **2.06x faster** at 16 users.
+- **Basalt `0.12.0` (`09a63c2896`):** `--max-running 16 --kv int8` with default `verify-window=8` (`16u 1,291.7 / 1u 569.5`) beat `--max-running 32 --kv int8` (`16u 1,272.8 / 1u 524.4`) and `--max-running 16 --kv int8 --spec 0` (`16u 828.6 / 1u 284.0`).
+- **`llama.cpp` `b13879` (`9965d267d`, CUDA 13.5):** plain (`-np 16 -c 524288 -ctk q8_0 -ctv q8_0 -ub 1024`, probe `16u 566.7 / 1u 145.2`, 3-round median `602.8 / 146.8`) beat `--spec-type draft-dflash` (`16u 421.1 / 1u 103.8`, TTFT p50 `3,960.9 ms` / `1,594.2 ms`), so plain `llama.cpp` was used for the head-to-head.
 
 ### 32 concurrent users across RTX 5090, RTX 4090, and RTX 3090 (`Qwen4-35B-A3B`, 4-bit, 3-round medians, 0 errors)
 
@@ -168,6 +196,33 @@ basalt serve Muse-Glimmer-1.5-30B-NVFP4.basalt --host 127.0.0.1 --port 8000 \
 seppia serve <path-to-muse-nv4> --no-vision --host 127.0.0.1 --port 8000
 ```
 
+### Exact commands for the 16-user long-prompt runs (`Qwen4-35B-A3B`, RTX 5090, 2027-01-02)
+
+Raw `.cmd` files, probe results, and per-round summaries are archived in [`bench/ai/serving/users-16/`](https://github.com/vok-sh/vok/tree/main/bench/ai/serving/users-16).
+
+- **Vok `0.6.9` ([`vok-sh/Qwen4-35B-A3B-Vok-NV4`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4), 33 GiB, [`vok.cmd`](https://github.com/vok-sh/vok/blob/main/bench/ai/serving/users-16/vok.cmd)):**
+  ```bash
+  vok serve vok-sh/Qwen4-35B-A3B-Vok-NV4 --slots 16 --context 32768 --kv 8
+  ```
+- **vLLM nightly `0.36.0rc1.dev1284+g6206511c1` (`nvidia/Qwen4-35B-A3B-NVFP4`, 44 GiB, [`vllm-bf16.cmd`](https://github.com/vok-sh/vok/blob/main/bench/ai/serving/users-16/vllm-bf16.cmd)):**
+  ```bash
+  vllm serve <path-to-Qwen4-35B-A3B-NVFP4> --host 127.0.0.1 --port 8000 \
+    --max-model-len 32768 --max-num-seqs 256 --gpu-memory-utilization 0.97 --language-model-only \
+    --kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a16":"humming"}}'
+  ```
+- **Basalt `0.12.0` (`09a63c2896`, `jesdga/Qwen4-35B-A3B-Basalt` NVFP4, 33 GiB, [`basalt-mr16.cmd`](https://github.com/vok-sh/vok/blob/main/bench/ai/serving/users-16/basalt-mr16.cmd)):**
+  ```bash
+  basalt serve <path-to-Qwen4-35B-A3B-NVFP4.basalt> --host 127.0.0.1 --port 8000 \
+    --max-running 16 --max-context 32768 --kv int8
+  ```
+- **`llama.cpp` `b13879` (`9965d267d`, CUDA 13.5, [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) `UD-IQ4_XS`, 31 GiB, [`llama-cpp.cmd`](https://github.com/vok-sh/vok/blob/main/bench/ai/serving/users-16/llama-cpp.cmd)):**
+  ```bash
+  llama-server -m <path-to-Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf> \
+    --host 127.0.0.1 --port 8000 --no-mmproj --load-mode mmap --lazy-mode on \
+    -ot per_layer_token_embd=CPU -ngl 99 -fa on -kvu -np 16 -c 524288 \
+    -ctk q8_0 -ctv q8_0 -ub 1024
+  ```
+
 ### Exact commands for the 24 GB 32-user runs (`Qwen4-35B-A3B`, 2027-01-01)
 
 - **Vok (RTX 4090, `0.6.8` pre-release `e254958de2`, [`vok-sh/Qwen4-35B-A3B-Vok-NV4`](https://huggingface.co/vok-sh/Qwen4-35B-A3B-Vok-NV4)):**
@@ -195,6 +250,7 @@ seppia serve <path-to-muse-nv4> --no-vision --host 127.0.0.1 --port 8000
 
 ### Prompts, raw files, time, cost, and variance
 
+- **16-user long-prompt workload:** 16 distinct ~1,403-token technical prompts (unique byte-0 nonce per round, `0` cached), `temperature = 0`, `max_tokens = 300`, `32,768` context, 3-round interleaved paired comparisons with fresh servers. Raw summaries, probes, and `.cmd` files: [`bench/ai/serving/users-16/`](https://github.com/vok-sh/vok/tree/main/bench/ai/serving/users-16).
 - **64/128/256-user workload:** 256 coding prompts (~180 prompt tokens each), `temperature = 0`, `max_tokens = 420`, `4096` context, no drafter. Raw summaries and `.cmd` files: [`bench/ai/serving/users-256/`](https://github.com/vok-sh/vok/tree/main/bench/ai/serving/users-256).
 - **32-user 24 GB workload:** `parallel-32x/all` (60-token prompts, 256-token max, `--no-thinking`, 3 rounds, 3 correctness gates). Raw CSV and README: [`bench/ai/serving/users-32/`](https://github.com/vok-sh/vok/tree/main/bench/ai/serving/users-32).
 - **KV quality workload:** 1,199 long-context questions at 8K/16K/28K tokens: [`bench/ai/serving/kv-quality/README.md`](https://github.com/vok-sh/vok/blob/main/bench/ai/serving/kv-quality/README.md).

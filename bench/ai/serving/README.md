@@ -42,6 +42,10 @@ A subject without its `LLM_SERVE_` command has no values. The suite sets `PORT` 
 [`kv-quality/`](kv-quality/README.md) compares the answers with a KV cache of 16, 8 and 4 bits: 1,199 long questions, every answer, and how to run
 it again.
 
+## 16 users with long prompts on one 32 GB card
+
+[`users-16/`](users-16/README.md) holds the paired 3-round measurements, tuning probes, conditions, and exact engine commands behind the 16-user and 1-user ~1,403-token prompt `Qwen4-35B-A3B` comparison on RTX 5090 (Vok `0.6.9`, vLLM nightly, Basalt `0.12.0`, and `llama.cpp`).
+
 ## 32 users on one 24 GB card
 
 [`users-32/`](users-32/README.md) holds the 3-round measurements, engine commands and limits behind the 32-user Qwen4-35B-A3B comparison on RTX 4090 and RTX 3090.
