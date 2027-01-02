@@ -1,0 +1,1 @@
+env LD_LIBRARY_PATH=<venv>/lib/python3.12/site-packages/nvidia/cu13/lib basalt serve hf/muse-basalt/Muse-Glimmer-1.5-30B-NVFP4.basalt --host 127.0.0.1 --port 8000 --max-running 64 --max-context 4096 --kv int8 --spec 0

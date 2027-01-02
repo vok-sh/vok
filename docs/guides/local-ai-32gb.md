@@ -161,6 +161,8 @@ One user is not the whole picture if several agents query the same server at onc
 
 The lead over Basalt is 6% with 32 users (1,927 against 1,816, with Basalt at 64 slots and speculation off). With 4 users Basalt is faster: 746 tok/s against 631. Its 0.10.0 gave [1,166](https://bench.vok.sh/runs/run-01a29959379e19bbfb38) with 32 users ten days earlier, so check the newest versions yourself. The vLLM and llama.cpp runs are older, and newer versions of them can be faster too.
 
+For 32 to 256 concurrent users across RTX 3090, RTX 4090, and RTX 5090 — including the 2027-01-01 24 GB 32-user runs (Vok 0.6.8 pre-release: 1,849 tok/s on RTX 4090, 1,347 tok/s on RTX 3090), slot/KV sizing, and every engine's exact command — see [Many Users or Agents at Once on One GPU](./many-users.md).
+
 ## Agents: the sandbox
 
 At 500 tok/s the model writes a command faster than most sandboxes start. "My bottleneck now is sandboxing and fast VMs, not tokens/sec", [wrote @TheAhmadOsman](https://x.com/TheAhmadOsman/status/2138354071971213407), whose post this page answers.

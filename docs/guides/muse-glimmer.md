@@ -9,7 +9,7 @@ description: Run Muse-Glimmer-1.5-30B on one RTX 5090 with Vok 0.6.7, from first
 
 This guide starts with a beginner path: install Vok, run one command, open the browser page, and connect a coding agent. The second half covers serving up to 32 agents at once, memory and context sizing, tools and APIs, measured speeds, answer quality, and how to reproduce every number.
 
-For hardware choices, PCIe lanes, RAM and SSD sizing, larger models, and agent sandboxes, see [Local AI on 32 GB of VRAM, 64 GB of RAM and a PCIe 5.0 SSD](./local-ai-32gb.md). For the full cross-engine comparison on this model (including Basalt, llama.cpp, vLLM, and Mac setups), see the [Muse-Glimmer-1.5-30B guide on VokBench](https://bench.vok.sh/guides/run-muse-glimmer-1.5-30b-locally).
+For hardware choices, PCIe lanes, RAM and SSD sizing, larger models, and agent sandboxes, see [Local AI on 32 GB of VRAM, 64 GB of RAM and a PCIe 5.0 SSD](./local-ai-32gb.md). For 64 to 256 concurrent users, slot/KV sizing across RTX 3090, 4090, and 5090, and side-by-side commands for every engine, see [Many Users or Agents at Once on One GPU](./many-users.md). For the full cross-engine comparison on this model (including Basalt, llama.cpp, vLLM, and Mac setups), see the [Muse-Glimmer-1.5-30B guide on VokBench](https://bench.vok.sh/guides/run-muse-glimmer-1.5-30b-locally).
 
 ## Start here (one user)
 

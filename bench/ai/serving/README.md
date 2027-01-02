@@ -46,6 +46,10 @@ it again.
 
 [`users-32/`](users-32/README.md) holds the 3-round measurements, engine commands and limits behind the 32-user Qwen4-35B-A3B comparison on RTX 4090 and RTX 3090.
 
+## 64 to 256 users on one 32 GB card
+
+[`users-256/`](users-256/README.md) holds the raw JSONL, per-round CSV, conditions, and exact engine commands behind the 64/128/256-user Muse-Glimmer-1.5-30B comparison on RTX 5090.
+
 ## Speculative comparisons
 
 Use the same checkpoint revision, weight and activation precision, KV format, context, cache policy and
