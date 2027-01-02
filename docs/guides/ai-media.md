@@ -89,6 +89,18 @@ vok ai video "ocean waves crashing on basalt cliffs" --model h3=/path/to/h3 --si
 | `--steps N` · `--seed N` | Denoising steps (for non-distilled models; `ltx2-5-distilled` steps are fixed) and random seed. |
 | `--encoder HOST:PORT` | Connect to a shared text encoder process. |
 
+### MiniMax H3 under tight VRAM
+
+H3 automatically streams transformer blocks, releases staging slots, token refiner weights, and cached step tables before video decoding, and sizes VAE spatial tile batches to the GPU memory actually free (down to one tile at a time) — no extra flag is needed, and the decoded pixels match an unconstrained card.
+
+Measured on an RTX 5090 with a CUDA memory holder leaving 8, 12, or 16 GiB free (`832x480`, `124` frames, `--steps 4 --seed 7`, 5 prompts after warmup, bit-identical MP4 output across all limits and full 32 GiB):
+
+| Free VRAM | Median clip time | Engine peak VRAM | Peak host RAM |
+| --- | --- | --- | --- |
+| 8 GiB (8,191 MiB free) | 14.0 s | 7,673 MiB | 27,539 MiB |
+| 12 GiB (12,287 MiB free) | 12.6 s | 11,695 MiB | 27,563 MiB |
+| 16 GiB (16,383 MiB free) | 12.6 s | 15,797 MiB | 27,277 MiB |
+
 ## Upscaling and background cutout (`vok ai upscale`, `vok ai cutout`)
 
 ```sh
