@@ -1,0 +1,1102 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// General 3-level nested-loop 2D outer-product register tiling (`<4 x double>` IR).
+// Recognizes any counted 3-level bilinear f64 reduction nest (`A[i][k] * B[j][k]`, `A[i][k] * B[k][j]`,
+// or commuted `B * A`, accumulating via `+` or `-` into fresh rows pushed to a private local `C` or directly
+// into existing `C[i][j]`) and lowers to an L2/L1-blocked (`MC = 120`, `KC = 128`) `MR = 6` x `NR = 8`
+// outer-product microkernel (12 `<4 x double>` accumulators, packed 8-wide L1 `B` strip).
+// Preserves exact IEEE-754 left-to-right `k` reduction order (separate unflagged `fmul`/`fadd`/`fsub`,
+// no fast-math/FMA/reassociation; bit-identical for finite values, signed zeros, and infinities; NaN payload
+// selection follows LLVM's default FP environment) and exact R001/R003/R005/R011/R016 and COW semantics.
+import {abiInt} from "sdk_sources";
+import {baseOf, binding, equalToken, flags, kind, subscriptOf, targetOf, token, typeOf} from "syntax";
+import {
+    ENTRY_FREESTANDING, ENTRY_LIVE, FLAG_ACYCLIC, FLAG_BORROWED, FLAG_HIDDEN, FLAG_LENT, FLAG_MUTABLE,
+    FLAG_NON_RECURSIVE, NODE_ASSIGN, NODE_BINARY, NODE_BIND, NODE_BLOCK, NODE_FOR, NODE_INDEX, NODE_NAME, NODE_PARAM,
+    NODE_UNARY, NODE_VEC_TYPE, TYPE_F64, W_DEBUG, W_ENTRY_MODE, W_FUNCTION, W_IR_BLOCK, W_LOOPED
+} from "layout";
+import {BUILTIN_FILLED, BUILTIN_LEN, BUILTIN_PUSH} from "builtins";
+import {wasmTarget} from "freestanding";
+import {text} from "text";
+import {boxed, isBorrowedCursor, placeRoot, recordType, staticPlace} from "types";
+import {
+    binaryInstruction, branch, conditional, constant, elemFact, entryOnce, extract, instruction, irAdd, irAnd, irSub,
+    label, labelName, likely, load, nextLabel, nextValue, pointer, store, valueName
+} from "ir";
+import {emitFilledValue} from "emit";
+import {isUniqueBuffer} from "buffer_ops";
+import {fieldChain} from "places";
+import {
+    CTRL_ANY_LOOP, CTRL_TRY_OR_FINALLY, MIR_ASSIGN, MIR_BIND, MIR_CALL, MIR_CONST, MIR_FIELD_LOAD,
+    MIR_INDEX_LOAD, MIR_INDEX_STORE, MIR_LOCAL, MIR_OP, MirFn, MirLoop, MirUses
+} from "mir";
+import {mirFindLoop} from "mir_bounds";
+import {MirPlaces} from "mir_places";
+import {aliasedBinding, paddedGuard, recordRangeLoop} from "loop_plan";
+import {MirEmit, emitMirVal, emitPushed, mirEmit} from "llvm_expr";
+import {emitBaseValue, emitStridedTimeoutCheck, emitTimeoutCheck} from "llvm_loops";
+import {OuterSimdResult, hasId} from "llvm_outer_simd";
+
+const MR: i64 = 6;
+const NR: i64 = 8;
+const KC: i64 = 128;
+const MC: i64 = 120;
+const BPACK_TAG: i64 = 8;
+
+const MODE_PUSH: i64 = 1;
+const MODE_INPLACE: i64 = 2;
+
+const INIT_INV: i64 = 1;
+const INIT_LOAD_C: i64 = 2;
+
+type OuterSimd2dPlan = {
+    ok: bool; mode: i64; initMode: i64; isSub: bool; bCol: bool; commuted: bool;
+    lpI: MirLoop; lpJ: MirLoop; lpK: MirLoop;
+    matTyp: i64; rowTyp: i64;
+    aMatAst: i64; bMatAst: i64;
+    cBind: i64; cPushArgAst: i64;
+    cLenVal: i64; fillVal: i64; fillGiven: i64; initVal: i64;
+};
+
+type MicroCtx = {
+    plan: OuterSimd2dPlan; aMatPtr: i64; bMatPtr: i64; cMatPtr: i64;
+    i0: i64; oldCLen: i64; initRaw: i64; initVec: i64;
+};
+
+function no2dResult(): OuterSimdResult { return { fired: false, scalarLbl: 0, doneLbl: 0 }; }
+
+function empty2dPlan(lp: MirLoop): OuterSimd2dPlan {
+    return {
+        ok: false, mode: 0, initMode: 0, isSub: false, bCol: false, commuted: false,
+        lpI: lp, lpJ: lp, lpK: lp, matTyp: 0, rowTyp: 0, aMatAst: 0, bMatAst: 0,
+        cBind: 0, cPushArgAst: 0, cLenVal: -1, fillVal: -1, fillGiven: 0, initVal: -1
+    };
+}
+
+function isF64MatrixType(w: View<i64>, typ: i64): bool {
+    if (typ <= 12 || kind(w, typ) !== NODE_VEC_TYPE) { return false; }
+    const row = typeOf(w, typ);
+    return row > 12 && kind(w, row) === NODE_VEC_TYPE && typeOf(w, row) === TYPE_F64;
+}
+
+function isCleanLocal(w: View<i64>, loc: i64, forbidden: Vec<i64>, allowFor: bool): bool {
+    if (loc <= 0 || hasId(forbidden, loc)) { return false; }
+    const k = kind(w, loc);
+    if (k !== NODE_BIND && k !== NODE_PARAM && !(allowFor && k === NODE_FOR)) { return false; }
+    return !aliasedBinding(w, loc) && !isBorrowedCursor(w, loc) && (flags(w, loc) & FLAG_LENT) === 0;
+}
+
+function isLocalVal(m: MirFn, uses: MirUses, val: i64, bindAst: i64): bool {
+    if (val < 0 || bindAst <= 0) { return false; }
+    const di = uses.def[val];
+    return di >= 0 && m.instOp[di] === MIR_LOCAL && m.instA[di] === bindAst;
+}
+
+function isStraightStmt(m: MirFn, ci: i64): bool {
+    const s0 = m.stmtStart[ci]; const s1 = m.stmtEnd[ci];
+    if (s0 < 0 || s1 <= s0) { return false; }
+    const blk = m.instBlk[s0];
+    for (const i of range(s0 + 1, s1)) { if (m.instBlk[i] !== blk) { return false; } }
+    return true;
+}
+
+/** Pure non-faulting loop-invariant value (constants, clean locals, non-boxed field chains, `len(v)`, `f64` negate). */
+function isPureInv2d(source: bytes, w: View<i64>, m: MirFn, uses: MirUses, val: i64, forbidden: Vec<i64>): bool {
+    if (val < 0) { return false; }
+    const di = uses.def[val]; if (di < 0) { return false; }
+    const op = m.instOp[di];
+    if (op === MIR_CONST) { return true; }
+    if (op === MIR_LOCAL) { return isCleanLocal(w, m.instA[di], forbidden, true); }
+    if (op === MIR_FIELD_LOAD) {
+        if (m.instC[di] !== 0) { return false; }
+        const bt = m.valType[m.instA[di]];
+        return !boxed(w, bt) && recordType(w, bt) && isPureInv2d(source, w, m, uses, m.instA[di], forbidden);
+    }
+    if (op === MIR_CALL && m.instA[di] === -BUILTIN_LEN && m.instC[di] === 1) {
+        return isPureInv2d(source, w, m, uses, m.args[m.instB[di]], forbidden);
+    }
+    if (op === MIR_OP && m.instD[di] === 0 && kind(w, m.instAst[di]) === NODE_UNARY && m.valType[val] === TYPE_F64) {
+        return isPureInv2d(source, w, m, uses, m.instB[di], forbidden);
+    }
+    return false;
+}
+
+function isInvMatrix2d(w: View<i64>, m: MirFn, uses: MirUses, val: i64, forbidden: Vec<i64>): bool {
+    if (val < 0 || !isF64MatrixType(w, m.valType[val])) { return false; }
+    const ast = m.valAst[val];
+    if (staticPlace(w, ast) !== 0) { return false; }
+    const di = uses.def[val]; if (di < 0) { return false; }
+    const op = m.instOp[di];
+    if (op === MIR_LOCAL) { return isCleanLocal(w, m.instA[di], forbidden, false); }
+    if (op === MIR_FIELD_LOAD && m.instC[di] === 0 && fieldChain(w, ast)) {
+        return isCleanLocal(w, placeRoot(w, ast), forbidden, false);
+    }
+    return false;
+}
+
+function isMutableMatrixBind(w: View<i64>, loc: i64, forbidden: Vec<i64>): bool {
+    return isCleanLocal(w, loc, forbidden, false) && (flags(w, loc) & FLAG_BORROWED) === 0
+        && isF64MatrixType(w, typeOf(w, loc));
+}
+
+/** Partitions a block's direct statements around one inner `NODE_FOR` loop `childAst` (or `-1` for innermost). */
+function partitionBlock2d(
+    w: View<i64>, m: MirFn, bodySi: i64, childAst: i64, pre: mut Vec<i64>, tail: mut Vec<i64>
+): bool {
+    let seenChild = false;
+    let ci = bodySi + 1; const endSi = m.stmtEndSi[bodySi];
+    while (ci < endSi) {
+        const st = m.stmtAst[ci]; const nextCi = m.stmtEndSi[ci]; const sk = kind(w, st);
+        if (childAst >= 0 && st === childAst) {
+            if (seenChild) { return false; }
+            seenChild = true;
+        } else {
+            if ((sk !== NODE_BIND && sk !== NODE_ASSIGN) || !isStraightStmt(m, ci)) { return false; }
+            if (!seenChild) { pre.push(ci); } else { tail.push(ci); }
+        }
+        ci = nextCi;
+    }
+    return childAst < 0 || seenChild;
+}
+
+/** Matches a `C[i][j]` (Mode B) or `cRow[j]` (Mode A) cell access; returns `cBind` (>0 for Mode B, -1 for Mode A, 0 fail). */
+function matchCCellBase(
+    w: View<i64>, m: MirFn, uses: MirUses, baseVal: i64, idxVal: i64,
+    iAst: i64, jAst: i64, cRowBind: i64, expectC: i64, forbidden: Vec<i64>
+): i64 {
+    if (!isLocalVal(m, uses, idxVal, jAst) || baseVal < 0) { return 0; }
+    if (cRowBind > 0) { return isLocalVal(m, uses, baseVal, cRowBind) ? -1 : 0; }
+    const di = uses.def[baseVal];
+    if (di < 0 || m.instOp[di] !== MIR_INDEX_LOAD) { return 0; }
+    if (!isLocalVal(m, uses, m.instB[di], iAst)) { return 0; }
+    const matDef = uses.def[m.instA[di]];
+    if (matDef < 0 || m.instOp[matDef] !== MIR_LOCAL) { return 0; }
+    const cb = m.instA[matDef];
+    if (expectC > 0 && cb !== expectC) { return 0; }
+    return isMutableMatrixBind(w, cb, forbidden) ? cb : 0;
+}
+
+/** Matches a `C[i][j]` (Mode B) or `cRow[j]` (Mode A) cell store AST (`MIR_INDEX_STORE`). */
+function matchCCellStore(
+    w: View<i64>, m: MirFn, instIdx: i64, iAst: i64, jAst: i64, cRowBind: i64, expectC: i64, forbidden: Vec<i64>
+): i64 {
+    const ast = m.instAst[instIdx];
+    if (ast <= 0 || kind(w, ast) !== NODE_ASSIGN) { return 0; }
+    const tgt = targetOf(w, ast);
+    if (tgt <= 0 || kind(w, tgt) !== NODE_INDEX) { return 0; }
+    const sub = subscriptOf(w, tgt);
+    if (kind(w, sub) !== NODE_NAME || binding(w, sub) !== jAst) { return 0; }
+    const base = baseOf(w, tgt);
+    if (cRowBind > 0) {
+        return kind(w, base) === NODE_NAME && binding(w, base) === cRowBind ? -1 : 0;
+    }
+    if (base <= 0 || kind(w, base) !== NODE_INDEX) { return 0; }
+    const rowSub = subscriptOf(w, base); const matNode = baseOf(w, base);
+    if (kind(w, rowSub) !== NODE_NAME || binding(w, rowSub) !== iAst || kind(w, matNode) !== NODE_NAME) { return 0; }
+    const cb = binding(w, matNode);
+    if (expectC > 0 && cb !== expectC) { return 0; }
+    return isMutableMatrixBind(w, cb, forbidden) ? cb : 0;
+}
+
+function unwrapKTemp(m: MirFn, uses: MirUses, val: i64, tmpBinds: Vec<i64>, tmpVals: Vec<i64>, usedTmp: mut Vec<bool>): i64 {
+    if (val < 0) { return -1; }
+    const di = uses.def[val];
+    if (di < 0 || m.instOp[di] !== MIR_LOCAL) { return val; }
+    const loc = m.instA[di];
+    for (const ti of range(0, tmpBinds.length)) {
+        if (tmpBinds[ti] === loc) { usedTmp[ti] = true; return tmpVals[ti]; }
+    }
+    return val;
+}
+
+/** Matches `aRow[k]` or `A[i][k]`, returning `aMatAst` (or 0 on mismatch) and whether `aRowBind` was consumed. */
+function matchAOperand(
+    w: View<i64>, m: MirFn, uses: MirUses, val: i64, iAst: i64, kAst: i64,
+    aRowBind: i64, aRowMatAst: i64, forbidden: Vec<i64>
+): { ast: i64; usedRow: bool; } {
+    if (val < 0 || m.valType[val] !== TYPE_F64) { return { ast: 0, usedRow: false }; }
+    const di = uses.def[val];
+    if (di < 0 || m.instOp[di] !== MIR_INDEX_LOAD) { return { ast: 0, usedRow: false }; }
+    if (!isLocalVal(m, uses, m.instB[di], kAst)) { return { ast: 0, usedRow: false }; }
+    const rv = m.instA[di];
+    if (aRowBind > 0 && isLocalVal(m, uses, rv, aRowBind)) { return { ast: aRowMatAst, usedRow: true }; }
+    const rdi = uses.def[rv];
+    if (rdi < 0 || m.instOp[rdi] !== MIR_INDEX_LOAD || !isLocalVal(m, uses, m.instB[rdi], iAst)) {
+        return { ast: 0, usedRow: false };
+    }
+    const mv = m.instA[rdi];
+    return { ast: isInvMatrix2d(w, m, uses, mv, forbidden) ? m.valAst[mv] : 0, usedRow: false };
+}
+
+/** Matches `bRow[k]`, `B[j][k]` (`bCol = false`), or `B[k][j]` (`bCol = true`), reporting whether `bRowBind` was used. */
+function matchBOperand(
+    w: View<i64>, m: MirFn, uses: MirUses, val: i64, jAst: i64, kAst: i64,
+    bRowBind: i64, bRowMatAst: i64, forbidden: Vec<i64>
+): { ast: i64; bCol: bool; usedRow: bool; } {
+    if (val < 0 || m.valType[val] !== TYPE_F64) { return { ast: 0, bCol: false, usedRow: false }; }
+    const di = uses.def[val];
+    if (di < 0 || m.instOp[di] !== MIR_INDEX_LOAD) { return { ast: 0, bCol: false, usedRow: false }; }
+    const rv = m.instA[di]; const cv = m.instB[di];
+    if (isLocalVal(m, uses, cv, kAst)) {
+        if (bRowBind > 0 && isLocalVal(m, uses, rv, bRowBind)) { return { ast: bRowMatAst, bCol: false, usedRow: true }; }
+        const rdi = uses.def[rv];
+        if (rdi >= 0 && m.instOp[rdi] === MIR_INDEX_LOAD && isLocalVal(m, uses, m.instB[rdi], jAst)) {
+            const mv = m.instA[rdi];
+            if (isInvMatrix2d(w, m, uses, mv, forbidden)) { return { ast: m.valAst[mv], bCol: false, usedRow: false }; }
+        }
+        return { ast: 0, bCol: false, usedRow: false };
+    }
+    if (isLocalVal(m, uses, cv, jAst)) {
+        const rdi = uses.def[rv];
+        if (rdi >= 0 && m.instOp[rdi] === MIR_INDEX_LOAD && isLocalVal(m, uses, m.instB[rdi], kAst)) {
+            const mv = m.instA[rdi];
+            if (isInvMatrix2d(w, m, uses, mv, forbidden)) { return { ast: m.valAst[mv], bCol: true, usedRow: false }; }
+        }
+    }
+    return { ast: 0, bCol: false, usedRow: false };
+}
+
+/** Matches `prod = a * b` or `b * a` (including extracted product temps), requiring every captured temp and row binding to be consumed. */
+function matchProduct2d(
+    source: bytes, w: View<i64>, m: MirFn, uses: MirUses, prodVal: i64,
+    iAst: i64, jAst: i64, kAst: i64, aRowBind: i64, aRowMatAst: i64, bRowBind: i64, bRowMatAst: i64,
+    tmpBinds: Vec<i64>, tmpVals: Vec<i64>, forbidden: Vec<i64>, plan: mut OuterSimd2dPlan
+): bool {
+    let usedTmp: Vec<bool> = [];
+    for (const _ti of range(0, tmpBinds.length)) { usedTmp.push(false); }
+    const unwrappedProd = unwrapKTemp(m, uses, prodVal, tmpBinds, tmpVals, usedTmp);
+    if (unwrappedProd < 0) { return false; }
+    const pdi = uses.def[unwrappedProd];
+    if (pdi < 0 || m.instOp[pdi] !== MIR_OP || m.instD[pdi] !== 0) { return false; }
+    const pNode = m.instAst[pdi];
+    if (kind(w, pNode) !== NODE_BINARY || !equalToken(source, w, token(w, pNode), b"*")) { return false; }
+    if (m.valType[unwrappedProd] !== TYPE_F64) { return false; }
+    const lhs = unwrapKTemp(m, uses, m.instB[pdi], tmpBinds, tmpVals, usedTmp);
+    const rhs = unwrapKTemp(m, uses, m.instC[pdi], tmpBinds, tmpVals, usedTmp);
+    // Every declared `k`-loop temp MUST be consumed (never silently drop a potentially faulting initializer).
+    for (const u of usedTmp) { if (!u) { return false; } }
+    const aL = matchAOperand(w, m, uses, lhs, iAst, kAst, aRowBind, aRowMatAst, forbidden);
+    const bR = matchBOperand(w, m, uses, rhs, jAst, kAst, bRowBind, bRowMatAst, forbidden);
+    if (aL.ast > 0 && bR.ast > 0 && (aRowBind === 0 || aL.usedRow) && (bRowBind === 0 || bR.usedRow)) {
+        plan.aMatAst = aL.ast; plan.bMatAst = bR.ast; plan.bCol = bR.bCol; plan.commuted = false;
+        return true;
+    }
+    const aR = matchAOperand(w, m, uses, rhs, iAst, kAst, aRowBind, aRowMatAst, forbidden);
+    const bL = matchBOperand(w, m, uses, lhs, jAst, kAst, bRowBind, bRowMatAst, forbidden);
+    if (aR.ast > 0 && bL.ast > 0 && (aRowBind === 0 || aR.usedRow) && (bRowBind === 0 || bL.usedRow)) {
+        plan.aMatAst = aR.ast; plan.bMatAst = bL.ast; plan.bCol = bL.bCol; plan.commuted = true;
+        return true;
+    }
+    return false;
+}
+
+/** Validates the 3-level loop nest (`lpI -> lpJ -> lpK`) and extracts its lowering plan. */
+function analyzeOuterSimd2d(source: bytes, w: View<i64>, m: MirFn, places: MirPlaces, lpI: MirLoop): OuterSimd2dPlan {
+    let plan = empty2dPlan(lpI);
+    if (w[W_DEBUG] !== 0 || w[W_ENTRY_MODE] === ENTRY_LIVE || w[W_ENTRY_MODE] >= ENTRY_FREESTANDING || wasmTarget(w)) {
+        return plan;
+    }
+    if ((flags(w, w[W_FUNCTION]) & (FLAG_ACYCLIC | FLAG_NON_RECURSIVE)) === 0) { return plan; }
+    const outerLi = mirFindLoop(m, lpI.ast);
+    if (outerLi < 0 || lpI.lastDesc !== outerLi + 2 || outerLi + 2 >= m.loops.length) { return plan; }
+    const lpJ = m.loops[outerLi + 1]; const lpK = m.loops[outerLi + 2];
+    if (lpJ.lastDesc !== outerLi + 2 || lpK.lastDesc !== outerLi + 2 || (lpK.ctrlMask & CTRL_ANY_LOOP) !== 0) {
+        return plan;
+    }
+    for (const lp of [lpI, lpJ, lpK]) {
+        if (!lp.isFor || lp.isRec || lp.hasAnyExit || lp.isTry || lp.firstVal < 0 || lp.limitVal < 0) { return plan; }
+        if ((flags(w, lp.ast) & FLAG_HIDDEN) !== 0 || recordRangeLoop(w, lp.ast) || paddedGuard(w, lp.ast)) { return plan; }
+        if ((lp.ctrlMask & CTRL_TRY_OR_FINALLY) !== 0 || lp.bodySi < 0 || kind(w, m.stmtAst[lp.bodySi]) !== NODE_BLOCK) {
+            return plan;
+        }
+    }
+    const uses = places.uses;
+    let iPre: Vec<i64> = []; let iTail: Vec<i64> = [];
+    let jPre: Vec<i64> = []; let jTail: Vec<i64> = [];
+    let kStmts: Vec<i64> = []; let kEmpty: Vec<i64> = [];
+    if (
+        !partitionBlock2d(w, m, lpI.bodySi, lpJ.ast, iPre, iTail)
+            || !partitionBlock2d(w, m, lpJ.bodySi, lpK.ast, jPre, jTail)
+            || !partitionBlock2d(w, m, lpK.bodySi, -1, kStmts, kEmpty)
+    ) { return plan; }
+    if (iPre.length > 2 || iTail.length > 1 || jPre.length > 2 || jTail.length > 1 || kStmts.length === 0 || kStmts.length > 4) {
+        return plan;
+    }
+    let forbidden: Vec<i64> = [lpI.ast, lpJ.ast, lpK.ast];
+    for (const ci of iPre) { if (kind(w, m.stmtAst[ci]) === NODE_BIND) { forbidden.push(m.stmtAst[ci]); } }
+    for (const ci of jPre) { if (kind(w, m.stmtAst[ci]) === NODE_BIND) { forbidden.push(m.stmtAst[ci]); } }
+    for (const ci of kStmts) { if (kind(w, m.stmtAst[ci]) === NODE_BIND) { forbidden.push(m.stmtAst[ci]); } }
+    // Parse iPre: optional `aRow = A[i]` and optional `cRow = filled(cLen, fillVal)`.
+    let aRowBind: i64 = 0; let aRowMatAst: i64 = 0; let cRowBind: i64 = 0;
+    for (const ci of iPre) {
+        const st = m.stmtAst[ci]; const last = m.stmtEnd[ci] - 1;
+        if (kind(w, st) !== NODE_BIND || m.instOp[last] !== MIR_BIND) { return plan; }
+        const rhs = m.instB[last]; const rdi = uses.def[rhs]; if (rdi < 0) { return plan; }
+        if (m.instOp[rdi] === MIR_INDEX_LOAD && aRowBind === 0 && (flags(w, st) & FLAG_MUTABLE) === 0) {
+            if (!isLocalVal(m, uses, m.instB[rdi], lpI.ast) || !isInvMatrix2d(w, m, uses, m.instA[rdi], forbidden)) {
+                return plan;
+            }
+            aRowBind = st; aRowMatAst = m.valAst[m.instA[rdi]];
+        } else if (m.instOp[rdi] === MIR_CALL && m.instA[rdi] === -BUILTIN_FILLED && m.instC[rdi] === 2 && cRowBind === 0) {
+            const rt = typeOf(w, st);
+            if (rt <= 12 || kind(w, rt) !== NODE_VEC_TYPE || typeOf(w, rt) !== TYPE_F64) { return plan; }
+            const argSt = m.instB[rdi];
+            plan.cLenVal = m.args[argSt]; plan.fillVal = m.args[argSt + 1]; plan.fillGiven = m.argAsts[argSt + 1];
+            cRowBind = st;
+        } else { return plan; }
+    }
+    // Parse iTail: MODE_PUSH (`C.push(cRow)` into a private local `C` in a try-free function) or empty (MODE_INPLACE).
+    // Private local + try-free guarantees R011 unwind drops `C` unobserved while keeping peak memory <= scalar.
+    if (cRowBind > 0) {
+        if (iTail.length !== 1 || (m.fnCtrlMask & CTRL_TRY_OR_FINALLY) !== 0) { return plan; }
+        const last = m.stmtEnd[iTail[0]] - 1;
+        if (m.instOp[last] !== MIR_ASSIGN) { return plan; }
+        const cb = m.instC[last]; const cdi = uses.def[m.instB[last]];
+        if (cdi < 0 || m.instOp[cdi] !== MIR_CALL || m.instA[cdi] !== -BUILTIN_PUSH || m.instC[cdi] !== 2) {
+            return plan;
+        }
+        const ast0 = m.instB[cdi];
+        if (
+            kind(w, cb) !== NODE_BIND || staticPlace(w, cb) !== 0 || !isMutableMatrixBind(w, cb, forbidden)
+                || !isLocalVal(m, uses, m.args[ast0], cb) || !isLocalVal(m, uses, m.args[ast0 + 1], cRowBind)
+        ) {
+            return plan;
+        }
+        plan.mode = MODE_PUSH; plan.cBind = cb; plan.cPushArgAst = m.argAsts[ast0];
+        forbidden.push(plan.cBind);
+    } else {
+        if (iTail.length !== 0) { return plan; }
+        plan.mode = MODE_INPLACE;
+    }
+    return analyzeInner2d(source, w, m, uses, lpI, lpJ, lpK, aRowBind, aRowMatAst, cRowBind, jPre, jTail, kStmts, forbidden, plan);
+}
+
+/** Completes validation of `lpJ`, `lpK`, `jPre`, `jTail`, and invariant bounds for `analyzeOuterSimd2d`. */
+function analyzeInner2d(
+    source: bytes, w: View<i64>, m: MirFn, uses: MirUses,
+    lpI: MirLoop, lpJ: MirLoop, lpK: MirLoop,
+    aRowBind: i64, aRowMatAst: i64, cRowBind: i64,
+    jPre: Vec<i64>, jTail: Vec<i64>, kStmts: Vec<i64>,
+    forbidden: mut Vec<i64>, plan: mut OuterSimd2dPlan
+): OuterSimd2dPlan {
+    // Parse jPre: optional `bRow = B[j]` and optional `let s = initVal | C[i][j] | cRow[j]`.
+    let bRowBind: i64 = 0; let bRowMatAst: i64 = 0; let sBind: i64 = 0;
+    for (const ci of jPre) {
+        const st = m.stmtAst[ci]; const last = m.stmtEnd[ci] - 1;
+        if (kind(w, st) !== NODE_BIND || m.instOp[last] !== MIR_BIND) { return plan; }
+        const rhs = m.instB[last]; const rdi = uses.def[rhs]; if (rdi < 0) { return plan; }
+        if (m.instOp[rdi] === MIR_INDEX_LOAD && bRowBind === 0 && (flags(w, st) & FLAG_MUTABLE) === 0
+            && isLocalVal(m, uses, m.instB[rdi], lpJ.ast) && isInvMatrix2d(w, m, uses, m.instA[rdi], forbidden)) {
+            bRowBind = st; bRowMatAst = m.valAst[m.instA[rdi]];
+        } else if (sBind === 0 && typeOf(w, st) === TYPE_F64 && (flags(w, st) & FLAG_MUTABLE) !== 0) {
+            if (isPureInv2d(source, w, m, uses, rhs, forbidden)) {
+                plan.initMode = INIT_INV; plan.initVal = rhs;
+            } else if (m.instOp[rdi] === MIR_INDEX_LOAD) {
+                const cb = matchCCellBase(w, m, uses, m.instA[rdi], m.instB[rdi], lpI.ast, lpJ.ast, cRowBind, plan.cBind, forbidden);
+                if (cb === 0) { return plan; }
+                if (cb > 0) { plan.cBind = cb; }
+                plan.initMode = INIT_LOAD_C;
+            } else { return plan; }
+            sBind = st;
+        } else { return plan; }
+    }
+    // Parse kStmts: 0..2 immutable `f64` temps + 1 reduction statement.
+    let tmpBinds: Vec<i64> = []; let tmpVals: Vec<i64> = [];
+    for (const ki of range(0, kStmts.length - 1)) {
+        const st = m.stmtAst[kStmts[ki]]; const last = m.stmtEnd[kStmts[ki]] - 1;
+        if (kind(w, st) !== NODE_BIND || (flags(w, st) & FLAG_MUTABLE) !== 0 || m.instOp[last] !== MIR_BIND) { return plan; }
+        tmpBinds.push(st); tmpVals.push(m.instB[last]);
+    }
+    const kLast = m.stmtEnd[kStmts[kStmts.length - 1]] - 1;
+    let updVal: i64 = -1;
+    if (sBind > 0) {
+        if (m.instOp[kLast] !== MIR_ASSIGN || m.instC[kLast] !== sBind || jTail.length !== 1) { return plan; }
+        updVal = m.instB[kLast];
+        const tLast = m.stmtEnd[jTail[0]] - 1;
+        if (m.instOp[tLast] !== MIR_INDEX_STORE || m.instD[tLast] !== 0 || !isLocalVal(m, uses, m.instC[tLast], sBind)) {
+            return plan;
+        }
+        const cb = matchCCellStore(w, m, tLast, lpI.ast, lpJ.ast, cRowBind, plan.cBind, forbidden);
+        if (cb === 0) { return plan; }
+        if (cb > 0) { plan.cBind = cb; }
+    } else {
+        if (jTail.length !== 0 || m.instOp[kLast] !== MIR_INDEX_STORE || m.instD[kLast] !== 0) { return plan; }
+        const cb = matchCCellStore(w, m, kLast, lpI.ast, lpJ.ast, cRowBind, plan.cBind, forbidden);
+        if (cb === 0) { return plan; }
+        if (cb > 0) { plan.cBind = cb; }
+        plan.initMode = INIT_LOAD_C;
+        updVal = m.instC[kLast];
+    }
+    // Check `updVal` is `acc + prod` or `acc - prod`.
+    const udi = uses.def[updVal];
+    if (udi < 0 || m.instOp[udi] !== MIR_OP || m.instD[udi] !== 0 || kind(w, m.instAst[udi]) !== NODE_BINARY) { return plan; }
+    const uTok = token(w, m.instAst[udi]);
+    if (equalToken(source, w, uTok, b"+")) { plan.isSub = false; }
+    else if (equalToken(source, w, uTok, b"-")) { plan.isSub = true; }
+    else { return plan; }
+    const accIn = m.instB[udi];
+    if (sBind > 0) {
+        if (!isLocalVal(m, uses, accIn, sBind)) { return plan; }
+    } else {
+        const adi = uses.def[accIn];
+        if (adi < 0 || m.instOp[adi] !== MIR_INDEX_LOAD) { return plan; }
+        if (matchCCellBase(w, m, uses, m.instA[adi], m.instB[adi], lpI.ast, lpJ.ast, cRowBind, plan.cBind, forbidden) === 0) {
+            return plan;
+        }
+    }
+    if (plan.mode === MODE_INPLACE) { forbidden.push(plan.cBind); }
+    if (aRowBind > 0 && kind(w, aRowMatAst) === NODE_NAME && binding(w, aRowMatAst) === plan.cBind) { return plan; }
+    if (bRowBind > 0 && kind(w, bRowMatAst) === NODE_NAME && binding(w, bRowMatAst) === plan.cBind) { return plan; }
+    if (!matchProduct2d(source, w, m, uses, m.instC[udi], lpI.ast, lpJ.ast, lpK.ast, aRowBind, aRowMatAst, bRowBind, bRowMatAst, tmpBinds, tmpVals, forbidden, plan)) {
+        return plan;
+    }
+    // Final invariance checks for bounds, fill args, and `initVal` (now that `plan.cBind` is in `forbidden`).
+    if (
+        !isPureInv2d(source, w, m, uses, lpJ.firstVal, forbidden)
+            || !isPureInv2d(source, w, m, uses, lpJ.limitVal, forbidden)
+            || !isPureInv2d(source, w, m, uses, lpK.firstVal, forbidden)
+            || !isPureInv2d(source, w, m, uses, lpK.limitVal, forbidden)
+    ) { return plan; }
+    if (plan.mode !== MODE_INPLACE && (!isPureInv2d(source, w, m, uses, plan.cLenVal, forbidden) || !isPureInv2d(source, w, m, uses, plan.fillVal, forbidden))) {
+        return plan;
+    }
+    if (plan.initMode === INIT_INV && !isPureInv2d(source, w, m, uses, plan.initVal, forbidden)) { return plan; }
+    plan.lpJ = lpJ; plan.lpK = lpK;
+    plan.matTyp = typeOf(w, plan.cBind); plan.rowTyp = typeOf(w, plan.matTyp);
+    plan.ok = true;
+    return plan;
+}
+
+// ---------- IR Emission Helpers ----------
+
+function emitSplat4f64(w: MutableView<i64>, out: MutableView<u64>, scalarVal: i64): i64 {
+    const ins = instruction(w, out, b"insertelement <4 x double> poison, double ");
+    valueName(w, out, scalarVal); text(w, out, b", i32 0\n");
+    const vec = instruction(w, out, b"shufflevector <4 x double> ");
+    valueName(w, out, ins); text(w, out, b", <4 x double> poison, <4 x i32> zeroinitializer\n");
+    return vec;
+}
+
+function emitShuf4f64(w: MutableView<i64>, out: MutableView<u64>, aVal: i64, bVal: i64, mask: bytes): i64 {
+    const res = instruction(w, out, b"shufflevector <4 x double> ");
+    valueName(w, out, aVal); text(w, out, b", <4 x double> "); valueName(w, out, bVal);
+    text(w, out, b", <4 x i32> " + mask + b"\n");
+    return res;
+}
+
+function emitRowDataPtr(w: MutableView<i64>, out: MutableView<u64>, matPtr: i64, matTyp: i64, rowIdx: i64, colOff: i64): i64 {
+    const hGep = instruction(w, out, b"getelementptr inbounds {i64, i64}, ptr ");
+    valueName(w, out, matPtr); text(w, out, b", i64 "); valueName(w, out, rowIdx); text(w, out, b"\n");
+    const hdr = instruction(w, out, b"load {i64, i64}, ptr "); valueName(w, out, hGep);
+    elemFact(w, out, matTyp, true); text(w, out, b"\n");
+    const base = pointer(w, out, extract(w, out, matTyp, hdr, 0));
+    const gep = instruction(w, out, b"getelementptr inbounds double, ptr ");
+    valueName(w, out, base); text(w, out, b", i64 "); valueName(w, out, colOff); text(w, out, b"\n");
+    return gep;
+}
+
+function emitCRowIndex(w: MutableView<i64>, out: MutableView<u64>, ctx: MicroCtx, rowI: i64): i64 {
+    if (ctx.plan.mode !== MODE_PUSH) { return rowI; }
+    return irAdd(w, out, 1, ctx.oldCLen, irSub(w, out, 1, rowI, ctx.i0));
+}
+
+function emitLoadVec4(w: MutableView<i64>, out: MutableView<u64>, basePtr: i64, elemOff: i64, rowTyp: i64, aligned32: bool): i64 {
+    let p = basePtr;
+    if (elemOff > 0) {
+        p = instruction(w, out, b"getelementptr inbounds double, ptr ");
+        valueName(w, out, basePtr); text(w, out, b", i64 " + utf8(`${elemOff}`) + b"\n");
+    }
+    const ld = instruction(w, out, b"load <4 x double>, ptr "); valueName(w, out, p);
+    text(w, out, aligned32 ? b", align 32" : b", align 8");
+    if (rowTyp > 0) { elemFact(w, out, rowTyp, true); }
+    text(w, out, b"\n");
+    return ld;
+}
+
+function emitStoreVec4(w: MutableView<i64>, out: MutableView<u64>, val: i64, basePtr: i64, elemOff: i64, rowTyp: i64, aligned32: bool): void {
+    let p = basePtr;
+    if (elemOff > 0) {
+        p = instruction(w, out, b"getelementptr inbounds double, ptr ");
+        valueName(w, out, basePtr); text(w, out, b", i64 " + utf8(`${elemOff}`) + b"\n");
+    }
+    text(w, out, b"  store <4 x double> "); valueName(w, out, val);
+    text(w, out, b", ptr "); valueName(w, out, p);
+    text(w, out, aligned32 ? b", align 32" : b", align 8");
+    if (rowTyp > 0) { elemFact(w, out, rowTyp, true); }
+    text(w, out, b"\n");
+}
+
+function emitMinI64(w: MutableView<i64>, out: MutableView<u64>, aVal: i64, bVal: i64): i64 {
+    const lt = binaryInstruction(w, out, 1, aVal, bVal, b"icmp slt");
+    const res = instruction(w, out, b"select i1 "); valueName(w, out, lt);
+    text(w, out, b", i64 "); valueName(w, out, aVal); text(w, out, b", i64 "); valueName(w, out, bVal); text(w, out, b"\n");
+    return res;
+}
+
+function emitSpanGuard(w: MutableView<i64>, out: MutableView<u64>, lo: i64, hi: i64, minSpan: i64): i64 {
+    const nonNeg = binaryInstruction(w, out, 1, lo, constant(w, out, 1, 0), b"icmp sge");
+    const safeHi = binaryInstruction(w, out, 1, hi, constant(w, out, 1, 4611686018427387903), b"icmp sle");
+    const lt = binaryInstruction(w, out, 1, lo, hi, b"icmp slt");
+    const span = irSub(w, out, 1, hi, lo);
+    const big = binaryInstruction(w, out, 1, span, constant(w, out, 1, minSpan), b"icmp sge");
+    return irAnd(w, out, 4, irAnd(w, out, 4, nonNeg, safeHi), irAnd(w, out, 4, lt, big));
+}
+
+/** Verifies every row `mat[r]` for `r in [lo, hi)` has `length >= minLen` (and `rc == 1` when `checkUnique`).
+ * Never faults R016 directly: if a timeout/fuel grant becomes active mid-scan, bails to `scalarLbl` so exact source
+ * R001 vs R016 fault order is preserved. */
+function emitRowPreScan(
+    w: MutableView<i64>, out: MutableView<u64>, matPtr: i64, matTyp: i64, rowTyp: i64,
+    lo: i64, hi: i64, minLen: i64, checkUnique: bool, scalarLbl: i64
+): void {
+    const head = nextLabel(w); const step = nextLabel(w); const done = nextLabel(w);
+    const entryPred = w[W_IR_BLOCK];
+    branch(w, out, head);
+    label(w, out, head);
+    const r = nextValue(w); const rNext = nextValue(w);
+    const latchPred = nextLabel(w);
+    text(w, out, b"  "); valueName(w, out, r); text(w, out, b" = phi i64 [");
+    valueName(w, out, lo); text(w, out, b", %"); labelName(w, out, entryPred); text(w, out, b"], [");
+    valueName(w, out, rNext); text(w, out, b", %"); labelName(w, out, latchPred); text(w, out, b"]\n");
+    const more = binaryInstruction(w, out, 1, r, hi, b"icmp slt");
+    conditional(w, out, more, step, done);
+    label(w, out, step);
+    const hGep = instruction(w, out, b"getelementptr inbounds {i64, i64}, ptr ");
+    valueName(w, out, matPtr); text(w, out, b", i64 "); valueName(w, out, r); text(w, out, b"\n");
+    const hdr = instruction(w, out, b"load {i64, i64}, ptr "); valueName(w, out, hGep);
+    elemFact(w, out, matTyp, true); text(w, out, b"\n");
+    const len = extract(w, out, matTyp, hdr, 1);
+    let ok = binaryInstruction(w, out, 1, len, minLen, b"icmp sge");
+    if (checkUnique) {
+        const dataI64 = extract(w, out, matTyp, hdr, 0);
+        ok = irAnd(w, out, 4, ok, isUniqueBuffer(w, out, rowTyp, dataI64));
+    }
+    const afterOk = nextLabel(w);
+    conditional(w, out, likely(w, out, ok), afterOk, scalarLbl);
+    label(w, out, afterOk);
+    if (w[W_ENTRY_MODE] < ENTRY_FREESTANDING) {
+        const stride = irAnd(w, out, 1, r, constant(w, out, 1, 65535));
+        const chk = nextLabel(w);
+        conditional(w, out, likely(w, out, binaryInstruction(w, out, 1, stride, constant(w, out, 1, 0), b"icmp ne")), latchPred, chk);
+        label(w, out, chk);
+        const grants = instruction(w, out, b"load atomic i64, ptr %ctx monotonic, align 8, !noalias !9999994\n");
+        const lim = irAnd(w, out, 1, grants, constant(w, out, 1, abiInt(b"GRANT_TIMEOUT") | abiInt(b"GRANT_FUEL")));
+        conditional(w, out, likely(w, out, binaryInstruction(w, out, 1, lim, constant(w, out, 1, 0), b"icmp eq")), latchPred, scalarLbl);
+    } else {
+        branch(w, out, latchPred);
+    }
+    label(w, out, latchPred);
+    text(w, out, b"  "); valueName(w, out, rNext); text(w, out, b" = add nuw nsw i64 ");
+    valueName(w, out, r); text(w, out, b", 1\n");
+    branch(w, out, head);
+    label(w, out, done);
+}
+
+/** Packs `B` strip `[kc..kc+klen) x [jc..jc+8)` into contiguous `%os2d_bpack` (`klen * 8` doubles). */
+function emitPackBStrip(
+    w: MutableView<i64>, out: MutableView<u64>, ctx: MicroCtx, kc: i64, jc: i64, klen: i64
+): void {
+    const plan = ctx.plan;
+    if (plan.bCol) {
+        const head = nextLabel(w); const body = nextLabel(w); const done = nextLabel(w);
+        const entryPred = w[W_IR_BLOCK];
+        branch(w, out, head);
+        label(w, out, head);
+        const t = nextValue(w); const tNext = nextValue(w);
+        text(w, out, b"  "); valueName(w, out, t); text(w, out, b" = phi i64 [0, %");
+        labelName(w, out, entryPred); text(w, out, b"], ["); valueName(w, out, tNext);
+        text(w, out, b", %"); labelName(w, out, body); text(w, out, b"]\n");
+        conditional(w, out, binaryInstruction(w, out, 1, t, klen, b"icmp slt"), body, done);
+        label(w, out, body);
+        const rp = emitRowDataPtr(w, out, ctx.bMatPtr, plan.matTyp, irAdd(w, out, 1, kc, t), jc);
+        const v0 = emitLoadVec4(w, out, rp, 0, plan.rowTyp, false);
+        const v1 = emitLoadVec4(w, out, rp, 4, plan.rowTyp, false);
+        const t8 = instruction(w, out, b"shl nuw nsw i64 "); valueName(w, out, t); text(w, out, b", 3\n");
+        const dst = instruction(w, out, b"getelementptr inbounds double, ptr %os2d_bpack, i64 ");
+        valueName(w, out, t8); text(w, out, b"\n");
+        emitStoreVec4(w, out, v0, dst, 0, 0, true);
+        emitStoreVec4(w, out, v1, dst, 4, 0, true);
+        text(w, out, b"  "); valueName(w, out, tNext); text(w, out, b" = add nuw nsw i64 ");
+        valueName(w, out, t); text(w, out, b", 1\n");
+        branch(w, out, head);
+        label(w, out, done);
+        return;
+    }
+    // B_ROW (`B[j][k]`): hoist 8 row pointers `B[jc+0..7].data + kc`, transpose 4x4 in registers, then scalar tail.
+    let bp: Vec<i64> = [];
+    for (const lane of range(0, NR)) {
+        const jLane = lane === 0 ? jc : irAdd(w, out, 1, jc, constant(w, out, 1, lane));
+        bp.push(emitRowDataPtr(w, out, ctx.bMatPtr, plan.matTyp, jLane, kc));
+    }
+    const k4Lim = irAnd(w, out, 1, klen, constant(w, out, 1, -4));
+    const head4 = nextLabel(w); const body4 = nextLabel(w); const tailHead = nextLabel(w);
+    const tailBody = nextLabel(w); const done = nextLabel(w);
+    const entryPred = w[W_IR_BLOCK];
+    branch(w, out, head4);
+    label(w, out, head4);
+    const t4 = nextValue(w); const t4Next = nextValue(w);
+    text(w, out, b"  "); valueName(w, out, t4); text(w, out, b" = phi i64 [0, %");
+    labelName(w, out, entryPred); text(w, out, b"], ["); valueName(w, out, t4Next);
+    text(w, out, b", %"); labelName(w, out, body4); text(w, out, b"]\n");
+    conditional(w, out, binaryInstruction(w, out, 1, t4, k4Lim, b"icmp slt"), body4, tailHead);
+    label(w, out, body4);
+    for (const g of range(0, 2)) {
+        let r: Vec<i64> = [];
+        for (const ln of range(0, 4)) {
+            const p = instruction(w, out, b"getelementptr inbounds double, ptr ");
+            valueName(w, out, bp[g * 4 + ln]); text(w, out, b", i64 "); valueName(w, out, t4); text(w, out, b"\n");
+            r.push(emitLoadVec4(w, out, p, 0, plan.rowTyp, false));
+        }
+        const u0 = emitShuf4f64(w, out, r[0], r[1], b"<i32 0, i32 4, i32 2, i32 6>");
+        const u1 = emitShuf4f64(w, out, r[2], r[3], b"<i32 0, i32 4, i32 2, i32 6>");
+        const u2 = emitShuf4f64(w, out, r[0], r[1], b"<i32 1, i32 5, i32 3, i32 7>");
+        const u3 = emitShuf4f64(w, out, r[2], r[3], b"<i32 1, i32 5, i32 3, i32 7>");
+        const cols: Vec<i64> = [
+            emitShuf4f64(w, out, u0, u1, b"<i32 0, i32 1, i32 4, i32 5>"),
+            emitShuf4f64(w, out, u2, u3, b"<i32 0, i32 1, i32 4, i32 5>"),
+            emitShuf4f64(w, out, u0, u1, b"<i32 2, i32 3, i32 6, i32 7>"),
+            emitShuf4f64(w, out, u2, u3, b"<i32 2, i32 3, i32 6, i32 7>")
+        ];
+        const base8 = instruction(w, out, b"shl nuw nsw i64 "); valueName(w, out, t4); text(w, out, b", 3\n");
+        const dstBase = instruction(w, out, b"getelementptr inbounds double, ptr %os2d_bpack, i64 ");
+        valueName(w, out, base8); text(w, out, b"\n");
+        for (const s of range(0, 4)) { emitStoreVec4(w, out, cols[s], dstBase, s * NR + g * 4, 0, true); }
+    }
+    text(w, out, b"  "); valueName(w, out, t4Next); text(w, out, b" = add nuw nsw i64 ");
+    valueName(w, out, t4); text(w, out, b", 4\n");
+    branch(w, out, head4);
+    label(w, out, tailHead);
+    const ts = nextValue(w); const tsNext = nextValue(w);
+    text(w, out, b"  "); valueName(w, out, ts); text(w, out, b" = phi i64 [");
+    valueName(w, out, t4); text(w, out, b", %"); labelName(w, out, head4); text(w, out, b"], [");
+    valueName(w, out, tsNext); text(w, out, b", %"); labelName(w, out, tailBody); text(w, out, b"]\n");
+    conditional(w, out, binaryInstruction(w, out, 1, ts, klen, b"icmp slt"), tailBody, done);
+    label(w, out, tailBody);
+    const ts8 = instruction(w, out, b"shl nuw nsw i64 "); valueName(w, out, ts); text(w, out, b", 3\n");
+    for (const lane of range(0, NR)) {
+        const sp = instruction(w, out, b"getelementptr inbounds double, ptr ");
+        valueName(w, out, bp[lane]); text(w, out, b", i64 "); valueName(w, out, ts); text(w, out, b"\n");
+        const v = instruction(w, out, b"load double, ptr "); valueName(w, out, sp);
+        text(w, out, b", align 8"); elemFact(w, out, plan.rowTyp, true); text(w, out, b"\n");
+        const off = lane === 0 ? ts8 : irAdd(w, out, 1, ts8, constant(w, out, 1, lane));
+        const dp = instruction(w, out, b"getelementptr inbounds double, ptr %os2d_bpack, i64 ");
+        valueName(w, out, off); text(w, out, b"\n");
+        text(w, out, b"  store double "); valueName(w, out, v); text(w, out, b", ptr "); valueName(w, out, dp);
+        text(w, out, b", align 8\n");
+    }
+    text(w, out, b"  "); valueName(w, out, tsNext); text(w, out, b" = add nuw nsw i64 ");
+    valueName(w, out, ts); text(w, out, b", 1\n");
+    branch(w, out, tailHead);
+    label(w, out, done);
+}
+
+/** Initializes the `rows x 2` `<4 x double>` accumulator pairs for `emitMicrokernel`. */
+function emitMicroInit(
+    w: MutableView<i64>, out: MutableView<u64>, ctx: MicroCtx,
+    rows: i64, cp: Vec<i64>, firstK: i64, init0: mut Vec<i64>, init1: mut Vec<i64>
+): void {
+    const plan = ctx.plan;
+    if (plan.initMode === INIT_LOAD_C) {
+        for (const r of range(0, rows)) {
+            init0.push(emitLoadVec4(w, out, cp[r], 0, plan.rowTyp, false));
+            init1.push(emitLoadVec4(w, out, cp[r], 4, plan.rowTyp, false));
+        }
+        return;
+    }
+    const zeroLbl = nextLabel(w); const loadLbl = nextLabel(w); const joinLbl = nextLabel(w);
+    conditional(w, out, firstK, zeroLbl, loadLbl);
+    label(w, out, zeroLbl);
+    branch(w, out, joinLbl);
+    label(w, out, loadLbl);
+    let ld0: Vec<i64> = []; let ld1: Vec<i64> = [];
+    for (const r of range(0, rows)) {
+        ld0.push(emitLoadVec4(w, out, cp[r], 0, plan.rowTyp, false));
+        ld1.push(emitLoadVec4(w, out, cp[r], 4, plan.rowTyp, false));
+    }
+    branch(w, out, joinLbl);
+    label(w, out, joinLbl);
+    for (const r of range(0, rows)) {
+        const p0 = instruction(w, out, b"phi <4 x double> ["); valueName(w, out, ctx.initVec);
+        text(w, out, b", %"); labelName(w, out, zeroLbl); text(w, out, b"], [");
+        valueName(w, out, ld0[r]); text(w, out, b", %"); labelName(w, out, loadLbl); text(w, out, b"]\n");
+        const p1 = instruction(w, out, b"phi <4 x double> ["); valueName(w, out, ctx.initVec);
+        text(w, out, b", %"); labelName(w, out, zeroLbl); text(w, out, b"], [");
+        valueName(w, out, ld1[r]); text(w, out, b", %"); labelName(w, out, loadLbl); text(w, out, b"]\n");
+        init0.push(p0); init1.push(p1);
+    }
+}
+
+/** Emits an `R x 8` (`R = 6` or `R = 1`) register-blocked outer-product microkernel over `%os2d_bpack[0..klen*8)`. */
+function emitMicrokernel(
+    w: MutableView<i64>, out: MutableView<u64>, ctx: MicroCtx,
+    rows: i64, ic: i64, kc: i64, jc: i64, klen: i64, firstK: i64
+): void {
+    const plan = ctx.plan;
+    let ap: Vec<i64> = []; let cp: Vec<i64> = [];
+    for (const r of range(0, rows)) {
+        const ri = r === 0 ? ic : irAdd(w, out, 1, ic, constant(w, out, 1, r));
+        ap.push(emitRowDataPtr(w, out, ctx.aMatPtr, plan.matTyp, ri, kc));
+        cp.push(emitRowDataPtr(w, out, ctx.cMatPtr, plan.matTyp, emitCRowIndex(w, out, ctx, ri), jc));
+    }
+    let init0: Vec<i64> = []; let init1: Vec<i64> = [];
+    emitMicroInit(w, out, ctx, rows, cp, firstK, init0, init1);
+    const kEntryPred = w[W_IR_BLOCK];
+    const kBody = nextLabel(w); const kDone = nextLabel(w);
+    branch(w, out, kBody);
+    label(w, out, kBody);
+    const t = nextValue(w); const tNext = nextValue(w);
+    text(w, out, b"  "); valueName(w, out, t); text(w, out, b" = phi i64 [0, %");
+    labelName(w, out, kEntryPred); text(w, out, b"], ["); valueName(w, out, tNext);
+    text(w, out, b", %"); labelName(w, out, kBody); text(w, out, b"]\n");
+    let acc0: Vec<i64> = []; let acc1: Vec<i64> = [];
+    let nxt0: Vec<i64> = []; let nxt1: Vec<i64> = [];
+    for (const r of range(0, rows)) {
+        const a0 = nextValue(w); const n0 = nextValue(w);
+        const a1 = nextValue(w); const n1 = nextValue(w);
+        acc0.push(a0); nxt0.push(n0); acc1.push(a1); nxt1.push(n1);
+        text(w, out, b"  "); valueName(w, out, a0); text(w, out, b" = phi <4 x double> [");
+        valueName(w, out, init0[r]); text(w, out, b", %"); labelName(w, out, kEntryPred); text(w, out, b"], [");
+        valueName(w, out, n0); text(w, out, b", %"); labelName(w, out, kBody); text(w, out, b"]\n");
+        text(w, out, b"  "); valueName(w, out, a1); text(w, out, b" = phi <4 x double> [");
+        valueName(w, out, init1[r]); text(w, out, b", %"); labelName(w, out, kEntryPred); text(w, out, b"], [");
+        valueName(w, out, n1); text(w, out, b", %"); labelName(w, out, kBody); text(w, out, b"]\n");
+    }
+    const t8 = instruction(w, out, b"shl nuw nsw i64 "); valueName(w, out, t); text(w, out, b", 3\n");
+    const bPtr = instruction(w, out, b"getelementptr inbounds double, ptr %os2d_bpack, i64 ");
+    valueName(w, out, t8); text(w, out, b"\n");
+    const b0 = emitLoadVec4(w, out, bPtr, 0, 0, true);
+    const b1 = emitLoadVec4(w, out, bPtr, 4, 0, true);
+    const accOp = plan.isSub ? b"fsub <4 x double> " : b"fadd <4 x double> ";
+    for (const r of range(0, rows)) {
+        const aPtr = instruction(w, out, b"getelementptr inbounds double, ptr ");
+        valueName(w, out, ap[r]); text(w, out, b", i64 "); valueName(w, out, t); text(w, out, b"\n");
+        const aSc = instruction(w, out, b"load double, ptr "); valueName(w, out, aPtr);
+        text(w, out, b", align 8"); elemFact(w, out, plan.rowTyp, true); text(w, out, b"\n");
+        const aVec = emitSplat4f64(w, out, aSc);
+        const p0 = instruction(w, out, b"fmul <4 x double> ");
+        valueName(w, out, plan.commuted ? b0 : aVec); text(w, out, b", ");
+        valueName(w, out, plan.commuted ? aVec : b0); text(w, out, b"\n");
+        const p1 = instruction(w, out, b"fmul <4 x double> ");
+        valueName(w, out, plan.commuted ? b1 : aVec); text(w, out, b", ");
+        valueName(w, out, plan.commuted ? aVec : b1); text(w, out, b"\n");
+        text(w, out, b"  "); valueName(w, out, nxt0[r]); text(w, out, b" = " + accOp);
+        valueName(w, out, acc0[r]); text(w, out, b", "); valueName(w, out, p0); text(w, out, b"\n");
+        text(w, out, b"  "); valueName(w, out, nxt1[r]); text(w, out, b" = " + accOp);
+        valueName(w, out, acc1[r]); text(w, out, b", "); valueName(w, out, p1); text(w, out, b"\n");
+    }
+    text(w, out, b"  "); valueName(w, out, tNext); text(w, out, b" = add nuw nsw i64 ");
+    valueName(w, out, t); text(w, out, b", 1\n");
+    conditional(w, out, binaryInstruction(w, out, 1, tNext, klen, b"icmp slt"), kBody, kDone);
+    label(w, out, kDone);
+    for (const r of range(0, rows)) {
+        emitStoreVec4(w, out, nxt0[r], cp[r], 0, plan.rowTyp, false);
+        emitStoreVec4(w, out, nxt1[r], cp[r], 4, plan.rowTyp, false);
+    }
+}
+
+/** Emits the scalar `t in [0, klen)` reduction for one tail cell `(ri, rj)`. */
+function emitColTailCell(
+    w: MutableView<i64>, out: MutableView<u64>, ctx: MicroCtx,
+    aRowPtr: i64, cRowPtr: i64, kc: i64, rj: i64, klen: i64, firstK: i64
+): void {
+    const plan = ctx.plan;
+    const cCell = instruction(w, out, b"getelementptr inbounds double, ptr ");
+    valueName(w, out, cRowPtr); text(w, out, b", i64 "); valueName(w, out, rj); text(w, out, b"\n");
+    let initSc: i64 = 0;
+    if (plan.initMode === INIT_LOAD_C) {
+        initSc = instruction(w, out, b"load double, ptr "); valueName(w, out, cCell);
+        text(w, out, b", align 8"); elemFact(w, out, plan.rowTyp, true); text(w, out, b"\n");
+    } else {
+        const curC = instruction(w, out, b"load double, ptr "); valueName(w, out, cCell);
+        text(w, out, b", align 8"); elemFact(w, out, plan.rowTyp, true); text(w, out, b"\n");
+        initSc = instruction(w, out, b"select i1 "); valueName(w, out, firstK);
+        text(w, out, b", double "); valueName(w, out, ctx.initRaw); text(w, out, b", double ");
+        valueName(w, out, curC); text(w, out, b"\n");
+    }
+    const bRowPtr = plan.bCol ? 0 : emitRowDataPtr(w, out, ctx.bMatPtr, plan.matTyp, rj, kc);
+    const kEntry = w[W_IR_BLOCK]; const kBody = nextLabel(w); const kDone = nextLabel(w);
+    branch(w, out, kBody);
+    label(w, out, kBody);
+    const t = nextValue(w); const tNext = nextValue(w);
+    const acc = nextValue(w); const accNext = nextValue(w);
+    text(w, out, b"  "); valueName(w, out, t); text(w, out, b" = phi i64 [0, %");
+    labelName(w, out, kEntry); text(w, out, b"], ["); valueName(w, out, tNext);
+    text(w, out, b", %"); labelName(w, out, kBody); text(w, out, b"]\n");
+    text(w, out, b"  "); valueName(w, out, acc); text(w, out, b" = phi double [");
+    valueName(w, out, initSc); text(w, out, b", %"); labelName(w, out, kEntry); text(w, out, b"], [");
+    valueName(w, out, accNext); text(w, out, b", %"); labelName(w, out, kBody); text(w, out, b"]\n");
+    const ap = instruction(w, out, b"getelementptr inbounds double, ptr ");
+    valueName(w, out, aRowPtr); text(w, out, b", i64 "); valueName(w, out, t); text(w, out, b"\n");
+    const aV = instruction(w, out, b"load double, ptr "); valueName(w, out, ap);
+    text(w, out, b", align 8"); elemFact(w, out, plan.rowTyp, true); text(w, out, b"\n");
+    let bp: i64 = 0;
+    if (plan.bCol) {
+        bp = emitRowDataPtr(w, out, ctx.bMatPtr, plan.matTyp, irAdd(w, out, 1, kc, t), rj);
+    } else {
+        bp = instruction(w, out, b"getelementptr inbounds double, ptr ");
+        valueName(w, out, bRowPtr); text(w, out, b", i64 "); valueName(w, out, t); text(w, out, b"\n");
+    }
+    const bV = instruction(w, out, b"load double, ptr "); valueName(w, out, bp);
+    text(w, out, b", align 8"); elemFact(w, out, plan.rowTyp, true); text(w, out, b"\n");
+    const prod = binaryInstruction(w, out, TYPE_F64, plan.commuted ? bV : aV, plan.commuted ? aV : bV, b"fmul");
+    text(w, out, b"  "); valueName(w, out, accNext); text(w, out, plan.isSub ? b" = fsub double " : b" = fadd double ");
+    valueName(w, out, acc); text(w, out, b", "); valueName(w, out, prod); text(w, out, b"\n");
+    text(w, out, b"  "); valueName(w, out, tNext); text(w, out, b" = add nuw nsw i64 ");
+    valueName(w, out, t); text(w, out, b", 1\n");
+    conditional(w, out, binaryInstruction(w, out, 1, tNext, klen, b"icmp slt"), kBody, kDone);
+    label(w, out, kDone);
+    text(w, out, b"  store double "); valueName(w, out, accNext); text(w, out, b", ptr ");
+    valueName(w, out, cCell); text(w, out, b", align 8"); elemFact(w, out, plan.rowTyp, true); text(w, out, b"\n");
+}
+
+/** Scalar column tail for `j in [jcRem, j1)` (`1..7` columns) across `i in [icBlk, icEnd)` and `t in [0, klen)`. */
+function emitColTail(
+    w: MutableView<i64>, out: MutableView<u64>, ctx: MicroCtx,
+    icBlk: i64, icEnd: i64, kc: i64, jcRem: i64, j1: i64, klen: i64, firstK: i64
+): void {
+    const plan = ctx.plan;
+    const iHead = nextLabel(w); const iBody = nextLabel(w); const iLatch = nextLabel(w); const iDone = nextLabel(w);
+    const iEntry = w[W_IR_BLOCK];
+    branch(w, out, iHead);
+    label(w, out, iHead);
+    const ri = nextValue(w); const riNext = nextValue(w);
+    text(w, out, b"  "); valueName(w, out, ri); text(w, out, b" = phi i64 [");
+    valueName(w, out, icBlk); text(w, out, b", %"); labelName(w, out, iEntry); text(w, out, b"], [");
+    valueName(w, out, riNext); text(w, out, b", %"); labelName(w, out, iLatch); text(w, out, b"]\n");
+    conditional(w, out, binaryInstruction(w, out, 1, ri, icEnd, b"icmp slt"), iBody, iDone);
+    label(w, out, iBody);
+    const aRowPtr = emitRowDataPtr(w, out, ctx.aMatPtr, plan.matTyp, ri, kc);
+    const cRowPtr = emitRowDataPtr(w, out, ctx.cMatPtr, plan.matTyp, emitCRowIndex(w, out, ctx, ri), constant(w, out, 1, 0));
+    const jHead = nextLabel(w); const jBody = nextLabel(w); const jLatch = nextLabel(w);
+    const jEntry = w[W_IR_BLOCK];
+    branch(w, out, jHead);
+    label(w, out, jHead);
+    const rj = nextValue(w); const rjNext = nextValue(w);
+    text(w, out, b"  "); valueName(w, out, rj); text(w, out, b" = phi i64 [");
+    valueName(w, out, jcRem); text(w, out, b", %"); labelName(w, out, jEntry); text(w, out, b"], [");
+    valueName(w, out, rjNext); text(w, out, b", %"); labelName(w, out, jLatch); text(w, out, b"]\n");
+    conditional(w, out, binaryInstruction(w, out, 1, rj, j1, b"icmp slt"), jBody, iLatch);
+    label(w, out, jBody);
+    emitColTailCell(w, out, ctx, aRowPtr, cRowPtr, kc, rj, klen, firstK);
+    branch(w, out, jLatch);
+    label(w, out, jLatch);
+    text(w, out, b"  "); valueName(w, out, rjNext); text(w, out, b" = add nuw nsw i64 ");
+    valueName(w, out, rj); text(w, out, b", 1\n");
+    branch(w, out, jHead);
+    label(w, out, iLatch);
+    text(w, out, b"  "); valueName(w, out, riNext); text(w, out, b" = add nuw nsw i64 ");
+    valueName(w, out, ri); text(w, out, b", 1\n");
+    branch(w, out, iHead);
+    label(w, out, iDone);
+}
+
+/** Allocates and pushes `icEnd - icBlk` fresh filled rows into private local `C` (`MODE_PUSH`).
+ * Uses the function's normal fault pad directly: `C` is a private local in a try-free function, so any R011/R016
+ * unwind drops `C` completely unobserved while matching scalar peak memory byte-for-byte. */
+function emitModeAPushRows(
+    w: MutableView<i64>, out: MutableView<u64>, plan: OuterSimd2dPlan,
+    icBlk: i64, icEnd: i64, cLen: i64, fillRaw: i64
+): void {
+    const head = nextLabel(w); const body = nextLabel(w); const latch = nextLabel(w); const done = nextLabel(w);
+    const entryPred = w[W_IR_BLOCK];
+    branch(w, out, head);
+    label(w, out, head);
+    const ri = nextValue(w); const riNext = nextValue(w);
+    text(w, out, b"  "); valueName(w, out, ri); text(w, out, b" = phi i64 [");
+    valueName(w, out, icBlk); text(w, out, b", %"); labelName(w, out, entryPred); text(w, out, b"], [");
+    valueName(w, out, riNext); text(w, out, b", %"); labelName(w, out, latch); text(w, out, b"]\n");
+    conditional(w, out, binaryInstruction(w, out, 1, ri, icEnd, b"icmp slt"), body, done);
+    label(w, out, body);
+    const rowVal = emitFilledValue(w, out, plan.rowTyp, cLen, plan.fillGiven, fillRaw);
+    const curC = load(w, out, plan.cBind);
+    const app = emitPushed(w, out, plan.matTyp, curC, rowVal, plan.rowTyp, plan.cPushArgAst, true, false);
+    store(w, out, plan.cBind, app);
+    branch(w, out, latch);
+    label(w, out, latch);
+    text(w, out, b"  "); valueName(w, out, riNext); text(w, out, b" = add nuw nsw i64 ");
+    valueName(w, out, ri); text(w, out, b", 1\n");
+    branch(w, out, head);
+    label(w, out, done);
+}
+
+/** Emits the `kc -> jc -> ic(6x8 + 1x8) + colTail` tiled compute loops for one `MC` row panel `[icBlk, icEnd)`. */
+function emitPanelLoops(
+    w: MutableView<i64>, out: MutableView<u64>, ctx: MicroCtx,
+    icBlk: i64, icEnd: i64, j0: i64, j1: i64, k0: i64, k1: i64
+): void {
+    const jLim8 = irSub(w, out, 1, j1, constant(w, out, 1, NR));
+    const iLim6 = irSub(w, out, 1, icEnd, constant(w, out, 1, MR));
+    // kc loop
+    const kcHead = nextLabel(w); const kcBody = nextLabel(w); const kcLatch = nextLabel(w); const kcDone = nextLabel(w);
+    const kcEntry = w[W_IR_BLOCK];
+    branch(w, out, kcHead);
+    label(w, out, kcHead);
+    const kc = nextValue(w); const kcNext = nextValue(w);
+    text(w, out, b"  "); valueName(w, out, kc); text(w, out, b" = phi i64 [");
+    valueName(w, out, k0); text(w, out, b", %"); labelName(w, out, kcEntry); text(w, out, b"], [");
+    valueName(w, out, kcNext); text(w, out, b", %"); labelName(w, out, kcLatch); text(w, out, b"]\n");
+    conditional(w, out, binaryInstruction(w, out, 1, kc, k1, b"icmp slt"), kcBody, kcDone);
+    label(w, out, kcBody);
+    emitTimeoutCheck(w, out);
+    const ke = emitMinI64(w, out, irAdd(w, out, 1, kc, constant(w, out, 1, KC)), k1);
+    const klen = irSub(w, out, 1, ke, kc);
+    const firstK = binaryInstruction(w, out, 1, kc, k0, b"icmp eq");
+    // jc loop (full 8-col strips)
+    const jcHead = nextLabel(w); const jcBody = nextLabel(w); const jcLatch = nextLabel(w); const jcTailChk = nextLabel(w);
+    const jcEntry = w[W_IR_BLOCK];
+    branch(w, out, jcHead);
+    label(w, out, jcHead);
+    const jc = nextValue(w); const jcNext = nextValue(w);
+    text(w, out, b"  "); valueName(w, out, jc); text(w, out, b" = phi i64 [");
+    valueName(w, out, j0); text(w, out, b", %"); labelName(w, out, jcEntry); text(w, out, b"], [");
+    valueName(w, out, jcNext); text(w, out, b", %"); labelName(w, out, jcLatch); text(w, out, b"]\n");
+    conditional(w, out, binaryInstruction(w, out, 1, jc, jLim8, b"icmp sle"), jcBody, jcTailChk);
+    label(w, out, jcBody);
+    emitStridedTimeoutCheck(w, out, irSub(w, out, 1, jc, j0), 127);
+    emitPackBStrip(w, out, ctx, kc, jc, klen);
+    // ic 6-row microkernel loop
+    const icHead = nextLabel(w); const icBody = nextLabel(w); const icLatch = nextLabel(w); const icRemHead = nextLabel(w);
+    const icEntry = w[W_IR_BLOCK];
+    branch(w, out, icHead);
+    label(w, out, icHead);
+    const ic = nextValue(w); const icNext = nextValue(w);
+    text(w, out, b"  "); valueName(w, out, ic); text(w, out, b" = phi i64 [");
+    valueName(w, out, icBlk); text(w, out, b", %"); labelName(w, out, icEntry); text(w, out, b"], [");
+    valueName(w, out, icNext); text(w, out, b", %"); labelName(w, out, icLatch); text(w, out, b"]\n");
+    conditional(w, out, binaryInstruction(w, out, 1, ic, iLim6, b"icmp sle"), icBody, icRemHead);
+    label(w, out, icBody);
+    emitMicrokernel(w, out, ctx, MR, ic, kc, jc, klen, firstK);
+    branch(w, out, icLatch);
+    label(w, out, icLatch);
+    text(w, out, b"  "); valueName(w, out, icNext); text(w, out, b" = add nuw nsw i64 ");
+    valueName(w, out, ic); text(w, out, b", " + utf8(`${MR}`) + b"\n");
+    branch(w, out, icHead);
+    // ic remainder rows (1..5 rows reusing B_pack)
+    const icRemBody = nextLabel(w); const icRemLatch = nextLabel(w);
+    label(w, out, icRemHead);
+    const ir = nextValue(w); const irNext = nextValue(w);
+    text(w, out, b"  "); valueName(w, out, ir); text(w, out, b" = phi i64 [");
+    valueName(w, out, ic); text(w, out, b", %"); labelName(w, out, icHead); text(w, out, b"], [");
+    valueName(w, out, irNext); text(w, out, b", %"); labelName(w, out, icRemLatch); text(w, out, b"]\n");
+    conditional(w, out, binaryInstruction(w, out, 1, ir, icEnd, b"icmp slt"), icRemBody, jcLatch);
+    label(w, out, icRemBody);
+    emitMicrokernel(w, out, ctx, 1, ir, kc, jc, klen, firstK);
+    branch(w, out, icRemLatch);
+    label(w, out, icRemLatch);
+    text(w, out, b"  "); valueName(w, out, irNext); text(w, out, b" = add nuw nsw i64 ");
+    valueName(w, out, ir); text(w, out, b", 1\n");
+    branch(w, out, icRemHead);
+    label(w, out, jcLatch);
+    text(w, out, b"  "); valueName(w, out, jcNext); text(w, out, b" = add nuw nsw i64 ");
+    valueName(w, out, jc); text(w, out, b", " + utf8(`${NR}`) + b"\n");
+    branch(w, out, jcHead);
+    // Remainder columns (1..7 cols)
+    label(w, out, jcTailChk);
+    const colTailLbl = nextLabel(w);
+    conditional(w, out, binaryInstruction(w, out, 1, jc, j1, b"icmp slt"), colTailLbl, kcLatch);
+    label(w, out, colTailLbl);
+    emitColTail(w, out, ctx, icBlk, icEnd, kc, jc, j1, klen, firstK);
+    branch(w, out, kcLatch);
+    label(w, out, kcLatch);
+    text(w, out, b"  "); valueName(w, out, kcNext); text(w, out, b" = add nuw nsw i64 ");
+    valueName(w, out, kc); text(w, out, b", " + utf8(`${KC}`) + b"\n");
+    branch(w, out, kcHead);
+    label(w, out, kcDone);
+}
+
+/** Attempts to emit a 2D outer-product tiled version of 3-level nested loop LP.
+ * Returns `{ fired: true, scalarLbl, doneLbl }`: any guard/bounds/uniqueness/alias failure jumps to `scalarLbl`. */
+export function tryEmitOuterSimd2dFor(
+    source: bytes, w: MutableView<i64>, out: MutableView<u64>, m: MirFn, places: mut MirPlaces,
+    lp: MirLoop, start: i64, stop: i64
+): OuterSimdResult {
+    const plan = analyzeOuterSimd2d(source, w, m, places, lp);
+    if (!plan.ok) { return no2dResult(); }
+    if (!entryOnce(w, out, BPACK_TAG, b"  %os2d_bpack = alloca [1024 x double], align 32\n")) { return no2dResult(); }
+    const ec = mirEmit(m, places);
+    const scalarLbl = nextLabel(w); const doneLbl = nextLabel(w);
+    // Guard 1: i-range and timeout/fuel/no-alloc grant check (before evaluating inner bounds or headers).
+    // Active timeout/fuel scopes take scalarLbl so R001/R016 order and partial mutations match source order exactly.
+    let ok0 = emitSpanGuard(w, out, start, stop, MR);
+    if (w[W_ENTRY_MODE] < ENTRY_FREESTANDING) {
+        const grants = instruction(w, out, b"load atomic i64, ptr %ctx monotonic, align 8, !noalias !9999994\n");
+        const grantMask = plan.mode !== MODE_INPLACE
+            ? (abiInt(b"GRANT_TIMEOUT") | abiInt(b"GRANT_FUEL") | abiInt(b"GRANT_NO_ALLOC"))
+            : (abiInt(b"GRANT_TIMEOUT") | abiInt(b"GRANT_FUEL"));
+        const gBits = irAnd(w, out, 1, grants, constant(w, out, 1, grantMask));
+        ok0 = irAnd(w, out, 4, ok0, binaryInstruction(w, out, 1, gBits, constant(w, out, 1, 0), b"icmp eq"));
+    }
+    const g1 = nextLabel(w);
+    conditional(w, out, likely(w, out, ok0), g1, scalarLbl);
+    label(w, out, g1);
+    // Guard 2: j/k bounds, outer matrix bounds, disjointness, and outer C uniqueness.
+    const j0 = emitMirVal(source, w, out, ec, plan.lpJ.firstVal);
+    const j1 = emitMirVal(source, w, out, ec, plan.lpJ.limitVal);
+    const k0 = emitMirVal(source, w, out, ec, plan.lpK.firstVal);
+    const k1 = emitMirVal(source, w, out, ec, plan.lpK.limitVal);
+    let ok1 = irAnd(w, out, 4, emitSpanGuard(w, out, j0, j1, NR), emitSpanGuard(w, out, k0, k1, 8));
+    let cLen: i64 = 0; let fillRaw: i64 = 0;
+    if (plan.mode !== MODE_INPLACE) {
+        cLen = emitMirVal(source, w, out, ec, plan.cLenVal);
+        fillRaw = emitMirVal(source, w, out, ec, plan.fillVal);
+        ok1 = irAnd(w, out, 4, ok1, binaryInstruction(w, out, 1, cLen, constant(w, out, 1, 0), b"icmp sge"));
+        ok1 = irAnd(w, out, 4, ok1, binaryInstruction(w, out, 1, j1, cLen, b"icmp sle"));
+    }
+    const initRaw = plan.initMode === INIT_INV ? emitMirVal(source, w, out, ec, plan.initVal) : 0;
+    const aHdr = emitBaseValue(source, w, out, ec, plan.aMatAst);
+    const bHdr = emitBaseValue(source, w, out, ec, plan.bMatAst);
+    const cHdr = load(w, out, plan.cBind);
+    const aData = extract(w, out, plan.matTyp, aHdr, 0); const aLen = extract(w, out, plan.matTyp, aHdr, 1);
+    const bData = extract(w, out, plan.matTyp, bHdr, 0); const bLen = extract(w, out, plan.matTyp, bHdr, 1);
+    const cData = extract(w, out, plan.matTyp, cHdr, 0); const oldCLen = extract(w, out, plan.matTyp, cHdr, 1);
+    ok1 = irAnd(w, out, 4, ok1, binaryInstruction(w, out, 1, stop, aLen, b"icmp sle"));
+    ok1 = irAnd(w, out, 4, ok1, binaryInstruction(w, out, 1, plan.bCol ? k1 : j1, bLen, b"icmp sle"));
+    ok1 = irAnd(w, out, 4, ok1, binaryInstruction(w, out, 1, cData, aData, b"icmp ne"));
+    ok1 = irAnd(w, out, 4, ok1, binaryInstruction(w, out, 1, cData, bData, b"icmp ne"));
+    if (plan.mode !== MODE_PUSH) {
+        ok1 = irAnd(w, out, 4, ok1, binaryInstruction(w, out, 1, stop, oldCLen, b"icmp sle"));
+        ok1 = irAnd(w, out, 4, ok1, isUniqueBuffer(w, out, plan.matTyp, cData));
+    }
+    const g2 = nextLabel(w);
+    conditional(w, out, likely(w, out, ok1), g2, scalarLbl);
+    label(w, out, g2);
+    // Guard 3: ragged-row pre-scan for A, B (and C + row uniqueness in MODE_INPLACE) BEFORE any side effect.
+    const aMatPtr = pointer(w, out, aData); const bMatPtr = pointer(w, out, bData);
+    emitRowPreScan(w, out, aMatPtr, plan.matTyp, plan.rowTyp, start, stop, k1, false, scalarLbl);
+    if (plan.bCol) {
+        emitRowPreScan(w, out, bMatPtr, plan.matTyp, plan.rowTyp, k0, k1, j1, false, scalarLbl);
+    } else {
+        emitRowPreScan(w, out, bMatPtr, plan.matTyp, plan.rowTyp, j0, j1, k1, false, scalarLbl);
+    }
+    if (plan.mode === MODE_INPLACE) {
+        emitRowPreScan(w, out, pointer(w, out, cData), plan.matTyp, plan.rowTyp, start, stop, j1, true, scalarLbl);
+    }
+    const initVec = plan.initMode === INIT_INV ? emitSplat4f64(w, out, initRaw) : 0;
+    // Outermost MC panel loop (`icBlk = start .. stop` step MC = 120).
+    const mcHead = nextLabel(w); const mcBody = nextLabel(w); const mcLatch = nextLabel(w);
+    const mcEntry = w[W_IR_BLOCK];
+    branch(w, out, mcHead);
+    label(w, out, mcHead);
+    const icBlk = nextValue(w); const icBlkNext = nextValue(w);
+    text(w, out, b"  "); valueName(w, out, icBlk); text(w, out, b" = phi i64 [");
+    valueName(w, out, start); text(w, out, b", %"); labelName(w, out, mcEntry); text(w, out, b"], [");
+    valueName(w, out, icBlkNext); text(w, out, b", %"); labelName(w, out, mcLatch); text(w, out, b"]\n");
+    conditional(w, out, binaryInstruction(w, out, 1, icBlk, stop, b"icmp slt"), mcBody, doneLbl);
+    label(w, out, mcBody);
+    const icEnd = emitMinI64(w, out, irAdd(w, out, 1, icBlk, constant(w, out, 1, MC)), stop);
+    if (plan.mode === MODE_PUSH) {
+        emitModeAPushRows(w, out, plan, icBlk, icEnd, cLen, fillRaw);
+    }
+    const curC = load(w, out, plan.cBind);
+    const cMatPtr = pointer(w, out, extract(w, out, plan.matTyp, curC, 0));
+    const ctx: MicroCtx = { plan, aMatPtr, bMatPtr, cMatPtr, i0: start, oldCLen, initRaw, initVec };
+    emitPanelLoops(w, out, ctx, icBlk, icEnd, j0, j1, k0, k1);
+    branch(w, out, mcLatch);
+    label(w, out, mcLatch);
+    text(w, out, b"  "); valueName(w, out, icBlkNext); text(w, out, b" = add nuw nsw i64 ");
+    valueName(w, out, icBlk); text(w, out, b", " + utf8(`${MC}`) + b"\n");
+    branch(w, out, mcHead);
+    w[W_LOOPED] = 1;
+    return { fired: true, scalarLbl, doneLbl };
+}
