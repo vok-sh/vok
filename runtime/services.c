@@ -17,6 +17,7 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS MAP_ANON
 #endif
@@ -43,10 +44,12 @@ struct Vok_Services {
     uint32_t world_count,closing;
 };
 typedef int32_t (*Vok_ArenaTraceFn)(const void *payload, Vok_Heap *heap);
+typedef void (*Vok_ArenaDropFn)(Vok_Context *context, void *payload);
 struct Vok_TypedArena {
     uint8_t *base;
     uint64_t reserved;
     uint64_t committed;
+    uint32_t base_bias;
     uint32_t used;
     uint32_t stride;
     uint32_t elem_size;
@@ -57,6 +60,7 @@ struct Vok_TypedArena {
     uint64_t *occupied_bits;
     uint64_t *mark_bits;
     Vok_ArenaTraceFn trace;
+    Vok_ArenaDropFn drop;
 };
 struct Vok_WorldServices {
     Vok_Services *services;
@@ -77,6 +81,10 @@ struct Vok_WorldServices {
     int32_t arena_mark_error;
     uint8_t arena_marking;
     uint8_t arena_hook_installed;
+    uint8_t arena_has_drop;
+    uint8_t arena_budget_set;
+    int64_t arena_budget_at_gc;
+    int64_t arena_budget_step;
 };
 /* Generated code links its root frame onto ctx->world_services->heap->roots itself (compiler/managed.vok
  * enterManaged), at these offsets. */
@@ -195,13 +203,28 @@ int32_t vok_world_services_barrier(Vok_WorldServices *world,Vok_ServiceBarrier *
 }
 static void vok_world_arenas_destroy(Vok_WorldServices *world){
     if(!world)return;
+    Vok_Context destroy_ctx;
+    memset(&destroy_ctx,0,sizeof(destroy_ctx));
     for(uint32_t i=0;i<VOK_ABI_WORLD_ARENA_CAP;i++){
         struct Vok_TypedArena *a=&world->arenas[i];
+        if(a->base&&a->drop&&a->stride&&a->used>a->stride&&a->occupied_bits){
+            uint32_t stride=a->stride;
+            uint32_t max_slot=(a->used/stride)-1u;
+            for(uint32_t slot=1u;slot<=max_slot;slot++){
+                uint32_t w=slot>>6;
+                if(w>=a->bit_words)break;
+                uint64_t b=1ULL<<(slot&63u);
+                if(a->occupied_bits[w]&b){
+                    a->drop(&destroy_ctx,a->base+(uint64_t)slot*(uint64_t)stride);
+                    a->occupied_bits[w]&=~b;
+                }
+            }
+        }
         if(a->base){
 #ifdef _WIN32
-            VirtualFree(a->base,0,MEM_RELEASE);
+            VirtualFree(a->base-a->base_bias,0,MEM_RELEASE);
 #else
-            munmap(a->base,(size_t)a->reserved);
+            munmap(a->base-a->base_bias,(size_t)(a->reserved+a->base_bias));
 #endif
         }
         free(a->occupied_bits);
@@ -214,6 +237,10 @@ static void vok_world_arenas_destroy(Vok_WorldServices *world){
     world->arena_mark_count=0;
     world->arena_mark_cap=0;
     world->arena_active_mask=0;
+    world->arena_has_drop=0;
+    world->arena_budget_set=0;
+    world->arena_budget_at_gc=0;
+    world->arena_budget_step=0;
 }
 int32_t vok_world_services_release(Vok_WorldServices **pointer){
     if(!pointer)return VOK_SERVICES_ARGUMENT;
@@ -337,6 +364,10 @@ static void arena_gc_end_mark(void *raw_world){
 static int64_t arena_gc_sweep(void *raw_world,Vok_Context *context){
     Vok_WorldServices *world=(Vok_WorldServices *)raw_world;
     if(!world)return 0;
+    Vok_Context fallback_ctx;
+    memset(&fallback_ctx,0,sizeof(fallback_ctx));
+    Vok_Context *drop_ctx=context?context:&fallback_ctx;
+    int64_t before_sweep=context?(int64_t)context->memory_remaining:0;
     int64_t total_freed=0;
     uint64_t total_live=0;
     uint64_t mask=world->arena_active_mask;
@@ -350,12 +381,13 @@ static int64_t arena_gc_sweep(void *raw_world,Vok_Context *context){
         uint32_t stride=a->stride;
         uint32_t max_slot=(a->used/stride)-1u;
         uint64_t freed_slots=0;
-        /* 1. Trim trailing dead slots downward, only crediting previously occupied slots. */
+        /* 1. Trim trailing dead slots downward, dropping owned buffers before clearing occupancy. */
         uint32_t high_slot=max_slot;
         while(high_slot>=1u){
             uint32_t w=high_slot>>6;uint64_t b=1ULL<<(high_slot&63u);
             if(a->mark_bits[w]&b)break;
             if(a->occupied_bits[w]&b){
+                if(a->drop)a->drop(drop_ctx,a->base+(uint64_t)high_slot*(uint64_t)stride);
                 a->occupied_bits[w]&=~b;
                 if(a->live_count>0)a->live_count--;
                 freed_slots++;
@@ -369,6 +401,7 @@ static int64_t arena_gc_sweep(void *raw_world,Vok_Context *context){
             uint32_t w=slot>>6;uint64_t b=1ULL<<(slot&63u);
             if(a->mark_bits[w]&b)continue;
             if(a->occupied_bits[w]&b){
+                if(a->drop)a->drop(drop_ctx,a->base+(uint64_t)slot*(uint64_t)stride);
                 a->occupied_bits[w]&=~b;
                 if(a->live_count>0)a->live_count--;
                 freed_slots++;
@@ -405,6 +438,27 @@ static int64_t arena_gc_sweep(void *raw_world,Vok_Context *context){
     }
     world->arena_allocs_since_gc=0;
     world->arena_next_collect=total_live>4096ULL?total_live:4096ULL;
+    if(context){
+        int64_t after=(int64_t)context->memory_remaining;
+        if(world->arena_has_drop&&world->arena_budget_set){
+            uint64_t consumed=world->arena_budget_at_gc>before_sweep
+                ?((uint64_t)world->arena_budget_at_gc-(uint64_t)before_sweep):0ULL;
+            uint64_t reclaimed=after>before_sweep
+                ?((uint64_t)after-(uint64_t)before_sweep):0ULL;
+            if(consumed>0ULL&&reclaimed<(consumed/4ULL)){
+                int64_t doubled=world->arena_budget_step*2;
+                if(doubled<(4LL<<20))doubled=(4LL<<20);
+                if(doubled>(64LL<<20))doubled=(64LL<<20);
+                world->arena_budget_step=doubled;
+            }else{
+                world->arena_budget_step=(4LL<<20);
+            }
+        }
+        world->arena_budget_at_gc=after;
+        world->arena_budget_set=1;
+    }else{
+        world->arena_budget_set=0;
+    }
     return total_freed;
 }
 static int64_t arena_live_objects(void *raw_world){
@@ -473,7 +527,7 @@ static void arena_visit(void *raw_world, void (*each)(void *user, const Vok_Heap
     }
 }
 int32_t vok_services_arena_alloc(Vok_Context *context,uint32_t arena_id,uint32_t elem_size,uint32_t elem_align,
-                                 Vok_ArenaTraceFn trace_fn,const void *initial,uint32_t *out_handle){
+                                 Vok_ArenaTraceFn trace_fn,Vok_ArenaDropFn drop_fn,const void *initial,uint32_t *out_handle){
     if(!out_handle)return VOK_SERVICES_ARGUMENT;
     *out_handle=0;
     if(!context||!initial||!elem_size||!elem_align||(elem_align&(elem_align-1u))!=0||elem_align>64u
@@ -491,7 +545,8 @@ int32_t vok_services_arena_alloc(Vok_Context *context,uint32_t arena_id,uint32_t
     if(min_sz>(1u<<28))return VOK_SERVICES_ARGUMENT;
     uint32_t stride=(min_sz+align-1u)&~(align-1u);
     struct Vok_TypedArena *arena=&world->arenas[arena_id];
-    if(arena->base&&(arena->stride!=stride||arena->elem_size!=elem_size||arena->elem_align!=elem_align||arena->trace!=trace_fn))
+    if(arena->base&&(arena->stride!=stride||arena->elem_size!=elem_size||arena->elem_align!=elem_align
+                     ||arena->trace!=trace_fn||arena->drop!=drop_fn))
         return VOK_SERVICES_ARGUMENT;
     if(!world->arena_hook_installed){vok_heap_ensure_used(world->heap);world->arena_hook_installed=1;}
     if(trace_fn&&vok_heap_is_stress(world->heap)){
@@ -505,9 +560,23 @@ int32_t vok_services_arena_alloc(Vok_Context *context,uint32_t arena_id,uint32_t
     world->arena_pending_initial=initial;
     world->arena_pending_trace=trace_fn;
     if(world->arena_next_collect==0)world->arena_next_collect=4096ULL;
-    /* Threshold / stress GC before reserving a new slot. */
+    if(drop_fn)world->arena_has_drop=1;
+    int budget_drop_due=0;
+    if(world->arena_has_drop){
+        int64_t cur=(int64_t)context->memory_remaining;
+        if(world->arena_budget_step==0)world->arena_budget_step=(4LL<<20);
+        if(!world->arena_budget_set||cur>world->arena_budget_at_gc){
+            world->arena_budget_at_gc=cur;
+            world->arena_budget_set=1;
+        }
+        int64_t cap_step=world->arena_budget_at_gc>0?(world->arena_budget_at_gc/4):(4LL<<20);
+        if(cap_step<(256LL<<10))cap_step=(256LL<<10);
+        int64_t step=world->arena_budget_step<cap_step?world->arena_budget_step:cap_step;
+        if(((uint64_t)world->arena_budget_at_gc-(uint64_t)cur)>=(uint64_t)step)budget_drop_due=1;
+    }
+    /* Threshold / budget-drop / stress GC before reserving a new slot. */
     int stress_due=vok_heap_arena_stress_due(world->heap);
-    if(stress_due||(arena->free_head==0&&world->arena_allocs_since_gc>=world->arena_next_collect)){
+    if(stress_due||budget_drop_due||(arena->free_head==0&&world->arena_allocs_since_gc>=world->arena_next_collect)){
         if(vok_heap_defer_depth(world->heap)>0){
             vok_heap_mark_deferred(world->heap);
         }else{
@@ -538,9 +607,19 @@ int32_t vok_services_arena_alloc(Vok_Context *context,uint32_t arena_id,uint32_t
     }else{
         if(!arena->base){
             static const uint64_t reserves[4]={1ULL<<31,256ULL<<20,64ULL<<20,16ULL<<20};
+#ifdef _WIN32
+            uint64_t page=4096ULL;
+#else
+            long ps=sysconf(_SC_PAGESIZE);
+            uint64_t page=(ps>4096L)?(uint64_t)ps:4096ULL;
+#endif
+            /* Stagger per-arena virtual bases by distinct pages so consecutive power-of-two
+             * reservations do not share identical lower virtual address bits (L1D uTAG aliasing). */
+            uint64_t bias_slots=(page>16384ULL)?16ULL:64ULL;
+            uint64_t bias=((uint64_t)arena_id%bias_slots)*page;
             uint8_t *base=NULL;uint64_t reserve=0;
             for(int r=0;r<4;r++){
-                if(reserves[r]<(uint64_t)stride*2ULL)continue;
+                if(reserves[r]<=bias||reserves[r]-bias<(uint64_t)stride*2ULL)continue;
 #ifdef _WIN32
                 base=(uint8_t *)VirtualAlloc(NULL,(SIZE_T)reserves[r],MEM_RESERVE,PAGE_NOACCESS);
                 if(base){reserve=reserves[r];break;}
@@ -550,10 +629,10 @@ int32_t vok_services_arena_alloc(Vok_Context *context,uint32_t arena_id,uint32_t
 #endif
             }
             if(!base){error=VOK_FAULT_MEMORY;goto out;}
-            arena->base=base;arena->reserved=reserve;arena->committed=0;
+            arena->base=base+bias;arena->reserved=reserve-bias;arena->committed=0;arena->base_bias=(uint32_t)bias;
             arena->stride=stride;arena->elem_size=elem_size;arena->elem_align=elem_align;
-            arena->trace=trace_fn;arena->used=stride;
-            world->arena_bases[arena_id]=base;
+            arena->trace=trace_fn;arena->drop=drop_fn;arena->used=stride;
+            world->arena_bases[arena_id]=arena->base;
             world->arena_active_mask|=(1ULL<<arena_id);
         }
         for(int attempt=0;attempt<2;attempt++){

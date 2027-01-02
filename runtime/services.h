@@ -106,7 +106,8 @@ void vok_memory_object(int32_t *status,Vok_Context *,int64_t address,int64_t len
 void vok_memory_json(int32_t *status,Vok_Context *,int64_t address,int64_t length,Vok_OwnedSlice *out);
 int32_t vok_services_ref_put(Vok_Context *,const Vok_HeapType *,const void *value,Vok_Ref *out);
 int32_t vok_services_arena_alloc(Vok_Context *,uint32_t arena_id,uint32_t elem_size,uint32_t elem_align,
-                                 int32_t (*trace)(const void *,Vok_Heap *),const void *initial,uint32_t *out_handle);
+                                 int32_t (*trace)(const void *,Vok_Heap *),void (*drop)(Vok_Context *,void *),
+                                 const void *initial,uint32_t *out_handle);
 int32_t vok_services_ref_copy(Vok_Context *,Vok_Ref,const Vok_HeapType *,void *out,uint64_t size);
 int32_t vok_services_ref_payload(Vok_Context *,Vok_Ref,const Vok_HeapType *,void **out);
 int32_t vok_services_ref_swap(Vok_Context *,Vok_Ref,const Vok_HeapType *,const void *value,void *old);
