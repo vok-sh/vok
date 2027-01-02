@@ -1,0 +1,1684 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// General 2-level outer-loop lockstep SIMD vectorization (`<4 x double>` / `<4 x i64>` IR).
+// Runs VF = 4 or 8 outer iterations in lockstep across an invariant-bounded inner counted loop,
+// preserving strict IEEE-754 bit-identity (no fast-math, exact per-lane inner order) and exact
+// R001/R003/R016 semantics via pre-loop guards, per-group ragged-row guards, and scalar fallback.
+import {abiInt} from "sdk_sources";
+import {
+    EFFECT_IO, EFFECT_WRITE, baseOf, binding, bodyOf, effectMask, equalToken,
+    flags, kind, next, paramsOf, samePath, subscriptOf, targetOf,
+    token, tryIntegerValue, typeOf, valueOf
+} from "syntax";
+import {
+    ENTRY_FREESTANDING, ENTRY_LIVE, FLAG_BORROWED, FLAG_EXTERN, FLAG_GENERIC,
+    FLAG_HIDDEN, FLAG_INOUT, FLAG_LENT, FLAG_MUTABLE, FLAG_THROWS, FLAG_THROWS_VOID, NODE_ASSIGN, NODE_BINARY,
+    NODE_BIND, NODE_BLOCK, NODE_CALL, NODE_FOR, NODE_FUNCTION, NODE_INDEX, NODE_LITERAL, NODE_MATCH,
+    NODE_NAME, NODE_PARAM, NODE_UNARY, NODE_VEC_TYPE, NODE_WHILE, TYPE_BOOL, TYPE_BYTES, TYPE_F64, TYPE_I64,
+    TYPE_U64, W_DEBUG, W_ENTRY_MODE, W_FUNCTION, W_HOISTED, W_IR_TERMINATED, W_LOOPED
+} from "layout";
+import {BUILTIN_F64, BUILTIN_LEN, BUILTIN_PUSH, BUILTIN_ROTATE, BUILTIN_SQRT, BUILTIN_TRUNCATE} from "builtins";
+import {wasmTarget} from "freestanding";
+import {decimal, text} from "text";
+import {boxed, isBorrowedCursor, needsDrop, placeRoot, recordType, staticPlace} from "types";
+import {
+    binaryInstruction, branch, conditional, constant, elemFact, entryLines, extract, instruction, irAdd, irAnd, irSub,
+    label, likely, load, nextLabel, pointer, store, valueName
+} from "ir";
+import {cannotFault, emitLiteral, safeSmallDecimal} from "emit";
+import {fieldChain, hoistedRow, uniquePlace} from "places";
+import {
+    CTRL_ANY_LOOP, CTRL_TRY_OR_FINALLY, MIR_ASSIGN, MIR_BIND, MIR_CALL, MIR_CONST, MIR_FIELD_LOAD, MIR_FIELD_STORE,
+    MIR_INDEX_LOAD, MIR_INDEX_STORE, MIR_LOCAL, MIR_OP, MIR_PARAM, MIR_REF_AT, MIR_REF_LEND,
+    MIR_REF_RETURN, MIR_TERM_RET, MirFn, MirLoop, MirUses
+} from "mir";
+import {mirFindLoop} from "mir_bounds";
+import {MirPlaceCache, MirPlaces, mirCached} from "mir_places";
+import {ResolvedSnap, restoreResolved} from "reffield";
+import {LOOP_VERSION_CHUNK, aliasedBinding, paddedGuard, recordRangeLoop} from "loop_plan";
+import {MirEmit, emitMirVal, mirEmit} from "llvm_expr";
+import {
+    emitBaseValue, emitRangeBoundGuard, emitStridedTimeoutCheck, emitTimeoutCheck, hoistCachedHeaders
+} from "llvm_loops";
+import {emitMirRegion} from "llvm";
+
+const OS_MAX_OFF: i64 = 64;
+const OS_I32_SAFE: i64 = 268435455;
+const OS_I32_MAX: i64 = 2147483647;
+const OS_UNBOUNDED: i64 = 9999999999;
+
+export type OuterSimdResult = { fired: bool; scalarLbl: i64; doneLbl: i64; };
+
+type OsLocal = {
+    ast: i64; typ: i64; isPrefix: bool; isRow: bool; rowSpecIdx: i64;
+    isVarying: bool; liveOut: bool; mutInInner: bool; initVal: i64; maxAbs: i64;
+};
+type OsRowSpec = {
+    matAst: i64; matVal: i64; matTyp: i64; rowTyp: i64; elemTyp: i64;
+    ivOff: i64; minKOff: i64; maxKOff: i64; hasKLoad: bool;
+};
+type OsVec1D = {
+    vecAst: i64; vecVal: i64; vecTyp: i64; elemTyp: i64;
+    byOuter: bool; minOff: i64; maxOff: i64;
+};
+type OsWriteCheck = { baseAst: i64; baseTyp: i64; elemTyp: i64; };
+type OsExprInfo = { ok: bool; varying: bool; maxAbs: i64; hasFloat: bool; };
+type OsTailAudit = {
+    ok: bool; tailHasFieldStore: bool; written: Vec<i64>; rebound: Vec<i64>;
+    tailReads: Vec<i64>; tailWriteBases: Vec<i64>;
+};
+type OuterSimdPlan = {
+    ok: bool; vf: i64; groups: i64;
+    outerLp: MirLoop; innerLp: MirLoop; innerSi: i64; innerNextCi: i64;
+    prefixStmts: Vec<i64>; innerStmts: Vec<i64>;
+    locals: Vec<OsLocal>; rows: Vec<OsRowSpec>; vecs1d: Vec<OsVec1D>;
+    invI64s: Vec<i64>; needI32Guard: bool; writeChecks: Vec<OsWriteCheck>;
+    hasRowKLoad: bool; hasFloatOp: bool;
+};
+
+function noResult(): OuterSimdResult { return { fired: false, scalarLbl: 0, doneLbl: 0 }; }
+function badExpr(): OsExprInfo { return { ok: false, varying: false, maxAbs: OS_UNBOUNDED, hasFloat: false }; }
+function isSimdScalar(typ: i64): bool {
+    return typ === TYPE_F64 || typ === TYPE_I64 || typ === TYPE_U64 || typ === TYPE_BOOL;
+}
+function isSimdVecElem(typ: i64): bool { return typ === TYPE_F64 || typ === TYPE_I64 || typ === TYPE_U64; }
+function vecElemType(w: View<i64>, typ: i64): i64 {
+    return typ > 12 && kind(w, typ) === NODE_VEC_TYPE ? typeOf(w, typ) : 0;
+}
+function hasId(ids: Vec<i64>, id: i64): bool {
+    for (const x of ids) { if (x === id) { return true; } }
+    return false;
+}
+function addId(ids: mut Vec<i64>, id: i64): void {
+    if (id > 0 && !hasId(ids, id)) { ids.push(id); }
+}
+function findOsLocal(locals: Vec<OsLocal>, ast: i64): i64 {
+    for (const i of range(0, locals.length)) { if (locals[i].ast === ast) { return i; } }
+    return -1;
+}
+function addInvI64(plan: mut OuterSimdPlan, val: i64): void {
+    for (const x of plan.invI64s) { if (x === val) { return; } }
+    plan.invI64s.push(val);
+}
+function addOsRow(
+    source: bytes, w: View<i64>, rows: mut Vec<OsRowSpec>,
+    matAst: i64, matVal: i64, matTyp: i64, rowTyp: i64, elemTyp: i64, ivOff: i64
+): i64 {
+    for (const i of range(0, rows.length)) {
+        if (rows[i].ivOff === ivOff && samePath(source, w, rows[i].matAst, matAst)) { return i; }
+    }
+    const idx = rows.length;
+    rows.push({ matAst, matVal, matTyp, rowTyp, elemTyp, ivOff, minKOff: 0, maxKOff: 0, hasKLoad: false });
+    return idx;
+}
+function addOsVec1D(
+    source: bytes, w: View<i64>, vecs: mut Vec<OsVec1D>,
+    vecAst: i64, vecVal: i64, vecTyp: i64, elemTyp: i64, byOuter: bool, off: i64
+): i64 {
+    for (const i of range(0, vecs.length)) {
+        if (vecs[i].byOuter === byOuter && samePath(source, w, vecs[i].vecAst, vecAst)) {
+            let v = vecs[i];
+            if (off < v.minOff) { v.minOff = off; }
+            if (off > v.maxOff) { v.maxOff = off; }
+            vecs[i] = v;
+            return i;
+        }
+    }
+    const idx = vecs.length;
+    vecs.push({ vecAst, vecVal, vecTyp, elemTyp, byOuter, minOff: off, maxOff: off });
+    return idx;
+}
+function noteRowKOff(rows: mut Vec<OsRowSpec>, idx: i64, kOff: i64): void {
+    let r = rows[idx];
+    if (!r.hasKLoad) { r.minKOff = kOff; r.maxKOff = kOff; r.hasKLoad = true; }
+    else {
+        if (kOff < r.minKOff) { r.minKOff = kOff; }
+        if (kOff > r.maxKOff) { r.maxKOff = kOff; }
+    }
+    rows[idx] = r;
+}
+
+/** Matches `targetIv`, `targetIv + c`, `c + targetIv`, or `targetIv - c` with `|c| <= OS_MAX_OFF`. */
+function matchLinearIdx(
+    source: bytes, w: View<i64>, m: MirFn, uses: MirUses, idxVal: i64, targetIv: i64
+): { ok: bool; off: i64; } {
+    if (idxVal < 0) { return { ok: false, off: 0 }; }
+    const di = uses.def[idxVal]; if (di < 0) { return { ok: false, off: 0 }; }
+    const op = m.instOp[di];
+    if (op === MIR_LOCAL && m.instA[di] === targetIv) { return { ok: true, off: 0 }; }
+    if (op === MIR_OP && m.instD[di] === 0 && kind(w, m.instAst[di]) === NODE_BINARY) {
+        const node = m.instAst[di];
+        const isAdd = equalToken(source, w, token(w, node), b"+");
+        const isSub = !isAdd && equalToken(source, w, token(w, node), b"-");
+        if (!isAdd && !isSub) { return { ok: false, off: 0 }; }
+        const lv = m.instB[di]; const rv = m.instC[di];
+        const ldi = lv >= 0 ? uses.def[lv] : -1; const rdi = rv >= 0 ? uses.def[rv] : -1;
+        if (ldi >= 0 && rdi >= 0 && m.instOp[ldi] === MIR_LOCAL && m.instA[ldi] === targetIv && m.instOp[rdi] === MIR_CONST) {
+            const c = safeSmallDecimal(source, w, m.instAst[rdi]);
+            if (c >= 0 && c <= OS_MAX_OFF) { return { ok: true, off: isAdd ? c : -c }; }
+        }
+        if (isAdd && ldi >= 0 && rdi >= 0 && m.instOp[rdi] === MIR_LOCAL && m.instA[rdi] === targetIv && m.instOp[ldi] === MIR_CONST) {
+            const c = safeSmallDecimal(source, w, m.instAst[ldi]);
+            if (c >= 0 && c <= OS_MAX_OFF) { return { ok: true, off: c }; }
+        }
+    }
+    return { ok: false, off: 0 };
+}
+
+/** True when a non-mutated outer local/param/loop binding can be read safely as a uniform scalar. */
+function isInvariantLocalBind(w: View<i64>, loc: i64, outerWritten: Vec<i64>, outerIv: i64): bool {
+    if (loc <= 0 || loc === outerIv || hasId(outerWritten, loc)) { return false; }
+    const k = kind(w, loc);
+    if (k !== NODE_BIND && k !== NODE_PARAM && k !== NODE_FOR) { return false; }
+    return !aliasedBinding(w, loc) && !isBorrowedCursor(w, loc);
+}
+
+/** True when MIR value VAL is a pure outer-loop-invariant expression (no iv, no Prefix locals, no outer writes). */
+function isInvariantExpr(
+    source: bytes, w: View<i64>, m: MirFn, uses: MirUses, val: i64,
+    outerWritten: Vec<i64>, outerIv: i64, prefixSet: Vec<i64>, tailHasFieldStore: bool
+): bool {
+    if (val < 0) { return false; }
+    const di = uses.def[val]; if (di < 0) { return false; }
+    const op = m.instOp[di]; const node = m.instAst[di];
+    if (op === MIR_CONST) { return true; }
+    if (op === MIR_LOCAL) {
+        const loc = m.instA[di];
+        if (hasId(prefixSet, loc)) { return false; }
+        return isInvariantLocalBind(w, loc, outerWritten, outerIv);
+    }
+    if (op === MIR_FIELD_LOAD) {
+        if (tailHasFieldStore || m.instC[di] !== 0) { return false; }
+        const baseVal = m.instA[di];
+        const baseTyp = m.valType[baseVal];
+        if (boxed(w, baseTyp) || !recordType(w, baseTyp)) { return false; }
+        return isInvariantExpr(source, w, m, uses, baseVal, outerWritten, outerIv, prefixSet, tailHasFieldStore);
+    }
+    if (op === MIR_CALL && m.instA[di] === -BUILTIN_LEN && m.instC[di] === 1) {
+        return isInvariantExpr(source, w, m, uses, m.args[m.instB[di]], outerWritten, outerIv, prefixSet, tailHasFieldStore);
+    }
+    if (op === MIR_OP && m.instD[di] === 0) {
+        const k = kind(w, node);
+        if (k === NODE_BINARY) {
+            const tok = token(w, node);
+            if (m.valType[m.instB[di]] !== TYPE_F64 && (equalToken(source, w, tok, b"/") || equalToken(source, w, tok, b"%"))) {
+                return false;
+            }
+            return isInvariantExpr(source, w, m, uses, m.instB[di], outerWritten, outerIv, prefixSet, tailHasFieldStore)
+                && isInvariantExpr(source, w, m, uses, m.instC[di], outerWritten, outerIv, prefixSet, tailHasFieldStore);
+        }
+        if (k === NODE_UNARY) {
+            return isInvariantExpr(source, w, m, uses, m.instB[di], outerWritten, outerIv, prefixSet, tailHasFieldStore);
+        }
+    }
+    return false;
+}
+
+/** True when MIR value VAL denotes an outer-loop-invariant Vec place (local or plain non-boxed field chain). */
+function isInvariantVecPlace(
+    w: View<i64>, m: MirFn, uses: MirUses, val: i64, outerWritten: Vec<i64>, outerIv: i64,
+    prefixSet: Vec<i64>, tailHasFieldStore: bool
+): bool {
+    if (val < 0) { return false; }
+    const ast = m.valAst[val];
+    if (staticPlace(w, ast) !== 0) { return false; }
+    const di = uses.def[val]; if (di < 0) { return false; }
+    const op = m.instOp[di];
+    if (op === MIR_LOCAL) {
+        const loc = m.instA[di];
+        return !hasId(prefixSet, loc) && isInvariantLocalBind(w, loc, outerWritten, outerIv);
+    }
+    if (op === MIR_FIELD_LOAD) {
+        if (tailHasFieldStore || !fieldChain(w, ast)) { return false; }
+        const root = placeRoot(w, ast);
+        return !hasId(prefixSet, root) && isInvariantLocalBind(w, root, outerWritten, outerIv);
+    }
+    return false;
+}
+
+/** Audits `[lp.startInst, lp.endInst)` for all written locals (fixing scalar loop-carried dependencies)
+ * and audits all Tail instructions `[innerLp.endInst, lp.endInst)` (including nested `if` blocks). */
+function auditOuterAndTail(
+    w: View<i64>, m: MirFn, lp: MirLoop, innerLp: MirLoop
+): OsTailAudit {
+    let written: Vec<i64> = [];
+    let rebound: Vec<i64> = [];
+    let tailReads: Vec<i64> = [];
+    let tailWriteBases: Vec<i64> = [];
+    let tailHasFieldStore = false;
+    for (const i of range(lp.startInst, lp.endInst)) {
+        const op = m.instOp[i]; const ast = m.instAst[i]; const inTail = i >= innerLp.endInst;
+        if (op === MIR_REF_AT || op === MIR_REF_LEND || op === MIR_REF_RETURN) {
+            return { ok: false, tailHasFieldStore, written, rebound, tailReads, tailWriteBases };
+        }
+        if (inTail) {
+            const k = kind(w, ast);
+            if (k === NODE_FOR || k === NODE_WHILE || k === NODE_MATCH) {
+                return { ok: false, tailHasFieldStore, written, rebound, tailReads, tailWriteBases };
+            }
+            if (op === MIR_LOCAL) { addId(tailReads, m.instA[i]); }
+        }
+        if (op === MIR_ASSIGN) {
+            addId(written, m.instC[i]); addId(rebound, m.instC[i]);
+            const tgt = m.instA[i];
+            if (tgt > 0 && kind(w, tgt) === NODE_NAME) {
+                addId(written, binding(w, tgt)); addId(rebound, binding(w, tgt));
+            }
+        } else if (op === MIR_INDEX_STORE) {
+            const tgt = targetOf(w, ast);
+            addId(written, placeRoot(w, tgt));
+            if (inTail) { tailWriteBases.push(baseOf(w, tgt)); }
+        } else if (op === MIR_FIELD_STORE) {
+            const root = placeRoot(w, targetOf(w, ast));
+            addId(written, root); addId(rebound, root);
+            if (inTail) { tailHasFieldStore = true; }
+        } else if (op === MIR_CALL) {
+            const target = m.instA[i]; const st = m.instB[i]; const cnt = m.instC[i];
+            if (target === -BUILTIN_PUSH || target === -BUILTIN_TRUNCATE || target === -BUILTIN_ROTATE) {
+                if (cnt > 0) {
+                    const argAst = m.argAsts[st];
+                    const root = placeRoot(w, argAst);
+                    addId(written, root); addId(rebound, root);
+                    if (inTail) {
+                        if (target !== -BUILTIN_PUSH) {
+                            return { ok: false, tailHasFieldStore, written, rebound, tailReads, tailWriteBases };
+                        }
+                        tailWriteBases.push(argAst);
+                    }
+                }
+            } else if (target > 0 && kind(w, target) === NODE_FUNCTION) {
+                let p = paramsOf(w, target);
+                for (const ai of range(0, cnt)) {
+                    if (p !== 0 && (flags(w, p) & FLAG_INOUT) !== 0) {
+                        const root = placeRoot(w, m.argAsts[st + ai]);
+                        addId(written, root); addId(rebound, root);
+                        if (inTail) { return { ok: false, tailHasFieldStore, written, rebound, tailReads, tailWriteBases }; }
+                    }
+                    if (p !== 0) { p = next(w, p); }
+                }
+                if (inTail && (effectMask(w, target) & (EFFECT_IO | EFFECT_WRITE)) !== 0) {
+                    return { ok: false, tailHasFieldStore, written, rebound, tailReads, tailWriteBases };
+                }
+            } else if (inTail && target < 0) {
+                if (target !== -BUILTIN_LEN && target !== -BUILTIN_F64 && target !== -BUILTIN_SQRT) {
+                    return { ok: false, tailHasFieldStore, written, rebound, tailReads, tailWriteBases };
+                }
+            } else if (inTail) {
+                return { ok: false, tailHasFieldStore, written, rebound, tailReads, tailWriteBases };
+            }
+        }
+    }
+    return { ok: true, tailHasFieldStore, written, rebound, tailReads, tailWriteBases };
+}
+
+function checkBinOpInfo(
+    source: bytes, w: View<i64>, node: i64, lTyp: i64, li: OsExprInfo, ri: OsExprInfo, needI32: mut Vec<i64>
+): OsExprInfo {
+    if (!li.ok || !ri.ok) { return badExpr(); }
+    const tok = token(w, node);
+    const varying = li.varying || ri.varying;
+    const hasFloat = li.hasFloat || ri.hasFloat || lTyp === TYPE_F64;
+    if (lTyp === TYPE_F64) {
+        if (
+            equalToken(source, w, tok, b"+") || equalToken(source, w, tok, b"-")
+                || equalToken(source, w, tok, b"*") || equalToken(source, w, tok, b"/")
+                || equalToken(source, w, tok, b"<") || equalToken(source, w, tok, b"<=")
+                || equalToken(source, w, tok, b">") || equalToken(source, w, tok, b">=")
+                || equalToken(source, w, tok, b"===") || equalToken(source, w, tok, b"!==")
+        ) {
+            return { ok: true, varying, maxAbs: OS_UNBOUNDED, hasFloat: true };
+        }
+        return badExpr();
+    }
+    if (lTyp === TYPE_I64) {
+        if (equalToken(source, w, tok, b"+") || equalToken(source, w, tok, b"-")) {
+            if (li.maxAbs > OS_I32_MAX || ri.maxAbs > OS_I32_MAX) { return badExpr(); }
+            const sum = li.maxAbs + ri.maxAbs;
+            if (sum > OS_I32_MAX) { return badExpr(); }
+            needI32[0] = 1;
+            return { ok: true, varying, maxAbs: sum, hasFloat };
+        }
+        if (equalToken(source, w, tok, b"*")) {
+            if (li.maxAbs > OS_I32_MAX || ri.maxAbs > OS_I32_MAX) { return badExpr(); }
+            if (li.maxAbs !== 0 && ri.maxAbs > OS_I32_MAX / li.maxAbs) { return badExpr(); }
+            needI32[0] = 1;
+            return { ok: true, varying, maxAbs: li.maxAbs * ri.maxAbs, hasFloat };
+        }
+        if (
+            equalToken(source, w, tok, b"&") || equalToken(source, w, tok, b"|") || equalToken(source, w, tok, b"^")
+                || equalToken(source, w, tok, b"<") || equalToken(source, w, tok, b"<=")
+                || equalToken(source, w, tok, b">") || equalToken(source, w, tok, b">=")
+                || equalToken(source, w, tok, b"===") || equalToken(source, w, tok, b"!==")
+        ) {
+            return { ok: true, varying, maxAbs: OS_UNBOUNDED, hasFloat };
+        }
+        return badExpr();
+    }
+    if (lTyp === TYPE_U64) {
+        if (
+            equalToken(source, w, tok, b"&") || equalToken(source, w, tok, b"|") || equalToken(source, w, tok, b"^")
+                || equalToken(source, w, tok, b"<") || equalToken(source, w, tok, b"<=")
+                || equalToken(source, w, tok, b">") || equalToken(source, w, tok, b">=")
+                || equalToken(source, w, tok, b"===") || equalToken(source, w, tok, b"!==")
+        ) {
+            return { ok: true, varying, maxAbs: OS_UNBOUNDED, hasFloat };
+        }
+        return badExpr();
+    }
+    if (lTyp === TYPE_BOOL) {
+        if (
+            equalToken(source, w, tok, b"===") || equalToken(source, w, tok, b"!==")
+                || equalToken(source, w, tok, b"&") || equalToken(source, w, tok, b"|") || equalToken(source, w, tok, b"^")
+        ) {
+            return { ok: true, varying, maxAbs: OS_UNBOUNDED, hasFloat };
+        }
+    }
+    return badExpr();
+}
+
+function checkUnaryOpInfo(
+    source: bytes, w: View<i64>, node: i64, typ: i64, oi: OsExprInfo, needI32: mut Vec<i64>
+): OsExprInfo {
+    if (!oi.ok) { return badExpr(); }
+    const tok = token(w, node);
+    if (typ === TYPE_F64 && equalToken(source, w, tok, b"-")) {
+        return { ok: true, varying: oi.varying, maxAbs: OS_UNBOUNDED, hasFloat: true };
+    }
+    if (typ === TYPE_I64 && equalToken(source, w, tok, b"-")) {
+        if (oi.maxAbs > OS_I32_MAX) { return badExpr(); }
+        needI32[0] = 1;
+        return { ok: true, varying: oi.varying, maxAbs: oi.maxAbs, hasFloat: oi.hasFloat };
+    }
+    if (typ === TYPE_BOOL && equalToken(source, w, tok, b"!")) {
+        return { ok: true, varying: oi.varying, maxAbs: OS_UNBOUNDED, hasFloat: oi.hasFloat };
+    }
+    return badExpr();
+}
+
+function constI64MaxAbs(source: bytes, w: View<i64>, node: i64): i64 {
+    if (typeOf(w, node) !== TYPE_I64) { return OS_UNBOUNDED; }
+    const parsed = tryIntegerValue(source, w, node);
+    if (!parsed.ok || parsed.value > 1073741823u) { return OS_UNBOUNDED; }
+    return i64(parsed.value);
+}
+
+/** Validates a pure single-block leaf user function for vector inlining (e.g. `evalA(i, j)`). */
+function checkPureHelper(
+    source: bytes, w: View<i64>, cache: mut MirPlaceCache, callerFn: i64, target: i64,
+    argInfo: Vec<OsExprInfo>, depth: i64, needI32: mut Vec<i64>
+): OsExprInfo {
+    if (depth > 2 || target <= 0 || target === callerFn || kind(w, target) !== NODE_FUNCTION) { return badExpr(); }
+    if ((flags(w, target) & (FLAG_EXTERN | FLAG_THROWS | FLAG_THROWS_VOID | FLAG_GENERIC)) !== 0) { return badExpr(); }
+    if ((effectMask(w, target) & (EFFECT_IO | EFFECT_WRITE)) !== 0) { return badExpr(); }
+    if (!isSimdScalar(typeOf(w, target)) || bodyOf(w, target) === 0) { return badExpr(); }
+    let p = paramsOf(w, target); let pIdx: i64 = 0;
+    let bindAsts: Vec<i64> = []; let bindInfos: Vec<OsExprInfo> = [];
+    while (p !== 0) {
+        if ((flags(w, p) & FLAG_INOUT) !== 0 || !isSimdScalar(typeOf(w, p)) || pIdx >= argInfo.length) { return badExpr(); }
+        bindAsts.push(p); bindInfos.push(argInfo[pIdx]);
+        p = next(w, p); pIdx += 1;
+    }
+    if (pIdx !== argInfo.length) { return badExpr(); }
+    const cm = mirCached(source, w, cache, target);
+    if (cm.unhandledKind !== 0 || cm.blkCount !== 1 || cm.instCount > 32 || cm.loops.length !== 0) { return badExpr(); }
+    if (cm.blkTerm[0] !== MIR_TERM_RET || cm.blkTVal[0] < 0) { return badExpr(); }
+    let valInfos: Vec<OsExprInfo> = [];
+    for (const _ of range(0, cm.valCount)) { valInfos.push(badExpr()); }
+    for (const i of range(0, cm.instCount)) {
+        const op = cm.instOp[i]; const dst = cm.instDst[i]; const ast = cm.instAst[i];
+        let info = badExpr();
+        if (op === MIR_PARAM) {
+            for (const bi of range(0, bindAsts.length)) { if (bindAsts[bi] === cm.instA[i]) { info = bindInfos[bi]; break; } }
+        } else if (op === MIR_CONST) {
+            if (!isSimdScalar(typeOf(w, ast))) { return badExpr(); }
+            info = { ok: true, varying: false, maxAbs: constI64MaxAbs(source, w, ast), hasFloat: typeOf(w, ast) === TYPE_F64 };
+        } else if (op === MIR_LOCAL) {
+            for (const bi of range(0, bindAsts.length)) { if (bindAsts[bi] === cm.instA[i]) { info = bindInfos[bi]; break; } }
+        } else if (op === MIR_BIND) {
+            if (cm.instB[i] < 0 || !isSimdScalar(typeOf(w, ast))) { return badExpr(); }
+            info = valInfos[cm.instB[i]];
+            bindAsts.push(cm.instA[i]); bindInfos.push(info);
+        } else if (op === MIR_OP && cm.instD[i] === 0) {
+            const k = kind(w, ast);
+            if (k === NODE_BINARY) {
+                const lv = cm.instB[i]; const rv = cm.instC[i];
+                info = checkBinOpInfo(source, w, ast, cm.valType[lv], valInfos[lv], valInfos[rv], needI32);
+            } else if (k === NODE_UNARY) {
+                const ov = cm.instB[i];
+                info = checkUnaryOpInfo(source, w, ast, typeOf(w, ast), valInfos[ov], needI32);
+            }
+        } else if (op === MIR_CALL) {
+            const sub = cm.instA[i]; const st = cm.instB[i]; const cnt = cm.instC[i];
+            if (sub === -BUILTIN_F64 && cnt === 1) {
+                const av = cm.args[st]; const ai = valInfos[av]; const at = cm.valType[av];
+                if (ai.ok && (at === TYPE_F64 || at === TYPE_U64 || (at === TYPE_I64 && ai.maxAbs <= OS_I32_MAX))) {
+                    if (at === TYPE_I64) { needI32[0] = 1; }
+                    info = { ok: true, varying: ai.varying, maxAbs: OS_UNBOUNDED, hasFloat: true };
+                }
+            } else if (sub === -BUILTIN_SQRT && cnt === 1 && cm.valType[cm.args[st]] === TYPE_F64) {
+                const ai = valInfos[cm.args[st]];
+                if (ai.ok) { info = { ok: true, varying: ai.varying, maxAbs: OS_UNBOUNDED, hasFloat: true }; }
+            } else if (sub > 0) {
+                let subArgs: Vec<OsExprInfo> = [];
+                for (const k of range(0, cnt)) { subArgs.push(valInfos[cm.args[st + k]]); }
+                info = checkPureHelper(source, w, cache, target, sub, subArgs, depth + 1, needI32);
+            }
+        } else {
+            return badExpr();
+        }
+        if (!info.ok) { return badExpr(); }
+        if (dst >= 0) { valInfos[dst] = info; }
+    }
+    return valInfos[cm.blkTVal[0]];
+}
+
+/** Analyzes one MIR expression in Prefix or L_inner, registering vector loads, 2D rows, and i64 bounds. */
+function analyzeExpr(
+    source: bytes, w: View<i64>, m: MirFn, uses: MirUses, cache: mut MirPlaceCache,
+    plan: mut OuterSimdPlan, val: i64, inInner: bool, outerWritten: Vec<i64>,
+    prefixSet: Vec<i64>, tailHasFieldStore: bool, needI32: mut Vec<i64>
+): OsExprInfo {
+    if (val < 0) { return badExpr(); }
+    const di = uses.def[val]; if (di < 0) { return badExpr(); }
+    const op = m.instOp[di]; const ast = m.instAst[di]; const typ = m.valType[val];
+    if (!isSimdScalar(typ)) { return badExpr(); }
+    if (op === MIR_CONST) {
+        return { ok: true, varying: false, maxAbs: constI64MaxAbs(source, w, ast), hasFloat: typ === TYPE_F64 };
+    }
+    if (op === MIR_LOCAL) {
+        const loc = m.instA[di];
+        if (loc === plan.outerLp.ast) { return { ok: true, varying: true, maxAbs: OS_I32_SAFE, hasFloat: false }; }
+        if (inInner && loc === plan.innerLp.ast) { return { ok: true, varying: false, maxAbs: OS_I32_SAFE, hasFloat: false }; }
+        const li = findOsLocal(plan.locals, loc);
+        if (li >= 0) {
+            const lc = plan.locals[li];
+            if (lc.isRow) { return badExpr(); }
+            return { ok: true, varying: lc.isVarying, maxAbs: lc.mutInInner ? OS_UNBOUNDED : lc.maxAbs, hasFloat: lc.typ === TYPE_F64 };
+        }
+        if (isInvariantLocalBind(w, loc, outerWritten, plan.outerLp.ast) && !hasId(prefixSet, loc)) {
+            if (typ === TYPE_I64) { addInvI64(plan, val); }
+            return { ok: true, varying: false, maxAbs: typ === TYPE_I64 ? OS_I32_SAFE : OS_UNBOUNDED, hasFloat: typ === TYPE_F64 };
+        }
+        return badExpr();
+    }
+    if (op === MIR_FIELD_LOAD) {
+        if (tailHasFieldStore || m.instC[di] !== 0) { return badExpr(); }
+        if (!isInvariantExpr(source, w, m, uses, val, outerWritten, plan.outerLp.ast, prefixSet, tailHasFieldStore)) {
+            return badExpr();
+        }
+        if (typ === TYPE_I64) { addInvI64(plan, val); }
+        return { ok: true, varying: false, maxAbs: typ === TYPE_I64 ? OS_I32_SAFE : OS_UNBOUNDED, hasFloat: typ === TYPE_F64 };
+    }
+    if (op === MIR_OP && m.instD[di] === 0) {
+        const k = kind(w, ast);
+        if (k === NODE_BINARY) {
+            const lv = m.instB[di]; const rv = m.instC[di];
+            const li = analyzeExpr(source, w, m, uses, cache, plan, lv, inInner, outerWritten, prefixSet, tailHasFieldStore, needI32);
+            const ri = analyzeExpr(source, w, m, uses, cache, plan, rv, inInner, outerWritten, prefixSet, tailHasFieldStore, needI32);
+            return checkBinOpInfo(source, w, ast, m.valType[lv], li, ri, needI32);
+        }
+        if (k === NODE_UNARY) {
+            const oi = analyzeExpr(source, w, m, uses, cache, plan, m.instB[di], inInner, outerWritten, prefixSet, tailHasFieldStore, needI32);
+            return checkUnaryOpInfo(source, w, ast, typ, oi, needI32);
+        }
+        return badExpr();
+    }
+    if (op === MIR_CALL) {
+        const target = m.instA[di]; const st = m.instB[di]; const cnt = m.instC[di];
+        if (target === -BUILTIN_F64 && cnt === 1) {
+            const av = m.args[st]; const at = m.valType[av];
+            const ai = analyzeExpr(source, w, m, uses, cache, plan, av, inInner, outerWritten, prefixSet, tailHasFieldStore, needI32);
+            if (!ai.ok) { return badExpr(); }
+            if (at === TYPE_I64) {
+                if (ai.maxAbs > OS_I32_MAX) { return badExpr(); }
+                needI32[0] = 1;
+                return { ok: true, varying: ai.varying, maxAbs: OS_UNBOUNDED, hasFloat: true };
+            }
+            if (at === TYPE_U64 || at === TYPE_F64) {
+                return { ok: true, varying: ai.varying, maxAbs: OS_UNBOUNDED, hasFloat: true };
+            }
+            return badExpr();
+        }
+        if (target === -BUILTIN_SQRT && cnt === 1 && m.valType[m.args[st]] === TYPE_F64) {
+            const ai = analyzeExpr(source, w, m, uses, cache, plan, m.args[st], inInner, outerWritten, prefixSet, tailHasFieldStore, needI32);
+            if (!ai.ok) { return badExpr(); }
+            return { ok: true, varying: ai.varying, maxAbs: OS_UNBOUNDED, hasFloat: true };
+        }
+        if (target === -BUILTIN_LEN && cnt === 1) {
+            if (isInvariantExpr(source, w, m, uses, val, outerWritten, plan.outerLp.ast, prefixSet, tailHasFieldStore)) {
+                addInvI64(plan, val);
+                return { ok: true, varying: false, maxAbs: OS_I32_SAFE, hasFloat: false };
+            }
+            return badExpr();
+        }
+        if (target > 0 && kind(w, target) === NODE_FUNCTION) {
+            let argInfo: Vec<OsExprInfo> = [];
+            for (const k of range(0, cnt)) {
+                const ai = analyzeExpr(source, w, m, uses, cache, plan, m.args[st + k], inInner, outerWritten, prefixSet, tailHasFieldStore, needI32);
+                if (!ai.ok) { return badExpr(); }
+                argInfo.push(ai);
+            }
+            return checkPureHelper(source, w, cache, m.fn, target, argInfo, 0, needI32);
+        }
+        return badExpr();
+    }
+    if (op === MIR_INDEX_LOAD) {
+        return analyzeIndexLoad(source, w, m, uses, plan, di, inInner, outerWritten, prefixSet, tailHasFieldStore);
+    }
+    return badExpr();
+}
+
+function analyzeIndexLoad(
+    source: bytes, w: View<i64>, m: MirFn, uses: MirUses, plan: mut OuterSimdPlan,
+    di: i64, inInner: bool, outerWritten: Vec<i64>, prefixSet: Vec<i64>, tailHasFieldStore: bool
+): OsExprInfo {
+    const baseVal = m.instA[di]; const idxVal = m.instB[di];
+    const baseTyp = m.valType[baseVal]; const elTyp = vecElemType(w, baseTyp);
+    if (!isSimdVecElem(elTyp)) { return badExpr(); }
+    const bdi = uses.def[baseVal]; if (bdi < 0) { return badExpr(); }
+    if (!inInner) {
+        // Outer 1D load in Prefix: v[iv + c].
+        const lin = matchLinearIdx(source, w, m, uses, idxVal, plan.outerLp.ast);
+        if (!lin.ok || !isInvariantVecPlace(w, m, uses, baseVal, outerWritten, plan.outerLp.ast, prefixSet, tailHasFieldStore)) {
+            return badExpr();
+        }
+        addOsVec1D(source, w, plan.vecs1d, m.valAst[baseVal], baseVal, baseTyp, elTyp, true, lin.off);
+        return { ok: true, varying: true, maxAbs: OS_UNBOUNDED, hasFloat: elTyp === TYPE_F64 };
+    }
+    // Inside L_inner: must be indexed by k + c.
+    const linK = matchLinearIdx(source, w, m, uses, idxVal, plan.innerLp.ast);
+    if (!linK.ok) { return badExpr(); }
+    // Case A: uniform 1D load a[k + c].
+    if (isInvariantVecPlace(w, m, uses, baseVal, outerWritten, plan.outerLp.ast, prefixSet, tailHasFieldStore)) {
+        addOsVec1D(source, w, plan.vecs1d, m.valAst[baseVal], baseVal, baseTyp, elTyp, false, linK.off);
+        return { ok: true, varying: false, maxAbs: OS_UNBOUNDED, hasFloat: elTyp === TYPE_F64 };
+    }
+    // Case B: borrowed Prefix 2D row binding row[k + c].
+    if (m.instOp[bdi] === MIR_LOCAL) {
+        const li = findOsLocal(plan.locals, m.instA[bdi]);
+        if (li >= 0 && plan.locals[li].isRow) {
+            noteRowKOff(plan.rows, plan.locals[li].rowSpecIdx, linK.off);
+            plan.hasRowKLoad = true;
+            return { ok: true, varying: true, maxAbs: OS_UNBOUNDED, hasFloat: elTyp === TYPE_F64 };
+        }
+    }
+    // Case C: direct 2D read mat[iv + cRow][k + cK].
+    if (m.instOp[bdi] === MIR_INDEX_LOAD) {
+        const matVal = m.instA[bdi]; const rowIdxVal = m.instB[bdi];
+        const matTyp = m.valType[matVal];
+        const linIv = matchLinearIdx(source, w, m, uses, rowIdxVal, plan.outerLp.ast);
+        if (linIv.ok && isInvariantVecPlace(w, m, uses, matVal, outerWritten, plan.outerLp.ast, prefixSet, tailHasFieldStore)) {
+            const ri = addOsRow(source, w, plan.rows, m.valAst[matVal], matVal, matTyp, baseTyp, elTyp, linIv.off);
+            noteRowKOff(plan.rows, ri, linK.off);
+            plan.hasRowKLoad = true;
+            return { ok: true, varying: true, maxAbs: OS_UNBOUNDED, hasFloat: elTyp === TYPE_F64 };
+        }
+    }
+    return badExpr();
+}
+
+/** Audits every Tail write base against all read 1D and 2D Vecs; records runtime disjointness checks when non-unique. */
+function auditTailAliasing(
+    source: bytes, w: View<i64>, m: MirFn, uses: MirUses, plan: mut OuterSimdPlan,
+    tailWriteBases: Vec<i64>, outerWritten: Vec<i64>, prefixSet: Vec<i64>, tailHasFieldStore: bool
+): bool {
+    for (const wBase of tailWriteBases) {
+        const wTyp = typeOf(w, wBase);
+        const wEl = vecElemType(w, wTyp);
+        if (wEl === 0 && wTyp !== TYPE_BYTES) { return false; }
+        // Check if wBase's element type can possibly alias any read Vec or row element type.
+        let matchesRead = false;
+        for (const v of plan.vecs1d) {
+            if (samePath(source, w, wBase, v.vecAst)) { return false; }
+            if (wEl !== 0 && wEl === v.elemTyp) { matchesRead = true; }
+        }
+        for (const r of plan.rows) {
+            if (samePath(source, w, wBase, r.matAst)) { return false; }
+            if (wEl !== 0 && (wEl === r.elemTyp || wEl === r.rowTyp)) { matchesRead = true; }
+        }
+        if (!matchesRead) { continue; }
+        // Guaranteed disjoint if uniquePlace (local / HOIST_UNIQUE_PLACE field chain) or HOIST_UNIQUE_ROW (2D c[i]).
+        if (uniquePlace(w, wBase) || hoistedRow(source, w, wBase)) { continue; }
+        // Otherwise allow a runtime pointer-disjointness check if wBase is an outer-invariant Vec/row place.
+        const wk = kind(w, wBase);
+        const invBase = (wk === NODE_NAME && isInvariantLocalBind(w, binding(w, wBase), outerWritten, plan.outerLp.ast))
+            || (fieldChain(w, wBase) && !tailHasFieldStore && isInvariantLocalBind(w, placeRoot(w, wBase), outerWritten, plan.outerLp.ast))
+            || (wk === NODE_INDEX && isInvariantIndexRow(source, w, m, uses, wBase, outerWritten, plan.outerLp.ast, prefixSet, tailHasFieldStore));
+        if (!invBase) { return false; }
+        let dup = false;
+        for (const wc of plan.writeChecks) { if (samePath(source, w, wc.baseAst, wBase)) { dup = true; break; } }
+        if (!dup) { plan.writeChecks.push({ baseAst: wBase, baseTyp: wTyp, elemTyp: wEl }); }
+    }
+    return true;
+}
+
+function isInvariantIndexRow(
+    source: bytes, w: View<i64>, m: MirFn, uses: MirUses, idxNode: i64,
+    outerWritten: Vec<i64>, outerIv: i64, prefixSet: Vec<i64>, tailHasFieldStore: bool
+): bool {
+    const outer = baseOf(w, idxNode); const sub = subscriptOf(w, idxNode);
+    if (kind(w, outer) !== NODE_NAME && !fieldChain(w, outer)) { return false; }
+    const root = placeRoot(w, outer);
+    if (hasId(prefixSet, root) || !isInvariantLocalBind(w, root, outerWritten, outerIv)) { return false; }
+    if (kind(w, sub) === NODE_NAME) {
+        const sb = binding(w, sub);
+        return !hasId(prefixSet, sb) && isInvariantLocalBind(w, sb, outerWritten, outerIv);
+    }
+    return kind(w, sub) === NODE_LITERAL && safeSmallDecimal(source, w, sub) >= 0;
+}
+
+/** Partitions outer loop body and validates Prefix, L_inner, and Tail eligibility for lockstep SIMD. */
+function analyzeOuterSimdLoop(
+    source: bytes, w: View<i64>, m: MirFn, places: mut MirPlaces, lp: MirLoop
+): OuterSimdPlan {
+    let empty: OuterSimdPlan = {
+        ok: false, vf: 4, groups: 1, outerLp: lp, innerLp: lp, innerSi: -1, innerNextCi: -1,
+        prefixStmts: [], innerStmts: [], locals: [], rows: [], vecs1d: [],
+        invI64s: [], needI32Guard: false, writeChecks: [], hasRowKLoad: false, hasFloatOp: false
+    };
+    if (w[W_DEBUG] !== 0 || w[W_ENTRY_MODE] === ENTRY_LIVE || w[W_ENTRY_MODE] >= ENTRY_FREESTANDING || wasmTarget(w)) {
+        return empty;
+    }
+    if ((flags(w, lp.ast) & FLAG_HIDDEN) !== 0 || recordRangeLoop(w, lp.ast) || lp.hasAnyExit) { return empty; }
+    if ((lp.ctrlMask & CTRL_TRY_OR_FINALLY) !== 0 || paddedGuard(w, lp.ast)) { return empty; }
+    if (lp.bodySi < 0 || kind(w, m.stmtAst[lp.bodySi]) !== NODE_BLOCK) { return empty; }
+    // Partition outer body top-level statements into [Prefix] [innerLp] [Tail].
+    const endSi = m.stmtEndSi[lp.bodySi];
+    let ci = lp.bodySi + 1;
+    let innerSi: i64 = -1; let innerNextCi: i64 = -1; let innerLi: i64 = -1;
+    let prefixStmts: Vec<i64> = []; let prefixSet: Vec<i64> = [];
+    while (ci < endSi) {
+        const st = m.stmtAst[ci]; const nextCi = m.stmtEndSi[ci]; const sk = kind(w, st);
+        if (sk === NODE_FOR) {
+            if (innerSi >= 0) { return empty; }
+            innerLi = mirFindLoop(m, st);
+            if (innerLi < 0) { return empty; }
+            innerSi = ci; innerNextCi = nextCi;
+        } else if (innerSi < 0) {
+            if (sk !== NODE_BIND && sk !== NODE_ASSIGN) { return empty; }
+            prefixStmts.push(ci);
+            if (sk === NODE_BIND) { addId(prefixSet, st); }
+        } else if (sk === NODE_WHILE || sk === NODE_MATCH) {
+            return empty;
+        }
+        ci = nextCi;
+    }
+    if (innerSi < 0 || innerLi < 0) { return empty; }
+    const innerLp = m.loops[innerLi];
+    if ((flags(w, innerLp.ast) & FLAG_HIDDEN) !== 0 || innerLp.isRec || innerLp.hasAnyExit) { return empty; }
+    if ((innerLp.ctrlMask & (CTRL_ANY_LOOP | CTRL_TRY_OR_FINALLY)) !== 0) { return empty; }
+    if (innerLp.bodySi < 0 || kind(w, m.stmtAst[innerLp.bodySi]) !== NODE_BLOCK) { return empty; }
+    if (innerLp.firstVal < 0 || innerLp.limitVal < 0) { return empty; }
+    // Ensure inner body has straight-line control flow (all instructions in one block).
+    for (const i of range(innerLp.bodyInstStart, innerLp.bodyInstEnd)) {
+        if (m.instBlk[i] !== innerLp.bodyBlk) { return empty; }
+    }
+    const audit = auditOuterAndTail(w, m, lp, innerLp);
+    if (!audit.ok) { return empty; }
+    if (
+        !isInvariantExpr(source, w, m, places.uses, innerLp.firstVal, audit.written, lp.ast, prefixSet, audit.tailHasFieldStore)
+            || !isInvariantExpr(source, w, m, places.uses, innerLp.limitVal, audit.written, lp.ast, prefixSet, audit.tailHasFieldStore)
+    ) { return empty; }
+    // Collect inner body statements (straight-line NODE_BIND / NODE_ASSIGN only).
+    let innerStmts: Vec<i64> = [];
+    let ici = innerLp.bodySi + 1; const iEnd = m.stmtEndSi[innerLp.bodySi];
+    while (ici < iEnd) {
+        const sk = kind(w, m.stmtAst[ici]);
+        if (sk !== NODE_BIND && sk !== NODE_ASSIGN) { return empty; }
+        innerStmts.push(ici);
+        ici = m.stmtEndSi[ici];
+    }
+    if (innerStmts.length === 0) { return empty; }
+    empty.innerLp = innerLp; empty.innerSi = innerSi; empty.innerNextCi = innerNextCi;
+    empty.prefixStmts = prefixStmts; empty.innerStmts = innerStmts;
+    return finishPlanAnalysis(source, w, m, places, empty, audit, prefixSet);
+}
+
+function finishPlanAnalysis(
+    source: bytes, w: View<i64>, m: MirFn, places: mut MirPlaces,
+    plan: mut OuterSimdPlan, audit: OsTailAudit, prefixSet: Vec<i64>
+): OuterSimdPlan {
+    let needI32: Vec<i64> = [0];
+    // Pre-collect locals assigned in L_inner so any mutated Prefix accumulator starts varying & unbounded.
+    let innerMutSet: Vec<i64> = [];
+    for (const ici of plan.innerStmts) {
+        const st = m.stmtAst[ici]; const s1 = m.stmtEnd[ici];
+        if (s1 <= m.stmtStart[ici]) { return plan; }
+        if (kind(w, st) === NODE_ASSIGN) {
+            const lastInst = s1 - 1;
+            if (m.instOp[lastInst] !== MIR_ASSIGN) { return plan; }
+            const tgt = m.instA[lastInst];
+            if (kind(w, tgt) !== NODE_NAME) { return plan; }
+            addId(innerMutSet, binding(w, tgt));
+        }
+    }
+    // 1. Analyze Prefix statements.
+    for (const pci of plan.prefixStmts) {
+        const st = m.stmtAst[pci]; const sk = kind(w, st); const s1 = m.stmtEnd[pci];
+        if (s1 <= m.stmtStart[pci]) { return plan; }
+        const lastInst = s1 - 1;
+        if (sk === NODE_BIND) {
+            if (valueOf(w, st) === 0 || (flags(w, st) & FLAG_LENT) !== 0 || isBorrowedCursor(w, st)) { return plan; }
+            if (m.instOp[lastInst] !== MIR_BIND || m.instB[lastInst] < 0) { return plan; }
+            const initVal = m.instB[lastInst]; const typ = typeOf(w, st);
+            const elTyp = vecElemType(w, typ);
+            if (elTyp !== 0 && isSimdVecElem(elTyp)) {
+                // Borrowed 2D row binding: `const row = mat[iv + c]`.
+                if ((flags(w, st) & FLAG_BORROWED) === 0 || (flags(w, st) & FLAG_MUTABLE) !== 0) { return plan; }
+                if (hasId(audit.tailReads, st) || hasId(innerMutSet, st)) { return plan; }
+                const idi = places.uses.def[initVal];
+                if (idi < 0 || m.instOp[idi] !== MIR_INDEX_LOAD) { return plan; }
+                const matVal = m.instA[idi]; const idxVal = m.instB[idi];
+                const lin = matchLinearIdx(source, w, m, places.uses, idxVal, plan.outerLp.ast);
+                if (!lin.ok || !isInvariantVecPlace(w, m, places.uses, matVal, audit.written, plan.outerLp.ast, prefixSet, audit.tailHasFieldStore)) {
+                    return plan;
+                }
+                const ri = addOsRow(source, w, plan.rows, m.valAst[matVal], matVal, m.valType[matVal], typ, elTyp, lin.off);
+                plan.locals.push({
+                    ast: st, typ, isPrefix: true, isRow: true, rowSpecIdx: ri,
+                    isVarying: true, liveOut: false, mutInInner: false, initVal, maxAbs: OS_UNBOUNDED
+                });
+            } else if (isSimdScalar(typ) && !needsDrop(w, typ)) {
+                const info = analyzeExpr(source, w, m, places.uses, places.cache, plan, initVal, false, audit.written, prefixSet, audit.tailHasFieldStore, needI32);
+                if (!info.ok) { return plan; }
+                const mutIn = hasId(innerMutSet, st);
+                plan.locals.push({
+                    ast: st, typ, isPrefix: true, isRow: false, rowSpecIdx: -1,
+                    isVarying: info.varying || mutIn, liveOut: hasId(audit.tailReads, st), mutInInner: mutIn,
+                    initVal, maxAbs: mutIn ? OS_UNBOUNDED : info.maxAbs
+                });
+            } else { return plan; }
+        } else {
+            // NODE_ASSIGN in Prefix: only to an earlier Prefix scalar local without flipping uniform -> varying.
+            if (m.instOp[lastInst] !== MIR_ASSIGN) { return plan; }
+            const tgt = m.instA[lastInst];
+            if (kind(w, tgt) !== NODE_NAME) { return plan; }
+            const li = findOsLocal(plan.locals, binding(w, tgt));
+            if (li < 0 || plan.locals[li].isRow) { return plan; }
+            const info = analyzeExpr(source, w, m, places.uses, places.cache, plan, m.instB[lastInst], false, audit.written, prefixSet, audit.tailHasFieldStore, needI32);
+            if (!info.ok || (!plan.locals[li].isVarying && info.varying)) { return plan; }
+            let lc = plan.locals[li];
+            lc.maxAbs = info.maxAbs > lc.maxAbs ? info.maxAbs : lc.maxAbs;
+            plan.locals[li] = lc;
+        }
+    }
+    // 2. Two-pass fixed-point over L_inner statements (propagates isVarying through loop-carried accumulators).
+    for (const pass of range(0, 2)) {
+        for (const ici of plan.innerStmts) {
+            const st = m.stmtAst[ici]; const sk = kind(w, st); const s1 = m.stmtEnd[ici];
+            const lastInst = s1 - 1;
+            if (sk === NODE_BIND) {
+                if (valueOf(w, st) === 0 || (flags(w, st) & FLAG_LENT) !== 0 || isBorrowedCursor(w, st)) { return plan; }
+                if (m.instOp[lastInst] !== MIR_BIND || m.instB[lastInst] < 0) { return plan; }
+                const typ = typeOf(w, st);
+                if (!isSimdScalar(typ) || needsDrop(w, typ)) { return plan; }
+                const info = analyzeExpr(source, w, m, places.uses, places.cache, plan, m.instB[lastInst], true, audit.written, prefixSet, audit.tailHasFieldStore, needI32);
+                if (!info.ok) { return plan; }
+                if (info.hasFloat) { plan.hasFloatOp = true; }
+                const existing = findOsLocal(plan.locals, st);
+                if (existing < 0) {
+                    const mutIn = hasId(innerMutSet, st);
+                    plan.locals.push({
+                        ast: st, typ, isPrefix: false, isRow: false, rowSpecIdx: -1,
+                        isVarying: info.varying, liveOut: false, mutInInner: mutIn,
+                        initVal: m.instB[lastInst], maxAbs: mutIn ? OS_UNBOUNDED : info.maxAbs
+                    });
+                } else {
+                    let lc = plan.locals[existing];
+                    lc.isVarying = lc.isVarying || info.varying;
+                    lc.maxAbs = lc.mutInInner ? OS_UNBOUNDED : info.maxAbs;
+                    plan.locals[existing] = lc;
+                }
+            } else {
+                const tgt = m.instA[lastInst];
+                const li = findOsLocal(plan.locals, binding(w, tgt));
+                if (li < 0 || plan.locals[li].isRow) { return plan; }
+                const info = analyzeExpr(source, w, m, places.uses, places.cache, plan, m.instB[lastInst], true, audit.written, prefixSet, audit.tailHasFieldStore, needI32);
+                if (!info.ok) { return plan; }
+                if (info.hasFloat) { plan.hasFloatOp = true; }
+                let lc = plan.locals[li];
+                lc.isVarying = lc.isVarying || info.varying;
+                lc.mutInInner = true;
+                lc.maxAbs = OS_UNBOUNDED;
+                plan.locals[li] = lc;
+            }
+        }
+        let _p = pass;
+    }
+    // 4. Require at least one float op in L_inner and at least one varying Prefix local modified in L_inner & live into Tail.
+    if (!plan.hasFloatOp) { return plan; }
+    let hasReduction = false; let nVarying: i64 = 0;
+    for (const lc of plan.locals) {
+        if (lc.isPrefix && !lc.isRow && lc.isVarying) {
+            nVarying += 1;
+            if (lc.mutInInner && lc.liveOut) { hasReduction = true; }
+        }
+    }
+    if (!hasReduction) { return plan; }
+    if (!auditTailAliasing(source, w, m, places.uses, plan, audit.tailWriteBases, audit.rebound, prefixSet, audit.tailHasFieldStore)) {
+        return plan;
+    }
+    plan.needI32Guard = needI32[0] !== 0;
+    if (nVarying <= 4 && plan.rows.length <= 2) { plan.vf = 8; plan.groups = 2; }
+    else { plan.vf = 4; plan.groups = 1; }
+    plan.ok = true;
+    return plan;
+}
+
+// ---- Vector IR Emission --------------------------------------------------------------------------------------------
+
+function vecIrType(typ: i64): bytes {
+    if (typ === TYPE_F64) { return b"<4 x double>"; }
+    if (typ === TYPE_BOOL) { return b"<4 x i1>"; }
+    return b"<4 x i64>";
+}
+function scalarIrType(typ: i64): bytes {
+    if (typ === TYPE_F64) { return b"double"; }
+    if (typ === TYPE_BOOL) { return b"i1"; }
+    return b"i64";
+}
+function emitSplat(w: MutableView<i64>, out: MutableView<u64>, typ: i64, scalarVal: i64): i64 {
+    const vt = vecIrType(typ); const st = scalarIrType(typ);
+    const ins = instruction(w, out, b"insertelement " + vt + b" poison, " + st + b" ");
+    valueName(w, out, scalarVal); text(w, out, b", i32 0\n");
+    const sp = instruction(w, out, b"shufflevector " + vt + b" ");
+    valueName(w, out, ins); text(w, out, b", " + vt + b" poison, <4 x i32> zeroinitializer\n");
+    return sp;
+}
+function emitIvVec(w: MutableView<i64>, out: MutableView<u64>, ivVal: i64, baseOff: i64): i64 {
+    const sp = emitSplat(w, out, TYPE_I64, ivVal);
+    const v = instruction(w, out, b"add <4 x i64> ");
+    valueName(w, out, sp);
+    text(w, out, b", <i64 "); decimal(w, out, baseOff);
+    text(w, out, b", i64 "); decimal(w, out, baseOff + 1);
+    text(w, out, b", i64 "); decimal(w, out, baseOff + 2);
+    text(w, out, b", i64 "); decimal(w, out, baseOff + 3);
+    text(w, out, b">\n");
+    return v;
+}
+
+type OsEmitCtx = {
+    plan: OuterSimdPlan;
+    ec: MirEmit;
+    vecSlots: Vec<Vec<bytes>>;      // per local idx -> [groups] entry alloca names (or empty if uniform/row)
+    outSlots: Vec<bytes>;           // per local idx -> transfer [8 x T] alloca name (if varying & liveOut)
+    uniSlots: Vec<bytes>;           // per local idx -> uniform scalar alloca name (if !varying & Prefix)
+    vec1dPtrs: Vec<i64>;            // per plan.vecs1d -> data ptr
+    rowPtrs: Vec<Vec<i64>>;         // per plan.rows -> [VF] data ptrs for current outer group
+    ivVecs: Vec<i64>;               // per group g -> <4 x i64> (iv + 4*g + 0..3)
+    kVal: i64;                      // current scalar k
+    kVec: i64;                      // splat(<4 x i64> k)
+    // Preloaded per-step data (for 4-step transposed row loads & shared uniform 1D loads):
+    transposedCols: Vec<i64>;       // flattened [ri * groups + g] <4 x T> for current step s
+    useTransposed: bool;
+    uniform1dCache: Vec<i64>;       // per plan.vecs1d -> <4 x T> splat for current step
+    // Current local SSA values inside L_inner for current group g:
+    curLocalVec: Vec<i64>;
+    curLocalUni: Vec<i64>;
+};
+
+function emitVecBinOp(
+    source: bytes, w: MutableView<i64>, out: MutableView<u64>, node: i64, lTyp: i64, lv: i64, rv: i64
+): i64 {
+    const tok = token(w, node); const vt = vecIrType(lTyp);
+    let op: bytes = b"";
+    if (lTyp === TYPE_F64) {
+        if (equalToken(source, w, tok, b"+")) { op = b"fadd "; }
+        else if (equalToken(source, w, tok, b"-")) { op = b"fsub "; }
+        else if (equalToken(source, w, tok, b"*")) { op = b"fmul "; }
+        else if (equalToken(source, w, tok, b"/")) { op = b"fdiv "; }
+        else if (equalToken(source, w, tok, b"<")) { op = b"fcmp olt "; }
+        else if (equalToken(source, w, tok, b"<=")) { op = b"fcmp ole "; }
+        else if (equalToken(source, w, tok, b">")) { op = b"fcmp ogt "; }
+        else if (equalToken(source, w, tok, b">=")) { op = b"fcmp oge "; }
+        else if (equalToken(source, w, tok, b"===")) { op = b"fcmp oeq "; }
+        else { op = b"fcmp une "; }
+    } else if (lTyp === TYPE_I64) {
+        if (equalToken(source, w, tok, b"+")) { op = b"add nsw "; }
+        else if (equalToken(source, w, tok, b"-")) { op = b"sub nsw "; }
+        else if (equalToken(source, w, tok, b"*")) { op = b"mul nsw "; }
+        else if (equalToken(source, w, tok, b"&")) { op = b"and "; }
+        else if (equalToken(source, w, tok, b"|")) { op = b"or "; }
+        else if (equalToken(source, w, tok, b"^")) { op = b"xor "; }
+        else if (equalToken(source, w, tok, b"<")) { op = b"icmp slt "; }
+        else if (equalToken(source, w, tok, b"<=")) { op = b"icmp sle "; }
+        else if (equalToken(source, w, tok, b">")) { op = b"icmp sgt "; }
+        else if (equalToken(source, w, tok, b">=")) { op = b"icmp sge "; }
+        else if (equalToken(source, w, tok, b"===")) { op = b"icmp eq "; }
+        else { op = b"icmp ne "; }
+    } else if (lTyp === TYPE_U64) {
+        if (equalToken(source, w, tok, b"&")) { op = b"and "; }
+        else if (equalToken(source, w, tok, b"|")) { op = b"or "; }
+        else if (equalToken(source, w, tok, b"^")) { op = b"xor "; }
+        else if (equalToken(source, w, tok, b"<")) { op = b"icmp ult "; }
+        else if (equalToken(source, w, tok, b"<=")) { op = b"icmp ule "; }
+        else if (equalToken(source, w, tok, b">")) { op = b"icmp ugt "; }
+        else if (equalToken(source, w, tok, b">=")) { op = b"icmp uge "; }
+        else if (equalToken(source, w, tok, b"===")) { op = b"icmp eq "; }
+        else { op = b"icmp ne "; }
+    } else {
+        if (equalToken(source, w, tok, b"&")) { op = b"and "; }
+        else if (equalToken(source, w, tok, b"|")) { op = b"or "; }
+        else if (equalToken(source, w, tok, b"^") || equalToken(source, w, tok, b"!==")) { op = b"xor "; }
+        else { op = b"icmp eq "; }
+    }
+    const res = instruction(w, out, op + vt + b" ");
+    valueName(w, out, lv); text(w, out, b", "); valueName(w, out, rv); text(w, out, b"\n");
+    return res;
+}
+
+function emitVecUnaryOp(
+    source: bytes, w: MutableView<i64>, out: MutableView<u64>, node: i64, typ: i64, ov: i64
+): i64 {
+    if (typ === TYPE_F64) {
+        const res = instruction(w, out, b"fneg <4 x double> "); valueName(w, out, ov); text(w, out, b"\n"); return res;
+    }
+    if (typ === TYPE_I64) {
+        const res = instruction(w, out, b"sub nsw <4 x i64> zeroinitializer, "); valueName(w, out, ov); text(w, out, b"\n"); return res;
+    }
+    const res = instruction(w, out, b"xor <4 x i1> "); valueName(w, out, ov);
+    text(w, out, b", <i1 true, i1 true, i1 true, i1 true>\n");
+    return res;
+}
+
+function emitVecF64Cast(w: MutableView<i64>, out: MutableView<u64>, argTyp: i64, av: i64): i64 {
+    if (argTyp === TYPE_F64) { return av; }
+    if (argTyp === TYPE_I64) {
+        const tr = instruction(w, out, b"trunc <4 x i64> "); valueName(w, out, av); text(w, out, b" to <4 x i32>\n");
+        const fp = instruction(w, out, b"sitofp <4 x i32> "); valueName(w, out, tr); text(w, out, b" to <4 x double>\n");
+        return fp;
+    }
+    const fp = instruction(w, out, b"uitofp <4 x i64> "); valueName(w, out, av); text(w, out, b" to <4 x double>\n");
+    return fp;
+}
+
+/** Inlines a validated pure single-block leaf helper function directly in `<4 x T>` vector IR. */
+function emitVecHelperCall(
+    source: bytes, w: MutableView<i64>, out: MutableView<u64>, cache: mut MirPlaceCache, target: i64, argVecs: Vec<i64>
+): i64 {
+    const cm = mirCached(source, w, cache, target);
+    let p = paramsOf(w, target); let pIdx: i64 = 0;
+    let bindAsts: Vec<i64> = []; let bindVals: Vec<i64> = [];
+    while (p !== 0) {
+        bindAsts.push(p); bindVals.push(argVecs[pIdx]);
+        p = next(w, p); pIdx += 1;
+    }
+    let vals: Vec<i64> = [];
+    for (const _ of range(0, cm.valCount)) { vals.push(0); }
+    for (const i of range(0, cm.instCount)) {
+        const op = cm.instOp[i]; const dst = cm.instDst[i]; const ast = cm.instAst[i];
+        let v: i64 = 0;
+        if (op === MIR_PARAM || op === MIR_LOCAL) {
+            for (const bi of range(0, bindAsts.length)) { if (bindAsts[bi] === cm.instA[i]) { v = bindVals[bi]; break; } }
+        } else if (op === MIR_CONST) {
+            v = emitSplat(w, out, typeOf(w, ast), emitLiteral(source, w, out, ast));
+        } else if (op === MIR_BIND) {
+            v = vals[cm.instB[i]]; bindAsts.push(cm.instA[i]); bindVals.push(v);
+        } else if (op === MIR_OP) {
+            if (kind(w, ast) === NODE_BINARY) {
+                v = emitVecBinOp(source, w, out, ast, cm.valType[cm.instB[i]], vals[cm.instB[i]], vals[cm.instC[i]]);
+            } else {
+                v = emitVecUnaryOp(source, w, out, ast, typeOf(w, ast), vals[cm.instB[i]]);
+            }
+        } else if (op === MIR_CALL) {
+            const sub = cm.instA[i]; const st = cm.instB[i]; const cnt = cm.instC[i];
+            if (sub === -BUILTIN_F64) {
+                v = emitVecF64Cast(w, out, cm.valType[cm.args[st]], vals[cm.args[st]]);
+            } else if (sub === -BUILTIN_SQRT) {
+                v = instruction(w, out, b"call <4 x double> @llvm.sqrt.v4f64(<4 x double> ");
+                valueName(w, out, vals[cm.args[st]]); text(w, out, b")\n");
+            } else {
+                let subArgs: Vec<i64> = [];
+                for (const k of range(0, cnt)) { subArgs.push(vals[cm.args[st + k]]); }
+                v = emitVecHelperCall(source, w, out, cache, sub, subArgs);
+            }
+        }
+        if (dst >= 0) { vals[dst] = v; }
+    }
+    return vals[cm.blkTVal[0]];
+}
+
+/** Emits a `<4 x T>` vector value for MIR expression VAL in group G (`0` or `1`). */
+function emitVecExpr(
+    source: bytes, w: MutableView<i64>, out: MutableView<u64>, cache: mut MirPlaceCache,
+    ctx: OsEmitCtx, val: i64, g: i64, inInner: bool, ivScalar: i64
+): i64 {
+    const m = ctx.ec.m; const uses = ctx.ec.uses;
+    const di = uses.def[val]; const op = m.instOp[di]; const ast = m.instAst[di]; const typ = m.valType[val];
+    if (op === MIR_CONST) { return emitSplat(w, out, typ, emitLiteral(source, w, out, ast)); }
+    if (op === MIR_LOCAL) {
+        const loc = m.instA[di];
+        if (loc === ctx.plan.outerLp.ast) { return ctx.ivVecs[g]; }
+        if (inInner && loc === ctx.plan.innerLp.ast) { return ctx.kVec; }
+        const li = findOsLocal(ctx.plan.locals, loc);
+        if (li >= 0) {
+            if (ctx.plan.locals[li].isVarying || !ctx.plan.locals[li].isPrefix) {
+                if (!inInner && ctx.plan.locals[li].isPrefix) {
+                    return instruction(w, out, b"load " + vecIrType(typ) + b", ptr " + ctx.vecSlots[li][g] + b", align 32\n");
+                }
+                return ctx.curLocalVec[li];
+            }
+            return emitSplat(w, out, typ, ctx.curLocalUni[li]);
+        }
+        return emitSplat(w, out, typ, load(w, out, loc));
+    }
+    if (op === MIR_FIELD_LOAD) {
+        return emitSplat(w, out, typ, emitMirVal(source, w, out, ctx.ec, val));
+    }
+    if (op === MIR_OP) {
+        if (kind(w, ast) === NODE_BINARY) {
+            const lv = emitVecExpr(source, w, out, cache, ctx, m.instB[di], g, inInner, ivScalar);
+            const rv = emitVecExpr(source, w, out, cache, ctx, m.instC[di], g, inInner, ivScalar);
+            return emitVecBinOp(source, w, out, ast, m.valType[m.instB[di]], lv, rv);
+        }
+        const ov = emitVecExpr(source, w, out, cache, ctx, m.instB[di], g, inInner, ivScalar);
+        return emitVecUnaryOp(source, w, out, ast, typ, ov);
+    }
+    if (op === MIR_CALL) {
+        const target = m.instA[di]; const st = m.instB[di]; const cnt = m.instC[di];
+        if (target === -BUILTIN_F64) {
+            const av = emitVecExpr(source, w, out, cache, ctx, m.args[st], g, inInner, ivScalar);
+            return emitVecF64Cast(w, out, m.valType[m.args[st]], av);
+        }
+        if (target === -BUILTIN_SQRT) {
+            const av = emitVecExpr(source, w, out, cache, ctx, m.args[st], g, inInner, ivScalar);
+            const res = instruction(w, out, b"call <4 x double> @llvm.sqrt.v4f64(<4 x double> ");
+            valueName(w, out, av); text(w, out, b")\n");
+            return res;
+        }
+        if (target === -BUILTIN_LEN) {
+            return emitSplat(w, out, TYPE_I64, emitMirVal(source, w, out, ctx.ec, val));
+        }
+        let argVecs: Vec<i64> = [];
+        for (const k of range(0, cnt)) {
+            argVecs.push(emitVecExpr(source, w, out, cache, ctx, m.args[st + k], g, inInner, ivScalar));
+        }
+        return emitVecHelperCall(source, w, out, cache, target, argVecs);
+    }
+    // MIR_INDEX_LOAD
+    return emitVecIndexLoad(source, w, out, ctx, di, g, inInner, ivScalar);
+}
+
+function emitVecIndexLoad(
+    source: bytes, w: MutableView<i64>, out: MutableView<u64>,
+    ctx: OsEmitCtx, di: i64, g: i64, inInner: bool, ivScalar: i64
+): i64 {
+    const m = ctx.ec.m; const uses = ctx.ec.uses;
+    const baseVal = m.instA[di]; const idxVal = m.instB[di];
+    const baseTyp = m.valType[baseVal]; const elTyp = vecElemType(w, baseTyp);
+    const st = scalarIrType(elTyp); const vt = vecIrType(elTyp);
+    if (!inInner) {
+        // Outer 1D contiguous load: v[iv + 4*g + off .. +3].
+        const lin = matchLinearIdx(source, w, m, uses, idxVal, ctx.plan.outerLp.ast);
+        let vi: i64 = -1;
+        for (const i of range(0, ctx.plan.vecs1d.length)) {
+            if (ctx.plan.vecs1d[i].byOuter && samePath(source, w, ctx.plan.vecs1d[i].vecAst, m.valAst[baseVal])) {
+                vi = i; break;
+            }
+        }
+        const totalOff = g * 4 + lin.off;
+        const idx = totalOff === 0 ? ivScalar : binaryInstruction(w, out, 1, ivScalar, constant(w, out, 1, totalOff), b"add nsw");
+        const gep = instruction(w, out, b"getelementptr inbounds " + st + b", ptr ");
+        valueName(w, out, ctx.vec1dPtrs[vi]); text(w, out, b", i64 "); valueName(w, out, idx); text(w, out, b"\n");
+        const ld = instruction(w, out, b"load " + vt + b", ptr "); valueName(w, out, gep);
+        text(w, out, b", align 8"); elemFact(w, out, baseTyp, true); text(w, out, b"\n");
+        return ld;
+    }
+    const linK = matchLinearIdx(source, w, m, uses, idxVal, ctx.plan.innerLp.ast);
+    // Check uniform 1D load a[k + c] first.
+    for (const i of range(0, ctx.plan.vecs1d.length)) {
+        if (!ctx.plan.vecs1d[i].byOuter && samePath(source, w, ctx.plan.vecs1d[i].vecAst, m.valAst[baseVal])) {
+            if (linK.off === 0 && ctx.uniform1dCache[i] !== 0) { return ctx.uniform1dCache[i]; }
+            const kOff = linK.off === 0 ? ctx.kVal : binaryInstruction(w, out, 1, ctx.kVal, constant(w, out, 1, linK.off), b"add nsw");
+            const gep = instruction(w, out, b"getelementptr inbounds " + st + b", ptr ");
+            valueName(w, out, ctx.vec1dPtrs[i]); text(w, out, b", i64 "); valueName(w, out, kOff); text(w, out, b"\n");
+            const ld = instruction(w, out, b"load " + st + b", ptr "); valueName(w, out, gep);
+            elemFact(w, out, baseTyp, true); text(w, out, b"\n");
+            return emitSplat(w, out, elTyp, ld);
+        }
+    }
+    // 2D row load: row[k + c] or mat[iv + cRow][k + c].
+    const bdi = uses.def[baseVal];
+    let ri: i64 = -1;
+    if (m.instOp[bdi] === MIR_LOCAL) {
+        const li = findOsLocal(ctx.plan.locals, m.instA[bdi]);
+        if (li >= 0) { ri = ctx.plan.locals[li].rowSpecIdx; }
+    } else if (m.instOp[bdi] === MIR_INDEX_LOAD) {
+        const linIv = matchLinearIdx(source, w, m, uses, m.instB[bdi], ctx.plan.outerLp.ast);
+        const matAst = m.valAst[m.instA[bdi]];
+        for (const i of range(0, ctx.plan.rows.length)) {
+            if (ctx.plan.rows[i].ivOff === linIv.off && samePath(source, w, ctx.plan.rows[i].matAst, matAst)) {
+                ri = i; break;
+            }
+        }
+    }
+    if (ctx.useTransposed && linK.off === ctx.plan.rows[ri].minKOff && ctx.plan.rows[ri].minKOff === ctx.plan.rows[ri].maxKOff) {
+        return ctx.transposedCols[ri * ctx.plan.groups + g];
+    }
+    // 1-step gather of 4 lanes from rowPtrs[ri][4*g + 0..3].
+    const kOff = linK.off === 0 ? ctx.kVal : binaryInstruction(w, out, 1, ctx.kVal, constant(w, out, 1, linK.off), b"add nsw");
+    let vec: i64 = 0;
+    for (const lane of range(0, 4)) {
+        const gep = instruction(w, out, b"getelementptr inbounds " + st + b", ptr ");
+        valueName(w, out, ctx.rowPtrs[ri][g * 4 + lane]); text(w, out, b", i64 "); valueName(w, out, kOff); text(w, out, b"\n");
+        const elem = instruction(w, out, b"load " + st + b", ptr "); valueName(w, out, gep);
+        elemFact(w, out, baseTyp, true); text(w, out, b"\n");
+        const ins = instruction(w, out, b"insertelement " + vt + b" ");
+        if (lane === 0) { text(w, out, b"poison"); } else { valueName(w, out, vec); }
+        text(w, out, b", " + st + b" "); valueName(w, out, elem);
+        text(w, out, b", i32 "); decimal(w, out, lane); text(w, out, b"\n");
+        vec = ins;
+    }
+    return vec;
+}
+
+/** Emits 4 contiguous `<4 x T>` row loads + 8-shuffle 4x4 in-register transpose, returning `[col0, col1, col2, col3]`. */
+function emitTranspose4x4(
+    w: MutableView<i64>, out: MutableView<u64>, row: OsRowSpec, rowPtrs: Vec<i64>, g: i64, kBase: i64
+): Vec<i64> {
+    const st = scalarIrType(row.elemTyp); const vt = vecIrType(row.elemTyp);
+    const kOff = row.minKOff === 0 ? kBase : binaryInstruction(w, out, 1, kBase, constant(w, out, 1, row.minKOff), b"add nsw");
+    let r: Vec<i64> = [];
+    for (const lane of range(0, 4)) {
+        const gep = instruction(w, out, b"getelementptr inbounds " + st + b", ptr ");
+        valueName(w, out, rowPtrs[g * 4 + lane]); text(w, out, b", i64 "); valueName(w, out, kOff); text(w, out, b"\n");
+        const ld = instruction(w, out, b"load " + vt + b", ptr "); valueName(w, out, gep);
+        text(w, out, b", align 8"); elemFact(w, out, row.rowTyp, true); text(w, out, b"\n");
+        r.push(ld);
+    }
+    const t0 = emitShuffle4(w, out, vt, r[0], r[1], b"<i32 0, i32 4, i32 2, i32 6>");
+    const t1 = emitShuffle4(w, out, vt, r[2], r[3], b"<i32 0, i32 4, i32 2, i32 6>");
+    const t2 = emitShuffle4(w, out, vt, r[0], r[1], b"<i32 1, i32 5, i32 3, i32 7>");
+    const t3 = emitShuffle4(w, out, vt, r[2], r[3], b"<i32 1, i32 5, i32 3, i32 7>");
+    const c0 = emitShuffle4(w, out, vt, t0, t1, b"<i32 0, i32 1, i32 4, i32 5>");
+    const c1 = emitShuffle4(w, out, vt, t2, t3, b"<i32 0, i32 1, i32 4, i32 5>");
+    const c2 = emitShuffle4(w, out, vt, t0, t1, b"<i32 2, i32 3, i32 6, i32 7>");
+    const c3 = emitShuffle4(w, out, vt, t2, t3, b"<i32 2, i32 3, i32 6, i32 7>");
+    return [c0, c1, c2, c3];
+}
+function emitShuffle4(
+    w: MutableView<i64>, out: MutableView<u64>, vt: bytes, aVal: i64, bVal: i64, mask: bytes
+): i64 {
+    const res = instruction(w, out, b"shufflevector " + vt + b" ");
+    valueName(w, out, aVal); text(w, out, b", " + vt + b" "); valueName(w, out, bVal);
+    text(w, out, b", <4 x i32> " + mask + b"\n");
+    return res;
+}
+
+function emitI32RangeCheck(w: MutableView<i64>, out: MutableView<u64>, val: i64, accOk: i64): i64 {
+    const lo = binaryInstruction(w, out, 1, val, constant(w, out, 1, -OS_I32_SAFE), b"icmp sge");
+    const hi = binaryInstruction(w, out, 1, val, constant(w, out, 1, OS_I32_SAFE), b"icmp sle");
+    const both = irAnd(w, out, 4, lo, hi);
+    return accOk === 0 ? both : irAnd(w, out, 4, accOk, both);
+}
+
+function emitWriteBasePtr(
+    source: bytes, w: MutableView<i64>, out: MutableView<u64>, ec: MirEmit, wBase: i64, scalarLbl: i64
+): i64 {
+    if (kind(w, wBase) === NODE_INDEX) {
+        const outer = baseOf(w, wBase); const sub = subscriptOf(w, wBase);
+        const outerVal = emitBaseValue(source, w, out, ec, outer);
+        const outerTyp = typeOf(w, outer);
+        const outerLen = extract(w, out, outerTyp, outerVal, 1);
+        const subVal = kind(w, sub) === NODE_NAME ? load(w, out, binding(w, sub)) : constant(w, out, 1, safeSmallDecimal(source, w, sub));
+        const inB = binaryInstruction(w, out, 1, subVal, outerLen, b"icmp ult");
+        const okLbl = nextLabel(w);
+        conditional(w, out, likely(w, out, inB), okLbl, scalarLbl);
+        label(w, out, okLbl);
+        const outerPtr = pointer(w, out, extract(w, out, outerTyp, outerVal, 0));
+        const gep = instruction(w, out, b"getelementptr inbounds {i64, i64}, ptr ");
+        valueName(w, out, outerPtr); text(w, out, b", i64 "); valueName(w, out, subVal); text(w, out, b"\n");
+        const hdr = instruction(w, out, b"load {i64, i64}, ptr "); valueName(w, out, gep);
+        elemFact(w, out, outerTyp, true); text(w, out, b"\n");
+        return extract(w, out, typeOf(w, wBase), hdr, 0);
+    }
+    const val = emitBaseValue(source, w, out, ec, wBase);
+    return extract(w, out, typeOf(w, wBase), val, 0);
+}
+
+/** Emits all pre-loop safety guards (deterministic fuel, trip count, i32 range, 1D/2D bounds, non-aliasing). */
+function emitPreLoopGuards(
+    source: bytes, w: MutableView<i64>, out: MutableView<u64>, ec: MirEmit,
+    plan: OuterSimdPlan, start: i64, stop: i64, scalarLbl: i64,
+    vec1dPtrs: mut Vec<i64>, rowMatPtrs: mut Vec<i64>, writePtrI64s: mut Vec<i64>
+): { kStart: i64; kStop: i64; } {
+    // 1. Cheap trip-count & fuel check BEFORE evaluating inner bounds or Vec headers.
+    const hasIter = binaryInstruction(w, out, 1, start, stop, b"icmp slt");
+    const span = irSub(w, out, 1, stop, start);
+    const enough = binaryInstruction(w, out, 1, span, constant(w, out, 1, plan.vf), b"icmp uge");
+    let ok0 = irAnd(w, out, 4, hasIter, enough);
+    if (w[W_ENTRY_MODE] < ENTRY_FREESTANDING && !cannotFault(w, w[W_FUNCTION], 0)) {
+        const grants = instruction(w, out, b"load atomic i64, ptr %ctx monotonic, align 8, !noalias !9999994\n");
+        const fBit = irAnd(w, out, 1, grants, constant(w, out, 1, abiInt(b"GRANT_FUEL")));
+        const noFuel = binaryInstruction(w, out, 1, fBit, constant(w, out, 1, 0), b"icmp eq");
+        ok0 = irAnd(w, out, 4, ok0, noFuel);
+    }
+    const g1 = nextLabel(w);
+    conditional(w, out, likely(w, out, ok0), g1, scalarLbl);
+    label(w, out, g1);
+    // 2. Check outer-indexed 1D/2D bounds BEFORE evaluating inner bounds (preserves exact R001 vs R003 fault order).
+    let okOuter: i64 = 0;
+    let vec1dDataI64: Vec<i64> = [];
+    for (const v of plan.vecs1d) {
+        const hdr = emitBaseValue(source, w, out, ec, v.vecAst);
+        const dataI64 = extract(w, out, v.vecTyp, hdr, 0);
+        const len = extract(w, out, v.vecTyp, hdr, 1);
+        vec1dDataI64.push(dataI64);
+        vec1dPtrs.push(pointer(w, out, dataI64));
+        if (v.byOuter) {
+            const bOk = emitRangeBoundGuard(w, out, start, stop, len, v.minOff, v.maxOff);
+            okOuter = okOuter === 0 ? bOk : irAnd(w, out, 4, okOuter, bOk);
+        }
+    }
+    let rowMatDataI64: Vec<i64> = [];
+    for (const r of plan.rows) {
+        const hdr = emitBaseValue(source, w, out, ec, r.matAst);
+        const mData = extract(w, out, r.matTyp, hdr, 0);
+        rowMatDataI64.push(mData);
+        rowMatPtrs.push(pointer(w, out, mData));
+        const len = extract(w, out, r.matTyp, hdr, 1);
+        const bOk = emitRangeBoundGuard(w, out, start, stop, len, r.ivOff, r.ivOff);
+        okOuter = okOuter === 0 ? bOk : irAnd(w, out, 4, okOuter, bOk);
+    }
+    if (okOuter !== 0) {
+        const gOuter = nextLabel(w);
+        conditional(w, out, likely(w, out, okOuter), gOuter, scalarLbl);
+        label(w, out, gOuter);
+    }
+    // 3. Evaluate inner loop invariant bounds and verify kStart < kStop.
+    const kStart = emitMirVal(source, w, out, ec, plan.innerLp.firstVal);
+    const kStop = emitMirVal(source, w, out, ec, plan.innerLp.limitVal);
+    const innerNonEmpty = binaryInstruction(w, out, 1, kStart, kStop, b"icmp slt");
+    const gInner = nextLabel(w);
+    conditional(w, out, likely(w, out, innerNonEmpty), gInner, scalarLbl);
+    label(w, out, gInner);
+    let ok = constant(w, out, 4, 1);
+    // 4. Signed i32 range guard when Prefix/L_inner uses i64 arithmetic or f64(i64).
+    if (plan.needI32Guard) {
+        ok = emitI32RangeCheck(w, out, start, ok);
+        ok = emitI32RangeCheck(w, out, stop, ok);
+        ok = emitI32RangeCheck(w, out, kStart, ok);
+        ok = emitI32RangeCheck(w, out, kStop, ok);
+        for (const iv of plan.invI64s) {
+            ok = emitI32RangeCheck(w, out, emitMirVal(source, w, out, ec, iv), ok);
+        }
+    }
+    // 5. Bounds guards for inner-indexed 1D Vecs.
+    for (const vi of range(0, plan.vecs1d.length)) {
+        const v = plan.vecs1d[vi];
+        if (!v.byOuter) {
+            const hdr = emitBaseValue(source, w, out, ec, v.vecAst);
+            const len = extract(w, out, v.vecTyp, hdr, 1);
+            const bOk = emitRangeBoundGuard(w, out, kStart, kStop, len, v.minOff, v.maxOff);
+            ok = irAnd(w, out, 4, ok, bOk);
+        }
+    }
+    // 6. Runtime non-aliasing checks for non-unique Tail write bases against 1D read Vecs and 2D outer matrices.
+    for (const wc of plan.writeChecks) {
+        const wp = emitWriteBasePtr(source, w, out, ec, wc.baseAst, scalarLbl);
+        writePtrI64s.push(wp);
+        for (const vi of range(0, plan.vecs1d.length)) {
+            if (plan.vecs1d[vi].elemTyp === wc.elemTyp) {
+                const disj = binaryInstruction(w, out, 1, wp, vec1dDataI64[vi], b"icmp ne");
+                ok = irAnd(w, out, 4, ok, disj);
+            }
+        }
+        for (const ri of range(0, plan.rows.length)) {
+            if (plan.rows[ri].rowTyp === wc.elemTyp) {
+                const disj = binaryInstruction(w, out, 1, wp, rowMatDataI64[ri], b"icmp ne");
+                ok = irAnd(w, out, 4, ok, disj);
+            }
+        }
+    }
+    const g2 = nextLabel(w);
+    conditional(w, out, likely(w, out, ok), g2, scalarLbl);
+    label(w, out, g2);
+    return { kStart, kStop };
+}
+
+/** Loads VF row headers for each 2D matrix at `iv + 0..VF-1` and verifies bounds + Tail write disjointness. */
+function emitGroupRowSetup(
+    w: MutableView<i64>, out: MutableView<u64>, plan: OuterSimdPlan,
+    ivVal: i64, kStart: i64, kStop: i64, scalarLbl: i64,
+    rowMatPtrs: Vec<i64>, writePtrI64s: Vec<i64>
+): Vec<Vec<i64>> {
+    let allRowPtrs: Vec<Vec<i64>> = [];
+    if (plan.rows.length === 0) { return allRowPtrs; }
+    let ok: i64 = 0;
+    for (const ri of range(0, plan.rows.length)) {
+        const r = plan.rows[ri];
+        let ptrs: Vec<i64> = [];
+        for (const lane of range(0, plan.vf)) {
+            const off = r.ivOff + lane;
+            const idx = off === 0 ? ivVal : binaryInstruction(w, out, 1, ivVal, constant(w, out, 1, off), b"add nsw");
+            const gep = instruction(w, out, b"getelementptr inbounds {i64, i64}, ptr ");
+            valueName(w, out, rowMatPtrs[ri]); text(w, out, b", i64 "); valueName(w, out, idx); text(w, out, b"\n");
+            const hdr = instruction(w, out, b"load {i64, i64}, ptr "); valueName(w, out, gep);
+            elemFact(w, out, r.matTyp, true); text(w, out, b"\n");
+            const dI64 = extract(w, out, r.rowTyp, hdr, 0);
+            const rLen = extract(w, out, r.rowTyp, hdr, 1);
+            ptrs.push(pointer(w, out, dI64));
+            if (r.hasKLoad) {
+                const bOk = emitRangeBoundGuard(w, out, kStart, kStop, rLen, r.minKOff, r.maxKOff);
+                ok = ok === 0 ? bOk : irAnd(w, out, 4, ok, bOk);
+            }
+            for (const wi of range(0, plan.writeChecks.length)) {
+                if (plan.writeChecks[wi].elemTyp === r.elemTyp) {
+                    const disj = binaryInstruction(w, out, 1, writePtrI64s[wi], dI64, b"icmp ne");
+                    ok = ok === 0 ? disj : irAnd(w, out, 4, ok, disj);
+                }
+            }
+        }
+        allRowPtrs.push(ptrs);
+    }
+    if (ok !== 0) {
+        const okLbl = nextLabel(w);
+        conditional(w, out, likely(w, out, ok), okLbl, scalarLbl);
+        label(w, out, okLbl);
+    }
+    return allRowPtrs;
+}
+
+/** Emits one inner-loop step across all groups G, sharing uniform 1D loads (and optional 4x4 transposed cols). */
+function emitInnerStepBody(
+    source: bytes, w: MutableView<i64>, out: MutableView<u64>, cache: mut MirPlaceCache,
+    ctx: mut OsEmitCtx, kStep: i64, ivScalar: i64
+): void {
+    ctx.kVal = kStep;
+    ctx.kVec = emitSplat(w, out, TYPE_I64, kStep);
+    // Pre-load uniform 1D a[k] values ONCE and share across all G groups.
+    for (const vi of range(0, ctx.plan.vecs1d.length)) {
+        const v = ctx.plan.vecs1d[vi];
+        if (!v.byOuter && v.minOff === 0 && v.maxOff === 0) {
+            const st = scalarIrType(v.elemTyp);
+            const gep = instruction(w, out, b"getelementptr inbounds " + st + b", ptr ");
+            valueName(w, out, ctx.vec1dPtrs[vi]); text(w, out, b", i64 "); valueName(w, out, kStep); text(w, out, b"\n");
+            const ld = instruction(w, out, b"load " + st + b", ptr "); valueName(w, out, gep);
+            elemFact(w, out, v.vecTyp, true); text(w, out, b"\n");
+            ctx.uniform1dCache[vi] = emitSplat(w, out, v.elemTyp, ld);
+        } else {
+            ctx.uniform1dCache[vi] = 0;
+        }
+    }
+    const m = ctx.ec.m;
+    for (const g of range(0, ctx.plan.groups)) {
+        // Load current Prefix accumulators from entry allocas (promoted to YMM regs by SROA/mem2reg).
+        for (const li of range(0, ctx.plan.locals.length)) {
+            const lc = ctx.plan.locals[li];
+            if (lc.isPrefix && !lc.isRow) {
+                if (lc.isVarying) {
+                    const ld = instruction(w, out, b"load " + vecIrType(lc.typ) + b", ptr " + ctx.vecSlots[li][g] + b", align 32\n");
+                    ctx.curLocalVec[li] = ld;
+                } else {
+                    const ld = instruction(w, out, b"load " + scalarIrType(lc.typ) + b", ptr " + ctx.uniSlots[li] + b"\n");
+                    ctx.curLocalUni[li] = ld;
+                }
+            }
+        }
+        // Emit straight-line inner body statements for group g.
+        for (const ici of ctx.plan.innerStmts) {
+            const st = m.stmtAst[ici]; const lastInst = m.stmtEnd[ici] - 1;
+            if (kind(w, st) === NODE_BIND) {
+                const li = findOsLocal(ctx.plan.locals, st);
+                const val = emitVecExpr(source, w, out, cache, ctx, m.instB[lastInst], g, true, ivScalar);
+                ctx.curLocalVec[li] = val;
+            } else {
+                const li = findOsLocal(ctx.plan.locals, binding(w, m.instA[lastInst]));
+                const val = emitVecExpr(source, w, out, cache, ctx, m.instB[lastInst], g, true, ivScalar);
+                ctx.curLocalVec[li] = val;
+            }
+        }
+        // Store updated mutated Prefix accumulators back to their entry allocas.
+        for (const li of range(0, ctx.plan.locals.length)) {
+            const lc = ctx.plan.locals[li];
+            if (lc.isPrefix && !lc.isRow && lc.isVarying && lc.mutInInner) {
+                text(w, out, b"  store " + vecIrType(lc.typ) + b" ");
+                valueName(w, out, ctx.curLocalVec[li]);
+                text(w, out, b", ptr " + ctx.vecSlots[li][g] + b", align 32\n");
+            }
+        }
+    }
+}
+
+/** Emits the strip-mined inner `k` loop (65,536-step chunks with R016 poll between chunks; 4x4 transpose when 2D rows present). */
+function emitSimdInnerLoop(
+    source: bytes, w: MutableView<i64>, out: MutableView<u64>, cache: mut MirPlaceCache,
+    ctx: mut OsEmitCtx, kStart: i64, kStop: i64, ivScalar: i64, kSlot: bytes
+): void {
+    const needsTimeout = w[W_ENTRY_MODE] < ENTRY_FREESTANDING && !cannotFault(w, w[W_FUNCTION], 0);
+    text(w, out, b"  store i64 "); valueName(w, out, kStart); text(w, out, b", ptr " + kSlot + b"\n");
+    const chunkHead = nextLabel(w); const chunkDone = nextLabel(w);
+    branch(w, out, chunkHead);
+    label(w, out, chunkHead);
+    const cs = instruction(w, out, b"load i64, ptr " + kSlot + b"\n");
+    let chunkEnd = kStop;
+    if (needsTimeout) {
+        const rem = irSub(w, out, 1, kStop, cs);
+        const fits = binaryInstruction(w, out, 1, rem, constant(w, out, 1, LOOP_VERSION_CHUNK), b"icmp ule");
+        const stepSz = instruction(w, out, b"select i1 "); valueName(w, out, fits);
+        text(w, out, b", i64 "); valueName(w, out, rem); text(w, out, b", i64 65536\n");
+        chunkEnd = irAdd(w, out, 1, cs, stepSz);
+    }
+    let canTranspose = ctx.plan.hasRowKLoad;
+    for (const r of ctx.plan.rows) {
+        if (r.hasKLoad && r.minKOff !== r.maxKOff) { canTranspose = false; }
+    }
+    if (canTranspose) {
+        // 4-step unrolled transpose loop while `u64(chunkEnd - k) >= 4`.
+        const u4Head = nextLabel(w); const u4Body = nextLabel(w); const u4Exit = nextLabel(w);
+        branch(w, out, u4Head);
+        label(w, out, u4Head);
+        const k4 = instruction(w, out, b"load i64, ptr " + kSlot + b"\n");
+        const rem4 = irSub(w, out, 1, chunkEnd, k4);
+        const ok4 = binaryInstruction(w, out, 1, rem4, constant(w, out, 1, 4), b"icmp uge");
+        conditional(w, out, ok4, u4Body, u4Exit);
+        label(w, out, u4Body);
+        // Transpose 4x4 blocks for all rows & groups once per 4-step iteration.
+        let cols: Vec<Vec<Vec<i64>>> = [];
+        for (const ri of range(0, ctx.plan.rows.length)) {
+            let gCols: Vec<Vec<i64>> = [];
+            for (const g of range(0, ctx.plan.groups)) {
+                gCols.push(ctx.plan.rows[ri].hasKLoad ? emitTranspose4x4(w, out, ctx.plan.rows[ri], ctx.rowPtrs[ri], g, k4) : []);
+            }
+            cols.push(gCols);
+        }
+        ctx.useTransposed = true;
+        for (const s of range(0, 4)) {
+            for (const ri of range(0, ctx.plan.rows.length)) {
+                if (ctx.plan.rows[ri].hasKLoad) {
+                    for (const g of range(0, ctx.plan.groups)) {
+                        ctx.transposedCols[ri * ctx.plan.groups + g] = cols[ri][g][s];
+                    }
+                }
+            }
+            const ks = s === 0 ? k4 : binaryInstruction(w, out, 1, k4, constant(w, out, 1, s), b"add nsw");
+            emitInnerStepBody(source, w, out, cache, ctx, ks, ivScalar);
+        }
+        ctx.useTransposed = false;
+        const k4Next = binaryInstruction(w, out, 1, k4, constant(w, out, 1, 4), b"add nsw");
+        text(w, out, b"  store i64 "); valueName(w, out, k4Next); text(w, out, b", ptr " + kSlot + b"\n");
+        branch(w, out, u4Head);
+        label(w, out, u4Exit);
+    }
+    // 1-step cleanup (or main loop when no 2D row loads).
+    const s1Head = nextLabel(w); const s1Body = nextLabel(w); const s1Exit = nextLabel(w);
+    branch(w, out, s1Head);
+    label(w, out, s1Head);
+    const k1 = instruction(w, out, b"load i64, ptr " + kSlot + b"\n");
+    const ok1 = binaryInstruction(w, out, 1, k1, chunkEnd, b"icmp slt");
+    conditional(w, out, ok1, s1Body, s1Exit);
+    label(w, out, s1Body);
+    emitInnerStepBody(source, w, out, cache, ctx, k1, ivScalar);
+    const k1Next = binaryInstruction(w, out, 1, k1, constant(w, out, 1, 1), b"add nsw");
+    text(w, out, b"  store i64 "); valueName(w, out, k1Next); text(w, out, b", ptr " + kSlot + b"\n");
+    branch(w, out, s1Head);
+    label(w, out, s1Exit);
+    if (needsTimeout) {
+        const moreChunks = binaryInstruction(w, out, 1, chunkEnd, kStop, b"icmp slt");
+        const chunkPoll = nextLabel(w);
+        conditional(w, out, moreChunks, chunkPoll, chunkDone);
+        label(w, out, chunkPoll);
+        emitTimeoutCheck(w, out);
+        branch(w, out, chunkHead);
+    } else {
+        branch(w, out, chunkDone);
+    }
+    label(w, out, chunkDone);
+}
+
+/** Emits the `lane = 0 .. VF - 1` Tail loop, materializing every live-out Prefix local (varying & uniform). */
+function emitSimdTailLoop(
+    source: bytes, w: MutableView<i64>, out: MutableView<u64>, m: MirFn, places: mut MirPlaces,
+    ctx: OsEmitCtx, ivVal: i64, forCarry: ResolvedSnap, laneSlot: bytes
+): void {
+    // Copy final `<4 x T>` accumulators into their `[8 x T]` stack transfer slots.
+    for (const li of range(0, ctx.plan.locals.length)) {
+        const lc = ctx.plan.locals[li];
+        if (!lc.isPrefix || lc.isRow || !lc.liveOut || !lc.isVarying) { continue; }
+        const vt = vecIrType(lc.typ); const st = scalarIrType(lc.typ);
+        for (const g of range(0, ctx.plan.groups)) {
+            const v = instruction(w, out, b"load " + vt + b", ptr " + ctx.vecSlots[li][g] + b", align 32\n");
+            if (g === 0) {
+                text(w, out, b"  store " + vt + b" "); valueName(w, out, v);
+                text(w, out, b", ptr " + ctx.outSlots[li] + b", align 32\n");
+            } else {
+                const gep = instruction(w, out, b"getelementptr inbounds " + st + b", ptr " + ctx.outSlots[li] + b", i64 4\n");
+                text(w, out, b"  store " + vt + b" "); valueName(w, out, v);
+                text(w, out, b", ptr "); valueName(w, out, gep); text(w, out, b", align 32\n");
+            }
+        }
+    }
+    text(w, out, b"  store i64 0, ptr " + laneSlot + b"\n");
+    const tHead = nextLabel(w); const tBody = nextLabel(w); const tDone = nextLabel(w);
+    branch(w, out, tHead);
+    label(w, out, tHead);
+    const lane = instruction(w, out, b"load i64, ptr " + laneSlot + b"\n");
+    const more = binaryInstruction(w, out, 1, lane, constant(w, out, 1, ctx.plan.vf), b"icmp slt");
+    conditional(w, out, more, tBody, tDone);
+    label(w, out, tBody);
+    restoreResolved(w, forCarry, tBody);
+    const laneIv = binaryInstruction(w, out, 1, ivVal, lane, b"add nsw");
+    store(w, out, ctx.plan.outerLp.ast, laneIv);
+    // Materialize every live-out Prefix local (both varying and uniform) into its original scalar slot.
+    for (const li of range(0, ctx.plan.locals.length)) {
+        const lc = ctx.plan.locals[li];
+        if (!lc.isPrefix || lc.isRow || !lc.liveOut) { continue; }
+        const st = scalarIrType(lc.typ);
+        if (lc.isVarying) {
+            const gep = instruction(w, out, b"getelementptr inbounds " + st + b", ptr " + ctx.outSlots[li] + b", i64 ");
+            valueName(w, out, lane); text(w, out, b"\n");
+            const val = instruction(w, out, b"load " + st + b", ptr "); valueName(w, out, gep); text(w, out, b"\n");
+            store(w, out, lc.ast, val);
+        } else {
+            const val = instruction(w, out, b"load " + st + b", ptr " + ctx.uniSlots[li] + b"\n");
+            store(w, out, lc.ast, val);
+        }
+    }
+    emitMirRegion(source, w, out, m, places, ctx.plan.outerLp.bodySi, ctx.plan.innerNextCi);
+    if (w[W_IR_TERMINATED] === 0) {
+        const nextLane = binaryInstruction(w, out, 1, lane, constant(w, out, 1, 1), b"add nsw");
+        text(w, out, b"  store i64 "); valueName(w, out, nextLane); text(w, out, b", ptr " + laneSlot + b"\n");
+        branch(w, out, tHead);
+    }
+    label(w, out, tDone);
+}
+
+/** Attempts to emit a lockstep outer-loop SIMD version of outer loop LP.
+ * Returns `{ fired: true, scalarLbl, doneLbl }` when emitted: `scalarLbl` handles guard failure,
+ * ragged-row bailout, and `< VF` remainder; `doneLbl` is jumped to directly on exact multiples of VF. */
+export function tryEmitOuterSimdFor(
+    source: bytes, w: MutableView<i64>, out: MutableView<u64>, m: MirFn, places: mut MirPlaces,
+    block: i64, lp: MirLoop, start: i64, stop: i64, forCarry: ResolvedSnap
+): OuterSimdResult {
+    let _blk = block;
+    const plan = analyzeOuterSimdLoop(source, w, m, places, lp);
+    if (!plan.ok) { return noResult(); }
+    const ec = mirEmit(m, places);
+    const idBase = nextLabel(w);
+    const kSlot = b"%osk" + utf8(`${idBase}`);
+    const laneSlot = b"%osl" + utf8(`${idBase}`);
+    if (!entryLines(w, out, b"  " + kSlot + b" = alloca i64\n  " + laneSlot + b" = alloca i64\n")) { return noResult(); }
+    // Allocate entry-block vector / transfer / uniform slots for Prefix locals.
+    let vecSlots: Vec<Vec<bytes>> = []; let outSlots: Vec<bytes> = []; let uniSlots: Vec<bytes> = [];
+    for (const li of range(0, plan.locals.length)) {
+        const lc = plan.locals[li];
+        let gs: Vec<bytes> = []; let os: bytes = b""; let us: bytes = b"";
+        if (lc.isPrefix && !lc.isRow) {
+            if (lc.isVarying) {
+                for (const g of range(0, plan.groups)) {
+                    const nm = b"%osv" + utf8(`${idBase}`) + b"_" + utf8(`${li}`) + b"_" + utf8(`${g}`);
+                    if (!entryLines(w, out, b"  " + nm + b" = alloca " + vecIrType(lc.typ) + b", align 32\n")) { return noResult(); }
+                    gs.push(nm);
+                }
+                if (lc.liveOut) {
+                    os = b"%oso" + utf8(`${idBase}`) + b"_" + utf8(`${li}`);
+                    if (!entryLines(w, out, b"  " + os + b" = alloca [8 x " + scalarIrType(lc.typ) + b"], align 32\n")) { return noResult(); }
+                }
+            } else {
+                us = b"%osu" + utf8(`${idBase}`) + b"_" + utf8(`${li}`);
+                if (!entryLines(w, out, b"  " + us + b" = alloca " + scalarIrType(lc.typ) + b"\n")) { return noResult(); }
+            }
+        }
+        vecSlots.push(gs); outSlots.push(os); uniSlots.push(us);
+    }
+    const scalarLbl = nextLabel(w); const doneLbl = nextLabel(w);
+    let vec1dPtrs: Vec<i64> = []; let rowMatPtrs: Vec<i64> = []; let writePtrI64s: Vec<i64> = [];
+    const bounds = emitPreLoopGuards(source, w, out, ec, plan, start, stop, scalarLbl, vec1dPtrs, rowMatPtrs, writePtrI64s);
+    const savedHoisted = w[W_HOISTED];
+    hoistCachedHeaders(source, w, out, ec, lp, 0);
+    // Overflow-free latch limit: `limitVec = stop - VF` (safe because `start < stop && u64(stop - start) >= VF`).
+    const limitVec = irSub(w, out, 1, stop, constant(w, out, 1, plan.vf));
+    const outerHead = nextLabel(w);
+    branch(w, out, outerHead);
+    label(w, out, outerHead);
+    const ivVal = load(w, out, lp.ast);
+    const rowPtrs = emitGroupRowSetup(w, out, plan, ivVal, bounds.kStart, bounds.kStop, scalarLbl, rowMatPtrs, writePtrI64s);
+    let ivVecs: Vec<i64> = [];
+    for (const g of range(0, plan.groups)) { ivVecs.push(emitIvVec(w, out, ivVal, g * 4)); }
+    let tCols: Vec<i64> = [];
+    for (const _ of range(0, plan.rows.length * plan.groups)) { tCols.push(0); }
+    let uCache: Vec<i64> = []; for (const _ of range(0, plan.vecs1d.length)) { uCache.push(0); }
+    let curV: Vec<i64> = []; let curU: Vec<i64> = [];
+    for (const _ of range(0, plan.locals.length)) { curV.push(0); curU.push(0); }
+    let ctx: OsEmitCtx = {
+        plan, ec, vecSlots, outSlots, uniSlots, vec1dPtrs, rowPtrs, ivVecs, kVal: 0, kVec: 0,
+        transposedCols: tCols, useTransposed: false, uniform1dCache: uCache, curLocalVec: curV, curLocalUni: curU
+    };
+    // Emit Prefix statements: uniform scalars once, varying vectors for each group g.
+    for (const pci of plan.prefixStmts) {
+        const st = m.stmtAst[pci]; const lastInst = m.stmtEnd[pci] - 1;
+        const li = findOsLocal(plan.locals, kind(w, st) === NODE_BIND ? st : binding(w, m.instA[lastInst]));
+        const lc = plan.locals[li];
+        if (lc.isRow) { continue; }
+        if (!lc.isVarying) {
+            const sv = emitMirVal(source, w, out, ec, m.instB[lastInst]);
+            ctx.curLocalUni[li] = sv;
+            store(w, out, lc.ast, sv);
+            text(w, out, b"  store " + scalarIrType(lc.typ) + b" "); valueName(w, out, sv);
+            text(w, out, b", ptr " + uniSlots[li] + b"\n");
+        } else {
+            for (const g of range(0, plan.groups)) {
+                const vv = emitVecExpr(source, w, out, places.cache, ctx, m.instB[lastInst], g, false, ivVal);
+                ctx.curLocalVec[li] = vv;
+                text(w, out, b"  store " + vecIrType(lc.typ) + b" "); valueName(w, out, vv);
+                text(w, out, b", ptr " + vecSlots[li][g] + b", align 32\n");
+            }
+        }
+    }
+    emitSimdInnerLoop(source, w, out, places.cache, ctx, bounds.kStart, bounds.kStop, ivVal, kSlot);
+    emitSimdTailLoop(source, w, out, m, places, ctx, ivVal, forCarry, laneSlot);
+    const nextIv = binaryInstruction(w, out, 1, ivVal, constant(w, out, 1, plan.vf), b"add nsw");
+    store(w, out, lp.ast, nextIv);
+    const elapsed = irSub(w, out, 1, nextIv, start);
+    emitStridedTimeoutCheck(w, out, elapsed, 1023);
+    const moreVec = binaryInstruction(w, out, 1, nextIv, limitVec, b"icmp sle");
+    const checkRem = nextLabel(w);
+    conditional(w, out, moreVec, outerHead, checkRem);
+    label(w, out, checkRem);
+    const hasRem = binaryInstruction(w, out, 1, nextIv, stop, b"icmp slt");
+    conditional(w, out, hasRem, scalarLbl, doneLbl);
+    w[W_HOISTED] = savedHoisted;
+    w[W_LOOPED] = 1;
+    return { fired: true, scalarLbl, doneLbl };
+}
