@@ -36,7 +36,7 @@ Each lab is a complete walkthrough that you can run.
 | Compare Vok with C, Rust, Goose and Cypra on 50 programs | [LangArena results](guides/langarena.md) |
 | Model and access application data | [Models and policies](guides/model.md), [data access and external databases](guides/data-access.md) |
 | Run and operate the VokDB server | [VokDB server guide](guides/vokdb-server.md) |
-| Update to Vok 0.6.0 | [what can break, and how to find it](guides/update-0-6-0.md) |
+| Update from Vok 0.5 to 0.6 | [what can break, and how to find it](guides/update-0-6-0.md) |
 | Use GPUs, sensors and other devices | [Hardware and devices](guides/hardware.md) |
 | Use another language's libraries | [JavaScript, TypeScript and Python](guides/javascript-python.md), [C and C++](guides/c-cpp.md) |
 | Choose models, parts and an engine for 32 GB of VRAM and 64 GB of RAM | [Local AI on 32 GB of VRAM](guides/local-ai-32gb.md) |

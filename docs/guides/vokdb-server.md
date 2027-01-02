@@ -467,7 +467,7 @@ A restore to a point in time needs two things:
 
    The command prints the time of the last commit that it replayed. Without `--until`, it replays all of the log. It exits with 3 when the
    logs hold no commit after the time you gave: the folder is good up to the printed commit, but look for newer log files before you use it.
-   In 0.5.2 and earlier a restore could stop, with status 0, at the first load of many rows: compare the printed time.
+   Compare the printed time before switching traffic.
 
 4. Keep the damaged folder and the old archive. Start the server on the restored folder, with a
    new archive:
