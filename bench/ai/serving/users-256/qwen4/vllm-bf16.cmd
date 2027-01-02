@@ -1,0 +1,1 @@
+vllm serve <path-to-Qwen4-35B-A3B-NVFP4> --host 127.0.0.1 --port 8000 --max-model-len 4096 --max-num-seqs 150 --kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a16":"humming"}}' --language-model-only --gpu-memory-utilization 0.97

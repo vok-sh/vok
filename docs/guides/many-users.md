@@ -1,6 +1,6 @@
 # Many Users or Agents at Once on One GPU
 
-Vok is one general engine — a single program file with no Python runtime — for running many models (text, pictures, video, and voice) across many GPUs, built on its own compiler and GPU code. This page documents our 64, 128, and 256 concurrent user measurements on one RTX 5090 (`Muse-Glimmer-1.5-30B`), where **vLLM wins at every concurrency**, alongside our 32-user measurements on 24 GB GPUs, exact commands for every engine, what vLLM needs on a clean Ubuntu machine, and when to choose vLLM versus Vok.
+Vok is one general engine — a single program file with no Python runtime — for running many models (text, pictures, video, and voice) across many GPUs, built on its own compiler and GPU code. This page documents our 64, 128, and 256 concurrent user measurements on one RTX 5090: on `Muse-Glimmer-1.5-30B` **vLLM wins at every concurrency**, on `Qwen4-35B-A3B` **Vok wins at every concurrency**, alongside our 32-user measurements on 24 GB GPUs, exact commands for every engine, what vLLM needs on a clean Ubuntu machine, and when to choose vLLM versus Vok.
 
 For single-user latency and model-specific setup, see [Muse-Glimmer-1.5-30B on One GPU](muse-glimmer.md) and [Local AI on a 32 GB GPU](local-ai-32gb.md).
 
@@ -8,7 +8,7 @@ For single-user latency and model-specific setup, see [Muse-Glimmer-1.5-30B on O
 
 ## 1. Who wrote this and where others win
 
-This guide is written and measured by the Vok team. On a single 32 GB RTX 5090 at high concurrency, **vLLM is faster than Vok**:
+This guide is written and measured by the Vok team. On a single 32 GB RTX 5090 at high concurrency, **vLLM is faster than Vok on Muse-Glimmer, and Vok is faster on Qwen4-35B-A3B** ([table](#qwen4-35b-a3b-on-one-rtx-5090)):
 
 - **vLLM nightly (`0.36.0rc1.dev1284`, BF16 KV, `humming` NVFP4 linear backend) wins at 64, 128, and 256 concurrent users on RTX 5090 (`Muse-Glimmer-1.5-30B`, 2027-01-02).** Medians of three rounds: **2,354 tok/s** at 64 users, **2,927 tok/s** at 128 and **3,265 tok/s** at 256, which is 7% to 9% more than Vok 0.6.8 (8-bit KV: 2,156, 2,679 and 3,044), with 0 errors on both sides.
 - **Basalt 0.12.0 leads at low concurrency on RTX 5090.** On `Qwen4-35B-A3B` (2026-12-31, 3-run medians), Basalt leads at 1 user (693 vs 588 tok/s) and 4 users (1,198 vs 993 tok/s); at 8 users they are tied (1,681 vs 1,677 tok/s). On 2027-01-01 (`parallel-32x/all`), Basalt 0.12.0 was level with Vok at 32 users on RTX 5090 (3,423 vs 3,416 tok/s). On `Muse-Glimmer-1.5-30B` (2026-12-31), Basalt also leads at 1 user (271–664 vs 218–598 tok/s) and 4 users (746 vs 631 tok/s).
@@ -16,7 +16,7 @@ This guide is written and measured by the Vok team. On a single 32 GB RTX 5090 a
 
 ### When to choose vLLM, and when Vok still makes sense
 
-- **Choose vLLM** when you run Linux on a 32 GB+ NVIDIA GPU, serve 64 to 256+ concurrent users, and want the highest throughput and lowest first-token latency.
+- **Choose vLLM** when you run Linux on a 32 GB+ NVIDIA GPU, serve 64 to 256+ concurrent users of a model such as Muse-Glimmer, and want the highest throughput and lowest first-token latency.
 - **Choose Vok** when you want:
   - **One program file with no Python runtime** (`curl | sh`, no venv, no `gcc`, no `python3-dev`, no `nvcc` CUDA toolkit).
   - **Fast 1-command startup:** 11 seconds ready for `Muse-Glimmer-1.5-30B` on RTX 5090 vs 46.4 seconds for vLLM.
@@ -45,6 +45,20 @@ This guide is written and measured by the Vok team. On a single 32 GB RTX 5090 a
 | **Seppia (`auto`)** | 722 (19.68 s) | 696 (22.98 s) | 651 (27.01 s) | 0 errors at 64; answers 96 of 128 and 96 of 256 (HTTP 503) |
 | **vLLM nightly (`--kv-cache-dtype fp8`)** | Failed on startup | Failed on startup | Failed on startup | Needs `nvcc` (`CUDA_HOME=/usr/local/cuda`) |
 
+
+### Qwen4-35B-A3B on one RTX 5090
+
+64, 128, and 256 coding prompts at once, NVFP4 4-bit, 2027-01-02, `temperature = 0`, `max_tokens = 420`, `4096` context, no drafter. Medians of three rounds, 0 errors on both sides. Every round and the three commands are in [`bench/ai/serving/users-256/qwen4/`](../../bench/ai/serving/users-256/qwen4/).
+
+| Engine | 64 users (tok/s · TTFT p50) | 128 users (tok/s · TTFT p50) | 256 users (tok/s · TTFT p50) |
+| --- | --- | --- | --- |
+| **Vok `0.6.8` (8-bit KV)** | **2,747** (2.52 s) | **3,078** (5.49 s) | 3,058 (11.24 s) |
+| **Vok `0.6.8` (4-bit KV)** | 2,679 (3.00 s) | 3,059 (6.00 s) | **3,099** (12.05 s) |
+| **vLLM nightly `0.36.0rc1.dev1284` (BF16 KV, text only, prefix cache)** | 1,994 (2.34 s) | 1,978 (10.72 s) | 2,073 (27.84 s) |
+
+**Why the order changes.** Qwen4-35B-A3B keeps a recurrent state for each chat beside its KV cache. vLLM pads its cache blocks to 1,088 tokens for this model, so only 38 of these short chats fit in 32 GB at the same time, and the others wait. Vok had all 128 writing at once. At 64 users vLLM gives its median first word slightly sooner.
+
+We tried four vLLM settings at 64 and 128 users (prefix cache on and off, BF16 and FP8 KV, a larger token batch) and raced the fastest. vLLM ran with `--max-num-seqs 150`, which its memory never reached. A GPU with more memory, or a later vLLM, can change this result.
 
 ### 32 concurrent users across RTX 5090, RTX 4090, and RTX 3090 (`Qwen4-35B-A3B`, 4-bit, 3-round medians, 0 errors)
 
