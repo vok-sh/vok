@@ -30,9 +30,9 @@ One user. Speeds are tokens per second for chat / prose / code.
 | | | Vok, development build¹ [(E)](#commands) | 27 GiB VRAM, 26 GiB RAM | [78](https://bench.vok.sh/runs/run-01a2caadbf0a72f389e2) / [112](https://bench.vok.sh/runs/run-01a2caadbf0c27e519b8) / [96](https://bench.vok.sh/runs/run-01a2caadbf0e83a9d48d) | 354 ms | 8.2 s |
 | | | llama.cpp b13850 [(F)](#commands) | 30 GiB VRAM, the rest in RAM | [68](https://bench.vok.sh/runs/run-01a2cafb3223249978ad) / [59](https://bench.vok.sh/runs/run-01a2cafb3225b44c073a) (72 without drafter) / [73](https://bench.vok.sh/runs/run-01a2cafb3228d89dabad) | 465 ms | 27 s |
 
-¹ A build made between 0.6.6 and 0.6.7. Install Vok 0.6.7 or later: 0.6.6 answers Muse requests that begin alike one at a time. In our release test, 0.6.7 gave 1,945 tok/s for Muse with 32 users on another RTX 5090.
+¹ A development build made between 0.6.6 and 0.6.7. Install the current release.
 
-² Three rounds on 2026-12-31 on the 5090 of [Many agents at once](#many-agents-at-once), using Basalt's best measured setting at each user count (`--spec 16` at 1–4 users; `--max-running 64 --spec 0` at 32 users). These runs are not on VokBench yet, so they have no links.
+² Three rounds on 2026-12-31 on the 600 W RTX 5090 measured in [Muse-Glimmer-1.5-30B on RTX 5090](./muse-glimmer.md), using Basalt's best measured setting at each user count (`--spec 16` at 1–4 users; `--max-running 64 --spec 0` at 32 users). These runs are not on VokBench yet, so they have no links.
 
 **Not measured by us.** These are the numbers of [Magnitude's makers](https://magnitude.dev/benchmarks) for their own engine on a 5090 with 64 GB and a PCIe 5.0 SSD, read on 2026-12-31. The last column is `20,000 / prompt reading`, rounded to seconds:
 
@@ -150,18 +150,10 @@ We leave out prices. They change faster than this page.
 
 ## Many agents at once
 
-One user is not the whole picture if several agents query the same server at once. On another RTX 5090 computer (600 W power limit), with **Muse-Glimmer-1.5-30B** (4-bit, 32K context, DFlash 2 drafter) serving 32 concurrent users:
+One user is not the whole picture if several agents query the same server at once.
 
-| Engine | Throughput (32 users) | Date |
-| --- | ---: | --- |
-| Vok, development build¹ | [1,927 tok/s](https://bench.vok.sh/runs/run-01a2ca7e8e22fb7d7c5f) | 2026-12-31 |
-| Basalt 0.12.0 | 1,816 tok/s² | 2026-12-31 |
-| vLLM 0.35.0 | [1,065 tok/s](https://bench.vok.sh/runs/run-01a28f83e1c80ae8c9af) | 2026-12-19 |
-| llama.cpp b13522 | [425 tok/s](https://bench.vok.sh/runs/run-01a28f6cb301119a9dc4) | 2026-12-19 |
-
-The lead over Basalt is 6% with 32 users (1,927 against 1,816, with Basalt at 64 slots and speculation off). With 4 users Basalt is faster: 746 tok/s against 631. Its 0.10.0 gave [1,166](https://bench.vok.sh/runs/run-01a29959379e19bbfb38) with 32 users ten days earlier, so check the newest versions yourself. The vLLM and llama.cpp runs are older, and newer versions of them can be faster too.
-
-For 32 to 256 concurrent users across RTX 3090, RTX 4090, and RTX 5090 — including the 2027-01-01 24 GB 32-user runs (Vok 0.6.8 pre-release: 1,849 tok/s on RTX 4090, 1,347 tok/s on RTX 3090), slot/KV sizing, and every engine's exact command — see [Many Users or Agents at Once on One GPU](./many-users.md).
+- For **4 to 32 concurrent agents** on `Muse-Glimmer-1.5-30B` on one RTX 5090 (including Basalt, vLLM, and llama.cpp side by side, plus answer quality across 6,481 questions), see [Muse-Glimmer-1.5-30B on one RTX 5090](./muse-glimmer.md).
+- For **32 to 256 concurrent users** across RTX 3090, RTX 4090, and RTX 5090 (including the 2027-01-02 high-concurrency runs, slot/KV sizing, and every engine's exact command), see [Many Users or Agents at Once on One GPU](./many-users.md).
 
 ## Agents: the sandbox
 
@@ -200,7 +192,7 @@ bwrap --unshare-all --die-with-parent --new-session --clearenv --setenv PATH /us
 
 It lists your project, and the `touch` fails: `Read-only file system`.
 
-<!-- vok-agent-sandbox: place for the sandbox of Vok's own agent, when a release has it working. -->
+For Vok's built-in bubblewrap workspace sandbox (`vok agent mcp --sandbox`), see [Coding agent](./agent.md).
 
 ## Commands
 

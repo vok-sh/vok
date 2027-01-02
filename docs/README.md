@@ -42,6 +42,7 @@ Each lab is a complete walkthrough that you can run.
 | Choose models, parts and an engine for 32 GB of VRAM and 64 GB of RAM | [Local AI on 32 GB of VRAM](guides/local-ai-32gb.md) |
 | Run Muse-Glimmer-1.5-30B on one RTX 5090, for one user or 32 agents | [Muse-Glimmer-1.5-30B on one RTX 5090](guides/muse-glimmer.md) |
 | Serve 32 to 256 concurrent users or agents on one RTX 3090, 4090, or 5090 | [Many users or agents at once on one GPU](guides/many-users.md) |
+| Compare Vok's native speed against C, Rust, Goose and Cypra | [LangArena (50 programs)](guides/langarena.md) |
 | Run AI models locally | [GPU commands and benchmarks](https://vok.sh/inference), [Language model guide](https://vok.sh/docs/platform/llm), [Image, video & media guide](guides/ai-media.md) |
 
 ## Internals

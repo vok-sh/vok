@@ -169,11 +169,7 @@ crwl http://127.0.0.1:18080/0000.html -o markdown
 
 ## Which GPUs, systems, and models work
 
-Scraping runs on CPU only and needs no GPU. For the full Vok engine (from [`docs/guides/hardware.md`](./hardware.md) and [`README.md`](https://github.com/vok-sh/vok/blob/main/README.md)):
-
-- **Systems:** Linux (x86-64 and ARM64), macOS (Apple Silicon M1–M5), Windows x64. Intel Arc and Windows on ARM are not supported yet; Alpine Linux and Intel Macs run on CPU only.
-- **GPUs (for local AI serving alongside scraping):** NVIDIA CUDA (GTX 10 and newer; low-precision tensor-core paths from `sm_80` / RTX 30 onward), AMD ROCm / HIP (RX 6000, 7000, 9000, Strix Halo, Instinct), and Apple Metal. Measured by us on RTX 5090, RTX 4090, RTX PRO 6000, H100, and Strix Halo.
-- **Models:** Local LLMs (`vok serve`) plus **25+ native multimodal model families** (`vok ai` for image, edit, video with sound, 3D, and voice) in one binary without Python.
+Scraping runs on CPU only and needs no GPU. For supported operating systems, GPUs (NVIDIA CUDA, AMD ROCm/HIP, Apple Metal), and native model families, see [Hardware and devices](./hardware.md) and [`README.md`](../../README.md).
 
 ---
 

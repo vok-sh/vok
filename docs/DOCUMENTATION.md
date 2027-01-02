@@ -36,13 +36,22 @@ The same rule is never copied between roles. A page may explain a concept briefl
 | Debugging | [`guides/debugging.md`](guides/debugging.md) | [`internals/tools.md`](internals/tools.md#debugger) |
 | Packages and registries | [`guides/packages.md`](guides/packages.md) | [`reference/settings.md`](reference/settings.md) |
 | VHTML syntax | [`reference/vhtml.md`](reference/vhtml.md) | [`guides/app.md`](guides/app.md), [`internals/app.md`](internals/app.md) |
-| Web application workflow | [`guides/app.md`](guides/app.md) | [`internals/app.md`](internals/app.md) |
+| Web application workflow | [`guides/app.md`](guides/app.md) | [`guides/app-routing.md`](guides/app-routing.md), [`guides/app-forms.md`](guides/app-forms.md), [`guides/app-live.md`](guides/app-live.md), [`guides/app-access.md`](guides/app-access.md), [`guides/app-deploy.md`](guides/app-deploy.md), [`internals/app.md`](internals/app.md) |
+| Web app routing, forms, live views, access and deployment | [`guides/app-routing.md`](guides/app-routing.md), [`guides/app-forms.md`](guides/app-forms.md), [`guides/app-live.md`](guides/app-live.md), [`guides/app-access.md`](guides/app-access.md), [`guides/app-deploy.md`](guides/app-deploy.md) | [`guides/app.md`](guides/app.md), [`reference/vhtml.md`](reference/vhtml.md) |
+| Web app content, social, sign-in and admission | [`guides/content.md`](guides/content.md), [`guides/social.md`](guides/social.md), [`guides/auth.md`](guides/auth.md), [`guides/admission.md`](guides/admission.md) | [`guides/app.md`](guides/app.md), [`guides/model.md`](guides/model.md) |
+| Walkthrough lab (todo application) | [`labs/todo-app.md`](labs/todo-app.md) | [`learning.md`](learning.md), [`guides/app.md`](guides/app.md) |
 | Desktop windows and terminal UIs | [`guides/desktop-and-tui.md`](guides/desktop-and-tui.md) | [`guides/app.md`](guides/app.md), [`internals/system.md`](internals/system.md) |
 | Built-in formats, 3D and network protocols | [`guides/formats-and-protocols.md`](guides/formats-and-protocols.md) | [`sdk/README.md`](https://github.com/vok-sh/vok/blob/main/sdk/README.md), [`guides/command-line.md`](guides/command-line.md) |
+| Docs site to Markdown scraping | [`guides/scrape.md`](guides/scrape.md) | `browser/markdown.vok`, `examples/scrape/main.vok` |
 | Localization of pages | [`guides/app.md`](guides/app.md) (procedure), [`reference/vhtml.md`](reference/vhtml.md) (syntax) | [`internals/localization.md`](internals/localization.md) |
 | Screen design: parts, tokens, themes | [`guides/design.md`](guides/design.md) | [`app/components/README.md`](https://github.com/vok-sh/vok/blob/main/app/components/README.md), [`reference/vhtml.md`](reference/vhtml.md) |
 | Data model and policy | [`guides/model.md`](guides/model.md) | [`guides/data-access.md`](guides/data-access.md) |
 | The VokDB server | [`guides/vokdb-server.md`](guides/vokdb-server.md) | [`internals/database.md`](internals/database.md), [`internals/sql-ml.md`](internals/sql-ml.md) |
+| Updating from Vok 0.5 to 0.6 | [`guides/update-0-6-0.md`](guides/update-0-6-0.md) | [`reference/typescript.md`](reference/typescript.md) |
+| Hardware, GPUs and devices | [`guides/hardware.md`](guides/hardware.md) | [`production.md`](production.md) |
+| JavaScript, TypeScript, Python, C and C++ interop | [`guides/javascript-python.md`](guides/javascript-python.md), [`guides/c-cpp.md`](guides/c-cpp.md) | [`internals/vm.md`](internals/vm.md), [`reference/typescript.md`](reference/typescript.md) |
+| Local AI: 32 GB VRAM, Muse-Glimmer, multi-user serving, media | [`guides/local-ai-32gb.md`](guides/local-ai-32gb.md), [`guides/muse-glimmer.md`](guides/muse-glimmer.md), [`guides/many-users.md`](guides/many-users.md), [`guides/ai-media.md`](guides/ai-media.md) | [`guides/hardware.md`](guides/hardware.md), [`internals/ai-protocols.md`](internals/ai-protocols.md) |
+| LangArena 50-program native comparison | [`guides/langarena.md`](guides/langarena.md) | [`operations/benchmarks.md`](operations/benchmarks.md), `bench/compiler/langarena/README.md` |
 | AI model files, APIs and profiling | [`internals/ai-protocols.md`](internals/ai-protocols.md) | [`internals/ai-profiling.md`](internals/ai-profiling.md) |
 | Platform concepts and repository structure | [`internals/platform.md`](internals/platform.md), [`internals/repository.md`](internals/repository.md) | [`internals/tools.md`](internals/tools.md) |
 | Runtime and system contracts | [`internals/runtime.md`](internals/runtime.md), [`internals/system.md`](internals/system.md) | [`reference/settings.md`](reference/settings.md) |

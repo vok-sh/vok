@@ -1,9 +1,9 @@
 ---
-description: Run Muse-Glimmer-1.5-30B on one RTX 5090 with Vok 0.6.7, from first install and browser chat to serving 32 coding agents at once, with measured speeds, quality scores, and exact commands.
+description: Run Muse-Glimmer-1.5-30B on one RTX 5090 with Vok, from first install and browser chat to serving 32 coding agents at once, with measured speeds, quality scores, and exact commands.
 ---
 # Run Muse-Glimmer-1.5-30B on one RTX 5090
 
-**Who wrote this:** we make [Vok](https://github.com/vok-sh/vok), one of the engines in the tables below. Where another engine is faster, where Vok 0.6.7 is slower than 0.6.6, or where Vok scores lower on quality, we say so.
+**Who wrote this:** we make [Vok](https://github.com/vok-sh/vok), one of the engines in the tables below. Where another engine is faster or where Vok scores lower on quality, we say so.
 
 **Who should use this:** for one user, Basalt 0.12.0 is faster across chat, prose, code, and JSON. From 8 users upward, Vok leads.
 
@@ -29,7 +29,7 @@ After the Linux or macOS install finishes, open a new terminal or reload your sh
 $env:VOK_INSTALL_PROFILE='ai'; irm https://vok.sh/install.ps1 | iex
 ```
 
-Check that Vok sees your RTX 5090 and driver (`vok doctor` prints your NVIDIA card and driver version in 0.6.7):
+Check that Vok sees your RTX 5090 and driver (`vok doctor` prints your NVIDIA card and driver version):
 
 ```sh
 vok doctor
@@ -76,8 +76,6 @@ Replace `claude` with the tool you use. `--write` writes that tool's configurati
 - **Text only:** the vision tower and projector are omitted, so it does not read images.
 - **Format:** Vok FP4 linear weights with an FP8 output head. Vok runs it directly with no local conversion step. Other engines (`llama.cpp`, `vLLM`, `SGLang`, `transformers`) do not load this file format.
 - **License:** weights use Apache-2.0 with the Muse Glimmer Usage Policy; the Vok runtime uses Apache-2.0.
-
-**Use Vok 0.6.7 or later for multiple users.** In Vok 0.6.6, concurrent requests that started with the same short prefix (up to 384 tokens, such as a shared system prompt) could wait behind one another for up to 60 seconds each when the DFlash 2 drafter was on. Vok 0.6.7 fixes that wait so concurrent requests run together.
 
 ## Many agents at once
 
@@ -169,8 +167,6 @@ With 4 users, Basalt 0.12.0 is faster than Vok (746 vs 631). From 8 users upward
 **Numbers with no public VokBench run yet (and exact server commands):**
 
 - **Basalt 0.12.0 (tables above):** medians of 3 local runs (`jesdga/Muse-Glimmer-1.5-Basalt`), taking the fastest measured setting at each user count — `basalt serve Muse-Glimmer-1.5-30B-NVFP4.basalt --kv int8 --max-context 32768 --host 127.0.0.1 --port 8000` with `--max-running 64 --spec 16` at 1 and 4 users (746 at 4), `--max-running 32 --spec 16` at 8 users (981), and `--max-running 64 --spec 0` from 16 users upward (4/8/16/32/64 = 375/689/1,209/1,816/2,043; see the [VokBench Muse-Glimmer guide](https://bench.vok.sh/guides/run-muse-glimmer-1.5-30b-locally)).
-- **Vok 0.6.6 medians (comparison with 0.6.7):** 32 users 221 tok/s, 1-user prose 191, code 413, JSON 628 tok/s (so 0.6.7 is faster on 32 users, prose, and code, but slower on 1-user JSON at 598 tok/s), run with `vok serve vok-sh/Muse-Glimmer-1.5-30B-Vok --device gpu:0 --host 127.0.0.1 --port 8000 --slots 32 --context 32768 --kv 8`.
-- **7,200-token prompt wait under full load:** with many short requests running, a prompt of about 7,200 tokens waited 6 to 7 s for its first word in 0.6.7 vs 3 to 4 s in 0.6.6 (while short requests dropped from ~3 s to ~1 s), run with `vok serve vok-sh/Muse-Glimmer-1.5-30B-Vok --device gpu:0 --host 127.0.0.1 --port 8000 --slots 32 --context 65536 --kv 8`.
 
 ## Answer quality
 
@@ -195,8 +191,7 @@ At 32 users, Vok default trails Basalt 0.12.0 by 0.56 points (exact McNemar `p =
 
 ## Trade-offs and current limits
 
-- **One-user JSON is slower than in 0.6.6:** it dropped from 628 tok/s in 0.6.6 to 598 tok/s in 0.6.7.
-- **Long prompts wait longer under full load:** a 7,200-token prompt waited 6 to 7 s in 0.6.7 vs 3 to 4 s in 0.6.6, while short requests dropped from ~3 s to ~1 s.
+- **Long prompts wait longer under full load:** with many short requests running concurrently at 32 slots (`--context 65536 --kv 8`), a 7,200-token prompt waited 6 to 7 s for its first token while short requests waited ~1 s (measured in Vok 0.6.7 pre-release, 2026-12-31).
 - **Outputs can shift across versions and batch sizes:** the same prompt at `temperature=0` can pick a different tied token across releases or batch sizes. Pass `--exact --kv 16 --drafts 0` for a strict FP32 reference mode.
 - **Text only:** this package omits the vision tower and does not read images.
 

@@ -114,11 +114,7 @@ See [`bench/compiler/langarena/README.md`](https://github.com/vok-sh/vok/blob/ma
 
 ## Which GPUs, systems, and models work
 
-From [`docs/guides/hardware.md`](./hardware.md) and [`README.md`](https://github.com/vok-sh/vok/blob/main/README.md) for the released version:
-
-- **Systems:** Linux (x86-64 and ARM64), macOS (Apple Silicon M1–M5), Windows x64. Intel Arc and Windows on ARM are not supported yet; Alpine Linux and Intel Macs run on CPU only.
-- **GPUs:** NVIDIA CUDA (GTX 10 and newer; tensor-core low-precision paths from `sm_80` / RTX 30 onward), AMD ROCm / HIP (RX 6000, 7000, 9000, Strix Halo, Instinct), and Apple Metal. Measured by us on RTX 5090, RTX 4090, RTX PRO 6000, H100, and Strix Halo.
-- **Models:** Local LLMs (`vok serve`) plus **25+ native multimodal model families** (`vok ai` for image, edit, video with sound, 3D, and voice) in one binary with no Python.
+LangArena runs on CPU only. For supported operating systems, GPUs (NVIDIA CUDA, AMD ROCm/HIP, Apple Metal), and native model families, see [Hardware and devices](./hardware.md) and [`README.md`](../../README.md).
 
 ---
 
@@ -128,7 +124,6 @@ From [`docs/guides/hardware.md`](./hardware.md) and [`README.md`](https://github
 - **Linked-object parity:** `game_of_life.vok`, `maze.vok`, `neural_net.vok`, and `binarytrees.vok` allocate linked objects to match the LangArena reference.
 - **Library-dominated rows:** JSON, Base64, CSV, and regex rows measure libraries as much as compilers.
 - **Threading & scale:** `matmul-t16` runs 16 threads on a 12-core (24-thread) CPU. Small benchmark programs do not measure compile time, multi-day memory behavior, or large-codebase scaling.
-- **Unmeasured rival:** Cypra (`kostya/LangArena` PR #45) has not been measured yet.
 
 ---
 

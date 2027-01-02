@@ -67,8 +67,8 @@ We tried four vLLM settings at 64 and 128 users (prefix cache on and off, BF16 a
 
 | GPU (VRAM) | Date | Vok (total tok/s / TTFT p50) | Basalt 0.12.0 | Seppia 0.8.7 | llama.cpp | vLLM 0.36.0 |
 | --- | --- | --- | --- | --- | --- | --- |
-| **RTX 5090** (32 GB) | 2026-12-31 | **3,582** (`0.6.7`, 8-bit KV) | 3,408 | 2,183 | 1,176 (`b13852`) | — |
 | **RTX 5090** (32 GB) | 2027-01-01 | 3,416 (`0.6.8` pre-rel, `parallel-32x/all`) | **3,423** | — | — | — |
+| **RTX 5090** (32 GB) | 2026-12-31 | **3,582** (`0.6.7`, 8-bit KV) | 3,408 | 2,183 | 1,176 (`b13852`) | — |
 | **RTX 4090** (24 GB) | 2027-01-01 | **1,849** / 206 ms (`0.6.8` pre-rel, 4-bit KV) | Unsupported (`sm_120` only) | 1,620 / 201 ms | 609 / 4,506 ms (`b13879`) | OOM on startup |
 | **RTX 3090** (24 GB) | 2027-01-01 | **1,347** / 109 ms (`0.6.8` pre-rel, 4-bit KV) | Unsupported (`sm_120` only) | 1,261 / 228 ms | 514 (`b13879`) | OOM on startup |
 
@@ -216,20 +216,14 @@ When 32 to 256 users generate tokens together on one GPU, throughput depends on 
 
 ## 6. Which GPUs, systems and models work
 
-From [Hardware Support](hardware.md) and the released model catalog ([`ai/llm/models/entries.vok`](https://github.com/vok-sh/vok/blob/main/ai/llm/models/entries.vok)):
+For full GPU and operating-system support (NVIDIA CUDA, AMD ROCm/HIP, Apple Metal, CPU), see [Hardware and devices](hardware.md).
 
-- **GPUs and systems:**
-  - **NVIDIA CUDA (`sm_80+`):** RTX 3090, RTX 4090, RTX 5090, A100, L40S, H100, H200, B200 on Linux and Windows.
-  - **AMD ROCm / HIP:** RDNA 3/4 and CDNA 2/3 GPUs on Linux.
-  - **Apple Silicon (Metal):** M1–M4 unified memory on macOS.
-  - **CPU:** x86-64 and ARM64 Linux/macOS for small models and testing.
-  - **Not yet supported:** Intel Arc GPUs and Windows on ARM.
-- **Released models suited for multi-user serving:**
-  - **30B–35B MoE (24–32 GB GPUs):** `qwen4-35b-a3b`, `muse-glimmer-1.5-30b`.
-  - **95B MoE (32 GB GPU + 64 GB RAM):** `mistral-5-nano` (`Mistral 5 Nano 95B-A7B`, MXFP4 experts).
-  - **Dense mid-size (16–32 GB GPUs):** `qwen3.8-27b`, `qwen3.5-9b`.
-  - **Small / starter / CPU models (1–8 GB):** `qwen3.5-0.8b`, `qwen3.5-2b`, `gemma-4-e2b`, `qwen3.5-4b`.
-  - Vok also serves image, video, and voice models from the same binary — run `vok models` to list every model in your installed release.
+**Released models suited for multi-user serving** (run `vok models` to list every model in your installed release):
+
+- **30B–35B MoE (24–32 GB GPUs):** `qwen4-35b-a3b`, `muse-glimmer-1.5-30b`.
+- **95B MoE (32 GB GPU + 64 GB RAM):** `mistral-5-nano` (`Mistral 5 Nano 95B-A7B`, MXFP4 experts).
+- **Dense mid-size (16–32 GB GPUs):** `qwen3.8-27b`, `qwen3.5-9b`.
+- **Small / starter / CPU models (1–8 GB):** `qwen3.5-0.8b`, `qwen3.5-2b`, `gemma-4-e2b`, `qwen3.5-4b`.
 
 ---
 
