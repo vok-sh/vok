@@ -136,15 +136,27 @@ export function launchIndex(
     const hwFp8Keys = fp8 && e.plan.profile.backend === "cuda";
     const cap = cacheOnly || own !== 1 ? 0 : scoreCap(full, maxPages, longest);
     const pdl = e.plan.profile.tma; const pTag = pdl ? " pdl" : "";
-    for (const grouped of [false, true]) {
-        const queries = !grouped && cap > 0;
-        const warps = queries ? a.heads + 1 : 1;
-        const keys = g.compile(`llm index keys ${key} ${nq} ${maxPages} ${layers} ${kv} ${full.ixGroup} ${grouped} ${warps}${compact ? ` c${ring}` : ""}${hwFp8Keys ? " hw8" : ""}${pTag}`, (): Kernel => {
-            return indexKeysKernel(a, nq, maxPages, layers, group.format, full.ixGroup, grouped, compact, hwFp8Keys, warps, ring, pdl);
+    // When compact and n === 1, raw write (!last) and grouped read (last, prior-step raw only) never alias.
+    const fuseKey = !e.plan.profile.fp8TensorCore && g.kind === "cuda" && compact && n === 1;
+    if (fuseKey) {
+        const warps = cap > 0 ? a.heads + 1 : 1;
+        const keys = g.compile(`llm index keys ${key} ${nq} ${maxPages} ${layers} ${kv} ${full.ixGroup} f ${warps} c${ring}${hwFp8Keys ? " hw8" : ""}${pTag}`, (): Kernel => {
+            return indexKeysKernel(a, nq, maxPages, layers, group.format, full.ixGroup, false, true, hwFp8Keys, warps, ring, pdl, true);
         });
         g.launch(keys, n, 32 * warps, [f.bufs[F_IQ].address(), pool, f.bufs[F_IP].address(),
             m.deviceSmall[layer.ix[1]].address(), m.deviceSmall[layer.ix[2]].address(), rowsAt,
-            grouped ? startsAt : ropeAt, table, f.bufs[F_IK].address(), index, u64(n)])!;
+            ropeAt, table, f.bufs[F_IK].address(), startsAt, index, u64(n)])!;
+    } else {
+        for (const grouped of [false, true]) {
+            const queries = !grouped && cap > 0;
+            const warps = queries ? a.heads + 1 : 1;
+            const keys = g.compile(`llm index keys ${key} ${nq} ${maxPages} ${layers} ${kv} ${full.ixGroup} ${grouped} ${warps}${compact ? ` c${ring}` : ""}${hwFp8Keys ? " hw8" : ""}${pTag}`, (): Kernel => {
+                return indexKeysKernel(a, nq, maxPages, layers, group.format, full.ixGroup, grouped, compact, hwFp8Keys, warps, ring, pdl);
+            });
+            g.launch(keys, n, 32 * warps, [f.bufs[F_IQ].address(), pool, f.bufs[F_IP].address(),
+                m.deviceSmall[layer.ix[1]].address(), m.deviceSmall[layer.ix[2]].address(), rowsAt,
+                grouped ? startsAt : ropeAt, table, f.bufs[F_IK].address(), index, u64(n)])!;
+        }
     }
     // A row of the scores is as long as the step's rows need, not as the longest sequence: of 65,536 groups a row, a
     // step of 2,048 rows took 64 launches of each kernel a layer (50 of its 217 ms, RTX 5090).
@@ -228,10 +240,11 @@ function ixHead(k: mut Kernel, layer: i64, slots: i64, off: i64): i64 {
  * group of `group`, as it is, into the row's place in the pages (kvStore). With `grouped`, one warp: the key of a row
  * at a group's last position is the mean of the group's keys (the others from the pages), normed (kn) and turned by
  * `rope`, here the table of the rows' groups' first positions. */
-function indexKeysKernel(
+export function indexKeysKernel(
     a: Arch, nq: i64, maxPages: i64, layers: i64, f: KvFormat, group: i64, grouped: bool, compact: bool = false,
-    hwFp8: bool = false, warps: i64 = 1, ring: i64 = 32, pdl: bool = false
+    hwFp8: bool = false, warps: i64 = 1, ring: i64 = 32, pdl: bool = false, fused: bool = false
 ): Kernel {
+    assert(!fused || (compact && !grouped));
     let k = K.kernel("indexkeys", 32 * warps);
     const kl = kvLayout(a, layers, f);
     const slots = compact ? PAGE / group : PAGE;
@@ -239,6 +252,7 @@ function indexKeysKernel(
     const p = k.buffer("p", K.E_F32); const qn = k.buffer("qn", K.E_F32); const kn = k.buffer("kn", K.E_F32);
     const desc = k.buffer("rows", K.E_F32); const rope = k.buffer("rope", K.E_F32);
     const table = k.buffer("table", K.E_F32); const raw = k.buffer("raw", K.E_F32);
+    const gRope = fused ? k.buffer("grope", K.E_F32) : rope;
     const layer = k.scalar("layer"); const n = k.scalar("n");
     const hd = a.headDim; const dpl = hd / 32;
     const row = k.gid(); const t = k.tid(); const lane = k.and(t, k.long(31));
@@ -259,8 +273,7 @@ function indexKeysKernel(
         ? ixHead(k, layer, slots, k.udiv(k.urem(pos, k.long(PAGE)), k.long(group)))
         : kvHead(k, a, layer, k.long(0), k.urem(pos, k.long(PAGE)));
     const rawBase = k.mul(k.add(k.mul(slot, k.long(layers)), layer), k.long(ring));
-    if (grouped) {
-        k.when(last);
+    const emitGrouped = (): void => {
         for (const b of range(1, group)) {
             const before = k.sub(pos, k.long(b));
             if (compact) {
@@ -290,13 +303,17 @@ function indexKeysKernel(
         let ss = k.float(0.0); for (const x of v) { ss = k.fma(x, x, ss); }
         const sc = k.rmsScaleNear(k.warpSum(ss), hd, a.eps);
         for (const j of range(0, dpl)) { v[j] = k.mul(k.mul(v[j], sc), k.load(kn, k.add(first, k.long(j)))); }
-        const turnedK = rotaryLanes(k, a, v, rope, row, lane);
+        const turnedK = rotaryLanes(k, a, v, gRope, row, lane);
         if (hwFp8 && f.keys === F8 && dpl === 4) {
             const byteAt = kvWord(k, kl.keys, page, head, lane);
             k.globalStoreQuadE4M3At(keys, byteAt, turnedK[0], turnedK[1], turnedK[2], turnedK[3]);
         } else {
             kvStore(k, a, kl.keys, keys, keys, page, head, lane, turnedK);
         }
+    };
+    if (grouped) {
+        k.when(last);
+        emitGrouped();
         k.end();
         k.end();
         return k;
@@ -312,7 +329,19 @@ function indexKeysKernel(
         for (const j of range(0, dpl)) { k.store(out, k.add(qAt, k.long(j)), turned[j]); }
         k.otherwise();
     }
-    if (compact) {
+    if (fused) {
+        k.when(last);
+        emitGrouped();
+        k.otherwise();
+        const later = k.add(row, k.long(ring));
+        const inside = k.lt(later, n);
+        const taken = k.both(inside, k.eq(rowSlot(k, desc, k.select(inside, later, k.long(0))), slot));
+        k.when(k.not(taken));
+        const rAt = k.add(k.mul(k.add(rawBase, k.urem(pos, k.long(ring))), k.long(hd)), first);
+        for (const j of range(0, dpl)) { k.store(raw, k.add(rAt, k.long(j)), v[j]); }
+        k.end();
+        k.end();
+    } else if (compact) {
         const later = k.add(row, k.long(ring));
         const inside = k.lt(later, n);
         const taken = k.both(inside, k.eq(rowSlot(k, desc, k.select(inside, later, k.long(0))), slot));
