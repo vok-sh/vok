@@ -1,6 +1,6 @@
 # LangArena (50 Programs): Vok vs C, Rust and Goose
 
-**Who wrote this and where others win:** I build Vok, so take our own benchmark run with salt. On our 2027-01-01 measurement of the 50 [LangArena](https://github.com/kostya/LangArena) programs, Vok finishes ahead of C, Rust, and Goose in total time, geometric mean, and mean peak memory — **but Goose (15/50) and C-max (14/50) both win more individual programs than Vok (11/50)**. Vok loses `json-parsedom` by 2.54× to `C-max` and `compress-lzwdecode` by 2.50× to Goose. We have also **not yet measured Cypra** (`kostya/LangArena` PR #45, Dec 26), which the suite owner called the new champion on speed and expressiveness, so we make no claim of being first or fastest overall.
+**Who wrote this and where others win:** I build Vok, so take our own benchmark run with salt. On our 2027-01-01 measurement of the 50 [LangArena](https://github.com/kostya/LangArena) programs, Vok finishes ahead of C, Rust, and Goose in total time, geometric mean, and mean peak memory — **but Goose (15/50) and C-max (13/50) both win more individual programs than Vok (11/50)** (strict sole wins across all 6 builds; 2 exact ties excluded). Vok loses `json-parsedom` by 2.54× to `C-max` and `compress-lzwdecode` by 2.50× to Goose. We have also **not yet measured Cypra** (`kostya/LangArena` PR #45, Dec 26), which the suite owner called the new champion on speed and expressiveness, so we make no claim of being first or fastest overall.
 
 Vok is one general Apache-2.0 engine in a single binary without Python, built in its own self-hosted LLVM language, running local LLMs and 25+ multimodal model families across NVIDIA CUDA, AMD ROCm/HIP, and Apple Metal.
 
@@ -21,8 +21,10 @@ Measured on **2027-01-01** on an **AMD Ryzen 9 5900X 12-Core Processor (24 threa
 | **Goose** | `goose v2026.6` (`-O2 --standalone`) + `clang 23.1.8 -O2 -w` | 36.89 | 0.504 | 24.99 | **15** |
 | **Rust-max** | `rustc 1.101.0`, `-O3`, fat LTO, 1 CGU, `panic=abort`, `target-cpu=native` | 44.90 | 0.684 | 28.36 | 4 |
 | **C (prod)** | `clang 23.1.8`, `-O2 -DNDEBUG -fstack-protector-strong -fno-omit-frame-pointer` | 46.30 | 0.704 | 22.27 | 4 |
-| **Rust (prod)** | `rustc 1.101.0`, `cargo build --release` (16 CGUs, no LTO, baseline x86-64) | 46.87 | 0.717 | 28.63 | 2 |
-| **C-max** | `clang 23.1.8`, `-O3 -march=native`, full LTO | 46.99 | 0.695 | 22.36 | **14** |
+| **Rust (prod)** | `rustc 1.101.0`, `cargo build --release` (16 CGUs, no LTO, baseline x86-64) | 46.87 | 0.717 | 28.63 | 1 |
+| **C-max** | `clang 23.1.8`, `-O3 -march=native`, full LTO | 46.99 | 0.695 | 22.36 | **13** |
+
+*Win rule:* Strict sole wins across all 6 builds (exact ties excluded, matching VokBench): Goose 15, C-max 13, Vok 11, C (prod) 4, Rust-max 4, Rust (prod) 1, plus 2 exact ties (`hash-crc32`: C and Rust at `0.203 s`; `maze-bfs`: Goose and C-max at `0.272 s`; `48 + 2 = 50`). (On the 4-build default-flags slice on VokBench, Vok has 12 sole wins.)
 
 Worst five losses for Vok (by ratio against the fastest of the six builds):
 
