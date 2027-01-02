@@ -32,7 +32,7 @@ import {sqlCompare, asInt} from "@vok/model/sql/types/types";
 import { sameX, MUL, X, Ctx, Reg, evalRow, regAt, selected, gatherBatch, keyOf, colX, CONST, ADD, SUBTRACT, PARAM, COL, constX, node, EQ, GT, LT, AND } from "./vm.vok";
 import { evalBatch } from "./vmbatch.vok";
 import {Batch} from "@vok/model/sql/batch";
-import {SpreadRows} from "./spread.vok";
+import {SpreadSlab, TYPED_NULL_WORD, mix64x8} from "./spread.vok";
 import {
     Rel,
     Agg,
@@ -62,8 +62,8 @@ import {
     Env,
     Keys,
     PARTS,
+    PART_SHIFT,
     SUBPARTS,
-    SUBPART_SHIFT,
     batchOf,
     keysOfRegs,
     orderCompare,
@@ -1683,8 +1683,10 @@ export function hashJoinRowBytes(columns: i64): i64 { return 96 + 48 * columns; 
 // table does the same (aggregate_hashtable.cpp). Groups encoded a byte key a row and kept an Acc a group and
 // aggregate, which a batch made again and merged for each group it touched: ClickBench's Q16 took 6 s on 1M rows.
 
-/** A key's words over a batch's rows; a text key's word is its string's hash, and the string is `dict.get(codes[i])`. */
-export type KeyWords = { words: Vec<i64>; nulls: bytes; dict: Texts; codes: Vec<u32>; };
+/** A key's words over a batch's rows; a text key's word is its string's hash, and the string is `dict.get(codes[i])`.
+ * PART >= 0 identifies a shared unwindowed scan part dictionary for O(1) dictionary deduplication; -1 otherwise.
+ * EMPTYCODE is 0 when "" is uniquely at code 0, -1 when absent in a sorted dict, -2 to check `dict.at`. */
+export type KeyWords = { words: Vec<i64>; nulls: bytes; dict: Texts; codes: Vec<u32>; part: i64; emptyCode: i64; };
 /** An aggregate of step KIND with no group yet. */
 export function emptyAgg(kind: i64, star: bool, distinct: bool, floats: bool): TypedAgg {
     return {
@@ -1773,13 +1775,17 @@ export type TypedGroups = {
     width: i64;
     words: Vec<i64>;
     hashes: Vec<u64>;
-    slots: Vec<i64>;
+    slots: Vec<u32>;
     /** The seed of `slots` once chosen keys crowded them (MOST_WALK), 0 for none: a group's slot is then by its keys' seeded
      * hash (seededGroup), and `hashes` still gives its partition. */
     seed: u64;
     count: i64;
     trefs: Vec<i64>;
     tdicts: Vec<Texts>;
+    /** Parallel to `tdicts`: `(keyIndex << 32) | scanPart` for shared unwindowed scan part dictionaries, -1 otherwise. */
+    tdictParts: Vec<i64>;
+    /** Direct O(1) lookup `[tpos][scanPart] -> dictIdx` (-1 if absent) for shared scan part dictionaries. */
+    tdictMap: Vec<Vec<i64>>;
     tdictAt: Vec<i64>;
     windowed: bool;
     computed: Vec<bool>;
@@ -1790,8 +1796,9 @@ export type TypedGroups = {
     entry: i64;
     codeHash: Vec<u64>;
     codeStamps: Vec<i64>;
-    known: Vec<Vec<u64>>;
+    known: Vec<Vec<i64>>;
     knownDicts: Vec<Texts>;
+    knownPart: i64;
     stamp: i64;
     probed: i64;
     rows: i64;
@@ -1803,29 +1810,32 @@ export type TypedGroups = {
     // `nearLo` is its place, -1 a value not seen (TypedGroups.ids). It lives as long as the table, not a batch.
     near: Vec<i64>;
     nearLo: i64;
+    /** Skip find() pre-probe on the next block when recent blocks had low pre-existing hit rate (high-cardinality insert). */
+    skipFind: bool;
+    /** Bytes pre-reserved by presize() (cleared in typedPiece/orderedPiece). */
+    reserved: i64;
 };
 /** The most places of TypedGroups.near: 512 KB of group numbers, in the second cache level. */
 export const NEAR_PLACES: i64 = 65536;
 /** The parts a partition's merge of COMING groups takes one after another (a power of two, SUBPARTS at most): each part's table, words and
- * states then stay in a core's second cache level. One table of ClickBench Q32's 1.5M groups a partition missed the cache at
- * each row's slot, half of the merge. */
+ * states then stay in a core's L2 cache. */
 export function mergeParts(coming: i64): i64 {
     let parts: i64 = 1; while (parts < SUBPARTS && coming > parts * PART_GROUPS) { parts *= 2; }
     return parts;
 }
-const PART_GROUPS: i64 = 16384;
-/** A task's typed groups ordered by partition and its SUBPARTS (`order`, from `starts`), with each DISTINCT aggregate's pairs by partition
- * as (index in the partition's order, value) pairs. `spread`: a task's rows by partition (TypedGroups.spread), with no groups. */
+export const PART_GROUPS: i64 = 32768;
+/** A task's typed groups already permuted into partition order (`starts`), with each DISTINCT aggregate's pairs by partition
+ * as (index in the partition's order, value) pairs. `slabs`: a task's flat radix-partitioned spread slabs (TypedGroups.spread), with per-bucket row totals in `slabCounts`. */
 export type TypedPiece = {
     tg: TypedGroups;
-    order: Vec<i64>;
     starts: Vec<i64>;
     inputRows: i64;
     pairs: Vec<Vec<Vec<i64>>>;
     need: i64;
-    spread: Vec<Vec<SpreadRows>>;
+    slabs: Vec<SpreadSlab>;
+    slabCounts: Vec<i64>;
 };
-export const TYPED_NULL_WORD = 7046029254386353131u;
+export {TYPED_NULL_WORD};
 
 /** Whether aggregate `r` folds in typed groups: one to 63 keys of an integer kind or text, and aggregates that count, sum,
  * average or take an extreme (no spread), without FILTER, ORDER BY or direct arguments, DISTINCT only over one integer
@@ -1955,7 +1965,8 @@ export function typedGroups(r: Rel, plans: Vec<AggPlan>): TypedGroups {
     }
     let tpos: Vec<i64> = [];
     let nt: i64 = 0;
-    for (const t of text) { if (t) { tpos.push(nt); nt += 1; } else { tpos.push(-1); } }
+    let tdictMap: Vec<Vec<i64>> = [];
+    for (const t of text) { if (t) { tpos.push(nt); nt += 1; tdictMap.push([]); } else { tpos.push(-1); } }
     let computed: Vec<bool> = [];
     for (const j of range(0, text.length)) { computed.push(text[j] && r.exprs[tk.kept[j]].op !== COL); }
     return {
@@ -1968,11 +1979,13 @@ export function typedGroups(r: Rel, plans: Vec<AggPlan>): TypedGroups {
         width: tk.kept.length + 1,
         words: [],
         hashes: [],
-        slots: new Array(1024).fill(0),
+        slots: new Array(1024).fill(0u),
         seed: 0u,
         count: 0,
         trefs: [],
         tdicts: [],
+        tdictParts: [],
+        tdictMap: tdictMap,
         tdictAt: new Array(tk.kept.length).fill(-1),
         windowed: false,
         computed: computed,
@@ -1985,6 +1998,7 @@ export function typedGroups(r: Rel, plans: Vec<AggPlan>): TypedGroups {
         codeStamps: [],
         known: [],
         knownDicts: [],
+        knownPart: -1,
         stamp: 0,
         probed: 0,
         rows: 0,
@@ -1993,14 +2007,16 @@ export function typedGroups(r: Rel, plans: Vec<AggPlan>): TypedGroups {
         tally: [],
         heavy: b"",
         near: [],
-        nearLo: 0
+        nearLo: 0,
+        skipFind: false,
+        reserved: 0
     };
 }
 /** The bytes a typed group holds: its key words, its hash, two slots, and each aggregate's state (TypedAgg.made: 9 bytes
  * a count, 17 an integer or NUMERIC sum (33 in SQLite: TypedAgg.fold) and 25 a float sum or extreme); a DISTINCT aggregate's pairs are counted
  * apart (TypedGroups.bytes). */
 function typedEntryBytes(r: Rel, plans: Vec<AggPlan>): i64 {
-    let entry = 24 + 8 * (r.exprs.length + 1);
+    let entry = 16 + 8 * (r.exprs.length + 1);
     const ts = types(r);
     for (const j of range(0, r.exprs.length)) { if (ts[j].name() === "TEXT") { entry += 8; } }
     for (const a of range(0, plans.length)) {
@@ -2088,13 +2104,6 @@ export function rowHash(keys: Vec<KeyWords>, nullBits: Vec<i64>, i: i64): u64 {
     }
     return hv;
 }
-/** SplitMix64's finalizer (mix64) across eight 64-bit lanes at once. */
-function mix64x8(x0: u64x8): u64x8 {
-    let x = x0 + u64x8(11400714819323198485u);
-    x = (x ^ (x >> 30u)) * u64x8(13787848793156543929u);
-    x = (x ^ (x >> 27u)) * u64x8(10723151780598845931u);
-    return x ^ (x >> 31u);
-}
 /** Each of N rows' hash of its keys (rowHash), eight rows at a time in SIMD lanes: up to three non-NULL keys fuse into one
  * pass over memory, avoiding intermediate hash writes. SEED is 0 for the table's hash. */
 export function rowHashes(keys: Vec<KeyWords>, n: i64, seed: u64 = 0u): Vec<u64> {
@@ -2178,11 +2187,11 @@ export function spreadRel(r: Rel, kept: Vec<i64>): Rel {
 export type AggTop = { agg: i64; desc: bool; keep: i64; ties: bool; };
 /** A task's groups ordered by partition, and its DISTINCT pairs by partition. */
 export function typedPiece(tg: TypedGroups, inputRows: i64): TypedPiece {
-    const total = tg.count; const fine = PARTS * SUBPARTS;
-    let part: Vec<i64> = new Array(total).fill(0); let starts: Vec<i64> = new Array(fine + 1).fill(0);
-    for (const g of range(0, total)) { const q = i64(tg.hashes[g] >> SUBPART_SHIFT); part[g] = q; starts[q + 1] += 1; }
-    for (const q of range(0, fine)) { starts[q + 1] += starts[q]; }
-    let next = starts;
+    const total = tg.count;
+    let part: Vec<i64> = new Array(total).fill(0); let starts: Vec<i64> = new Array(PARTS + 1).fill(0);
+    for (const g of range(0, total)) { const q = i64(tg.hashes[g] >> PART_SHIFT); part[g] = q; starts[q + 1] += 1; }
+    for (const q of range(0, PARTS)) { starts[q + 1] += starts[q]; }
+    let next = starts.slice(0, PARTS);
     let order: Vec<i64> = new Array(total).fill(0);
     let anyDistinct = false;
     for (const t of tg.aggs) { if (t.distinct) { anyDistinct = true; break; } }
@@ -2191,7 +2200,7 @@ export function typedPiece(tg: TypedGroups, inputRows: i64): TypedPiece {
         index = new Array(total).fill(0);
         for (const g of range(0, total)) {
             const q = part[g]; const at = next[q]; next[q] = at + 1;
-            index[g] = at - starts[q / SUBPARTS * SUBPARTS]; order[at] = g; part[g] = q / SUBPARTS;
+            index[g] = at - starts[q]; order[at] = g;
         }
     } else {
         for (const g of range(0, total)) { const q = part[g]; const at = next[q]; next[q] = at + 1; order[at] = g; }
@@ -2219,16 +2228,15 @@ export function typedPiece(tg: TypedGroups, inputRows: i64): TypedPiece {
     }
     // The merge reads the groups' words, hashes, strings and states only, each partition's in order (permuted): the
     // slots and a batch's dictionary hashes go.
-    let kept = tg.permuted(order); kept.slots = []; kept.codeHash = []; kept.codeStamps = []; kept.known = []; kept.knownDicts = [];
+    let kept = tg.permuted(order); kept.slots = []; kept.codeHash = []; kept.codeStamps = []; kept.known = []; kept.knownDicts = []; kept.tdictMap = []; kept.reserved = 0;
     kept.ownTexts();
-    let inOrder: Vec<i64> = new Array(total).fill(0); for (const o of range(0, total)) { inOrder[o] = o; }
-    return { tg: kept, order: inOrder, starts: starts, inputRows: inputRows, pairs: pairs, need: 0, spread: [] };
+    return { tg: kept, starts: starts, inputRows: inputRows, pairs: pairs, need: 0, slabs: [], slabCounts: [] };
 }
 /** A task's groups kept in key order (TypedGroups.ordered), as a piece the partitions do not take: the merge is orderedJoin's. */
 export function orderedPiece(tg: TypedGroups, inputRows: i64): TypedPiece {
-    let kept = tg;
+    let kept = tg; kept.reserved = 0;
     kept.ownTexts();
-    return { tg: kept, order: [], starts: [], inputRows: inputRows, pairs: [], need: 0, spread: [] };
+    return { tg: kept, starts: [], inputRows: inputRows, pairs: [], need: 0, slabs: [], slabCounts: [] };
 }
 /** PIECES, all of ordered groups in ascending key order, as one run: the tasks read key ranges of their own, so only a
  * piece's first group can be the last group before it (a key that crosses two tasks' morsels); that group is merged into
@@ -2238,8 +2246,8 @@ export function orderedJoin(pieces: mut Vec<TypedPiece>): Option<Vec<i64>> {
     let at: Vec<i64> = []; let last: i64 = 0; let any = false;
     for (const j of range(0, pieces.length)) {
         const tg = pieces[j].tg;
-        if (tg.count === 0 && pieces[j].spread.length === 0) { continue; }
-        if (!tg.ordered || pieces[j].spread.length > 0) { return undefined; }
+        if (tg.count === 0 && pieces[j].slabs.length === 0) { continue; }
+        if (!tg.ordered || pieces[j].slabs.length > 0) { return undefined; }
         if (any && tg.words[0] < last) { return undefined; }
         last = tg.words[(tg.count - 1) * tg.width]; any = true; at.push(j);
     }
@@ -2252,7 +2260,7 @@ export function orderedJoin(pieces: mut Vec<TypedPiece>): Option<Vec<i64>> {
                 for (const a of range(0, t.aggs.length)) {
                     const src = pieces[j].tg.aggs[a];
                     let mine = pieces[tail].tg.take(a);
-                    mine.mergeRun([g], src, [0], 0);
+                    mine.mergeRun([g], src, 0);
                     pieces[tail].tg.aggs[a] = mine;
                 }
                 from[j] = 1;

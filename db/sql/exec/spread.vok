@@ -1,107 +1,1288 @@
 // SPDX-FileCopyrightText: 2026 Giz Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// The rows that a GROUP BY's tasks send to its partitions, held until the merge folds them.
+// The rows that a GROUP BY's tasks send to its partitions, held as flat single-buffer slabs until the merge folds them.
 import {Type} from "@vok/model/value";
-import {Column, concat} from "@vok/model/core/column";
+import {Column, Texts, concat, highWidth, sameScales} from "@vok/model/core/column";
+import {boundsInts} from "@vok/model/core/kernels";
+import {mix64} from "@vok/model/sql/types/scalar";
 import {Batch} from "@vok/model/sql/batch";
+import {I64_MAX} from "vok/math";
 import {signed, unsigned} from "vok/text";
+import {SUBPART_SHIFT} from "./execenv.vok";
 
-/** The integers of a spread batch in the least width that holds them, each less FROM: a GROUP BY of as many groups as rows holds all its
+/** Canonical text reference for the empty string "" across all dictionaries (-1 is NULL, >= 0 is dictIdx << 32 | code). */
+export const EMPTY_REF: i64 = -2;
+export const TYPED_NULL_WORD = 7046029254386353131u;
+
+/** SplitMix64's finalizer (mix64) across eight 64-bit lanes at once. */
+export function mix64x8(x0: u64x8): u64x8 {
+    let x = x0 + u64x8(11400714819323198485u);
+    x = (x ^ (x >> 30u)) * u64x8(13787848793156543929u);
+    x = (x ^ (x >> 27u)) * u64x8(10723151780598845931u);
+    return x ^ (x >> 31u);
+}
+
+/** O(1) unique empty-string code for sorted dictionaries: 0 if "" is uniquely at index 0, -1 if absent, -2 if unsorted or duplicated. */
+export function dictEmptyCode(dict: Texts, sorted: bool): i64 {
+    if (!sorted) { return -2; }
+    const n = dict.size();
+    if (n === 0 || dict.at[1] > dict.at[0]) { return -1; }
+    if (n === 1 || dict.at[2] > dict.at[1]) { return 0; }
+    return -2;
+}
+
+/** Converts a Vec<u64> of 64-bit hashes into Vec<i64> using 8-wide SIMD bitcast (once per dictionary). */
+export function u64ToI64(src: Vec<u64>): Vec<i64> {
+    const n = src.length;
+    let out: Vec<i64> = new Array(n).fill(0);
+    let i: i64 = 0;
+    while (i + 8 <= n) { out[i] = i64x8(u64x8(src, i)); i += 8; }
+    while (i < n) { out[i] = signed(src[i], 64); i += 1; }
+    return out;
+}
+
+/** The integers of a spread slab in the least width that holds them, each less FROM: a GROUP BY of as many groups as rows holds all its
  * rows at once, and at eight bytes a value ClickBench Q32's keys and arguments took 32 bytes a row, not 15, and a second read of the input. */
 export type Lane =
     | { kind: "byte"; from: i64; values: bytes; }
     | { kind: "half"; from: i64; values: Vec<u16>; }
     | { kind: "word"; from: i64; values: Vec<u32>; }
-    // A text key's words (TypedGroups.keyWords): the hash of each string of the dictionary of column OF, which its rows' codes find.
-    | { kind: "strings"; of: i64; hashes: Vec<u64>; };
-/** Rows of a partition (TypedGroups.spread): the batch's columns, but for each integer column with a lane its NULLs alone. */
-export type SpreadRows = { cols: Vec<Column>; lanes: Vec<Option<Lane>>; types: Vec<Type>; n: i64; };
+    // A text key's words (TypedGroups.keyWords): the hash word of each string of the dictionary of column OF, which its rows' codes find.
+    // PART >= 0 identifies a shared unwindowed scan part dictionary so foldSpread can coalesce identical parts in O(1); -1 otherwise.
+    | { kind: "strings"; of: i64; words: Vec<i64>; part: i64; };
+
+/** One flat radix-partitioned slab of N spread rows: bucket b's rows are [offsets[b], offsets[b + 1]) in every column/lane. */
+export type SpreadSlab = { cols: Vec<Column>; lanes: Vec<Option<Lane>>; types: Vec<Type>; offsets: Vec<u32>; n: i64; };
+
+/** A widened spread batch paired with each column's shared scan part tag (-1 when not a shared unwindowed part dictionary). */
+export type WidenedSpread = { batch: Batch; parts: Vec<i64>; };
+
 /** The bytes that a value of an integer column from LO to HI takes in a lane; 8 where it takes none. */
 export function laneWidth(lo: i64, hi: i64): i64 {
     const span = unsigned(hi, 64).wrappingSub(unsigned(lo, 64));
     return span < 256u ? 1 : span < 65536u ? 2 : span < 4294967296u ? 4 : 8;
 }
-/** The values of VALUES at ROWS as a lane of WIDTH bytes a value from FROM. */
-export function laneOf(values: Vec<i64>, rows: Vec<u32>, from: i64, width: i64): Lane {
-    const n = rows.length;
-    if (width === 1) { let out: bytes = new Array(n).fill(0u); for (const k of range(0, n)) { out[k] = u64(values[i64(rows[k])] - from); } return { kind: "byte", from, values: out }; }
-    if (width === 2) { let out: Vec<u16> = new Array(n).fill(0u); for (const k of range(0, n)) { out[k] = u64(values[i64(rows[k])] - from); } return { kind: "half", from, values: out }; }
-    let out: Vec<u32> = new Array(n).fill(0u); for (const k of range(0, n)) { out[k] = u64(values[i64(rows[k])] - from); } return { kind: "word", from, values: out };
+
+/** Bounds and lane width of VALUES[0..N), sampling the first 64 rows to exit early when values already span >= 2^32. */
+export function laneBounds(values: Vec<i64>, n: i64): { from: i64; width: i64; } {
+    if (n <= 0) { return { from: 0, width: 8 }; }
+    if (n > 64) {
+        let lo0 = values[0]; let hi0 = lo0;
+        for (const i of range(1, 64)) { const v = values[i]; if (v < lo0) { lo0 = v; } if (v > hi0) { hi0 = v; } }
+        if (laneWidth(lo0, hi0) === 8) { return { from: 0, width: 8 }; }
+    }
+    const b = boundsInts(values, 0, n);
+    return { from: b.lo, width: laneWidth(b.lo, b.hi) };
 }
-/** WORDS of the rows of CODES, none of them NULL, as a hash for each string of a dictionary of SIZE strings. */
-export function hashesOf(words: Vec<i64>, codes: Vec<u32>, size: i64): Vec<u64> {
-    let out: Vec<u64> = new Array(size).fill(0u); for (const i of range(0, codes.length)) { out[i64(codes[i])] = unsigned(words[i], 64); } return out;
+
+/** WORDS of the rows of CODES, none of them NULL, as a signed hash word for each string of a dictionary of SIZE strings. */
+export function hashesOf(words: Vec<i64>, codes: Vec<u32>, size: i64): Vec<i64> {
+    let out: Vec<i64> = new Array(size).fill(0); for (const i of range(0, codes.length)) { out[i64(codes[i])] = words[i]; } return out;
 }
-/** Writes LANE's integers, of a batch of the columns COLS, to OUT from AT on. */
-function widenInto(out: mut Vec<i64>, at: i64, lane: Lane, cols: Vec<Column>): void {
+
+/** Copies M i64 values from SRC[LO..] to OUT[AT..] using 8-wide SIMD. */
+function copyI64Slice(out: mut Vec<i64>, at: i64, src: Vec<i64>, lo: i64, m: i64): void {
+    let k: i64 = 0;
+    while (k + 8 <= m) { out[at + k] = i64x8(src, lo + k); k += 8; }
+    while (k < m) { out[at + k] = src[lo + k]; k += 1; }
+}
+
+/** Copies M u32 values from SRC[LO..] to OUT[AT..] using 8-wide SIMD. */
+function copyU32Slice(out: mut Vec<u32>, at: i64, src: Vec<u32>, lo: i64, m: i64): void {
+    let k: i64 = 0;
+    while (k + 8 <= m) { out[at + k] = u32x8(src, lo + k); k += 8; }
+    while (k < m) { out[at + k] = src[lo + k]; k += 1; }
+}
+
+/** Writes slice [LO, HI) of LANE's integers, of a slab with columns COLS, to OUT from AT on. */
+export function widenSliceInto(out: mut Vec<i64>, at: i64, lane: Lane, cols: Vec<Column>, lo: i64, hi: i64): void {
+    const m = hi - lo; if (m <= 0) { return; }
     switch (lane.kind) {
         case "byte": {
-            const v = lane.values; const from = lane.from; const m = v.length;
+            const v = lane.values; const from = lane.from;
             const fv = i64x8(from); let k: i64 = 0;
-            while (k + 8 <= m) { out[at + k] = i64x8(u64x8(u8x8(v, k))) + fv; k += 8; }
-            while (k < m) { out[at + k] = i64(v[k]) + from; k += 1; }
+            while (k + 8 <= m) { out[at + k] = i64x8(u64x8(u8x8(v, lo + k))) + fv; k += 8; }
+            while (k < m) { out[at + k] = i64(v[lo + k]) + from; k += 1; }
             break;
         }
         case "half": {
-            const v = lane.values; const from = lane.from; const m = v.length;
+            const v = lane.values; const from = lane.from;
             const fv = i64x8(from); let k: i64 = 0;
-            while (k + 8 <= m) { out[at + k] = i64x8(u64x8(u16x8(v, k))) + fv; k += 8; }
-            while (k < m) { out[at + k] = i64(v[k]) + from; k += 1; }
+            while (k + 8 <= m) { out[at + k] = i64x8(u64x8(u16x8(v, lo + k))) + fv; k += 8; }
+            while (k < m) { out[at + k] = i64(v[lo + k]) + from; k += 1; }
             break;
         }
         case "word": {
-            const v = lane.values; const from = lane.from; const m = v.length;
+            const v = lane.values; const from = lane.from;
             const fv = i64x8(from); let k: i64 = 0;
-            while (k + 8 <= m) { out[at + k] = i64x8(u64x8(u32x8(v, k))) + fv; k += 8; }
-            while (k < m) { out[at + k] = i64(v[k]) + from; k += 1; }
+            while (k + 8 <= m) { out[at + k] = i64x8(u64x8(u32x8(v, lo + k))) + fv; k += 8; }
+            while (k < m) { out[at + k] = i64(v[lo + k]) + from; k += 1; }
             break;
         }
         case "strings": {
-            const hashes = lane.hashes; const c = cols[lane.of];
+            const words = lane.words; const c = cols[lane.of];
             if (c.kind === "text") {
                 const codes = c.codes; const nulls = c.nulls;
                 if (nulls.length === 0) {
-                    for (const k of range(0, codes.length)) { out[at + k] = signed(hashes[i64(codes[k])], 64); }
+                    for (const k of range(0, m)) {
+                        if (k + 32 < m) { prefetch(words, i64(codes[lo + k + 32])); }
+                        out[at + k] = words[i64(codes[lo + k])];
+                    }
                 } else {
-                    for (const k of range(0, codes.length)) { out[at + k] = nulls[k] === 1u ? 0 : signed(hashes[i64(codes[k])], 64); }
+                    for (const k of range(0, m)) {
+                        if (k + 32 < m) { prefetch(words, i64(codes[lo + k + 32])); }
+                        out[at + k] = nulls[lo + k] === 1u ? 0 : words[i64(codes[lo + k])];
+                    }
                 }
             }
             break;
         }
     }
 }
-/** What the rows hold; their text columns' strings, and the words of those, are the batch's (TypedGroups.spread). */
-export function SpreadRows.bytes(self: SpreadRows): i64 {
-    let n: i64 = 0;
+
+/** 1-pass flat scatter of NULL flags into one contiguous buffer using bucket OFFSETS (b"" when NULLS is empty). */
+export function scatterNullsFlat(nulls: bytes, dest: Vec<u16>, offsets: Vec<u32>): bytes {
+    if (nulls.length === 0) { return b""; }
+    const n = dest.length;
+    let out: bytes = new Array(n).fill(0u);
+    let cur = offsets.slice(0, offsets.length - 1);
+    for (const i of range(0, n)) {
+        const q = i64(dest[i]); const pos = i64(cur[q]); cur[q] = u64(pos + 1); out[pos] = nulls[i];
+    }
+    return out;
+}
+
+/** 1-pass flat scatter of an integer column into a single WIDTH-byte lane buffer (or full i64 column when WIDTH === 8). */
+export function scatterIntFlat(
+    values: Vec<i64>, outNulls: bytes, dest: Vec<u16>, offsets: Vec<u32>, from: i64, width: i64
+): { col: Column; lane: Option<Lane>; } {
+    const n = dest.length;
+    let cur = offsets.slice(0, offsets.length - 1);
+    if (width === 1) {
+        let out: bytes = new Array(n).fill(0u);
+        for (const i of range(0, n)) {
+            const q = i64(dest[i]); const pos = i64(cur[q]); cur[q] = u64(pos + 1);
+            out[pos] = u64(values[i] - from);
+        }
+        return { col: { kind: "int", values: [], nulls: outNulls }, lane: { kind: "byte", from, values: out } };
+    }
+    if (width === 2) {
+        let out: Vec<u16> = new Array(n).fill(0u);
+        for (const i of range(0, n)) {
+            const q = i64(dest[i]); const pos = i64(cur[q]); cur[q] = u64(pos + 1);
+            out[pos] = u64(values[i] - from);
+        }
+        return { col: { kind: "int", values: [], nulls: outNulls }, lane: { kind: "half", from, values: out } };
+    }
+    if (width === 4) {
+        let out: Vec<u32> = new Array(n).fill(0u);
+        for (const i of range(0, n)) {
+            const q = i64(dest[i]); const pos = i64(cur[q]); cur[q] = u64(pos + 1);
+            out[pos] = u64(values[i] - from);
+        }
+        return { col: { kind: "int", values: [], nulls: outNulls }, lane: { kind: "word", from, values: out } };
+    }
+    let out: Vec<i64> = new Array(n).fill(0);
+    for (const i of range(0, n)) {
+        const q = i64(dest[i]); const pos = i64(cur[q]); cur[q] = u64(pos + 1); out[pos] = values[i];
+    }
+    return { col: { kind: "int", values: out, nulls: outNulls }, lane: undefined };
+}
+
+/** 1-pass flat scatter of a single-word fixed-scale decimal column into a compact lane (or full i64 column when WIDTH === 8). */
+export function scatterDecimalFlat(
+    values: Vec<i64>, scale: i64, outNulls: bytes, dest: Vec<u16>, offsets: Vec<u32>, from: i64, width: i64
+): { col: Column; lane: Option<Lane>; } {
+    const sc = scatterIntFlat(values, outNulls, dest, offsets, from, width);
+    if (sc.lane !== undefined) {
+        return { col: { kind: "decimal", values: [], highs: [], scale, scales: b"", nulls: outNulls }, lane: sc.lane };
+    }
+    const scCol = sc.col;
+    const vals = scCol.kind === "int" ? scCol.values : [];
+    return { col: { kind: "decimal", values: vals, highs: [], scale, scales: b"", nulls: outNulls }, lane: undefined };
+}
+
+/** 1-pass flat scatter of a float column into one contiguous buffer. */
+export function scatterFloatFlat(values: Vec<f64>, nulls: bytes, dest: Vec<u16>, offsets: Vec<u32>): Column {
+    const n = dest.length;
+    const outNulls = scatterNullsFlat(nulls, dest, offsets);
+    let out: Vec<f64> = new Array(n).fill(0.0);
+    let cur = offsets.slice(0, offsets.length - 1);
+    for (const i of range(0, n)) {
+        const q = i64(dest[i]); const pos = i64(cur[q]); cur[q] = u64(pos + 1); out[pos] = values[i];
+    }
+    return { kind: "float", values: out, nulls: outNulls };
+}
+
+/** 1-pass flat scatter of a text column's codes and nulls (retaining DICT by reference). */
+export function scatterTextFlat(
+    codes: Vec<u32>, dict: Texts, sorted: bool, nulls: bytes, dest: Vec<u16>, offsets: Vec<u32>
+): Column {
+    const n = dest.length;
+    const outNulls = scatterNullsFlat(nulls, dest, offsets);
+    let out: Vec<u32> = new Array(n).fill(0u);
+    let cur = offsets.slice(0, offsets.length - 1);
+    for (const i of range(0, n)) {
+        const q = i64(dest[i]); const pos = i64(cur[q]); cur[q] = u64(pos + 1); out[pos] = codes[i];
+    }
+    return { kind: "text", codes: out, dict, sorted, nulls: outNulls };
+}
+
+/** What the slab holds; its text columns' strings, and the words of those, are the batch's (TypedGroups.spread). */
+export function SpreadSlab.bytes(self: SpreadSlab): i64 {
+    let n: i64 = 4 * self.offsets.length;
     for (const c of range(0, self.cols.length)) {
         const lane = self.lanes[c];
-        if (lane !== undefined) { n += (lane.kind === "strings" ? 0 : lane.kind === "byte" ? 1 : lane.kind === "half" ? 2 : 4) * self.n; }
-        else { n += (self.cols[c].kind === "text" ? 4 : 8) * self.n; }
+        if (lane !== undefined) {
+            n += (lane.kind === "strings" ? 0 : lane.kind === "byte" ? 1 : lane.kind === "half" ? 2 : 4) * self.n;
+        } else {
+            const col = self.cols[c];
+            if (col.kind === "text") { n += 4 * self.n; }
+            else if (col.kind === "decimal") { n += (col.highs.length > 0 ? 16 : 8) * self.n + col.scales.length; }
+            else { n += 8 * self.n; }
+        }
         n += self.cols[c].nullsOf().length;
     }
     return n;
 }
-/** Rows AT to END of PARTS, N in all, as one batch of whole columns. */
-export function widened(parts: Vec<SpreadRows>, at: i64, end: i64, n: i64): Batch {
-    const first = parts[at]; let cols: Vec<Column> = [];
-    for (const c of range(0, first.cols.length)) {
-        let laned = false; for (const i of range(at, end)) { if (parts[i].lanes[c] !== undefined) { laned = true; } }
-        if (!laned) {
-            if (end === at + 1) { cols.push(first.cols[c]); continue; }
-            let pieces: Vec<Column> = []; for (const i of range(at, end)) { pieces.push(parts[i].cols[c]); }
-            cols.push(concat(pieces, first.types[c])); continue;
-        }
-        let values: Vec<i64> = new Array(n).fill(0); let nulls = b""; let to: i64 = 0; let any = false;
-        for (const i of range(at, end)) { if (parts[i].cols[c].nullsOf().length > 0) { any = true; } }
-        for (const i of range(at, end)) {
-            const p = parts[i]; const lane = p.lanes[c]; const col = p.cols[c];
-            if (lane !== undefined) { widenInto(values, to, lane, p.cols); }
-            else if (col.kind === "int") { const v = col.values; for (const k of range(0, v.length)) { values[to + k] = v[k]; } }
-            if (any) { const held = col.nullsOf(); if (held.length > 0) { nulls += held; } else { nulls += new Array(p.n).fill(0u); } }
-            to += p.n;
-        }
-        cols.push({ kind: "int", values, nulls });
+
+/** Shared positive `"strings"` scan part id of text column C across SLABS[AT..END], or -1 if unshared or mixed. */
+function sharedStringsPart(slabs: Vec<SpreadSlab>, at: i64, end: i64, c: i64): i64 {
+    const first = slabs[at];
+    let slot: i64 = -1; let part: i64 = -1;
+    for (const li of range(0, first.lanes.length)) {
+        const l = first.lanes[li];
+        if (l !== undefined && l.kind === "strings" && l.of === c && l.part >= 0) { slot = li; part = l.part; break; }
     }
-    return { cols, types: first.types, n, base: 0, ids: [] };
+    if (slot < 0) { return -1; }
+    for (const i of range(at + 1, end)) {
+        const p = slabs[i];
+        if (p.cols[c].kind !== "text" || slot >= p.lanes.length) { return -1; }
+        const l = p.lanes[slot];
+        if (l === undefined || l.kind !== "strings" || l.of !== c || l.part !== part) { return -1; }
+    }
+    return part;
+}
+
+/** Copies NULL bytes of column C from slices [offsets[loB], offsets[hiB]) across SLABS[AT..END] (b"" if all non-null). */
+function gatherSliceNulls(slabs: Vec<SpreadSlab>, loB: i64, hiB: i64, at: i64, end: i64, c: i64, n: i64): bytes {
+    let any = false;
+    for (const i of range(at, end)) { if (slabs[i].cols[c].nullsOf().length > 0) { any = true; break; } }
+    if (!any) { return b""; }
+    let nulls: bytes = new Array(n).fill(0u);
+    let to: i64 = 0;
+    for (const i of range(at, end)) {
+        const p = slabs[i]; const lo = i64(p.offsets[loB]); const hi = i64(p.offsets[hiB]); const m = hi - lo;
+        if (m <= 0) { continue; }
+        const held = p.cols[c].nullsOf();
+        if (held.length > 0) { nulls.copyFrom(to, held, lo, m); }
+        to += m;
+    }
+    return nulls;
+}
+
+/** Slices and concatenates bucket range [LOB, HIB)'s non-empty ranges of column C across SLABS[AT..END]. */
+function sliceConcatSlabs(slabs: Vec<SpreadSlab>, loB: i64, hiB: i64, at: i64, end: i64, c: i64, typ: Type): Column {
+    let pieces: Vec<Column> = [];
+    for (const i of range(at, end)) {
+        const p = slabs[i]; const lo = i64(p.offsets[loB]); const hi = i64(p.offsets[hiB]);
+        if (hi <= lo) { continue; }
+        const lane = p.lanes[c];
+        if (lane !== undefined) {
+            let vals: Vec<i64> = new Array(hi - lo).fill(0);
+            widenSliceInto(vals, 0, lane, p.cols, lo, hi);
+            const nulls = p.cols[c].nullsOf().length > 0 ? p.cols[c].nullsOf().slice(lo, hi) : b"";
+            const pc = p.cols[c];
+            if (pc.kind === "decimal") { pieces.push({ kind: "decimal", values: vals, highs: [], scale: pc.scale, scales: b"", nulls }); }
+            else { pieces.push({ kind: "int", values: vals, nulls }); }
+        } else {
+            pieces.push(p.cols[c].range(lo, hi));
+        }
+    }
+    return pieces.length === 1 ? pieces[0] : concat(pieces, typ);
+}
+
+/** Widens bucket range [LOB, HIB)'s slices across SLABS[AT..END] (N rows total) into a Batch without concat(). */
+export function widenedSlabs(slabs: Vec<SpreadSlab>, loB: i64, hiB: i64, at: i64, end: i64, n: i64): WidenedSpread {
+    const first = slabs[at]; let cols: Vec<Column> = []; let parts: Vec<i64> = [];
+    for (const c of range(0, first.cols.length)) {
+        let laned = false;
+        for (const i of range(at, end)) { if (slabs[i].lanes[c] !== undefined) { laned = true; break; } }
+        const fc = first.cols[c];
+        if (fc.kind === "decimal" && fc.highs.length === 0 && fc.scale >= 0) {
+            parts.push(-1);
+            let uniform = true;
+            for (const i of range(at + 1, end)) {
+                const pc = slabs[i].cols[c];
+                if (pc.kind !== "decimal" || pc.highs.length > 0 || pc.scale !== fc.scale) { uniform = false; break; }
+            }
+            if (uniform) {
+                let values: Vec<i64> = new Array(n).fill(0);
+                const nulls = gatherSliceNulls(slabs, loB, hiB, at, end, c, n);
+                let to: i64 = 0;
+                for (const i of range(at, end)) {
+                    const p = slabs[i]; const lo = i64(p.offsets[loB]); const hi = i64(p.offsets[hiB]); const m = hi - lo;
+                    if (m <= 0) { continue; }
+                    const lane = p.lanes[c]; const pc = p.cols[c];
+                    if (lane !== undefined) { widenSliceInto(values, to, lane, p.cols, lo, hi); }
+                    else if (pc.kind === "decimal") { copyI64Slice(values, to, pc.values, lo, m); }
+                    to += m;
+                }
+                cols.push({ kind: "decimal", values, highs: [], scale: fc.scale, scales: b"", nulls });
+                continue;
+            }
+            cols.push(sliceConcatSlabs(slabs, loB, hiB, at, end, c, first.types[c]));
+            continue;
+        }
+        if (laned) {
+            parts.push(-1);
+            let uniform = true;
+            for (const i of range(at, end)) { if (slabs[i].cols[c].kind !== "int") { uniform = false; break; } }
+            if (uniform) {
+                let values: Vec<i64> = new Array(n).fill(0);
+                const nulls = gatherSliceNulls(slabs, loB, hiB, at, end, c, n);
+                let to: i64 = 0;
+                for (const i of range(at, end)) {
+                    const p = slabs[i]; const lo = i64(p.offsets[loB]); const hi = i64(p.offsets[hiB]); const m = hi - lo;
+                    if (m <= 0) { continue; }
+                    const lane = p.lanes[c]; const col = p.cols[c];
+                    if (lane !== undefined) { widenSliceInto(values, to, lane, p.cols, lo, hi); }
+                    else if (col.kind === "int") { copyI64Slice(values, to, col.values, lo, m); }
+                    to += m;
+                }
+                cols.push({ kind: "int", values, nulls });
+                continue;
+            }
+            cols.push(sliceConcatSlabs(slabs, loB, hiB, at, end, c, first.types[c]));
+            continue;
+        }
+        if (fc.kind === "int") {
+            parts.push(-1);
+            let uniform = true;
+            for (const i of range(at + 1, end)) { if (slabs[i].cols[c].kind !== "int") { uniform = false; break; } }
+            if (uniform) {
+                let values: Vec<i64> = new Array(n).fill(0);
+                const nulls = gatherSliceNulls(slabs, loB, hiB, at, end, c, n);
+                let to: i64 = 0;
+                for (const i of range(at, end)) {
+                    const p = slabs[i]; const lo = i64(p.offsets[loB]); const hi = i64(p.offsets[hiB]); const m = hi - lo;
+                    if (m <= 0) { continue; }
+                    const pc = p.cols[c];
+                    if (pc.kind === "int") { copyI64Slice(values, to, pc.values, lo, m); }
+                    to += m;
+                }
+                cols.push({ kind: "int", values, nulls });
+            } else {
+                cols.push(sliceConcatSlabs(slabs, loB, hiB, at, end, c, first.types[c]));
+            }
+        } else if (fc.kind === "float") {
+            parts.push(-1);
+            let uniform = true;
+            for (const i of range(at + 1, end)) { if (slabs[i].cols[c].kind !== "float") { uniform = false; break; } }
+            if (uniform) {
+                let values: Vec<f64> = new Array(n).fill(0.0);
+                const nulls = gatherSliceNulls(slabs, loB, hiB, at, end, c, n);
+                let to: i64 = 0;
+                for (const i of range(at, end)) {
+                    const p = slabs[i]; const lo = i64(p.offsets[loB]); const hi = i64(p.offsets[hiB]); const m = hi - lo;
+                    if (m <= 0) { continue; }
+                    const pc = p.cols[c];
+                    if (pc.kind === "float") { const v = pc.values; for (const k of range(0, m)) { values[to + k] = v[lo + k]; } }
+                    to += m;
+                }
+                cols.push({ kind: "float", values, nulls });
+            } else {
+                cols.push(sliceConcatSlabs(slabs, loB, hiB, at, end, c, first.types[c]));
+            }
+        } else if (fc.kind === "text") {
+            const sp = sharedStringsPart(slabs, at, end, c);
+            if (end === at + 1 || sp >= 0) {
+                parts.push(sp);
+                let codes: Vec<u32> = new Array(n).fill(0u);
+                const nulls = gatherSliceNulls(slabs, loB, hiB, at, end, c, n);
+                let to: i64 = 0;
+                for (const i of range(at, end)) {
+                    const p = slabs[i]; const lo = i64(p.offsets[loB]); const hi = i64(p.offsets[hiB]); const m = hi - lo;
+                    if (m <= 0) { continue; }
+                    const pc = p.cols[c];
+                    if (pc.kind === "text") { copyU32Slice(codes, to, pc.codes, lo, m); }
+                    to += m;
+                }
+                cols.push({ kind: "text", codes, dict: fc.dict, sorted: fc.sorted, nulls });
+            } else {
+                parts.push(-1);
+                cols.push(sliceConcatSlabs(slabs, loB, hiB, at, end, c, first.types[c]));
+            }
+        } else {
+            parts.push(-1);
+            cols.push(sliceConcatSlabs(slabs, loB, hiB, at, end, c, first.types[c]));
+        }
+    }
+    return { batch: { cols, types: first.types, n, base: 0, ids: [] }, parts };
+}
+
+/** Groups SLABS by their primary text key's shared scan part tag in O(N + maxPart) so identical dictionaries stay adjacent. */
+export function sortSlabsByPart(slabs: Vec<SpreadSlab>, nt: i64): Vec<SpreadSlab> {
+    if (nt <= 0 || slabs.length <= 1) { return slabs; }
+    let maxP: i64 = -1;
+    let tags: Vec<i64> = new Array(slabs.length).fill(-1);
+    for (const i of range(0, slabs.length)) {
+        const sl = slabs[i]; const slot = sl.cols.length - nt;
+        if (slot >= 0 && slot < sl.lanes.length) {
+            const l = sl.lanes[slot];
+            if (l !== undefined && l.kind === "strings" && l.part >= 0) {
+                tags[i] = l.part; if (l.part > maxP) { maxP = l.part; }
+            }
+        }
+    }
+    if (maxP < 0 || maxP >= 65536) { return slabs; }
+    const buckets = maxP + 2;
+    let counts: Vec<i64> = new Array(buckets).fill(0);
+    for (const t of tags) { counts[t + 1] += 1; }
+    let starts: Vec<i64> = new Array(buckets + 1).fill(0);
+    for (const b of range(0, buckets)) { starts[b + 1] = starts[b] + counts[b]; }
+    let next = starts.slice(0, buckets);
+    let out: Vec<SpreadSlab> = new Array(slabs.length).fill(slabs[0]);
+    for (const i of range(0, slabs.length)) {
+        const b = tags[i] + 1; const at = next[b]; next[b] = at + 1; out[at] = slabs[i];
+    }
+    return out;
+}
+
+/** Arg kind tag in SubSpread for wide (highs.length > 0) or mixed-scale decimal arguments stored as per-subpart Column chunks. */
+export const ARG_VAR_DEC: i64 = 5;
+
+/** One partition's spread slabs radix-scattered into SPLIT pooled L2-cache-friendly subparts (<= SUBPARTS), with
+ * pre-computed hashes, widened non-text key words, pre-resolved text refs, and widened aggregate arguments.
+ * Per-subpart vectors stay <= ~1 MiB (inside the allocator's pooled freelist) and are released via dropSub(s). */
+export type SubSpread = {
+    split: i64;
+    lens: Vec<i64>;
+    hashes: Vec<Vec<u64>>;
+    keyWords: Vec<Vec<Vec<i64>>>;
+    keyNulls: Vec<Vec<bytes>>;
+    keyScales: Vec<i64>;
+    trefs: Vec<Vec<Vec<i64>>>;
+    tdicts: Vec<Texts>;
+    tdictParts: Vec<i64>;
+    tdictMap: Vec<Vec<i64>>;
+    argKinds: Vec<i64>;
+    argScales: Vec<i64>;
+    argTypes: Vec<Type>;
+    argInts: Vec<Vec<Vec<i64>>>;
+    argFloats: Vec<Vec<Vec<f64>>>;
+    argCols: Vec<Vec<Vec<Column>>>;
+    argNulls: Vec<Vec<bytes>>;
+};
+
+/** Computes row hashes for M rows of key words SRCW[0..NK) (at per-column offset SRCOFF[j], with optional NULLS at LO) into OUT[0..M). */
+function hashWordsInto(
+    srcW: Vec<Vec<i64>>, srcOff: Vec<i64>, keyNullCols: Vec<bytes>, lo: i64, m: i64, out: mut Vec<u64>
+): void {
+    const nk = srcW.length;
+    let anyNull = false;
+    for (const ns of keyNullCols) { if (ns.length > 0) { anyNull = true; break; } }
+    if (!anyNull && nk === 1) {
+        const w0 = srcW[0]; const o0 = srcOff[0]; let i: i64 = 0;
+        while (i + 8 <= m) { out[i] = mix64x8(u64x8(i64x8(w0, o0 + i))); i += 8; }
+        while (i < m) { out[i] = mix64(unsigned(w0[o0 + i], 64)); i += 1; }
+        return;
+    }
+    if (!anyNull && nk === 2) {
+        const w0 = srcW[0]; const o0 = srcOff[0]; const w1 = srcW[1]; const o1 = srcOff[1]; let i: i64 = 0;
+        while (i + 8 <= m) {
+            const h0 = mix64x8(u64x8(i64x8(w0, o0 + i)));
+            out[i] = mix64x8(h0 ^ u64x8(i64x8(w1, o1 + i))); i += 8;
+        }
+        while (i < m) { out[i] = mix64(mix64(unsigned(w0[o0 + i], 64)) ^ unsigned(w1[o1 + i], 64)); i += 1; }
+        return;
+    }
+    if (!anyNull && nk === 3) {
+        const w0 = srcW[0]; const o0 = srcOff[0]; const w1 = srcW[1]; const o1 = srcOff[1]; const w2 = srcW[2]; const o2 = srcOff[2]; let i: i64 = 0;
+        while (i + 8 <= m) {
+            const h0 = mix64x8(u64x8(i64x8(w0, o0 + i)));
+            const h1 = mix64x8(h0 ^ u64x8(i64x8(w1, o1 + i)));
+            out[i] = mix64x8(h1 ^ u64x8(i64x8(w2, o2 + i))); i += 8;
+        }
+        while (i < m) {
+            const a = mix64(unsigned(w0[o0 + i], 64));
+            out[i] = mix64(mix64(a ^ unsigned(w1[o1 + i], 64)) ^ unsigned(w2[o2 + i], 64)); i += 1;
+        }
+        return;
+    }
+    for (const i of range(0, m)) { out[i] = 0u; }
+    for (const j of range(0, nk)) {
+        const w = srcW[j]; const oj = srcOff[j]; const ns = keyNullCols[j];
+        if (ns.length === 0) {
+            let i: i64 = 0;
+            while (i + 8 <= m) { out[i] = mix64x8(u64x8(out, i) ^ u64x8(i64x8(w, oj + i))); i += 8; }
+            while (i < m) { out[i] = mix64(out[i] ^ unsigned(w[oj + i], 64)); i += 1; }
+        } else {
+            for (const i of range(0, m)) {
+                out[i] = mix64(out[i] ^ (ns[lo + i] === 1u ? TYPED_NULL_WORD : unsigned(w[oj + i], 64)));
+            }
+        }
+    }
+}
+
+/** Per-subpart exact-sized scatter helpers for general shapes (multi-key, NULLs, float/decimal args). */
+function scatterSubU64(dsts: mut Vec<Vec<u64>>, src: Vec<u64>, ord: Vec<u32>, starts: Vec<i64>, lens: Vec<i64>, split: i64): void {
+    for (const s of range(0, split)) {
+        const s0 = starts[s]; const s1 = starts[s + 1]; const cnt = s1 - s0; if (cnt <= 0) { continue; }
+        let dst = dsts[s]; dsts[s] = []; const base = lens[s];
+        for (const k of range(0, cnt)) { dst[base + k] = src[i64(ord[s0 + k])]; }
+        dsts[s] = dst;
+    }
+}
+
+function scatterSubI64(dsts: mut Vec<Vec<i64>>, src: Vec<i64>, ord: Vec<u32>, starts: Vec<i64>, lens: Vec<i64>, split: i64, off: i64): void {
+    for (const s of range(0, split)) {
+        const s0 = starts[s]; const s1 = starts[s + 1]; const cnt = s1 - s0; if (cnt <= 0) { continue; }
+        let dst = dsts[s]; dsts[s] = []; const base = lens[s];
+        for (const k of range(0, cnt)) { dst[base + k] = src[off + i64(ord[s0 + k])]; }
+        dsts[s] = dst;
+    }
+}
+
+function scatterSubF64(dsts: mut Vec<Vec<f64>>, src: Vec<f64>, ord: Vec<u32>, starts: Vec<i64>, lens: Vec<i64>, split: i64, off: i64): void {
+    for (const s of range(0, split)) {
+        const s0 = starts[s]; const s1 = starts[s + 1]; const cnt = s1 - s0; if (cnt <= 0) { continue; }
+        let dst = dsts[s]; dsts[s] = []; const base = lens[s];
+        for (const k of range(0, cnt)) { dst[base + k] = src[off + i64(ord[s0 + k])]; }
+        dsts[s] = dst;
+    }
+}
+
+function scatterSubBytes(dsts: mut Vec<bytes>, src: bytes, ord: Vec<u32>, starts: Vec<i64>, lens: Vec<i64>, split: i64, off: i64): void {
+    if (src.length === 0) { return; }
+    for (const s of range(0, split)) {
+        const s0 = starts[s]; const s1 = starts[s + 1]; const cnt = s1 - s0; if (cnt <= 0) { continue; }
+        let dst = dsts[s]; dsts[s] = b""; const base = lens[s];
+        for (const k of range(0, cnt)) { dst[base + k] = src[off + i64(ord[s0 + k])]; }
+        dsts[s] = dst;
+    }
+}
+
+/** Fused widen + per-subpart scatter for narrow byte/half/word argument lanes without a temporary widened buffer. */
+function scatterSubLaneI64(dsts: mut Vec<Vec<i64>>, lane: Lane, ord: Vec<u32>, starts: Vec<i64>, lens: Vec<i64>, split: i64, lo: i64): void {
+    if (lane.kind === "strings") { return; }
+    for (const s of range(0, split)) {
+        const s0 = starts[s]; const s1 = starts[s + 1]; const cnt = s1 - s0; if (cnt <= 0) { continue; }
+        let dst = dsts[s]; dsts[s] = []; const base = lens[s];
+        switch (lane.kind) {
+            case "byte": {
+                const v = lane.values; const from = lane.from;
+                for (const k of range(0, cnt)) { dst[base + k] = i64(v[lo + i64(ord[s0 + k])]) + from; }
+                break;
+            }
+            case "half": {
+                const v = lane.values; const from = lane.from;
+                for (const k of range(0, cnt)) { dst[base + k] = i64(v[lo + i64(ord[s0 + k])]) + from; }
+                break;
+            }
+            case "word": {
+                const v = lane.values; const from = lane.from;
+                for (const k of range(0, cnt)) { dst[base + k] = i64(v[lo + i64(ord[s0 + k])]) + from; }
+                break;
+            }
+            case "strings": { break; }
+        }
+        dsts[s] = dst;
+    }
+}
+
+/** Resolves and scatters one text key's pre-packed references (EMPTY_REF / -1 / dictHi|code) into exact-sized per-subpart DSTS. */
+function scatterSubTrefs(
+    dsts: mut Vec<Vec<i64>>, codes: Vec<u32>, nulls: bytes, tat: Vec<i64>, dictHi: i64, emptyCode: i64,
+    ord: Vec<u32>, starts: Vec<i64>, lens: Vec<i64>, split: i64, lo: i64
+): void {
+    const hasNulls = nulls.length > 0;
+    for (const s of range(0, split)) {
+        const s0 = starts[s]; const s1 = starts[s + 1]; const cnt = s1 - s0; if (cnt <= 0) { continue; }
+        let dst = dsts[s]; dsts[s] = []; const base = lens[s];
+        if (!hasNulls && emptyCode === 0) {
+            for (const k of range(0, cnt)) {
+                const code = i64(codes[lo + i64(ord[s0 + k])]);
+                dst[base + k] = code === 0 ? EMPTY_REF : (dictHi | code);
+            }
+        } else if (!hasNulls && emptyCode === -1) {
+            for (const k of range(0, cnt)) { dst[base + k] = dictHi | i64(codes[lo + i64(ord[s0 + k])]); }
+        } else if (!hasNulls) {
+            for (const k of range(0, cnt)) {
+                const code = i64(codes[lo + i64(ord[s0 + k])]);
+                dst[base + k] = tat[code + 1] === tat[code] ? EMPTY_REF : (dictHi | code);
+            }
+        } else {
+            for (const k of range(0, cnt)) {
+                const at = lo + i64(ord[s0 + k]);
+                if (nulls[at] === 1u) { dst[base + k] = -1; continue; }
+                const code = i64(codes[at]);
+                if (emptyCode >= -1) { dst[base + k] = code === emptyCode ? EMPTY_REF : (dictHi | code); }
+                else { dst[base + k] = tat[code + 1] === tat[code] ? EMPTY_REF : (dictHi | code); }
+            }
+        }
+        dsts[s] = dst;
+    }
+}
+
+/** Fused 1-loop exact-sized scatter for non-NULL 2-key (1 non-text + 1 text) shapes: reads ord once and skips text keyWords. */
+function scatterSubFastText2(
+    out: mut SubSpread, k0Idx: i64, tmpH: Vec<u64>, w0: Vec<i64>, o0: i64,
+    codes: Vec<u32>, tat: Vec<i64>, dictHi: i64, emptyCode: i64,
+    ord: Vec<u32>, starts: Vec<i64>, split: i64, lo: i64
+): void {
+    let dstHs = out.hashes; out.hashes = [];
+    let dstK0s = out.keyWords[k0Idx]; out.keyWords[k0Idx] = [];
+    let dstTs = out.trefs[0]; out.trefs[0] = [];
+    const lens = out.lens;
+    for (const s of range(0, split)) {
+        const s0 = starts[s]; const s1 = starts[s + 1]; const cnt = s1 - s0; if (cnt <= 0) { continue; }
+        const base = lens[s];
+        let dH = dstHs[s]; dstHs[s] = [];
+        let dK0 = dstK0s[s]; dstK0s[s] = [];
+        let dT = dstTs[s]; dstTs[s] = [];
+        if (emptyCode === 0) {
+            for (const k of range(0, cnt)) {
+                const idx = i64(ord[s0 + k]);
+                dH[base + k] = tmpH[idx]; dK0[base + k] = w0[o0 + idx];
+                const code = i64(codes[lo + idx]);
+                dT[base + k] = code === 0 ? EMPTY_REF : (dictHi | code);
+            }
+        } else if (emptyCode === -1) {
+            for (const k of range(0, cnt)) {
+                const idx = i64(ord[s0 + k]);
+                dH[base + k] = tmpH[idx]; dK0[base + k] = w0[o0 + idx];
+                dT[base + k] = dictHi | i64(codes[lo + idx]);
+            }
+        } else {
+            for (const k of range(0, cnt)) {
+                const idx = i64(ord[s0 + k]);
+                dH[base + k] = tmpH[idx]; dK0[base + k] = w0[o0 + idx];
+                const code = i64(codes[lo + idx]);
+                dT[base + k] = tat[code + 1] === tat[code] ? EMPTY_REF : (dictHi | code);
+            }
+        }
+        dstHs[s] = dH; dstK0s[s] = dK0; dstTs[s] = dT;
+    }
+    out.hashes = dstHs; out.keyWords[k0Idx] = dstK0s; out.trefs[0] = dstTs;
+}
+
+/** Fused 1-loop exact-sized scatter for non-NULL 3-key (2 non-text + 1 text) shapes: reads ord once and skips text keyWords. */
+function scatterSubFastText3(
+    out: mut SubSpread, k0Idx: i64, k1Idx: i64, tmpH: Vec<u64>, w0: Vec<i64>, o0: i64, w1: Vec<i64>, o1: i64,
+    codes: Vec<u32>, tat: Vec<i64>, dictHi: i64, emptyCode: i64,
+    ord: Vec<u32>, starts: Vec<i64>, split: i64, lo: i64
+): void {
+    let dstHs = out.hashes; out.hashes = [];
+    let dstK0s = out.keyWords[k0Idx]; out.keyWords[k0Idx] = [];
+    let dstK1s = out.keyWords[k1Idx]; out.keyWords[k1Idx] = [];
+    let dstTs = out.trefs[0]; out.trefs[0] = [];
+    const lens = out.lens;
+    for (const s of range(0, split)) {
+        const s0 = starts[s]; const s1 = starts[s + 1]; const cnt = s1 - s0; if (cnt <= 0) { continue; }
+        const base = lens[s];
+        let dH = dstHs[s]; dstHs[s] = [];
+        let dK0 = dstK0s[s]; dstK0s[s] = [];
+        let dK1 = dstK1s[s]; dstK1s[s] = [];
+        let dT = dstTs[s]; dstTs[s] = [];
+        if (emptyCode === 0) {
+            for (const k of range(0, cnt)) {
+                const idx = i64(ord[s0 + k]);
+                dH[base + k] = tmpH[idx]; dK0[base + k] = w0[o0 + idx]; dK1[base + k] = w1[o1 + idx];
+                const code = i64(codes[lo + idx]);
+                dT[base + k] = code === 0 ? EMPTY_REF : (dictHi | code);
+            }
+        } else if (emptyCode === -1) {
+            for (const k of range(0, cnt)) {
+                const idx = i64(ord[s0 + k]);
+                dH[base + k] = tmpH[idx]; dK0[base + k] = w0[o0 + idx]; dK1[base + k] = w1[o1 + idx];
+                dT[base + k] = dictHi | i64(codes[lo + idx]);
+            }
+        } else {
+            for (const k of range(0, cnt)) {
+                const idx = i64(ord[s0 + k]);
+                dH[base + k] = tmpH[idx]; dK0[base + k] = w0[o0 + idx]; dK1[base + k] = w1[o1 + idx];
+                const code = i64(codes[lo + idx]);
+                dT[base + k] = tat[code + 1] === tat[code] ? EMPTY_REF : (dictHi | code);
+            }
+        }
+        dstHs[s] = dH; dstK0s[s] = dK0; dstK1s[s] = dK1; dstTs[s] = dT;
+    }
+    out.hashes = dstHs; out.keyWords[k0Idx] = dstK0s; out.keyWords[k1Idx] = dstK1s; out.trefs[0] = dstTs;
+}
+
+/** Fused 1-loop exact-sized scatter for non-NULL 2-int-key hashes+keyWords[0..1] plus 0-2 non-NULL int/decimal args: reads ord once per slab. */
+function scatterSubFastInt2(
+    out: mut SubSpread, tmpH: Vec<u64>, w0: Vec<i64>, o0: i64, w1: Vec<i64>, o1: i64,
+    na: i64, a0: Vec<i64>, ao0: i64, a1: Vec<i64>, ao1: i64, ord: Vec<u32>, starts: Vec<i64>, split: i64
+): void {
+    let dstHs = out.hashes; out.hashes = [];
+    let dstK0s = out.keyWords[0]; out.keyWords[0] = [];
+    let dstK1s = out.keyWords[1]; out.keyWords[1] = [];
+    let dstA0s: Vec<Vec<i64>> = []; let dstA1s: Vec<Vec<i64>> = [];
+    if (na >= 1) { dstA0s = out.argInts[0]; out.argInts[0] = []; }
+    if (na >= 2) { dstA1s = out.argInts[1]; out.argInts[1] = []; }
+    const lens = out.lens;
+    for (const s of range(0, split)) {
+        const s0 = starts[s]; const s1 = starts[s + 1]; const cnt = s1 - s0; if (cnt <= 0) { continue; }
+        const base = lens[s];
+        let dH = dstHs[s]; dstHs[s] = [];
+        let dK0 = dstK0s[s]; dstK0s[s] = [];
+        let dK1 = dstK1s[s]; dstK1s[s] = [];
+        if (na === 2) {
+            let dA0 = dstA0s[s]; dstA0s[s] = [];
+            let dA1 = dstA1s[s]; dstA1s[s] = [];
+            for (const k of range(0, cnt)) {
+                const idx = i64(ord[s0 + k]);
+                dH[base + k] = tmpH[idx]; dK0[base + k] = w0[o0 + idx]; dK1[base + k] = w1[o1 + idx];
+                dA0[base + k] = a0[ao0 + idx]; dA1[base + k] = a1[ao1 + idx];
+            }
+            dstA0s[s] = dA0; dstA1s[s] = dA1;
+        } else if (na === 1) {
+            let dA0 = dstA0s[s]; dstA0s[s] = [];
+            for (const k of range(0, cnt)) {
+                const idx = i64(ord[s0 + k]);
+                dH[base + k] = tmpH[idx]; dK0[base + k] = w0[o0 + idx]; dK1[base + k] = w1[o1 + idx];
+                dA0[base + k] = a0[ao0 + idx];
+            }
+            dstA0s[s] = dA0;
+        } else {
+            for (const k of range(0, cnt)) {
+                const idx = i64(ord[s0 + k]);
+                dH[base + k] = tmpH[idx]; dK0[base + k] = w0[o0 + idx]; dK1[base + k] = w1[o1 + idx];
+            }
+        }
+        dstHs[s] = dH; dstK0s[s] = dK0; dstK1s[s] = dK1;
+    }
+    out.hashes = dstHs; out.keyWords[0] = dstK0s; out.keyWords[1] = dstK1s;
+    if (na >= 1) { out.argInts[0] = dstA0s; }
+    if (na >= 2) { out.argInts[1] = dstA1s; }
+}
+
+/** O(1) dictionary registration for partition-shared SubSpread dictionaries by (keyIdx, scanPart). */
+function subDictOf(
+    tdicts: mut Vec<Texts>, tdictParts: mut Vec<i64>, tdictMap: mut Vec<Vec<i64>>,
+    j: i64, p: i64, dict: Texts, part: i64
+): i64 {
+    if (part >= 0) {
+        let pm = tdictMap[p]; tdictMap[p] = [];
+        if (part < pm.length && pm[part] >= 0) { const k = pm[part]; tdictMap[p] = pm; return k; }
+        const idx = tdicts.length;
+        tdicts.push(dict); tdictParts.push((j << 32) | part);
+        while (pm.length <= part) { pm.push(-1); }
+        pm[part] = idx; tdictMap[p] = pm;
+        return idx;
+    }
+    const idx = tdicts.length;
+    tdicts.push(dict); tdictParts.push(-1);
+    return idx;
+}
+
+/** Binds key column J of SL[LO..HI) directly to SRCW/SRCOFF when already full-width i64, else widens into TMPW[J] (RC=1). */
+function prepareKeySlice(
+    sl: SpreadSlab, j: i64, colIdx: i64, lo: i64, hi: i64,
+    tmpW: mut Vec<Vec<i64>>, srcW: mut Vec<Vec<i64>>, srcOff: mut Vec<i64>
+): void {
+    srcW[j] = [];
+    const lane = sl.lanes[colIdx];
+    if (lane === undefined) {
+        const c = sl.cols[colIdx];
+        if (c.kind === "int") { srcW[j] = c.values; srcOff[j] = lo; return; }
+        if (c.kind === "decimal") { srcW[j] = c.values; srcOff[j] = lo; return; }
+    } else {
+        let tw = tmpW[j]; tmpW[j] = [];
+        widenSliceInto(tw, 0, lane, sl.cols, lo, hi);
+        srcW[j] = tw; srcOff[j] = 0; tmpW[j] = tw;
+        return;
+    }
+    srcW[j] = tmpW[j]; srcOff[j] = 0;
+}
+
+/** Releases subpart S's exact-sized buffers immediately after its merge finishes so the allocator reuses them. */
+export function SubSpread.dropSub(self: mut SubSpread, s: i64): void {
+    self.hashes[s] = [];
+    for (const j of range(0, self.keyWords.length)) {
+        if (self.keyWords[j].length > s) { self.keyWords[j][s] = []; }
+        if (self.keyNulls[j].length > s) { self.keyNulls[j][s] = b""; }
+    }
+    for (const p of range(0, self.trefs.length)) { self.trefs[p][s] = []; }
+    for (const e of range(0, self.argNulls.length)) {
+        if (self.argNulls[e].length > s) { self.argNulls[e][s] = b""; }
+        if (self.argInts[e].length > s) { self.argInts[e][s] = []; }
+        if (self.argFloats[e].length > s) { self.argFloats[e][s] = []; }
+        if (self.argCols[e].length > s) { self.argCols[e][s] = []; }
+    }
+}
+
+/** Allocates exact-sized per-subpart SubSpread buffers from exact subpart counts CAPS (sum === spreadRowsQ; 0 bytes for empty subparts). */
+function newSubSpread(
+    slabs: Vec<SpreadSlab>, split: i64, caps: Vec<i64>,
+    nk: i64, text: Vec<bool>, nt: i64, na: i64, keyHasNull: Vec<bool>, argHasNull: Vec<bool>,
+    argVarDec: Vec<bool>, argDecScale: Vec<i64>
+): SubSpread {
+    let lens: Vec<i64> = new Array(split).fill(0);
+    let hashes: Vec<Vec<u64>> = [];
+    for (const s of range(0, split)) { hashes.push(new Array(caps[s]).fill(0u)); }
+    let keyWords: Vec<Vec<Vec<i64>>> = []; let keyNulls: Vec<Vec<bytes>> = []; let keyScales: Vec<i64> = new Array(nk).fill(-1);
+    for (const j of range(0, nk)) {
+        if (text[j]) {
+            keyWords.push([]);
+        } else {
+            let kw: Vec<Vec<i64>> = [];
+            for (const s of range(0, split)) { kw.push(new Array(caps[s]).fill(0)); }
+            keyWords.push(kw);
+        }
+        if (keyHasNull[j]) {
+            let kn: Vec<bytes> = [];
+            for (const s of range(0, split)) { kn.push(new Array(caps[s]).fill(0u)); }
+            keyNulls.push(kn);
+        } else {
+            keyNulls.push([]);
+        }
+        if (slabs.length > 0) {
+            const c = slabs[0].cols[j];
+            if (c.kind === "decimal" && c.scale >= 0) { keyScales[j] = c.scale; }
+        }
+    }
+    let trefs: Vec<Vec<Vec<i64>>> = []; let tdictMap: Vec<Vec<i64>> = [];
+    for (const _p of range(0, nt)) {
+        let tr: Vec<Vec<i64>> = [];
+        for (const s of range(0, split)) { tr.push(new Array(caps[s]).fill(0)); }
+        trefs.push(tr); tdictMap.push([]);
+    }
+    let argKinds: Vec<i64> = []; let argScales: Vec<i64> = []; let argTypes: Vec<Type> = [];
+    let argInts: Vec<Vec<Vec<i64>>> = []; let argFloats: Vec<Vec<Vec<f64>>> = [];
+    let argCols: Vec<Vec<Vec<Column>>> = []; let argNulls: Vec<Vec<bytes>> = [];
+    for (const e of range(0, na)) {
+        const colIdx = nk + e; const c = slabs[0].cols[colIdx];
+        if (argVarDec[e]) {
+            const sc = argDecScale[e] >= 0 ? argDecScale[e] : -1;
+            argKinds.push(ARG_VAR_DEC); argScales.push(sc);
+            argTypes.push({ kind: "decimal", scale: sc });
+            argInts.push([]); argFloats.push([]); argNulls.push([]);
+            let ac: Vec<Vec<Column>> = []; for (const _s of range(0, split)) { ac.push([]); }
+            argCols.push(ac);
+            continue;
+        }
+        argTypes.push(slabs[0].types[colIdx]);
+        argCols.push([]);
+        if (argHasNull[e]) {
+            let an: Vec<bytes> = [];
+            for (const s of range(0, split)) { an.push(new Array(caps[s]).fill(0u)); }
+            argNulls.push(an);
+        } else {
+            argNulls.push([]);
+        }
+        if (c.kind === "float") {
+            argKinds.push(2); argScales.push(-1); argInts.push([]);
+            let af: Vec<Vec<f64>> = []; for (const s of range(0, split)) { af.push(new Array(caps[s]).fill(0.0)); }
+            argFloats.push(af);
+        } else {
+            argKinds.push(c.kind === "decimal" ? 4 : 1);
+            argScales.push(c.kind === "decimal" ? c.scale : -1);
+            argFloats.push([]);
+            let ai: Vec<Vec<i64>> = []; for (const s of range(0, split)) { ai.push(new Array(caps[s]).fill(0)); }
+            argInts.push(ai);
+        }
+    }
+    return {
+        split, lens, hashes, keyWords, keyNulls, keyScales, trefs, tdicts: [], tdictParts: [], tdictMap,
+        argKinds, argScales, argTypes, argInts, argFloats, argCols, argNulls
+    };
+}
+
+/** Gathers a wide or mixed-scale decimal argument column from SL[LO..) into per-subpart Column chunks, preserving highs and scales. */
+function scatterSubDecimalCol(
+    dsts: mut Vec<Vec<Column>>, sl: SpreadSlab, colIdx: i64, targetScale: i64,
+    ord: Vec<u32>, starts: Vec<i64>, split: i64, lo: i64
+): void {
+    const c = sl.cols[colIdx];
+    if (c.kind !== "decimal") { return; }
+    const lane = sl.lanes[colIdx];
+    const srcNulls = c.nulls;
+    const hasNulls = srcNulls.length > 0;
+    for (const s of range(0, split)) {
+        const s0 = starts[s]; const s1 = starts[s + 1]; const cnt = s1 - s0; if (cnt <= 0) { continue; }
+        let dst = dsts[s]; dsts[s] = [];
+        if (lane !== undefined && lane.kind !== "strings") {
+            let vals: Vec<i64> = new Array(cnt).fill(0);
+            switch (lane.kind) {
+                case "byte": { const v = lane.values; const from = lane.from; for (const k of range(0, cnt)) { vals[k] = i64(v[lo + i64(ord[s0 + k])]) + from; } break; }
+                case "half": { const v = lane.values; const from = lane.from; for (const k of range(0, cnt)) { vals[k] = i64(v[lo + i64(ord[s0 + k])]) + from; } break; }
+                case "word": { const v = lane.values; const from = lane.from; for (const k of range(0, cnt)) { vals[k] = i64(v[lo + i64(ord[s0 + k])]) + from; } break; }
+                case "strings": { break; }
+            }
+            let subNulls = b"";
+            if (hasNulls) {
+                subNulls = new Array(cnt).fill(0u);
+                for (const k of range(0, cnt)) { subNulls[k] = srcNulls[lo + i64(ord[s0 + k])]; }
+            }
+            const sc = targetScale >= 0 ? targetScale : -1;
+            const ss = targetScale >= 0 ? b"" : sameScales(cnt, c.scale);
+            dst.push({ kind: "decimal", values: vals, highs: [], scale: sc, scales: ss, nulls: subNulls });
+        } else {
+            let rows: Vec<u32> = new Array(cnt).fill(0u);
+            for (const k of range(0, cnt)) { rows[k] = u64(lo + i64(ord[s0 + k])); }
+            const g = c.gather(rows);
+            if (targetScale < 0 && g.kind === "decimal" && g.scale >= 0) {
+                dst.push({ kind: "decimal", values: g.values, highs: g.highs, scale: -1, scales: sameScales(cnt, g.scale), nulls: g.nulls });
+            } else {
+                dst.push(g);
+            }
+        }
+        dsts[s] = dst;
+    }
+}
+
+/** Scatters aggregate arguments of one slab slice [LO, HI) into exact-sized OUT, fusing narrow lane widening. */
+function scatterSubArgs(
+    out: mut SubSpread, sl: SpreadSlab, lo: i64, nk: i64, na: i64, split: i64,
+    argHasNull: Vec<bool>, ord: Vec<u32>, starts: Vec<i64>
+): void {
+    for (const e of range(0, na)) {
+        const colIdx = nk + e; const c = sl.cols[colIdx];
+        if (out.argKinds[e] === ARG_VAR_DEC) {
+            let ac = out.argCols[e]; out.argCols[e] = [];
+            scatterSubDecimalCol(ac, sl, colIdx, out.argScales[e], ord, starts, split, lo);
+            out.argCols[e] = ac;
+            continue;
+        }
+        if (argHasNull[e]) {
+            let an = out.argNulls[e]; out.argNulls[e] = [];
+            scatterSubBytes(an, c.nullsOf(), ord, starts, out.lens, split, lo);
+            out.argNulls[e] = an;
+        }
+        if (out.argKinds[e] === 2) {
+            if (c.kind === "float") {
+                let af = out.argFloats[e]; out.argFloats[e] = [];
+                scatterSubF64(af, c.values, ord, starts, out.lens, split, lo);
+                out.argFloats[e] = af;
+            }
+        } else {
+            const lane = sl.lanes[colIdx];
+            let ai = out.argInts[e]; out.argInts[e] = [];
+            if (lane !== undefined) { scatterSubLaneI64(ai, lane, ord, starts, out.lens, split, lo); }
+            else if (c.kind === "int") { scatterSubI64(ai, c.values, ord, starts, out.lens, split, lo); }
+            else if (c.kind === "decimal") { scatterSubI64(ai, c.values, ord, starts, out.lens, split, lo); }
+            out.argInts[e] = ai;
+        }
+    }
+}
+
+/** Whether NULLS contains any non-zero (NULL) marker in slice [LO, HI). */
+function hasNullSlice(nulls: bytes, lo: i64, hi: i64): bool {
+    if (nulls.length === 0) { return false; }
+    for (const i of range(lo, hi)) { if (nulls[i] !== 0u) { return true; } }
+    return false;
+}
+
+/** Per-arg decimal shape metadata across partition Q's participating slabs. */
+type SubDecInfo = { varDec: Vec<bool>; decScale: Vec<i64>; maxHighW: Vec<i64>; };
+
+function scanSubDecInfo(slabs: Vec<SpreadSlab>, nk: i64, na: i64): SubDecInfo {
+    let varDec: Vec<bool> = new Array(na).fill(false);
+    let decScale: Vec<i64> = new Array(na).fill(-2);
+    let maxHighW: Vec<i64> = new Array(na).fill(0);
+    for (const sl of slabs) {
+        for (const e of range(0, na)) {
+            const c = sl.cols[nk + e];
+            if (c.kind !== "decimal") { continue; }
+            if (c.highs.length > 0) {
+                varDec[e] = true;
+                const w = highWidth(c.values, c.highs);
+                if (w > maxHighW[e]) { maxHighW[e] = w; }
+            }
+            if (c.scale < 0) { varDec[e] = true; decScale[e] = -1; }
+            else if (decScale[e] === -2) { decScale[e] = c.scale; }
+            else if (decScale[e] !== c.scale) { varDec[e] = true; decScale[e] = -1; }
+        }
+    }
+    return { varDec, decScale, maxHighW };
+}
+
+/** Strict peak byte upper bound for exact-sized SubSpread scatter (exact 1.0x buffers + var-decimal concat + scratch + pieceSubs). */
+export function subSpreadBytes(
+    slabs: Vec<SpreadSlab>, spreadRowsQ: i64, split: i64, nk: i64, nt: i64, na: i64, maxM: i64,
+    pieceGroups: i64 = 0, nShares: i64 = 0
+): i64 {
+    if (spreadRowsQ <= 0 || split <= 1) { return 0; }
+    const dec = scanSubDecInfo(slabs, nk, na);
+    let perRow = 8 * (1 + nk + na) + nk + na;
+    let nVarDec: i64 = 0;
+    for (const e of range(0, na)) {
+        if (dec.varDec[e]) {
+            nVarDec += 1;
+            // Replace normal 9 B/row with 2x (storage + worst-case concat) * (8*(1+w) + 3).
+            perRow += 13 + 16 * dec.maxHighW[e];
+        }
+    }
+    const headers = split * (3 + nk + nt + 4 * na) * 64 + slabs.length * split * nVarDec * 64;
+    const scratch = (8 * (1 + nk + na) + 9) * maxM + (4 * split + 1) * 8;
+    const pieceSubs = pieceGroups * 8 + (nShares * (split + 1) + split) * 8;
+    return spreadRowsQ * perRow + headers + scratch + pieceSubs;
+}
+
+/** Scatters one slab's slice [LO, HI) into exact-sized per-subpart OUT, fusing non-NULL 2/3-key shapes into one loop over ORD. */
+function scatterSubSlab(
+    out: mut SubSpread, sl: SpreadSlab, lo: i64, hi: i64, hashed: i64,
+    nk: i64, text: Vec<bool>, tpos: Vec<i64>, nt: i64, na: i64, split: i64,
+    srcW: Vec<Vec<i64>>, srcOff: Vec<i64>, tmpA: mut Vec<Vec<i64>>, srcA: mut Vec<Vec<i64>>, srcAOff: mut Vec<i64>,
+    keyNullCols: Vec<bytes>, slabKeyNull: bool, keyHasNull: Vec<bool>, slabArgNull: Vec<bool>, argHasNull: Vec<bool>,
+    tmpH: Vec<u64>, ord: Vec<u32>, starts: Vec<i64>
+): void {
+    if (!slabKeyNull && nt === 1 && (nk === 2 || nk === 3)) {
+        const tIdx = text[0] ? 0 : (text[1] ? 1 : 2);
+        const c = sl.cols[tIdx];
+        if (c.kind === "text") {
+            const hl = sl.lanes[hashed];
+            const partTag = hl !== undefined && hl.kind === "strings" ? hl.part : -1;
+            const dictHi = subDictOf(out.tdicts, out.tdictParts, out.tdictMap, tIdx, 0, c.dict, partTag) << 32;
+            const emptyCode = dictEmptyCode(c.dict, c.sorted);
+            if (nk === 2) {
+                const k0 = tIdx === 0 ? 1 : 0;
+                scatterSubFastText2(out, k0, tmpH, srcW[k0], srcOff[k0], c.codes, c.dict.at, dictHi, emptyCode, ord, starts, split, lo);
+            } else {
+                const k0 = tIdx === 0 ? 1 : 0;
+                const k1 = tIdx === 2 ? 1 : 2;
+                scatterSubFastText3(out, k0, k1, tmpH, srcW[k0], srcOff[k0], srcW[k1], srcOff[k1], c.codes, c.dict.at, dictHi, emptyCode, ord, starts, split, lo);
+            }
+            if (na > 0) { scatterSubArgs(out, sl, lo, nk, na, split, argHasNull, ord, starts); }
+            return;
+        }
+    }
+    if (!slabKeyNull && nt === 0 && nk === 2) {
+        if (na === 1 && !slabArgNull[0] && out.argKinds[0] !== 2 && out.argKinds[0] !== ARG_VAR_DEC) {
+            const c0 = sl.cols[nk];
+            if (sl.lanes[nk] !== undefined || c0.kind === "int" || c0.kind === "decimal") {
+                prepareKeySlice(sl, 0, nk, lo, hi, tmpA, srcA, srcAOff);
+                scatterSubFastInt2(out, tmpH, srcW[0], srcOff[0], srcW[1], srcOff[1], 1, srcA[0], srcAOff[0], [], 0, ord, starts, split);
+                return;
+            }
+        } else if (
+            na === 2 && !slabArgNull[0] && !slabArgNull[1]
+            && out.argKinds[0] !== 2 && out.argKinds[0] !== ARG_VAR_DEC
+            && out.argKinds[1] !== 2 && out.argKinds[1] !== ARG_VAR_DEC
+        ) {
+            const c0 = sl.cols[nk]; const c1 = sl.cols[nk + 1];
+            if (
+                (sl.lanes[nk] !== undefined || c0.kind === "int" || c0.kind === "decimal")
+                && (sl.lanes[nk + 1] !== undefined || c1.kind === "int" || c1.kind === "decimal")
+            ) {
+                prepareKeySlice(sl, 0, nk, lo, hi, tmpA, srcA, srcAOff);
+                prepareKeySlice(sl, 1, nk + 1, lo, hi, tmpA, srcA, srcAOff);
+                scatterSubFastInt2(
+                    out, tmpH, srcW[0], srcOff[0], srcW[1], srcOff[1], 2, srcA[0], srcAOff[0], srcA[1], srcAOff[1], ord, starts, split
+                );
+                return;
+            }
+        }
+        scatterSubFastInt2(out, tmpH, srcW[0], srcOff[0], srcW[1], srcOff[1], 0, [], 0, [], 0, ord, starts, split);
+        if (na > 0) { scatterSubArgs(out, sl, lo, nk, na, split, argHasNull, ord, starts); }
+        return;
+    }
+    scatterSubU64(out.hashes, tmpH, ord, starts, out.lens, split);
+    for (const j of range(0, nk)) {
+        if (!text[j]) {
+            let kw = out.keyWords[j]; out.keyWords[j] = [];
+            scatterSubI64(kw, srcW[j], ord, starts, out.lens, split, srcOff[j]);
+            out.keyWords[j] = kw;
+        }
+        if (keyHasNull[j]) {
+            let kn = out.keyNulls[j]; out.keyNulls[j] = [];
+            scatterSubBytes(kn, keyNullCols[j], ord, starts, out.lens, split, lo);
+            out.keyNulls[j] = kn;
+        }
+        if (text[j]) {
+            const p = tpos[j]; const c = sl.cols[j];
+            if (c.kind === "text") {
+                const hl = sl.lanes[hashed + p];
+                const partTag = hl !== undefined && hl.kind === "strings" ? hl.part : -1;
+                const dictHi = subDictOf(out.tdicts, out.tdictParts, out.tdictMap, j, p, c.dict, partTag) << 32;
+                const emptyCode = dictEmptyCode(c.dict, c.sorted);
+                let tr = out.trefs[p]; out.trefs[p] = [];
+                scatterSubTrefs(tr, c.codes, c.nulls, c.dict.at, dictHi, emptyCode, ord, starts, out.lens, split, lo);
+                out.trefs[p] = tr;
+            }
+        }
+    }
+    if (na > 0) { scatterSubArgs(out, sl, lo, nk, na, split, argHasNull, ord, starts); }
+}
+
+/** Checks exact post-count Phase-1 (scatter) and Phase-2 (worst skewed subpart table + concat) peak against MAXBYTES before allocating SubSpread. */
+function fitsExactSubBudget(
+    subTotals: Vec<i64>, spreadRowsQ: i64, split: i64, nk: i64, nt: i64, na: i64, nSlabs: i64, maxM: i64,
+    keyHasNull: Vec<bool>, argHasNull: Vec<bool>, dec: SubDecInfo,
+    maxBytes: i64, pieceSubCounts: Vec<i64>, entryBytes: i64
+): bool {
+    if (maxBytes >= I64_MAX) { return true; }
+    let dataPerRow = 8 * (1 + nk);
+    for (const b of keyHasNull) { if (b) { dataPerRow += 1; } }
+    let varDecConcatPerRow: i64 = 0; let nVarDec: i64 = 0;
+    for (const e of range(0, na)) {
+        if (dec.varDec[e]) {
+            nVarDec += 1;
+            const cBytes = 8 * (1 + dec.maxHighW[e]) + 3;
+            dataPerRow += cBytes;
+            varDecConcatPerRow += cBytes;
+        } else {
+            dataPerRow += 8 + (argHasNull[e] ? 1 : 0);
+        }
+    }
+    const headers = split * (3 + nk + nt + 4 * na) * 64 + nSlabs * split * nVarDec * 64;
+    const exactData = spreadRowsQ * dataPerRow + headers;
+    const scratch = (8 * (1 + nk + na) + 9) * maxM + (4 * split + 1) * 8;
+    if (exactData + scratch > maxBytes) { return false; }
+    let maxSubSpread: i64 = 0; let maxSubComing: i64 = 0;
+    for (const s of range(0, split)) {
+        const sr = subTotals[s];
+        if (sr > maxSubSpread) { maxSubSpread = sr; }
+        const pg = s < pieceSubCounts.length ? pieceSubCounts[s] : 0;
+        if (pg + sr > maxSubComing) { maxSubComing = pg + sr; }
+    }
+    let worstTable = entryBytes > 0 ? maxSubComing * entryBytes : 0;
+    if (entryBytes > 0 && worstTable < 4096) { worstTable = 4096; }
+    const phase2Extra = maxSubSpread * varDecConcatPerRow + worstTable;
+    return exactData + phase2Extra <= maxBytes;
+}
+
+/** Prepares per-slice key NULL columns, widens narrow keys, and hashes slab slice [LO, HI) into TMPH. */
+function prepareSlabHashes(
+    sl: SpreadSlab, lo: i64, hi: i64, hashed: i64, nk: i64, text: Vec<bool>, tpos: Vec<i64>,
+    anyKeyNull: bool, keyHasNull: Vec<bool>, emptyNulls: Vec<bytes>,
+    tmpW: mut Vec<Vec<i64>>, srcW: mut Vec<Vec<i64>>, srcOff: mut Vec<i64>,
+    keyNullCols: mut Vec<bytes>, tmpH: mut Vec<u64>
+): bool {
+    let slabKeyNull = false;
+    if (anyKeyNull) {
+        for (const j of range(0, nk)) {
+            const ns = keyHasNull[j] ? sl.cols[j].nullsOf() : b"";
+            const hasN = keyHasNull[j] && hasNullSlice(ns, lo, hi);
+            if (hasN) { slabKeyNull = true; }
+            keyNullCols[j] = hasN ? ns : b"";
+        }
+    }
+    for (const j of range(0, nk)) { prepareKeySlice(sl, j, text[j] ? (hashed + tpos[j]) : j, lo, hi, tmpW, srcW, srcOff); }
+    hashWordsInto(srcW, srcOff, slabKeyNull ? keyNullCols : emptyNulls, lo, hi - lo, tmpH);
+    return slabKeyNull;
+}
+
+/** Computes radix order from precomputed TMPSub/HIST and scatters SL[LO..HI) into uniquely owned OUT. */
+function scatterPreparedSubSlab(
+    out: mut SubSpread, sl: SpreadSlab, lo: i64, hi: i64, hashed: i64,
+    nk: i64, text: Vec<bool>, tpos: Vec<i64>, nt: i64, na: i64, split: i64,
+    srcW: Vec<Vec<i64>>, srcOff: Vec<i64>, tmpA: mut Vec<Vec<i64>>, srcA: mut Vec<Vec<i64>>, srcAOff: mut Vec<i64>,
+    keyNullCols: Vec<bytes>, emptyNulls: Vec<bytes>, slabKeyNull: bool, keyHasNull: Vec<bool>,
+    anyArgNull: bool, slabArgNull: mut Vec<bool>, argHasNull: Vec<bool>,
+    tmpH: Vec<u64>, tmpSub: bytes, hist: Vec<i64>, starts: mut Vec<i64>, next: mut Vec<i64>, ord: mut Vec<u32>
+): void {
+    if (anyArgNull) {
+        for (const e of range(0, na)) {
+            slabArgNull[e] = argHasNull[e] && hasNullSlice(sl.cols[nk + e].nullsOf(), lo, hi);
+        }
+    }
+    const m = hi - lo;
+    starts[0] = 0;
+    for (const s of range(0, split)) { starts[s + 1] = starts[s] + hist[s]; next[s] = starts[s]; }
+    for (const k of range(0, m)) {
+        const s = i64(tmpSub[k]); const at = next[s]; next[s] = at + 1; ord[at] = u64(k);
+    }
+    scatterSubSlab(
+        out, sl, lo, hi, hashed, nk, text, tpos, nt, na, split,
+        srcW, srcOff, tmpA, srcA, srcAOff, slabKeyNull ? keyNullCols : emptyNulls, slabKeyNull, keyHasNull, slabArgNull, argHasNull, tmpH, ord, starts
+    );
+    for (const s of range(0, split)) { out.lens[s] += hist[s]; }
+}
+
+/** Exact-sized, skew-safe Level-2 radix scatter of partition Q's SLABS into SPLIT subparts (<= SUBPARTS).
+ * Counts exact per-subpart row totals before allocating SubSpread so peak memory is strictly 1.0x under any skew,
+ * and returns undefined before allocating SubSpread if the worst skewed subpart would exceed MAXBYTES. */
+export function scatterSubSpread(
+    slabs: Vec<SpreadSlab>, q: i64, split: i64, spreadRowsQ: i64,
+    nk: i64, text: Vec<bool>, tpos: Vec<i64>, nt: i64, na: i64,
+    maxBytes: i64 = I64_MAX, pieceSubCounts: Vec<i64> = [], entryBytes: i64 = 0
+): Option<SubSpread> {
+    let maxM: i64 = 0; let activeSlabs: i64 = 0; let onlySlab: i64 = -1;
+    let keyHasNull: Vec<bool> = new Array(nk).fill(false);
+    let argHasNull: Vec<bool> = new Array(na).fill(false);
+    for (const si of range(0, slabs.length)) {
+        const sl = slabs[si];
+        const lo = i64(sl.offsets[q]); const hi = i64(sl.offsets[q + 1]); const m = hi - lo;
+        if (m <= 0) { continue; }
+        activeSlabs += 1; onlySlab = si;
+        if (m > maxM) { maxM = m; }
+        for (const j of range(0, nk)) { if (!keyHasNull[j] && hasNullSlice(sl.cols[j].nullsOf(), lo, hi)) { keyHasNull[j] = true; } }
+        for (const e of range(0, na)) { if (!argHasNull[e] && hasNullSlice(sl.cols[nk + e].nullsOf(), lo, hi)) { argHasNull[e] = true; } }
+    }
+    const dec = scanSubDecInfo(slabs, nk, na);
+    for (const e of range(0, na)) { if (dec.varDec[e]) { argHasNull[e] = false; } }
+    let tmpW: Vec<Vec<i64>> = []; let srcW: Vec<Vec<i64>> = []; let srcOff: Vec<i64> = new Array(nk).fill(0);
+    for (const _j of range(0, nk)) { tmpW.push(new Array(maxM).fill(0)); srcW.push([]); }
+    const fuseA = nt === 0 && nk === 2 && (na === 1 || na === 2) ? na : 0;
+    let tmpA: Vec<Vec<i64>> = []; let srcA: Vec<Vec<i64>> = []; let srcAOff: Vec<i64> = new Array(fuseA).fill(0);
+    for (const _e of range(0, fuseA)) { tmpA.push(new Array(maxM).fill(0)); srcA.push([]); }
+    let tmpH: Vec<u64> = new Array(maxM).fill(0u);
+    let tmpSub: bytes = new Array(maxM).fill(0u);
+    let ord: Vec<u32> = new Array(maxM).fill(0u);
+    let hist: Vec<i64> = new Array(split).fill(0);
+    let subTotals: Vec<i64> = new Array(split).fill(0);
+    let starts: Vec<i64> = new Array(split + 1).fill(0);
+    let next: Vec<i64> = new Array(split).fill(0);
+    let emptyNulls: Vec<bytes> = new Array(nk).fill(b"");
+    let keyNullCols: Vec<bytes> = new Array(nk).fill(b"");
+    let anyKeyNull = false; for (const b of keyHasNull) { if (b) { anyKeyNull = true; break; } }
+    let anyArgNull = false; for (const b of argHasNull) { if (b) { anyArgNull = true; break; } }
+    let slabArgNull: Vec<bool> = new Array(na).fill(false);
+    const subMask = u64(split - 1);
+    if (activeSlabs === 0) {
+        return newSubSpread(slabs, split, subTotals, nk, text, nt, na, keyHasNull, argHasNull, dec.varDec, dec.decScale);
+    }
+    if (activeSlabs === 1) {
+        const sl = slabs[onlySlab];
+        const lo = i64(sl.offsets[q]); const hi = i64(sl.offsets[q + 1]); const m = hi - lo;
+        const hashed = sl.cols.length - nt;
+        const slabKeyNull = prepareSlabHashes(sl, lo, hi, hashed, nk, text, tpos, anyKeyNull, keyHasNull, emptyNulls, tmpW, srcW, srcOff, keyNullCols, tmpH);
+        for (const k of range(0, m)) {
+            const s = i64((tmpH[k] >> SUBPART_SHIFT) & subMask);
+            tmpSub[k] = u64(s); hist[s] += 1;
+        }
+        if (!fitsExactSubBudget(hist, spreadRowsQ, split, nk, nt, na, 1, maxM, keyHasNull, argHasNull, dec, maxBytes, pieceSubCounts, entryBytes)) {
+            return undefined;
+        }
+        let out = newSubSpread(slabs, split, hist, nk, text, nt, na, keyHasNull, argHasNull, dec.varDec, dec.decScale);
+        scatterPreparedSubSlab(
+            out, sl, lo, hi, hashed, nk, text, tpos, nt, na, split,
+            srcW, srcOff, tmpA, srcA, srcAOff, keyNullCols, emptyNulls, slabKeyNull, keyHasNull, anyArgNull, slabArgNull, argHasNull,
+            tmpH, tmpSub, hist, starts, next, ord
+        );
+        return out;
+    }
+    // Exact per-subpart count pass for multi-slab partitions before allocating exact 1.0x SubSpread (keeps out uniquely owned).
+    for (const sl of slabs) {
+        const lo = i64(sl.offsets[q]); const hi = i64(sl.offsets[q + 1]); const m = hi - lo;
+        if (m <= 0) { continue; }
+        prepareSlabHashes(sl, lo, hi, sl.cols.length - nt, nk, text, tpos, anyKeyNull, keyHasNull, emptyNulls, tmpW, srcW, srcOff, keyNullCols, tmpH);
+        for (const k of range(0, m)) { subTotals[i64((tmpH[k] >> SUBPART_SHIFT) & subMask)] += 1; }
+    }
+    if (!fitsExactSubBudget(subTotals, spreadRowsQ, split, nk, nt, na, activeSlabs, maxM, keyHasNull, argHasNull, dec, maxBytes, pieceSubCounts, entryBytes)) {
+        return undefined;
+    }
+    let out = newSubSpread(slabs, split, subTotals, nk, text, nt, na, keyHasNull, argHasNull, dec.varDec, dec.decScale);
+    for (const sl of slabs) {
+        const lo = i64(sl.offsets[q]); const hi = i64(sl.offsets[q + 1]); const m = hi - lo;
+        if (m <= 0) { continue; }
+        const hashed = sl.cols.length - nt;
+        const slabKeyNull = prepareSlabHashes(sl, lo, hi, hashed, nk, text, tpos, anyKeyNull, keyHasNull, emptyNulls, tmpW, srcW, srcOff, keyNullCols, tmpH);
+        for (const s of range(0, split)) { hist[s] = 0; }
+        for (const k of range(0, m)) {
+            const s = i64((tmpH[k] >> SUBPART_SHIFT) & subMask);
+            tmpSub[k] = u64(s); hist[s] += 1;
+        }
+        scatterPreparedSubSlab(
+            out, sl, lo, hi, hashed, nk, text, tpos, nt, na, split,
+            srcW, srcOff, tmpA, srcA, srcAOff, keyNullCols, emptyNulls, slabKeyNull, keyHasNull, anyArgNull, slabArgNull, argHasNull,
+            tmpH, tmpSub, hist, starts, next, ord
+        );
+    }
+    return out;
 }
