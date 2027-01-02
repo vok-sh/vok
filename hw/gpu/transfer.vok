@@ -916,6 +916,37 @@ function readParts(sysPread: i64, f: u64, s: Vec<ReadSpan>, from: i64, to: i64):
     return true;
 }
 
+/** Byte volume per worker thread when `fillBatch` falls back to parallel `pread64` across few large spans. */
+export const BATCH_SHARE_BYTES: i64 = 8 << 20;
+
+/** Partitions span `sizes` into at most `maxThreads` contiguous `[from, to)` slices balanced by byte volume.
+ * Returns a single `[0, count]` slice when `count <= 1` or neither span count nor byte volume merits threading. */
+export function batchReadRanges(sizes: Vec<i64>, maxThreads: i64): Vec<Vec<i64>> {
+    const count = sizes.length;
+    if (count === 0) { return []; }
+    if (count === 1 || maxThreads <= 1) { return [[0, count]]; }
+    let total: i64 = 0;
+    for (const sz of sizes) { total += sz; }
+    if (total <= 0) { return [[0, count]]; }
+    const want = Math.maxI64(count / READ_SHARE, total / BATCH_SHARE_BYTES);
+    const shares = Math.maxI64(1, Math.minI64(Math.minI64(count, maxThreads), want));
+    if (shares <= 1) { return [[0, count]]; }
+    const target = Math.maxI64(1, (total + shares - 1) / shares);
+    let out: Vec<Vec<i64>> = [];
+    let from: i64 = 0;
+    let acc: i64 = 0;
+    for (const i of range(0, count)) {
+        acc += sizes[i];
+        if (out.length + 1 < shares && acc >= target) {
+            out.push([from, i + 1]);
+            from = i + 1;
+            acc = 0;
+        }
+    }
+    if (from < count) { out.push([from, count]); }
+    return out;
+}
+
 function fillBatch(self: Gpu, s: Vec<ReadSpan>, packed: bool): void throws string {
     const count = s.length;
     const reader = self._reader;
@@ -937,23 +968,32 @@ function fillBatch(self: Gpu, s: Vec<ReadSpan>, packed: bool): void throws strin
         self._nat.write(parts, list);
         if (reader.readMany(s[0].fd, s[0].host, parts, list.length / 16)) { return; }
     }
+    if (count === 1 && s[0].skip === 0 && s[0].take === s[0].size
+        && preadParallel(s[0].fd, s[0].host, s[0].offset, s[0].size)) {
+        return;
+    }
     const sysPread = wireNumber(linuxAbi(), PREAD64);
     const f = sysPread >= 0 ? 0u : libcSymbol(self._nat, "pread");
-    const shares = Math.maxI64(1, Math.minI64(Math.minI64(Task.cores(), FILE_THREADS), count / READ_SHARE));
-    const each = (count + shares - 1) / shares;
+    let sizes: Vec<i64> = [];
+    for (const part of s) { sizes.push(part.size); }
+    const ranges = batchReadRanges(sizes, Math.minI64(Task.cores(), FILE_THREADS));
     // Every share of a large batch has a thread: the caller's own share held a server's stepping thread.
-    let all = true; if (shares === 1) { all = readParts(sysPread, f, s, 0, count); }
-    let threads: Vec<Task.Thread<bool>> = [];
-    for (const i of range(0, shares > 1 ? shares : 0)) {
-        const from = i * each; const to = Math.minI64(count, from + each);
-        if (from < to) { threads.push(Task.thread((): bool => readParts(sysPread, f, s, from, to))); }
+    let all = true;
+    if (ranges.length <= 1) { all = readParts(sysPread, f, s, 0, count); }
+    else {
+        let threads: Vec<Task.Thread<bool>> = [];
+        for (const r of ranges) {
+            const from = r[0]; const to = r[1];
+            threads.push(Task.thread((): bool => readParts(sysPread, f, s, from, to)));
+        }
+        for (const t of threads) { try { all = t.join() && all; } catch { all = false; } }
     }
-    for (const t of threads) { try { all = t.join() && all; } catch { all = false; } }
     if (!all) { throw "a read of a file batch came short"; }
 }
 
-function sendBatch(self: Gpu, s: Vec<ReadSpan>, packed: bool): void throws string {
+function sendBatch(self: Gpu, s: Vec<ReadSpan>, canPack: bool): void throws string {
     if (s.length === 0) { return; }
+    const packed = canPack && !s.some(p => p.fd !== s[0].fd);
     fillBatch(self, s, packed);
     for (const part of s) {
         check(self._nat.call(calls(self).copyAsync, [part.target, part.host + u64(part.skip), u64(part.take), self._side]), "copy to device")!;
@@ -1030,8 +1070,8 @@ function readBatch(self: Gpu, reads: Vec<FileRead>, alignment: i64): void throws
     }
     if (most === 0) { return; }
     // Keep several independent ranges in flight instead of waiting for the largest range on its own.
-    const batchFile = reads.length > 1 && self._reader !== undefined && !reads.some(r => r.fd !== reads[0].fd);
-    const piece = Math.minI64(total, batchFile ? FILE_PART : Math.minI64(UPLOAD_PIECE, Math.maxI64(most, FILE_PART)));
+    const batched = reads.length > 1;
+    const piece = Math.minI64(total, batched && self._reader !== undefined ? FILE_PART : Math.minI64(UPLOAD_PIECE, Math.maxI64(most, FILE_PART)));
     const sysFadvise = wireNumber(linuxAbi(), FADVISE64);
     let advise = 0u;
     let hints: Vec<i64> = [];
@@ -1044,43 +1084,54 @@ function readBatch(self: Gpu, reads: Vec<FileRead>, alignment: i64): void throws
     const adviseFn = advise;
     const wanted = hints;
     const hinted: Option<Task.Thread<bool>> = wanted.length > 0 ? Task.thread((): bool => prefetched(sysFadvise, adviseFn, wanted)) : undefined;
-    // The copies of the read before this one may still leave the same halves.
-    check(nat.call(calls(self).eventRecord, [self._halves[0], self._side]), "event")!;
-    eventDone(self, self._halves[0], "copy to device")!;
-    // Submit mapped and device destinations together. Waiting for each mapped range
-    // separately serializes the file reads and stalls unrelated device work.
-    const base = grownBlock(self, self._reads, 2 * piece + alignment - 1);
-    const halves = base + u64((alignment - i64(base % u64(alignment))) % alignment);
-    check(nat.call(calls(self).eventRecord, [self._ahead, self._stream]), "event")!;
-    check(nat.call(calls(self).streamWait, [self._side, self._ahead, 0u]), "event")!;
+    let ok = false; let submitted = false;
     const since = Profile.recording() ? self.now() : 0;
-    let turn: i64 = 0; let used: i64 = 0; let moved: i64 = 0; let batch: Vec<ReadSpan> = [];
-    for (const r of reads) {
-        let done: i64 = 0;
-        while (done < r.size) {
-            if (used === piece) {
-                sendBatch(self, batch, batchFile); batch = [];
-                check(nat.call(calls(self).eventRecord, [self._halves[turn % 2], self._side]), "event")!;
-                turn += 1; used = 0;
-                if (turn >= 2) { eventDone(self, self._halves[turn % 2], "copy to device")!; }
+    let moved: i64 = 0;
+    try {
+        // The copies of the read before this one may still leave the same halves.
+        check(nat.call(calls(self).eventRecord, [self._halves[0], self._side]), "event")!;
+        eventDone(self, self._halves[0], "copy to device")!;
+        // Submit mapped and device destinations together. Waiting for each mapped range
+        // separately serializes the file reads and stalls unrelated device work.
+        const base = grownBlock(self, self._reads, 2 * piece + alignment - 1);
+        const halves = base + u64((alignment - i64(base % u64(alignment))) % alignment);
+        check(nat.call(calls(self).eventRecord, [self._ahead, self._stream]), "event")!;
+        check(nat.call(calls(self).streamWait, [self._side, self._ahead, 0u]), "event")!;
+        let turn: i64 = 0; let used: i64 = 0; let batch: Vec<ReadSpan> = [];
+        for (const r of reads) {
+            let done: i64 = 0;
+            while (done < r.size) {
+                if (used === piece) {
+                    submitted = true;
+                    sendBatch(self, batch, batched); batch = [];
+                    check(nat.call(calls(self).eventRecord, [self._halves[turn % 2], self._side]), "event")!;
+                    turn += 1; used = 0;
+                    if (turn >= 2) { eventDone(self, self._halves[turn % 2], "copy to device")!; }
+                }
+                const skip = (r.offset + done) % alignment;
+                const n = Math.minI64(piece - used - skip, r.size - done);
+                const span = (skip + n + alignment - 1) / alignment * alignment;
+                const at = halves + u64((turn % 2) * piece + used);
+                if (alignment > 1 || batched || n <= READ_PART) {
+                    batch.push({ fd: r.fd, host: at, offset: r.offset + done - skip, size: span, skip, take: n,
+                        target: r.buffer.address() + u64(r.at + done) });
+                } else {
+                    fileBytes(self, r.fd, at, r.offset + done, n, false);
+                    submitted = true;
+                    check(nat.call(calls(self).copyAsync, [r.buffer.address() + u64(r.at + done), at, u64(n), self._side]), "copy to device")!;
+                }
+                done += n; used += span; moved += n;
             }
-            const skip = (r.offset + done) % alignment;
-            const n = Math.minI64(piece - used - skip, r.size - done);
-            const span = (skip + n + alignment - 1) / alignment * alignment;
-            const at = halves + u64((turn % 2) * piece + used);
-            if (alignment > 1 || batchFile || n <= READ_PART) {
-                batch.push({ fd: r.fd, host: at, offset: r.offset + done - skip, size: span, skip, take: n,
-                    target: r.buffer.address() + u64(r.at + done) });
-            } else {
-                fileBytes(self, r.fd, at, r.offset + done, n, false);
-                check(nat.call(calls(self).copyAsync, [r.buffer.address() + u64(r.at + done), at, u64(n), self._side]), "copy to device")!;
-            }
-            done += n; used += span; moved += n;
         }
+        if (batch.length > 0) { submitted = true; }
+        sendBatch(self, batch, batched);
+        ok = true;
+    } finally {
+        // Always join the prefetch hint thread before returning or unwinding so the caller may close FDs safely.
+        try { if (hinted !== undefined) { hinted!.join(); } } catch { /* hints only */ }
+        // On mid-batch error, drain in-flight side-stream DMA before the caller frees destination buffers.
+        if (!ok && submitted) { void(nat.call(calls(self).streamSync, [self._side])); }
     }
-    sendBatch(self, batch, batchFile);
-    // The caller closes the files after this.
-    try { if (hinted !== undefined) { hinted!.join(); } } catch { /* hints only */ }
     copied(self, since, moved, "file to device");
     // On unified-memory GPUs (e.g. GB10 Spark, Strix Halo), evict clean file-cache pages after copying into GPU memory
     // so read-only weight files do not hold a duplicate copy in the shared RAM pool and trigger host swap.
