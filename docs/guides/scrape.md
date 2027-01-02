@@ -14,7 +14,7 @@ description: Turn a whole documentation site into clean Markdown on your own com
 
 Vok is one general Apache-2.0 engine in a single binary without Python, running local LLMs and 25+ multimodal model families across NVIDIA CUDA, AMD ROCm/HIP, and Apple Metal, built in its own LLVM language.
 
-**Release status:** The current released toolchain is `vok 0.6.8`. The `examples/scrape/main.vok` server and the `contentOnly` HTML5-to-Markdown parser measured below are on the source tree (not yet shipped in `0.6.8`).
+**Release status:** The `contentOnly` HTML5-to-Markdown parser measured below ships in `vok 0.6.9` (build the server from `examples/scrape/main.vok`).
 
 ---
 
@@ -68,7 +68,7 @@ Only Vok and `fcb 0.7.0` were measured in the table above; the other tools below
 From a clean Linux or macOS machine (no Python or Node required):
 
 ```sh
-# 1. Install Vok (current release: 0.6.8; build examples/scrape from source until shipped in a release)
+# 1. Install Vok (0.6.9 or later)
 curl -fsSL https://vok.sh/install | sh
 
 # 2. Build and start the local HTML-to-Markdown server (100% local, zero cloud fallback)
@@ -181,7 +181,7 @@ Scraping runs on CPU only and needs no GPU. For supported operating systems, GPU
 - **Higher max tail latency and total CPU at `c=64`:** Max latency `102.01 ms` vs `50.82 ms` (`c=64`), `41.98 ms` vs `18.04 ms` (`c=16`); total server CPU `78.02` vs `67.94 CPU-s / 10 s` at `c=64`.
 - **Plain HTML origin fetches:** `examples/scrape/main.vok` does not yet send `Accept-Encoding: gzip` to origins (`fcb 0.7.0` does).
 - **Loopback vs live internet:** Over the public internet, network RTT and per-host rate limits dominate total wall time.
-- **Not yet in `vok 0.6.8`:** The benchmarked server lives in `examples/scrape/main.vok` on the source tree and is not yet shipped as a built-in subcommand in `0.6.8`.
+- **Built from `examples/scrape/main.vok`:** The benchmarked server is an example program in the repository rather than a built-in `vok` subcommand.
 
 ---
 
