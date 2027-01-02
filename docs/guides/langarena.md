@@ -2,13 +2,13 @@
 
 **Who wrote this and where others win:** I build Vok, so take our own benchmark run with salt. On our 2027-01-01 measurement of the 50 [LangArena](https://github.com/kostya/LangArena) programs, Vok finishes ahead of C, Rust, and Goose in total time, geometric mean, and mean peak memory — **but Goose (15/50) and C-max (13/50) both win more individual programs than Vok (11/50)** (strict sole wins across all 6 builds; 2 exact ties excluded). Vok loses `json-parsedom` by 2.54× to `C-max` and `compress-lzwdecode` by 2.50× to Goose. We have also **not yet measured Cypra** (`kostya/LangArena` PR #45, Dec 26), which the suite owner called the new champion on speed and expressiveness, so we make no claim of being first or fastest overall.
 
-Vok is one general Apache-2.0 engine in a single binary without Python, built in its own self-hosted LLVM language, running local LLMs and 25+ multimodal model families across NVIDIA CUDA, AMD ROCm/HIP, and Apple Metal.
+Vok is one general Apache-2.0 engine in a single binary without Python, written in its own language with its own compiler, running local LLMs and 25+ multimodal model families across NVIDIA CUDA, AMD ROCm/HIP, and Apple Metal.
 
 ---
 
 ## Measured result
 
-Measured on **2027-01-01** on an **AMD Ryzen 9 5900X 12-Core Processor (24 threads), 31 GB RAM, Linux 7.0**, 5 interleaved rounds, median per program. Vok was measured on commit `fd4e32e5ff` (`vok 0.6.7`, unreleased; current release is `0.6.6`).
+Measured on **2027-01-01** on an **AMD Ryzen 9 5900X 12-Core Processor (24 threads), 31 GB RAM, Linux 7.0**, 5 interleaved rounds, median per program. Vok was measured on commit `fd4e32e5ff` (version `0.6.7`; the current release is `0.6.8`, which this table does not measure).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/langarena-dark.svg">
@@ -66,6 +66,7 @@ vok run --fast hello.vok
   - Goose: `v2026.6` (`goose -O2 --standalone`, compiled with `clang 23.1.8 -O2 -w`)
 
 ```sh
+# In a checkout of this repository.
 # 1. Clone LangArena and build the suite's reference binaries (prod + max)
 git clone https://github.com/kostya/LangArena
 
