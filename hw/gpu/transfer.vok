@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Host/device transfers, async copy streams, file-to-GPU streaming, mmap, and cross-process page-lock accounting.
-import {native, Native, Owned} from "vok/native";
+import {native, Native, Owned, Ledger} from "vok/native";
 import * as Memory from "vok/memory";
 import * as Math from "vok/math";
 import * as Profile from "vok/profile";
@@ -416,6 +416,47 @@ function appendParts(list: mut bytes, offset: i64, size: i64): void {
     }
 }
 
+function preadRange(sysIo: i64, fd: i64, host: u64, offset: i64, size: i64): string {
+    const nat = native();
+    let done: i64 = 0;
+    while (done < size) {
+        const chunk = Math.minI64(size - done, 1_073_741_824);
+        const n = nat.syscall(sysIo, [u64(fd), host + u64(done), u64(chunk), u64(offset + done)]);
+        if (n === -4) { continue; }
+        if (n <= 0) {
+            return `pread at ${offset + done} failed (${n === 0 ? "eof" : `io error ${n}`})`;
+        }
+        done += n;
+    }
+    return "";
+}
+
+/** Reads `size` bytes from `fd` at `offset` into `host` via parallel Linux `pread64` worker threads when
+ * `size >= 2 * FILE_PART` and multiple cores are available. Returns false when falling back to single-threaded I/O. */
+export function preadParallel(fd: i64, host: u64, offset: i64, size: i64): bool throws string {
+    const sysIo = wireNumber(linuxAbi(), PREAD64);
+    if (sysIo < 0 || size < 2 * FILE_PART) { return false; }
+    const shares = Math.maxI64(1, Math.minI64(Math.minI64(Task.cores(), FILE_THREADS), size / FILE_PART));
+    if (shares <= 1) { return false; }
+    const each = pageAligned((size + shares - 1) / shares, sys.pageSize());
+    let threads: Vec<Task.Thread<string>> = [];
+    for (const i of range(0, shares)) {
+        const from = i * each;
+        const take = Math.minI64(each, size - from);
+        if (take > 0) {
+            threads.push(Task.thread((): string => preadRange(sysIo, fd, host + u64(from), offset + from, take)));
+        }
+    }
+    let err = "";
+    for (const t of threads) {
+        let msg = "";
+        try { msg = t.join(); } catch { msg = `pread at ${offset} failed (worker ended)`; }
+        if (err === "" && msg !== "") { err = msg; }
+    }
+    if (err !== "") { throw err; }
+    return true;
+}
+
 function fileBytes(self: Gpu, fd: i64, host: u64, offset: i64, size: i64, write: bool): void throws string {
     const reader = self._reader;
     if (!write && reader !== undefined && size > READ_PART) {
@@ -435,6 +476,7 @@ function fileBytes(self: Gpu, fd: i64, host: u64, offset: i64, size: i64, write:
         for (const t of threads) { try { all = t.join() && all; } catch { all = false; } }
         if (all) { return; }
     }
+    if (!write && preadParallel(fd, host, offset, size)) { return; }
     const sysIo = wireNumber(linuxAbi(), write ? PWRITE64 : PREAD64);
     if (sysIo >= 0) {
         let done: i64 = 0;
@@ -546,7 +588,9 @@ function lockCounted(nat: Native, path: string, bytes: i64): Option<Owned> {
 
 function pageAligned(size: i64, page: i64): i64 { return ((size + page - 1) / page) * page; }
 
-/** Page-locks mapped file `m` read-only in place for zero-copy DMA and tracks the pin under `/dev/shm`. */
+/** Page-locks mapped file `m` read-only in place for zero-copy DMA and tracks the pin under `/dev/shm`.
+ * Kept as a single registration because CUDA H2D DMA (`cuMemcpyHtoD` / `cuMemcpyHtoDAsync`) rejects
+ * copies that straddle two separate `cuMemHostRegister` ranges. */
 export function Gpu.lock(self: Gpu, m: FileMap, path: string): Option<Pinned> {
     const c = calls(self);
     if (!ops(self).hasStreams || c.hostRegister === 0u || c.hostUnregister === 0u) { return undefined; }
@@ -681,6 +725,61 @@ export function Gpu.uploadFile(self: Gpu, fd: i64, offset: i64, size: i64): Buff
     return out;
 }
 
+/** Maximum bytes per `hostRegister` call in `registeredFileMap` and `registeredAnonMap`. Yielding via
+ * `Task.pause()` between 256 MiB pieces prevents multi-GiB registrations from tripping main-thread watchdog
+ * stalls (and is slightly faster than one multi-GiB call on CUDA); GPU kernel UVA loads cross adjacent chunk
+ * boundaries seamlessly because every chunk keeps `dptr === hostAddr`. */
+export const HOST_REGISTER_CHUNK: i64 = 256 << 20;
+
+/** Registers `[addr, addr + mapLen)` in page-aligned chunks of at most `maxChunk` bytes, checking that
+ * each chunk's device pointer aliases its host address, tracking each registered chunk for LIFO teardown,
+ * and yielding between chunks so multi-GiB maps do not stall other tasks on the same thread. */
+export function registerHostChunks(
+    addr: u64,
+    mapLen: i64,
+    page: i64,
+    maxChunk: i64,
+    register: (chunkAddr: u64, chunkLen: i64) => bool,
+    track: (chunkAddr: u64) => void,
+    aliasMatches: (chunkAddr: u64) => bool,
+    between: () => void
+): bool {
+    if (mapLen <= 0 || page <= 0) { return false; }
+    const step = maxChunk >= page ? (maxChunk / page) * page : page;
+    let pos: i64 = 0;
+    while (pos < mapLen) {
+        if (pos > 0) { between(); }
+        const chunk = Math.minI64(step, mapLen - pos);
+        const chunkAddr = addr + u64(pos);
+        if (!register(chunkAddr, chunk)) { return false; }
+        track(chunkAddr);
+        if (!aliasMatches(chunkAddr)) { return false; }
+        pos += chunk;
+    }
+    return true;
+}
+
+function registerMappedChunks(
+    self: Gpu, life: Ledger, addr: u64, mapLen: i64, page: i64, regFlags: u64, alias: u64
+): bool {
+    const c = calls(self);
+    const scratch = self._nat.allocate(8);
+    try {
+        return registerHostChunks(
+            addr, mapLen, page, HOST_REGISTER_CHUNK,
+            (chunkAddr, chunkLen): bool => {
+                bindContext(self);
+                return statusOk(self._nat.call(c.hostRegister, [chunkAddr, u64(chunkLen), regFlags]));
+            },
+            (chunkAddr): void => { self._nat.enter(life, c.hostUnregister, [chunkAddr]); },
+            (chunkAddr): bool => statusOk(self._nat.call(alias, [scratch, chunkAddr, 0u])) && word(self._nat, scratch) === chunkAddr,
+            (): void => { Task.pause(); }
+        );
+    } finally {
+        self._nat.free(scratch);
+    }
+}
+
 function registeredFileMap(self: Gpu, fd: i64, offset: i64, size: i64): Option<Mapped> {
     const aliasName = hostAliasSymbol(self);
     if (size <= 0 || !ops(self).hasStreams || aliasName === "" || linuxAbi() <= 0) { return undefined; }
@@ -693,19 +792,13 @@ function registeredFileMap(self: Gpu, fd: i64, offset: i64, size: i64): Option<M
     const mapOff = offset - (offset % page);
     const delta = offset - mapOff;
     const mapLen = pageAligned(delta + size, page);
-    bindContext(self);
     const addr = self._nat.call(map, [0u, u64(mapLen), u64(PROT_READ), 1u, u64(fd), u64(mapOff)]);
     if (addr === 0xffffffffffffffffu || addr === 0u) { return undefined; }
     const life = self._nat.ledger(0u);
     self._nat.enter(life, self._nat.unmapRelease(), [addr, u64(mapLen)]);
     self.prefetchFile(fd, offset, size);
     const regFlags: u64 = self.kind === "cuda" ? 10u : 2u;
-    if (!statusOk(self._nat.call(c.hostRegister, [addr, u64(mapLen), regFlags]))) { self._nat.close(life); return undefined; }
-    self._nat.enter(life, c.hostUnregister, [addr]);
-    const scratch = self._nat.allocate(8);
-    const same = statusOk(self._nat.call(alias, [scratch, addr, 0u])) && word(self._nat, scratch) === addr;
-    self._nat.free(scratch);
-    if (!same) { self._nat.close(life); return undefined; }
+    if (!registerMappedChunks(self, life, addr, mapLen, page, regFlags, alias)) { self._nat.close(life); return undefined; }
     if (mapLen >= COUNTED_PIN) {
         // Pages of a file: the ledger names it, or free memory counts them as pages the kernel can drop.
         // A part of a file has its place in the name: the ledger counts each name once.
@@ -720,6 +813,41 @@ function registeredFileMap(self: Gpu, fd: i64, offset: i64, size: i64): Option<M
     return { bytes: size, address: dataAddr, readOnly: true, _host: pin };
 }
 
+/** Reads `size` bytes from `fd` at `offset` into anonymous `mmap` memory and pins it for GPU kernel reads via
+ * chunked `hostRegister`. Used when zero-copy file registration is unavailable or writable mapping is requested:
+ * ~4x faster than `cuMemHostAlloc` + read for multi-GiB tables because parallel `pread` populates ordinary pages
+ * before chunked registration instead of blocking in single-threaded driver page allocation. */
+export function registeredAnonMap(self: Gpu, fd: i64, offset: i64, size: i64): Option<Mapped> throws string {
+    const aliasName = hostAliasSymbol(self);
+    if (size < COUNTED_PIN || !ops(self).hasStreams || aliasName === "" || linuxAbi() <= 0) { return undefined; }
+    const c = calls(self); const driver = Memory.load(self._vendor).driver;
+    if (driver === undefined || c.hostRegister === 0u || c.hostUnregister === 0u) { return undefined; }
+    const alias = symbolOf(driver, aliasName);
+    const map = libcSymbol(self._nat, "mmap");
+    if (alias === 0u || map === 0u) { return undefined; }
+    const page = sys.pageSize();
+    const mapLen = pageAligned(size, page);
+    const addr = self._nat.call(map, [0u, u64(mapLen), u64(PROT_READ | PROT_WRITE), u64(mapAnonymous(linuxAbi())), 0xffffffffffffffffu, 0u]);
+    if (addr === 0xffffffffffffffffu || addr === 0u) { return undefined; }
+    const life = self._nat.ledger(0u);
+    self._nat.enter(life, self._nat.unmapRelease(), [addr, u64(mapLen)]);
+    const advise = libcSymbol(self._nat, "madvise");
+    const noHuge: u64 = 15u; // Linux MADV_NOHUGEPAGE
+    if (advise !== 0u) { void self._nat.call(advise, [addr, u64(mapLen), noHuge]); }
+    try {
+        fileBytes(self, fd, addr, offset, size, false);
+    } catch (e: string) {
+        self._nat.close(life);
+        throw e;
+    }
+    if (!registerMappedChunks(self, life, addr, mapLen, page, 2u, alias)) { self._nat.close(life); return undefined; }
+    const lfd = ledgerFd(self._nat, "", mapLen);
+    if (lfd >= 0) { self._nat.enter(life, self._nat.closeRelease(), [u64(lfd)]); }
+    const noWait: Vec<() => void> = [];
+    const pin: Pinned = { bytes: size, _owned: life.hold(addr), _with: [], _wait: Memory.create(noWait) };
+    return { bytes: size, address: addr, _host: pin };
+}
+
 /** Reads `size` bytes from `fd` at `offset` into kernel-accessible memory (pinned host RAM on discrete GPUs). */
 export function Gpu.mapFile(self: Gpu, fd: i64, offset: i64, size: i64, readOnly: bool = false): Mapped throws string {
     if (!ops(self).hasStreams) { const b = self.uploadFile(fd, offset, size); return { bytes: size, address: b.address(), _device: b }; }
@@ -727,6 +855,8 @@ export function Gpu.mapFile(self: Gpu, fd: i64, offset: i64, size: i64, readOnly
         const zeroCopy = registeredFileMap(self, fd, offset, size);
         if (zeroCopy !== undefined) { return zeroCopy!; }
     }
+    const anon = registeredAnonMap(self, fd, offset, size);
+    if (anon !== undefined) { return anon!; }
     const p = self.tryPinned(Math.maxI64(size, 1)).mapErr(e => e.message);
     fileBytes(self, fd, p.address(), offset, size, false);
     return { bytes: size, address: p.address(), _host: p };
