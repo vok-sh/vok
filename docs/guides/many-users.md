@@ -61,7 +61,16 @@ This guide is written and measured by the Vok team. On a single 32 GB RTX 5090 a
 
 **Why the order changes.** Qwen4-35B-A3B keeps a recurrent state for each chat beside its KV cache. vLLM pads its cache blocks to 1,088 tokens for this model, so only 38 of these short chats fit in 32 GB at the same time, and the others wait. Vok had all 128 writing at once. At 64 users vLLM gives its median first word slightly sooner.
 
-We tried four vLLM settings at 64 and 128 users (prefix cache on and off, BF16 and FP8 KV, a larger token batch) and raced the fastest. vLLM ran with `--max-num-seqs 150`, which its memory never reached. A GPU with more memory, or a later vLLM, can change this result.
+We tried four vLLM settings at 64 and 128 users (prefix cache on and off, BF16 and FP8 KV, a larger token batch) and raced the fastest. One run of each, tok/s:
+
+| vLLM setting (text only) | 64 users | 128 users | Chats writing at once |
+| --- | ---: | ---: | ---: |
+| BF16 KV, prefix cache on (raced) | 1,998 | 1,955 | 38 |
+| BF16 KV, prefix cache off | 1,934 | 1,934 | 38 |
+| FP8 KV, prefix cache off | 1,966 | 1,921 | 38 |
+| BF16 KV, prefix cache off, larger token batch | 1,544 | 1,722 | 27 |
+
+FP8 KV did not raise the number of chats, so KV precision is not the cause here. vLLM ran with `--max-num-seqs 150`, which its memory never reached. A GPU with more memory, or a later vLLM, can change this result.
 
 ### 16 users with long prompts
 
