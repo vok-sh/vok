@@ -31,6 +31,7 @@ Each lab is a complete walkthrough that you can run.
 | Build a web application | [VokApp](guides/app.md), [routing](guides/app-routing.md), [forms](guides/app-forms.md), [live views](guides/app-live.md), [access](guides/app-access.md), [deploy](guides/app-deploy.md), [design screens](guides/design.md), [content & blog CMS](guides/content.md), [social & community](guides/social.md), [accounts and sign-in](guides/auth.md), [admission](guides/admission.md) |
 | Build desktop windows and terminal UIs | [Desktop and TUI](guides/desktop-and-tui.md) |
 | Use built-in formats, 3D & protocols | [Formats and protocols](guides/formats-and-protocols.md) |
+| Turn a docs site into clean Markdown locally | [Docs site to clean Markdown](guides/scrape.md) |
 | Model and access application data | [Models and policies](guides/model.md), [data access and external databases](guides/data-access.md) |
 | Run and operate the VokDB server | [VokDB server guide](guides/vokdb-server.md) |
 | Update to Vok 0.6.0 | [what can break, and how to find it](guides/update-0-6-0.md) |
