@@ -15,8 +15,8 @@ import {Kernel} from "@vok/hw/kernel";
 import {} from "../../../tensor/kops.vok";
 import {GEMM_WARPS} from "../../schedule.vok";
 import {
-    emitNv4ChunkMma16x8, gemvF8Dot, gemvNvDot, loadF8Chunk, loadF8Scales, loadNv4Chunk, mmaF8Banks, mmaNv4Chunk,
-    nvDotMode, nvModeTag, storeGemvSplit
+    atomicAddGpu, emitNv4ChunkMma16x8, gemvF8Dot, gemvF8DotScaled, gemvNvDot, loadF8Chunk, loadF8Scales,
+    loadNv4Chunk, mmaF8Banks, mmaNv4Chunk, nvDotMode, nvModeTag, storeGemvSplit, storeRelaxedGpu
 } from "../../gemv.vok";
 import {
     F8_ROW, GemmOut, GemmWeights, emitWordsNvChunk, gemmBlock, gemmCodes, gemmFetch, gemmLoads, gemmPackF8A, gemmPackNvA,
@@ -315,7 +315,11 @@ export function launchHc(
     const f8TileDown = packMmaHc && hcF8 && few >= 16 && down.k % (8 * 64) === 0;
     const tileDownSplits: i64 = 8;
     const packed = packMmaHc && (f8TileDown || down.k % (packSplits * packWarps * 64) === 0);
-    const actSplits: i64 = f8TileDown ? tileDownSplits : packed ? packSplits : downSplits;
+    const fuseNormDown = !e.plan.profile.fp8TensorCore && g.kind === "cuda" && rows === 1 && !turned && hcF8
+        && splitDown && fusedUp && !halfHnOut && !mmaHc && !packed && !pdl && !halfHn && !emitFp8 && !wordHalfHn
+        && pendingExperts === 0 && pendingSplits <= 1 && a.hc === 4 && a.dim <= 4096 && a.dim % 512 === 0
+        && (a.dim / GROUP) % 8 === 0 && down.k === a.hc * a.dim && down.n % 16 === 0 && f.splitkArrive !== undefined;
+    const actSplits: i64 = fuseNormDown ? a.hc : f8TileDown ? tileDownSplits : packed ? packSplits : downSplits;
     const downRowTiles: i64 = hcF8 ? (few + 31) / 32 : 1;
     const hrBase = f.bufs[F_HR].address();
     const xCodesBytes = roundUp(rows * a.hc * (a.dim / 64) * 32, 64);
@@ -326,6 +330,20 @@ export function launchHc(
     const canFoldDown = ep.upNvInput && up.k % 128 === 0 && up.k <= 512 && down.n % 4 === 0;
     if (pendingSplits <= 1 && (((halfHn || emitFp8) && (pendingExperts === 0 || a.dim <= 4096)) || (wordHalfHn && pendingExperts > 0 && a.dim <= 4096))) {
         downFoldSplits = launchHcNormNv(e, g, hc, rows, map, pending, pendingExperts, halfHn, emitFp8, halfH, skipHn, halfO, pdl, pdlTag, hTag, canFoldDown);
+    } else if (fuseNormDown) {
+        const nd = g.compile(`llm k_mx_nd${a.hc} ${a.dim} ${a.hc} ${down.n} ${a.eps} ${pending}${hTag}${dotTag}`, (): Kernel => {
+            return hcNormDownSplitKernel(a.dim, a.hc, down.n, a.eps, pending, halfH, hwFp8Hc);
+        });
+        let ndArgs = [
+            f.bufs[F_D].address(), f.bufs[F_HN].address(), f.bufs[F_H].address(),
+            m.deviceSmall[hc[0]].address(), map, down.codes.address(), down.scales.address()
+        ];
+        if (pending) {
+            ndArgs.push(f.bufs[F_O].address());
+            ndArgs.push(f.bufs[F_INJ].address());
+            ndArgs.push(f.splitkArrive!.address());
+        }
+        g.launch(nd, (down.n / 16) * a.hc, 256, ndArgs)!;
     } else {
         const pEx = pendingExperts > 0 ? pendingExperts : 0;
         const pSp = pending && pEx === 0 && pendingSplits > 1 ? pendingSplits : 0;
@@ -1715,6 +1733,21 @@ function hcActUpMixKernel(
     if (pdl) { k.awaitGrid(); }
     const invHc = k.float(1.0 / f64(hc));
     const stride = rows * dn;
+    const s = k.ushr(warp, k.long(1)); const ks = k.and(warp, k.long(1));
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const chunks = mk / 64; const dimBlocks = dim / 16;
+    const rb = k.add(k.mul(s, k.long(dimBlocks)), ob);
+    const preloadF8 = isF8 && rows === 1 && !halfHn && chunks === 4;
+    let preW: Vec<Vec<i64>> = []; let preSc: Vec<Vec<i64>> = []; let preStreams: Vec<i64> = [];
+    if (preloadF8) {
+        const grps = (mk + GROUP - 1) / GROUP;
+        for (const i of range(0, 2)) {
+            const at = k.add(ks, k.long(2 * i));
+            preW.push(loadF8Chunk(k, codes, rb, 4, at, lane));
+            preSc.push(loadF8Scales(k, scales, rb, grps, at, g));
+        }
+        preStreams = hcStreams(k, ob, t, 1, dim, hc, hn);
+    }
     const evenT = useF16 ? k.eq(k.and(t, k.long(1)), k.long(0)) : -1;
     for (let base: i64 = 0; base < mk; base += 256) {
         const col = k.add(t, k.long(base));
@@ -1742,29 +1775,39 @@ function hcActUpMixKernel(
     }
     if (inject) { hcEmitInject(k, ob, t, rows, hc, splits, stride, dn, rank, d, inj, invHc); }
     k.barrier();
-    const s = k.ushr(warp, k.long(1)); const ks = k.and(warp, k.long(1));
-    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
-    const chunks = mk / 64; const dimBlocks = dim / 16;
     const xStride = useF16 ? mk / 2 : mk;
     let xRows: Vec<i64> = [];
     for (const m of range(0, rows)) { xRows.push(k.long(m * xStride)); }
-    const rb = k.add(k.mul(s, k.long(dimBlocks)), ob);
     let acc: Vec<i64> = [];
     for (const _ of range(0, 2 * rows)) { acc.push(k.variable(k.float(0.0))); }
-    const c = k.repeat(ks, k.long(chunks), k.long(2));
-    if (isF8) {
-        const words = loadF8Chunk(k, codes, rb, chunks, c, lane);
-        gemvF8Dot(k, sM, scales, rb, (mk + GROUP - 1) / GROUP, c, g, q, xRows, words, acc, rows, true, nvMode >= 2, useF16);
+    let us: Vec<i64> = [];
+    if (preloadF8) {
+        for (const i of range(0, 2)) {
+            const at = k.add(ks, k.long(2 * i));
+            gemvF8DotScaled(k, sM, preSc[i][0], preSc[i][1], at, g, q, xRows, preW[i], acc, 1, true, nvMode >= 2, false);
+        }
+        for (const i of range(0, 2)) {
+            let dot = k.get(acc[i]);
+            dot = k.add(dot, k.shuffleXor(dot, 1));
+            dot = k.add(dot, k.shuffleXor(dot, 2));
+            us.push(dot);
+        }
     } else {
-        const base = k.mul(k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), c), k.long(32)), lane), k.long(4));
-        const v = k.load4(codes, base, k.truth(true));
-        const words = [k.lane(v, 0), k.lane(v, 1), k.lane(v, 2), k.lane(v, 3)];
-        let sums: Vec<i64> = [];
-        for (const _ of range(0, 2 * rows)) { sums.push(k.float(0.0)); }
-        gemvNvDot(k, sM, scales, -1, rb, chunks, c, g, q, xRows, words, sums, rows, nvMode === 3, true, useF16, false, nvMode);
-        for (const i of range(0, 2 * rows)) { k.set(acc[i], k.add(k.get(acc[i]), sums[i])); }
+        const c = k.repeat(ks, k.long(chunks), k.long(2));
+        if (isF8) {
+            const words = loadF8Chunk(k, codes, rb, chunks, c, lane);
+            gemvF8Dot(k, sM, scales, rb, (mk + GROUP - 1) / GROUP, c, g, q, xRows, words, acc, rows, true, nvMode >= 2, useF16);
+        } else {
+            const base = k.mul(k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), c), k.long(32)), lane), k.long(4));
+            const v = k.load4(codes, base, k.truth(true));
+            const words = [k.lane(v, 0), k.lane(v, 1), k.lane(v, 2), k.lane(v, 3)];
+            let sums: Vec<i64> = [];
+            for (const _ of range(0, 2 * rows)) { sums.push(k.float(0.0)); }
+            gemvNvDot(k, sM, scales, -1, rb, chunks, c, g, q, xRows, words, sums, rows, nvMode === 3, true, useF16, false, nvMode);
+            for (const i of range(0, 2 * rows)) { k.set(acc[i], k.add(k.get(acc[i]), sums[i])); }
+        }
+        us = emitHcWarpReduce(k, acc, book, rb, g, rows, isF8);
     }
-    const us = emitHcWarpReduce(k, acc, book, rb, g, rows, isF8);
     k.when(k.eq(q, k.long(0)));
     const sBase = k.mul(warp, k.long(16 * rows));
     for (const m of range(0, rows)) {
@@ -1775,7 +1818,7 @@ function hcActUpMixKernel(
     }
     k.end();
     k.barrier();
-    hcEmitStreamMix(k, ob, t, rows, dim, hc, sMix, hn, y, invHc);
+    hcEmitStreamMix(k, ob, t, rows, dim, hc, sMix, hn, y, invHc, preStreams);
     return k;
 }
 /** 4-warp parallel fused HC `up` NVFP4 GEMV + stream mix for small decode batches (rows <= 8, hc === 4, plain):
@@ -1823,6 +1866,122 @@ function hcUpMixKernel(dim: i64, hc: i64, kk: i64, rows: i64, pdl: bool = false,
     for (const st of range(1, 4)) { total = k.add(total, k.sload(sMix, k.add(t, k.long(st * 16 * rows)))); }
     k.store(y, k.add(k.mul(rm, k.long(dim)), k.add(k.mul(ob, k.long(16)), rc)), k.mul(total, k.float(1.0 / f64(hc))));
     k.end();
+    return k;
+}
+/** Single-row fused HC RMSNorm + stream-split F8 down-projection (`splits = hc`, 8 warps/CTA, e.g. 68 CTAs x 256 threads):
+ * eliminates all 80 `k_mx_n` launches/tok on Ampere, overlaps chunk-0 F8 weight loads with RMSNorm, reads normed stream
+ * directly from 8 KB SMEM `sHn` with 1-stage F8 pipelining, and updates `F_H` in-place via last-CTA per-stream `arrive[s]`
+ * (race-free because all CTAs of stream `s` finish reading `F_H` before their barrier + `atomicAddGpu`). */
+export function hcNormDownSplitKernel(
+    dim: i64, hc: i64, dn: i64, eps: f64, inject: bool, halfH: bool = false, hwFp8: bool = false
+): Kernel {
+    assert(dn % 16 === 0 && dim <= 4096 && dim % 512 === 0 && (dim / GROUP) % 8 === 0 && hc >= 1);
+    const kk = hc * dim; const chunks = kk / 64; const groups = (kk + GROUP - 1) / GROUP;
+    const perSplit = dim / 64; const turns = dim / GROUP / 8;
+    let k = K.kernel("k_mx_nd4", 256);
+    const out = k.buffer("out", K.E_F32); const hn = k.buffer("hn", K.E_F32);
+    const x = k.buffer("x", halfH ? K.E_BF16 : K.E_F32);
+    const w = k.buffer("w", K.E_F32); const map = k.buffer("map", K.E_F32);
+    const codes = k.buffer("codes", K.E_I32); const scales = k.buffer("scales", K.E_F16);
+    const o = inject ? k.buffer("o", K.E_F32) : -1;
+    const inj = inject ? k.buffer("inj", K.E_F32) : -1;
+    const arrive = inject ? k.buffer("arrive", K.E_I32) : -1;
+    const sHn = k.workgroup(K.E_F32, dim);
+    const parts = k.workgroup(K.E_F32, 8 * 16);
+    const isLastSmem = inject ? k.workgroup(K.E_I32, 1) : -1;
+    const gid = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const rb = k.udiv(gid, k.long(hc)); const s = k.urem(gid, k.long(hc));
+    const cBase = k.mul(s, k.long(perSplit));
+    const c0 = k.add(cBase, warp);
+    // Overlap chunk-0 static F8 weight + scale HBM loads with L2-resident RMSNorm of stream `s`.
+    const preW = loadF8Chunk(k, codes, rb, chunks, c0, lane);
+    const preSc = loadF8Scales(k, scales, rb, groups, c0, g);
+    const source = loadI64(k, map, k.long(0));
+    const from = k.add(k.mul(source, k.long(kk)), k.mul(s, k.long(dim)));
+    const ws = k.mul(s, k.long(dim));
+    const block = k.mul(source, k.long(dim));
+    const share = inject ? k.load(inj, k.add(k.mul(source, k.long(hc)), s)) : -1;
+    let ats: Vec<i64> = []; let gains: Vec<i64> = []; let held: Vec<Vec<i64>> = [];
+    let sum = k.float(0.0);
+    for (const turn of range(0, turns)) {
+        const at = k.add(k.mul(k.add(warp, k.long(8 * turn)), k.long(GROUP)), k.mul(lane, k.long(4)));
+        ats.push(at);
+        gains.push(k.load4(w, k.add(ws, at), k.truth(true)));
+        const x0 = loadQuad(k, x, k.add(from, at), halfH);
+        let xv: Vec<i64> = [];
+        if (inject) {
+            const ov = loadQuad(k, o, k.add(block, at), false);
+            for (const j of range(0, 4)) { xv.push(k.fma(ov[j], share, x0[j])); }
+        } else {
+            xv = x0;
+        }
+        for (const j of range(0, 4)) { sum = k.fma(xv[j], xv[j], sum); }
+        held.push(xv);
+    }
+    const total0 = k.warpSum(sum);
+    k.when(k.eq(lane, k.long(0))); k.sstore(parts, warp, total0); k.end();
+    k.barrier();
+    let total = k.sload(parts, k.long(0));
+    for (const j of range(1, 8)) { total = k.add(total, k.sload(parts, k.long(j))); }
+    const scale = k.rmsScaleNear(total, dim, eps);
+    const isFirstRb = k.eq(rb, k.long(0));
+    for (const turn of range(0, turns)) {
+        const at = ats[turn]; const xv = held[turn]; const wv = gains[turn];
+        let nv: Vec<i64> = [];
+        for (const j of range(0, 4)) {
+            const v = k.mul(k.mul(xv[j], scale), k.lane(wv, j));
+            nv.push(v);
+            k.sstore(sHn, k.add(at, k.long(j)), v);
+        }
+        k.when(isFirstRb);
+        k.store2(hn, k.add(ws, at), nv[0], nv[1]);
+        k.store2(hn, k.add(k.add(ws, at), k.long(2)), nv[2], nv[3]);
+        k.end();
+    }
+    k.barrier();
+    // 1-stage software-pipelined F8 down-projection over stream `s` reading `x` from SMEM `sHn`.
+    const acc = [k.variable(k.float(0.0)), k.variable(k.float(0.0))];
+    const xRows = [k.long(0)];
+    let curW: Vec<i64> = [];
+    for (const v of preW) { curW.push(k.variable(v)); }
+    const curS0 = k.variable(preSc[0]); const curS1 = k.variable(preSc[1]);
+    const cLast = perSplit - 8;
+    const lc = k.repeat(warp, k.long(cLast), k.long(8));
+    const nextC = k.add(cBase, k.add(lc, k.long(8)));
+    const aheadW = loadF8Chunk(k, codes, rb, chunks, nextC, lane);
+    const aheadSc = loadF8Scales(k, scales, rb, groups, nextC, g);
+    let cvW: Vec<i64> = [];
+    for (const v of curW) { cvW.push(k.get(v)); }
+    gemvF8DotScaled(k, sHn, k.get(curS0), k.get(curS1), lc, g, q, xRows, cvW, acc, 1, true, hwFp8, false);
+    for (const i of range(0, curW.length)) { k.set(curW[i], aheadW[i]); }
+    k.set(curS0, aheadSc[0]); k.set(curS1, aheadSc[1]);
+    k.next();
+    k.unroll(2);
+    let lastW: Vec<i64> = [];
+    for (const v of curW) { lastW.push(k.get(v)); }
+    gemvF8DotScaled(k, sHn, k.get(curS0), k.get(curS1), k.add(k.long(cLast), warp), g, q, xRows, lastW, acc, 1, true, hwFp8, false);
+    storeGemvSplit(k, acc, parts, out, -1, rb, s, t, warp, g, q, 1, dn, false, 8);
+    if (inject) {
+        // Last CTA of stream `s` writes updated `F_H` in-place (all CTAs of stream `s` finished reading `F_H` above).
+        k.when(k.eq(t, k.long(0)));
+        const prev = atomicAddGpu(k, arrive, s, k.int(1));
+        const last = k.eq(prev, k.int(dn / 16 - 1));
+        k.when(last); storeRelaxedGpu(k, arrive, s, k.int(0)); k.end();
+        k.sstore(isLastSmem, k.long(0), k.select(last, k.int(1), k.int(0)));
+        k.end();
+        k.barrier();
+        k.when(k.eq(k.sload(isLastSmem, k.long(0)), k.int(1)));
+        for (const turn of range(0, turns)) {
+            const at = ats[turn];
+            const x0 = loadQuad(k, x, k.add(from, at), halfH);
+            const ov = loadQuad(k, o, k.add(block, at), false);
+            k.store2(x, k.add(from, at), k.fma(ov[0], share, x0[0]), k.fma(ov[1], share, x0[1]));
+            k.store2(x, k.add(k.add(from, at), k.long(2)), k.fma(ov[2], share, x0[2]), k.fma(ov[3], share, x0[3]));
+        }
+        k.end();
+    }
     return k;
 }
 /** Multi-CTA K-split NVFP4 HC down GEMV (136 CTAs x 4 warps for 272x8192 instead of 17 CTAs -> 8x SM saturation).
