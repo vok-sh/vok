@@ -29,7 +29,7 @@ To repeat it: check out the branch of [pull request 49](https://github.com/kosty
 
 ## Our earlier run, five rounds, without Cypra (2027-01-01)
 
-Measured on **2027-01-01** on an **AMD Ryzen 9 5900X 12-Core Processor (24 threads), 31 GB RAM, Linux 7.0**, 5 interleaved rounds, median per program. Vok was measured on commit `fd4e32e5ff` (version `0.6.7`; the current release is `0.6.8`, which this table does not measure).
+Measured on **2027-01-01** on an **AMD Ryzen 9 5900X 12-Core Processor (24 threads), 31 GB RAM, Linux 7.0**, 5 interleaved rounds, median per program. Vok was measured on commit `fd4e32e5ff` (version `0.6.7`; the current release is `0.6.8`, which this table does not measure). Note: the 18.67 MiB mean peak RSS in this earlier run used inline Maze neighbors rather than the reference's `Vec` neighbor list.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/langarena-dark.svg">
