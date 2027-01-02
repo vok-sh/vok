@@ -1,0 +1,1546 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Semantic GF(2)-affine bit-loop analysis and lowering.
+// Evaluates candidate fixed-trip inner loops symbolically over GF(2)^64, composes M^K,
+// decomposes shift-and-table steps, and lowers either to a self-contained IR lookup table
+// (Level 1, all targets including Wasm and freestanding) or to bulk runtime acceleration
+// over byte streams (Level 2, hosted native targets).
+import {
+    ENTRY_FREESTANDING, FLAG_BORROWED, FLAG_HIDDEN, FLAG_INOUT, FLAG_LENT, FLAG_MUTABLE,
+    NODE_ASSIGN, NODE_BINARY, NODE_BIND, NODE_BLOCK, NODE_BREAK, NODE_CALL, NODE_CONTINUE, NODE_FOR, NODE_IF,
+    NODE_INDEX, NODE_LAMBDA, NODE_LITERAL, NODE_MEMBER, NODE_NAME, NODE_PARAM, NODE_RETURN, NODE_UNARY,
+    NODE_VEC_TYPE, NODE_WHILE, TYPE_BOOL, TYPE_BYTES, TYPE_I64, TYPE_U64, W_DEBUG, W_ENTRY_MODE, W_ERROR,
+    W_FAULT_PAD, W_FUNCTION, W_IR_TERMINATED
+} from "layout";
+import {
+    argumentsOf, assignedOf, baseOf, binding, bitsOf, bodyOf, elseOf, equalToken, firstOf, flags, kind, leftOf,
+    limitOf, loopBodyOf, next, provenSafe, rightOf, samePath, statementsOf, subscriptOf, targetOf, testOf, thenOf, token,
+    typeKind, typeOf, valueOf, widthOf
+} from "syntax";
+import {BUILTIN_I64, BUILTIN_U64, BUILTIN_WRAPPING_ADD, BUILTIN_WRAPPING_MUL, BUILTIN_WRAPPING_SUB} from "builtins";
+import {safeShiftAmount} from "emit";
+import {CTRL_TRY_OR_FINALLY, MirFn, MirLoop, inlineIfBlock, mirValOf} from "mir";
+import {MirPlaces} from "mir_places";
+import {wasmTarget} from "freestanding";
+import {decimal, text} from "text";
+import {hasLocal, stable} from "names";
+import {folded, narrowed, staticPlace} from "types";
+import {
+    binaryInstruction, branch, conditional, constant, entryLines, extract, instruction, label, load, narrow,
+    nextLabel, store, unsignedDecimal, valueName, widen
+} from "ir";
+import {aliasedBinding, recordPlace} from "loop_plan";
+import {ASSERT_LINE} from "llvm_faults";
+import {MirEmit, emitMirVal, mirEmit} from "llvm_expr";
+import {emitMirRegion} from "llvm";
+import {emitBaseValue, emitTimeoutCheck} from "llvm_loops";
+
+const ALL_BITS: u64 = 18446744073709551615u;
+const LOW32: u64 = 4294967295u;
+const GF2_CHUNK_BYTES: i64 = 65536;
+
+type Gf2Val = { ok: bool; c: u64; col: Vec<u64>; signed: bool; };
+type Gf2Pred = { ok: bool; c: bool; mask: u64; };
+type Gf2Env = { binds: Vec<i64>; vals: Vec<Gf2Val>; };
+
+type Gf2Step = {
+    ok: bool;
+    stateBind: i64;
+    stateWidth: i64;
+    isMsb: bool;
+    shift: i64;
+    activeWidth: i64;
+    wmask: u64;
+    preMask: u64;
+    constXor: u64;
+    basis: Vec<u64>;
+    isCrc32: bool;
+    poly32: u64;
+    whileVar: i64;
+    whileFinal: i64;
+};
+
+type InnerLoopMatch = {
+    ok: bool;
+    bodyBlock: i64;
+    trips: i64;
+    whileVar: i64;
+    whileFinal: i64;
+    skipStepStmt: i64;
+    consumedInitStmt: i64;
+};
+
+type OuterBodyPlan = {
+    ok: bool;
+    step: Gf2Step;
+    dataExpr: i64;
+    feedStmt: i64;
+    innerInitStmt: i64;
+    innerLoopStmt: i64;
+    postMaskStmt: i64;
+    whileStepStmt: i64;
+    hasExtra: bool;
+};
+
+function zeroCols(): Vec<u64> { return new Array(64).fill(0u); }
+function badVal(): Gf2Val { return { ok: false, c: 0u, col: [], signed: false }; }
+function badPred(): Gf2Pred { return { ok: false, c: false, mask: 0u }; }
+function badStep(): Gf2Step {
+    return {
+        ok: false, stateBind: 0, stateWidth: 64, isMsb: false, shift: 0, activeWidth: 64,
+        wmask: ALL_BITS, preMask: 0u, constXor: 0u, basis: [], isCrc32: false, poly32: 0u,
+        whileVar: 0, whileFinal: 0
+    };
+}
+function badInner(): InnerLoopMatch {
+    return { ok: false, bodyBlock: 0, trips: 0, whileVar: 0, whileFinal: 0, skipStepStmt: 0, consumedInitStmt: 0 };
+}
+function badOuter(): OuterBodyPlan {
+    return {
+        ok: false, step: badStep(), dataExpr: 0, feedStmt: 0, innerInitStmt: 0, innerLoopStmt: 0,
+        postMaskStmt: 0, whileStepStmt: 0, hasExtra: false
+    };
+}
+
+function gf2Const(v: u64, signed: bool): Gf2Val { return { ok: true, c: v, col: zeroCols(), signed }; }
+
+function gf2Identity(width: i64, signed: bool): Gf2Val {
+    let col = zeroCols();
+    for (let i: i64 = 0; i < width; i += 1) { col[i] = 1u << u64(i); }
+    return { ok: true, c: 0u, col, signed };
+}
+
+function gf2CloneVal(v: Gf2Val): Gf2Val {
+    let col: Vec<u64> = new Array(64).fill(0u);
+    for (let i: i64 = 0; i < 64; i += 1) { col[i] = v.col[i]; }
+    return { ok: v.ok, c: v.c, col, signed: v.signed };
+}
+
+function gf2CloneEnv(env: Gf2Env): Gf2Env {
+    let binds: Vec<i64> = []; let vals: Vec<Gf2Val> = [];
+    for (let i: i64 = 0; i < env.binds.length; i += 1) {
+        binds.push(env.binds[i]);
+        vals.push(gf2CloneVal(env.vals[i]));
+    }
+    return { binds, vals };
+}
+
+function envIndex(env: Gf2Env, bind: i64): i64 {
+    for (let i: i64 = 0; i < env.binds.length; i += 1) { if (env.binds[i] === bind) { return i; } }
+    return -1;
+}
+
+function isGf2Const(v: Gf2Val): bool {
+    for (let i: i64 = 0; i < 64; i += 1) { if (v.col[i] !== 0u) { return false; } }
+    return true;
+}
+
+function activeBits(v: Gf2Val): u64 {
+    let m = v.c;
+    for (let i: i64 = 0; i < 64; i += 1) { m |= v.col[i]; }
+    return m;
+}
+
+function ashr64(x: u64, k: u64): u64 {
+    if (k === 0u) { return x; }
+    const fill = (x >> 63u) !== 0u ? (ALL_BITS << (64u - k)) : 0u;
+    return (x >> k) | fill;
+}
+
+function gf2Xor(a: Gf2Val, b: Gf2Val, signed: bool): Gf2Val {
+    let col: Vec<u64> = new Array(64).fill(0u);
+    for (let i: i64 = 0; i < 64; i += 1) { col[i] = a.col[i] ^ b.col[i]; }
+    return { ok: true, c: a.c ^ b.c, col, signed };
+}
+
+function applyLinear(col: Vec<u64>, x: u64): u64 {
+    let acc = 0u; let bits = x; let i: i64 = 0;
+    while (bits !== 0u) {
+        if ((bits & 1u) !== 0u) { acc ^= col[i]; }
+        bits >>= 1u; i += 1;
+    }
+    return acc;
+}
+
+function gf2Compose(m: Gf2Val, v: Gf2Val): Gf2Val {
+    let col: Vec<u64> = new Array(64).fill(0u);
+    for (let i: i64 = 0; i < 64; i += 1) { col[i] = applyLinear(m.col, v.col[i]); }
+    return { ok: true, c: m.c ^ applyLinear(m.col, v.c), col, signed: m.signed };
+}
+
+function mergeGf2Cond(pred: Gf2Pred, tv: Gf2Val, ev: Gf2Val): Gf2Val {
+    if (!pred.ok || !tv.ok || !ev.ok) { return badVal(); }
+    for (let i: i64 = 0; i < 64; i += 1) {
+        if ((tv.col[i] ^ ev.col[i]) !== 0u) { return badVal(); }
+    }
+    const k = tv.c ^ ev.c;
+    let col: Vec<u64> = new Array(64).fill(0u);
+    for (let i: i64 = 0; i < 64; i += 1) {
+        col[i] = ev.col[i] ^ (((pred.mask >> u64(i)) & 1u) !== 0u ? k : 0u);
+    }
+    return { ok: true, c: ev.c ^ (pred.c ? k : 0u), col, signed: ev.signed };
+}
+
+/** Resolves compile-time integer constants including immutable local `const` bindings. */
+function resolveConstInt(source: bytes, w: View<i64>, node: i64, depth: i64): { ok: bool; value: u64 } {
+    if (node === 0 || depth > 8) { return { ok: false, value: 0u }; }
+    const f = folded(source, w, node, 0);
+    if (f.known) { return { ok: true, value: f.value }; }
+    if (kind(w, node) === NODE_NAME) {
+        const b = binding(w, node);
+        if (b > 0 && kind(w, b) === NODE_BIND && (flags(w, b) & FLAG_MUTABLE) === 0 && valueOf(w, b) !== 0) {
+            return resolveConstInt(source, w, valueOf(w, b), depth + 1);
+        }
+    }
+    return { ok: false, value: 0u };
+}
+
+function isSupportedStateBind(w: View<i64>, bind: i64): i64 {
+    if (bind <= 0) { return 0; }
+    const k = kind(w, bind);
+    if (k !== NODE_BIND && k !== NODE_PARAM) { return 0; }
+    if (!hasLocal(w, bind) || staticPlace(w, bind) !== 0) { return 0; }
+    if ((flags(w, bind) & (FLAG_INOUT | FLAG_BORROWED | FLAG_LENT)) !== 0) { return 0; }
+    const wt = widthOf(w, bind);
+    if (wt !== 0) {
+        if (!narrowed(w, wt) || typeOf(w, wt) !== TYPE_U64) { return 0; }
+        const bits = bitsOf(w, wt);
+        return bits === 8 || bits === 16 || bits === 32 ? bits : 0;
+    }
+    const typ = typeOf(w, bind);
+    if (typ === TYPE_U64 || typ === TYPE_I64) { return 64; }
+    if (narrowed(w, typ) && typeOf(w, typ) === TYPE_U64) {
+        const bits = bitsOf(w, typ);
+        if (bits === 8 || bits === 16 || bits === 32) { return bits; }
+    }
+    return 0;
+}
+
+function fitsUnsignedBits(v: Gf2Val, bits: i64): bool {
+    if (bits >= 64) { return true; }
+    return (activeBits(v) >> u64(bits)) === 0u;
+}
+
+function evalGf2Pred(source: bytes, w: View<i64>, env: Gf2Env, expr: i64, depth: i64): Gf2Pred {
+    if (expr === 0 || depth > 24) { return badPred(); }
+    const k = kind(w, expr);
+    if (k === NODE_UNARY && equalToken(source, w, token(w, expr), b"!")) {
+        const inner = evalGf2Pred(source, w, env, valueOf(w, expr), depth + 1);
+        return inner.ok ? { ok: true, c: !inner.c, mask: inner.mask } : badPred();
+    }
+    if (k !== NODE_BINARY) { return badPred(); }
+    const op = token(w, expr);
+    const isEq = equalToken(source, w, op, b"===") || equalToken(source, w, op, b"==");
+    const isNe = equalToken(source, w, op, b"!==") || equalToken(source, w, op, b"!=");
+    const lv = evalGf2Expr(source, w, env, leftOf(w, expr), depth + 1);
+    const rv = evalGf2Expr(source, w, env, rightOf(w, expr), depth + 1);
+    if (!lv.ok || !rv.ok) { return badPred(); }
+    if (isEq || isNe) {
+        const d = gf2Xor(lv, rv, false);
+        const act = activeBits(d);
+        if (act === 0u) { return { ok: true, c: isEq, mask: 0u }; }
+        if ((act & (act - 1u)) !== 0u) { return badPred(); }
+        let bitPos: u64 = 0u; let tmp = act;
+        while ((tmp & 1u) === 0u) { tmp >>= 1u; bitPos += 1u; }
+        let mask = 0u;
+        for (let i: i64 = 0; i < 64; i += 1) {
+            if (((d.col[i] >> bitPos) & 1u) !== 0u) { mask |= 1u << u64(i); }
+        }
+        const cBit = ((d.c >> bitPos) & 1u) !== 0u;
+        return { ok: true, c: isNe ? cBit : !cBit, mask };
+    }
+    // Unsigned comparison against 0 (`x > 0u`, `0u < x`, `x <= 0u`, `0u >= x`) reduces to single-bit eq/ne.
+    if (!lv.signed && !rv.signed) {
+        const rZero = isGf2Const(rv) && rv.c === 0u;
+        const lZero = isGf2Const(lv) && lv.c === 0u;
+        if (rZero && equalToken(source, w, op, b">")) { return predZero(lv, true); }
+        if (rZero && equalToken(source, w, op, b"<=")) { return predZero(lv, false); }
+        if (lZero && equalToken(source, w, op, b"<")) { return predZero(rv, true); }
+        if (lZero && equalToken(source, w, op, b">=")) { return predZero(rv, false); }
+    }
+    // Signed comparison against 0 (`x < 0`, `x >= 0`) tests bit 63.
+    if (lv.signed && rv.signed) {
+        const rZero = isGf2Const(rv) && rv.c === 0u;
+        const lZero = isGf2Const(lv) && lv.c === 0u;
+        if (rZero && (equalToken(source, w, op, b"<") || equalToken(source, w, op, b">="))) {
+            return predSignBit(lv, equalToken(source, w, op, b"<"));
+        }
+        if (lZero && (equalToken(source, w, op, b">") || equalToken(source, w, op, b"<="))) {
+            return predSignBit(rv, equalToken(source, w, op, b">"));
+        }
+    }
+    return badPred();
+}
+
+function predZero(v: Gf2Val, wantNonZero: bool): Gf2Pred {
+    const act = activeBits(v);
+    if (act === 0u) { return { ok: true, c: !wantNonZero, mask: 0u }; }
+    if ((act & (act - 1u)) !== 0u) { return badPred(); }
+    let bitPos: u64 = 0u; let tmp = act;
+    while ((tmp & 1u) === 0u) { tmp >>= 1u; bitPos += 1u; }
+    let mask = 0u;
+    for (let i: i64 = 0; i < 64; i += 1) {
+        if (((v.col[i] >> bitPos) & 1u) !== 0u) { mask |= 1u << u64(i); }
+    }
+    const cBit = ((v.c >> bitPos) & 1u) !== 0u;
+    return { ok: true, c: wantNonZero ? cBit : !cBit, mask };
+}
+
+function predSignBit(v: Gf2Val, wantNeg: bool): Gf2Pred {
+    let mask = 0u;
+    for (let i: i64 = 0; i < 64; i += 1) {
+        if (((v.col[i] >> 63u) & 1u) !== 0u) { mask |= 1u << u64(i); }
+    }
+    const cBit = ((v.c >> 63u) & 1u) !== 0u;
+    return { ok: true, c: wantNeg ? cBit : !cBit, mask };
+}
+
+function evalGf2Binary(source: bytes, w: View<i64>, env: Gf2Env, expr: i64, signed: bool, depth: i64): Gf2Val {
+    const op = token(w, expr);
+    if (equalToken(source, w, op, b"?")) {
+        const arms = rightOf(w, expr);
+        if (arms === 0 || kind(w, arms) !== NODE_BINARY) { return badVal(); }
+        const pred = evalGf2Pred(source, w, env, leftOf(w, expr), depth + 1);
+        const tv = evalGf2Expr(source, w, env, leftOf(w, arms), depth + 1);
+        const ev = evalGf2Expr(source, w, env, rightOf(w, arms), depth + 1);
+        let res = mergeGf2Cond(pred, tv, ev);
+        res.signed = signed;
+        return res;
+    }
+    const lv = evalGf2Expr(source, w, env, leftOf(w, expr), depth + 1);
+    const rv = evalGf2Expr(source, w, env, rightOf(w, expr), depth + 1);
+    if (!lv.ok || !rv.ok) { return badVal(); }
+    if (equalToken(source, w, op, b"^")) { return gf2Xor(lv, rv, signed); }
+    if (equalToken(source, w, op, b"&")) {
+        if (isGf2Const(rv) || isGf2Const(lv)) {
+            const base = isGf2Const(rv) ? lv : rv;
+            const mask = isGf2Const(rv) ? rv.c : lv.c;
+            let out = gf2CloneVal(base); out.c &= mask;
+            for (let i: i64 = 0; i < 64; i += 1) { out.col[i] &= mask; }
+            out.signed = signed; return out;
+        }
+        return badVal();
+    }
+    if (equalToken(source, w, op, b"|")) {
+        if (isGf2Const(rv) || isGf2Const(lv)) {
+            const base = isGf2Const(rv) ? lv : rv;
+            const bits = isGf2Const(rv) ? rv.c : lv.c;
+            let out = gf2CloneVal(base); out.c |= bits; const keep = ~bits;
+            for (let i: i64 = 0; i < 64; i += 1) { out.col[i] &= keep; }
+            out.signed = signed; return out;
+        }
+        if ((activeBits(lv) & activeBits(rv)) === 0u) { return gf2Xor(lv, rv, signed); }
+        return badVal();
+    }
+    if (equalToken(source, w, op, b"<<")) {
+        if (!isGf2Const(rv) || rv.c >= 64u) { return badVal(); }
+        const sh = rv.c;
+        let out = gf2CloneVal(lv); out.c <<= sh;
+        for (let i: i64 = 0; i < 64; i += 1) { out.col[i] <<= sh; }
+        out.signed = signed; return out;
+    }
+    if (equalToken(source, w, op, b">>")) {
+        if (!isGf2Const(rv) || rv.c >= 64u) { return badVal(); }
+        const sh = rv.c;
+        let out = gf2CloneVal(lv);
+        if (lv.signed) {
+            out.c = ashr64(out.c, sh);
+            for (let i: i64 = 0; i < 64; i += 1) { out.col[i] = ashr64(out.col[i], sh); }
+        } else {
+            out.c >>= sh;
+            for (let i: i64 = 0; i < 64; i += 1) { out.col[i] >>= sh; }
+        }
+        out.signed = signed; return out;
+    }
+    return badVal();
+}
+
+function evalGf2Call(source: bytes, w: View<i64>, env: Gf2Env, expr: i64, signed: bool, depth: i64): Gf2Val {
+    const callee = binding(w, expr);
+    const arg0 = argumentsOf(w, expr);
+    const arg1 = arg0 !== 0 ? next(w, arg0) : 0;
+    if (callee === -BUILTIN_WRAPPING_SUB && arg0 !== 0 && arg1 !== 0 && next(w, arg1) === 0) {
+        const av = evalGf2Expr(source, w, env, arg0, depth + 1);
+        const bv = evalGf2Expr(source, w, env, arg1, depth + 1);
+        if (!av.ok || !bv.ok) { return badVal(); }
+        if (isGf2Const(av) && av.c === 0u && (activeBits(bv) & ~1u) === 0u) {
+            let col: Vec<u64> = new Array(64).fill(0u);
+            for (let i: i64 = 0; i < 64; i += 1) { col[i] = (bv.col[i] & 1u) !== 0u ? ALL_BITS : 0u; }
+            return { ok: true, c: (bv.c & 1u) !== 0u ? ALL_BITS : 0u, col, signed };
+        }
+        return badVal();
+    }
+    if (callee === -BUILTIN_WRAPPING_ADD && arg0 !== 0 && arg1 !== 0 && next(w, arg1) === 0) {
+        const av = evalGf2Expr(source, w, env, arg0, depth + 1);
+        const bv = evalGf2Expr(source, w, env, arg1, depth + 1);
+        if (av.ok && bv.ok && (activeBits(av) & activeBits(bv)) === 0u) { return gf2Xor(av, bv, signed); }
+        return badVal();
+    }
+    if ((callee === -BUILTIN_U64 || callee === -BUILTIN_I64) && arg0 !== 0 && arg1 === 0) {
+        let av = evalGf2Expr(source, w, env, arg0, depth + 1);
+        if (!av.ok) { return badVal(); }
+        const wt = widthOf(w, expr);
+        if (wt !== 0) {
+            if (!narrowed(w, wt) || typeOf(w, wt) !== TYPE_U64 || !fitsUnsignedBits(av, bitsOf(w, wt))) {
+                return badVal();
+            }
+        }
+        const wantSigned = callee === -BUILTIN_I64;
+        if (av.signed !== wantSigned && ((activeBits(av) >> 63u) & 1u) !== 0u) { return badVal(); }
+        av.signed = wantSigned;
+        return av;
+    }
+    return badVal();
+}
+
+function evalGf2Expr(source: bytes, w: View<i64>, env: Gf2Env, expr: i64, depth: i64): Gf2Val {
+    if (expr === 0 || depth > 24) { return badVal(); }
+    const typ = typeOf(w, expr);
+    if (typ !== TYPE_U64 && typ !== TYPE_I64 && !(narrowed(w, typ) && typeOf(w, typ) === TYPE_U64)) {
+        return badVal();
+    }
+    const signed = typ === TYPE_I64;
+    const fc = folded(source, w, expr, 0);
+    if (fc.known) { return gf2Const(fc.value, signed); }
+    const k = kind(w, expr);
+    if (k === NODE_NAME) {
+        const b = binding(w, expr);
+        const idx = envIndex(env, b);
+        if (idx >= 0) {
+            let v = gf2CloneVal(env.vals[idx]);
+            v.signed = signed;
+            return v;
+        }
+        const rc = resolveConstInt(source, w, expr, 0);
+        return rc.ok ? gf2Const(rc.value, signed) : badVal();
+    }
+    if (k === NODE_UNARY) {
+        if (!equalToken(source, w, token(w, expr), b"~")) { return badVal(); }
+        let v = evalGf2Expr(source, w, env, valueOf(w, expr), depth + 1);
+        if (!v.ok) { return badVal(); }
+        v.c ^= ALL_BITS; v.signed = signed;
+        return v;
+    }
+    if (k === NODE_BINARY) { return evalGf2Binary(source, w, env, expr, signed, depth); }
+    if (k === NODE_CALL) { return evalGf2Call(source, w, env, expr, signed, depth); }
+    return badVal();
+}
+
+function evalGf2Stmts(source: bytes, w: View<i64>, env: mut Gf2Env, firstStmt: i64, skipStmt: i64, depth: i64): bool {
+    if (depth > 12) { return false; }
+    let stmt = firstStmt;
+    while (stmt !== 0) {
+        if (stmt === skipStmt) { stmt = next(w, stmt); continue; }
+        const k = kind(w, stmt);
+        if (k === NODE_BLOCK) {
+            const savedLen = env.binds.length;
+            if (!evalGf2Stmts(source, w, env, statementsOf(w, stmt), skipStmt, depth + 1)) { return false; }
+            env.binds.length = savedLen; env.vals.length = savedLen;
+        } else if (k === NODE_BIND) {
+            const init = valueOf(w, stmt);
+            if (init === 0) { return false; }
+            const v = evalGf2Expr(source, w, env, init, 0);
+            if (!v.ok) { return false; }
+            const wt = widthOf(w, stmt) !== 0 ? widthOf(w, stmt) : typeOf(w, stmt);
+            if (narrowed(w, wt)) {
+                if (typeOf(w, wt) !== TYPE_U64 || !fitsUnsignedBits(v, bitsOf(w, wt))) { return false; }
+            }
+            env.binds.push(stmt); env.vals.push(v);
+        } else if (k === NODE_ASSIGN) {
+            const tgt = targetOf(w, stmt);
+            if (kind(w, tgt) !== NODE_NAME) { return false; }
+            const b = binding(w, tgt);
+            const idx = envIndex(env, b);
+            if (idx < 0) { return false; }
+            const v = evalGf2Expr(source, w, env, assignedOf(w, stmt), 0);
+            if (!v.ok) { return false; }
+            const wt = widthOf(w, b) !== 0 ? widthOf(w, b) : typeOf(w, b);
+            if (narrowed(w, wt)) {
+                if (typeOf(w, wt) !== TYPE_U64 || !fitsUnsignedBits(v, bitsOf(w, wt))) { return false; }
+            }
+            env.vals[idx] = v;
+        } else if (k === NODE_IF) {
+            if (inlineIfBlock(source, w, stmt) && elseOf(w, stmt) === 0) {
+                if (!evalGf2Stmts(source, w, env, thenOf(w, stmt), skipStmt, depth + 1)) { return false; }
+            } else {
+                const pred = evalGf2Pred(source, w, env, testOf(w, stmt), 0);
+                if (!pred.ok) { return false; }
+                const preLen = env.binds.length;
+                let tEnv = gf2CloneEnv(env);
+                let eEnv = gf2CloneEnv(env);
+                if (!evalGf2Stmts(source, w, tEnv, thenOf(w, stmt), skipStmt, depth + 1)) { return false; }
+                if (elseOf(w, stmt) !== 0 && !evalGf2Stmts(source, w, eEnv, elseOf(w, stmt), skipStmt, depth + 1)) {
+                    return false;
+                }
+                for (let i: i64 = 0; i < preLen; i += 1) {
+                    const merged = mergeGf2Cond(pred, tEnv.vals[i], eEnv.vals[i]);
+                    if (!merged.ok) { return false; }
+                    env.vals[i] = merged;
+                }
+            }
+        } else {
+            return false;
+        }
+        stmt = next(w, stmt);
+    }
+    return true;
+}
+
+/** Finds the single outer-scope variable written by statements starting at FIRSTSTMT (excluding SKIPSTMT). */
+function findUniqueWrittenState(w: View<i64>, firstStmt: i64, skipStmt: i64, locals: mut Vec<i64>, found: i64): i64 {
+    let cur = found;
+    let stmt = firstStmt;
+    while (stmt !== 0) {
+        if (stmt === skipStmt) { stmt = next(w, stmt); continue; }
+        const k = kind(w, stmt);
+        if (k === NODE_BLOCK) {
+            const saved = locals.length;
+            cur = findUniqueWrittenState(w, statementsOf(w, stmt), skipStmt, locals, cur);
+            locals.length = saved;
+            if (cur < 0) { return -1; }
+        } else if (k === NODE_BIND) {
+            locals.push(stmt);
+        } else if (k === NODE_ASSIGN) {
+            const tgt = targetOf(w, stmt);
+            if (kind(w, tgt) !== NODE_NAME) { return -1; }
+            const b = binding(w, tgt);
+            let isLocal = false;
+            for (let i: i64 = 0; i < locals.length; i += 1) { if (locals[i] === b) { isLocal = true; break; } }
+            if (!isLocal) {
+                if (cur === 0) { cur = b; } else if (cur !== b) { return -1; }
+            }
+        } else if (k === NODE_IF) {
+            cur = findUniqueWrittenState(w, thenOf(w, stmt), skipStmt, locals, cur);
+            if (cur < 0) { return -1; }
+            if (elseOf(w, stmt) !== 0) {
+                cur = findUniqueWrittenState(w, elseOf(w, stmt), skipStmt, locals, cur);
+                if (cur < 0) { return -1; }
+            }
+        } else {
+            return -1;
+        }
+        stmt = next(w, stmt);
+    }
+    return cur;
+}
+
+/** Matches a unit step `v = v + 1` or `v = v - 1` (returns +1, -1, or 0). */
+function matchUnitStep(source: bytes, w: View<i64>, stmt: i64, varBind: i64): i64 {
+    if (stmt === 0 || kind(w, stmt) !== NODE_ASSIGN) { return 0; }
+    const tgt = targetOf(w, stmt);
+    if (kind(w, tgt) !== NODE_NAME || binding(w, tgt) !== varBind) { return 0; }
+    const rhs = assignedOf(w, stmt);
+    if (kind(w, rhs) !== NODE_BINARY) { return 0; }
+    const op = token(w, rhs);
+    const l = leftOf(w, rhs); const r = rightOf(w, rhs);
+    if (equalToken(source, w, op, b"+")) {
+        if (kind(w, l) === NODE_NAME && binding(w, l) === varBind) {
+            const rc = resolveConstInt(source, w, r, 0);
+            if (rc.ok && rc.value === 1u) { return 1; }
+        }
+        if (kind(w, r) === NODE_NAME && binding(w, r) === varBind) {
+            const lc = resolveConstInt(source, w, l, 0);
+            if (lc.ok && lc.value === 1u) { return 1; }
+        }
+    } else if (equalToken(source, w, op, b"-")) {
+        if (kind(w, l) === NODE_NAME && binding(w, l) === varBind) {
+            const rc = resolveConstInt(source, w, r, 0);
+            if (rc.ok && rc.value === 1u) { return -1; }
+        }
+    }
+    return 0;
+}
+
+const SIGN_BIT: u64 = 9223372036854775808u;
+
+function u64ToSigned(v: u64): i64 {
+    return (v >> 63u) === 0u ? i64(v) : -1 - i64(~v);
+}
+
+/** Matches a fixed-trip inner loop (`NODE_FOR`, `NODE_WHILE`, or C-style `for` wrapped in transparent `NODE_IF`). */
+function matchFixedInnerLoop(source: bytes, w: View<i64>, loopStmt: i64, prevStmt: i64): InnerLoopMatch {
+    if (loopStmt === 0) { return badInner(); }
+    const k = kind(w, loopStmt);
+    if (k === NODE_FOR) {
+        if ((flags(w, loopStmt) & FLAG_HIDDEN) !== 0) { return badInner(); }
+        const loExpr = firstOf(w, loopStmt);
+        const hiExpr = limitOf(w, loopStmt);
+        if (typeOf(w, loExpr) !== TYPE_I64 || typeOf(w, hiExpr) !== TYPE_I64) { return badInner(); }
+        const lo = resolveConstInt(source, w, loExpr, 0);
+        const hi = resolveConstInt(source, w, hiExpr, 0);
+        if (!lo.ok || !hi.ok) { return badInner(); }
+        const loOrd = lo.value ^ SIGN_BIT;
+        const hiOrd = hi.value ^ SIGN_BIT;
+        if (hiOrd <= loOrd || hiOrd - loOrd > 64u) { return badInner(); }
+        const trips = i64(hiOrd - loOrd);
+        return {
+            ok: true, bodyBlock: loopBodyOf(w, loopStmt), trips,
+            whileVar: 0, whileFinal: 0, skipStepStmt: 0, consumedInitStmt: 0
+        };
+    }
+    if (k === NODE_IF && elseOf(w, loopStmt) === 0
+        && kind(w, testOf(w, loopStmt)) === NODE_LITERAL
+        && equalToken(source, w, token(w, testOf(w, loopStmt)), b"true")) {
+        const blk = thenOf(w, loopStmt);
+        if (kind(w, blk) !== NODE_BLOCK) { return badInner(); }
+        const s0 = statementsOf(w, blk);
+        const s1 = s0 !== 0 ? next(w, s0) : 0;
+        if (s0 !== 0 && s1 !== 0 && next(w, s1) === 0 && kind(w, s1) === NODE_WHILE) {
+            let res = matchFixedInnerLoop(source, w, s1, s0);
+            res.consumedInitStmt = 0; // Init lives inside the transparent wrapper.
+            res.whileVar = 0; // Inner for-init binding is scoped inside the wrapper.
+            return res;
+        }
+        return badInner();
+    }
+    if (k === NODE_WHILE && prevStmt !== 0) {
+        let initVar: i64 = 0; let initExpr: i64 = 0;
+        if (kind(w, prevStmt) === NODE_BIND) {
+            initVar = prevStmt; initExpr = valueOf(w, prevStmt);
+        } else if (kind(w, prevStmt) === NODE_ASSIGN && kind(w, targetOf(w, prevStmt)) === NODE_NAME) {
+            initVar = binding(w, targetOf(w, prevStmt)); initExpr = assignedOf(w, prevStmt);
+        }
+        if (initVar <= 0 || typeOf(w, initVar) !== TYPE_I64) { return badInner(); }
+        const initC = resolveConstInt(source, w, initExpr, 0);
+        if (!initC.ok) { return badInner(); }
+        const test = testOf(w, loopStmt);
+        if (kind(w, test) !== NODE_BINARY) { return badInner(); }
+        const l = leftOf(w, test); const r = rightOf(w, test); const op = token(w, test);
+        if (kind(w, l) !== NODE_NAME || binding(w, l) !== initVar || typeOf(w, r) !== TYPE_I64) { return badInner(); }
+        const limC = resolveConstInt(source, w, r, 0);
+        if (!limC.ok) { return badInner(); }
+        const body = bodyOf(w, loopStmt);
+        if (kind(w, body) !== NODE_BLOCK) { return badInner(); }
+        let lastStmt = statementsOf(w, body);
+        if (lastStmt === 0) { return badInner(); }
+        while (next(w, lastStmt) !== 0) { lastStmt = next(w, lastStmt); }
+        const delta = matchUnitStep(source, w, lastStmt, initVar);
+        if (delta === 0) { return badInner(); }
+        const loOrd = initC.value ^ SIGN_BIT;
+        const limOrd = limC.value ^ SIGN_BIT;
+        let tripsU: u64 = 0u;
+        if (delta === 1) {
+            if (equalToken(source, w, op, b"<") || equalToken(source, w, op, b"!==") || equalToken(source, w, op, b"!=")) {
+                if (limOrd <= loOrd) { return badInner(); }
+                tripsU = limOrd - loOrd;
+            } else if (equalToken(source, w, op, b"<=")) {
+                if (limOrd < loOrd || limOrd === ALL_BITS) { return badInner(); }
+                tripsU = limOrd - loOrd + 1u;
+            }
+        } else {
+            if (equalToken(source, w, op, b">") || equalToken(source, w, op, b"!==") || equalToken(source, w, op, b"!=")) {
+                if (loOrd <= limOrd) { return badInner(); }
+                tripsU = loOrd - limOrd;
+            } else if (equalToken(source, w, op, b">=")) {
+                if (loOrd < limOrd || limOrd === 0u) { return badInner(); }
+                tripsU = loOrd - limOrd + 1u;
+            }
+        }
+        if (tripsU < 1u || tripsU > 64u) { return badInner(); }
+        const finalU = delta === 1 ? wrappingAdd(initC.value, tripsU) : wrappingSub(initC.value, tripsU);
+        return {
+            ok: true, bodyBlock: body, trips: i64(tripsU), whileVar: initVar,
+            whileFinal: u64ToSigned(finalU), skipStepStmt: lastStmt, consumedInitStmt: prevStmt
+        };
+    }
+    return badInner();
+}
+
+/** Verifies whether 8-bit LSB basis matches reflected 32-bit CRC polynomial P = basis[7]. */
+function proveReflectedCrc32(basis: Vec<u64>): { ok: bool; poly: u64 } {
+    if (basis.length !== 8) { return { ok: false, poly: 0u }; }
+    const poly = basis[7];
+    if ((poly >> 32u) !== 0u) { return { ok: false, poly: 0u }; }
+    for (let k: i64 = 0; k < 8; k += 1) {
+        let v = 1u << u64(k);
+        for (let step: i64 = 0; step < 8; step += 1) {
+            v = (v & 1u) !== 0u ? (v >> 1u) ^ poly : v >> 1u;
+        }
+        if (v !== basis[k]) { return { ok: false, poly: 0u }; }
+    }
+    return { ok: true, poly };
+}
+
+/** Decomposes a composed GF(2)-affine map F into a shift-and-table step, preferring S=8. */
+function decomposeGf2Step(
+    f: Gf2Val, stateBind: i64, stateWidth: i64, whileVar: i64, whileFinal: i64
+): Gf2Step {
+    const fullMask = stateWidth === 64 ? ALL_BITS : (1u << u64(stateWidth)) - 1u;
+    const maxS = stateWidth < 8 ? stateWidth : 8;
+    // Try LSB shift-by-S first (S = maxS down to 1).
+    for (let s: i64 = maxS; s >= 1; s -= 1) {
+        let masks: Vec<u64> = [fullMask];
+        if (stateWidth === 64) { masks.push(LOW32); masks.push(65535u); masks.push(255u); }
+        for (let mi: i64 = 0; mi < masks.length; mi += 1) {
+            const wm = masks[mi];
+            let matchPost = true;
+            for (let i: i64 = s; i < stateWidth; i += 1) {
+                if (f.col[i] !== ((1u << u64(i - s)) & wm)) { matchPost = false; break; }
+            }
+            if (matchPost) {
+                let basis: Vec<u64> = [];
+                for (let k: i64 = 0; k < s; k += 1) { basis.push(f.col[k]); }
+                const crc = s === 8 && f.c === 0u && (wm === ALL_BITS || wm === LOW32)
+                    ? proveReflectedCrc32(basis) : { ok: false, poly: 0u };
+                return {
+                    ok: true, stateBind, stateWidth, isMsb: false, shift: s, activeWidth: stateWidth,
+                    wmask: wm, preMask: 0u, constXor: f.c, basis,
+                    isCrc32: crc.ok, poly32: crc.poly, whileVar, whileFinal
+                };
+            }
+        }
+        // Pre-shift masked LSB (`s = ((s >> 1) & 0x7fffffff) ^ ...`), where col[i] == 0 for i >= AW.
+        if (stateWidth === 64) {
+            const widths: Vec<i64> = [32, 16, 8];
+            for (let wi: i64 = 0; wi < widths.length; wi += 1) {
+                const aw = widths[wi];
+                if (s > aw) { continue; }
+                const awMask = (1u << u64(aw)) - 1u;
+                let matchPre = true;
+                for (let i: i64 = s; i < aw; i += 1) {
+                    if (f.col[i] !== (1u << u64(i - s))) { matchPre = false; break; }
+                }
+                if (matchPre) {
+                    for (let i: i64 = aw; i < 64; i += 1) {
+                        if (f.col[i] !== 0u) { matchPre = false; break; }
+                    }
+                }
+                if (matchPre) {
+                    let basis: Vec<u64> = [];
+                    for (let k: i64 = 0; k < s; k += 1) { basis.push(f.col[k]); }
+                    const crc = s === 8 && f.c === 0u && aw === 32
+                        ? proveReflectedCrc32(basis) : { ok: false, poly: 0u };
+                    return {
+                        ok: true, stateBind, stateWidth, isMsb: false, shift: s, activeWidth: aw,
+                        wmask: awMask, preMask: awMask, constXor: f.c, basis,
+                        isCrc32: crc.ok, poly32: crc.poly, whileVar, whileFinal
+                    };
+                }
+            }
+        }
+    }
+    // Try MSB shift-by-S at active width AW in {64, 32, 16, 8}.
+    const widths: Vec<i64> = [64, 32, 16, 8];
+    for (let s: i64 = maxS; s >= 1; s -= 1) {
+        for (let wi: i64 = 0; wi < widths.length; wi += 1) {
+            const aw = widths[wi];
+            if (aw > stateWidth || s > aw) { continue; }
+            const awMask = aw === 64 ? ALL_BITS : (1u << u64(aw)) - 1u;
+            let matchMsb = true;
+            for (let i: i64 = 0; i < aw - s; i += 1) {
+                if (f.col[i] !== (1u << u64(i + s))) { matchMsb = false; break; }
+            }
+            if (matchMsb) {
+                for (let i: i64 = aw; i < stateWidth; i += 1) {
+                    if (f.col[i] !== 0u) { matchMsb = false; break; }
+                }
+            }
+            if (matchMsb) {
+                let basis: Vec<u64> = [];
+                for (let k: i64 = 0; k < s; k += 1) { basis.push(f.col[aw - s + k]); }
+                return {
+                    ok: true, stateBind, stateWidth, isMsb: true, shift: s, activeWidth: aw,
+                    wmask: awMask, preMask: 0u, constXor: f.c, basis,
+                    isCrc32: false, poly32: 0u, whileVar, whileFinal
+                };
+            }
+        }
+    }
+    return badStep();
+}
+
+/** Analyzes an inner fixed-trip loop and optional trailing `s &= mask` into a decomposed Gf2Step. */
+function analyzeInnerGf2(
+    source: bytes, w: View<i64>, inner: InnerLoopMatch, postMask: u64, hasPostMask: bool
+): Gf2Step {
+    if (!inner.ok) { return badStep(); }
+    let locals: Vec<i64> = [];
+    const sBind = findUniqueWrittenState(w, statementsOf(w, inner.bodyBlock), inner.skipStepStmt, locals, 0);
+    if (sBind <= 0 || sBind === inner.whileVar) { return badStep(); }
+    const sWidth = isSupportedStateBind(w, sBind);
+    if (sWidth === 0) { return badStep(); }
+    const signed = typeOf(w, sBind) === TYPE_I64;
+    let env: Gf2Env = { binds: [sBind], vals: [gf2Identity(sWidth, signed)] };
+    if (!evalGf2Stmts(source, w, env, statementsOf(w, inner.bodyBlock), inner.skipStepStmt, 0)) { return badStep(); }
+    const stepMap = env.vals[0];
+    let composed = gf2Identity(sWidth, signed);
+    for (let k: i64 = 0; k < inner.trips; k += 1) { composed = gf2Compose(stepMap, composed); }
+    if (hasPostMask) {
+        composed.c &= postMask;
+        for (let i: i64 = 0; i < 64; i += 1) { composed.col[i] &= postMask; }
+    }
+    return decomposeGf2Step(composed, sBind, sWidth, inner.whileVar, inner.whileFinal);
+}
+
+const OP_AND: bytes = b"and";
+const OP_XOR: bytes = b"xor";
+const OP_ADD: bytes = b"add";
+const OP_SUB: bytes = b"sub";
+
+/** Emits a single-line private constant array via ASSERT_LINE and returns its label id. */
+function emitU64TableConstant(w: MutableView<i64>, out: MutableView<u64>, entries: Vec<u64>): i64 {
+    const id = nextLabel(w);
+    text(w, out, ASSERT_LINE); stable(w, out, w[W_FUNCTION]); text(w, out, b"."); decimal(w, out, id);
+    text(w, out, b" = private unnamed_addr constant ["); decimal(w, out, entries.length); text(w, out, b" x i64] [");
+    for (let i: i64 = 0; i < entries.length; i += 1) {
+        if (i > 0) { text(w, out, b", "); }
+        text(w, out, b"i64 "); unsignedDecimal(w, out, entries[i]);
+    }
+    text(w, out, b"]\n");
+    return id;
+}
+
+/** Emits Level 1: collapses a fixed-trip GF(2) inner loop into one constant table lookup. */
+function emitGf2TableStep(w: MutableView<i64>, out: MutableView<u64>, step: Gf2Step): void {
+    const count = 1 << step.shift;
+    let table: Vec<u64> = new Array(count).fill(0u);
+    for (let n: i64 = 0; n < count; n += 1) {
+        let acc = 0u;
+        for (let b: i64 = 0; b < step.shift; b += 1) {
+            if (((n >> b) & 1) !== 0) { acc ^= step.basis[b]; }
+        }
+        table[n] = acc;
+    }
+    const tblId = emitU64TableConstant(w, out, table);
+    const sTyp = typeOf(w, step.stateBind);
+    const raw = load(w, out, step.stateBind);
+    const sVal = narrowed(w, sTyp) ? widen(w, out, sTyp, raw) : raw;
+    const idxMask = u64(count - 1);
+    let idx: i64 = 0;
+    if (step.isMsb) {
+        const topShift = step.activeWidth - step.shift;
+        const shifted = topShift > 0
+            ? binaryInstruction(w, out, TYPE_U64, sVal, constant(w, out, TYPE_U64, topShift), b"lshr") : sVal;
+        idx = binaryInstruction(w, out, TYPE_U64, shifted, constant(w, out, TYPE_U64, i64(idxMask)), OP_AND);
+    } else {
+        idx = binaryInstruction(w, out, TYPE_U64, sVal, constant(w, out, TYPE_U64, i64(idxMask)), OP_AND);
+    }
+    const gep = instruction(w, out, b"getelementptr inbounds [");
+    decimal(w, out, count); text(w, out, b" x i64], ptr @vok_assert");
+    stable(w, out, w[W_FUNCTION]); text(w, out, b"."); decimal(w, out, tblId);
+    text(w, out, b", i64 0, i64 "); valueName(w, out, idx); text(w, out, b"\n");
+    const tVal = instruction(w, out, b"load i64, ptr "); valueName(w, out, gep); text(w, out, b", align 8\n");
+    let res = tVal;
+    if (step.isMsb) {
+        if (step.shift < step.activeWidth) {
+            let sh = binaryInstruction(w, out, TYPE_U64, sVal, constant(w, out, TYPE_U64, step.shift), b"shl");
+            if (step.wmask !== ALL_BITS) {
+                const maskVal = instruction(w, out, b"add i64 0, ");
+                unsignedDecimal(w, out, step.wmask); text(w, out, b"\n");
+                sh = binaryInstruction(w, out, TYPE_U64, sh, maskVal, OP_AND);
+            }
+            res = binaryInstruction(w, out, TYPE_U64, sh, tVal, OP_XOR);
+        }
+    } else {
+        let src = sVal;
+        if (step.preMask !== 0u) {
+            const pm = instruction(w, out, b"add i64 0, ");
+            unsignedDecimal(w, out, step.preMask); text(w, out, b"\n");
+            src = binaryInstruction(w, out, TYPE_U64, src, pm, OP_AND);
+        }
+        let sh = binaryInstruction(w, out, TYPE_U64, src, constant(w, out, TYPE_U64, step.shift), b"lshr");
+        if (step.wmask !== ALL_BITS && step.preMask === 0u) {
+            const wm = instruction(w, out, b"add i64 0, ");
+            unsignedDecimal(w, out, step.wmask); text(w, out, b"\n");
+            sh = binaryInstruction(w, out, TYPE_U64, sh, wm, OP_AND);
+        }
+        res = binaryInstruction(w, out, TYPE_U64, sh, tVal, OP_XOR);
+    }
+    if (step.constXor !== 0u) {
+        const cv = instruction(w, out, b"add i64 0, ");
+        unsignedDecimal(w, out, step.constXor); text(w, out, b"\n");
+        res = binaryInstruction(w, out, TYPE_U64, res, cv, OP_XOR);
+    }
+    store(w, out, step.stateBind, narrowed(w, sTyp) ? narrow(w, out, sTyp, res) : res);
+    if (step.whileVar !== 0) {
+        store(w, out, step.whileVar, constant(w, out, typeOf(w, step.whileVar), step.whileFinal));
+    }
+}
+
+function isByteBufferType(w: View<i64>, typ: i64): bool {
+    if (typ === TYPE_BYTES) { return true; }
+    if (typeKind(w, typ) === NODE_VEC_TYPE) {
+        const elem = typeOf(w, typ);
+        return narrowed(w, elem) && typeOf(w, elem) === TYPE_U64 && bitsOf(w, elem) === 8;
+    }
+    return false;
+}
+
+function isPureBufferPlace(w: View<i64>, node: i64): bool {
+    if (node === 0 || !isByteBufferType(w, typeOf(w, node))) { return false; }
+    if (kind(w, node) === NODE_NAME) {
+        const b = binding(w, node);
+        return b > 0 && hasLocal(w, b) && staticPlace(w, b) === 0;
+    }
+    return kind(w, node) === NODE_MEMBER && recordPlace(w, node) && staticPlace(w, node) === 0;
+}
+
+/** Extracts the byte buffer expression if EXPR reads `data[idxBind]` (through optional `u64(...)`, `& 255u`, or a local const binding). */
+function matchByteRead(
+    source: bytes, w: View<i64>, expr: i64, idxBind: i64, elemBinds: Vec<i64>, elemExprs: Vec<i64>, depth: i64
+): i64 {
+    if (expr === 0 || depth > 8) { return 0; }
+    const k = kind(w, expr);
+    if (k === NODE_INDEX) {
+        const sub = subscriptOf(w, expr);
+        if (kind(w, sub) === NODE_NAME && binding(w, sub) === idxBind) {
+            const base = baseOf(w, expr);
+            if (isPureBufferPlace(w, base)) { return base; }
+        }
+        return 0;
+    }
+    if (k === NODE_NAME) {
+        const b = binding(w, expr);
+        for (let i: i64 = 0; i < elemBinds.length; i += 1) {
+            if (elemBinds[i] === b) { return matchByteRead(source, w, elemExprs[i], idxBind, elemBinds, elemExprs, depth + 1); }
+        }
+        return 0;
+    }
+    if (k === NODE_CALL && binding(w, expr) === -BUILTIN_U64) {
+        const arg0 = argumentsOf(w, expr);
+        if (arg0 !== 0 && next(w, arg0) === 0) {
+            return matchByteRead(source, w, arg0, idxBind, elemBinds, elemExprs, depth + 1);
+        }
+    }
+    if (k === NODE_BINARY && equalToken(source, w, token(w, expr), b"&")) {
+        const rc = resolveConstInt(source, w, rightOf(w, expr), 0);
+        if (rc.ok && (rc.value & 255u) === 255u) {
+            return matchByteRead(source, w, leftOf(w, expr), idxBind, elemBinds, elemExprs, depth + 1);
+        }
+        const lc = resolveConstInt(source, w, leftOf(w, expr), 0);
+        if (lc.ok && (lc.value & 255u) === 255u) {
+            return matchByteRead(source, w, rightOf(w, expr), idxBind, elemBinds, elemExprs, depth + 1);
+        }
+    }
+    return 0;
+}
+
+/** Matches `s = s ^ byteRead` (LSB / MSB AW=8) or `s = s ^ (byteRead << (AW - 8))` (MSB AW>8). */
+function matchByteFeed(
+    source: bytes, w: View<i64>, stmt: i64, step: Gf2Step, idxBind: i64, elemBinds: Vec<i64>, elemExprs: Vec<i64>
+): i64 {
+    if (stmt === 0 || kind(w, stmt) !== NODE_ASSIGN) { return 0; }
+    const tgt = targetOf(w, stmt);
+    if (kind(w, tgt) !== NODE_NAME || binding(w, tgt) !== step.stateBind) { return 0; }
+    let rhs = assignedOf(w, stmt);
+    if (kind(w, rhs) === NODE_CALL && binding(w, rhs) === -BUILTIN_U64 && widthOf(w, rhs) !== 0) {
+        const wt = widthOf(w, rhs);
+        const arg0 = argumentsOf(w, rhs);
+        if (!narrowed(w, wt) || typeOf(w, wt) !== TYPE_U64 || bitsOf(w, wt) < step.stateWidth
+            || arg0 === 0 || next(w, arg0) !== 0) {
+            return 0;
+        }
+        rhs = arg0;
+    }
+    if (kind(w, rhs) !== NODE_BINARY || !equalToken(source, w, token(w, rhs), b"^")) { return 0; }
+    const l = leftOf(w, rhs); const r = rightOf(w, rhs);
+    let other: i64 = 0;
+    if (kind(w, l) === NODE_NAME && binding(w, l) === step.stateBind) { other = r; }
+    else if (kind(w, r) === NODE_NAME && binding(w, r) === step.stateBind) { other = l; }
+    else { return 0; }
+    if (step.isMsb && step.activeWidth > 8) {
+        if (kind(w, other) !== NODE_BINARY || !equalToken(source, w, token(w, other), b"<<")) { return 0; }
+        const sh = resolveConstInt(source, w, rightOf(w, other), 0);
+        if (!sh.ok || sh.value !== u64(step.activeWidth - 8)) { return 0; }
+        other = leftOf(w, other);
+    }
+    return matchByteRead(source, w, other, idxBind, elemBinds, elemExprs, 0);
+}
+
+/** Matches optional trailing `s = s & maskConst` right after the inner loop. */
+function matchPostMask(source: bytes, w: View<i64>, stmt: i64, stateBind: i64): { ok: bool; mask: u64 } {
+    if (stmt === 0 || kind(w, stmt) !== NODE_ASSIGN) { return { ok: false, mask: 0u }; }
+    const tgt = targetOf(w, stmt);
+    if (kind(w, tgt) !== NODE_NAME || binding(w, tgt) !== stateBind) { return { ok: false, mask: 0u }; }
+    const rhs = assignedOf(w, stmt);
+    if (kind(w, rhs) !== NODE_BINARY || !equalToken(source, w, token(w, rhs), b"&")) { return { ok: false, mask: 0u }; }
+    const l = leftOf(w, rhs); const r = rightOf(w, rhs);
+    if (kind(w, l) === NODE_NAME && binding(w, l) === stateBind) {
+        const rc = resolveConstInt(source, w, r, 0);
+        if (rc.ok) { return { ok: true, mask: rc.value }; }
+    }
+    if (kind(w, r) === NODE_NAME && binding(w, r) === stateBind) {
+        const lc = resolveConstInt(source, w, l, 0);
+        if (lc.ok) { return { ok: true, mask: lc.value }; }
+    }
+    return { ok: false, mask: 0u };
+}
+
+/** Checks whether AST subtree NODE references binding TARGET. */
+function exprUsesBind(w: View<i64>, node: i64, target: i64): bool {
+    if (node === 0 || target <= 0) { return false; }
+    const k = kind(w, node);
+    if (k === NODE_NAME) { return binding(w, node) === target; }
+    if (k === NODE_BINARY) {
+        return exprUsesBind(w, leftOf(w, node), target) || exprUsesBind(w, rightOf(w, node), target);
+    }
+    if (k === NODE_UNARY) { return exprUsesBind(w, valueOf(w, node), target); }
+    if (k === NODE_INDEX) { return exprUsesBind(w, baseOf(w, node), target) || exprUsesBind(w, subscriptOf(w, node), target); }
+    if (k === NODE_MEMBER) { return exprUsesBind(w, baseOf(w, node), target); }
+    if (k === NODE_CALL) {
+        let arg = argumentsOf(w, node);
+        while (arg !== 0) { if (exprUsesBind(w, arg, target)) { return true; } arg = next(w, arg); }
+        return exprUsesBind(w, leftOf(w, node), target);
+    }
+    return false;
+}
+
+/** Checks whether AST statement STMT references binding TARGET (conservative on complex forms). */
+function stmtUsesBind(w: View<i64>, stmt: i64, target: i64): bool {
+    if (stmt === 0 || target <= 0) { return false; }
+    const k = kind(w, stmt);
+    if (k === NODE_BLOCK) {
+        let s = statementsOf(w, stmt);
+        while (s !== 0) { if (stmtUsesBind(w, s, target)) { return true; } s = next(w, s); }
+        return false;
+    }
+    if (k === NODE_BIND) { return exprUsesBind(w, valueOf(w, stmt), target); }
+    if (k === NODE_ASSIGN) {
+        return exprUsesBind(w, targetOf(w, stmt), target) || exprUsesBind(w, assignedOf(w, stmt), target);
+    }
+    if (k === NODE_IF) {
+        return exprUsesBind(w, testOf(w, stmt), target)
+            || stmtUsesBind(w, thenOf(w, stmt), target)
+            || stmtUsesBind(w, elseOf(w, stmt), target);
+    }
+    if (k === NODE_FOR) {
+        return exprUsesBind(w, firstOf(w, stmt), target)
+            || exprUsesBind(w, limitOf(w, stmt), target)
+            || stmtUsesBind(w, loopBodyOf(w, stmt), target);
+    }
+    if (k === NODE_WHILE) {
+        return exprUsesBind(w, testOf(w, stmt), target) || stmtUsesBind(w, loopBodyOf(w, stmt), target);
+    }
+    if (k === NODE_RETURN) { return exprUsesBind(w, valueOf(w, stmt), target); }
+    return true;
+}
+
+/** Checks whether an extra statement is provably fault-free and pure enough to fission before the bulk GF(2) pass. */
+function extraStmtFissionSafe(
+    source: bytes, w: View<i64>, stmt: i64, stateBind: i64, dataRootBind: i64, dataExpr: i64,
+    idxBind: i64, limitExpr: i64, elemBinds: Vec<i64>, elemExprs: Vec<i64>, depth: i64
+): bool {
+    if (stmt === 0 || depth > 12) { return false; }
+    const k = kind(w, stmt);
+    if (k === NODE_BLOCK) {
+        let s = statementsOf(w, stmt);
+        while (s !== 0) {
+            if (!extraStmtFissionSafe(source, w, s, stateBind, dataRootBind, dataExpr, idxBind, limitExpr, elemBinds, elemExprs, depth + 1)) {
+                return false;
+            }
+            s = next(w, s);
+        }
+        return true;
+    }
+    if (k === NODE_BIND) {
+        return valueOf(w, stmt) !== 0 && widthOf(w, stmt) === 0
+            && extraExprSafe(source, w, valueOf(w, stmt), stateBind, dataExpr, idxBind, elemBinds, elemExprs, depth + 1);
+    }
+    if (k === NODE_ASSIGN) {
+        const tgt = targetOf(w, stmt);
+        if (kind(w, tgt) !== NODE_NAME || widthOf(w, tgt) !== 0 || widthOf(w, stmt) !== 0) { return false; }
+        const b = binding(w, tgt);
+        if (b === stateBind || b === dataRootBind || b === idxBind) { return false; }
+        if (kind(w, b) !== NODE_BIND || staticPlace(w, b) !== 0 || aliasedBinding(w, b) || widthOf(w, b) !== 0) { return false; }
+        if (limitExpr !== 0 && exprUsesBind(w, limitExpr, b)) { return false; }
+        return extraExprSafe(source, w, assignedOf(w, stmt), stateBind, dataExpr, idxBind, elemBinds, elemExprs, depth + 1);
+    }
+    if (k === NODE_IF) {
+        if (!extraExprSafe(source, w, testOf(w, stmt), stateBind, dataExpr, idxBind, elemBinds, elemExprs, depth + 1)) { return false; }
+        if (!extraStmtFissionSafe(source, w, thenOf(w, stmt), stateBind, dataRootBind, dataExpr, idxBind, limitExpr, elemBinds, elemExprs, depth + 1)) {
+            return false;
+        }
+        if (elseOf(w, stmt) !== 0
+            && !extraStmtFissionSafe(source, w, elseOf(w, stmt), stateBind, dataRootBind, dataExpr, idxBind, limitExpr, elemBinds, elemExprs, depth + 1)) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+function extraExprSafe(
+    source: bytes, w: View<i64>, expr: i64, stateBind: i64, dataExpr: i64,
+    idxBind: i64, elemBinds: Vec<i64>, elemExprs: Vec<i64>, depth: i64
+): bool {
+    if (expr === 0 || depth > 24) { return false; }
+    const k = kind(w, expr);
+    if (k === NODE_LITERAL) { return true; }
+    if (k === NODE_NAME) { return binding(w, expr) !== stateBind; }
+    if (k === NODE_UNARY) {
+        const op = token(w, expr);
+        if (!equalToken(source, w, op, b"!") && !equalToken(source, w, op, b"~")) { return false; }
+        return extraExprSafe(source, w, valueOf(w, expr), stateBind, dataExpr, idxBind, elemBinds, elemExprs, depth + 1);
+    }
+    if (k === NODE_BINARY) {
+        const lhs = leftOf(w, expr);
+        const rhs = rightOf(w, expr);
+        if (!extraExprSafe(source, w, lhs, stateBind, dataExpr, idxBind, elemBinds, elemExprs, depth + 1)) { return false; }
+        if (!extraExprSafe(source, w, rhs, stateBind, dataExpr, idxBind, elemBinds, elemExprs, depth + 1)) { return false; }
+        const op = token(w, expr);
+        if (equalToken(source, w, op, b"&") || equalToken(source, w, op, b"|") || equalToken(source, w, op, b"^")
+            || equalToken(source, w, op, b"&&") || equalToken(source, w, op, b"||")) {
+            return true;
+        }
+        const lt = typeOf(w, lhs);
+        if ((lt === TYPE_I64 || lt === TYPE_U64 || lt === TYPE_BOOL)
+            && (equalToken(source, w, op, b"===") || equalToken(source, w, op, b"!==")
+                || equalToken(source, w, op, b"<") || equalToken(source, w, op, b"<=")
+                || equalToken(source, w, op, b">") || equalToken(source, w, op, b">="))) {
+            return true;
+        }
+        if (equalToken(source, w, op, b"<<") || equalToken(source, w, op, b">>")) {
+            return provenSafe(w, expr) || safeShiftAmount(source, w, rhs);
+        }
+        const et = typeOf(w, expr);
+        if ((et === TYPE_I64 || et === TYPE_U64) && provenSafe(w, expr)
+            && (equalToken(source, w, op, b"+") || equalToken(source, w, op, b"-") || equalToken(source, w, op, b"*"))) {
+            return true;
+        }
+        return false;
+    }
+    if (k === NODE_INDEX) {
+        // Only the already bounds-checked outer data[idx] read is provably fault-free.
+        const rb = matchByteRead(source, w, expr, idxBind, elemBinds, elemExprs, 0);
+        return rb !== 0 && samePath(source, w, rb, dataExpr);
+    }
+    if (k === NODE_CALL) {
+        const callee = binding(w, expr);
+        if (widthOf(w, expr) !== 0) { return false; }
+        if (callee === -BUILTIN_U64 || callee === -BUILTIN_I64) {
+            const arg0 = argumentsOf(w, expr);
+            if (arg0 === 0 || next(w, arg0) !== 0 || typeOf(w, arg0) !== typeOf(w, expr)) { return false; }
+            return extraExprSafe(source, w, arg0, stateBind, dataExpr, idxBind, elemBinds, elemExprs, depth + 1);
+        }
+        if (callee !== -BUILTIN_WRAPPING_ADD && callee !== -BUILTIN_WRAPPING_SUB && callee !== -BUILTIN_WRAPPING_MUL) {
+            return false;
+        }
+        let arg = argumentsOf(w, expr);
+        while (arg !== 0) {
+            if (!extraExprSafe(source, w, arg, stateBind, dataExpr, idxBind, elemBinds, elemExprs, depth + 1)) { return false; }
+            arg = next(w, arg);
+        }
+        return true;
+    }
+    return false;
+}
+
+function rootBindOfPlace(w: View<i64>, node: i64): i64 {
+    let cur = node;
+    while (cur !== 0 && kind(w, cur) === NODE_MEMBER) { cur = baseOf(w, cur); }
+    return cur !== 0 && kind(w, cur) === NODE_NAME ? binding(w, cur) : 0;
+}
+
+function basisFitsMask(basis: Vec<u64>, mask: u64): bool {
+    for (let k: i64 = 0; k < basis.length; k += 1) {
+        if ((basis[k] & ~mask) !== 0u) { return false; }
+    }
+    return true;
+}
+
+/** Analyzes an outer loop body for Level 2 bulk GF(2) byte-stream acceleration. */
+function analyzeOuterGf2Body(
+    source: bytes, w: View<i64>, m: MirFn, lp: MirLoop, bodyBlock: i64, idxBind: i64,
+    forcedDataExpr: i64, whileStepStmt: i64, limitExpr: i64
+): OuterBodyPlan {
+    if (lp.hasAnyExit || lp.hasThrow || kind(w, bodyBlock) !== NODE_BLOCK) { return badOuter(); }
+    let stmts: Vec<i64> = [];
+    for (let s = statementsOf(w, bodyBlock); s !== 0; s = next(w, s)) { stmts.push(s); }
+    if (stmts.length < 2) { return badOuter(); }
+    let elemBinds: Vec<i64> = []; let elemExprs: Vec<i64> = [];
+    for (let i: i64 = 0; i < stmts.length; i += 1) {
+        const s = stmts[i];
+        if (kind(w, s) === NODE_BIND && (flags(w, s) & FLAG_MUTABLE) === 0 && valueOf(w, s) !== 0) {
+            elemBinds.push(s); elemExprs.push(valueOf(w, s));
+        }
+    }
+    for (let idx: i64 = 0; idx < stmts.length; idx += 1) {
+        const prev = idx > 0 ? stmts[idx - 1] : 0;
+        const inner = matchFixedInnerLoop(source, w, stmts[idx], prev);
+        if (!inner.ok) { continue; }
+        let postMaskStmt: i64 = 0; let postMask: u64 = ALL_BITS; let hasPostMask = false;
+        let step = analyzeInnerGf2(source, w, inner, 0u, false);
+        if (step.ok && idx + 1 < stmts.length) {
+            const pm = matchPostMask(source, w, stmts[idx + 1], step.stateBind);
+            if (pm.ok) {
+                const refined = analyzeInnerGf2(source, w, inner, pm.mask, true);
+                if (refined.ok) { step = refined; postMaskStmt = stmts[idx + 1]; postMask = pm.mask; hasPostMask = true; }
+            }
+        }
+        if (!step.ok || step.shift !== 8 || step.constXor !== 0u) { continue; }
+        if (!step.isCrc32 && !basisFitsMask(step.basis, step.wmask)) { continue; }
+        if (step.isMsb && step.activeWidth !== 8 && step.activeWidth !== 16 && step.activeWidth !== 32 && step.activeWidth !== 64) {
+            continue;
+        }
+        const feedIdx = inner.consumedInitStmt !== 0 ? idx - 2 : idx - 1;
+        if (feedIdx < 0) { continue; }
+        const feedStmt = stmts[feedIdx];
+        const dataExpr = matchByteFeed(source, w, feedStmt, step, idxBind, elemBinds, elemExprs);
+        if (dataExpr === 0) { continue; }
+        if (forcedDataExpr !== 0 && !samePath(source, w, dataExpr, forcedDataExpr)) { continue; }
+        const dataRoot = rootBindOfPlace(w, dataExpr);
+        let hasExtra = false;
+        let safe = true;
+        for (let k: i64 = 0; k < stmts.length; k += 1) {
+            const s = stmts[k];
+            if (s === feedStmt || s === stmts[idx] || s === inner.consumedInitStmt || s === postMaskStmt || s === whileStepStmt) {
+                continue;
+            }
+            // Pure `const b = data[idx]` binding of the selected buffer, used only by the feed.
+            if (kind(w, s) === NODE_BIND && (flags(w, s) & FLAG_MUTABLE) === 0 && widthOf(w, s) === 0) {
+                const rb = matchByteRead(source, w, valueOf(w, s), idxBind, elemBinds, elemExprs, 0);
+                if (rb !== 0 && samePath(source, w, rb, dataExpr)) {
+                    let usedOutsideFeed = false;
+                    for (let j: i64 = 0; j < stmts.length; j += 1) {
+                        const other = stmts[j];
+                        if (other === s || other === feedStmt) { continue; }
+                        if (stmtUsesBind(w, other, s)) { usedOutsideFeed = true; break; }
+                    }
+                    if (!usedOutsideFeed) { continue; }
+                }
+            }
+            hasExtra = true;
+            if (!extraStmtFissionSafe(source, w, s, step.stateBind, dataRoot, dataExpr, idxBind, limitExpr, elemBinds, elemExprs, 0)) {
+                safe = false; break;
+            }
+        }
+        if (!safe) { continue; }
+        if (hasExtra) {
+            // Fission requires uncaptured local state and zero enclosing try/catch/finally.
+            if (kind(w, step.stateBind) !== NODE_BIND || staticPlace(w, step.stateBind) !== 0
+                || aliasedBinding(w, step.stateBind) || w[W_FAULT_PAD] !== 0
+                || (m.fnCtrlMask & CTRL_TRY_OR_FINALLY) !== 0) {
+                continue;
+            }
+        }
+        return {
+            ok: true, step, dataExpr, feedStmt, innerInitStmt: inner.consumedInitStmt,
+            innerLoopStmt: stmts[idx], postMaskStmt, whileStepStmt, hasExtra
+        };
+    }
+    return badOuter();
+}
+
+/** Emits the extra-statement fission loop over [lo, hi) before the bulk GF(2) pass. */
+function emitExtraFissionLoop(
+    source: bytes, w: MutableView<i64>, out: MutableView<u64>, m: MirFn, places: mut MirPlaces,
+    lp: MirLoop, plan: OuterBodyPlan, idxStoreNode: i64, loVal: i64, hiVal: i64
+): void {
+    const head = nextLabel(w); const body = nextLabel(w); const done = nextLabel(w);
+    store(w, out, idxStoreNode, loVal);
+    branch(w, out, head);
+    label(w, out, head);
+    const cur = load(w, out, idxStoreNode);
+    const cond = binaryInstruction(w, out, TYPE_I64, cur, hiVal, b"icmp slt");
+    conditional(w, out, cond, body, done);
+    label(w, out, body);
+    const endSi = m.stmtEndSi[lp.bodySi];
+    let ci = lp.bodySi + 1;
+    while (ci < endSi && w[W_ERROR] === 0 && w[W_IR_TERMINATED] === 0) {
+        const s = m.stmtAst[ci];
+        if (s !== plan.feedStmt && s !== plan.innerInitStmt && s !== plan.innerLoopStmt
+            && s !== plan.postMaskStmt && s !== plan.whileStepStmt) {
+            emitMirRegion(source, w, out, m, places, ci);
+        }
+        ci = m.stmtEndSi[ci];
+    }
+    const step = binaryInstruction(w, out, TYPE_I64, load(w, out, idxStoreNode), constant(w, out, TYPE_I64, 1), b"add nsw");
+    const masked = binaryInstruction(w, out, TYPE_I64, step, constant(w, out, TYPE_I64, 65535), OP_AND);
+    const skipCheck = binaryInstruction(w, out, TYPE_I64, masked, constant(w, out, TYPE_I64, 0), b"icmp ne");
+    const chk = nextLabel(w); const cont = nextLabel(w);
+    conditional(w, out, skipCheck, cont, chk);
+    label(w, out, chk); emitTimeoutCheck(w, out); branch(w, out, cont);
+    label(w, out, cont);
+    store(w, out, idxStoreNode, step);
+    branch(w, out, head);
+    label(w, out, done);
+}
+
+/** Emits the chunked bulk GF(2) runtime loop over data[loVal .. hiVal) (caller guarantees 0 <= loVal < hiVal <= len). */
+function emitBulkGf2Pass(
+    w: MutableView<i64>, out: MutableView<u64>, step: Gf2Step, dataPtr: i64, loVal: i64, hiVal: i64
+): bool {
+    const sid = nextLabel(w);
+    const sSlot = b"%gf2s" + decimalBytes(sid);
+    const atSlot = b"%gf2at" + decimalBytes(sid);
+    if (!entryLines(w, out, b"  " + sSlot + b" = alloca i64, align 8\n  " + atSlot + b" = alloca i64, align 8\n")) {
+        return false;
+    }
+    const sTyp = typeOf(w, step.stateBind);
+    const raw = load(w, out, step.stateBind);
+    let initS = narrowed(w, sTyp) ? widen(w, out, sTyp, raw) : raw;
+    if (step.preMask !== 0u) {
+        const pm = instruction(w, out, b"add i64 0, ");
+        unsignedDecimal(w, out, step.preMask); text(w, out, b"\n");
+        initS = binaryInstruction(w, out, TYPE_U64, initS, pm, OP_AND);
+    }
+    let basisId: i64 = 0;
+    if (!step.isCrc32) { basisId = emitU64TableConstant(w, out, step.basis); }
+    text(w, out, b"  store i64 "); valueName(w, out, initS); text(w, out, b", ptr " + sSlot + b", align 8\n");
+    text(w, out, b"  store i64 "); valueName(w, out, loVal); text(w, out, b", ptr " + atSlot + b", align 8\n");
+    const head = nextLabel(w); const body = nextLabel(w); const done = nextLabel(w);
+    branch(w, out, head);
+    label(w, out, head);
+    const at = instruction(w, out, b"load i64, ptr " + atSlot + b", align 8\n");
+    const rem = binaryInstruction(w, out, TYPE_I64, hiVal, at, OP_SUB);
+    const more = binaryInstruction(w, out, TYPE_I64, rem, constant(w, out, TYPE_I64, 0), b"icmp sgt");
+    conditional(w, out, more, body, done);
+    label(w, out, body);
+    const chunkConst = constant(w, out, TYPE_I64, GF2_CHUNK_BYTES);
+    const big = binaryInstruction(w, out, TYPE_I64, rem, chunkConst, b"icmp sgt");
+    const take = instruction(w, out, b"select i1 "); valueName(w, out, big);
+    text(w, out, b", i64 "); valueName(w, out, chunkConst);
+    text(w, out, b", i64 "); valueName(w, out, rem); text(w, out, b"\n");
+    const ptr = binaryInstruction(w, out, TYPE_I64, dataPtr, at, OP_ADD);
+    const curS = instruction(w, out, b"load i64, ptr " + sSlot + b", align 8\n");
+    let nextS: i64 = 0;
+    if (step.isCrc32) {
+        nextS = instruction(w, out, b"call i64 @vok_gf2_crc32_lsb(i64 ");
+        valueName(w, out, curS); text(w, out, b", i64 "); valueName(w, out, ptr);
+        text(w, out, b", i64 "); valueName(w, out, take); text(w, out, b", i64 ");
+        unsignedDecimal(w, out, step.poly32); text(w, out, b", i64 ");
+        unsignedDecimal(w, out, step.wmask); text(w, out, b") nounwind\n");
+    } else {
+        const bptr = instruction(w, out, b"ptrtoint ptr @vok_assert");
+        stable(w, out, w[W_FUNCTION]); text(w, out, b"."); decimal(w, out, basisId); text(w, out, b" to i64\n");
+        if (step.isMsb) {
+            nextS = instruction(w, out, b"call i64 @vok_gf2_slice8_msb(i64 ");
+            valueName(w, out, curS); text(w, out, b", i64 "); valueName(w, out, ptr);
+            text(w, out, b", i64 "); valueName(w, out, take); text(w, out, b", i64 ");
+            valueName(w, out, bptr); text(w, out, b", i64 "); decimal(w, out, step.activeWidth); text(w, out, b") nounwind\n");
+        } else {
+            nextS = instruction(w, out, b"call i64 @vok_gf2_slice8_lsb(i64 ");
+            valueName(w, out, curS); text(w, out, b", i64 "); valueName(w, out, ptr);
+            text(w, out, b", i64 "); valueName(w, out, take); text(w, out, b", i64 ");
+            valueName(w, out, bptr); text(w, out, b", i64 "); unsignedDecimal(w, out, step.wmask); text(w, out, b") nounwind\n");
+        }
+    }
+    text(w, out, b"  store i64 "); valueName(w, out, nextS); text(w, out, b", ptr " + sSlot + b", align 8\n");
+    const nextAt = binaryInstruction(w, out, TYPE_I64, at, take, OP_ADD);
+    text(w, out, b"  store i64 "); valueName(w, out, nextAt); text(w, out, b", ptr " + atSlot + b", align 8\n");
+    emitTimeoutCheck(w, out);
+    branch(w, out, head);
+    label(w, out, done);
+    const finalS = instruction(w, out, b"load i64, ptr " + sSlot + b", align 8\n");
+    store(w, out, step.stateBind, narrowed(w, sTyp) ? narrow(w, out, sTyp, finalS) : finalS);
+    if (step.whileVar !== 0) {
+        store(w, out, step.whileVar, constant(w, out, typeOf(w, step.whileVar), step.whileFinal));
+    }
+    return true;
+}
+
+function decimalBytes(n: i64): bytes { return utf8(`${n}`); }
+
+/** Attempts Level 2 (outer byte-stream) or Level 1 (inner table) GF(2) lowering for `NODE_FOR`. */
+export function tryEmitGf2ForLoop(
+    source: bytes, w: MutableView<i64>, out: MutableView<u64>, m: MirFn, places: mut MirPlaces,
+    lp: MirLoop, start: i64, stop: i64, overHdr: i64
+): bool {
+    const node = lp.ast;
+    const isHidden = (flags(w, node) & FLAG_HIDDEN) !== 0;
+    // Level 2: outer byte-stream loop on hosted native targets.
+    if (!wasmTarget(w) && w[W_ENTRY_MODE] < ENTRY_FREESTANDING) {
+        const forcedData = isHidden ? limitOf(w, node) : 0;
+        if (!isHidden || isByteBufferType(w, typeOf(w, forcedData))) {
+            const plan = analyzeOuterGf2Body(source, w, m, lp, loopBodyOf(w, node), node, forcedData, 0, 0);
+            if (plan.ok) {
+                const ec = mirEmit(m, places);
+                const hdr = isHidden && overHdr !== 0 ? overHdr : emitBaseValue(source, w, out, ec, plan.dataExpr);
+                const dataTyp = typeOf(w, plan.dataExpr);
+                const dataPtr = extract(w, out, dataTyp, hdr, 0);
+                const dataLen = extract(w, out, dataTyp, hdr, 1);
+                const hasWork = binaryInstruction(w, out, TYPE_I64, start, stop, b"icmp slt");
+                const workLbl = nextLabel(w); const doneLbl = nextLabel(w);
+                conditional(w, out, hasWork, workLbl, doneLbl);
+                label(w, out, workLbl);
+                if (isHidden) {
+                    if (plan.hasExtra) { emitExtraFissionLoop(source, w, out, m, places, lp, plan, node, start, stop); }
+                    if (!emitBulkGf2Pass(w, out, plan.step, dataPtr, start, stop)) { return true; }
+                    branch(w, out, doneLbl);
+                } else {
+                    const loOk = binaryInstruction(w, out, TYPE_I64, start, constant(w, out, TYPE_I64, 0), b"icmp sge");
+                    const hiOk = binaryInstruction(w, out, TYPE_I64, stop, dataLen, b"icmp sle");
+                    const inBounds = binaryInstruction(w, out, TYPE_BOOL, loOk, hiOk, OP_AND);
+                    const fastLbl = nextLabel(w); const slowLbl = nextLabel(w);
+                    conditional(w, out, inBounds, fastLbl, slowLbl);
+                    label(w, out, fastLbl);
+                    if (plan.hasExtra) { emitExtraFissionLoop(source, w, out, m, places, lp, plan, node, start, stop); }
+                    if (!emitBulkGf2Pass(w, out, plan.step, dataPtr, start, stop)) { return true; }
+                    branch(w, out, doneLbl);
+                    // Out-of-bounds fallback preserves exact fault iteration.
+                    label(w, out, slowLbl);
+                    emitFallbackLoop(source, w, out, m, places, lp, node, stop, true, start);
+                    branch(w, out, doneLbl);
+                }
+                label(w, out, doneLbl);
+                return true;
+            }
+        }
+    }
+    // Level 1: fixed-trip inner GF(2) loop collapsed to one constant lookup table (all targets).
+    if (!isHidden && !lp.hasAnyExit && !lp.hasThrow) {
+        const inner = matchFixedInnerLoop(source, w, node, 0);
+        if (inner.ok) {
+            const step = analyzeInnerGf2(source, w, inner, 0u, false);
+            if (step.ok) {
+                emitGf2TableStep(w, out, step);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function emitFallbackLoop(
+    source: bytes, w: MutableView<i64>, out: MutableView<u64>, m: MirFn, places: mut MirPlaces,
+    lp: MirLoop, idxNode: i64, hiVal: i64, isFor: bool, startVal: i64
+): void {
+    const savedDebug = w[W_DEBUG]; w[W_DEBUG] = 0;
+    const head = nextLabel(w); const body = nextLabel(w); const done = nextLabel(w);
+    if (isFor) { store(w, out, idxNode, startVal); }
+    branch(w, out, head);
+    label(w, out, head);
+    const cur = load(w, out, idxNode);
+    const cond = binaryInstruction(w, out, TYPE_I64, cur, hiVal, b"icmp slt");
+    conditional(w, out, cond, body, done);
+    label(w, out, body);
+    emitMirRegion(source, w, out, m, places, lp.bodySi);
+    if (w[W_IR_TERMINATED] === 0) {
+        if (isFor) {
+            const nxt = binaryInstruction(w, out, TYPE_I64, load(w, out, idxNode), constant(w, out, TYPE_I64, 1), b"add nsw");
+            emitTimeoutCheck(w, out);
+            store(w, out, idxNode, nxt);
+        } else {
+            emitTimeoutCheck(w, out);
+        }
+        branch(w, out, head);
+    }
+    label(w, out, done);
+    w[W_DEBUG] = savedDebug;
+}
+
+/** Checks whether EXPR is side-effect-free and invariant across BODYBLOCK (for outer while limit). */
+function limitExprInvariant(w: View<i64>, expr: i64, bodyBlock: i64, depth: i64): bool {
+    if (expr === 0 || depth > 12) { return false; }
+    const k = kind(w, expr);
+    if (k === NODE_LITERAL) { return true; }
+    if (k === NODE_NAME) {
+        const b = binding(w, expr);
+        return b > 0 && !blockAssignsBind(w, statementsOf(w, bodyBlock), b);
+    }
+    if (k === NODE_MEMBER) { return limitExprInvariant(w, baseOf(w, expr), bodyBlock, depth + 1); }
+    if (k === NODE_BINARY) {
+        return limitExprInvariant(w, leftOf(w, expr), bodyBlock, depth + 1)
+            && limitExprInvariant(w, rightOf(w, expr), bodyBlock, depth + 1);
+    }
+    return false;
+}
+
+function stmtAssignsBind(w: View<i64>, s: i64, target: i64): bool {
+    if (s === 0) { return false; }
+    const k = kind(w, s);
+    if (k === NODE_ASSIGN && kind(w, targetOf(w, s)) === NODE_NAME && binding(w, targetOf(w, s)) === target) {
+        return true;
+    }
+    if (k === NODE_BLOCK) { return blockAssignsBind(w, statementsOf(w, s), target); }
+    if (k === NODE_IF) { return stmtAssignsBind(w, thenOf(w, s), target) || stmtAssignsBind(w, elseOf(w, s), target); }
+    if (k === NODE_WHILE) { return blockAssignsBind(w, statementsOf(w, bodyOf(w, s)), target); }
+    if (k === NODE_FOR) { return blockAssignsBind(w, statementsOf(w, loopBodyOf(w, s)), target); }
+    return false;
+}
+
+function blockAssignsBind(w: View<i64>, firstStmt: i64, target: i64): bool {
+    for (let s = firstStmt; s !== 0; s = next(w, s)) {
+        if (stmtAssignsBind(w, s, target)) { return true; }
+    }
+    return false;
+}
+
+/** Attempts Level 2 (outer while byte-stream) or Level 1 (inner fixed-trip while) GF(2) lowering. */
+export function tryEmitGf2WhileLoop(
+    source: bytes, w: MutableView<i64>, out: MutableView<u64>, m: MirFn, places: mut MirPlaces,
+    block: i64, lp: MirLoop
+): bool {
+    const node = lp.ast;
+    if (lp.isTry || lp.hasAnyExit || lp.hasThrow) { return false; }
+    const test = testOf(w, node);
+    const body = bodyOf(w, node);
+    if (kind(w, test) !== NODE_BINARY || kind(w, body) !== NODE_BLOCK) { return false; }
+    // Level 2: outer `while (i < hi) { ... i += 1; }` on hosted native targets.
+    if (!wasmTarget(w) && w[W_ENTRY_MODE] < ENTRY_FREESTANDING) {
+        const op = token(w, test);
+        let idxBind: i64 = 0; let limExpr: i64 = 0;
+        if (equalToken(source, w, op, b"<") && kind(w, leftOf(w, test)) === NODE_NAME) {
+            idxBind = binding(w, leftOf(w, test)); limExpr = rightOf(w, test);
+        } else if (equalToken(source, w, op, b">") && kind(w, rightOf(w, test)) === NODE_NAME) {
+            idxBind = binding(w, rightOf(w, test)); limExpr = leftOf(w, test);
+        }
+        if (idxBind > 0 && typeOf(w, idxBind) === TYPE_I64 && hasLocal(w, idxBind) && staticPlace(w, idxBind) === 0
+            && limitExprInvariant(w, limExpr, body, 0)) {
+            let lastStmt = statementsOf(w, body);
+            if (lastStmt !== 0) {
+                while (next(w, lastStmt) !== 0) { lastStmt = next(w, lastStmt); }
+                if (matchUnitStep(source, w, lastStmt, idxBind) === 1) {
+                    const plan = analyzeOuterGf2Body(source, w, m, lp, body, idxBind, 0, lastStmt, limExpr);
+                    if (plan.ok) {
+                        // Ensure idxBind is not assigned anywhere else in body.
+                        let badIdxWrite = false;
+                        for (let s = statementsOf(w, body); s !== 0 && s !== lastStmt; s = next(w, s)) {
+                            if (stmtAssignsBind(w, s, idxBind)) { badIdxWrite = true; break; }
+                        }
+                        if (!badIdxWrite) {
+                            const ec = mirEmit(m, places);
+                            const limV = mirValOf(m, limExpr, lp.testInstStart, lp.testInstEnd);
+                            if (limV >= 0) {
+                                const loVal = load(w, out, idxBind);
+                                const hiVal = emitMirVal(source, w, out, ec, limV);
+                                const hdr = emitBaseValue(source, w, out, ec, plan.dataExpr);
+                                const dataTyp = typeOf(w, plan.dataExpr);
+                                const dataPtr = extract(w, out, dataTyp, hdr, 0);
+                                const dataLen = extract(w, out, dataTyp, hdr, 1);
+                                const hasWork = binaryInstruction(w, out, TYPE_I64, loVal, hiVal, b"icmp slt");
+                                const workLbl = nextLabel(w); const doneLbl = nextLabel(w);
+                                conditional(w, out, hasWork, workLbl, doneLbl);
+                                label(w, out, workLbl);
+                                const loOk = binaryInstruction(w, out, TYPE_I64, loVal, constant(w, out, TYPE_I64, 0), b"icmp sge");
+                                const hiOk = binaryInstruction(w, out, TYPE_I64, hiVal, dataLen, b"icmp sle");
+                                const inBounds = binaryInstruction(w, out, TYPE_BOOL, loOk, hiOk, OP_AND);
+                                const fastLbl = nextLabel(w); const slowLbl = nextLabel(w);
+                                conditional(w, out, inBounds, fastLbl, slowLbl);
+                                label(w, out, fastLbl);
+                                if (plan.hasExtra) {
+                                    emitExtraFissionLoop(source, w, out, m, places, lp, plan, idxBind, loVal, hiVal);
+                                }
+                                if (!emitBulkGf2Pass(w, out, plan.step, dataPtr, loVal, hiVal)) { return true; }
+                                store(w, out, idxBind, hiVal);
+                                branch(w, out, doneLbl);
+                                label(w, out, slowLbl);
+                                emitFallbackLoop(source, w, out, m, places, lp, idxBind, hiVal, false, 0);
+                                branch(w, out, doneLbl);
+                                label(w, out, doneLbl);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Level 1: fixed-trip inner `while` loop preceded by `let j = init` / `j = init` in the same block.
+    let prevStmt: i64 = 0;
+    if (block !== 0 && kind(w, block) === NODE_BLOCK) {
+        for (let s = statementsOf(w, block); s !== 0 && s !== node; s = next(w, s)) { prevStmt = s; }
+    }
+    if (prevStmt !== 0) {
+        const inner = matchFixedInnerLoop(source, w, node, prevStmt);
+        if (inner.ok) {
+            const step = analyzeInnerGf2(source, w, inner, 0u, false);
+            if (step.ok) {
+                emitGf2TableStep(w, out, step);
+                return true;
+            }
+        }
+    }
+    return false;
+}
