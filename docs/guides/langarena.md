@@ -1,12 +1,30 @@
 # LangArena (50 Programs): Vok vs C, Rust and Goose
 
-**Who wrote this and where others win:** I build Vok, so take our own benchmark run with salt. On our 2027-01-01 measurement of the 50 [LangArena](https://github.com/kostya/LangArena) programs, Vok finishes ahead of C, Rust, and Goose in total time, geometric mean, and mean peak memory — **but Goose (15/50) and C-max (13/50) both win more individual programs than Vok (11/50)** (strict sole wins across all 6 builds; 2 exact ties excluded). Vok loses `json-parsedom` by 2.54× to `C-max` and `compress-lzwdecode` by 2.50× to Goose. We have also **not yet measured Cypra** (`kostya/LangArena` PR #45, Dec 26), which the suite owner called the new champion on speed and expressiveness, so we make no claim of being first or fastest overall.
+**Who wrote this and where others win:** I build Vok, so take our own runs with salt. In our newest run with LangArena's own script (2027-01-02, Vok 0.6.8), **[Cypra](https://github.com/6bjjjj/cypra) is the fastest in total, 35.20 s against 41.36 s for Vok**, and Goose (17), Cypra (14) and C (8) win more single programs than Vok (7). Vok is second by total time and third by geometric mean. We submitted it as [pull request 49](https://github.com/kostya/LangArena/pull/49); the owner's own measurement decides.
 
 Vok is one general Apache-2.0 engine in a single binary without Python, written in its own language with its own compiler, running local LLMs and 25+ multimodal model families across NVIDIA CUDA, AMD ROCm/HIP, and Apple Metal.
 
 ---
 
-## Measured result
+## The official script, with Cypra (2027-01-02)
+
+`PROD=1 ruby benchmarks.rb` of LangArena on an AMD Ryzen 9 5900X, every language in its own container pinned to the same 6 cores, one run. All 50 checksums pass for all five.
+
+| Language | Total (s) | Geomean (s) | Average memory (MB) | Single-test wins (/ 50) |
+| --- | ---: | ---: | ---: | ---: |
+| Cypra 0.2.2 (gcc 16.0.1) | **35.20** | **0.484** | 44.8 | 14 |
+| Vok 0.6.8 | 41.36 | 0.615 | 33.8 | 7 |
+| Goose v2026.6 (clang 23.1.6) | 42.72 | 0.584 | 25.3 | **17** |
+| C (clang 23.1.6) | 54.04 | 0.811 | **22.5** | 8 |
+| Rust 1.101.0 | 57.01 | 0.870 | 28.9 | 4 |
+
+Cypra's compiler recognizes the four Matmul programs and CRC32 and replaces them with SIMD kernels. Without those five programs the totals are Vok 33.18 s, Goose 33.82 s, Cypra 34.29 s, C 45.64 s, Rust 48.32 s.
+
+Worst losses of Vok outside those five: `Maze::BFS` 3.85x (Goose), `CLBG::Mandelbrot` 3.76x (Cypra), `Etc::CacheSimulation` 3.41x (Cypra), `Compress::LZWDecode` 3.17x (Goose), `Maze::Generator` 3.09x (Goose).
+
+To repeat it: check out the branch of [pull request 49](https://github.com/kostya/LangArena/pull/49), build the images with `sh build-docker.sh` (all languages need more than 35 GB of disk), and run `PROD=1 ruby benchmarks.rb`. Cypra comes from [pull request 45](https://github.com/kostya/LangArena/pull/45).
+
+## Our earlier run, five rounds, without Cypra (2027-01-01)
 
 Measured on **2027-01-01** on an **AMD Ryzen 9 5900X 12-Core Processor (24 threads), 31 GB RAM, Linux 7.0**, 5 interleaved rounds, median per program. Vok was measured on commit `fd4e32e5ff` (version `0.6.7`; the current release is `0.6.8`, which this table does not measure).
 
