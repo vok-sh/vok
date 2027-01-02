@@ -92,7 +92,7 @@ VOK_ABI_ASSERT(offsetof(Vok_Context,world_services)==VOK_ABI_CONTEXT_WORLD_SERVI
 VOK_ABI_ASSERT(offsetof(Vok_WorldServices,services)==0,"quickHeap: World services offset");
 VOK_ABI_ASSERT(offsetof(Vok_WorldServices,heap)==VOK_ABI_WORLD_HEAP,"generated root push: World heap offset");
 VOK_ABI_ASSERT(offsetof(Vok_WorldServices,arena_bases)==VOK_ABI_WORLD_ARENAS,"typed arena: World arena_bases offset");
-VOK_ABI_ASSERT(sizeof(Vok_WorldServices)>=32,"generated ref read: World size");
+VOK_ABI_ASSERT(sizeof(Vok_WorldServices)>=VOK_ABI_WORLD_ARENAS+VOK_ABI_WORLD_ARENA_CAP*8,"typed arena: World size covers arena_bases");
 VOK_ABI_ASSERT(_Alignof(Vok_Context)>=8&&_Alignof(Vok_WorldServices)>=8,"generated ref read: context and World alignment");
 VOK_ABI_ASSERT(offsetof(Vok_Services,calls)==40,"quickHeap: services calls offset");
 static int32_t owner(Vok_Services *services){
